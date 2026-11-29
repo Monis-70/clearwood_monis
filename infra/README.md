@@ -92,10 +92,9 @@ Set `NODE_ENV=production` and a real `SITEMAP_BASE_URL`, `WEB_ORIGIN`, `ADMIN_OR
 `CORS_ORIGINS`.
 
 So admin edits show on the storefront at once instead of after its 1-5 minute caches, set
-`STOREFRONT_REVALIDATE_URL` to the storefront's loopback address plus `/_cw/revalidate` (e.g.
-`http://127.0.0.1:3001/_cw/revalidate`) and `STOREFRONT_REVALIDATE_SECRET` to the same 32+
-character value as the storefront's `CLEARWOOD_REVALIDATE_SECRET`. Leave both blank to rely on the
-caches expiring.
+`STOREFRONT_REVALIDATE_URL=http://localhost:7190/_cw/revalidate` (the storefront's own port; nginx
+keeps `/_cw/` off the internet) and `STOREFRONT_REVALIDATE_SECRET` to the same 32+ character value
+as the storefront's `CLEARWOOD_REVALIDATE_SECRET`. Leave both blank to rely on the caches expiring.
 
 Leave `TRUST_PROXY=false` while the app is reached directly on loopback. When nginx is put in front
 of it on this machine, set `TRUST_PROXY=loopback` - otherwise every shopper shares nginx's IP and
