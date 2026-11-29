@@ -297,6 +297,18 @@ X-CSRF-Token: {{csrf}}
 
 { "payment.razorpay_key_secret": "nope" }
 
+### Menu items, banner buttons and announcement links may also call or email: tel:+91… (digits
+### and hyphens) and mailto:name@example.com (no ?subject= / ?bcc=). Anything else is still 422.
+POST {{admin}}/navigation/TOP_BAR/items
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "label": "Call the workshop", "type": "URL", "url": "tel:+919845011223", "position": 90 }
+
+### Equal "Order" values no longer resolve arbitrarily: among banners or announcements with the
+### same position, the newest is shown first (and listed first here).
+GET {{admin}}/cms/announcements
+
 ### The meta tags a page will render with.
 GET {{admin}}/seo/preview/PAGE/{{pageId}}
 

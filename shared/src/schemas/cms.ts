@@ -43,6 +43,22 @@ export const contentUrlSchema = z
     'must be a relative path or an https:// URL',
   );
 
+const TEL_LINK = /^tel:\+?[0-9][0-9-]{5,19}$/;
+// No `?`, so a link cannot smuggle extra recipients or headers (`?bcc=`, `?subject=`).
+const MAILTO_LINK = /^mailto:[^\s@?<>"'/\\]+@[^\s@?<>"'/\\]+\.[a-z]{2,}$/i;
+
+/** Something a shopper clicks: a content URL, or a phone or email link the device opens itself. */
+export const linkUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(500)
+  .refine(
+    (value) =>
+      contentUrlSchema.safeParse(value).success || TEL_LINK.test(value) || MAILTO_LINK.test(value),
+    'must be a relative path, an https:// URL, tel:+91… or mailto:name@example.com',
+  );
+
 export const pageCreateSchema = z
   .object({
     slug,
@@ -141,7 +157,7 @@ export const bannerCreateSchema = z
     headline: z.string().trim().max(200).nullish(),
     subheadline: z.string().trim().max(600).nullish(),
     ctaLabel: z.string().trim().max(60).nullish(),
-    ctaUrl: contentUrlSchema.nullish(),
+    ctaUrl: linkUrlSchema.nullish(),
     ctaStyle: z.enum(['PRIMARY', 'SECONDARY', 'LINK']).nullish(),
     backgroundHex: hex.nullish(),
     textHex: hex.nullish(),
@@ -193,7 +209,7 @@ export type CmsReorderInput = z.infer<typeof cmsReorderSchema>;
 export const announcementCreateSchema = z
   .object({
     message: z.string().trim().min(1).max(300),
-    linkUrl: contentUrlSchema.nullish(),
+    linkUrl: linkUrlSchema.nullish(),
     linkLabel: z.string().trim().max(60).nullish(),
     backgroundHex: hex.nullish(),
     textHex: hex.nullish(),
@@ -402,7 +418,7 @@ export const navigationItemCreateSchema = z
     isHighlighted: z.boolean().default(false),
     badgeText: z.string().trim().max(40).nullish(),
     badgeColor: z.string().trim().max(20).nullish(),
-    url: contentUrlSchema.nullish(),
+    url: linkUrlSchema.nullish(),
     categoryId: z.string().max(40).nullish(),
     collectionId: z.string().max(40).nullish(),
     leadFormKey: z.string().trim().max(60).nullish(),

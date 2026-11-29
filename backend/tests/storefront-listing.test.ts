@@ -527,6 +527,7 @@ describe('sorting happens in MySQL, with id as the last key', () => {
       newest: (row.publishedAt ?? row.createdAt).getTime(),
       popularity: row.stat?.popularityScore ?? row.soldCount,
       soldCount: row.soldCount,
+      isBestSeller: row.isBestSeller,
       rating: row.ratingAvgBp,
       ratingCount: row.ratingCount,
       curated: row.categories.find((link) => link.categoryId === root.id)?.position ?? row.position,
@@ -540,7 +541,11 @@ describe('sorting happens in MySQL, with id as the last key', () => {
     ['PRICE_DESC', (x: Fact, y: Fact) => y.price - x.price],
     ['NEWEST', (x: Fact, y: Fact) => y.newest - x.newest],
     ['POPULARITY', (x: Fact, y: Fact) => y.popularity - x.popularity],
-    ['BEST_SELLING', (x: Fact, y: Fact) => y.soldCount - x.soldCount],
+    [
+      'BEST_SELLING',
+      (x: Fact, y: Fact) =>
+        y.soldCount - x.soldCount || Number(y.isBestSeller) - Number(x.isBestSeller),
+    ],
     ['RATING', (x: Fact, y: Fact) => y.rating - x.rating || y.ratingCount - x.ratingCount],
     ['NAME_ASC', (x: Fact, y: Fact) => x.name.localeCompare(y.name)],
     ['CURATED', (x: Fact, y: Fact) => x.curated - y.curated],
@@ -548,6 +553,29 @@ describe('sorting happens in MySQL, with id as the last key', () => {
     const expected = (await facts()).sort((x, y) => compare(x, y) || byId(x, y));
     const listing = await list({ categorySlug: root.slug, sort });
     expect(listing.items.map((item) => item.slug)).toEqual(expected.map((row) => row.slug));
+  });
+
+  it('puts a flagged best seller first among products with the same sales', async () => {
+    const tied = [slugOf('p3'), slugOf('p4'), slugOf('p5')];
+    const order = async () =>
+      (await list({ categorySlug: root.slug, sort: 'BEST_SELLING' })).items
+        .map((item) => item.slug)
+        .filter((slug) => tied.includes(slug));
+
+    // G1: the three really are tied, so the flag is the only thing that can move p5.
+    expect(
+      new Set((await facts()).filter((row) => tied.includes(row.slug)).map((row) => row.soldCount)),
+    ).toEqual(new Set([7]));
+    expect((await order())[0]).not.toBe(slugOf('p5'));
+
+    await prisma.product.update({ where: { id: ids.p5 }, data: { isBestSeller: true } });
+    await catalogCacheService.invalidateStorefront();
+    try {
+      expect((await order())[0]).toBe(slugOf('p5'));
+    } finally {
+      await prisma.product.update({ where: { id: ids.p5 }, data: { isBestSeller: false } });
+      await catalogCacheService.invalidateStorefront();
+    }
   });
 
   it('pages through ties one row at a time with no repeat, gap or reordering', async () => {
@@ -582,6 +610,7 @@ type Fact = {
   newest: number;
   popularity: number;
   soldCount: number;
+  isBestSeller: boolean;
   rating: number;
   ratingCount: number;
   curated: number;

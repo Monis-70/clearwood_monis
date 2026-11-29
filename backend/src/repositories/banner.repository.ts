@@ -6,6 +6,13 @@ import { pageResult, skipTake, type PageResult } from './helpers';
 
 /** R1 — banners, the announcement bar and the view rollup reach Prisma only through this file. */
 
+/** Equal `position`s used to resolve arbitrarily; the newest now wins, as an admin expects. */
+const DISPLAY_ORDER: Partial<Record<'position' | 'createdAt' | 'id', Prisma.SortOrder>>[] = [
+  { position: 'asc' },
+  { createdAt: 'desc' },
+  { id: 'asc' },
+];
+
 export interface BannerListQueryish {
   page: number;
   limit: number;
@@ -30,7 +37,7 @@ export const bannerRepository = {
     const [items, total] = await Promise.all([
       prisma.banner.findMany({
         where,
-        orderBy: [{ placement: 'asc' }, { position: 'asc' }],
+        orderBy: [{ placement: 'asc' }, ...DISPLAY_ORDER],
         ...skipTake(query),
       }),
       prisma.banner.count({ where }),
@@ -51,7 +58,7 @@ export const bannerRepository = {
           { OR: [{ endsAt: null }, { endsAt: { gt: now } }] },
         ],
       },
-      orderBy: [{ placement: 'asc' }, { position: 'asc' }],
+      orderBy: [{ placement: 'asc' }, ...DISPLAY_ORDER],
     });
   },
 
@@ -94,7 +101,7 @@ export const announcementRepository = {
   list() {
     return prisma.announcementBar.findMany({
       where: { deletedAt: null },
-      orderBy: { position: 'asc' },
+      orderBy: DISPLAY_ORDER,
     });
   },
 
@@ -108,7 +115,7 @@ export const announcementRepository = {
           { OR: [{ endsAt: null }, { endsAt: { gt: now } }] },
         ],
       },
-      orderBy: { position: 'asc' },
+      orderBy: DISPLAY_ORDER,
     });
   },
 

@@ -193,7 +193,8 @@ function orderBy(order: ListingOrder): { joins: Prisma.Sql; keys: Prisma.Sql } {
     case 'NEWEST':
       return { joins: Prisma.empty, keys: sql`COALESCE(p.publishedAt, p.createdAt) DESC` };
     case 'BEST_SELLING':
-      return { joins: Prisma.empty, keys: sql`p.soldCount DESC` };
+      // Sales decide; among equal sales the admin's "Best seller" flag goes first.
+      return { joins: Prisma.empty, keys: sql`p.soldCount DESC, p.isBestSeller DESC` };
     case 'RATING':
       return { joins: Prisma.empty, keys: sql`p.ratingAvgBp DESC, p.ratingCount DESC` };
     case 'NAME_ASC':
