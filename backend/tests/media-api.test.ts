@@ -293,7 +293,12 @@ describe('metadata, usage and deletion', () => {
       .post(`/api/v1/admin/products/${product.id}/media`)
       .set('Cookie', catalogManager.header)
       .set('X-CSRF-Token', catalogManager.csrf)
-      .send({ items: [{ mediaId: exact, role: 'GALLERY' }, { mediaId: short, role: 'GALLERY' }] });
+      .send({
+        items: [
+          { mediaId: exact, role: 'GALLERY' },
+          { mediaId: short, role: 'GALLERY' },
+        ],
+      });
 
     expect(refused.status).toBe(422);
     expect(refused.body.error.code).toBe('IMAGE_TOO_SMALL');
@@ -373,6 +378,52 @@ describe('metadata, usage and deletion', () => {
     expect(response.status).toBe(200);
     expect(response.body.data.dryRun).toBe(true);
     expect(Array.isArray(response.body.data.orphanedFiles)).toBe(true);
+  });
+});
+
+describe('replacing and reprocessing the file of an asset', () => {
+  type Stored = { id: string; url: string; variants: { url: string }[] };
+  const urlsOf = (media: Stored) => [media.url, ...media.variants.map((variant) => variant.url)];
+  const served = async (url: string) => (await request(app).get(new URL(url).pathname)).status;
+
+  async function uploadAs(name: string, hex: string): Promise<Stored> {
+    const response = await request(app)
+      .post('/api/v1/admin/media/upload')
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach('files', await png(900, 900, hex), name);
+    return response.body.data.uploaded[0].media;
+  }
+
+  it('keeps every file when the new file has the same name, under new URLs', async () => {
+    const before = await uploadAs('same-name.png', '#6B2F2F');
+
+    const response = await request(app)
+      .post(`/api/v1/admin/media/${before.id}/replace`)
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach('files', await png(900, 900, '#2F6B3A'), 'same-name.png');
+
+    expect(response.status).toBe(200);
+    const after: Stored & { status: string } = response.body.data;
+    expect(after.status).toBe('READY');
+    expect(after.variants.length).toBeGreaterThan(0);
+    for (const url of urlsOf(after)) expect(await served(url), url).toBe(200);
+    // Browsers and nginx keep media URLs as immutable, so new bytes need new URLs.
+    for (const url of urlsOf(before)) expect(urlsOf(after)).not.toContain(url);
+    for (const url of urlsOf(before)) expect(await served(url), url).toBe(404);
+  });
+
+  it('keeps every file after a reprocess', async () => {
+    const before = await uploadAs('reprocess-me.png', '#3A2F6B');
+
+    const response = await request(app)
+      .post(`/api/v1/admin/media/${before.id}/reprocess`)
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf);
+
+    expect(response.status).toBe(200);
+    for (const url of urlsOf(response.body.data)) expect(await served(url), url).toBe(200);
   });
 });
 

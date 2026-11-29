@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 import type { Media } from '@prisma/client';
 
 import { RENDITION_PRESETS } from '@shared/constants';
@@ -47,6 +49,23 @@ async function invalidateUsersOf(mediaIds: string[]): Promise<void> {
     mediaRepository.findReferences(mediaIds),
   ]);
   await catalogCacheService.invalidateMedia(productSlugs, references);
+}
+
+/**
+ * New bytes get new storage keys: with the same file name the keys would repeat, the clean-up
+ * would delete the files just written, and caches keep the old `immutable` URLs for a year.
+ */
+function revisedFileName(fileName: string): string {
+  return `r${randomBytes(4).toString('hex')}-${fileName}`;
+}
+
+/** Deletes the keys an asset no longer points at, never one it still uses. */
+async function deleteStaleKeys(id: string, oldKeys: string[]): Promise<void> {
+  const current = await mediaRepository.findById(id, true);
+  const inUse = new Set(
+    current ? [current.path, ...current.variants.map((variant) => variant.path)] : [],
+  );
+  await storage.deleteMany(oldKeys.filter((key) => !key.startsWith('pending/') && !inUse.has(key)));
 }
 
 export interface UploadInput {
@@ -350,11 +369,11 @@ export const mediaService = {
       buffer: validated.buffer,
       mimeType: validated.mimeType,
       kind: validated.kind,
-      fileName: validated.fileName,
+      fileName: revisedFileName(validated.fileName),
       folderPath: existing.folder,
     });
 
-    await storage.deleteMany(oldKeys.filter((key) => !key.startsWith('pending/')));
+    await deleteStaleKeys(id, oldKeys);
     // Cached payloads still point at the storage keys just deleted.
     await invalidateUsersOf([id]);
 
@@ -368,15 +387,16 @@ export const mediaService = {
     if (!existing) throw AppError.notFound('Media not found', { id });
 
     const buffer = await storage.get(existing.path);
-    await storage.deleteMany(existing.variants.map((variant) => variant.path));
+    const oldKeys = [existing.path, ...existing.variants.map((variant) => variant.path)];
 
     await storeAsset(id, {
       buffer,
       mimeType: existing.mimeType,
       kind: existing.kind as MediaKind,
-      fileName: existing.originalName,
+      fileName: revisedFileName(existing.originalName),
       folderPath: existing.folder,
     });
+    await deleteStaleKeys(id, oldKeys);
     await invalidateUsersOf([id]);
 
     const media = await mediaRepository.findById(id);
