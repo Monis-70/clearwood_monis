@@ -2,6 +2,10 @@ import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { cache } from '../../container';
 import { catalogEvents } from '../../events/catalogEvents';
+import {
+  storefrontRevalidator,
+  type StorefrontCacheTag,
+} from '../../services/storefrontRevalidation.service';
 
 /**
  * The single place that knows every catalog cache key in the system.
@@ -82,6 +86,50 @@ export const STOREFRONT_CACHE_PREFIXES = {
 
 export const CATALOG_CACHE_TTL = env.CATALOG_CACHE_TTL_SECONDS;
 
+type CachePrefix = (typeof CATALOG_CACHE_PREFIXES)[keyof typeof CATALOG_CACHE_PREFIXES];
+
+/**
+ * The storefront's cache tags each backend prefix feeds (frontend `src/lib/api/endpoints.ts`).
+ * Checkout-only data (quotes, shipping, pincodes, view windows) is never cached by the storefront.
+ */
+const STOREFRONT_TAGS: Record<CachePrefix, readonly StorefrontCacheTag[]> = {
+  'cat:tree:': ['catalog'],
+  'cat:slug:': ['catalog'],
+  'cat:attrs:': ['catalog'],
+  'attr:swatch:': ['catalog'],
+  'nav:': ['nav'],
+  'prod:': ['catalog'],
+  'coll:': ['catalog'],
+  'price:set:': ['settings'],
+  'price:quote:': [],
+  'price:ship:': [],
+  'sf:set:': ['settings'],
+  'sf:list:': ['catalog'],
+  'sf:facet:': ['catalog'],
+  'sf:pdp:': ['catalog'],
+  'sf:sugg:': [],
+  'sf:view:': [],
+  'addr:pin:': [],
+  'cms:page:': ['cms'],
+  'cms:banner:': ['cms'],
+  'cms:faq:': ['cms'],
+  'cms:help:': ['cms'],
+  'cms:set:': ['settings', 'cms'],
+  'cms:sitemap:': [],
+};
+
+export function storefrontTagsFor(prefixes: readonly string[]): StorefrontCacheTag[] {
+  const tags = new Set<StorefrontCacheTag>();
+  for (const prefix of prefixes) {
+    // Product-scoped keys (`sf:pdp:<slug>:`) belong to their family's prefix.
+    const family = (Object.keys(STOREFRONT_TAGS) as CachePrefix[]).find((known) =>
+      prefix.startsWith(known),
+    );
+    for (const tag of family ? STOREFRONT_TAGS[family] : []) tags.add(tag);
+  }
+  return [...tags];
+}
+
 async function drop(...prefixes: string[]): Promise<void> {
   try {
     await Promise.all(prefixes.map((prefix) => cache.delByPrefix(prefix)));
@@ -89,6 +137,7 @@ async function drop(...prefixes: string[]): Promise<void> {
     // A cache miss is always safe; a failed invalidation must not fail the write.
     logger.warn({ err: error, prefixes }, 'catalog cache invalidation failed');
   }
+  storefrontRevalidator.request(storefrontTagsFor(prefixes));
 }
 
 /**

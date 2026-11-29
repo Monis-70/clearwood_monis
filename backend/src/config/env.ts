@@ -372,6 +372,14 @@ const envSchema = z
     SITEMAP_BASE_URL: z.string().min(1).default('http://localhost:7181'),
     CONTENT_VIEW_DEDUPE_SECONDS: z.coerce.number().int().min(0).max(86_400).default(300),
 
+    /** The storefront's `POST /_cw/revalidate`. Unset: the storefront refreshes on its own TTLs. */
+    STOREFRONT_REVALIDATE_URL: z
+      .string()
+      .url()
+      .refine((value) => /^https?:\/\//i.test(value), 'must be an http(s) URL')
+      .optional(),
+    STOREFRONT_REVALIDATE_SECRET: z.string().min(32).optional(),
+
     WHATSAPP_NUMBER: z.string().min(1).default('919999999999'),
     SUPPORT_PHONE: z.string().min(1).default('+91 99999 99999'),
     SUPPORT_EMAIL: z.string().min(1).default('care@clearwood.local'),
@@ -397,6 +405,14 @@ const envSchema = z
 
     if (value.CACHE_DRIVER === 'redis') {
       requireKey('REDIS_URL', value.REDIS_URL, 'when CACHE_DRIVER=redis');
+    }
+
+    if (value.STOREFRONT_REVALIDATE_URL) {
+      requireKey(
+        'STOREFRONT_REVALIDATE_SECRET',
+        value.STOREFRONT_REVALIDATE_SECRET,
+        'when STOREFRONT_REVALIDATE_URL is set',
+      );
     }
 
     if (value.SEARCH_DRIVER === 'meili') {
