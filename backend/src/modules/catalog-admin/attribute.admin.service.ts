@@ -15,6 +15,7 @@ import type {
 import { prisma } from '../../config/prisma';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
+import { categoryAttributeService } from '../../services/categoryAttribute.service';
 import { AppError } from '../../utils/AppError';
 import { mediaUsageService } from '../media/media-usage.service';
 
@@ -332,6 +333,15 @@ export const attributeAdminService = {
       include: { attribute: true },
       orderBy: { position: 'asc' },
     });
+  },
+
+  async resolvedForCategory(categoryId: string) {
+    const category = await prisma.category.findFirst({
+      where: { id: categoryId, ...notDeleted },
+      select: { id: true },
+    });
+    if (!category) throw AppError.notFound('Category not found', { categoryId });
+    return categoryAttributeService.resolveForCategory(categoryId);
   },
 
   /** Attaches an attribute to a category, or overrides its flags for that category. */

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
+import { resolvedCategoryAttributeDtoSchema } from '@shared/schemas/catalog';
 import {
   adminAttributeListQuerySchema,
   attributeCreateSchema,
@@ -691,6 +692,36 @@ adminCatalogRouter.post(
 );
 
 /* category ↔ attribute mapping */
+registry.registerPath({
+  method: 'get',
+  path: path('/catalog/categories/{id}/attributes/resolved'),
+  tags: ['Admin catalog'],
+  summary: 'Every attribute a product in this category may carry, inherited ones included',
+  description:
+    "The category's own links plus its ancestors' (the closest one wins), with `inheritedFrom`. " +
+    'A product whose primary category this is may hold specifications for exactly these attributes: ' +
+    'saving any other is a 422 `INVALID_CATEGORY_ATTRIBUTES`, and publishing checks the same set.',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.array(resolvedCategoryAttributeDtoSchema)),
+      'Resolved attributes',
+    ),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+  },
+});
+
+adminCatalogRouter.get(
+  '/catalog/categories/:id/attributes/resolved',
+  authenticate('ADMIN'),
+  requirePermission('catalog.attribute.read'),
+  validate({ params: idParamSchema }),
+  asyncHandler(adminAttributeController.resolvedForCategory),
+);
+
 adminCatalogRouter.get(
   '/catalog/categories/:id/attributes',
   authenticate('ADMIN'),

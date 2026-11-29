@@ -626,6 +626,36 @@ export const productAdminService = {
   ): Promise<AdminProductDetailDto> {
     await loadOrThrow(productId);
 
+    // Accepting a spec that publishing will then refuse only moves the error somewhere less clear.
+    const primary = await prisma.productCategory.findFirst({
+      where: { productId, isPrimary: true },
+      select: { categoryId: true, category: { select: { name: true } } },
+    });
+    if (primary && input.values.length > 0) {
+      const resolved = await categoryAttributeService.resolveForCategory(primary.categoryId);
+      const allowed = new Set(resolved.map((row) => row.id));
+      const foreignIds = [
+        ...new Set(
+          input.values
+            .map((row) => row.attributeId)
+            .filter((attributeId) => !allowed.has(attributeId)),
+        ),
+      ];
+      if (foreignIds.length > 0) {
+        const names = await prisma.attribute.findMany({
+          where: { id: { in: foreignIds } },
+          select: { name: true },
+          orderBy: { name: 'asc' },
+        });
+        throw new AppError(
+          422,
+          'INVALID_CATEGORY_ATTRIBUTES',
+          `Link ${names.map((row) => `"${row.name}"`).join(', ') || 'these attributes'} to "${primary.category.name}" (or a parent category) before using them here`,
+          { attributeIds: foreignIds, categoryId: primary.categoryId },
+        );
+      }
+    }
+
     await prisma.$transaction(async (tx) => {
       await tx.productAttributeValue.deleteMany({ where: { productId } });
       for (const value of input.values) {

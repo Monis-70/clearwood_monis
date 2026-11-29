@@ -89,6 +89,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/catalog/categories',
       '/api/v1/admin/catalog/categories/tree',
       '/api/v1/admin/catalog/categories/{id}',
+      '/api/v1/admin/catalog/categories/{id}/attributes/resolved',
       '/api/v1/admin/catalog/categories/{id}/products',
       '/api/v1/admin/catalog/categories/{id}/products/reorder',
       '/api/v1/admin/catalog/collections/{id}/restore',

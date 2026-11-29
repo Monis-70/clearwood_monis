@@ -384,6 +384,11 @@ export const adminAttributeController = {
     ok(res, await attributeAdminService.listForCategory(id));
   },
 
+  async resolvedForCategory(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as unknown as IdParam;
+    ok(res, await attributeAdminService.resolvedForCategory(id));
+  },
+
   async attachToCategory(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
     const link = await attributeAdminService.upsertCategoryAttribute(

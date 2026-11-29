@@ -174,3 +174,24 @@ X-CSRF-Token: {{csrf}}
 ### 20. Who it can be assigned to (lead.enquiry.assign): active admins who can read enquiries,
 ###     id and name only. PATCH refuses any other assignedToId with 422.
 GET {{api}}/admin/enquiries/assignees
+
+### ---------------------------------------------- specifications per category
+
+### 21. Every attribute a product in this category may carry, inherited from parents included
+###     (catalog.attribute.read). The Specifications tab should offer exactly these.
+# @name categories
+GET {{api}}/admin/catalog/categories?limit=1
+
+###
+@categoryId = {{categories.response.body.data.0.id}}
+
+GET {{api}}/admin/catalog/categories/{{categoryId}}/attributes/resolved
+
+### 22. 422 INVALID_CATEGORY_ATTRIBUTES: a spec for an attribute the primary category does not
+###     resolve is refused on save (publishing refuses the same set). The message names what to
+###     link and where. Use a product id and an attribute id that is not in the list above.
+PUT {{api}}/admin/catalog/products/{{productId}}/attribute-values
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "values": [{ "attributeId": "{{foreignAttributeId}}" }] }
