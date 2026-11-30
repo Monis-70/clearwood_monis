@@ -104,6 +104,9 @@ export const redirectService = {
     const collection = await resolveRepository.findCollectionBySlug(slug);
     if (collection) return { ...collection, type: 'COLLECTION' };
 
+    const page = await resolveRepository.findLivePageBySlug(slug, new Date());
+    if (page) return { id: page.id, slug: page.slug, name: page.title, type: 'PAGE' };
+
     return null;
   },
 };

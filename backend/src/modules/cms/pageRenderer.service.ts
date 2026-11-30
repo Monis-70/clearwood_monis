@@ -120,7 +120,9 @@ function asString(value: unknown): string | undefined {
 }
 
 function asStrings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
 }
 
 function asNumber(value: unknown, fallback: number): number {
@@ -194,7 +196,6 @@ export const pageRendererService = {
       needsStores: false,
       perCollection: 8,
       perCategory: 8,
-      testimonialLimit: 6,
       faqLimit: 6,
     };
 
@@ -246,7 +247,6 @@ export const pageRendererService = {
 
         case 'TESTIMONIALS':
           want.needsTestimonials = true;
-          want.testimonialLimit = Math.max(want.testimonialLimit, asNumber(config.limit, 6));
           break;
 
         case 'STORE_LOCATOR':
@@ -285,9 +285,7 @@ export const pageRendererService = {
       cmsHydrationRepository.categoryMembers([...want.categories], want.perCategory),
       cmsHydrationRepository.categoriesByIds([...want.categories]),
       cmsHydrationRepository.collectionsByIds([...want.collections]),
-      want.needsTestimonials
-        ? cmsHydrationRepository.testimonials(want.testimonialLimit)
-        : Promise.resolve([]),
+      want.needsTestimonials ? cmsHydrationRepository.testimonials() : Promise.resolve([]),
       want.needsStores ? cmsHydrationRepository.stores() : Promise.resolve([]),
       cmsHydrationRepository.brandsByIds([...want.brands]),
       want.bannerPlacements.size > 0
@@ -370,6 +368,8 @@ export const pageRendererService = {
     const collectionById = new Map(collections.map((row) => [row.id, row]));
     const faqById = new Map(faqsById.map((row) => [row.id, row]));
     const brandById = new Map(brands.map((row) => [row.id, row]));
+    const testimonialById = new Map(testimonials.map((row) => [row.id, row]));
+    const storeById = new Map(stores.map((row) => [row.id, row]));
 
     const cardsFor = (ids: string[], limit: number) =>
       ids
@@ -443,8 +443,8 @@ export const pageRendererService = {
             explicit.length > 0
               ? explicit
               : (byCollection.get(asString(config.collectionId) ?? '') ??
-                 byCategory.get(asString(config.categoryId) ?? '') ??
-                 []);
+                byCategory.get(asString(config.categoryId) ?? '') ??
+                []);
 
           data = { products: cardsFor(ids, limit) };
           break;
@@ -463,9 +463,17 @@ export const pageRendererService = {
           break;
         }
 
-        case 'TESTIMONIALS':
+        case 'TESTIMONIALS': {
+          const explicit = asStrings(config.testimonialIds);
+          const chosen =
+            explicit.length > 0
+              ? explicit
+                  .map((id) => testimonialById.get(id))
+                  .filter((row): row is NonNullable<typeof row> => row !== undefined)
+              : testimonials.filter((row) => config.featuredOnly === false || row.isFeatured);
+
           data = {
-            testimonials: testimonials.slice(0, asNumber(config.limit, 6)).map((row) => ({
+            testimonials: chosen.slice(0, asNumber(config.limit, 6)).map((row) => ({
               id: row.id,
               authorName: row.authorName,
               authorLocation: row.authorLocation,
@@ -477,10 +485,19 @@ export const pageRendererService = {
             })),
           };
           break;
+        }
 
-        case 'STORE_LOCATOR':
-          data = { stores: stores.map((store) => storeService.withImages(store, images)) };
+        case 'STORE_LOCATOR': {
+          const explicit = asStrings(config.storeIds);
+          const chosen =
+            explicit.length > 0
+              ? explicit
+                  .map((id) => storeById.get(id))
+                  .filter((row): row is NonNullable<typeof row> => row !== undefined)
+              : stores;
+          data = { stores: chosen.map((store) => storeService.withImages(store, images)) };
           break;
+        }
 
         case 'BRAND_STRIP':
           data = {

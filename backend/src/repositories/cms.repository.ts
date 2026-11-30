@@ -68,7 +68,14 @@ const mediaSelect = {
   focalPointY: true,
   mimeType: true,
   variants: {
-    select: { label: true, path: true, width: true, height: true, format: true, deviceTarget: true },
+    select: {
+      label: true,
+      path: true,
+      width: true,
+      height: true,
+      format: true,
+      deviceTarget: true,
+    },
   },
 } as const;
 
@@ -158,11 +165,12 @@ export const cmsHydrationRepository = {
     });
   },
 
-  testimonials(limit: number) {
+  /** Every active testimonial (capped); each block then applies its own selection. */
+  testimonials() {
     return prisma.testimonial.findMany({
       where: { deletedAt: null, isActive: true },
       orderBy: [{ isFeatured: 'desc' }, { position: 'asc' }],
-      take: Math.max(limit, 1),
+      take: 200,
     });
   },
 

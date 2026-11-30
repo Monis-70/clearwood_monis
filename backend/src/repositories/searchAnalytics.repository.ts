@@ -257,6 +257,23 @@ export const resolveRepository = {
       select: { id: true, slug: true, name: true },
     });
   },
+
+  /** Same rule as pageService.isLive (imported there would be a cycle through the CMS cache). */
+  findLivePageBySlug(slug: string, now: Date) {
+    const window = { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] };
+    return prisma.page.findFirst({
+      where: {
+        slug,
+        deletedAt: null,
+        OR: [
+          { status: 'PUBLISHED', OR: [{ publishedAt: null }, { publishedAt: { lte: now } }] },
+          { status: 'SCHEDULED', publishedAt: { lte: now } },
+        ],
+        AND: [window],
+      },
+      select: { id: true, slug: true, title: true },
+    });
+  },
 };
 
 export const searchEntityRepository = {
