@@ -425,4 +425,53 @@ describe('product specifications follow the primary category', () => {
       .set('Cookie', superAdmin.header);
     expect(response.status).toBe(404);
   });
+
+  it('keeps a spec the product already has editable, but refuses a new foreign one', async () => {
+    const legacy = await prisma.attribute.create({
+      data: {
+        code: `SYNC_LEGACY_${tag}`.toUpperCase(),
+        name: `Legacy ${tag}`,
+        inputType: 'SELECT',
+        values: { create: { code: 'OLD', label: 'Old', position: 0 } },
+      },
+      include: { values: true },
+    });
+    const stranger = await prisma.attribute.create({
+      data: {
+        code: `SYNC_STRANGER_${tag}`.toUpperCase(),
+        name: `Stranger ${tag}`,
+        inputType: 'SELECT',
+        values: { create: { code: 'NEW', label: 'New', position: 0 } },
+      },
+      include: { values: true },
+    });
+    // Stored before its category stopped resolving it (e.g. data seeded under older links).
+    await prisma.productAttributeValue.create({
+      data: {
+        productId,
+        attributeId: legacy.id,
+        attributeValueId: legacy.values[0]!.id,
+        position: 2,
+      },
+    });
+    const kept = [
+      { attributeId: attribute.id, attributeValueId: attribute.values[0]!.id },
+      { attributeId: legacy.id, attributeValueId: legacy.values[0]!.id },
+    ];
+
+    const saved = await send(superAdmin, 'put', `/catalog/products/${productId}/attribute-values`, {
+      values: kept,
+    });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+
+    const refused = await send(
+      superAdmin,
+      'put',
+      `/catalog/products/${productId}/attribute-values`,
+      { values: [...kept, { attributeId: stranger.id, attributeValueId: stranger.values[0]!.id }] },
+    );
+    expect(refused.status).toBe(422);
+    expect(refused.body.error.details.attributeIds).toEqual([stranger.id]);
+    expect(await prisma.productAttributeValue.count({ where: { productId } })).toBe(2);
+  });
 });

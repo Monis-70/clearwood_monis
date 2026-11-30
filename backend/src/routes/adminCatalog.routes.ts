@@ -700,7 +700,8 @@ registry.registerPath({
   description:
     "The category's own links plus its ancestors' (the closest one wins), with `inheritedFrom`. " +
     'A product whose primary category this is may hold specifications for exactly these attributes: ' +
-    'saving any other is a 422 `INVALID_CATEGORY_ATTRIBUTES`, and publishing checks the same set.',
+    'adding any other is a 422 `INVALID_CATEGORY_ATTRIBUTES` (specifications it already holds stay ' +
+    'editable), and publishing checks the same set.',
   request: { params: idParamSchema },
   responses: {
     200: jsonContent(

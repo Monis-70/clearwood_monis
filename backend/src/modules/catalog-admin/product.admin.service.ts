@@ -633,7 +633,15 @@ export const productAdminService = {
     });
     if (primary && input.values.length > 0) {
       const resolved = await categoryAttributeService.resolveForCategory(primary.categoryId);
-      const allowed = new Set(resolved.map((row) => row.id));
+      // Specs the product already has stay editable; only newly added foreign ones are refused.
+      const stored = await prisma.productAttributeValue.findMany({
+        where: { productId },
+        select: { attributeId: true },
+      });
+      const allowed = new Set([
+        ...resolved.map((row) => row.id),
+        ...stored.map((row) => row.attributeId),
+      ]);
       const foreignIds = [
         ...new Set(
           input.values
