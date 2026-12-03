@@ -104,11 +104,9 @@ export const testimonialService = {
   },
 
   async syncMedia(id: string, ids: (string | null | undefined)[]): Promise<void> {
-    await mediaUsageService.sync(
-      'CMS_PAGE',
-      id,
-      [...new Set(ids.filter((entry): entry is string => Boolean(entry)))],
-    );
+    await mediaUsageService.sync('CMS_PAGE', id, [
+      ...new Set(ids.filter((entry): entry is string => Boolean(entry))),
+    ]);
   },
 };
 
@@ -183,7 +181,9 @@ export const storeService = {
 
     await updateVersioned(prisma.storeLocation, 'StoreLocation', id, version, {
       ...rest,
-      ...(openingHours !== undefined ? { openingHoursJson: hours.serialize(openingHours ?? null) } : {}),
+      ...(openingHours !== undefined
+        ? { openingHoursJson: hours.serialize(openingHours ?? null) }
+        : {}),
       ...(mediaIds !== undefined ? { mediaIdsJson: idList.serialize(mediaIds ?? null) } : {}),
     });
 
@@ -247,7 +247,8 @@ export const navigationAdminService = {
       }
 
       case 'COLLECTION': {
-        if (!input.collectionId) throw AppError.validation('A COLLECTION item needs a collectionId');
+        if (!input.collectionId)
+          throw AppError.validation('A COLLECTION item needs a collectionId');
 
         const collection = await navigationAdminRepository.collectionExists(input.collectionId);
         if (!collection) {
@@ -488,7 +489,8 @@ export const siteSettingsService = {
         key,
         serialised,
         valueType,
-        current?.group ?? (key.startsWith('seo.') ? 'seo' : key.startsWith('cms.') ? 'cms' : 'content'),
+        current?.group ??
+          (key.startsWith('seo.') ? 'seo' : key.startsWith('cms.') ? 'cms' : 'content'),
         current?.isPublic ?? !key.startsWith('cms.'),
       );
     }

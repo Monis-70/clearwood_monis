@@ -99,7 +99,9 @@ function get(session: Session, path: string) {
 
 let superAdmin: Session;
 
-async function invoicedOrder(qty = 2): Promise<{ order: PaidOrderFixture; documentNumber: string }> {
+async function invoicedOrder(
+  qty = 2,
+): Promise<{ order: PaidOrderFixture; documentNumber: string }> {
   const order = await placeAndPayOrder({ qty, slug: SLUG });
 
   const response = await post(superAdmin, `/orders/${enc(order.orderNumber)}/documents/invoice`);

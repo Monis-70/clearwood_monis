@@ -37,7 +37,13 @@ import {
   successBodySchema,
   z,
 } from '../docs/registry';
-import { asyncHandler, authenticate, optionalAuth, requirePermission, validate } from '../middleware';
+import {
+  asyncHandler,
+  authenticate,
+  optionalAuth,
+  requirePermission,
+  validate,
+} from '../middleware';
 import { csrfProtection } from '../modules/auth/csrf.service';
 
 /**
@@ -222,8 +228,18 @@ registry.registerPath({
 });
 
 const pagePaths = [
-  { method: 'get' as const, path: '/cms/pages', summary: 'Admin: list pages', query: pageListQuerySchema },
-  { method: 'post' as const, path: '/cms/pages', summary: 'Admin: create a page', body: pageCreateSchema },
+  {
+    method: 'get' as const,
+    path: '/cms/pages',
+    summary: 'Admin: list pages',
+    query: pageListQuerySchema,
+  },
+  {
+    method: 'post' as const,
+    path: '/cms/pages',
+    summary: 'Admin: create a page',
+    body: pageCreateSchema,
+  },
 ];
 
 for (const entry of pagePaths) {
@@ -281,9 +297,22 @@ for (const entry of [
     body: pageDuplicateSchema,
     created: true,
   },
-  { path: '/cms/pages/{id}/preview', summary: 'Admin: render a page including drafts', body: undefined },
-  { path: '/cms/pages/{id}/blocks', summary: 'Admin: add a block', body: blockCreateSchema, created: true },
-  { path: '/cms/pages/{id}/blocks/reorder', summary: 'Admin: reorder blocks', body: blockReorderSchema },
+  {
+    path: '/cms/pages/{id}/preview',
+    summary: 'Admin: render a page including drafts',
+    body: undefined,
+  },
+  {
+    path: '/cms/pages/{id}/blocks',
+    summary: 'Admin: add a block',
+    body: blockCreateSchema,
+    created: true,
+  },
+  {
+    path: '/cms/pages/{id}/blocks/reorder',
+    summary: 'Admin: reorder blocks',
+    body: blockReorderSchema,
+  },
 ]) {
   registry.registerPath({
     method: 'post',
@@ -359,8 +388,18 @@ registry.registerPath({
 });
 
 for (const entry of [
-  { method: 'get' as const, path: '/cms/banners', summary: 'Admin: list banners', query: bannerListQuerySchema },
-  { method: 'post' as const, path: '/cms/banners', summary: 'Admin: create a banner', body: bannerCreateSchema },
+  {
+    method: 'get' as const,
+    path: '/cms/banners',
+    summary: 'Admin: list banners',
+    query: bannerListQuerySchema,
+  },
+  {
+    method: 'post' as const,
+    path: '/cms/banners',
+    summary: 'Admin: create a banner',
+    body: bannerCreateSchema,
+  },
   { method: 'get' as const, path: '/cms/announcements', summary: 'Admin: list announcement bars' },
   {
     method: 'post' as const,
@@ -389,7 +428,12 @@ for (const entry of [
 }
 
 for (const entry of [
-  { method: 'patch' as const, path: '/cms/banners/{id}', summary: 'Admin: update a banner', body: bannerUpdateSchema },
+  {
+    method: 'patch' as const,
+    path: '/cms/banners/{id}',
+    summary: 'Admin: update a banner',
+    body: bannerUpdateSchema,
+  },
   { method: 'delete' as const, path: '/cms/banners/{id}', summary: 'Admin: delete a banner' },
   {
     method: 'patch' as const,
@@ -397,8 +441,16 @@ for (const entry of [
     summary: 'Admin: update an announcement bar',
     body: announcementUpdateSchema,
   },
-  { method: 'delete' as const, path: '/cms/announcements/{id}', summary: 'Admin: delete an announcement bar' },
-  { method: 'get' as const, path: '/cms/banners/{id}/stats', summary: 'Admin: banner impressions and clicks' },
+  {
+    method: 'delete' as const,
+    path: '/cms/announcements/{id}',
+    summary: 'Admin: delete an announcement bar',
+  },
+  {
+    method: 'get' as const,
+    path: '/cms/banners/{id}/stats',
+    summary: 'Admin: banner impressions and clicks',
+  },
 ]) {
   registry.registerPath({
     method: entry.method,

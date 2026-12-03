@@ -16,7 +16,13 @@ import {
   successBodySchema,
   z,
 } from '../docs/registry';
-import { asyncHandler, authenticate, idempotency, requirePermission, validate } from '../middleware';
+import {
+  asyncHandler,
+  authenticate,
+  idempotency,
+  requirePermission,
+  validate,
+} from '../middleware';
 import { csrfProtection } from '../modules/auth/csrf.service';
 
 /**

@@ -15,11 +15,36 @@ import { log, prisma } from './context';
 const markdown = new MarkdownIt({ html: true, linkify: true, breaks: false });
 
 const CATEGORIES = [
-  { name: 'Ordering', slug: 'help-ordering', description: 'Placing an order and changing one.', position: 0 },
-  { name: 'Delivery and assembly', slug: 'help-delivery', description: 'Getting it to you and putting it together.', position: 1 },
-  { name: 'Product care', slug: 'help-care', description: 'Keeping solid wood and upholstery in good order.', position: 2 },
-  { name: 'Payments and invoices', slug: 'help-payments', description: 'Paying, GST and refunds.', position: 3 },
-  { name: 'Account', slug: 'help-account', description: 'Signing in, addresses and order history.', position: 4 },
+  {
+    name: 'Ordering',
+    slug: 'help-ordering',
+    description: 'Placing an order and changing one.',
+    position: 0,
+  },
+  {
+    name: 'Delivery and assembly',
+    slug: 'help-delivery',
+    description: 'Getting it to you and putting it together.',
+    position: 1,
+  },
+  {
+    name: 'Product care',
+    slug: 'help-care',
+    description: 'Keeping solid wood and upholstery in good order.',
+    position: 2,
+  },
+  {
+    name: 'Payments and invoices',
+    slug: 'help-payments',
+    description: 'Paying, GST and refunds.',
+    position: 3,
+  },
+  {
+    name: 'Account',
+    slug: 'help-account',
+    description: 'Signing in, addresses and order history.',
+    position: 4,
+  },
 ];
 
 const ARTICLES: { categorySlug: string; slug: string; title: string; body: string }[] = [
@@ -294,5 +319,8 @@ export async function seedHelpCenter(): Promise<void> {
     created += 1;
   }
 
-  log('help-center', `${CATEGORIES.length} categories, ${ARTICLES.length} articles (${created} created)`);
+  log(
+    'help-center',
+    `${CATEGORIES.length} categories, ${ARTICLES.length} articles (${created} created)`,
+  );
 }

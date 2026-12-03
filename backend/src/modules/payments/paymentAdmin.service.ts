@@ -12,7 +12,11 @@ import type { SplitAccountDto, SplitRuleDto } from '@shared/types/order';
 
 import { codEnabled, env, splitEnabled } from '../../config/env';
 import { prisma } from '../../config/prisma';
-import { splitAccountRepository, splitRuleRepository, refundRepository } from '../../repositories/payment.repository';
+import {
+  splitAccountRepository,
+  splitRuleRepository,
+  refundRepository,
+} from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 
 import { splitService } from './split/split.service';

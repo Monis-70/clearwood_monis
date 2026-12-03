@@ -239,7 +239,11 @@ export function renderInvoicePdf(data: InvoiceDocumentData): Promise<RenderedDoc
   let y = doc.y;
   doc.rect(MARGIN, y, CONTENT_WIDTH, 16).fill('#eeeeee');
   doc.fillColor('#000000');
-  y = drawRow(columns.map((column) => column.label), true, y);
+  y = drawRow(
+    columns.map((column) => column.label),
+    true,
+    y,
+  );
 
   data.lines.forEach((line, index) => {
     const cells = data.isInterState
@@ -268,13 +272,18 @@ export function renderInvoicePdf(data: InvoiceDocumentData): Promise<RenderedDoc
     y = drawRow(cells, false, y);
   });
 
-  doc.moveTo(MARGIN, y).lineTo(MARGIN + CONTENT_WIDTH, y).stroke();
+  doc
+    .moveTo(MARGIN, y)
+    .lineTo(MARGIN + CONTENT_WIDTH, y)
+    .stroke();
 
   /* ------------------------------------------------------------ totals */
 
   const totals: [string, number][] = [
     ['Subtotal', data.subtotalPaise],
-    ...(data.discountPaise !== 0 ? ([['Discount', -data.discountPaise]] as [string, number][]) : []),
+    ...(data.discountPaise !== 0
+      ? ([['Discount', -data.discountPaise]] as [string, number][])
+      : []),
     ...(data.shippingPaise !== 0 ? ([['Shipping', data.shippingPaise]] as [string, number][]) : []),
     ...(data.isInterState
       ? ([['IGST', data.igstPaise]] as [string, number][])
@@ -282,9 +291,7 @@ export function renderInvoicePdf(data: InvoiceDocumentData): Promise<RenderedDoc
           ['CGST', data.cgstPaise],
           ['SGST', data.sgstPaise],
         ] as [string, number][])),
-    ...(data.roundingPaise !== 0
-      ? ([['Rounding', data.roundingPaise]] as [string, number][])
-      : []),
+    ...(data.roundingPaise !== 0 ? ([['Rounding', data.roundingPaise]] as [string, number][]) : []),
   ];
 
   let totalsY = y + 8;
@@ -306,7 +313,10 @@ export function renderInvoicePdf(data: InvoiceDocumentData): Promise<RenderedDoc
     align: 'right',
   });
 
-  doc.font('Helvetica-Bold').fontSize(8).text('Amount in words:', MARGIN, totalsY + 24);
+  doc
+    .font('Helvetica-Bold')
+    .fontSize(8)
+    .text('Amount in words:', MARGIN, totalsY + 24);
   doc.font('Helvetica').text(data.amountInWords, MARGIN, totalsY + 36, { width: CONTENT_WIDTH });
 
   /* ------------------------------------------------------------- footer */

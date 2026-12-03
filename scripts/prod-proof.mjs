@@ -13,7 +13,12 @@ const line = readFileSync('backend/.env', 'utf8')
   .split(/\r?\n/)
   .find((row) => row.startsWith('DATABASE_URL='));
 
-const url = new URL(line.slice('DATABASE_URL='.length).trim().replace(/^["']|["']$/g, ''));
+const url = new URL(
+  line
+    .slice('DATABASE_URL='.length)
+    .trim()
+    .replace(/^["']|["']$/g, ''),
+);
 
 const connection = await mysql.createConnection({
   host: url.hostname,
@@ -44,7 +49,14 @@ const tokenId = cuid('c');
 await connection.query(
   'INSERT INTO VerificationToken (id, purpose, principalType, principalId, tokenHash, expiresAt, createdAt, updatedAt) ' +
     'VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))',
-  [tokenId, 'PROD_PROOF', 'CUSTOMER', `utc-${tag}`, `utc-${tag}`.padEnd(64, '0').slice(0, 64), written],
+  [
+    tokenId,
+    'PROD_PROOF',
+    'CUSTOMER',
+    `utc-${tag}`,
+    `utc-${tag}`.padEnd(64, '0').slice(0, 64),
+    written,
+  ],
 );
 
 const [[readBack]] = await connection.query(
@@ -53,13 +65,16 @@ const [[readBack]] = await connection.query(
 );
 
 // G1: a value that is the epoch, or empty, would satisfy "unchanged" for the wrong reason.
-check('the written instant is non-trivial', String(readBack.e).startsWith('2026-03-17'), String(readBack.e));
+check(
+  'the written instant is non-trivial',
+  String(readBack.e).startsWith('2026-03-17'),
+  String(readBack.e),
+);
 check('DateTime round-trips byte-identically', String(readBack.e) === written, String(readBack.e));
 
-const [[skew]] = await connection.query(
-  'SELECT TIMESTAMPDIFF(SECOND, ?, UTC_TIMESTAMP()) s',
-  [readBack.c],
-);
+const [[skew]] = await connection.query('SELECT TIMESTAMPDIFF(SECOND, ?, UTC_TIMESTAMP()) s', [
+  readBack.c,
+]);
 
 check(
   'a server-defaulted timestamp landed on UTC, not local time',
@@ -80,12 +95,16 @@ for (const value of [lower, upper]) {
   );
 }
 
-const [both] = await connection.query('SELECT tokenHash h FROM VerificationToken WHERE principalId = ?', [
-  `case-${tag}`,
-]);
+const [both] = await connection.query(
+  'SELECT tokenHash h FROM VerificationToken WHERE principalId = ?',
+  [`case-${tag}`],
+);
 check('two digests differing only in case both persist', both.length === 2, `${both.length} rows`);
 
-const [one] = await connection.query('SELECT tokenHash h FROM VerificationToken WHERE tokenHash = ?', [lower]);
+const [one] = await connection.query(
+  'SELECT tokenHash h FROM VerificationToken WHERE tokenHash = ?',
+  [lower],
+);
 check('a lookup for one digest does not return the other', one.length === 1 && one[0].h === lower);
 
 const code = `PRODPROOF${tag.toUpperCase()}`;
@@ -108,7 +127,11 @@ check('a coupon code still folds case', collided);
 /* ------------------------------------------------------------- admin */
 
 const [admins] = await connection.query('SELECT email, status FROM AdminUser');
-check('exactly one admin user exists', admins.length === 1, `email=${admins[0]?.email} status=${admins[0]?.status}`);
+check(
+  'exactly one admin user exists',
+  admins.length === 1,
+  `email=${admins[0]?.email} status=${admins[0]?.status}`,
+);
 
 /* ------------------------------------------------------------ cleanup */
 
@@ -118,7 +141,9 @@ await connection.query('DELETE FROM Coupon WHERE code = ?', [code]);
 const [[leftTokens]] = await connection.query(
   "SELECT COUNT(*) n FROM VerificationToken WHERE purpose = 'PROD_PROOF'",
 );
-const [[leftCoupons]] = await connection.query('SELECT COUNT(*) n FROM Coupon WHERE code = ?', [code]);
+const [[leftCoupons]] = await connection.query('SELECT COUNT(*) n FROM Coupon WHERE code = ?', [
+  code,
+]);
 check('the proof left nothing behind', Number(leftTokens.n) === 0 && Number(leftCoupons.n) === 0);
 
 await connection.end();

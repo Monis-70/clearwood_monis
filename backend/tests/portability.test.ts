@@ -36,7 +36,10 @@ function collect(dir: string): string[] {
   return files;
 }
 
-const sources = [...collect(path.join(backendRoot, 'src')), ...collect(path.join(backendRoot, 'tests'))];
+const sources = [
+  ...collect(path.join(backendRoot, 'src')),
+  ...collect(path.join(backendRoot, 'tests')),
+];
 
 /** Relative specifiers only, and only real ones: `.*config/prisma` is a regex, not an import. */
 function relativeImports(text: string): string[] {

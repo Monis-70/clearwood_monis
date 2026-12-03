@@ -64,7 +64,11 @@ describe('the seed is time-anchored', () => {
 
       const raw = execFileSync(
         'node',
-        [offender, path.join(repoRoot, 'scripts', 'check-seed-dates.mjs').replace(/\\/g, '/'), sample],
+        [
+          offender,
+          path.join(repoRoot, 'scripts', 'check-seed-dates.mjs').replace(/\\/g, '/'),
+          sample,
+        ],
         { cwd: repoRoot, encoding: 'utf8' },
       );
 

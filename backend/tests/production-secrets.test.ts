@@ -37,10 +37,7 @@ describe('production refuses to boot on a placeholder secret', () => {
   });
 
   it('names every offending key, not just the first', () => {
-    const problems = findPlaceholderSecrets(
-      { NODE_ENV: 'production', ...shipped },
-      placeholders,
-    );
+    const problems = findPlaceholderSecrets({ NODE_ENV: 'production', ...shipped }, placeholders);
 
     expect(problems.length).toBe(GUARDED_SECRETS.length);
     expect(problems.map((problem) => problem.key).sort()).toEqual([...GUARDED_SECRETS].sort());
@@ -51,10 +48,7 @@ describe('production refuses to boot on a placeholder secret', () => {
   });
 
   it('refuses a short replacement, so swapping a placeholder for "abc" does not pass', () => {
-    const problems = findPlaceholderSecrets(
-      { ...shipped, JWT_ACCESS_SECRET: 'abc' },
-      placeholders,
-    );
+    const problems = findPlaceholderSecrets({ ...shipped, JWT_ACCESS_SECRET: 'abc' }, placeholders);
 
     const jwt = problems.find((problem) => problem.key === 'JWT_ACCESS_SECRET');
     expect(jwt?.reason).toBe('too short to be a real secret');
@@ -94,7 +88,9 @@ describe('production refuses to boot on a placeholder secret', () => {
 
   it('does nothing outside production', () => {
     for (const nodeEnv of ['development', 'test', 'staging']) {
-      expect(() => assertProductionSecrets({ NODE_ENV: nodeEnv, ...shipped }, exampleFile)).not.toThrow();
+      expect(() =>
+        assertProductionSecrets({ NODE_ENV: nodeEnv, ...shipped }, exampleFile),
+      ).not.toThrow();
     }
   });
 

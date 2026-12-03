@@ -38,7 +38,9 @@ describe('one ACTIVE cart per owner', () => {
     // G1: ten callers, and an id that is a real cuid rather than an empty string.
     expect(result.values).toHaveLength(CONCURRENCY);
     expect([...ids][0]).toMatch(/^c[a-z0-9]{20,}$/);
-    expect(ids.size, `callers received ${ids.size} different carts: ${[...ids].join(', ')}`).toBe(1);
+    expect(ids.size, `callers received ${ids.size} different carts: ${[...ids].join(', ')}`).toBe(
+      1,
+    );
 
     const rows = await prisma.cart.findMany({ where: { sessionId, status: 'ACTIVE' } });
     expect(rows, 'more than one ACTIVE cart survived the race').toHaveLength(1);
@@ -50,7 +52,11 @@ describe('one ACTIVE cart per owner', () => {
     const owners = [`cart-a-${tag}`, `cart-b-${tag}`];
 
     const result = await runConcurrently(CONCURRENCY, (index) =>
-      cartService.getOrCreate({ sessionId: owners[index % 2]!, customerId: null, isNewSession: true }),
+      cartService.getOrCreate({
+        sessionId: owners[index % 2]!,
+        customerId: null,
+        isNewSession: true,
+      }),
     );
 
     expectNoInfrastructureFailures(result);

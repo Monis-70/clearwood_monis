@@ -442,8 +442,7 @@ export class RazorpayPaymentDriver implements PaymentDriver {
         ...(input.reverseAllTransfers ? { reverse_all: 1 } : {}),
       },
       {
-        idempotencyKey:
-          input.idempotencyKey ?? `refund:${providerPaymentId}:${input.amountPaise}`,
+        idempotencyKey: input.idempotencyKey ?? `refund:${providerPaymentId}:${input.amountPaise}`,
       },
     );
 

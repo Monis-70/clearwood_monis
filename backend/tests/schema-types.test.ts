@@ -13,10 +13,7 @@ import { describe, expect, it } from 'vitest';
  * from slipping through.
  */
 
-const schema = readFileSync(
-  path.resolve(__dirname, '..', 'prisma', 'schema.prisma'),
-  'utf8',
-);
+const schema = readFileSync(path.resolve(__dirname, '..', 'prisma', 'schema.prisma'), 'utf8');
 
 interface Column {
   model: string;

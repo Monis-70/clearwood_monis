@@ -1128,11 +1128,11 @@ answer about what somebody paid is worse than a slow one.
 
 ### Verified vs unverified provider paths � READ THIS BEFORE GO-LIVE
 
-| Driver | Status | Notes |
-| --- | --- | --- |
-| `manual` | **VERIFIED** | Admin-driven fulfilment. The default, and what a furniture business actually starts with: a sofa goes on our own truck, an admin drives the status. |
-| `mock` | **VERIFIED** | A complete offline courier simulator used by the tests: couriers, AWB, pickups, timelines, NDR, RTO, cancellation, and injectable failures. |
-| `shiprocket` | **UNVERIFIED � DO NOT SHIP REAL ORDERS THROUGH IT** | See `backend/src/drivers/shipping/shiprocket.shipping.driver.UNVERIFIED.ts`. |
+| Driver       | Status                                              | Notes                                                                                                                                               |
+| ------------ | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manual`     | **VERIFIED**                                        | Admin-driven fulfilment. The default, and what a furniture business actually starts with: a sofa goes on our own truck, an admin drives the status. |
+| `mock`       | **VERIFIED**                                        | A complete offline courier simulator used by the tests: couriers, AWB, pickups, timelines, NDR, RTO, cancellation, and injectable failures.         |
+| `shiprocket` | **UNVERIFIED � DO NOT SHIP REAL ORDERS THROUGH IT** | See `backend/src/drivers/shipping/shiprocket.shipping.driver.UNVERIFIED.ts`.                                                                        |
 
 **No live Shiprocket account has ever existed for this project and no live call has ever been
 made.** The Shiprocket client was written from published documentation. That makes its
@@ -1168,7 +1168,7 @@ apply: verify before parsing, persist before acting, process once under a compar
 ### A timed-out shipping call is never retried blindly
 
 Every mutating provider call first claims a deterministic key in `ProviderOperation`. A duplicate
-key means *already attempted*, so the call is refused and reconciliation is demanded instead. A
+key means _already attempted_, so the call is refused and reconciliation is demanded instead. A
 duplicate charge can be refunded; a duplicate wardrobe on a lorry cannot.
 
 ### Unrecognised courier statuses change nothing
@@ -1198,9 +1198,9 @@ worker from a slow one.
 
 Every money increment carries its own predicate:
 
-| Write | Predicate |
-| --- | --- |
-| `Order.refundedPaise` | `refundedPaise <= paidPaise - amount` |
+| Write                           | Predicate                               |
+| ------------------------------- | --------------------------------------- |
+| `Order.refundedPaise`           | `refundedPaise <= paidPaise - amount`   |
 | `PaymentTransfer.reversedPaise` | `reversedPaise <= amountPaise - amount` |
 
 Read-then-write cannot work here: between the read and the write, another worker refunds. Five
@@ -1264,9 +1264,9 @@ provider call, using the same reserve/confirm/release shape `StockReservation` a
 `CouponRedemption` already use. Nothing new was invented, because the problem is not new: it is two
 shoppers racing for the last sofa, with money instead of stock.
 
-**Why a check cannot work.** A check answers *"is there room right now"*. By the time the provider
+**Why a check cannot work.** A check answers _"is there room right now"_. By the time the provider
 replies - seconds later, over a network - another worker may have taken that room. A reservation
-answers *"the room is mine"*, and holds it for the duration of the call. That is the entire
+answers _"the room is mine"_, and holds it for the duration of the call. That is the entire
 difference between two concurrent refunds both seeing the same money as available and only one
 getting it.
 
@@ -1278,12 +1278,12 @@ five. The provider''s own check remains only as defence in depth.
 
 **Sequence.** Reserve (predicated, all-or-nothing, committed) -> provider call -> then:
 
-| Outcome | Action |
-| --- | --- |
-| success | confirm: `refundReservedPaise -= amount`, `refundedPaise += amount` |
-| TERMINAL | release - the provider read it and said no |
-| RETRYABLE | release - it demonstrably never landed |
-| **UNKNOWN** | **HOLD** |
+| Outcome     | Action                                                              |
+| ----------- | ------------------------------------------------------------------- |
+| success     | confirm: `refundReservedPaise -= amount`, `refundedPaise += amount` |
+| TERMINAL    | release - the provider read it and said no                          |
+| RETRYABLE   | release - it demonstrably never landed                              |
+| **UNKNOWN** | **HOLD**                                                            |
 
 **Why UNKNOWN holds.** Releasing capacity for a refund that may have succeeded lets a second refund
 through; if the first one did land, the customer is paid twice. Holding costs nothing but a
@@ -1292,7 +1292,7 @@ asked the provider what actually happened, may convert a hold into confirmed or 
 no admin button, no retry.
 
 The ceiling is reservation-aware everywhere - `refundCalculator.maxRefundablePaise` subtracts
-reserved capacity, so a refund that could never execute cannot even be *requested*.
+reserved capacity, so a refund that could never execute cannot even be _requested_.
 
 Ledger additions: `refundedPaise + refundReservedPaise <= paidPaise`;
 `reversedPaise + reversalReservedPaise <= amountPaise` per transfer; and a non-zero reservation must
@@ -1310,7 +1310,7 @@ nobody will ever release.
 **may only shrink**: adding an entry fails the test, and `DEBT_CEILING` in `api.test.ts` is the
 ratchet.
 
-The old check asserted only that the 119 documented paths *exist*. It said nothing about the 176
+The old check asserted only that the 119 documented paths _exist_. It said nothing about the 176
 mounted routes that were never documented, which is exactly how they accumulated unnoticed.
 
 The route list is read from the **live Express router stack**, not from the route files, so a route
@@ -1322,7 +1322,7 @@ itself; the backlog is burned down in Prompt 15/16.
 ### The UNVERIFIED quarantine is now enforced by eslint
 
 `no-restricted-imports` forbids importing `*.UNVERIFIED.*` anywhere except
-`drivers/shipping/index.ts`, the factory. The env gate stopped production *booting* on the
+`drivers/shipping/index.ts`, the factory. The env gate stopped production _booting_ on the
 unverified Shiprocket client; nothing stopped a developer importing the class directly.
 
 ### `stockQty` has exactly one writer, enforced
@@ -1361,11 +1361,11 @@ the admin path every test run.
 
 ### What the flag does
 
-| Surface | Behaviour |
-| --- | --- |
-| `GET/POST /api/v1/me/orders/{orderNumber}/returns`, `/returnable` | **404** while the flag is off |
-| `/api/v1/me/orders/{orderNumber}/shipments` | unaffected � tracking is not a return |
-| All `/api/v1/admin/returns/*` | unaffected, always enabled |
+| Surface                                                           | Behaviour                             |
+| ----------------------------------------------------------------- | ------------------------------------- |
+| `GET/POST /api/v1/me/orders/{orderNumber}/returns`, `/returnable` | **404** while the flag is off         |
+| `/api/v1/me/orders/{orderNumber}/shipments`                       | unaffected � tracking is not a return |
+| All `/api/v1/admin/returns/*`                                     | unaffected, always enabled            |
 
 **404 and not 403, deliberately.** A 403 says "this exists and you may not have it", which is untrue
 and invites support tickets. The feature does not exist for customers yet.
@@ -1399,16 +1399,16 @@ This rule exists because it has already failed twice in this codebase:
 
 ### What it requires
 
-| Assertion | Must also assert |
-| --- | --- |
-| Byte or buffer comparison | minimum size, and the expected leading marker (e.g. `%PDF-`) |
-| Checksum equality | the checksum is not the hash of empty input |
-| "set A equals set B" | A is non-empty |
-| "no drift after a re-run" | the counted collection has rows |
-| "no failing checks" | checks actually ran, and the expected ones by name |
-| A reconciled figure matches | the figure is non-zero |
+| Assertion                   | Must also assert                                             |
+| --------------------------- | ------------------------------------------------------------ |
+| Byte or buffer comparison   | minimum size, and the expected leading marker (e.g. `%PDF-`) |
+| Checksum equality           | the checksum is not the hash of empty input                  |
+| "set A equals set B"        | A is non-empty                                               |
+| "no drift after a re-run"   | the counted collection has rows                              |
+| "no failing checks"         | checks actually ran, and the expected ones by name           |
+| A reconciled figure matches | the figure is non-zero                                       |
 
-Asserting a *specific* emptiness is not a tautology and needs nothing extra: a cleared cart is
+Asserting a _specific_ emptiness is not a tautology and needs nothing extra: a cleared cart is
 genuinely empty, a leaf category genuinely has no children, and a refund with nothing to reverse
 genuinely produces no reversals. The rule targets assertions where emptiness is an accident rather
 than the point.
@@ -1460,10 +1460,10 @@ tokens.
 
 Unknown tokens behave differently by environment, on purpose:
 
-| Environment | Behaviour | Why |
-| --- | --- | --- |
-| test / dev | **throws** `NOTIFICATION_UNKNOWN_TOKEN` | a typo is a defect and must stop the build |
-| production | renders `''` | a typo must not take down order confirmation emails |
+| Environment | Behaviour                               | Why                                                 |
+| ----------- | --------------------------------------- | --------------------------------------------------- |
+| test / dev  | **throws** `NOTIFICATION_UNKNOWN_TOKEN` | a typo is a defect and must stop the build          |
+| production  | renders `''`                            | a typo must not take down order confirmation emails |
 
 The dispatch catch-all re-throws that one error outside production, otherwise a template defect
 would be swallowed into a log line and the "fails loudly" rule would be theatre. A test renders
@@ -1504,14 +1504,14 @@ malicious product name through `INVENTORY_MOVEMENT` and asserts it comes out ine
 A report nobody checks is a number nobody should trust, so each total is matched against a value
 computed from rows the report did not read:
 
-| Report | Reconciled against |
-| --- | --- |
-| `SALES_SUMMARY` | the sum of the order snapshots |
-| `GST_HSN_SUMMARY` | per-item tax, and separately against `SALES_SUMMARY`'s order-level tax |
-| `SPLIT_PAYOUT` | transfers minus **reversal rows** from the ledger |
-| `REFUND_SUMMARY` | processed refund rows, and `Order.refundedPaise` |
-| `TOP_PRODUCTS` | the sum of `lineTotalPaise` |
-| `INVENTORY_MOVEMENT` | inward minus outward from `InventoryLedger` |
+| Report               | Reconciled against                                                     |
+| -------------------- | ---------------------------------------------------------------------- |
+| `SALES_SUMMARY`      | the sum of the order snapshots                                         |
+| `GST_HSN_SUMMARY`    | per-item tax, and separately against `SALES_SUMMARY`'s order-level tax |
+| `SPLIT_PAYOUT`       | transfers minus **reversal rows** from the ledger                      |
+| `REFUND_SUMMARY`     | processed refund rows, and `Order.refundedPaise`                       |
+| `TOP_PRODUCTS`       | the sum of `lineTotalPaise`                                            |
+| `INVENTORY_MOVEMENT` | inward minus outward from `InventoryLedger`                            |
 
 `SPLIT_PAYOUT` emits `reversedFromRows` **and** `reversedFromCounter` side by side. They are two
 independent records of one fact, and a report built on the counter alone could never notice the
@@ -1542,13 +1542,13 @@ than aspirational. A `BlockType` with no registry entry fails a test that iterat
 ### Save-time schema vs publish gate
 
 **This is the same concept as the product publish gate in section "Publish gate" above, applied to
-pages.** A thing may be stored half-finished; it may not be *shown to customers* half-finished.
+pages.** A thing may be stored half-finished; it may not be _shown to customers_ half-finished.
 
-| | Products (Prompt 5) | Pages (Prompt 10A) |
-| --- | --- | --- |
-| Save-time schema | product create/update schema — a `DRAFT` may lack media, price, category | `blockRegistry[type].configSchema` — a hero slider may have zero slides |
-| Publish gate | `POST /admin/catalog/products/:id/publish` → 422 `PRODUCT_NOT_PUBLISHABLE` | `POST /admin/cms/pages/:id/publish` → 422 `PAGE_NOT_PUBLISHABLE` |
-| Behaviour | returns **every** blocker at once | returns **every** blocker at once |
+|                  | Products (Prompt 5)                                                        | Pages (Prompt 10A)                                                      |
+| ---------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Save-time schema | product create/update schema — a `DRAFT` may lack media, price, category   | `blockRegistry[type].configSchema` — a hero slider may have zero slides |
+| Publish gate     | `POST /admin/catalog/products/:id/publish` → 422 `PRODUCT_NOT_PUBLISHABLE` | `POST /admin/cms/pages/:id/publish` → 422 `PAGE_NOT_PUBLISHABLE`        |
+| Behaviour        | returns **every** blocker at once                                          | returns **every** blocker at once                                       |
 
 The save-time schema has to be tolerant or the builder is unusable: an admin drags a hero slider
 onto the canvas and it has no slides yet. `publishSchema` is the stricter one the gate applies, and
@@ -1600,7 +1600,6 @@ Sanitising happens at **write** time and the result is stored; the raw input is 
 that would put it on the hot path of every render, and would mean the stored bytes are not the
 bytes we vouched for.
 
-
 ## 27. Pricing loads in O(1) queries (Prompt B1)
 
 `pricingContext.loader` used to do three lookups PER LINE inside its build loop: two `Category`
@@ -1612,15 +1611,15 @@ network round trip.
 All three are now batched across every line before the loop runs. **A quote costs 18 queries
 whether it has 1 line or 40.**
 
-| Scenario | Before | After |
-| --- | --- | --- |
-| `quoteCart`, 1 line | 20 | 20 |
-| `quoteCart`, 10 lines (a real cart) | 45 | **18** |
-| `quoteCart`, 25 lines | 90 | **18** |
-| `quoteCart`, 40 lines | 135 | **18** |
-| Home page, 13 blocks / 28 products | 125 | **41** |
-| Product listing, 24 products | 156 | **87** |
-| PDP | 106 | **100** |
+| Scenario                            | Before | After   |
+| ----------------------------------- | ------ | ------- |
+| `quoteCart`, 1 line                 | 20     | 20      |
+| `quoteCart`, 10 lines (a real cart) | 45     | **18**  |
+| `quoteCart`, 25 lines               | 90     | **18**  |
+| `quoteCart`, 40 lines               | 135    | **18**  |
+| Home page, 13 blocks / 28 products  | 125    | **41**  |
+| Product listing, 24 products        | 156    | **87**  |
+| PDP                                 | 106    | **100** |
 
 Category ancestors still resolve through the materialised `path` prefix exactly as before - the
 expansion is simply computed once for every distinct category on the page and handed out from a
@@ -1731,17 +1730,17 @@ deterministic and reviewable, durations depend on whichever machine ran the test
 The table lives in `backend/src/perf/queryBudgets.ts` and is enforced by
 `backend/tests/query-budgets.test.ts`. Numbers are measured cold, with page caches dropped.
 
-| Path | Before B2 | Now | Ceiling | Scale-invariant |
-| --- | --- | --- | --- | --- |
-| PDP `GET /catalog/products/:slug` | 100 | 79 | 88 | n/a |
-| Listing `GET /catalog/products` | 87 | 46 | 52 | yes - 6, 24, 48 products |
-| Home `renderHome` | 41 | 41 | 46 | yes - 13 and 18 blocks |
-| `quoteCart` | 18 | 18 | 20 | yes - 1 and 40 lines |
-| Cart read `GET /cart` | 50 / 77 | 36 / 36 | 42 | yes - 1 and 10 lines |
-| Checkout init `POST /checkout/init` | - | 80 | 90 | yes - 1 and 5 lines |
-| Search `GET /search` | 91 | 52 | 58 | yes |
-| Category landing | 3 | 3 | 6 | n/a |
-| Admin order detail | - | 42 | 48 | n/a |
+| Path                                | Before B2 | Now     | Ceiling | Scale-invariant          |
+| ----------------------------------- | --------- | ------- | ------- | ------------------------ |
+| PDP `GET /catalog/products/:slug`   | 100       | 79      | 88      | n/a                      |
+| Listing `GET /catalog/products`     | 87        | 46      | 52      | yes - 6, 24, 48 products |
+| Home `renderHome`                   | 41        | 41      | 46      | yes - 13 and 18 blocks   |
+| `quoteCart`                         | 18        | 18      | 20      | yes - 1 and 40 lines     |
+| Cart read `GET /cart`               | 50 / 77   | 36 / 36 | 42      | yes - 1 and 10 lines     |
+| Checkout init `POST /checkout/init` | -         | 80      | 90      | yes - 1 and 5 lines      |
+| Search `GET /search`                | 91        | 52      | 58      | yes                      |
+| Category landing                    | 3         | 3       | 6       | n/a                      |
+| Admin order detail                  | -         | 42      | 48      | n/a                      |
 
 **Scale invariance is asserted as equality, not as a ceiling.** A ceiling cannot tell a batched
 query from an N+1 whose list happens to be short in the seed data. The test compares the per-table
@@ -1853,12 +1852,12 @@ real. Moving over turned four green tests red, and the first two diagnoses of wh
 `backend/tests/helpers/concurrency.ts` runs N operations at once and puts every outcome in exactly
 one bucket, decided by error CODE and never by message text:
 
-| Bucket | Meaning |
-| --- | --- |
-| OK | it succeeded |
-| REFUSED | the guarantee working - limit reached, capacity exhausted. The ONLY bucket that may be counted as "the rule held" |
+| Bucket    | Meaning                                                                                                                         |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| OK        | it succeeded                                                                                                                    |
+| REFUSED   | the guarantee working - limit reached, capacity exhausted. The ONLY bucket that may be counted as "the rule held"               |
 | CONTENDED | a compare-and-set or optimistic-lock miss the application surfaced instead of resolving. The caller did nothing wrong. A defect |
-| INFRA | pool timeout, connect error, deadlock. The operation never reached the guarantee, so it is not a result of anything |
+| INFRA     | pool timeout, connect error, deadlock. The operation never reached the guarantee, so it is not a result of anything             |
 
 An unclassifiable rejection fails the test loudly. `expectNoInfrastructureFailures` is asserted
 before any judgement, because a count that includes INFRA measures the harness, not the code.
@@ -1897,18 +1896,18 @@ permanently if the process died between the two statements. Compensation was del
 
 Recorded so the list cannot quietly shrink. "Measured" means a genuinely concurrent test exists.
 
-| # | Guarantee | Measured | Status | Relies on | Explicit? |
-| --- | --- | --- | --- | --- | --- |
-| 1 | Coupon two-phase redemption | 10 OK / 2 REFUSED / 0 / 0; unlimited 12 / 0 / 0 / 0 | HOLDS | predicated UPDATE with a field reference, in one transaction with the redemption row | explicit |
-| 2 | Stock adjust and its ledger | 10 OK / 0 / 0 / 0 | HOLDS | `SELECT ... FOR UPDATE` + one transaction | explicit |
-| 3 | Refund over-refund guard (H2) | 2 OK / 3 REFUSED / 0 / 0 | HOLDS | `UPDATE ... WHERE paid >= refunded + reserved + amount` | explicit |
-| 4 | Refund capacity reserved, not checked (H7) | 2 OK / 3 REFUSED / 0 / 0 | HOLDS | the same predicate, claimed before the provider call | explicit |
-| 5 | Refund execution lock (H1) | covered by the H2/H7 runs | HOLDS | null-lock predicate on the refund row - still in the database | explicit |
-| 6 | Gapless order numbering | 10 OK / 0 / 0 / 0, distinct and gapless | HOLDS | read-then-CAS that RETRIES (250 attempts, jittered) rather than throwing | explicit, but retry-budget dependent |
-| 7 | Gapless document numbering | 10 OK / 0 / 0 / 0, distinct and gapless, prefix unchanged | HOLDS | as above | explicit, but retry-budget dependent |
-| 8 | One ACTIVE cart per owner | 10 OK / 0 / 0 / 0, one row, one id | HOLDS | insert arbitrated by the unique index on `activeOwnerKey`, with a terminal read | explicit |
-| 9a | Optimistic locking (`updateVersioned`) | 1 accepted / 4 STALE_RESOURCE | HOLDS | `updateMany` predicated on `version` | explicit |
-| 9b | `Idempotency-Key` replay | 1 created / 4 told in-flight, one product | HOLDS | unique index on `(scope, key)` claimed before the handler runs | explicit |
+| #   | Guarantee                                  | Measured                                                  | Status | Relies on                                                                            | Explicit?                            |
+| --- | ------------------------------------------ | --------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------ | ------------------------------------ |
+| 1   | Coupon two-phase redemption                | 10 OK / 2 REFUSED / 0 / 0; unlimited 12 / 0 / 0 / 0       | HOLDS  | predicated UPDATE with a field reference, in one transaction with the redemption row | explicit                             |
+| 2   | Stock adjust and its ledger                | 10 OK / 0 / 0 / 0                                         | HOLDS  | `SELECT ... FOR UPDATE` + one transaction                                            | explicit                             |
+| 3   | Refund over-refund guard (H2)              | 2 OK / 3 REFUSED / 0 / 0                                  | HOLDS  | `UPDATE ... WHERE paid >= refunded + reserved + amount`                              | explicit                             |
+| 4   | Refund capacity reserved, not checked (H7) | 2 OK / 3 REFUSED / 0 / 0                                  | HOLDS  | the same predicate, claimed before the provider call                                 | explicit                             |
+| 5   | Refund execution lock (H1)                 | covered by the H2/H7 runs                                 | HOLDS  | null-lock predicate on the refund row - still in the database                        | explicit                             |
+| 6   | Gapless order numbering                    | 10 OK / 0 / 0 / 0, distinct and gapless                   | HOLDS  | read-then-CAS that RETRIES (250 attempts, jittered) rather than throwing             | explicit, but retry-budget dependent |
+| 7   | Gapless document numbering                 | 10 OK / 0 / 0 / 0, distinct and gapless, prefix unchanged | HOLDS  | as above                                                                             | explicit, but retry-budget dependent |
+| 8   | One ACTIVE cart per owner                  | 10 OK / 0 / 0 / 0, one row, one id                        | HOLDS  | insert arbitrated by the unique index on `activeOwnerKey`, with a terminal read      | explicit                             |
+| 9a  | Optimistic locking (`updateVersioned`)     | 1 accepted / 4 STALE_RESOURCE                             | HOLDS  | `updateMany` predicated on `version`                                                 | explicit                             |
+| 9b  | `Idempotency-Key` replay                   | 1 created / 4 told in-flight, one product                 | HOLDS  | unique index on `(scope, key)` claimed before the handler runs                       | explicit                             |
 
 Guarantees 6 and 7 are the two that hold by retrying rather than by locking. They measured clean at
 ten-way concurrency, and their miss path retries instead of throwing, so contention is never
@@ -2004,7 +2003,7 @@ edited in place - `clearwood_prod` has never been deployed and the local databas
 so one migration that is right from the start beats a correction migration replayed forever.
 
 Measured, not assumed: `prisma migrate diff --from-schema-datasource --to-schema-datamodel` against
-the rebuilt database returns *"This is an empty migration"*. Prisma does not see column collation at
+the rebuilt database returns _"This is an empty migration"_. Prisma does not see column collation at
 all, so it will not propose reverting it and `migrate dev` remains usable. The risk it leaves is
 narrower and real: a NEW column added to one of these tables by `migrate dev` will be generated
 without `COLLATE`, silently. `tests/collation.test.ts` is the control - it asserts every registered
@@ -2027,11 +2026,11 @@ believes are UTC - the same class of fault as §35, but arriving from the other 
 
 ## 40. Three database targets, and which is used where (Prompt 17A / H1)
 
-| Who | Target | Round trip | Used for |
-| --- | --- | --- | --- |
-| A laptop running dev or tests | local Docker MySQL 8.0.46 on `127.0.0.1:3306` | 0.41 ms | everything day to day |
-| The application in production | MySQL on the VPS, reached as `127.0.0.1:3306` FROM the VPS | sub-millisecond | serving requests |
-| A laptop doing admin work | the VPS through an SSH tunnel on `127.0.0.1:3307` | 67 ms | migrate deploy, seeding, inspection |
+| Who                           | Target                                                     | Round trip      | Used for                            |
+| ----------------------------- | ---------------------------------------------------------- | --------------- | ----------------------------------- |
+| A laptop running dev or tests | local Docker MySQL 8.0.46 on `127.0.0.1:3306`              | 0.41 ms         | everything day to day               |
+| The application in production | MySQL on the VPS, reached as `127.0.0.1:3306` FROM the VPS | sub-millisecond | serving requests                    |
+| A laptop doing admin work     | the VPS through an SSH tunnel on `127.0.0.1:3307`          | 67 ms           | migrate deploy, seeding, inspection |
 
 **The application must NEVER run over the tunnel.** A product page issues 79 queries (§31). At
 67 ms each that is a five-second page before any work is done. The tunnel is for schema and data
@@ -2703,7 +2702,7 @@ five catalog migrations took 32 s, a structural seed 56-89 s.
   images are attached, for every item before anything is written (attach commits item by item),
   and refused with 422 `IMAGE_TOO_SMALL` (`details: { mediaId, width, height, minDimension }`).
   Uploads are not affected: icons, swatches and logos are legitimately small. `GET
-  /admin/media/config` publishes it as `minProductImageDimension`. Galleries written before the
+/admin/media/config` publishes it as `minProductImageDimension`. Galleries written before the
   rule, including the seeded demo images (1200 x 900), are left as they are; tests that attach
   images upload their own (`tests/helpers/galleryImages.ts`).
 

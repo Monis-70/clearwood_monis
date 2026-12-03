@@ -25,13 +25,52 @@ export const DEFAULT_IFRAME_HOSTS = [
 ] as const;
 
 const ALLOWED_TAGS = [
-  'p', 'br', 'hr', 'div', 'span', 'section', 'article',
-  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-  'strong', 'b', 'em', 'i', 'u', 's', 'sub', 'sup', 'mark', 'small',
-  'ul', 'ol', 'li', 'dl', 'dt', 'dd',
-  'blockquote', 'pre', 'code',
-  'a', 'img', 'figure', 'figcaption',
-  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col',
+  'p',
+  'br',
+  'hr',
+  'div',
+  'span',
+  'section',
+  'article',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'strong',
+  'b',
+  'em',
+  'i',
+  'u',
+  's',
+  'sub',
+  'sup',
+  'mark',
+  'small',
+  'ul',
+  'ol',
+  'li',
+  'dl',
+  'dt',
+  'dd',
+  'blockquote',
+  'pre',
+  'code',
+  'a',
+  'img',
+  'figure',
+  'figcaption',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'th',
+  'td',
+  'caption',
+  'colgroup',
+  'col',
   'iframe',
 ];
 
@@ -115,7 +154,8 @@ export function sanitizeRichHtml(html: string, options: SanitizeOptions = {}): s
 export function toPlainText(html: string, maxLength = 5_000): string {
   // Block boundaries become spaces first: otherwise "<h2>Delivery</h2><p>Ships" indexes as
   // "DeliveryShips" and neither the excerpt nor the search document finds either word.
-  const spaced = (html ?? '').replace(/<\/(p|div|h[1-6]|li|tr|td|th|section|article|blockquote|pre)>/gi, ' $& ')
+  const spaced = (html ?? '')
+    .replace(/<\/(p|div|h[1-6]|li|tr|td|th|section|article|blockquote|pre)>/gi, ' $& ')
     .replace(/<br\s*\/?>/gi, ' ');
 
   const stripped = sanitizeHtml(spaced, { allowedTags: [], allowedAttributes: {} });

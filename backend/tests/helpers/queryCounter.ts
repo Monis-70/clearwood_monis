@@ -22,15 +22,18 @@ let registered = false;
 function ensureListener(): void {
   if (registered) return;
 
-  prismaEvents.$on('query' as never, ((event: { query: string }) => {
-    if (!sink) return;
+  prismaEvents.$on(
+    'query' as never,
+    ((event: { query: string }) => {
+      if (!sink) return;
 
-    const sql = event.query.trim();
-    // Transaction brackets and connection probes are not work the operation caused.
-    if (/^(BEGIN|COMMIT|ROLLBACK|PRAGMA|SELECT 1\b)/i.test(sql)) return;
+      const sql = event.query.trim();
+      // Transaction brackets and connection probes are not work the operation caused.
+      if (/^(BEGIN|COMMIT|ROLLBACK|PRAGMA|SELECT 1\b)/i.test(sql)) return;
 
-    sink.push(sql);
-  }) as never);
+      sink.push(sql);
+    }) as never,
+  );
 
   registered = true;
 }

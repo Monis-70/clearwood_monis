@@ -224,8 +224,12 @@ describe('case-sensitive columns', () => {
       expiresAt: new Date('2027-01-01T00:00:00.000Z'),
     };
 
-    await prisma.idempotencyKey.create({ data: { ...base, key: `k1-${stem}`, requestHash: lower } });
-    await prisma.idempotencyKey.create({ data: { ...base, key: `k2-${stem}`, requestHash: upper } });
+    await prisma.idempotencyKey.create({
+      data: { ...base, key: `k1-${stem}`, requestHash: lower },
+    });
+    await prisma.idempotencyKey.create({
+      data: { ...base, key: `k2-${stem}`, requestHash: upper },
+    });
 
     const matched = await prisma.idempotencyKey.findMany({ where: { requestHash: lower } });
 

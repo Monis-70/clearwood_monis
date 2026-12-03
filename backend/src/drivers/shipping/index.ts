@@ -75,7 +75,11 @@ export function createShipping(env: Env): ShippingProviderDriverContract {
     case 'shiprocket':
       // Loud on purpose. This integration has never spoken to Shiprocket.
       logger.warn(
-        { driver: 'shiprocket', base: env.SHIPROCKET_BASE_URL, verified: env.SHIPPING_PROVIDER_VERIFIED },
+        {
+          driver: 'shiprocket',
+          base: env.SHIPROCKET_BASE_URL,
+          verified: env.SHIPPING_PROVIDER_VERIFIED,
+        },
         'UNVERIFIED SHIPPING PROVIDER SELECTED — the Shiprocket endpoint paths have never been validated against a live account. Validate them before taking real orders.',
       );
       return new ShiprocketShippingDriver();

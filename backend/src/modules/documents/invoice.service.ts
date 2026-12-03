@@ -112,7 +112,20 @@ export const invoiceService = {
     if (existing) return existing;
 
     // An invoice is a demand for money that has been agreed; a draft has agreed nothing.
-    if (!['CONFIRMED', 'PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED', 'RETURN_REQUESTED', 'RETURNED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(order.status)) {
+    if (
+      ![
+        'CONFIRMED',
+        'PROCESSING',
+        'READY_TO_SHIP',
+        'SHIPPED',
+        'OUT_FOR_DELIVERY',
+        'DELIVERED',
+        'RETURN_REQUESTED',
+        'RETURNED',
+        'PARTIALLY_REFUNDED',
+        'REFUNDED',
+      ].includes(order.status)
+    ) {
       throw new AppError(
         422,
         'INVOICE_NOT_ISSUABLE',
@@ -140,13 +153,12 @@ export const invoiceService = {
       taxPaise: data.cgstPaise + data.sgstPaise + data.igstPaise,
     });
 
-    logger.info({ orderNumber, documentNumber, bytes: rendered.bytes.length }, 'tax invoice issued');
-
-    await notificationService.dispatch(
-      'INVOICE_ISSUED',
-      { orderId: order.id },
-      { documentNumber },
+    logger.info(
+      { orderNumber, documentNumber, bytes: rendered.bytes.length },
+      'tax invoice issued',
     );
+
+    await notificationService.dispatch('INVOICE_ISSUED', { orderId: order.id }, { documentNumber });
 
     return document;
   },
@@ -237,7 +249,9 @@ export const invoiceService = {
     const isInterState = order.igstPaise > 0;
 
     const lines: InvoiceLine[] = order.items.map((item) => ({
-      description: item.variantName ? `${item.productName} (${item.variantName})` : item.productName,
+      description: item.variantName
+        ? `${item.productName} (${item.variantName})`
+        : item.productName,
       hsnCode: item.hsnCode,
       qty: item.qty,
       unitPricePaise: item.unitPricePaise,
@@ -281,7 +295,11 @@ export const invoiceService = {
   async buildCreditNoteData(
     order: OrderWithDetail,
     documentNumber: string,
-    refund: { refundNumber: string; amountPaise: number; items: { orderItemId: string; qty: number; amountPaise: number; taxPaise: number }[] },
+    refund: {
+      refundNumber: string;
+      amountPaise: number;
+      items: { orderItemId: string; qty: number; amountPaise: number; taxPaise: number }[];
+    },
     againstDocumentNumber: string | null,
   ): Promise<InvoiceDocumentData> {
     const seller = await sellerParty();
@@ -366,7 +384,9 @@ export const invoiceService = {
    * one we issued, which is a serious enough condition to refuse the download rather than serve a
    * file whose figures nobody can vouch for.
    */
-  async download(documentNumber: string): Promise<{ bytes: Buffer; mimeType: string; documentNumber: string }> {
+  async download(
+    documentNumber: string,
+  ): Promise<{ bytes: Buffer; mimeType: string; documentNumber: string }> {
     const document = await documentRepository.findByNumber(documentNumber);
     if (!document) throw AppError.notFound('Document not found');
 

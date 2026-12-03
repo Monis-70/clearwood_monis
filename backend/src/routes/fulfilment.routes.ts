@@ -274,7 +274,10 @@ registry.registerPath({
   },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(shipmentSchema), 'Shipment cancelled or cancellation requested'),
+    200: jsonContent(
+      successBodySchema(shipmentSchema),
+      'Shipment cancelled or cancellation requested',
+    ),
   },
 });
 
@@ -543,7 +546,9 @@ registry.registerPath({
   security: [{ customerBearer: [] }],
   request: {
     ...orderNumberParam,
-    body: { content: { 'application/json': { schema: returnCreateSchema.omit({ orderNumber: true }) } } },
+    body: {
+      content: { 'application/json': { schema: returnCreateSchema.omit({ orderNumber: true }) } },
+    },
   },
   responses: {
     ...commonErrorResponses,

@@ -205,7 +205,14 @@ export const trackingService = {
       providerStatusCode: string | null;
       courierName?: string | null;
       estimatedDeliveryAt?: string | null;
-      scans: { occurredAt: string; description: string; location: string | null; providerStatus: string | null; providerStatusCode: string | null; dedupeKey: string }[];
+      scans: {
+        occurredAt: string;
+        description: string;
+        location: string | null;
+        providerStatus: string | null;
+        providerStatusCode: string | null;
+        dedupeKey: string;
+      }[];
     },
     source: 'PROVIDER_WEBHOOK' | 'PROVIDER_POLL',
   ): Promise<{ changed: boolean; message?: string }> {
@@ -333,11 +340,7 @@ export const trackingService = {
     const shipment = await shipmentService.getByNumber(shipmentNumber);
 
     if (!shipment.awbNumber && !shipment.providerShipmentId) {
-      throw new AppError(
-        422,
-        'SHIPMENT_NOT_TRACKABLE',
-        'This shipment has no AWB to track yet',
-      );
+      throw new AppError(422, 'SHIPMENT_NOT_TRACKABLE', 'This shipment has no AWB to track yet');
     }
 
     const { row, driver } = await providerGateway.resolve(shipment.providerCode);
@@ -370,7 +373,10 @@ export const trackingService = {
   },
 
   /** The sweep: refreshes in-flight shipments that have not been heard from recently. */
-  async syncStale(olderThanMinutes = 60, limit = 50): Promise<{ checked: number; updated: number }> {
+  async syncStale(
+    olderThanMinutes = 60,
+    limit = 50,
+  ): Promise<{ checked: number; updated: number }> {
     const before = new Date(Date.now() - olderThanMinutes * 60_000);
     const stale = await shipmentRepository.findStale(before, limit);
 

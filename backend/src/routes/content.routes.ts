@@ -72,7 +72,12 @@ registry.registerPath({
 });
 
 for (const entry of [
-  { method: 'get' as const, path: '/cms/testimonials', summary: 'Admin: list testimonials', list: true },
+  {
+    method: 'get' as const,
+    path: '/cms/testimonials',
+    summary: 'Admin: list testimonials',
+    list: true,
+  },
   {
     method: 'post' as const,
     path: '/cms/testimonials',
@@ -88,15 +93,28 @@ for (const entry of [
     body: storeCreateSchema,
     created: true,
   },
-  { method: 'get' as const, path: '/navigation', summary: 'Admin: list navigation menus', list: true },
-  { method: 'get' as const, path: '/content/settings', summary: 'Admin: read the content settings' },
+  {
+    method: 'get' as const,
+    path: '/navigation',
+    summary: 'Admin: list navigation menus',
+    list: true,
+  },
+  {
+    method: 'get' as const,
+    path: '/content/settings',
+    summary: 'Admin: read the content settings',
+  },
   {
     method: 'put' as const,
     path: '/content/settings',
     summary: 'Admin: write the content settings',
     body: contentSettingsSchema,
   },
-  { method: 'post' as const, path: '/seo/sitemap/rebuild', summary: 'Admin: rebuild the sitemap cache' },
+  {
+    method: 'post' as const,
+    path: '/seo/sitemap/rebuild',
+    summary: 'Admin: rebuild the sitemap cache',
+  },
 ]) {
   registry.registerPath({
     method: entry.method,
@@ -104,7 +122,9 @@ for (const entry of [
     tags: ['Admin CMS'],
     summary: entry.summary,
     security: [{ adminBearer: [] }],
-    request: { ...('body' in entry && entry.body ? { body: jsonContent(entry.body, 'Payload') } : {}) },
+    request: {
+      ...('body' in entry && entry.body ? { body: jsonContent(entry.body, 'Payload') } : {}),
+    },
     responses: {
       ...commonErrorResponses,
       ...('created' in entry && entry.created
@@ -123,8 +143,17 @@ for (const entry of [
     summary: 'Admin: update a testimonial',
     body: testimonialUpdateSchema,
   },
-  { method: 'delete' as const, path: '/cms/testimonials/{id}', summary: 'Admin: delete a testimonial' },
-  { method: 'patch' as const, path: '/cms/stores/{id}', summary: 'Admin: update a store', body: storeUpdateSchema },
+  {
+    method: 'delete' as const,
+    path: '/cms/testimonials/{id}',
+    summary: 'Admin: delete a testimonial',
+  },
+  {
+    method: 'patch' as const,
+    path: '/cms/stores/{id}',
+    summary: 'Admin: update a store',
+    body: storeUpdateSchema,
+  },
   { method: 'delete' as const, path: '/cms/stores/{id}', summary: 'Admin: delete a store' },
   {
     method: 'patch' as const,
@@ -132,7 +161,11 @@ for (const entry of [
     summary: 'Admin: update a navigation item',
     body: navigationItemUpdateSchema,
   },
-  { method: 'delete' as const, path: '/navigation/items/{id}', summary: 'Admin: delete a navigation item' },
+  {
+    method: 'delete' as const,
+    path: '/navigation/items/{id}',
+    summary: 'Admin: delete a navigation item',
+  },
 ]) {
   registry.registerPath({
     method: entry.method,
@@ -251,7 +284,10 @@ registry.registerPath({
 
 /* --------------------------------------------------------------- routes */
 
-publicContentRouter.get('/content/testimonials', asyncHandler(publicContentController.testimonials));
+publicContentRouter.get(
+  '/content/testimonials',
+  asyncHandler(publicContentController.testimonials),
+);
 publicContentRouter.get('/content/stores', asyncHandler(publicContentController.stores));
 
 adminContentRouter.get(

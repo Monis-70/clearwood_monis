@@ -786,7 +786,10 @@ describe('idempotency', () => {
      * unobservable - one writer at a time meant these could not interleave.
      */
     const result = await runConcurrently(5, () =>
-      as(catalogManager).post('/api/v1/admin/catalog/products').set('Idempotency-Key', key).send(body),
+      as(catalogManager)
+        .post('/api/v1/admin/catalog/products')
+        .set('Idempotency-Key', key)
+        .send(body),
     );
 
     expectNoInfrastructureFailures(result);

@@ -359,7 +359,8 @@ export const seoService = {
     if (!resolved) return { found: false };
 
     const description =
-      resolved.description ?? (typeof fallbackDescription === 'string' ? fallbackDescription : null);
+      resolved.description ??
+      (typeof fallbackDescription === 'string' ? fallbackDescription : null);
 
     return {
       found: true,
@@ -374,7 +375,8 @@ export const seoService = {
         description,
         url: resolved.canonical,
         type: entityType === 'PRODUCT' ? 'product' : 'website',
-        mediaId: resolved.ogMediaId ?? (typeof ogMediaId === 'string' && ogMediaId ? ogMediaId : null),
+        mediaId:
+          resolved.ogMediaId ?? (typeof ogMediaId === 'string' && ogMediaId ? ogMediaId : null),
       },
       twitter: { card: 'summary_large_image', title: applyTemplate(resolved.title), description },
       jsonLd: {

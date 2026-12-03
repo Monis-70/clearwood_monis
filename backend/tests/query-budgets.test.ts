@@ -135,7 +135,9 @@ function expectWithin(name: QueryBudgetName, queries: number): void {
   const budget = QUERY_BUDGETS[name];
 
   // Printed so a provider change can be compared against the recorded figures, not guessed at.
-  console.log(`[budget] ${name} ${queries} (recorded ${budget.measured}, ceiling ${budget.ceiling})`);
+  console.log(
+    `[budget] ${name} ${queries} (recorded ${budget.measured}, ceiling ${budget.ceiling})`,
+  );
 
   expect(
     queries,

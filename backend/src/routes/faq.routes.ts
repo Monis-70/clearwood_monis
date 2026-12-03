@@ -106,7 +106,10 @@ registry.registerPath({
 
 for (const entry of [
   { path: `${API_PREFIX}/content/faqs/{id}/helpful`, summary: 'Was this FAQ helpful?' },
-  { path: `${API_PREFIX}/content/help/articles/{id}/helpful`, summary: 'Was this article helpful?' },
+  {
+    path: `${API_PREFIX}/content/help/articles/{id}/helpful`,
+    summary: 'Was this article helpful?',
+  },
 ]) {
   registry.registerPath({
     method: 'post',
@@ -165,7 +168,12 @@ for (const entry of [
     body: faqCategoryCreateSchema,
   },
   { method: 'get' as const, path: '/cms/faqs', summary: 'Admin: list FAQs' },
-  { method: 'post' as const, path: '/cms/faqs', summary: 'Admin: create a FAQ', body: faqCreateSchema },
+  {
+    method: 'post' as const,
+    path: '/cms/faqs',
+    summary: 'Admin: create a FAQ',
+    body: faqCreateSchema,
+  },
   { method: 'get' as const, path: '/cms/help/categories', summary: 'Admin: help category tree' },
   {
     method: 'post' as const,
@@ -187,7 +195,9 @@ for (const entry of [
     tags: ['Admin CMS'],
     summary: entry.summary,
     security: [{ adminBearer: [] }],
-    request: { ...('body' in entry && entry.body ? { body: jsonContent(entry.body, 'Payload') } : {}) },
+    request: {
+      ...('body' in entry && entry.body ? { body: jsonContent(entry.body, 'Payload') } : {}),
+    },
     responses: {
       ...commonErrorResponses,
       ...(entry.method === 'post'
@@ -204,8 +214,17 @@ for (const entry of [
     summary: 'Admin: update a FAQ category',
     body: faqCategoryUpdateSchema,
   },
-  { method: 'delete' as const, path: '/cms/faq-categories/{id}', summary: 'Admin: delete a FAQ category' },
-  { method: 'patch' as const, path: '/cms/faqs/{id}', summary: 'Admin: update a FAQ', body: faqUpdateSchema },
+  {
+    method: 'delete' as const,
+    path: '/cms/faq-categories/{id}',
+    summary: 'Admin: delete a FAQ category',
+  },
+  {
+    method: 'patch' as const,
+    path: '/cms/faqs/{id}',
+    summary: 'Admin: update a FAQ',
+    body: faqUpdateSchema,
+  },
   { method: 'delete' as const, path: '/cms/faqs/{id}', summary: 'Admin: delete a FAQ' },
   {
     method: 'patch' as const,
@@ -224,7 +243,11 @@ for (const entry of [
     summary: 'Admin: update a help article',
     body: helpArticleUpdateSchema,
   },
-  { method: 'delete' as const, path: '/cms/help/articles/{id}', summary: 'Admin: delete a help article' },
+  {
+    method: 'delete' as const,
+    path: '/cms/help/articles/{id}',
+    summary: 'Admin: delete a help article',
+  },
 ]) {
   registry.registerPath({
     method: entry.method,

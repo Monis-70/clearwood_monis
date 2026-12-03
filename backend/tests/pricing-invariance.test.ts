@@ -37,7 +37,10 @@ beforeAll(async () => {
     select: { slug: true },
   });
 
-  cases = buildQuoteCases(products.map((row) => row.slug), 200);
+  cases = buildQuoteCases(
+    products.map((row) => row.slug),
+    200,
+  );
 });
 
 /* ------------------------------------------- the original implementations */

@@ -114,10 +114,12 @@ async function deliverFully(order: PaidOrderFixture): Promise<string> {
   const shipmentNumber = created.body.data.shipmentNumber as string;
 
   expect(
-    (await post(superAdmin, `/shipments/${enc(shipmentNumber)}/awb`, {
-      manualAwb: `DOC-${Date.now()}`,
-      manualCourierName: 'Own truck',
-    })).status,
+    (
+      await post(superAdmin, `/shipments/${enc(shipmentNumber)}/awb`, {
+        manualAwb: `DOC-${Date.now()}`,
+        manualCourierName: 'Own truck',
+      })
+    ).status,
   ).toBe(200);
 
   for (const status of ['PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED']) {
@@ -291,9 +293,13 @@ describe('returns over HTTP', () => {
 
     const returnNumber = created.returnNumber;
 
-    expect((await post(superAdmin, `/returns/${enc(returnNumber)}/approve`, {
-      schedulePickup: false,
-    })).status).toBe(200);
+    expect(
+      (
+        await post(superAdmin, `/returns/${enc(returnNumber)}/approve`, {
+          schedulePickup: false,
+        })
+      ).status,
+    ).toBe(200);
 
     expect((await post(superAdmin, `/returns/${enc(returnNumber)}/receive`)).status).toBe(200);
 

@@ -71,14 +71,22 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
   { table: 'ProviderOperation', column: 'idempotencyKey', why: 'provider replay key, unique' },
 
   // --- opaque values we generate, where a case collision is a security defect ---
-  { table: 'Cart', column: 'activeOwnerKey', why: 'derived owner key, unique - one cart per owner' },
+  {
+    table: 'Cart',
+    column: 'activeOwnerKey',
+    why: 'derived owner key, unique - one cart per owner',
+  },
   { table: 'Cart', column: 'sessionId', why: 'guest session identity; a fold could cross carts' },
   { table: 'CheckoutSession', column: 'sessionId', why: 'guest session identity' },
   { table: 'Wishlist', column: 'sessionId', why: 'guest session identity' },
   { table: 'RecentlyViewed', column: 'sessionId', why: 'guest session identity' },
   { table: 'SearchQueryLog', column: 'sessionId', why: 'guest session identity' },
   { table: 'Wishlist', column: 'shareToken', why: 'public share token, unique' },
-  { table: 'OrderDocument', column: 'storageKey', why: 'S3 object key - S3 keys are case-sensitive' },
+  {
+    table: 'OrderDocument',
+    column: 'storageKey',
+    why: 'S3 object key - S3 keys are case-sensitive',
+  },
   { table: 'Shipment', column: 'awbNumber', why: 'carrier air waybill number' },
   { table: 'Shipment', column: 'pickupTokenNumber', why: 'carrier pickup token' },
   { table: 'Settlement', column: 'utr', why: 'bank UTR' },
@@ -96,20 +104,48 @@ export const CASE_SENSITIVE_COLLATION = 'utf8mb4_bin';
  * someone to choose rather than silently defaulting.
  */
 export const CASE_INSENSITIVE_BY_DECISION: CaseSensitiveColumn[] = [
-  { table: 'AppSetting', column: 'key', why: 'authored by a human; folding case prevents two settings differing only in case' },
+  {
+    table: 'AppSetting',
+    column: 'key',
+    why: 'authored by a human; folding case prevents two settings differing only in case',
+  },
   { table: 'NavigationMenu', column: 'key', why: 'authored by a human ("main", "footer")' },
   { table: 'ShippingProviderConfig', column: 'key', why: 'authored by a human' },
   { table: 'SplitAccount', column: 'key', why: 'authored by an admin' },
-  { table: 'DocumentSequence', column: 'key', why: 'internal series name, compared exactly and never user-supplied' },
+  {
+    table: 'DocumentSequence',
+    column: 'key',
+    why: 'internal series name, compared exactly and never user-supplied',
+  },
   { table: 'OrderSequence', column: 'key', why: 'internal series name' },
-  { table: 'AuditLog', column: 'requestId', why: 'log correlation only; never unique, never a decision' },
+  {
+    table: 'AuditLog',
+    column: 'requestId',
+    why: 'log correlation only; never unique, never a decision',
+  },
   { table: 'Media', column: 'blurhash', why: 'display data; never compared or indexed' },
   { table: 'Shipment', column: 'providerCourierName', why: 'a display name, not an identifier' },
   { table: 'Shipment', column: 'providerMetadataJson', why: 'a LongText blob; never compared' },
-  { table: 'Shipment', column: 'providerCode', why: 'enum-like driver code we normalise ourselves' },
+  {
+    table: 'Shipment',
+    column: 'providerCode',
+    why: 'enum-like driver code we normalise ourselves',
+  },
   { table: 'Shipment', column: 'providerStatus', why: 'courier status text, diagnostics only' },
   { table: 'Shipment', column: 'providerStatusCode', why: 'courier status code, diagnostics only' },
-  { table: 'ShipmentEvent', column: 'providerStatus', why: 'courier status text, diagnostics only' },
-  { table: 'ShipmentEvent', column: 'providerStatusCode', why: 'courier status code, diagnostics only' },
-  { table: 'ProviderOperation', column: 'providerCode', why: 'enum-like driver code we normalise ourselves' },
+  {
+    table: 'ShipmentEvent',
+    column: 'providerStatus',
+    why: 'courier status text, diagnostics only',
+  },
+  {
+    table: 'ShipmentEvent',
+    column: 'providerStatusCode',
+    why: 'courier status code, diagnostics only',
+  },
+  {
+    table: 'ProviderOperation',
+    column: 'providerCode',
+    why: 'enum-like driver code we normalise ourselves',
+  },
 ];

@@ -167,7 +167,10 @@ export const adminNavigationController = {
 
   async createItem(req: Request, res: Response): Promise<void> {
     const { key } = req.params as { key: string };
-    const item = await navigationAdminService.createItem(key, req.body as NavigationItemCreateInput);
+    const item = await navigationAdminService.createItem(
+      key,
+      req.body as NavigationItemCreateInput,
+    );
 
     await auditService.recordFromRequest(req, {
       action: 'CREATE',

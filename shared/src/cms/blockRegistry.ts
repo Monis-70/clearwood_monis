@@ -138,7 +138,10 @@ const definitions: BlockDefinition[] = [
             subheadline: blurb.optional(),
             ctaLabel: z.string().trim().max(60).optional(),
             ctaUrl: safeUrl.optional(),
-            textHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+            textHex: z
+              .string()
+              .regex(/^#[0-9a-fA-F]{6}$/)
+              .optional(),
           }),
         )
         .max(8)
@@ -147,7 +150,10 @@ const definitions: BlockDefinition[] = [
       showDots: z.boolean().default(true),
     }),
     publishSchema: z.object({
-      slides: z.array(z.object({ mediaId, headline: heading.min(1) })).min(1).max(8),
+      slides: z
+        .array(z.object({ mediaId, headline: heading.min(1) }))
+        .min(1)
+        .max(8),
       autoplayMs: z.number().int().min(0).max(30_000),
       showDots: z.boolean(),
     }),
@@ -218,7 +224,9 @@ const definitions: BlockDefinition[] = [
       .passthrough()
       .refine(
         (config) =>
-          config.productIds.length > 0 || Boolean(config.collectionId) || Boolean(config.categoryId),
+          config.productIds.length > 0 ||
+          Boolean(config.collectionId) ||
+          Boolean(config.categoryId),
         'choose products explicitly, or a collection, or a category',
       ),
     defaultConfig: { productIds: [], limit: 8, columns: 4 },
@@ -252,7 +260,9 @@ const definitions: BlockDefinition[] = [
       .passthrough()
       .refine(
         (config) =>
-          config.productIds.length > 0 || Boolean(config.collectionId) || Boolean(config.categoryId),
+          config.productIds.length > 0 ||
+          Boolean(config.collectionId) ||
+          Boolean(config.categoryId),
         'choose products explicitly, or a collection, or a category',
       ),
     defaultConfig: { productIds: [], limit: 12, showViewAll: true },
@@ -587,18 +597,13 @@ export function mediaIdsIn(type: BlockType, config: unknown): string[] {
   const definition = BLOCK_REGISTRY[type];
   if (!definition) return [];
 
-  return [
-    ...new Set(definition.mediaFields.flatMap((path) => valuesAtPath(config, path))),
-  ];
+  return [...new Set(definition.mediaFields.flatMap((path) => valuesAtPath(config, path)))];
 }
 
 export type ReferenceKind = keyof BlockReferenceFields;
 
 /** Every entity id a block config references, grouped by what it points at. */
-export function referencesIn(
-  type: BlockType,
-  config: unknown,
-): Record<ReferenceKind, string[]> {
+export function referencesIn(type: BlockType, config: unknown): Record<ReferenceKind, string[]> {
   const definition = BLOCK_REGISTRY[type];
   const empty: Record<ReferenceKind, string[]> = {
     categoryIds: [],

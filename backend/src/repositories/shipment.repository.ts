@@ -1,9 +1,6 @@
 import type { Prisma } from '@prisma/client';
 
-import type {
-  AdminShipmentListQuery,
-  NdrListQuery,
-} from '@shared/schemas/fulfilment';
+import type { AdminShipmentListQuery, NdrListQuery } from '@shared/schemas/fulfilment';
 
 import { prisma } from '../config/prisma';
 
@@ -43,11 +40,16 @@ export const shipmentRepository = {
    */
   findByProviderRef(
     providerCode: string,
-    ref: { providerShipmentId?: string | null; awbNumber?: string | null; referenceNumber?: string | null },
+    ref: {
+      providerShipmentId?: string | null;
+      awbNumber?: string | null;
+      referenceNumber?: string | null;
+    },
   ): Promise<ShipmentWithDetail | null> {
     const clauses: Prisma.ShipmentWhereInput[] = [];
 
-    if (ref.providerShipmentId) clauses.push({ providerCode, providerShipmentId: ref.providerShipmentId });
+    if (ref.providerShipmentId)
+      clauses.push({ providerCode, providerShipmentId: ref.providerShipmentId });
     if (ref.awbNumber) clauses.push({ awbNumber: ref.awbNumber });
     if (ref.referenceNumber) clauses.push({ shipmentNumber: ref.referenceNumber });
 
@@ -156,7 +158,17 @@ export const shipmentRepository = {
   findStale(before: Date, limit: number): Promise<ShipmentWithDetail[]> {
     return prisma.shipment.findMany({
       where: {
-        status: { in: ['AWB_ASSIGNED', 'PICKUP_SCHEDULED', 'PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'UNDELIVERED', 'RTO_INITIATED'] },
+        status: {
+          in: [
+            'AWB_ASSIGNED',
+            'PICKUP_SCHEDULED',
+            'PICKED_UP',
+            'IN_TRANSIT',
+            'OUT_FOR_DELIVERY',
+            'UNDELIVERED',
+            'RTO_INITIATED',
+          ],
+        },
         OR: [{ lastSyncedAt: null }, { lastSyncedAt: { lt: before } }],
       },
       include: withDetail,
@@ -307,7 +319,10 @@ export const shippingProviderRepository = {
   /** Exactly one default, enforced by demoting the others in the same transaction. */
   async setDefault(id: string): Promise<void> {
     await prisma.$transaction([
-      prisma.shippingProvider.updateMany({ where: { id: { not: id } }, data: { isDefault: false } }),
+      prisma.shippingProvider.updateMany({
+        where: { id: { not: id } },
+        data: { isDefault: false },
+      }),
       prisma.shippingProvider.update({ where: { id }, data: { isDefault: true } }),
     ]);
   },
@@ -402,7 +417,11 @@ export const providerOperationRepository = {
   finish(
     id: string,
     status: string,
-    detail: { failureKind?: string | null; errorMessage?: string | null; responseJson?: string | null } = {},
+    detail: {
+      failureKind?: string | null;
+      errorMessage?: string | null;
+      responseJson?: string | null;
+    } = {},
   ) {
     return prisma.providerOperation.update({
       where: { id },

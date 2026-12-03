@@ -195,9 +195,7 @@ export const returnApproveSchema = z
   .strict();
 export type ReturnApproveInput = z.infer<typeof returnApproveSchema>;
 
-export const returnRejectSchema = z
-  .object({ reason: z.string().trim().min(3).max(500) })
-  .strict();
+export const returnRejectSchema = z.object({ reason: z.string().trim().min(3).max(500) }).strict();
 export type ReturnRejectInput = z.infer<typeof returnRejectSchema>;
 
 export const returnInspectSchema = z
@@ -454,10 +452,10 @@ export const reportQuerySchema = z
     message: 'from must not be after to',
     path: ['from'],
   })
-  .refine(
-    (query) => query.to.getTime() - query.from.getTime() <= 366 * 24 * 60 * 60 * 1000,
-    { message: 'a report may not span more than 366 days', path: ['to'] },
-  );
+  .refine((query) => query.to.getTime() - query.from.getTime() <= 366 * 24 * 60 * 60 * 1000, {
+    message: 'a report may not span more than 366 days',
+    path: ['to'],
+  });
 export type ReportQuery = z.infer<typeof reportQuerySchema>;
 
 /* ---------------------------------------------------------- reconciliation */

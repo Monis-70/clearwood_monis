@@ -79,7 +79,7 @@ export default tseslint.config(
         'error',
         {
           selector:
-            "CallExpression[callee.property.name=/^(get|post|put|patch|delete|options|head|all|use)$/] > Identifier.arguments[name=/^(authenticate|optionalAuth|idempotency|validate|requirePermission|requireAnyPermission|requireAllPermissions|requireRole|authRateLimit|csrfProtection)$/]",
+            'CallExpression[callee.property.name=/^(get|post|put|patch|delete|options|head|all|use)$/] > Identifier.arguments[name=/^(authenticate|optionalAuth|idempotency|validate|requirePermission|requireAnyPermission|requireAllPermissions|requireRole|authRateLimit|csrfProtection)$/]',
           message:
             'This is a middleware FACTORY, not a handler. Call it: authenticate("ADMIN"), ' +
             'idempotency("scope"), validate({ body }). Passing it bare makes Express discard the ' +

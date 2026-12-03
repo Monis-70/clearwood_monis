@@ -173,9 +173,9 @@ describe('refundCalculator', () => {
   });
 
   it('refuses to refund more units than remain', () => {
-    expect(() =>
-      calculateRefund(canonicalOrder(), [{ orderItemId: 'item-1', qty: 4 }]),
-    ).toThrow(RefundCalculationError);
+    expect(() => calculateRefund(canonicalOrder(), [{ orderItemId: 'item-1', qty: 4 }])).toThrow(
+      RefundCalculationError,
+    );
   });
 
   it('refuses to refund more money than was taken', () => {

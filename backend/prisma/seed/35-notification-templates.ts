@@ -52,8 +52,8 @@ const TEMPLATES: Template[] = [
       '',
       'Your payment of {{paidAmount}} has been received and order {{orderNumber}} is confirmed.',
       '',
-      'We are preparing your {{itemCount}} item(s) for dispatch to {{shippingCity}} '
-        + '{{shippingPincode}}. You will hear from us again when the courier collects them.',
+      'We are preparing your {{itemCount}} item(s) for dispatch to {{shippingCity}} ' +
+        '{{shippingPincode}}. You will hear from us again when the courier collects them.',
     ),
   },
   {
@@ -62,11 +62,11 @@ const TEMPLATES: Template[] = [
     body: compose(
       'Hello {{customerName}},',
       '',
-      'The payment for order {{orderNumber}} ({{orderTotal}}) was not completed, so we have not '
-        + 'charged you and the order is on hold.',
+      'The payment for order {{orderNumber}} ({{orderTotal}}) was not completed, so we have not ' +
+        'charged you and the order is on hold.',
       '',
-      'If money did leave your account it will be returned by your bank, usually within five '
-        + 'working days. You can place the order again whenever you are ready.',
+      'If money did leave your account it will be returned by your bank, usually within five ' +
+        'working days. You can place the order again whenever you are ready.',
     ),
   },
   {
@@ -75,8 +75,8 @@ const TEMPLATES: Template[] = [
     body: compose(
       'Hello {{customerName}},',
       '',
-      'Order {{orderNumber}} has left our warehouse and is on its way to {{shippingCity}} '
-        + '{{shippingPincode}}.',
+      'Order {{orderNumber}} has left our warehouse and is on its way to {{shippingCity}} ' +
+        '{{shippingPincode}}.',
       '',
       'Tracking: {{trackingNumber}} ({{courierName}})',
     ),
@@ -89,8 +89,8 @@ const TEMPLATES: Template[] = [
       '',
       'Your order {{orderNumber}} is out for delivery today.',
       '',
-      'Please make sure someone is available at {{shippingCity}} {{shippingPincode}} to receive '
-        + 'it, and do check the packaging before signing.',
+      'Please make sure someone is available at {{shippingCity}} {{shippingPincode}} to receive ' +
+        'it, and do check the packaging before signing.',
     ),
   },
   {
@@ -112,8 +112,8 @@ const TEMPLATES: Template[] = [
       '',
       'Order {{orderNumber}} has been cancelled.',
       '',
-      'Anything already paid ({{paidAmount}}) is being returned to the original payment method '
-        + 'and typically settles within five to seven working days.',
+      'Anything already paid ({{paidAmount}}) is being returned to the original payment method ' +
+        'and typically settles within five to seven working days.',
     ),
   },
   {

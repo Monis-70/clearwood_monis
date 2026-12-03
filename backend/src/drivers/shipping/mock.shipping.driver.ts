@@ -67,9 +67,33 @@ interface MockOrderRecord {
 }
 
 const COURIERS = [
-  { id: '11', name: 'Mock Express', days: 2, basePaise: 11_000, cod: true, reverse: true, rating: 4.6 },
-  { id: '22', name: 'Mock Surface', days: 5, basePaise: 6_500, cod: true, reverse: true, rating: 4.1 },
-  { id: '33', name: 'Mock Heavy Freight', days: 7, basePaise: 24_000, cod: false, reverse: false, rating: 3.9 },
+  {
+    id: '11',
+    name: 'Mock Express',
+    days: 2,
+    basePaise: 11_000,
+    cod: true,
+    reverse: true,
+    rating: 4.6,
+  },
+  {
+    id: '22',
+    name: 'Mock Surface',
+    days: 5,
+    basePaise: 6_500,
+    cod: true,
+    reverse: true,
+    rating: 4.1,
+  },
+  {
+    id: '33',
+    name: 'Mock Heavy Freight',
+    days: 7,
+    basePaise: 24_000,
+    cod: false,
+    reverse: false,
+    rating: 3.9,
+  },
 ];
 
 function stableId(prefix: string, seed: string): string {
@@ -146,7 +170,12 @@ export class MockShippingDriver implements ShippingProviderDriverContract {
   async health(): Promise<ProviderHealth> {
     try {
       this.guard();
-      return { reachable: true, authenticated: true, message: 'Mock courier ready', failureKind: null };
+      return {
+        reachable: true,
+        authenticated: true,
+        message: 'Mock courier ready',
+        failureKind: null,
+      };
     } catch (error) {
       const failure = error as ProviderError;
       return {
@@ -251,7 +280,10 @@ export class MockShippingDriver implements ShippingProviderDriverContract {
 
     const courier = COURIERS.find((entry) => entry.id === input.courierId) ?? COURIERS[0]!;
 
-    record.awbNumber = stableId('MOCKAWB', `${input.providerShipmentId}:${courier.id}`).toUpperCase();
+    record.awbNumber = stableId(
+      'MOCKAWB',
+      `${input.providerShipmentId}:${courier.id}`,
+    ).toUpperCase();
     record.courierId = courier.id;
     record.courierName = courier.name;
     record.status = 'AWB ASSIGNED';
@@ -313,7 +345,12 @@ export class MockShippingDriver implements ShippingProviderDriverContract {
 
   /* ---------------------------------------------------------- tracking */
 
-  private addScan(record: MockOrderRecord, description: string, status: string, code: string): void {
+  private addScan(
+    record: MockOrderRecord,
+    description: string,
+    status: string,
+    code: string,
+  ): void {
     record.scans.push({
       occurredAt: new Date().toISOString(),
       description,
@@ -325,7 +362,10 @@ export class MockShippingDriver implements ShippingProviderDriverContract {
   }
 
   /** Test hook: move a shipment forward the way a courier would over the following days. */
-  advance(providerShipmentId: string, to: 'PICKED_UP' | 'IN_TRANSIT' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'UNDELIVERED' | 'RTO'): void {
+  advance(
+    providerShipmentId: string,
+    to: 'PICKED_UP' | 'IN_TRANSIT' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'UNDELIVERED' | 'RTO',
+  ): void {
     const record = this.orders.get(providerShipmentId);
     if (!record) return;
 

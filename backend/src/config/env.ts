@@ -113,7 +113,10 @@ const envSchema = z
       .pipe(z.array(z.string().url()).min(1)),
 
     DATABASE_PROVIDER: z.enum(DATABASE_PROVIDERS).default('sqlite'),
-    DATABASE_URL: z.string().min(1).default('mysql://clearwood:clearwood@127.0.0.1:3306/clearwood_db'),
+    DATABASE_URL: z
+      .string()
+      .min(1)
+      .default('mysql://clearwood:clearwood@127.0.0.1:3306/clearwood_db'),
 
     CACHE_DRIVER: z.enum(CACHE_DRIVERS).default('memory'),
     REDIS_URL: z

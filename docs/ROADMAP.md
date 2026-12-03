@@ -294,12 +294,12 @@ management UI and the designed checkout UI (Prompt 14 — the data layer shipped
 `docs/openapi-debt.json` and held by a ratchet in `backend/tests/api.test.ts`: the list may only
 shrink, and adding to it fails the suite.
 
-| | |
-| --- | --- |
-| Mounted routes | 304 |
-| Documented | 128 |
-| Recorded as debt | 176 |
-| Documented but not mounted | 0 |
+|                            |     |
+| -------------------------- | --- |
+| Mounted routes             | 304 |
+| Documented                 | 128 |
+| Recorded as debt           | 176 |
+| Documented but not mounted | 0   |
 
 Concentrated in `admin/catalog` (70) and `admin/pricing` (42). Everything from Prompt 9B item 9
 onward must document itself. **Prompt 15/16 takes the debt to zero** by lowering `DEBT_CEILING`

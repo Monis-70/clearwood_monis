@@ -165,5 +165,8 @@ export async function seedTestimonialsAndStores(): Promise<void> {
     });
   }
 
-  log('testimonials-stores', `${TESTIMONIALS.length} testimonials (${quotes} created), ${STORES.length} stores`);
+  log(
+    'testimonials-stores',
+    `${TESTIMONIALS.length} testimonials (${quotes} created), ${STORES.length} stores`,
+  );
 }

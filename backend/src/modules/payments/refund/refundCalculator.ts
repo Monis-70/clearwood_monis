@@ -180,7 +180,10 @@ export function calculateRefund(
     // re-refund value the first one already returned.
     const units = perUnit(remainingLineValuePaise(line), available);
     const taxUnits = perUnit(
-      Math.max(line.taxPaise - proportionOf(line.taxPaise, line.lineTotalPaise, line.refundedAmountPaise), 0),
+      Math.max(
+        line.taxPaise - proportionOf(line.taxPaise, line.lineTotalPaise, line.refundedAmountPaise),
+        0,
+      ),
       available,
     );
     const cgstUnits = perUnit(shareOf(line.cgstPaise, line, available), available);
@@ -209,7 +212,8 @@ export function calculateRefund(
 
   // Every remaining unit of every line is going back: this closes the order out.
   const closesOrder = order.lines.every((line) => {
-    const requestedQty = requested.find((entry) => entry.orderItemId === line.orderItemId)?.qty ?? 0;
+    const requestedQty =
+      requested.find((entry) => entry.orderItemId === line.orderItemId)?.qty ?? 0;
     return requestedQty >= remainingQty(line);
   });
 

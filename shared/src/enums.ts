@@ -224,7 +224,12 @@ export const ShipmentDirection = enumFrom(SHIPMENT_DIRECTIONS);
 export const isShipmentDirection = guard(SHIPMENT_DIRECTIONS);
 
 /** Where a shipment event came from, so a provider claim is never mistaken for our own record. */
-export const SHIPMENT_EVENT_SOURCES = ['SYSTEM', 'ADMIN', 'PROVIDER_WEBHOOK', 'PROVIDER_POLL'] as const;
+export const SHIPMENT_EVENT_SOURCES = [
+  'SYSTEM',
+  'ADMIN',
+  'PROVIDER_WEBHOOK',
+  'PROVIDER_POLL',
+] as const;
 export type ShipmentEventSource = (typeof SHIPMENT_EVENT_SOURCES)[number];
 export const ShipmentEventSource = enumFrom(SHIPMENT_EVENT_SOURCES);
 export const isShipmentEventSource = guard(SHIPMENT_EVENT_SOURCES);
@@ -253,12 +258,7 @@ export const PackagingType = enumFrom(PACKAGING_TYPES);
 export const isPackagingType = guard(PACKAGING_TYPES);
 
 /** Every externally mutating provider call is journalled with one of these outcomes. */
-export const PROVIDER_OPERATION_STATUSES = [
-  'PENDING',
-  'SUCCEEDED',
-  'FAILED',
-  'SKIPPED',
-] as const;
+export const PROVIDER_OPERATION_STATUSES = ['PENDING', 'SUCCEEDED', 'FAILED', 'SKIPPED'] as const;
 export type ProviderOperationStatus = (typeof PROVIDER_OPERATION_STATUSES)[number];
 export const ProviderOperationStatus = enumFrom(PROVIDER_OPERATION_STATUSES);
 export const isProviderOperationStatus = guard(PROVIDER_OPERATION_STATUSES);

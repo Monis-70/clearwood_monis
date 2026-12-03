@@ -8,7 +8,11 @@ import type { Express } from 'express';
  */
 
 interface Layer {
-  route?: { path: string; methods: Record<string, boolean>; stack?: { handle?: unknown; name?: string }[] };
+  route?: {
+    path: string;
+    methods: Record<string, boolean>;
+    stack?: { handle?: unknown; name?: string }[];
+  };
   name?: string;
   regexp?: RegExp;
   handle?: { stack?: Layer[] } & ((...args: unknown[]) => unknown);
@@ -50,7 +54,11 @@ export function mountedHandlers(app: Express): MountedHandler[] {
           const handle = entry.handle as ((...args: unknown[]) => unknown) | undefined;
           if (typeof handle !== 'function') continue;
 
-          found.push({ where, name: handle.name || entry.name || '<anonymous>', arity: handle.length });
+          found.push({
+            where,
+            name: handle.name || entry.name || '<anonymous>',
+            arity: handle.length,
+          });
         }
         continue;
       }

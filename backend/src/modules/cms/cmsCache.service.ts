@@ -53,7 +53,10 @@ export const cmsCacheService = {
     const raw = await settingService.getValue('cms.whitelisted_iframe_hosts');
     const extra =
       typeof raw === 'string'
-        ? raw.split(',').map((host) => host.trim()).filter(Boolean)
+        ? raw
+            .split(',')
+            .map((host) => host.trim())
+            .filter(Boolean)
         : Array.isArray(raw)
           ? raw.filter((host): host is string => typeof host === 'string')
           : [];

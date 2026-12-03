@@ -19,8 +19,22 @@ export const SHIPMENT_TRANSITIONS: Record<ShipmentStatus, ShipmentStatus[]> = {
   AWB_ASSIGNED: ['PICKUP_SCHEDULED', 'PICKED_UP', 'CANCELLATION_REQUESTED', 'CANCELLED'],
   PICKUP_SCHEDULED: ['PICKED_UP', 'CANCELLATION_REQUESTED', 'CANCELLED'],
   // Once a courier physically has the parcel, cancelling is a request, not a decision.
-  PICKED_UP: ['IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED', 'UNDELIVERED', 'LOST', 'CANCELLATION_REQUESTED'],
-  IN_TRANSIT: ['OUT_FOR_DELIVERY', 'DELIVERED', 'UNDELIVERED', 'RTO_INITIATED', 'LOST', 'CANCELLATION_REQUESTED'],
+  PICKED_UP: [
+    'IN_TRANSIT',
+    'OUT_FOR_DELIVERY',
+    'DELIVERED',
+    'UNDELIVERED',
+    'LOST',
+    'CANCELLATION_REQUESTED',
+  ],
+  IN_TRANSIT: [
+    'OUT_FOR_DELIVERY',
+    'DELIVERED',
+    'UNDELIVERED',
+    'RTO_INITIATED',
+    'LOST',
+    'CANCELLATION_REQUESTED',
+  ],
   OUT_FOR_DELIVERY: ['DELIVERED', 'UNDELIVERED', 'IN_TRANSIT', 'LOST'],
   // A failed attempt is not the end: couriers reattempt, usually twice.
   UNDELIVERED: ['OUT_FOR_DELIVERY', 'IN_TRANSIT', 'DELIVERED', 'RTO_INITIATED', 'LOST'],
@@ -165,13 +179,7 @@ export function mapProviderStatus(
 export function deriveOrderStatus(
   shipments: { status: string; direction: string }[],
   allItemsShipped: boolean,
-):
-  | 'PROCESSING'
-  | 'READY_TO_SHIP'
-  | 'SHIPPED'
-  | 'OUT_FOR_DELIVERY'
-  | 'DELIVERED'
-  | null {
+): 'PROCESSING' | 'READY_TO_SHIP' | 'SHIPPED' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | null {
   const forward = shipments.filter(
     (shipment) => shipment.direction === 'FORWARD' && shipment.status !== 'CANCELLED',
   );
@@ -181,7 +189,8 @@ export function deriveOrderStatus(
   const statuses = new Set(forward.map((shipment) => shipment.status));
 
   // Everything arrived — but only if there is nothing left unshipped in the order.
-  if (allItemsShipped && [...statuses].every((status) => status === 'DELIVERED')) return 'DELIVERED';
+  if (allItemsShipped && [...statuses].every((status) => status === 'DELIVERED'))
+    return 'DELIVERED';
 
   if (statuses.has('OUT_FOR_DELIVERY')) return 'OUT_FOR_DELIVERY';
 

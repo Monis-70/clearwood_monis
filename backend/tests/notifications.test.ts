@@ -13,10 +13,7 @@ import {
   notificationService,
   orderContext,
 } from '../src/modules/notifications/notification.service';
-import {
-  renderTemplate,
-  tokensIn,
-} from '../src/modules/notifications/templateRenderer';
+import { renderTemplate, tokensIn } from '../src/modules/notifications/templateRenderer';
 
 import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';

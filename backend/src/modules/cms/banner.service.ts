@@ -111,11 +111,9 @@ export const bannerService = {
   },
 
   async syncMedia(bannerId: string, ids: (string | null)[]): Promise<void> {
-    await mediaUsageService.sync(
-      'CMS_BANNER',
-      bannerId,
-      [...new Set(ids.filter((id): id is string => Boolean(id)))],
-    );
+    await mediaUsageService.sync('CMS_BANNER', bannerId, [
+      ...new Set(ids.filter((id): id is string => Boolean(id))),
+    ]);
   },
 
   /* ------------------------------------------------------------- public */

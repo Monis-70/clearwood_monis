@@ -1,10 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import {
-  notificationLogQuerySchema,
-  notificationTemplateSchema,
-} from '@shared/schemas/fulfilment';
+import { notificationLogQuerySchema, notificationTemplateSchema } from '@shared/schemas/fulfilment';
 
 import { adminNotificationController } from '../controllers/notification.controller';
 import {

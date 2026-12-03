@@ -302,7 +302,8 @@ describe('refund execution', () => {
 
     const variant = await prisma.orderItem.findUniqueOrThrow({ where: { id: order.itemId } });
     const stockBefore = variant.variantId
-      ? (await prisma.productVariant.findUniqueOrThrow({ where: { id: variant.variantId } })).stockQty
+      ? (await prisma.productVariant.findUniqueOrThrow({ where: { id: variant.variantId } }))
+          .stockQty
       : 0;
 
     mock.setScenario('refund-failure');
@@ -441,9 +442,8 @@ describe('refund restock', () => {
     await refundService.approve(refund.id, { actorType: 'ADMIN' });
     await refundService.execute(refund.id);
 
-    const after = (
-      await prisma.productVariant.findUniqueOrThrow({ where: { id: item.variantId } })
-    ).stockQty;
+    const after = (await prisma.productVariant.findUniqueOrThrow({ where: { id: item.variantId } }))
+      .stockQty;
 
     expect(after).toBe(before);
   });
@@ -471,9 +471,8 @@ describe('refund restock', () => {
     await refundService.approve(refund.id, { actorType: 'ADMIN' });
     await refundService.execute(refund.id);
 
-    const after = (
-      await prisma.productVariant.findUniqueOrThrow({ where: { id: item.variantId } })
-    ).stockQty;
+    const after = (await prisma.productVariant.findUniqueOrThrow({ where: { id: item.variantId } }))
+      .stockQty;
     expect(after).toBe(before + 1);
 
     // The point of routing through inventory.service: the movement is auditable.

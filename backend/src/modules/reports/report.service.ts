@@ -1,10 +1,7 @@
 import type { Permission } from '@shared/enums';
 
 import { csvRow, paiseToCsv } from '../catalog-admin/import-export/csv';
-import {
-  reportRepository,
-  type ReportRange,
-} from '../../repositories/report.repository';
+import { reportRepository, type ReportRange } from '../../repositories/report.repository';
 
 /**
  * Prompt 9B slice D — operational reports.
@@ -420,7 +417,17 @@ export const reportService = {
     return build(
       'INVENTORY_MOVEMENT',
       range,
-      ['at', 'sku', 'productName', 'reason', 'refType', 'refId', 'actorType', 'delta', 'balanceAfter'],
+      [
+        'at',
+        'sku',
+        'productName',
+        'reason',
+        'refType',
+        'refId',
+        'actorType',
+        'delta',
+        'balanceAfter',
+      ],
       rows,
       {
         movements: movements.length,

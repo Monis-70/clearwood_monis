@@ -243,7 +243,7 @@ export const helpService = {
       rows.map((row) => ({ ...row, children: [] as typeof rows })).map((row) => [row.id, row]),
     );
 
-    const roots: (typeof rows[number] & { children: unknown[] })[] = [];
+    const roots: ((typeof rows)[number] & { children: unknown[] })[] = [];
 
     for (const row of byId.values()) {
       if (row.parentId && byId.has(row.parentId)) byId.get(row.parentId)!.children.push(row);
@@ -321,9 +321,14 @@ export const helpService = {
 
     const children = await helpRepository.categoryChildren(id);
     if (children.length > 0) {
-      throw new AppError(409, 'HELP_CATEGORY_HAS_CHILDREN', 'Move or delete the sub-categories first', {
-        children: children.length,
-      });
+      throw new AppError(
+        409,
+        'HELP_CATEGORY_HAS_CHILDREN',
+        'Move or delete the sub-categories first',
+        {
+          children: children.length,
+        },
+      );
     }
 
     const articles = await helpRepository.listArticles({ categoryId: id, includeDrafts: true });
@@ -451,7 +456,8 @@ export const helpService = {
 
   async publicCategory(slug: string) {
     const category = await helpRepository.findCategoryBySlug(slug);
-    if (!category || !category.isActive) throw AppError.notFound('Help category not found', { slug });
+    if (!category || !category.isActive)
+      throw AppError.notFound('Help category not found', { slug });
 
     const [articles, children] = await Promise.all([
       helpRepository.listArticles({ categoryId: category.id }),
@@ -474,10 +480,7 @@ export const helpService = {
   },
 
   async overview() {
-    const [tree, featured] = await Promise.all([
-      this.tree(),
-      helpRepository.listArticles({}),
-    ]);
+    const [tree, featured] = await Promise.all([this.tree(), helpRepository.listArticles({})]);
 
     return {
       categories: tree,

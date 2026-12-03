@@ -228,9 +228,9 @@ describe('GST_HSN_SUMMARY', () => {
     expect(report.totals.igstPaise).toBe(expected.igstPaise);
 
     // CGST + SGST + IGST must exhaust the tax: a split that loses a paise is a filing error.
-    expect(
-      report.totals.cgstPaise + report.totals.sgstPaise + report.totals.igstPaise,
-    ).toBe(report.totals.taxPaise);
+    expect(report.totals.cgstPaise + report.totals.sgstPaise + report.totals.igstPaise).toBe(
+      report.totals.taxPaise,
+    );
   });
 
   it('agrees with the order-level tax column', async () => {
@@ -413,7 +413,7 @@ describe('CSV formula injection', () => {
 
     await prisma.product.update({
       where: { id: variant.productId },
-      data: { name: '=cmd|\' /C calc\'!A0' },
+      data: { name: "=cmd|' /C calc'!A0" },
     });
 
     try {

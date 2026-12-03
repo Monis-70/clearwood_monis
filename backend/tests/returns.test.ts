@@ -247,7 +247,12 @@ describe('inspecting and completing', () => {
       {
         refundNow: false,
         items: [
-          { returnItemId: request.items[0]!.id, qtyReceived: 2, condition: 'DAMAGED', restock: true },
+          {
+            returnItemId: request.items[0]!.id,
+            qtyReceived: 2,
+            condition: 'DAMAGED',
+            restock: true,
+          },
         ],
       },
       ADMIN,
@@ -276,7 +281,12 @@ describe('inspecting and completing', () => {
         refundNow: false,
         items: [
           // Fit to sell, but a discontinued line we do not want back on the shelf.
-          { returnItemId: request.items[0]!.id, qtyReceived: 2, condition: 'RESELLABLE', restock: false },
+          {
+            returnItemId: request.items[0]!.id,
+            qtyReceived: 2,
+            condition: 'RESELLABLE',
+            restock: false,
+          },
         ],
       },
       ADMIN,
@@ -304,7 +314,12 @@ describe('inspecting and completing', () => {
         {
           refundNow: false,
           items: [
-            { returnItemId: request.items[0]!.id, qtyReceived: 3, condition: 'RESELLABLE', restock: true },
+            {
+              returnItemId: request.items[0]!.id,
+              qtyReceived: 3,
+              condition: 'RESELLABLE',
+              restock: true,
+            },
           ],
         },
         ADMIN,
@@ -324,7 +339,12 @@ describe('inspecting and completing', () => {
         refundNow: false,
         items: [
           // Only two of the three actually arrived.
-          { returnItemId: request.items[0]!.id, qtyReceived: 2, condition: 'RESELLABLE', restock: true },
+          {
+            returnItemId: request.items[0]!.id,
+            qtyReceived: 2,
+            condition: 'RESELLABLE',
+            restock: true,
+          },
         ],
       },
       ADMIN,
@@ -365,7 +385,12 @@ describe('inspecting and completing', () => {
       {
         refundNow: false,
         items: [
-          { returnItemId: request.items[0]!.id, qtyReceived: 1, condition: 'RESELLABLE', restock: true },
+          {
+            returnItemId: request.items[0]!.id,
+            qtyReceived: 1,
+            condition: 'RESELLABLE',
+            restock: true,
+          },
         ],
       },
       ADMIN,
@@ -388,7 +413,12 @@ describe('inspecting and completing', () => {
       {
         refundNow: false,
         items: [
-          { returnItemId: request.items[0]!.id, qtyReceived: 2, condition: 'RESELLABLE', restock: true },
+          {
+            returnItemId: request.items[0]!.id,
+            qtyReceived: 2,
+            condition: 'RESELLABLE',
+            restock: true,
+          },
         ],
       },
       ADMIN,

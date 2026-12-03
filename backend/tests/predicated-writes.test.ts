@@ -98,7 +98,10 @@ describe('the contention register', () => {
      * business code, so a lost race is never reported as a refusal. They are measured concurrently
      * by tests/concurrency-numbering.test.ts.
      */
-    const EXEMPT = new Set(['repositories\\document.repository.ts', 'repositories\\order.repository.ts']);
+    const EXEMPT = new Set([
+      'repositories\\document.repository.ts',
+      'repositories\\order.repository.ts',
+    ]);
 
     const offenders: string[] = [];
 

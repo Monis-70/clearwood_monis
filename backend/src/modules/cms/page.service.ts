@@ -112,13 +112,10 @@ export const pageService = {
       await this.assertSlugFree(data.slug, id);
     }
 
-    await updateVersioned(
-      (await import('../../config/prisma')).prisma.page,
-      'Page',
-      id,
-      version,
-      { ...data, lastEditedById: actor.actorId },
-    );
+    await updateVersioned((await import('../../config/prisma')).prisma.page, 'Page', id, version, {
+      ...data,
+      lastEditedById: actor.actorId,
+    });
 
     // The redirect is written AFTER the rename lands, so a failed update leaves no orphan.
     if (data.slug && data.slug !== existing.slug) {
@@ -266,7 +263,9 @@ export const pageService = {
     });
 
     const ids = [
-      ...new Set([page.heroMediaId, page.ogMediaId, ...fromBlocks].filter((id): id is string => Boolean(id))),
+      ...new Set(
+        [page.heroMediaId, page.ogMediaId, ...fromBlocks].filter((id): id is string => Boolean(id)),
+      ),
     ];
 
     await mediaUsageService.sync('CMS_PAGE', page.id, ids);
@@ -280,9 +279,9 @@ export const pageService = {
    * Mirrors the product publish gate (PROJECT_CONTEXT): the save-time schema lets an editor store
    * half-finished work; this gate is what decides the work is finished.
    */
-  async publishBlockers(page: PageWithBlocks): Promise<
-    { code: string; blockId?: string; blockType?: string; detail?: unknown }[]
-  > {
+  async publishBlockers(
+    page: PageWithBlocks,
+  ): Promise<{ code: string; blockId?: string; blockType?: string; detail?: unknown }[]> {
     const blockers: { code: string; blockId?: string; blockType?: string; detail?: unknown }[] = [];
 
     if (page.blocks.length === 0) blockers.push({ code: 'NO_BLOCKS' });
@@ -538,7 +537,10 @@ export const pageService = {
   },
 
   /** Is this page visible to the public right now? */
-  isLive(page: { status: string; publishedAt: Date | null; expiresAt: Date | null }, now = new Date()): boolean {
+  isLive(
+    page: { status: string; publishedAt: Date | null; expiresAt: Date | null },
+    now = new Date(),
+  ): boolean {
     const status = page.status as PageStatus;
 
     if (status === 'PUBLISHED') {

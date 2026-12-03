@@ -96,13 +96,15 @@ export const pageScheduleSchema = z
     expiresAt: z.coerce.date().nullish(),
   })
   .strict()
-  .refine(
-    (input) => !input.expiresAt || input.expiresAt > input.scheduledAt,
-    { message: 'expiresAt must be after scheduledAt', path: ['expiresAt'] },
-  );
+  .refine((input) => !input.expiresAt || input.expiresAt > input.scheduledAt, {
+    message: 'expiresAt must be after scheduledAt',
+    path: ['expiresAt'],
+  });
 export type PageScheduleInput = z.infer<typeof pageScheduleSchema>;
 
-export const pageDuplicateSchema = z.object({ slug, title: z.string().trim().min(1).max(200) }).strict();
+export const pageDuplicateSchema = z
+  .object({ slug, title: z.string().trim().min(1).max(200) })
+  .strict();
 export type PageDuplicateInput = z.infer<typeof pageDuplicateSchema>;
 
 /* ----------------------------------------------------------------- blocks */
@@ -138,7 +140,9 @@ export type BlockUpdateInput = z.infer<typeof blockUpdateSchema>;
 export const blockReorderSchema = z
   .object({
     order: z
-      .array(z.object({ id: z.string().min(1).max(40), position: z.number().int().min(0).max(199) }))
+      .array(
+        z.object({ id: z.string().min(1).max(40), position: z.number().int().min(0).max(199) }),
+      )
       .min(1)
       .max(200),
   })
@@ -197,7 +201,9 @@ export type BannerPublicQuery = z.infer<typeof bannerPublicQuerySchema>;
 export const cmsReorderSchema = z
   .object({
     order: z
-      .array(z.object({ id: z.string().min(1).max(40), position: z.number().int().min(0).max(999) }))
+      .array(
+        z.object({ id: z.string().min(1).max(40), position: z.number().int().min(0).max(999) }),
+      )
       .min(1)
       .max(500),
   })
@@ -375,7 +381,10 @@ export const storeCreateSchema = z
     city: z.string().trim().min(1).max(80),
     state: z.string().trim().min(1).max(80),
     stateCode: z.string().trim().length(2),
-    pincode: z.string().trim().regex(/^\d{6}$/, 'a six-digit Indian pincode'),
+    pincode: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/, 'a six-digit Indian pincode'),
     phone: z.string().trim().max(30).nullish(),
     email: z.string().trim().max(160).nullish(),
     mapsUrl: contentUrlSchema.nullish(),

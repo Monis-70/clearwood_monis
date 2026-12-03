@@ -185,9 +185,7 @@ function toGroupDto(group: {
  *
  * Ancestors come from the materialised `path` prefix, exactly as before — no parent walking.
  */
-async function buildCategoryExpansion(
-  allCategoryIds: string[],
-): Promise<Map<string, string[]>> {
+async function buildCategoryExpansion(allCategoryIds: string[]): Promise<Map<string, string[]>> {
   const expansion = new Map<string, string[]>();
   if (allCategoryIds.length === 0) return expansion;
 
@@ -365,14 +363,14 @@ export const pricingContextLoader = {
     // Two batched lookups, regardless of how many lines there are.
     const [categoryExpansion, variantValueRows] = await Promise.all([
       buildCategoryExpansion([
-        ...new Set(resolved.flatMap((entry) => entry.product.categories.map((row) => row.categoryId))),
+        ...new Set(
+          resolved.flatMap((entry) => entry.product.categories.map((row) => row.categoryId)),
+        ),
       ]),
       (() => {
         const variantIds = [
           ...new Set(
-            resolved
-              .map((entry) => entry.variant?.id)
-              .filter((id): id is string => Boolean(id)),
+            resolved.map((entry) => entry.variant?.id).filter((id): id is string => Boolean(id)),
           ),
         ];
 

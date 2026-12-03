@@ -3,11 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { BLOCK_TYPES } from '@shared/enums';
 import { BLOCK_REGISTRY, mediaIdsIn, referencesIn, valuesAtPath } from '@shared/cms/blockRegistry';
 
-import {
-  sanitizeRichHtml,
-  toPlainText,
-  wasModified,
-} from '../src/modules/cms/htmlSanitizer';
+import { sanitizeRichHtml, toPlainText, wasModified } from '../src/modules/cms/htmlSanitizer';
 
 /**
  * Prompt 10A foundation - the block contract and the HTML allowlist.
@@ -97,10 +93,7 @@ describe('config path extraction', () => {
 
   it('collects media ids generically, with no per-type code', () => {
     const ids = mediaIdsIn('HERO_SLIDER', {
-      slides: [
-        { mediaId: 'hero-1', mobileMediaId: 'hero-1-m' },
-        { mediaId: 'hero-2' },
-      ],
+      slides: [{ mediaId: 'hero-1', mobileMediaId: 'hero-1-m' }, { mediaId: 'hero-2' }],
     });
 
     expect(ids).toHaveLength(3);
@@ -139,7 +132,10 @@ describe('the HTML sanitiser', () => {
     ['<img src="data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Pg==">', 'data: URI image'],
     ['<svg><script>alert(1)</script></svg>', 'SVG with script'],
     ['<body onload="alert(1)">x</body>', 'body onload'],
-    ['<form action="https://evil.example.com"><input name="card"></form>', 'credential-harvest form'],
+    [
+      '<form action="https://evil.example.com"><input name="card"></form>',
+      'credential-harvest form',
+    ],
     ['<object data="evil.swf"></object>', 'object embed'],
     ['<a href="vbscript:msgbox(1)">x</a>', 'vbscript: URL'],
     ['<div style="background:url(javascript:alert(1))">x</div>', 'CSS expression'],
@@ -198,15 +194,15 @@ describe('the HTML sanitiser', () => {
   it('accepts an extra iframe host from settings without losing the defaults', () => {
     const options = { iframeHosts: ['player.example.com'] };
 
-    expect(sanitizeRichHtml('<iframe src="https://player.example.com/v/1"></iframe>', options)).toContain(
-      '<iframe',
-    );
-    expect(sanitizeRichHtml('<iframe src="https://www.youtube.com/embed/x"></iframe>', options)).toContain(
-      '<iframe',
-    );
-    expect(sanitizeRichHtml('<iframe src="https://evil.example.com/v/1"></iframe>', options)).not.toContain(
-      '<iframe',
-    );
+    expect(
+      sanitizeRichHtml('<iframe src="https://player.example.com/v/1"></iframe>', options),
+    ).toContain('<iframe');
+    expect(
+      sanitizeRichHtml('<iframe src="https://www.youtube.com/embed/x"></iframe>', options),
+    ).toContain('<iframe');
+    expect(
+      sanitizeRichHtml('<iframe src="https://evil.example.com/v/1"></iframe>', options),
+    ).not.toContain('<iframe');
   });
 
   it('drops iframes entirely when the caller forbids them', () => {

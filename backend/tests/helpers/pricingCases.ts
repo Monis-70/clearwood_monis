@@ -122,5 +122,7 @@ function normaliseIds(value: unknown): unknown {
 export function fingerprint(breakdown: Record<string, unknown>): string {
   const { calculatedAt: _calculatedAt, contextHash: _contextHash, ...stable } = breakdown;
 
-  return createHash('sha256').update(JSON.stringify(normaliseIds(stable))).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify(normaliseIds(stable)))
+    .digest('hex');
 }

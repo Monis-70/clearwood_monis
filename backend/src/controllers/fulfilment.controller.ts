@@ -41,7 +41,11 @@ interface Actor {
 }
 
 /** Narrower, for services that only ever act on behalf of staff or the system. */
-type StaffActor = { actorType: 'ADMIN' | 'SYSTEM'; actorId: string | null; actorName: string | null };
+type StaffActor = {
+  actorType: 'ADMIN' | 'SYSTEM';
+  actorId: string | null;
+  actorName: string | null;
+};
 
 function adminActor(req: Request): StaffActor {
   return {
@@ -125,10 +129,7 @@ export const adminShipmentController = {
     const query = req.query as unknown as ServiceabilityQuery;
     const orderNumber = (req.params as { orderNumber?: string }).orderNumber;
 
-    ok(
-      res,
-      await shipmentService.serviceability(query, orderNumber ? { orderNumber } : {}),
-    );
+    ok(res, await shipmentService.serviceability(query, orderNumber ? { orderNumber } : {}));
   },
 
   async assignAwb(req: Request, res: Response): Promise<void> {
@@ -375,9 +376,7 @@ export const adminRefundController = {
       id,
       {
         speed: body.speed,
-        ...(body.reverseTransfers === undefined
-          ? {}
-          : { reverseTransfers: body.reverseTransfers }),
+        ...(body.reverseTransfers === undefined ? {} : { reverseTransfers: body.reverseTransfers }),
       },
       adminActor(req),
     );
@@ -403,7 +402,10 @@ export const customerFulfilmentController = {
     const order = await ownedOrder(req, orderNumber);
 
     const shipments = await shipmentService.listForOrder(order.id);
-    ok(res, shipments.map((shipment) => shipmentService.toCustomerDto(shipment)));
+    ok(
+      res,
+      shipments.map((shipment) => shipmentService.toCustomerDto(shipment)),
+    );
   },
 
   async returns(req: Request, res: Response): Promise<void> {

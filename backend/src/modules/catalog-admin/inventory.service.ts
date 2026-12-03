@@ -30,7 +30,6 @@ import { isVariantAvailable } from './availability';
  *  - every movement writes exactly one ledger row whose balanceAfter is the new stockQty.
  */
 
-
 export interface AdjustInput {
   delta?: number;
   absolute?: number;
@@ -228,7 +227,11 @@ export const inventoryService = {
         },
       });
 
-      return { snapshot: toSnapshot(variant), entry: toLedgerDto(entry), productId: current.productId };
+      return {
+        snapshot: toSnapshot(variant),
+        entry: toLedgerDto(entry),
+        productId: current.productId,
+      };
     });
 
     // Stock flips `inStock` in the search index, which the availability facet reads.

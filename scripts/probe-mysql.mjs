@@ -11,7 +11,12 @@ const line = readFileSync(envPath, 'utf8')
 
 if (!line) throw new Error('DATABASE_URL not found in backend/.env');
 
-const url = new URL(line.slice('DATABASE_URL='.length).trim().replace(/^["']|["']$/g, ''));
+const url = new URL(
+  line
+    .slice('DATABASE_URL='.length)
+    .trim()
+    .replace(/^["']|["']$/g, ''),
+);
 
 const connection = await mysql.createConnection({
   host: url.hostname,

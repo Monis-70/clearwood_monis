@@ -306,7 +306,11 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
   private async call(
     method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
     path: string,
-    options: { body?: unknown; query?: Record<string, string | number | undefined>; operation: string },
+    options: {
+      body?: unknown;
+      query?: Record<string, string | number | undefined>;
+      operation: string;
+    },
   ): Promise<Record<string, unknown>> {
     const query = options.query
       ? `?${new URLSearchParams(
@@ -406,7 +410,10 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
 
   /* -------------------------------------------------------------- orders */
 
-  private addressFields(prefix: 'billing' | 'shipping', address: ProviderAddress): Record<string, unknown> {
+  private addressFields(
+    prefix: 'billing' | 'shipping',
+    address: ProviderAddress,
+  ): Record<string, unknown> {
     const [first, ...rest] = address.name.trim().split(/\s+/);
 
     return {
@@ -680,7 +687,8 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
     const message = str(body.message);
 
     return {
-      cancelled: num(body.status_code) === 200 || str(body.status) === 'success' || message !== null,
+      cancelled:
+        num(body.status_code) === 200 || str(body.status) === 'success' || message !== null,
       status: str(body.status),
       message,
       raw: redactShippingPayload(body) as Record<string, unknown>,
@@ -709,16 +717,20 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
   async actOnNdr(input: NdrRecordInput): Promise<{ accepted: boolean; message: string | null }> {
     const action = input.action === 'RETURN' ? 'return' : 'reattempt';
 
-    const body = await this.call('POST', `${PATHS.ndrAction}/${encodeURIComponent(input.awbNumber)}/action`, {
-      body: {
-        action,
-        comment: input.note ?? '',
-        ...(input.reattemptDate
-          ? { deferred_date: input.reattemptDate.toISOString().slice(0, 10) }
-          : {}),
+    const body = await this.call(
+      'POST',
+      `${PATHS.ndrAction}/${encodeURIComponent(input.awbNumber)}/action`,
+      {
+        body: {
+          action,
+          comment: input.note ?? '',
+          ...(input.reattemptDate
+            ? { deferred_date: input.reattemptDate.toISOString().slice(0, 10) }
+            : {}),
+        },
+        operation: 'NDR action',
       },
-      operation: 'NDR action',
-    });
+    );
 
     return {
       accepted: num(body.status_code) === 200 || str(body.status) === 'success',

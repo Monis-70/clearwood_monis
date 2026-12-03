@@ -47,7 +47,8 @@ function schemaKeys(): { key: string; required: boolean }[] {
 
     let declaration = line;
     for (let next = index + 1; next < lines.length; next += 1) {
-      if (/^\s{4}[A-Z][A-Z0-9_]+:\s*z\b/.test(lines[next]!) || /^\s{2}\}\)/.test(lines[next]!)) break;
+      if (/^\s{4}[A-Z][A-Z0-9_]+:\s*z\b/.test(lines[next]!) || /^\s{2}\}\)/.test(lines[next]!))
+        break;
       declaration += lines[next]!;
     }
 
@@ -82,10 +83,9 @@ describe('.env.example matches the env schema', () => {
       .filter((entry) => !exampleKeys.has(entry.key))
       .map((entry) => `${entry.key}${entry.required ? ' (REQUIRED - no default)' : ''}`);
 
-    expect(
-      missing,
-      'A deployer copying .env.example would never know these keys exist.',
-    ).toEqual([]);
+    expect(missing, 'A deployer copying .env.example would never know these keys exist.').toEqual(
+      [],
+    );
   });
 
   it('lists nothing the schema has never heard of', () => {
@@ -106,7 +106,10 @@ describe('.env.example matches the env schema', () => {
   it('gives every guarded secret a placeholder to be refused on', () => {
     // The coupling productionSecrets.ts depends on: no placeholder, nothing to detect.
     for (const key of GUARDED_SECRETS) {
-      expect(example.get(key), `${key} must carry a placeholder value in .env.example`).toBeTruthy();
+      expect(
+        example.get(key),
+        `${key} must carry a placeholder value in .env.example`,
+      ).toBeTruthy();
     }
   });
 

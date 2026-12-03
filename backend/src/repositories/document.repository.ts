@@ -98,7 +98,9 @@ export const notificationRepository = {
   },
 
   listTemplates() {
-    return prisma.notificationTemplate.findMany({ orderBy: [{ event: 'asc' }, { channel: 'asc' }] });
+    return prisma.notificationTemplate.findMany({
+      orderBy: [{ event: 'asc' }, { channel: 'asc' }],
+    });
   },
 
   upsertTemplate(

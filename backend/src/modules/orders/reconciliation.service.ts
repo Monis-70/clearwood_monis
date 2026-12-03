@@ -143,9 +143,7 @@ export const reconciliationService = {
         const match =
           providerRefunds.find((entry) => entry.clientReference === reference) ??
           (refund.providerRefundId
-            ? providerRefunds.find(
-                (entry) => entry.providerRefundId === refund.providerRefundId,
-              )
+            ? providerRefunds.find((entry) => entry.providerRefundId === refund.providerRefundId)
             : undefined);
 
         if (match) {
@@ -184,9 +182,7 @@ export const reconciliationService = {
           });
 
           if (refund.capacityReserved) {
-            const { refundReservation } = await import(
-              '../payments/refund/refundReservation'
-            );
+            const { refundReservation } = await import('../payments/refund/refundReservation');
 
             await refundReservation.releaseAll(
               refund.orderId,

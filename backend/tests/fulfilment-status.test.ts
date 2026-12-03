@@ -103,29 +103,39 @@ async function readOrder(orderId: string) {
 /* ------------------------------------------------------------ pure derivation */
 
 describe('deriveFulfillmentStatus (pure)', () => {
-  const shippable = new Map([['a', 2], ['b', 3]]);
+  const shippable = new Map([
+    ['a', 2],
+    ['b', 3],
+  ]);
 
   it('is UNFULFILLED when nothing has gone out', () => {
     expect(deriveFulfillmentStatus(shippable, new Map(), 'CONFIRMED')).toBe('UNFULFILLED');
   });
 
   it('is PARTIALLY_FULFILLED when some has', () => {
-    expect(
-      deriveFulfillmentStatus(shippable, new Map([['a', 2]]), 'SHIPPED'),
-    ).toBe('PARTIALLY_FULFILLED');
+    expect(deriveFulfillmentStatus(shippable, new Map([['a', 2]]), 'SHIPPED')).toBe(
+      'PARTIALLY_FULFILLED',
+    );
   });
 
   it('is FULFILLED only when every shippable unit has gone', () => {
     expect(
-      deriveFulfillmentStatus(shippable, new Map([['a', 2], ['b', 3]]), 'DELIVERED'),
+      deriveFulfillmentStatus(
+        shippable,
+        new Map([
+          ['a', 2],
+          ['b', 3],
+        ]),
+        'DELIVERED',
+      ),
     ).toBe('FULFILLED');
   });
 
   it('never counts a line beyond what it owes', () => {
     // A duplicate shipment row must not push the order past FULFILLED or fake completeness.
-    expect(
-      deriveFulfillmentStatus(shippable, new Map([['a', 99]]), 'SHIPPED'),
-    ).toBe('PARTIALLY_FULFILLED');
+    expect(deriveFulfillmentStatus(shippable, new Map([['a', 99]]), 'SHIPPED')).toBe(
+      'PARTIALLY_FULFILLED',
+    );
   });
 
   it('is CANCELLED when the order is', () => {
@@ -140,7 +150,14 @@ describe('deriveFulfillmentStatus (pure)', () => {
 
   it('stays FULFILLED once the goods went out, even if a return is raised', () => {
     expect(
-      deriveFulfillmentStatus(shippable, new Map([['a', 2], ['b', 3]]), 'RETURN_REQUESTED'),
+      deriveFulfillmentStatus(
+        shippable,
+        new Map([
+          ['a', 2],
+          ['b', 3],
+        ]),
+        'RETURN_REQUESTED',
+      ),
     ).toBe('FULFILLED');
   });
 });

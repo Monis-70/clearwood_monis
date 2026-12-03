@@ -203,8 +203,8 @@ function planPrimaryFirst(
   });
 
   // Restore the caller's ordering so the plan reads the same way the transfers do.
-  return reversible.map(
-    (entry) => planned.find((candidate) => candidate.transferId === entry.transfer.transferId)!,
+  return reversible.map((entry) =>
+    planned.find((candidate) => candidate.transferId === entry.transfer.transferId)!,
   );
 }
 

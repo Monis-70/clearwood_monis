@@ -4,10 +4,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import mysql from 'mysql2/promise';
 
-import {
-  findPlaceholderSecrets,
-  readExamplePlaceholders,
-} from '../src/config/productionSecrets';
+import { findPlaceholderSecrets, readExamplePlaceholders } from '../src/config/productionSecrets';
 
 /**
  * `npm run preflight` — everything a deployer should confirm before starting the process.
@@ -43,9 +40,11 @@ function satisfies(version: string, range: string): boolean {
   return wanted !== undefined && actual !== undefined && Number(actual) >= Number(wanted);
 }
 
-const engines = (JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
-  engines?: { node?: string };
-}).engines;
+const engines = (
+  JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
+    engines?: { node?: string };
+  }
+).engines;
 
 if (engines?.node) {
   record(
@@ -181,7 +180,11 @@ async function checkDatabase(): Promise<void> {
     record('case-sensitive columns are collated utf8mb4_bin', binary === 45, `${binary} columns`);
   } catch (error) {
     // The message can carry the host but never the credentials.
-    record(`the database at ${where} is reachable`, false, (error as { code?: string }).code ?? 'connection failed');
+    record(
+      `the database at ${where} is reachable`,
+      false,
+      (error as { code?: string }).code ?? 'connection failed',
+    );
   } finally {
     await connection?.end();
   }
@@ -194,7 +197,9 @@ async function main(): Promise<void> {
 
   for (const check of checks) {
     const status = check.ok ? 'PASS' : 'FAIL';
-    console.log(`${status}  ${check.name.padEnd(width)}${check.detail ? `  — ${check.detail}` : ''}`);
+    console.log(
+      `${status}  ${check.name.padEnd(width)}${check.detail ? `  — ${check.detail}` : ''}`,
+    );
   }
 
   const failed = checks.filter((check) => !check.ok);

@@ -252,7 +252,8 @@ export const ledgerIntegrityService = {
 
     /* 11. Nothing is stuck. A refund held for verification, or locked past the timeout, must be
            visible in the needs-attention queue rather than sitting silently. */
-    const stuckCutoff = new Date(Date.now() - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);    const stuck = await prisma.refund.count({
+    const stuckCutoff = new Date(Date.now() - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
+    const stuck = await prisma.refund.count({
       where: {
         orderId: order.id,
         OR: [
@@ -289,10 +290,7 @@ export const ledgerIntegrityService = {
       checks.push(
         check(
           `reversed_plus_reserved_within_transfer_${transfer.id.slice(-6)}`,
-          Math.min(
-            transfer.reversedPaise + transfer.reversalReservedPaise,
-            transfer.amountPaise,
-          ),
+          Math.min(transfer.reversedPaise + transfer.reversalReservedPaise, transfer.amountPaise),
           transfer.reversedPaise + transfer.reversalReservedPaise,
           'PaymentTransfer.reversedPaise + reversalReservedPaise must never exceed amountPaise',
         ),

@@ -160,7 +160,7 @@ email:    admin@clearwood.local
 password: the placeholder from .env.example, which is public in this repository's history
 ```
 
-**Setting `ADMIN_SEED_EMAIL` and `ADMIN_SEED_PASSWORD` does NOT change it.** The seed *upserts* and
+**Setting `ADMIN_SEED_EMAIL` and `ADMIN_SEED_PASSWORD` does NOT change it.** The seed _upserts_ and
 deliberately preserves admin edits, so re-running it leaves the existing row exactly as it is.
 That behaviour is correct — it is what stops a re-seed trampling production — and it means the
 existing credential has to be corrected explicitly.

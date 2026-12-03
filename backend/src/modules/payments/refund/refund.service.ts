@@ -307,12 +307,9 @@ export const refundService = {
       // Somebody else finished it while we waited. That is success, not a conflict.
       if (current?.status === 'PROCESSED') return current;
 
-      throw new AppError(
-        409,
-        'REFUND_ALREADY_EXECUTING',
-        'This refund is already being executed',
-        { status: current?.status ?? 'UNKNOWN' },
-      );
+      throw new AppError(409, 'REFUND_ALREADY_EXECUTING', 'This refund is already being executed', {
+        status: current?.status ?? 'UNKNOWN',
+      });
     }
 
     const order = await orderRepository.findById(refund.orderId);
@@ -389,10 +386,7 @@ export const refundService = {
      * This is what makes a retry after an ambiguous timeout safe: the refund we may or may not have
      * created carries a deterministic reference, so we can look for it instead of guessing.
      */
-    const adopted = await this.adoptExistingRefund(
-      payment.providerPaymentId,
-      clientReference,
-    );
+    const adopted = await this.adoptExistingRefund(payment.providerPaymentId, clientReference);
 
     let provider = adopted;
 
@@ -408,12 +402,11 @@ export const refundService = {
           reverseAllTransfers: providerReverses && wantsReversal,
         });
       } catch (error) {
-        return this.handleProviderFailure(
-          refundId,
-          refund.refundNumber,
-          error,
-          { orderId: order.id, amountPaise: refund.amountPaise, reservations },
-        );
+        return this.handleProviderFailure(refundId, refund.refundNumber, error, {
+          orderId: order.id,
+          amountPaise: refund.amountPaise,
+          reservations,
+        });
       }
     }
 
@@ -914,6 +907,9 @@ export const refundService = {
       rawResponseJson: redactedJson(raw),
     });
 
-    logger.info({ refundNumber: refund.refundNumber, status: mapped }, 'refund status from webhook');
+    logger.info(
+      { refundNumber: refund.refundNumber, status: mapped },
+      'refund status from webhook',
+    );
   },
 };

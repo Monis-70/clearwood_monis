@@ -169,7 +169,10 @@ export async function seedHomepage(): Promise<void> {
         ctaUrl: '/about-us',
       },
     },
-    { type: 'TESTIMONIALS', config: { title: 'What our customers say', featuredOnly: true, limit: 6 } },
+    {
+      type: 'TESTIMONIALS',
+      config: { title: 'What our customers say', featuredOnly: true, limit: 6 },
+    },
     {
       type: 'TRUST_BADGES',
       config: {

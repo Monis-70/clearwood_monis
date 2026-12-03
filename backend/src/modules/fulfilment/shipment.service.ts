@@ -25,10 +25,18 @@ import { orderStateMachine } from '../orders/orderStateMachine';
 
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
 import { providerGateway } from './providerGateway.service';
-import { assertTransition, deriveFulfilledQuantities, deriveFulfillmentStatus, deriveOrderStatus } from './shipmentStateMachine';
+import {
+  assertTransition,
+  deriveFulfilledQuantities,
+  deriveFulfillmentStatus,
+  deriveOrderStatus,
+} from './shipmentStateMachine';
 
 /** Derived order statuses the customer is emailed about. Anything absent is an internal move. */
-const SHIPMENT_NOTIFICATIONS: Record<string, 'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED' | undefined> = {
+const SHIPMENT_NOTIFICATIONS: Record<
+  string,
+  'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED' | undefined
+> = {
   SHIPPED: 'ORDER_SHIPPED',
   OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
   DELIVERED: 'ORDER_DELIVERED',
@@ -64,17 +72,20 @@ const SHIPPABLE_ORDER_STATUSES = [
   'OUT_FOR_DELIVERY',
 ];
 
-function toProviderAddress(address: {
-  fullName: string;
-  phone: string;
-  line1: string;
-  line2: string | null;
-  city: string;
-  state: string;
-  stateCode: string;
-  pincode: string;
-  country: string;
-}, email: string | null): ProviderAddress {
+function toProviderAddress(
+  address: {
+    fullName: string;
+    phone: string;
+    line1: string;
+    line2: string | null;
+    city: string;
+    state: string;
+    stateCode: string;
+    pincode: string;
+    country: string;
+  },
+  email: string | null,
+): ProviderAddress {
   return {
     name: address.fullName,
     phone: address.phone,
@@ -132,8 +143,9 @@ export const shipmentService = {
         occurredAt: event.occurredAt.toISOString(),
         isCustomerVisible: event.isCustomerVisible,
       })),
-      openNdrs: shipment.ndrs.filter((ndr) => ndr.status === 'OPEN' || ndr.status === 'ACTION_REQUESTED')
-        .length,
+      openNdrs: shipment.ndrs.filter(
+        (ndr) => ndr.status === 'OPEN' || ndr.status === 'ACTION_REQUESTED',
+      ).length,
       createdAt: shipment.createdAt.toISOString(),
     };
   },
@@ -299,11 +311,7 @@ export const shipmentService = {
     });
 
     if (lines.length === 0) {
-      throw new AppError(
-        422,
-        'SHIPMENT_EMPTY',
-        'There is nothing left on this order to ship',
-      );
+      throw new AppError(422, 'SHIPMENT_EMPTY', 'There is nothing left on this order to ship');
     }
 
     // `manual: true` records a shipment somebody arranged by hand, so it must not be pushed to a
@@ -390,10 +398,7 @@ export const shipmentService = {
 
     await this.syncOrderStatus(order.id, actor);
 
-    logger.info(
-      { shipmentNumber, orderNumber, provider: provider.row.code },
-      'shipment drafted',
-    );
+    logger.info({ shipmentNumber, orderNumber, provider: provider.row.code }, 'shipment drafted');
 
     return (await shipmentRepository.findByNumber(shipmentNumber))!;
   },
@@ -664,10 +669,7 @@ export const shipmentService = {
         ...(input.pickupDate ? { salt: input.pickupDate.toISOString().slice(0, 10) } : {}),
       },
       (driver) =>
-        driver.schedulePickup(
-          shipment.providerShipmentId!,
-          input.pickupDate ?? undefined,
-        ),
+        driver.schedulePickup(shipment.providerShipmentId!, input.pickupDate ?? undefined),
     );
 
     await shipmentRepository.update(shipment.id, {
@@ -719,9 +721,12 @@ export const shipmentService = {
       );
     }
 
-    const alreadyCollected = ['PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'UNDELIVERED'].includes(
-      status,
-    );
+    const alreadyCollected = [
+      'PICKED_UP',
+      'IN_TRANSIT',
+      'OUT_FOR_DELIVERY',
+      'UNDELIVERED',
+    ].includes(status);
     const target: ShipmentStatus = alreadyCollected ? 'CANCELLATION_REQUESTED' : 'CANCELLED';
 
     assertTransition(shipmentNumber, status, target);
@@ -832,10 +837,14 @@ export const shipmentService = {
     const event = SHIPMENT_NOTIFICATIONS[derived];
     if (event) {
       const forward = shipments.find((shipment) => shipment.direction === 'FORWARD');
-      await notificationService.dispatch(event, { orderId, shipmentId: forward?.id }, {
-        trackingNumber: forward?.awbNumber ?? 'not yet allocated',
-        courierName: forward?.providerCourierName ?? 'our courier',
-      });
+      await notificationService.dispatch(
+        event,
+        { orderId, shipmentId: forward?.id },
+        {
+          trackingNumber: forward?.awbNumber ?? 'not yet allocated',
+          courierName: forward?.providerCourierName ?? 'our courier',
+        },
+      );
     }
   },
 
@@ -960,10 +969,7 @@ export const shipmentService = {
  * commercial preferences, not ours. `isRecommended` is set here so the admin UI can explain WHY a
  * courier is suggested rather than just presenting a list.
  */
-export function rankCouriers(
-  options: CourierOptionDto[],
-  strategy: string,
-): CourierOptionDto[] {
+export function rankCouriers(options: CourierOptionDto[], strategy: string): CourierOptionDto[] {
   if (options.length === 0) return options;
 
   const sorted = [...options];
@@ -977,8 +983,7 @@ export function rankCouriers(
       break;
     case 'COD_COMPATIBLE':
       sorted.sort(
-        (a, b) =>
-          Number(b.codAvailable) - Number(a.codAvailable) || a.chargePaise - b.chargePaise,
+        (a, b) => Number(b.codAvailable) - Number(a.codAvailable) || a.chargePaise - b.chargePaise,
       );
       break;
     case 'RETURN_COMPATIBLE':

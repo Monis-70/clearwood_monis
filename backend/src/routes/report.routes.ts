@@ -44,7 +44,8 @@ const reportTotalsSchema = registry.register(
 );
 
 const csvResponse = {
-  description: 'The report as CSV. Cells beginning = + - @ are neutralised against formula injection.',
+  description:
+    'The report as CSV. Cells beginning = + - @ are neutralised against formula injection.',
   content: { 'text/csv': { schema: z.string() } },
 };
 

@@ -328,9 +328,7 @@ export const returnService = {
         }
 
         const perUnit =
-          item.qtyRequested > 0
-            ? Math.round(item.refundableAmountPaise / item.qtyRequested)
-            : 0;
+          item.qtyRequested > 0 ? Math.round(item.refundableAmountPaise / item.qtyRequested) : 0;
 
         approvedAmountPaise += perUnit * qtyApproved;
 

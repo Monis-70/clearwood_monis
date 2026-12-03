@@ -457,7 +457,9 @@ export const searchIndexerService = {
     const liveArticleIds = new Set(liveArticles);
 
     const stale = [
-      ...indexedPages.filter((id) => !livePageIds.has(id)).map((id) => ({ type: 'PAGE' as const, id })),
+      ...indexedPages
+        .filter((id) => !livePageIds.has(id))
+        .map((id) => ({ type: 'PAGE' as const, id })),
       ...indexedArticles
         .filter((id) => !liveArticleIds.has(id))
         .map((id) => ({ type: 'HELP_ARTICLE' as const, id })),

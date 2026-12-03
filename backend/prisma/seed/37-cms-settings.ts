@@ -17,9 +17,27 @@ interface Setting {
 }
 
 const SETTINGS: Setting[] = [
-  { key: 'site.contact_phone', value: '+91 99999 99999', valueType: 'string', group: 'content', isPublic: true },
-  { key: 'site.whatsapp_number', value: '919999999999', valueType: 'string', group: 'content', isPublic: true },
-  { key: 'site.support_email', value: 'care@clearwood.in', valueType: 'string', group: 'content', isPublic: true },
+  {
+    key: 'site.contact_phone',
+    value: '+91 99999 99999',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
+  {
+    key: 'site.whatsapp_number',
+    value: '919999999999',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
+  {
+    key: 'site.support_email',
+    value: 'care@clearwood.in',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
   {
     key: 'site.address',
     value: 'ClearWood Furnitures, Plot 14, Peenya Industrial Area, Bengaluru 560058',
@@ -27,12 +45,48 @@ const SETTINGS: Setting[] = [
     group: 'content',
     isPublic: true,
   },
-  { key: 'site.gstin_display', value: '29AABCC1234D1ZP', valueType: 'string', group: 'content', isPublic: true },
-  { key: 'site.social.instagram', value: 'https://instagram.com/clearwoodfurnitures', valueType: 'string', group: 'content', isPublic: true },
-  { key: 'site.social.facebook', value: 'https://facebook.com/clearwoodfurnitures', valueType: 'string', group: 'content', isPublic: true },
-  { key: 'site.social.youtube', value: 'https://youtube.com/@clearwoodfurnitures', valueType: 'string', group: 'content', isPublic: true },
-  { key: 'site.social.pinterest', value: 'https://pinterest.com/clearwoodfurnitures', valueType: 'string', group: 'content', isPublic: true },
-  { key: 'site.social.linkedin', value: 'https://linkedin.com/company/clearwoodfurnitures', valueType: 'string', group: 'content', isPublic: true },
+  {
+    key: 'site.gstin_display',
+    value: '29AABCC1234D1ZP',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
+  {
+    key: 'site.social.instagram',
+    value: 'https://instagram.com/clearwoodfurnitures',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
+  {
+    key: 'site.social.facebook',
+    value: 'https://facebook.com/clearwoodfurnitures',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
+  {
+    key: 'site.social.youtube',
+    value: 'https://youtube.com/@clearwoodfurnitures',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
+  {
+    key: 'site.social.pinterest',
+    value: 'https://pinterest.com/clearwoodfurnitures',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
+  {
+    key: 'site.social.linkedin',
+    value: 'https://linkedin.com/company/clearwoodfurnitures',
+    valueType: 'string',
+    group: 'content',
+    isPublic: true,
+  },
   {
     key: 'site.business_hours',
     value: 'Monday to Saturday, 10am to 7pm. Sunday by appointment.',
@@ -40,8 +94,20 @@ const SETTINGS: Setting[] = [
     group: 'content',
     isPublic: true,
   },
-  { key: 'site.announcement_enabled', value: 'true', valueType: 'boolean', group: 'content', isPublic: true },
-  { key: 'site.newsletter_enabled', value: 'true', valueType: 'boolean', group: 'content', isPublic: true },
+  {
+    key: 'site.announcement_enabled',
+    value: 'true',
+    valueType: 'boolean',
+    group: 'content',
+    isPublic: true,
+  },
+  {
+    key: 'site.newsletter_enabled',
+    value: 'true',
+    valueType: 'boolean',
+    group: 'content',
+    isPublic: true,
+  },
   {
     key: 'site.usp_lines',
     value: JSON.stringify([
@@ -72,7 +138,13 @@ const SETTINGS: Setting[] = [
   },
   { key: 'seo.og_default_media_id', value: '', valueType: 'string', group: 'seo', isPublic: true },
   { key: 'seo.robots_extra', value: '', valueType: 'string', group: 'seo', isPublic: false },
-  { key: 'seo.google_site_verification', value: '', valueType: 'string', group: 'seo', isPublic: false },
+  {
+    key: 'seo.google_site_verification',
+    value: '',
+    valueType: 'string',
+    group: 'seo',
+    isPublic: false,
+  },
 
   // Private: widening this is a security decision, not a content one.
   {

@@ -37,9 +37,7 @@ const FORBIDDEN = [
 ];
 
 function tracked(staged) {
-  const args = staged
-    ? ['diff', '--cached', '--name-only', '--diff-filter=ACM']
-    : ['ls-files'];
+  const args = staged ? ['diff', '--cached', '--name-only', '--diff-filter=ACM'] : ['ls-files'];
 
   return execFileSync('git', args, { encoding: 'utf8' })
     .split('\n')
