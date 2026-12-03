@@ -95,6 +95,26 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
 export const CASE_SENSITIVE_COLLATION = 'utf8mb4_bin';
 
 /**
+ * Compares the columns a database actually collates `utf8mb4_bin`, as `Table.column`, with the
+ * register, in both directions: a registered column that lost the collation compares opaque values
+ * case-insensitively, and a binary column nobody registered is a contract nobody wrote down.
+ */
+export function compareWithRegister(binaryColumns: Iterable<string>): {
+  notBinary: string[];
+  unregistered: string[];
+} {
+  const binary = new Set(binaryColumns);
+  const registered = new Set(
+    CASE_SENSITIVE_COLUMNS.map((entry) => `${entry.table}.${entry.column}`),
+  );
+
+  return {
+    notBinary: [...registered].filter((name) => !binary.has(name)),
+    unregistered: [...binary].filter((name) => !registered.has(name)),
+  };
+}
+
+/**
  * Columns the heuristic flags as opaque but which are deliberately left case-INSENSITIVE.
  *
  * The register above can only be checked against itself: it cannot notice a NEW column that should

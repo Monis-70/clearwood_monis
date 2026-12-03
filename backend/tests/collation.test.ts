@@ -8,6 +8,7 @@ import {
   CASE_INSENSITIVE_BY_DECISION,
   CASE_SENSITIVE_COLLATION,
   CASE_SENSITIVE_COLUMNS,
+  compareWithRegister,
 } from '../src/db/caseSensitiveColumns';
 
 /**
@@ -257,5 +258,28 @@ describe('case-sensitive columns', () => {
     expect(found, 'a coupon code must be findable whatever case it is typed in').toHaveLength(1);
 
     await prisma.coupon.deleteMany({ where: { code: code.toUpperCase() } });
+  });
+});
+
+/** AUDIT A-057: the comparison `npm run preflight` runs against a live database. */
+describe('compareWithRegister', () => {
+  const registered = CASE_SENSITIVE_COLUMNS.map((entry) => `${entry.table}.${entry.column}`);
+
+  it('names a registered column that lost the collation and a binary column nobody registered', () => {
+    // G1: the column taken out must be a real register entry.
+    expect(registered.length).toBeGreaterThan(30);
+    const [lost, ...kept] = registered;
+
+    expect(compareWithRegister([...kept, 'Product.notInTheRegister'])).toEqual({
+      notBinary: [lost],
+      unregistered: ['Product.notInTheRegister'],
+    });
+  });
+
+  it('reports nothing for a database that matches the register, whatever the order', () => {
+    expect(compareWithRegister([...registered].reverse())).toEqual({
+      notBinary: [],
+      unregistered: [],
+    });
   });
 });

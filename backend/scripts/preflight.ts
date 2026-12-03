@@ -5,7 +5,7 @@ import dotenv from 'dotenv';
 import mysql from 'mysql2/promise';
 
 import { findPlaceholderSecrets, readExamplePlaceholders } from '../src/config/productionSecrets';
-import { CASE_SENSITIVE_COLLATION, CASE_SENSITIVE_COLUMNS } from '../src/db/caseSensitiveColumns';
+import { CASE_SENSITIVE_COLLATION, compareWithRegister } from '../src/db/caseSensitiveColumns';
 
 /**
  * `npm run preflight` — everything a deployer should confirm before starting the process.
@@ -179,18 +179,14 @@ async function checkDatabase(): Promise<void> {
       'SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM information_schema.columns WHERE table_schema = DATABASE() AND collation_name = ?',
       [CASE_SENSITIVE_COLLATION],
     );
-    const binary = new Set(collated.map((row) => `${String(row.t)}.${String(row.c)}`));
-    const registered = new Set(
-      CASE_SENSITIVE_COLUMNS.map((entry) => `${entry.table}.${entry.column}`),
-    );
-    const notBinary = [...registered].filter((name) => !binary.has(name));
-    const unregistered = [...binary].filter((name) => !registered.has(name));
+    const binary = collated.map((row) => `${String(row.t)}.${String(row.c)}`);
+    const { notBinary, unregistered } = compareWithRegister(binary);
 
     record(
       `case-sensitive columns are collated ${CASE_SENSITIVE_COLLATION}`,
       notBinary.length === 0 && unregistered.length === 0,
       [
-        `${binary.size} columns`,
+        `${binary.length} columns`,
         ...(notBinary.length > 0
           ? [`registered but not ${CASE_SENSITIVE_COLLATION}: ${notBinary.join(', ')}`]
           : []),
