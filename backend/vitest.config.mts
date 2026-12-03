@@ -39,5 +39,13 @@ export default defineConfig({
     maxWorkers: 8,
     hookTimeout: 180_000,
     testTimeout: 30_000,
+    // Off unless `--coverage` is passed (`npm run test:coverage`, `stack.ps1 backend-test --coverage`).
+    // The quality gate reads coverage-summary.json: at least 85 % of lines in every touched module.
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.ts'],
+      reporter: ['text-summary', 'json-summary', 'html'],
+      reportsDirectory: './coverage',
+    },
   },
 });
