@@ -1812,10 +1812,10 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 **Contract pins and the BC register drift; one BC number names two things.** P2 · contracts · LIVE · CONFIRMED · Phase 2, Phase 8 (handoff)
 
-- **Evidence.** `admin_clearwood/contracts/manifest.json:4` pins `e37609f` (backend HEAD `bf82c0b`; only `shared/src/types/cart.ts` differs, `droppedCoupon`, unused by the admin); `frontend_clearwood/docs/PRODUCTION_REVIEW.md:216` still lists BC-13 as open (done in `e591889`); "BC-11" means "export the CMS DTOs" at `frontend_clearwood/docs/DECISIONS.md:405` and "tree tile renditions" in 02B; BC-26 to BC-29 exist only in `frontend_clearwood/docs/prompts/10-auth-account.md:117-139`; there is no `docs/CONTRACT_CHANGES.md`.
+- **Evidence.** `admin_clearwood/contracts/manifest.json:4` pins `e37609f` (backend HEAD `bf82c0b`; only `shared/src/types/cart.ts` differs, `droppedCoupon`, unused by the admin); `frontend_clearwood/docs/PRODUCTION_REVIEW.md:216` still lists BC-13 as open (done in `e591889`); "BC-11" means "export the CMS DTOs" at `frontend_clearwood/docs/DECISIONS.md:405` and "tree tile renditions" in 02B; BC-26 to BC-29 exist only in `frontend_clearwood/docs/prompts/10-auth-account.md:117-139`; there is no `docs/CONTRACT_CHANGES.md`. Behaviour drifts too: the admin's real-stack e2e `e2e-real/backend-alignment.spec.ts:69` (written against `e37609f`) fails deterministically because backend `524633b` deliberately keeps specifications a product already holds editable after their attribute is unlinked (`product.admin.service.ts:636-644`), where the test expects a refusal.
 - **Impact.** The DTO-export request cannot be tracked separately; readers believe closed gaps are open; the admin's `contracts:check --against-backend` is red for a change it does not consume.
 - **Fix.** Create `docs/CONTRACT_CHANGES.md`; the admin re-pins (handoff); one BC register with unique ids (the DTO export gets its own id) that both clients link to.
-- **Test.** `npm run contracts:check -- --against-backend` is green in both clients after the handoff.
+- **Test.** `npm run contracts:check -- --against-backend` is green in both clients after the handoff, and the admin's `npm run e2e:real` passes with `backend-alignment.spec.ts:69` updated.
 
 ### A-158
 
