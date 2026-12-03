@@ -22,6 +22,7 @@
     "db:reset": "node scripts/sync-prisma-provider.cjs && prisma migrate reset --force",
     "admin:reset-password": "tsx scripts/reset-admin-password.ts",
     "listing:reconcile": "tsx scripts/reconcile-listing.ts",
+    "catalog:backfill-category-attributes": "tsx scripts/backfill-category-attributes.ts",
     "postinstall": "node scripts/ensure-env.cjs && node scripts/sync-prisma-provider.cjs && prisma generate"
   },
   "prisma": {

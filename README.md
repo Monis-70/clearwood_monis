@@ -604,24 +604,24 @@ The full request collection is in
 
 ## Prompt 10A — CMS verification
 
-| Do this                                                    | You should see                                                        |
-| ---------------------------------------------------------- | --------------------------------------------------------------------- |
+| Do this                                                     | You should see                                                               |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `GET /api/v1/content/home`                                  | 13 blocks, each hydrated: product cards priced, categories and FAQs resolved |
-| Repeat with the returned `ETag` as `If-None-Match`          | `304` with no body                                                    |
-| `GET /api/v1/content/home?device=MOBILE`                    | `DESKTOP_ONLY` blocks gone                                            |
-| `GET /api/v1/content/pages/privacy-policy`                  | A `RICH_TEXT` block whose HTML was sanitised when it was saved        |
-| `GET /api/v1/content/pages/<a draft slug>`                  | `404` — never `403`; a draft does not exist for the public            |
-| Publish a page with no blocks                               | `422 PAGE_NOT_PUBLISHABLE` listing **every** blocker at once          |
-| Publish a page whose block points at a deleted product      | `422` with `BLOCK_REFERENCE_MISSING` and the offending ids            |
-| Save a `CUSTOM_HTML` block containing `<script>`            | Stored sanitised; the original survives in `rawConfig` for editing    |
-| Rename a page's slug, then `GET /api/v1/catalog/resolve`    | `type: REDIRECT`, `statusCode: 301`                                   |
-| Restore revision 1                                          | A **new** revision is written; the count goes up, never down          |
-| Add a nav item of type `PAGE` pointing at a draft           | `422` — the main navigation may not contain a 404                     |
-| Add a nav item with url `//evil.example.com`                | `422` — a protocol-relative URL resolves off-site                     |
-| Reorder the MAIN menu, then `GET /api/v1/navigation/MAIN`   | The new order, on the very next call                                  |
-| `PUT /api/v1/admin/content/settings` with a `payment.*` key | `422` — the content screen is not a back door                         |
-| `GET /sitemap-pages.xml`                                    | Published pages only; `noIndex` and drafts absent, `lastmod` present  |
-| `GET /robots.txt`                                           | Rendered from settings, with the sitemap URL                          |
+| Repeat with the returned `ETag` as `If-None-Match`          | `304` with no body                                                           |
+| `GET /api/v1/content/home?device=MOBILE`                    | `DESKTOP_ONLY` blocks gone                                                   |
+| `GET /api/v1/content/pages/privacy-policy`                  | A `RICH_TEXT` block whose HTML was sanitised when it was saved               |
+| `GET /api/v1/content/pages/<a draft slug>`                  | `404` — never `403`; a draft does not exist for the public                   |
+| Publish a page with no blocks                               | `422 PAGE_NOT_PUBLISHABLE` listing **every** blocker at once                 |
+| Publish a page whose block points at a deleted product      | `422` with `BLOCK_REFERENCE_MISSING` and the offending ids                   |
+| Save a `CUSTOM_HTML` block containing `<script>`            | Stored sanitised; the original survives in `rawConfig` for editing           |
+| Rename a page's slug, then `GET /api/v1/catalog/resolve`    | `type: REDIRECT`, `statusCode: 301`                                          |
+| Restore revision 1                                          | A **new** revision is written; the count goes up, never down                 |
+| Add a nav item of type `PAGE` pointing at a draft           | `422` — the main navigation may not contain a 404                            |
+| Add a nav item with url `//evil.example.com`                | `422` — a protocol-relative URL resolves off-site                            |
+| Reorder the MAIN menu, then `GET /api/v1/navigation/MAIN`   | The new order, on the very next call                                         |
+| `PUT /api/v1/admin/content/settings` with a `payment.*` key | `422` — the content screen is not a back door                                |
+| `GET /sitemap-pages.xml`                                    | Published pages only; `noIndex` and drafts absent, `lastmod` present         |
+| `GET /robots.txt`                                           | Rendered from settings, with the sitemap URL                                 |
 
 The full request collection is in [docs/api/10a-cms.http](docs/api/10a-cms.http) — it runs top to
 bottom and includes the whole admin walkthrough.
@@ -820,11 +820,12 @@ untouched — only `backend/.env` changes.
 
 ## Troubleshooting
 
-| Symptom                                                               | Fix                                                                                                                                                                 |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `EADDRINUSE 7180/7181/7182`                                           | the ports are reserved; stop whatever holds them rather than changing the port                                                                                      |
-| Storefront badge is red                                               | the API is not running, or `CORS_ORIGINS` does not list the frontend origin                                                                                         |
-| `Invalid environment configuration` on boot                           | the message lists every offending key; compare with `backend/.env.example`                                                                                          |
-| `prisma generate` fails with `unable to get local issuer certificate` | corporate TLS interception — run installs with `$env:NODE_OPTIONS="--use-system-ca"` (Node 20+ with a system CA store) or set `NODE_EXTRA_CA_CERTS` to your root CA |
-| `npm install` reports skipped install scripts                         | run `npm approve-scripts --allow-scripts-pending` (npm 11+) so Prisma and esbuild can fetch their binaries                                                          |
-| `/ready` says `degraded`                                              | Redis is unreachable; reads are served from MySQL and rate limits count per process until it returns — check `REDIS_URL`                                            |
+| Symptom                                                               | Fix                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EADDRINUSE 7180/7181/7182`                                           | the ports are reserved; stop whatever holds them rather than changing the port                                                                                                                                                           |
+| Storefront badge is red                                               | the API is not running, or `CORS_ORIGINS` does not list the frontend origin                                                                                                                                                              |
+| `Invalid environment configuration` on boot                           | the message lists every offending key; compare with `backend/.env.example`                                                                                                                                                               |
+| `prisma generate` fails with `unable to get local issuer certificate` | corporate TLS interception — run installs with `$env:NODE_OPTIONS="--use-system-ca"` (Node 20+ with a system CA store) or set `NODE_EXTRA_CA_CERTS` to your root CA                                                                      |
+| `npm install` reports skipped install scripts                         | run `npm approve-scripts --allow-scripts-pending` (npm 11+) so Prisma and esbuild can fetch their binaries                                                                                                                               |
+| `/ready` says `degraded`                                              | Redis is unreachable; reads are served from MySQL and rate limits count per process until it returns — check `REDIS_URL`                                                                                                                 |
+| Seed products refuse "Publish now" with `INVALID_CATEGORY_ATTRIBUTES` | the database was seeded before the category tree linked those attributes: `npm run catalog:backfill-category-attributes --workspace backend` lists the missing links, add `-- --apply` to create them (existing links are never changed) |

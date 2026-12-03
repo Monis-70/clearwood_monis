@@ -5,6 +5,7 @@ import { productAdminService } from '../src/modules/catalog-admin/product.admin.
 import { invalidateCatalogCache } from '../src/services/categoryAttribute.service';
 import { mark } from '../src/utils/uniqueMark';
 
+import { backfillCategoryAttributes } from '../prisma/seed/backfill-category-attributes';
 import {
   CATEGORY_ATTRIBUTE_OVERRIDES,
   CATEGORY_TREE,
@@ -140,5 +141,54 @@ describe('F14: the gate itself is unchanged', () => {
 
     const blockers = await productAdminService.publishBlockers(productId);
     expect(blockers.map((row) => row.code)).not.toContain('INVALID_CATEGORY_ATTRIBUTES');
+  });
+});
+
+describe('BC-22: a database seeded before F14 is backfilled', () => {
+  it('re-adds the declared links it lacks, unblocks the products, and is idempotent', async () => {
+    // A seed run only links categories it creates, so an older database keeps them unlinked:
+    // remove every declared link that lets one demo product hold one of its specs.
+    const declared = new Map<string, Set<string>>();
+    const chain = new Map<string, string[]>();
+    const walk = (nodes: SeedCategory[], ancestors: string[]) => {
+      for (const node of nodes) {
+        const codes = [
+          ...(node.attributes ?? []),
+          ...(CATEGORY_ATTRIBUTE_OVERRIDES[node.slug] ?? []).map((row) => row.code),
+        ];
+        declared.set(node.slug, new Set(codes));
+        chain.set(node.slug, [...ancestors, node.slug]);
+        walk(node.children ?? [], [...ancestors, node.slug]);
+      }
+    };
+    walk(CATEGORY_TREE, []);
+
+    const seeded = DEMO_PRODUCTS.find((row) => row.specs.length > 0)!;
+    const code = seeded.specs[0]!.attribute;
+    const slugs = chain.get(seeded.categories[0]!)!.filter((slug) => declared.get(slug)!.has(code));
+    expect(slugs.length).toBeGreaterThan(0);
+
+    const attribute = await prisma.attribute.findUniqueOrThrow({ where: { code } });
+    const categories = await prisma.category.findMany({ where: { slug: { in: slugs } } });
+    await prisma.categoryAttribute.deleteMany({
+      where: { attributeId: attribute.id, categoryId: { in: categories.map((row) => row.id) } },
+    });
+    await invalidateCatalogCache('attributes');
+
+    const product = await prisma.product.findUniqueOrThrow({ where: { sku: seeded.sku } });
+    const before = await productAdminService.publishBlockers(product.id);
+    expect(before.map((row) => row.code)).toContain('INVALID_CATEGORY_ATTRIBUTES');
+
+    const expected = slugs.map((slug) => ({ categorySlug: slug, attributeCode: code }));
+    const dryRun = await backfillCategoryAttributes(false);
+    expect(dryRun.created).toBe(0);
+    expect(dryRun.missing).toEqual(expect.arrayContaining(expected));
+    expect(dryRun.missing).toHaveLength(expected.length);
+
+    expect(await backfillCategoryAttributes(true)).toMatchObject({ created: expected.length });
+    const after = await productAdminService.publishBlockers(product.id);
+    expect(after.map((row) => row.code)).not.toContain('INVALID_CATEGORY_ATTRIBUTES');
+
+    expect(await backfillCategoryAttributes(true)).toEqual({ missing: [], created: 0 });
   });
 });
