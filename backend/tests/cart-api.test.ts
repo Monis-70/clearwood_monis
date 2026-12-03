@@ -494,6 +494,91 @@ describe('validation', () => {
     expect(coupon.rejectionCode).toBeTruthy();
     expect(response.body.data.breakdown.discountPaise).toBe(0);
   });
+
+  it('names the coupon autoFix dropped (BC-25)', async () => {
+    const guest = new Guest();
+    const added = await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA });
+    // A coupon the admin has since deleted.
+    await prisma.cart.update({
+      where: { id: added.body.data.id },
+      data: { couponCode: 'GONE-SINCE-ADDED' },
+    });
+
+    const fixed = await request(app)
+      .post(`${API}/cart/validate?autoFix=true`)
+      .set('Cookie', guest.cookie)
+      .send({});
+
+    expect(fixed.status).toBe(200);
+    expect(fixed.body.data.droppedCoupon).toBe('GONE-SINCE-ADDED');
+    const cart = await prisma.cart.findUniqueOrThrow({ where: { id: added.body.data.id } });
+    expect(cart.couponCode).toBeNull();
+
+    const reported = await guest.post('/cart/validate');
+    expect(reported.body.data.droppedCoupon).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------- cart version */
+
+describe('cart version (BC-24)', () => {
+  it('moves on every change the shopper makes, and not on a read', async () => {
+    const guest = new Guest();
+    const added = (
+      await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA })
+    ).body.data;
+    const lineId = added.lines[0].id as string;
+
+    const read = (await guest.get('/cart')).body.data.version as number;
+    expect(read).toBe(added.version);
+
+    const versions = [read];
+    versions.push((await guest.patch(`/cart/items/${lineId}`, { qty: 2 })).body.data.version);
+    versions.push((await guest.put('/cart/pincode', { pincode: '400001' })).body.data.version);
+    versions.push((await guest.post(`/cart/items/${lineId}/save-for-later`)).body.data.version);
+    versions.push((await guest.post(`/cart/items/${lineId}/move-to-cart`)).body.data.version);
+    versions.push((await guest.delete(`/cart/items/${lineId}`)).body.data.version);
+
+    for (let index = 1; index < versions.length; index += 1) {
+      expect(versions[index]).toBeGreaterThan(versions[index - 1]!);
+    }
+  });
+
+  it('refuses a write made against an older version with If-Match', async () => {
+    const guest = new Guest();
+    const added = (
+      await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA })
+    ).body.data;
+    const lineId = added.lines[0].id as string;
+    const seen = added.version as number;
+
+    // Another tab changes the cart first.
+    const other = await request(app)
+      .patch(`${API}/cart/items/${lineId}`)
+      .set('Cookie', guest.cookie)
+      .set('If-Match', String(seen))
+      .send({ qty: 3 });
+    expect(other.status).toBe(200);
+
+    const stale = await request(app)
+      .patch(`${API}/cart/items/${lineId}`)
+      .set('Cookie', guest.cookie)
+      .set('If-Match', `"${seen}"`)
+      .send({ qty: 5 });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error.code).toBe('CART_CONFLICT');
+    expect(stale.body.error.details.currentVersion).toBe(other.body.data.version);
+    expect((await guest.get('/cart')).body.data.lines[0].qty).toBe(3);
+
+    const malformed = await request(app)
+      .delete(`${API}/cart/items/${lineId}`)
+      .set('Cookie', guest.cookie)
+      .set('If-Match', 'yesterday');
+    expect(malformed.status).toBe(422);
+
+    const withoutHeader = await guest.delete(`/cart/items/${lineId}`);
+    expect(withoutHeader.status).toBe(200);
+  });
 });
 
 /* ---------------------------------------------------------------------- merge */

@@ -54,6 +54,23 @@ function ownerForWrite(req: Request, res: Response): CartOwner {
   return owner;
 }
 
+const IF_MATCH = /^\s*(?:W\/)?"?(\d{1,9})"?\s*$/;
+
+/** BC-24: a write may name the cart version the shopper saw (`If-Match`); a newer cart is a 409. */
+function assertFresh(req: Request, cart: CartWithItems): void {
+  const header = req.get('If-Match');
+  if (header === undefined) return;
+
+  const match = IF_MATCH.exec(header);
+  if (!match)
+    throw AppError.validation('If-Match must be the cart version', { header: 'If-Match' });
+  if (Number(match[1]) !== cart.version) {
+    throw new AppError(409, 'CART_CONFLICT', 'Your cart changed in another tab — reload', {
+      currentVersion: cart.version,
+    });
+  }
+}
+
 export const cartController = {
   /** A read never mints a cookie: a first-time visitor browsing away leaves no trace. */
   async get(req: Request, res: Response): Promise<void> {
@@ -79,6 +96,7 @@ export const cartController = {
   async updateItem(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
     const { lineId } = req.params as { lineId: string };
 
     const updated = await cartService.updateItem(cart, lineId, req.body as CartUpdateItemInput);
@@ -88,6 +106,7 @@ export const cartController = {
   async removeItem(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
     const { lineId } = req.params as { lineId: string };
 
     const updated = await cartService.removeItem(cart, lineId);
@@ -98,6 +117,7 @@ export const cartController = {
     return async (req: Request, res: Response): Promise<void> => {
       const owner = ownerForWrite(req, res);
       const cart = await cartService.getOrCreate(owner);
+      assertFresh(req, cart);
       const { lineId } = req.params as { lineId: string };
 
       const updated = await cartService.setSaveState(cart, lineId, saveState);
@@ -108,6 +128,7 @@ export const cartController = {
   async moveToWishlist(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
     const { lineId } = req.params as { lineId: string };
 
     const item = cart.items.find((line) => line.id === lineId);
@@ -131,6 +152,7 @@ export const cartController = {
   async reorder(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
 
     const updated = await cartService.reorder(cart, (req.body as CartReorderInput).items);
     ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
@@ -139,6 +161,7 @@ export const cartController = {
   async clear(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
 
     const updated = await cartService.clear(cart);
     ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
@@ -147,6 +170,7 @@ export const cartController = {
   async setPincode(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
 
     const updated = await cartService.setPincode(cart, (req.body as CartPincodeInput).pincode);
     ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
@@ -155,6 +179,7 @@ export const cartController = {
   async applyCoupon(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
 
     const outcome = await cartService.applyCoupon(cart, (req.body as CartCouponInput).code);
     const updated = await cartService.reload(cart.id);
@@ -166,6 +191,7 @@ export const cartController = {
   async removeCoupon(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
 
     const updated = await cartService.removeCoupon(cart);
     ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));

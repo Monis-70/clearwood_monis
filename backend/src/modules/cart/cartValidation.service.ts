@@ -104,6 +104,7 @@ export const cartValidationService = {
   ): Promise<CartValidationDto> {
     const issues: CartIssueDto[] = [];
     const fixes: CartValidationDto['fixes'] = [];
+    let droppedCoupon: string | null = null;
 
     const facts = await (options.facts ?? this.factsFor(cart));
 
@@ -261,11 +262,12 @@ export const cartValidationService = {
           );
 
           if (options.autoFix) {
-            await cartRepository.touch(cart.id, { couponCode: null });
+            await cartRepository.touch(cart.id, { couponCode: null, version: { increment: 1 } });
             await cartRepository.recordEvent(cart.id, 'COUPON_DROPPED', {
               code: cart.couponCode,
               rejectionCode: result.rejectionCode,
             });
+            droppedCoupon = cart.couponCode;
           }
         }
       }
@@ -283,6 +285,7 @@ export const cartValidationService = {
       isCheckoutReady: blockingCount === 0 && facts.length > 0,
       blockingCount,
       fixes,
+      droppedCoupon,
     };
   },
 };

@@ -161,6 +161,8 @@ export interface CartValidationDto {
   blockingCount: number;
   /** Populated only when `autoFix=true`. */
   fixes: { lineId: string; action: 'CLAMPED' | 'REMOVED'; fromQty?: number; toQty?: number }[];
+  /** The coupon code `autoFix=true` took off the cart because it no longer applies (BC-25). */
+  droppedCoupon: string | null;
 }
 
 export interface CartMergeReportDto {

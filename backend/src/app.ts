@@ -48,6 +48,8 @@ const corsOptions: CorsOptions = {
     // Without this the browser cannot send the key at all, and a retried checkout would place a
     // second order.
     'Idempotency-Key',
+    // Cart writes may carry the version the shopper saw (BC-24).
+    'If-Match',
   ],
   exposedHeaders: ['X-Request-Id'],
   maxAge: 600,

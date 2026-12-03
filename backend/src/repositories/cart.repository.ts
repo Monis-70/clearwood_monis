@@ -92,7 +92,8 @@ export const cartRepository = {
       quantityTotal: items.reduce((total, item) => total + item.qty, 0),
     };
 
-    await prisma.cart.update({ where: { id }, data: counts });
+    // Every item change ends here, so this is where the cart's version moves (BC-24).
+    await prisma.cart.update({ where: { id }, data: { ...counts, version: { increment: 1 } } });
     return counts;
   },
 

@@ -91,6 +91,11 @@ Content-Type: application/json
 ### 13. A tiny payload for the header badge.
 GET {{api}}/cart/summary
 
+### 13b. BC-24: a write may carry the cart `version` the page last saw. Every change moves the
+### version, so an older one answers 409 CART_CONFLICT with details.currentVersion.
+DELETE {{api}}/cart/items/{{lineId}}
+If-Match: 0
+
 ### --------------------------------------------------- validation
 
 ### 14. Validate the deliberately broken seeded cart's shape of problems: OUT_OF_STOCK and
@@ -98,6 +103,7 @@ GET {{api}}/cart/summary
 POST {{api}}/cart/validate
 
 ### 15. Same call with autoFix — quantities are clamped and the fixes are reported, never silent.
+### A coupon that no longer applies is taken off and named in `droppedCoupon` (BC-25).
 POST {{api}}/cart/validate?autoFix=true
 
 ### ------------------------------------------------------ logging in

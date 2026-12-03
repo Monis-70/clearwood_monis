@@ -252,11 +252,12 @@ export const cartService = {
     items: { lineId: string; position: number }[],
   ): Promise<CartWithItems> {
     await cartRepository.reposition(cart.id, items);
+    await cartRepository.touch(cart.id, { version: { increment: 1 } });
     return this.reload(cart.id);
   },
 
   async setPincode(cart: CartWithItems, pincode: string): Promise<CartWithItems> {
-    await cartRepository.touch(cart.id, { pincode });
+    await cartRepository.touch(cart.id, { pincode, version: { increment: 1 } });
     await cartRepository.recordEvent(cart.id, 'PINCODE_SET', { pincode });
     return this.reload(cart.id);
   },
@@ -286,7 +287,7 @@ export const cartService = {
       };
     }
 
-    await cartRepository.touch(cart.id, { couponCode: result.code });
+    await cartRepository.touch(cart.id, { couponCode: result.code, version: { increment: 1 } });
     await cartRepository.recordEvent(cart.id, 'COUPON_APPLIED', { code: result.code });
 
     return {
@@ -300,7 +301,7 @@ export const cartService = {
 
   async removeCoupon(cart: CartWithItems): Promise<CartWithItems> {
     if (cart.couponCode) {
-      await cartRepository.touch(cart.id, { couponCode: null });
+      await cartRepository.touch(cart.id, { couponCode: null, version: { increment: 1 } });
       await cartRepository.recordEvent(cart.id, 'COUPON_REMOVED', { code: cart.couponCode });
     }
     return this.reload(cart.id);

@@ -71,6 +71,17 @@ const unauthorised = { 401: jsonContent(errorBodySchema, 'Not authenticated') };
 const forbidden = { 403: jsonContent(errorBodySchema, 'Missing permission or CSRF token') };
 const notFoundResponse = { 404: jsonContent(errorBodySchema, 'No such record') };
 
+/** BC-24: every cart write except add and validate accepts the version the shopper saw. */
+const ifMatchHeaders = z.object({
+  'If-Match': z
+    .string()
+    .optional()
+    .describe('The cart `version` the caller last saw; a newer cart answers 409 CART_CONFLICT'),
+});
+const staleCart = {
+  409: jsonContent(errorBodySchema, 'CART_CONFLICT — the cart changed since that version'),
+};
+
 export const cartRouter: Router = Router();
 export const adminCartRouter: Router = Router();
 
@@ -156,10 +167,17 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/items/{lineId}`,
   tags: ['Cart'],
   summary: 'Change a line quantity or note',
-  request: { params: lineParamSchema, body: jsonContent(cartUpdateItemSchema, 'Change') },
+  request: {
+    params: lineParamSchema,
+    headers: ifMatchHeaders,
+    body: jsonContent(cartUpdateItemSchema, 'Change'),
+  },
   responses: {
     200: jsonContent(successBodySchema(cartSchema), 'Cart'),
-    409: jsonContent(errorBodySchema, 'CART_CONFLICT — the line changed in another tab'),
+    409: jsonContent(
+      errorBodySchema,
+      'CART_CONFLICT — the line changed in another tab, or the cart is newer than If-Match',
+    ),
     ...notFoundResponse,
     ...commonErrorResponses,
   },
@@ -170,9 +188,10 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/items/{lineId}`,
   tags: ['Cart'],
   summary: 'Remove a line',
-  request: { params: lineParamSchema },
+  request: { params: lineParamSchema, headers: ifMatchHeaders },
   responses: {
     200: jsonContent(successBodySchema(cartSchema), 'Cart'),
+    ...staleCart,
     ...notFoundResponse,
     ...commonErrorResponses,
   },
@@ -183,9 +202,10 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/pincode`,
   tags: ['Cart'],
   summary: 'Set the delivery pincode and get per-line ETA and COD',
-  request: { body: jsonContent(cartPincodeSchema, 'Pincode') },
+  request: { headers: ifMatchHeaders, body: jsonContent(cartPincodeSchema, 'Pincode') },
   responses: {
     200: jsonContent(successBodySchema(cartSchema), 'Cart'),
+    ...staleCart,
     ...commonErrorResponses,
   },
 });
@@ -198,9 +218,10 @@ registry.registerPath({
   description:
     'Delegates to the Prompt 6 discount service; an invalid code is returned with its specific ' +
     'rejection code and is never stored on the cart.',
-  request: { body: jsonContent(cartCouponSchema, 'Code') },
+  request: { headers: ifMatchHeaders, body: jsonContent(cartCouponSchema, 'Code') },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Coupon outcome and the re-priced cart'),
+    ...staleCart,
     ...commonErrorResponses,
   },
 });
