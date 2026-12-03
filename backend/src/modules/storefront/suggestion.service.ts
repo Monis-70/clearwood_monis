@@ -1,11 +1,12 @@
 import type { SuggestionDto } from '@shared/types/storefront';
 
 import { env } from '../../config/env';
-import { cache, search, storage } from '../../container';
+import { cache, search } from '../../container';
 import { highlightRange, normalise } from '../../drivers/search';
 import { searchAnalyticsRepository } from '../../repositories/searchAnalytics.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { STOREFRONT_CACHE_PREFIXES } from '../catalog-admin/catalogCache.service';
+import { publicImageService } from '../media/publicImage.service';
 
 import { settingsService } from './storefrontSettings.service';
 
@@ -75,10 +76,20 @@ export const suggestionService = {
     if (productIds.length === 0) return new Map();
 
     const rows = await storefrontRepository.findCards(productIds);
-    const primaries = rows.flatMap((row) => {
-      const primary = row.media.find((link) => link.role === 'PRIMARY');
-      return primary ? [[row.id, storage.url(primary.media.path)] as const] : [];
-    });
-    return new Map(primaries);
+    const primaryOf = new Map(
+      rows.flatMap((row) => {
+        const primary = row.media.find((link) => link.role === 'PRIMARY');
+        return primary ? [[row.id, primary.mediaId] as const] : [];
+      }),
+    );
+
+    // BC-21: the THUMB rendition, never the original upload (an SVG has none, so it stays).
+    const images = await publicImageService.load([{ ids: primaryOf.values(), labels: ['THUMB'] }]);
+    const thumbnails = new Map<string, string>();
+    for (const [productId, mediaId] of primaryOf) {
+      const image = images.get(mediaId, ['THUMB']);
+      if (image) thumbnails.set(productId, image.sources[0]?.url ?? image.url);
+    }
+    return thumbnails;
   },
 };

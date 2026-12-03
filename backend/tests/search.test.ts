@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
-import { search } from '../src/container';
+import { search, storage } from '../src/container';
 import type {
   SearchDocumentInput,
   SearchDriver,
@@ -240,6 +240,23 @@ describe('autocomplete', () => {
 
     expect(response.status).toBe(200);
     expect(response.body.data).toStrictEqual([]);
+  });
+
+  it('gives a product suggestion its THUMB rendition, never the original upload (BC-21)', async () => {
+    const response = await request(app).get(`${API}/search/suggest?q=kabir`);
+    const product = (
+      response.body.data as { type: string; entityId: string | null; imageUrl: string | null }[]
+    ).find((row) => row.type === 'PRODUCT' && row.entityId);
+    expect(product?.imageUrl).toBeTruthy();
+
+    const primary = await prisma.productMedia.findFirstOrThrow({
+      where: { productId: product!.entityId!, role: 'PRIMARY' },
+      include: { media: { include: { variants: true } } },
+    });
+    const thumb = primary.media.variants.find((variant) => variant.label === 'THUMB');
+    expect(thumb).toBeDefined();
+    expect(product!.imageUrl).toBe(storage.url(thumb!.path));
+    expect(product!.imageUrl).not.toBe(storage.url(primary.media.path));
   });
 });
 
