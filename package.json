@@ -9,18 +9,14 @@
   },
   "workspaces": [
     "backend",
-    "frontend/web",
-    "frontend/admin",
     "shared"
   ],
   "scripts": {
-    "dev": "concurrently -k -n api,web,admin -c blue,green,magenta \"npm:dev:backend\" \"npm:dev:web\" \"npm:dev:admin\"",
+    "dev": "npm run dev --workspace backend",
     "dev:backend": "npm run dev --workspace backend",
-    "dev:web": "npm run dev --workspace frontend/web",
-    "dev:admin": "npm run dev --workspace frontend/admin",
-    "build": "npm run build --workspace shared && npm run build --workspace backend && npm run build --workspace frontend/web && npm run build --workspace frontend/admin",
+    "build": "npm run build --workspace shared && npm run build --workspace backend",
     "test": "npm run test --workspace shared && npm run test --workspace backend",
-    "typecheck": "npm run typecheck --workspace shared && npm run typecheck --workspace backend && npm run typecheck --workspace frontend/web && npm run typecheck --workspace frontend/admin",
+    "typecheck": "npm run typecheck --workspace shared && npm run typecheck --workspace backend",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "check:secrets": "node scripts/check-secrets.mjs",
@@ -39,7 +35,6 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
-    "concurrently": "^9.1.0",
     "eslint": "^9.17.0",
     "eslint-config-prettier": "^9.1.0",
     "globals": "^15.14.0",

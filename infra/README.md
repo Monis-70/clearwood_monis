@@ -43,7 +43,7 @@ npm ci
 npm run build
 ```
 
-`npm run build` compiles `shared`, then `backend`, then both frontends.
+`npm run build` compiles `shared`, then `backend`.
 
 ---
 

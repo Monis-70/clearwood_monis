@@ -35,12 +35,10 @@ configuration change, never a code change.
 npm install          # also creates backend/.env and generates the Prisma client
 npm run db:migrate   # applies the init_foundation migration to backend/prisma/dev.db
 npm run db:seed      # idempotent: seeds the public AppSetting rows
-npm run dev          # API + storefront + admin, all three at once
+npm run dev          # the API; the storefront and admin panel live in their own repositories
 ```
 
 > `npm install` copies `backend/.env.example` to `backend/.env` if it does not exist.
-> Copy `frontend/web/.env.example` and `frontend/admin/.env.example` to `.env` too if you want to
-> override the defaults — both apps fall back to `http://localhost:7180/api/v1`.
 
 ## Ports (reserved — never change)
 
@@ -94,10 +92,10 @@ Run these in order from the repo root. Every command must succeed.
 ### 1. Types, lint and tests
 
 ```powershell
-npm run typecheck    # 4 workspaces, zero errors
+npm run typecheck    # shared and backend, zero errors
 npm run lint         # eslint ., zero problems
 npm test             # 17 shared tests + 14 backend tests, all passing
-npm run build        # shared -> backend -> web -> admin, all green
+npm run build        # shared -> backend, all green
 ```
 
 Expected tail of `npm test`:
@@ -793,14 +791,13 @@ clearwood/
 
 ## Scripts
 
-| Script                                                      | What it does                          |
-| ----------------------------------------------------------- | ------------------------------------- |
-| `npm run dev`                                               | API + storefront + admin concurrently |
-| `npm run dev:backend` / `dev:web` / `dev:admin`             | one surface at a time                 |
-| `npm run build`                                             | shared → backend → web → admin        |
-| `npm test`                                                  | shared + backend suites               |
-| `npm run typecheck` / `lint` / `format`                     | quality gates                         |
-| `npm run db:migrate` / `db:seed` / `db:studio` / `db:reset` | Prisma workflows                      |
+| Script                                                      | What it does            |
+| ----------------------------------------------------------- | ----------------------- |
+| `npm run dev` / `npm run dev:backend`                       | the API in watch mode   |
+| `npm run build`                                             | shared → backend        |
+| `npm test`                                                  | shared + backend suites |
+| `npm run typecheck` / `lint` / `format`                     | quality gates           |
+| `npm run db:migrate` / `db:seed` / `db:studio` / `db:reset` | Prisma workflows        |
 
 ## Non-negotiables
 
