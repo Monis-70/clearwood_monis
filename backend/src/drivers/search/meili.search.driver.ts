@@ -12,7 +12,7 @@ import type {
 } from './search.driver';
 
 /**
- * TODO(Prompt 17): a Meilisearch-backed implementation, for when the catalog outgrows a table
+ * TODO (A-134): a Meilisearch-backed implementation, for when the catalog outgrows a table
  * scan. Nothing wires it yet — `SEARCH_DRIVER=meili` is rejected by the factory until the methods
  * below are real.
  *

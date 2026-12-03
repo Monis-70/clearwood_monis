@@ -1,7 +1,7 @@
 import type { MailDriver } from './mail.driver';
 
 /**
- * TODO (going live):
+ * TODO (going live, A-134):
  * SMTP is deliberately NOT implemented yet — no mail credentials exist and this prompt must work
  * offline. `createMailer()` already refuses to select this driver unless every SMTP key is present.
  *

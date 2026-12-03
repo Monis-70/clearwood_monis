@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -33,6 +33,28 @@ function countOffences(files: string[]): number {
   );
 
   return Number(output.trim());
+}
+
+/** AUDIT A-142: every TODO, FIXME, XXX or HACK in code names the docs/AUDIT.md item that closes it. */
+const CODE_ROOTS = [
+  'backend/src',
+  'backend/scripts',
+  'backend/prisma',
+  'backend/tests',
+  'shared/src',
+  'scripts',
+];
+const MARKER = /\b(?:TODO|FIXME|XXX|HACK)\b/; // A-142
+const AUDIT_ID = /\bA-\d{3}\b/;
+
+function codeFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      return ['node_modules', 'dist', 'coverage'].includes(entry.name) ? [] : codeFiles(full);
+    }
+    return /\.[cm]?[jt]s$/.test(entry.name) ? [full] : [];
+  });
 }
 
 describe('repository hygiene', () => {
@@ -101,6 +123,28 @@ describe('repository hygiene', () => {
 
     expect(output, output).toContain('OK - stockQty is only written by inventory.service');
     expect(code).toBe(0);
+  });
+
+  it('names an AUDIT id in every TODO, FIXME, XXX and HACK in code (A-142)', () => {
+    const offences: string[] = [];
+    let scanned = 0;
+
+    for (const root of CODE_ROOTS) {
+      for (const file of codeFiles(path.join(repoRoot, root))) {
+        scanned += 1;
+        readFileSync(file, 'utf8')
+          .split(/\r?\n/)
+          .forEach((line, index) => {
+            if (MARKER.test(line) && !AUDIT_ID.test(line)) {
+              offences.push(`${path.relative(repoRoot, file).replace(/\\/g, '/')}:${index + 1}`);
+            }
+          });
+      }
+    }
+
+    // G1: a scan that read nothing would pass.
+    expect(scanned).toBeGreaterThan(400);
+    expect(offences, 'Tag each with the docs/AUDIT.md item that will close it.').toEqual([]);
   });
 });
 

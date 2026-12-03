@@ -977,7 +977,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 - **Evidence.** `backend/src/config/env.ts:193` allows SVG by default; `backend/src/modules/media/upload.validator.ts:108`, `:135`, `:166` match unprefixed tag names only, so `<x:script xmlns:x="http://www.w3.org/2000/svg">` survives; `backend/src/controllers/media.controller.ts:96`, `:104` and `backend/src/drivers/storage/s3.storage.ts:242` sign a PUT with the client's content type, no sniffing or size cap, and create no Media row.
 - **Impact.** A media uploader can store script-bearing SVG (local) or arbitrary HTML or JS (S3); the day media is served by nginx, S3 or a CDN without the API's headers, it is stored XSS on the media origin; every presigned upload is an orphan.
-- **Fix.** Drop SVG from the default allowlist or sanitise with a DOM-based SVG sanitiser (or rasterise); serve user SVG with `Content-Security-Policy: sandbox` or as an attachment from a cookieless origin; allowlist presign content types, enforce size, validate the object and register it through a "complete" call.
+- **Fix.** Drop SVG from the default allowlist or sanitise with a DOM-based SVG sanitiser (or rasterise); serve user SVG with `Content-Security-Policy: sandbox` or as an attachment from a cookieless origin; allowlist presign content types, enforce size, validate the object and register it through a "complete" call; decide the malware-scanning hook left at `upload.validator.ts:180` (ClamAV on the host or an object-scanning function).
 - **Test.** `validateUpload` of the prefixed-script SVG answers `UNSAFE_SVG`.
 
 ### A-065

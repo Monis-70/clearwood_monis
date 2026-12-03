@@ -158,7 +158,7 @@ export function toProductDetail(product: ProductWithDetail): ProductDetail {
 }
 
 export const productService = {
-  /** TODO(Prompt 7): the storefront PDP endpoint will call this; Prompt 2 only proves the mapping. */
+  /** TODO (A-139): only tests/catalog.test.ts calls this; the storefront PDP has its own mapping. */
   async getBySlug(slug: string, includeUnpublished = false): Promise<ProductDetail> {
     const product = await productRepository.findBySlug(slug, includeUnpublished);
     if (!product) throw AppError.notFound(`Product "${slug}" not found`, { slug });

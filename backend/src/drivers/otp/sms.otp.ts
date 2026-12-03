@@ -1,9 +1,9 @@
 import type { OtpDriver } from './otp.driver';
 
 /**
- * TODO (post-launch): SMS and WhatsApp are deliberately NOT implemented yet — no provider account
- * exists and this build must run offline. `createOtpSender()` already refuses to select either
- * driver unless SMS_API_KEY and SMS_SENDER_ID are present.
+ * TODO (post-launch, A-134): SMS and WhatsApp are deliberately NOT implemented yet — no provider
+ * account exists and this build must run offline. `createOtpSender()` already refuses to select
+ * either driver unless SMS_API_KEY and SMS_SENDER_ID are present.
  *
  * To enable later:
  *   1. Pick a provider (MSG91 / Gupshup / Twilio) and add its SDK to the backend workspace.

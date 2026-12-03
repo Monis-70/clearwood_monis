@@ -177,9 +177,9 @@ export interface VirusScanResult {
 }
 
 /**
- * TODO (post-launch): wire ClamAV (clamd on the app host) or an object-scanning lambda here and
- * mark the media QUARANTINED when it reports a signature. The hook exists now so the call site in
- * `validateUpload()` never has to move.
+ * TODO (post-launch, A-064): wire ClamAV (clamd on the app host) or an object-scanning lambda here
+ * and mark the media QUARANTINED when it reports a signature. The hook exists now so the call site
+ * in `validateUpload()` never has to move.
  */
 export async function virusScan(_buffer: Buffer): Promise<VirusScanResult> {
   return { clean: true, engine: 'noop' };
