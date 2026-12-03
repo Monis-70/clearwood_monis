@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import mysql from 'mysql2/promise';
 
 import { findPlaceholderSecrets, readExamplePlaceholders } from '../src/config/productionSecrets';
+import { CASE_SENSITIVE_COLLATION, CASE_SENSITIVE_COLUMNS } from '../src/db/caseSensitiveColumns';
 
 /**
  * `npm run preflight` — everything a deployer should confirm before starting the process.
@@ -172,12 +173,30 @@ async function checkDatabase(): Promise<void> {
       `${total} applied, ${pending} unfinished, ${rolled} rolled back`,
     );
 
-    // The collation contract: 45 columns must be byte-compared. See PROJECT_CONTEXT §38.
-    const [collations] = await connection.query<mysql.RowDataPacket[]>(
-      "SELECT COUNT(*) n FROM information_schema.columns WHERE table_schema = DATABASE() AND collation_name = 'utf8mb4_bin'",
+    // The collation contract (PROJECT_CONTEXT §38): exactly the registered columns are
+    // byte-compared. A bare count passes a database that lost one column and gained another.
+    const [collated] = await connection.query<mysql.RowDataPacket[]>(
+      'SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM information_schema.columns WHERE table_schema = DATABASE() AND collation_name = ?',
+      [CASE_SENSITIVE_COLLATION],
     );
-    const binary = Number(collations[0]!.n);
-    record('case-sensitive columns are collated utf8mb4_bin', binary === 45, `${binary} columns`);
+    const binary = new Set(collated.map((row) => `${String(row.t)}.${String(row.c)}`));
+    const registered = new Set(
+      CASE_SENSITIVE_COLUMNS.map((entry) => `${entry.table}.${entry.column}`),
+    );
+    const notBinary = [...registered].filter((name) => !binary.has(name));
+    const unregistered = [...binary].filter((name) => !registered.has(name));
+
+    record(
+      `case-sensitive columns are collated ${CASE_SENSITIVE_COLLATION}`,
+      notBinary.length === 0 && unregistered.length === 0,
+      [
+        `${binary.size} columns`,
+        ...(notBinary.length > 0
+          ? [`registered but not ${CASE_SENSITIVE_COLLATION}: ${notBinary.join(', ')}`]
+          : []),
+        ...(unregistered.length > 0 ? [`not in the register: ${unregistered.join(', ')}`] : []),
+      ].join('; '),
+    );
   } catch (error) {
     // The message can carry the host but never the credentials.
     record(

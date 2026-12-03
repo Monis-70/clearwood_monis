@@ -1985,6 +1985,10 @@ we generate ourselves - session ids, share tokens, the derived cart owner key, S
 numbers (11). Every other string column stays on the table default: 848 `utf8mb4_unicode_ci` plus
 45 `utf8mb4_bin` is exactly the schema's 893 string columns.
 
+Since migration `20260925100000_import_job_checksum` the register holds 46 (`ImportJob.fileChecksum`).
+`npm run preflight` and `tests/collation.test.ts` compare the database with the register itself, so
+the number lives in one place (AUDIT A-057).
+
 `utf8mb4_bin` rather than `utf8mb4_0900_as_cs`: the latter is case-sensitive but still applies
 Unicode normalisation, and normalising a digest is precisely the surprise this list exists to
 prevent. `_bin` compares bytes.

@@ -240,8 +240,9 @@ npm run preflight
 ```
 
 One pass/fail line per check: Node version, every key present, no placeholder secrets, the database
-reachable, the schema present, every migration applied, and the 45 case-sensitive columns still
-collated `utf8mb4_bin`. It also reports which drivers are **stubs**.
+reachable, the schema present, every migration applied, and exactly the columns registered in
+`backend/src/db/caseSensitiveColumns.ts` collated `utf8mb4_bin` (any registered column that is not,
+or any binary column that is not registered, is named). It also reports which drivers are **stubs**.
 
 Every failure is named at once. Fix them all, then re-run.
 

@@ -3,6 +3,9 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { prisma } from '../src/config/prisma';
+import { CASE_SENSITIVE_COLLATION, CASE_SENSITIVE_COLUMNS } from '../src/db/caseSensitiveColumns';
+
 /**
  * The preflight is what a deployer runs before starting the process, so it has to fail when it
  * should. A check that only ever passes is worse than no check: it certifies nothing.
@@ -12,6 +15,10 @@ import { describe, expect, it } from 'vitest';
  */
 
 const backendRoot = path.resolve(__dirname, '..');
+
+function collationLine(output: string): string | undefined {
+  return output.split(/\r?\n/).find((line) => line.includes('case-sensitive columns are collated'));
+}
 
 function runPreflight(env: NodeJS.ProcessEnv): { status: number; output: string } {
   try {
@@ -64,5 +71,50 @@ describe('npm run preflight', () => {
     expect(output).not.toContain('hunter2');
     expect(output).not.toContain('someuser');
     expect(output).not.toContain('mysql://');
+  }, 120_000);
+});
+
+/**
+ * AUDIT A-057. The check compared a bare count with a hard-coded 45, so a correctly migrated
+ * database (46 since ImportJob.fileChecksum) failed it, and a database that had lost one
+ * registered column's collation passed it. It now compares the register's exact columns.
+ */
+describe('the preflight collation check', () => {
+  it('passes a correctly migrated database with every registered column byte-compared', () => {
+    const line = collationLine(runPreflight({}).output);
+
+    expect(line, 'the preflight did not reach the collation check').toBeDefined();
+    expect(line).toMatch(/^PASS/);
+    expect(line).toContain(`${CASE_SENSITIVE_COLUMNS.length} columns`);
+  }, 120_000);
+
+  it('fails, naming the column, when a registered column is no longer byte-compared', async () => {
+    const [column] = await prisma.$queryRaw<{ type: string; nullable: string }[]>`
+      SELECT COLUMN_TYPE AS type, IS_NULLABLE AS nullable
+        FROM information_schema.columns
+       WHERE table_schema = DATABASE() AND table_name = 'ImportJob' AND column_name = 'fileChecksum'`;
+
+    expect(column, 'ImportJob.fileChecksum is no longer in the schema').toBeDefined();
+
+    const retype = (collation: string): Promise<number> =>
+      prisma.$executeRawUnsafe(
+        `ALTER TABLE \`ImportJob\` MODIFY \`fileChecksum\` ${column!.type} COLLATE ${collation} ${
+          column!.nullable === 'YES' ? 'NULL' : 'NOT NULL'
+        }`,
+      );
+
+    // DDL on this file's own harness database (tests/setup.ts), never a shared one (D49). One
+    // column fewer is 45 binary columns: exactly what the old count wanted to see.
+    await retype('utf8mb4_unicode_ci');
+
+    try {
+      const line = collationLine(runPreflight({}).output);
+
+      expect(line, 'the preflight did not reach the collation check').toBeDefined();
+      expect(line).toMatch(/^FAIL/);
+      expect(line).toContain('ImportJob.fileChecksum');
+    } finally {
+      await retype(CASE_SENSITIVE_COLLATION);
+    }
   }, 120_000);
 });
