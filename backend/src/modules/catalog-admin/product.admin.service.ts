@@ -897,9 +897,18 @@ export const productAdminService = {
     }
 
     // A future publishAt schedules it: ACTIVE now, visible from then (the one visibility rule).
+    // A product published before keeps its date, so republishing never makes it a new arrival (BC-23).
     const now = new Date();
+    const { publishedAt: previous } = await prisma.product.findUniqueOrThrow({
+      where: { id },
+      select: { publishedAt: true },
+    });
     const goLive =
-      input.publishAt && input.publishAt.getTime() > now.getTime() ? input.publishAt : now;
+      input.publishAt && input.publishAt.getTime() > now.getTime()
+        ? input.publishAt
+        : previous && previous.getTime() <= now.getTime()
+          ? previous
+          : now;
     await prisma.product.update({
       where: { id },
       data: {
@@ -960,10 +969,17 @@ export const productAdminService = {
   },
 
   async unpublish(id: string): Promise<AdminProductDetailDto> {
-    await loadOrThrow(id);
+    const product = await loadOrThrow(id);
+    const scheduled = product.publishedAt !== null && product.publishedAt.getTime() > Date.now();
     await prisma.product.update({
       where: { id },
-      data: { status: 'DRAFT', publishedAt: null, version: { increment: 1 } },
+      // DRAFT alone hides it; a past date stays so a republish keeps it (BC-23). A future date is
+      // dropped: nothing is scheduled any more.
+      data: {
+        status: 'DRAFT',
+        ...(scheduled ? { publishedAt: null } : {}),
+        version: { increment: 1 },
+      },
     });
     await catalogCacheService.invalidateProduct(id, 'unpublish');
     return this.get(id);
