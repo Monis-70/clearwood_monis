@@ -99,6 +99,34 @@ export const shipmentRepository = {
   },
 
   /**
+   * A-007 — everything that decides how much COD each parcel collects queues on the order's row,
+   * taken FIRST in the transaction (before any shipment row) so two callers can never deadlock.
+   */
+  async lockOrder(orderId: string, tx: Prisma.TransactionClient): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
+  },
+
+  /** A-007 — what the COD allocation reads, under the order lock: oldest parcel first. */
+  async codFacts(orderId: string, tx: Prisma.TransactionClient) {
+    const order = await tx.order.findUnique({ where: { id: orderId }, select: { duePaise: true } });
+    const codPayments = await tx.payment.count({ where: { orderId, provider: 'COD' } });
+    const parcels = await tx.shipment.findMany({
+      where: { orderId, direction: 'FORWARD' },
+      select: { id: true, status: true, codAmountPaise: true },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+
+    return { duePaise: order?.duePaise ?? 0, isCod: codPayments > 0, parcels };
+  },
+
+  setCodAmount(id: string, codAmountPaise: number, tx: Prisma.TransactionClient) {
+    return tx.shipment.update({
+      where: { id },
+      data: { codAmountPaise, version: { increment: 1 } },
+    });
+  },
+
+  /**
    * How much of each order line is already committed to a shipment.
    *
    * This is the entire defence against over-shipping: cancelled shipments are excluded, so their

@@ -1,4 +1,4 @@
-import type { OrderStatus } from '@shared/enums';
+import type { OrderStatus, ShipmentStatus } from '@shared/enums';
 import type { LedgerCheckDto } from '@shared/types/order';
 
 import { env } from '../../config/env';
@@ -11,7 +11,7 @@ import {
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
-import { isDispatched } from '../fulfilment/shipmentStateMachine';
+import { COD_VOID_STATUSES, isDispatched } from '../fulfilment/shipmentStateMachine';
 
 import { COMMITTED_STATUSES } from './orderStateMachine';
 
@@ -403,6 +403,27 @@ export const ledgerIntegrityService = {
           'OrderItem.fulfilledQty must equal the dispatched shipment quantity',
         ),
       );
+    }
+
+    /* 17b. A-007 — COD is collected once: the parcels still going to the customer carry exactly
+            what the order has due, not nothing and not twice. */
+    if (payments.some((row) => row.provider === 'COD')) {
+      const collecting = shipments.filter(
+        (shipment) =>
+          shipment.direction === 'FORWARD' &&
+          !COD_VOID_STATUSES.includes(shipment.status as ShipmentStatus),
+      );
+
+      if (collecting.length > 0) {
+        checks.push(
+          check(
+            'cod_allocated_equals_due',
+            order.duePaise,
+            collecting.reduce((sum, shipment) => sum + shipment.codAmountPaise, 0),
+            'sum(Shipment.codAmountPaise) of live forward parcels must equal Order.duePaise',
+          ),
+        );
+      }
     }
 
     /* 18. Nothing can come back that never went out. */

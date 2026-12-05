@@ -81,6 +81,15 @@ export function isDispatched(status: string): boolean {
 /** Statuses whose quantities no longer count against the order (see over-ship checks). */
 export const VOID_STATUSES: ShipmentStatus[] = ['CANCELLED'];
 
+/**
+ * A-007 — parcels that will never collect cash on delivery: cancelled, back with us, or gone. A
+ * COD amount on one of them moves to a parcel that is still going to the customer.
+ */
+export const COD_VOID_STATUSES: ShipmentStatus[] = ['CANCELLED', 'RTO_DELIVERED', 'LOST'];
+
+/** A-007 — no courier has been told a COD amount yet, so it is still ours to move. */
+export const COD_MOVABLE_STATUSES: ShipmentStatus[] = ['DRAFT', 'READY'];
+
 export function isTerminal(status: ShipmentStatus): boolean {
   return SHIPMENT_TRANSITIONS[status].length === 0;
 }

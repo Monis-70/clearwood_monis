@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import type { ShipmentStatus } from '@shared/enums';
 import type {
   AssignAwbInput as AssignAwbBody,
@@ -27,6 +29,8 @@ import { fulfilmentNumberService } from './fulfilmentNumber.service';
 import { providerGateway } from './providerGateway.service';
 import {
   assertTransition,
+  COD_MOVABLE_STATUSES,
+  COD_VOID_STATUSES,
   deriveFulfilledQuantities,
   deriveFulfillmentStatus,
   deriveOrderStatus,
@@ -55,6 +59,9 @@ const SHIPMENT_NOTIFICATIONS: Record<
  *    shipments, so an order cannot claim to be delivered while a parcel is still in transit.
  *  - **Stock left when the order was confirmed.** Shipping does not touch inventory — 9A already
  *    committed it. Only a RESTOCK on return puts anything back, and only via inventory.service.
+ *  - **COD is collected once.** The parcels still going to the customer collect exactly what the
+ *    order has due, decided under the order's row lock whenever a parcel is drafted, handed to a
+ *    courier, cancelled, returned or lost (A-007, `planCod`).
  */
 
 interface Actor {
@@ -71,6 +78,52 @@ const SHIPPABLE_ORDER_STATUSES = [
   'SHIPPED',
   'OUT_FOR_DELIVERY',
 ];
+
+/**
+ * A-007 — how much cash each forward parcel collects, so that the parcels still going to the
+ * customer collect exactly what the order has due: once, never once per box, never nothing.
+ *
+ * A parcel a courier has been told about (an AWB onwards) keeps its amount. `dispatchingId`, the
+ * parcel being handed to a courier now, takes everything still outstanding: the first parcel to
+ * leave collects. Whatever remains sits on ONE parcel still ours to change (DRAFT or READY), the
+ * one already carrying it or else the oldest. Void parcels collect nothing, so their amount moves
+ * back to that open parcel. If nothing open is left, the shortfall stays visible to the ledger
+ * check `cod_allocated_equals_due` instead of being quietly dropped.
+ */
+function planCod(
+  duePaise: number,
+  parcels: { id: string; status: string; codAmountPaise: number }[],
+  dispatchingId: string | null,
+): Map<string, number> {
+  const plan = new Map<string, number>();
+  const open: typeof parcels = [];
+  let outstanding = duePaise;
+
+  for (const parcel of parcels) {
+    const status = parcel.status as ShipmentStatus;
+    if (COD_VOID_STATUSES.includes(status)) {
+      plan.set(parcel.id, 0);
+    } else if (parcel.id === dispatchingId) {
+      continue;
+    } else if (COD_MOVABLE_STATUSES.includes(status)) {
+      open.push(parcel);
+    } else {
+      plan.set(parcel.id, parcel.codAmountPaise);
+      outstanding -= parcel.codAmountPaise;
+    }
+  }
+
+  if (dispatchingId) {
+    const amount = Math.max(outstanding, 0);
+    plan.set(dispatchingId, amount);
+    outstanding -= amount;
+  }
+
+  const carrier = open.find((parcel) => parcel.codAmountPaise > 0) ?? open[0];
+  for (const parcel of open) plan.set(parcel.id, parcel === carrier ? Math.max(outstanding, 0) : 0);
+
+  return plan;
+}
 
 function toProviderAddress(
   address: {
@@ -347,14 +400,14 @@ export const shipmentService = {
     // COD is a payment attempt with provider 'COD', not a column on the order.
     const payments = await paymentRepository.forOrder(order.id);
     const isCod = payments.some((payment) => payment.provider === 'COD');
-    const existingShipmentCount = (await shipmentRepository.listForOrder(order.id)).filter(
-      (entry) => entry.status !== 'CANCELLED',
-    ).length;
 
     const { number: shipmentNumber } = await fulfilmentNumberService.shipment();
 
-    const shipment = await prisma.$transaction(async (tx) =>
-      shipmentRepository.create(
+    const shipment = await prisma.$transaction(async (tx) => {
+      // A-007 — the order lock first: two drafts at once cannot both decide they collect it all.
+      await shipmentRepository.lockOrder(order.id, tx);
+
+      const created = await shipmentRepository.create(
         {
           shipmentNumber,
           order: { connect: { id: order.id } },
@@ -364,8 +417,8 @@ export const shipmentService = {
           providerCode: provider.row.code,
           pickupLocation: { connect: { id: pickup.id } },
           isCod,
-          // COD is collected once, on the FIRST parcel — never once per box.
-          codAmountPaise: isCod && existingShipmentCount === 0 ? order.duePaise : 0,
+          // Decided by allocateCod below, against every parcel of the order.
+          codAmountPaise: 0,
           weightGrams: input.package?.weightGrams ?? derivedWeight,
           lengthMm: input.package?.lengthMm ?? 0,
           widthMm: input.package?.widthMm ?? 0,
@@ -385,8 +438,11 @@ export const shipmentService = {
           },
         },
         tx,
-      ),
-    );
+      );
+
+      await this.allocateCod(order.id, tx);
+      return created;
+    });
 
     await shipmentEventRepository.append({
       shipmentId: shipment.id,
@@ -515,6 +571,10 @@ export const shipmentService = {
       await shipmentRepository.update(shipment.id, { status: 'READY' });
     }
 
+    // A-007 — the first parcel handed to a courier collects whatever is still due, decided before
+    // the courier (or the docket) is told an amount.
+    await this.reallocateCod(shipment.orderId, shipment.id);
+
     const readied = await this.getByNumber(shipmentNumber);
     assertTransition(shipmentNumber, readied.status as ShipmentStatus, 'AWB_ASSIGNED');
 
@@ -559,7 +619,8 @@ export const shipmentService = {
     let providerShipmentId = shipment.providerShipmentId;
 
     if (!providerShipmentId) {
-      const payload = await this.buildProviderOrder(shipment, order);
+      // `readied`, read after the COD was decided: the courier is told the amount it collects.
+      const payload = await this.buildProviderOrder(readied, order);
 
       const created = await providerGateway.run(
         {
@@ -766,10 +827,19 @@ export const shipmentService = {
       }
     }
 
-    await shipmentRepository.update(shipment.id, {
-      status: target,
-      ...(target === 'CANCELLED' ? { cancelledAt: new Date() } : {}),
-      cancelReason: input.reason,
+    await prisma.$transaction(async (tx) => {
+      await shipmentRepository.lockOrder(shipment.orderId, tx);
+      await shipmentRepository.update(
+        shipment.id,
+        {
+          status: target,
+          ...(target === 'CANCELLED' ? { cancelledAt: new Date() } : {}),
+          cancelReason: input.reason,
+        },
+        tx,
+      );
+      // A-007 — in the same transaction: a cancelled parcel's COD moves to an open parcel.
+      await this.allocateCod(shipment.orderId, tx);
     });
 
     await shipmentEventRepository.append({
@@ -791,6 +861,36 @@ export const shipmentService = {
   /* -------------------------------------------------- derived order state */
 
   /**
+   * A-007 — writes `planCod` for every forward parcel of a COD order. The caller holds the order
+   * lock (`shipmentRepository.lockOrder`), taken before it changed any parcel, so the decision and
+   * the change it follows commit together.
+   */
+  async allocateCod(
+    orderId: string,
+    tx: Prisma.TransactionClient,
+    dispatchingId: string | null = null,
+  ): Promise<void> {
+    const facts = await shipmentRepository.codFacts(orderId, tx);
+    if (!facts.isCod) return;
+
+    const plan = planCod(facts.duePaise, facts.parcels, dispatchingId);
+    for (const parcel of facts.parcels) {
+      const amount = plan.get(parcel.id) ?? parcel.codAmountPaise;
+      if (amount !== parcel.codAmountPaise) {
+        await shipmentRepository.setCodAmount(parcel.id, amount, tx);
+      }
+    }
+  },
+
+  /** A-007 — the same decision in its own transaction, after a change made elsewhere. */
+  async reallocateCod(orderId: string, dispatchingId: string | null = null): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      await shipmentRepository.lockOrder(orderId, tx);
+      await this.allocateCod(orderId, tx, dispatchingId);
+    });
+  },
+
+  /**
    * Recomputes the ORDER's status from its shipments.
    *
    * Called after every shipment change. The order is a summary of its parcels, so it is always
@@ -803,6 +903,9 @@ export const shipmentService = {
 
     const shipments = await shipmentRepository.listForOrder(orderId);
     if (shipments.length === 0) return;
+
+    // A-007 — a courier update or a manual move may have voided the parcel carrying the COD.
+    await this.reallocateCod(orderId);
 
     // Fulfilment is written first: it is a fact about goods, independent of whether the order's
     // own status is allowed to move.
@@ -874,6 +977,10 @@ export const shipmentService = {
     );
 
     await prisma.$transaction(async (tx) => {
+      // The order row first, like every transaction that changes this order's parcels (A-007),
+      // so this one and a shipment create can never hold each other's rows.
+      await shipmentRepository.lockOrder(orderId, tx);
+
       for (const item of order.items) {
         const shippable = shippableByItem.get(item.id) ?? 0;
         const qty = Math.min(fulfilledByItem.get(item.id) ?? 0, shippable);

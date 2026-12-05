@@ -166,7 +166,9 @@ registry.registerPath({
   summary: 'Admin: draft a shipment for an order',
   description:
     'Omitting `items` ships everything still unfulfilled. Over-shipping is REFUSED, not clamped: ' +
-    'the remaining quantity is re-derived from the existing shipments on every call.',
+    'the remaining quantity is re-derived from the existing shipments on every call. On a COD ' +
+    'order, `codAmountPaise` is decided under the order lock: the parcels still going to the ' +
+    'customer collect exactly what is due, on one parcel (A-007).',
   security: [{ adminBearer: [] }],
   request: {
     ...orderNumberParam,
@@ -199,7 +201,9 @@ registry.registerPath({
   summary: 'Admin: assign an AWB',
   description:
     'Registers the shipment with the courier and books a tracking number. Supply `manualAwb` to ' +
-    'record a docket arranged by hand \u2014 the only route for manual dispatch, which has no courier API.',
+    'record a docket arranged by hand \u2014 the only route for manual dispatch, which has no courier API. ' +
+    'On a COD order the first parcel handed to a courier takes everything still due, before the ' +
+    'courier is told the amount (A-007).',
   security: [{ adminBearer: [] }],
   request: {
     ...shipmentNumberParam,
@@ -266,7 +270,8 @@ registry.registerPath({
   summary: 'Admin: cancel a shipment',
   description:
     'Before pickup this is ours to decide. After pickup the courier owns the parcel, so the ' +
-    'shipment moves to CANCELLATION_REQUESTED and waits.',
+    'shipment moves to CANCELLATION_REQUESTED and waits. A cancelled COD parcel collects nothing: ' +
+    'its amount moves to a parcel still going to the customer, in the same transaction (A-007).',
   security: [{ adminBearer: [] }],
   request: {
     ...shipmentNumberParam,

@@ -790,6 +790,7 @@ npm run documents:privatise -- --apply      # moves them (copy, verify SHA-256, 
 | Apply a coupon with a ₹20,000 minimum to a bigger cart, remove lines below ₹20,000, then `POST /api/v1/checkout/init`                                | the breakdown has no `appliedCouponCode` and no `COUPON` component; switching a coupon off does the same (A-004) |
 | As a guest who has ordered before, apply `WELCOME10` and `POST /api/v1/checkout/init` with the same phone                                            | no `appliedCouponCode`; `issues` has `COUPON_INVALID` with `meta.rejectionCode: FIRST_ORDER_ONLY` (A-005)        |
 | Stock 1: place a prepaid order, then pay it while another checkout tries to reserve the same piece                                                   | the other checkout gets `409 INSUFFICIENT_STOCK`; stock 0, reserved 0, one `ORDER_FULFILLED` row (A-010)         |
+| COD order with two lines: draft a parcel per line, cancel the first, draft its line again (`docs/api/09b-fulfilment.http`)                           | the live parcels' `codAmountPaise` add up to `duePaise`, on one parcel; two drafts at once do the same (A-007)   |
 
 ---
 

@@ -1268,6 +1268,24 @@ duplicate charge can be refunded; a duplicate wardrobe on a lorry cannot.
 where it is with the raw status recorded. Guessing a parcel forward is how a customer gets told
 their sofa was delivered to an empty house.
 
+### Cash on delivery is collected once (AUDIT A-007)
+
+The forward parcels still going to the customer collect exactly `Order.duePaise` between them:
+once, never once per box, never nothing. `planCod` in `shipment.service.ts` decides it under the
+order's row lock (`shipmentRepository.lockOrder`, always the first lock in the transaction) whenever
+a parcel is drafted, handed to a courier, cancelled, returned or lost:
+
+- a parcel a courier has been told about (an AWB onwards) keeps its amount;
+- the parcel being handed to a courier takes everything still outstanding, so the first parcel to
+  leave collects, and the courier (or the docket) is told the amount after it was decided;
+- the rest sits provisionally on ONE parcel still ours to change (DRAFT or READY);
+- a CANCELLED, RTO_DELIVERED or LOST parcel collects nothing and its amount moves to that open
+  parcel, in the transaction that cancels it (courier updates reallocate in `syncOrderStatus`).
+
+The ledger check `cod_allocated_equals_due` holds the invariant for every COD order with a live
+forward parcel; with nothing open left to carry a lost parcel's amount, it fails rather than the
+shortfall disappearing. Two drafts at once queue on the order lock, so only one collects.
+
 ---
 
 ## 20. Refund execution hardening (9B addendum H0-H6)

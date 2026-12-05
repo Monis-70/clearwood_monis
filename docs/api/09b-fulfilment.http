@@ -1,0 +1,61 @@
+### ClearWood Furnitures — Prompt 9B: fulfilment (shipments)
+### VS Code REST Client. Runs top to bottom; @variables carry state forward.
+###
+### The story so far covers cash on delivery (AUDIT A-007): a COD order with two lines ships in two
+### parcels, one is cancelled and drafted again, and the cash is collected exactly once whatever
+### happens to the parcels. Place a COD order with two lines first (09a-orders-payments.http,
+### steps 30-34, with a second item in the cart) and paste its number and line ids below.
+###
+### Run the API with SHIPPING_DRIVER=manual. No courier account is needed.
+
+@host = http://localhost:7180
+@api = {{host}}/api/v1
+@orderNumber = CW/2026-27/000001
+@firstLine = paste-the-first-order-item-id
+@secondLine = paste-the-second-order-item-id
+
+### 1. Admin login.
+POST {{api}}/admin/auth/login
+Content-Type: application/json
+
+{ "email": "admin@clearwood.local", "password": "ChangeMe@12345" }
+
+### 2. Draft a parcel for the first line. On a COD order it carries the whole amount due
+### (`codAmountPaise` = the order's `duePaise`): the cash is collected once, never once per box.
+# @name s1
+POST {{api}}/admin/orders/{{orderNumber}}/shipments
+Content-Type: application/json
+
+{ "manual": true, "items": [{ "orderItemId": "{{firstLine}}", "qty": 1 }] }
+
+### 3. Draft a parcel for the second line: `codAmountPaise` 0, the first one still collects.
+# @name s2
+POST {{api}}/admin/orders/{{orderNumber}}/shipments
+Content-Type: application/json
+
+{ "manual": true, "items": [{ "orderItemId": "{{secondLine}}", "qty": 1 }] }
+
+### 4. Cancel the parcel carrying the cash. In the same transaction its amount moves to the
+### parcel still going to the customer (step 3's), which now shows the whole amount.
+POST {{api}}/admin/shipments/{{s1.response.body.data.shipmentNumber}}/cancel
+Content-Type: application/json
+
+{ "reason": "Damaged while packing" }
+
+### 5. Draft the first line again: 0, because step 3's parcel already collects it all.
+# @name s3
+POST {{api}}/admin/orders/{{orderNumber}}/shipments
+Content-Type: application/json
+
+{ "manual": true, "items": [{ "orderItemId": "{{firstLine}}", "qty": 1 }] }
+
+### 6. Hand step 5's parcel to a courier first: the first parcel to leave takes everything still due,
+### before the docket is recorded, and step 3's parcel drops to 0. Mark it LOST later (POST
+### /admin/shipments/{n}/status) and the cash moves back to the parcel still with us.
+POST {{api}}/admin/shipments/{{s3.response.body.data.shipmentNumber}}/awb
+Content-Type: application/json
+
+{ "manualAwb": "DOCKET-A007-1", "manualCourierName": "Own truck" }
+
+### 7. The order's shipments: the live parcels' `codAmountPaise` add up to exactly what is due.
+GET {{api}}/admin/orders/{{orderNumber}}/shipments

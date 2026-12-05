@@ -13,7 +13,7 @@ import {
   shippingProviderRepository,
 } from '../src/repositories/shipment.repository';
 
-import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
+import { placeAndPayOrder, Shopper, type PaidOrderFixture } from './helpers/paidOrder';
 import { expectLedgerOk } from './helpers/ledger';
 import { setStockForProduct } from './helpers/stock';
 
@@ -491,5 +491,148 @@ describe('the fulfilment ledger checks', () => {
     expect(returns).toBeGreaterThan(0);
     expect(refunds).toBeGreaterThan(0);
     expect(reversals).toBeGreaterThan(0);
+  });
+});
+
+/* ------------------------------------------------- cash on delivery (A-007) */
+
+describe('cash on delivery is collected once, whatever happens to the parcels (A-007)', () => {
+  const LINES = ['mahseer-counter-stool', 'konark-storage-bench'];
+
+  beforeAll(async () => {
+    for (const slug of LINES) await setStockForProduct(slug, 100);
+  });
+
+  /** Two lines, COD: confirmed the moment it is placed, with the whole amount still due. */
+  async function codOrder() {
+    const shopper = new Shopper();
+
+    for (const slug of LINES) {
+      const product = await prisma.product.findUniqueOrThrow({
+        where: { slug },
+        include: { variants: { where: { deletedAt: null }, take: 1 } },
+      });
+      const added = await shopper.post('/cart/items', {
+        productId: product.id,
+        variantId: product.variants[0]!.id,
+        qty: 1,
+      });
+      expect(added.status, JSON.stringify(added.body)).toBe(201);
+    }
+
+    const init = await shopper.post('/checkout/init', {
+      contact: { email: `a007.${Date.now()}@example.com`, phone: '919810000456' },
+      shippingAddress: {
+        fullName: 'COD Buyer',
+        phone: '919810000456',
+        line1: '9 Marine Drive',
+        city: 'Mumbai',
+        state: 'Maharashtra',
+        stateCode: 'MH',
+        pincode: '400001',
+      },
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+
+    const placed = await shopper.post(`/checkout/${init.body.data.id}/place`, {
+      paymentProvider: 'COD',
+    });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+
+    const order = (await orderRepository.findByNumber(placed.body.data.orderNumber))!;
+    expect(order.items).toHaveLength(2);
+    expect(order.duePaise).toBeGreaterThan(0);
+    return order;
+  }
+
+  const draft = (orderNumber: string, orderItemId: string) =>
+    post(superAdmin, `/orders/${enc(orderNumber)}/shipments`, {
+      manual: true,
+      items: [{ orderItemId, qty: 1 }],
+    });
+
+  /** What the parcels still going to the customer will collect, and how many of them collect. */
+  async function collecting(orderId: string) {
+    const parcels = await prisma.shipment.findMany({
+      where: {
+        orderId,
+        direction: 'FORWARD',
+        status: { notIn: ['CANCELLED', 'RTO_DELIVERED', 'LOST'] },
+      },
+    });
+    return {
+      totalPaise: parcels.reduce((sum, parcel) => sum + parcel.codAmountPaise, 0),
+      carriers: parcels.filter((parcel) => parcel.codAmountPaise > 0).length,
+    };
+  }
+
+  const codOf = async (shipmentNumber: string) =>
+    (await prisma.shipment.findUniqueOrThrow({ where: { shipmentNumber } })).codAmountPaise;
+
+  it('moves the amount off a cancelled or lost parcel, and never puts it on two', async () => {
+    const order = await codOrder();
+    const [first, second] = order.items;
+    const once = { totalPaise: order.duePaise, carriers: 1 };
+
+    const s1 = await draft(order.orderNumber, first!.id);
+    const s2 = await draft(order.orderNumber, second!.id);
+    expect([s1.status, s2.status], JSON.stringify([s1.body, s2.body])).toEqual([201, 201]);
+    expect(await collecting(order.id)).toEqual(once);
+
+    // The parcel carrying the cash is cancelled and its line drafted again.
+    const cancelled = await post(
+      superAdmin,
+      `/shipments/${enc(s1.body.data.shipmentNumber)}/cancel`,
+      { reason: 'Damaged while packing' },
+    );
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    const s3 = await draft(order.orderNumber, first!.id);
+    expect(s3.status, JSON.stringify(s3.body)).toBe(201);
+    expect(await collecting(order.id), 'after a cancel and a re-draft').toEqual(once);
+
+    // The first parcel handed to a courier collects it all...
+    const s3Number = s3.body.data.shipmentNumber as string;
+    const s2Number = s2.body.data.shipmentNumber as string;
+    const awb = await post(superAdmin, `/shipments/${enc(s3Number)}/awb`, {
+      manualAwb: `A007-${Date.now()}`,
+      manualCourierName: 'Own truck',
+    });
+    expect(awb.status, JSON.stringify(awb.body)).toBe(200);
+    expect(await codOf(s3Number)).toBe(order.duePaise);
+    expect(await collecting(order.id)).toEqual(once);
+
+    // ...and when it is lost on the way, the cash moves to the parcel still with us.
+    for (const status of ['PICKED_UP', 'LOST']) {
+      const moved = await post(superAdmin, `/shipments/${enc(s3Number)}/status`, {
+        status,
+        isCustomerVisible: true,
+      });
+      expect(moved.status, `${status}: ${JSON.stringify(moved.body)}`).toBe(200);
+    }
+    expect(await codOf(s2Number)).toBe(order.duePaise);
+    expect(await collecting(order.id), 'after the courier lost the collecting parcel').toEqual(
+      once,
+    );
+
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.id), {
+      mustInclude: ['cod_allocated_equals_due'],
+    });
+  });
+
+  it('puts the amount on one parcel when two are drafted at the same moment', async () => {
+    const order = await codOrder();
+    const [first, second] = order.items;
+
+    const drafted = await Promise.all([
+      draft(order.orderNumber, first!.id),
+      draft(order.orderNumber, second!.id),
+    ]);
+    expect(
+      drafted.map((response) => response.status),
+      JSON.stringify(drafted.map((response) => response.body)),
+    ).toEqual([201, 201]);
+
+    expect(await collecting(order.id)).toEqual({ totalPaise: order.duePaise, carriers: 1 });
   });
 });
