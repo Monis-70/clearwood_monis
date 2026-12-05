@@ -1,5 +1,3 @@
-import { createHash } from 'node:crypto';
-
 import type { Request, Response } from 'express';
 
 import type { IdParam, ListQuery, SlugParam } from '@shared/schemas/common';
@@ -33,6 +31,7 @@ import { storefrontFacade } from '../modules/storefront/storefront.facade';
 import { suggestionService } from '../modules/storefront/suggestion.service';
 import { storefrontRepository } from '../repositories/storefront.repository';
 import { AppError } from '../utils/AppError';
+import { sendCacheHeaders } from '../utils/httpCache';
 import { ok, paginated } from '../utils/response';
 
 /** R1 — thin: already-validated input in, service out, one envelope. */
@@ -42,20 +41,11 @@ function identityOf(req: Request): { customerId: string | null } {
 }
 
 /**
- * Weak ETag over the payload. Prompt 17's Nginx layer builds on this; until then it saves the
- * storefront a full download when nothing changed.
+ * Weak ETag over the payload, public for anonymous shoppers and private once signed in (BC-7).
+ * Nothing in a catalog answer depends on the device, so it never varies on the User-Agent.
  */
 function withETag(req: Request, res: Response, body: unknown, maxAgeSeconds: number): boolean {
-  const etag = `W/"${createHash('sha1').update(JSON.stringify(body)).digest('base64url')}"`;
-
-  res.setHeader('ETag', etag);
-  res.setHeader('Cache-Control', `public, max-age=${maxAgeSeconds}, stale-while-revalidate=60`);
-
-  if (req.headers['if-none-match'] === etag) {
-    res.status(304).end();
-    return true;
-  }
-  return false;
+  return sendCacheHeaders(req, res, body, { maxAgeSeconds, staleWhileRevalidateSeconds: 60 });
 }
 
 const LISTING_MAX_AGE = 60;

@@ -3085,3 +3085,26 @@ differed from what 02B assumed.
   and an inactive one), each absent while a live one is present; CATALOG_ONLY and SEARCH_ONLY
   products stay; page 7 is 404 with no cache key written; page 0 is 404; every page the index
   lists answers 200.
+
+### BC-7 - never let a shared cache store a personalised answer
+
+- **WHY**: catalog and CMS reads are priced per customer group (`pricingAudience`) and CMS pages,
+  banners and the announcement bar are chosen per device, but every one was sent
+  `Cache-Control: public` and varied only on `Origin, Accept-Encoding`. The day a CDN or an nginx
+  cache sits in front of the API, one group's prices or the mobile layout reach everybody.
+- **ENDPOINTS**: `GET /catalog/products`, `/catalog/products/{slug}`, `/catalog/categories/{slug}/landing`,
+  `/catalog/filters`; `GET /content/home`, `/content/pages/{slug}`, `/content/banners`,
+  `/content/announcement`.
+- **RESPONSE CHANGE**: one helper (`utils/httpCache.sendCacheHeaders`) for both controllers. A
+  signed-in request (`req.auth` set by `optionalAuth`) gets `private, max-age=<same>`; anonymous
+  answers keep `public, max-age=<same>` (with `stale-while-revalidate=60` on catalog reads, as
+  before). When the device came from the User-Agent (no `device` query) the answer carries
+  `Vary: User-Agent`; with an explicit `device` it does not. The ETag and the 304 are unchanged,
+  and a 304 repeats the same headers. Beyond 02B: banners get the same `Vary` rule (they are
+  chosen per device too); catalog answers never vary on the User-Agent (nothing in them depends
+  on it).
+- **BACKWARD COMPATIBILITY**: headers only, no body change.
+- **TESTS**: `http-cache-headers.test.ts` - six cacheable reads public when anonymous and private,
+  with the same max-age, when signed in; home, a page and banners vary on the User-Agent only when
+  the device was inferred; the announcement always does; catalog reads never do; a repeat with
+  `If-None-Match` is 304 with the same ETag, `Cache-Control` and `Vary`, signed in or not.

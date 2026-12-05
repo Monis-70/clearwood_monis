@@ -1,5 +1,4 @@
 import type { Request, Response } from 'express';
-import { createHash } from 'node:crypto';
 
 import { blockRegistryManifest } from '@shared/cms/blockRegistry';
 import type {
@@ -29,6 +28,7 @@ import { pageRendererService } from '../modules/cms/pageRenderer.service';
 import { pageService, type Actor } from '../modules/cms/page.service';
 import { logger } from '../config/logger';
 import { AppError } from '../utils/AppError';
+import { sendCacheHeaders } from '../utils/httpCache';
 import { created, noContent, ok, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
@@ -42,25 +42,28 @@ function customerIdOf(req: Request): string | null {
   return req.auth?.realm === 'CUSTOMER' ? req.auth.principalId : null;
 }
 
-function deviceOf(req: Request, explicit?: DeviceKind): DeviceKind {
-  if (explicit) return explicit;
-
-  const agent = String(req.headers['user-agent'] ?? '');
-  return /mobile|android|iphone|ipad/i.test(agent) ? 'MOBILE' : 'DESKTOP';
+interface DeviceChoice {
+  device: DeviceKind;
+  /** Read from the User-Agent rather than asked for: the answer must say `Vary: User-Agent`. */
+  inferred: boolean;
 }
 
-/** Weak ETag over the payload, matching the Prompt 7 storefront helper. */
-function withETag(req: Request, res: Response, body: unknown): boolean {
-  const etag = `W/"${createHash('sha1').update(JSON.stringify(body)).digest('base64url')}"`;
+function deviceOf(req: Request, explicit?: DeviceKind): DeviceChoice {
+  if (explicit) return { device: explicit, inferred: false };
 
-  res.setHeader('ETag', etag);
-  res.setHeader('Cache-Control', `public, max-age=${env.CMS_CACHE_TTL_SECONDS}`);
+  const agent = String(req.headers['user-agent'] ?? '');
+  return {
+    device: /mobile|android|iphone|ipad/i.test(agent) ? 'MOBILE' : 'DESKTOP',
+    inferred: true,
+  };
+}
 
-  if (req.headers['if-none-match'] === etag) {
-    res.status(304).end();
-    return true;
-  }
-  return false;
+/** The storefront helper's contract (BC-7): private once signed in, Vary when the device was guessed. */
+function withETag(req: Request, res: Response, body: unknown, choice: DeviceChoice): boolean {
+  return sendCacheHeaders(req, res, body, {
+    maxAgeSeconds: env.CMS_CACHE_TTL_SECONDS,
+    variesOnUserAgent: choice.inferred,
+  });
 }
 
 function pageDto(page: Awaited<ReturnType<typeof pageService.get>>) {
@@ -107,42 +110,43 @@ function pageDto(page: Awaited<ReturnType<typeof pageService.get>>) {
 export const contentController = {
   async home(req: Request, res: Response): Promise<void> {
     const query = req.query as unknown as ContentPageQuery;
+    const choice = deviceOf(req, query.device);
 
     const page = await pageRendererService.renderHome({
-      device: deviceOf(req, query.device),
+      device: choice.device,
       customerId: customerIdOf(req),
       customerGroupId: null,
     });
 
-    if (withETag(req, res, page)) return;
+    if (withETag(req, res, page, choice)) return;
     ok(res, page);
   },
 
   async page(req: Request, res: Response): Promise<void> {
     const { slug } = req.params as { slug: string };
     const query = req.query as unknown as ContentPageQuery;
+    const choice = deviceOf(req, query.device);
 
     const page = await pageRendererService.renderBySlug(slug, {
-      device: deviceOf(req, query.device),
+      device: choice.device,
       customerId: customerIdOf(req),
       customerGroupId: null,
     });
 
-    if (withETag(req, res, page)) return;
+    if (withETag(req, res, page, choice)) return;
     ok(res, page);
   },
 
   async banners(req: Request, res: Response): Promise<void> {
     const query = req.query as unknown as BannerPublicQuery;
+    const choice = deviceOf(req, query.device);
 
-    const banners = await bannerService.forPlacement(
-      query.placement,
-      deviceOf(req, query.device),
-      new Date(),
-      { categoryId: query.categoryId, collectionId: query.collectionId },
-    );
+    const banners = await bannerService.forPlacement(query.placement, choice.device, new Date(), {
+      categoryId: query.categoryId,
+      collectionId: query.collectionId,
+    });
 
-    if (withETag(req, res, banners)) return;
+    if (withETag(req, res, banners, choice)) return;
     ok(res, banners);
   },
 
@@ -171,9 +175,10 @@ export const contentController = {
   },
 
   async announcement(req: Request, res: Response): Promise<void> {
-    const announcement = await announcementService.current(deviceOf(req));
+    const choice = deviceOf(req);
+    const announcement = await announcementService.current(choice.device);
 
-    if (withETag(req, res, announcement)) return;
+    if (withETag(req, res, announcement, choice)) return;
     ok(res, announcement);
   },
 };
@@ -304,7 +309,7 @@ export const adminPageController = {
       res,
       await pageRendererService.hydrate(page, {
         preview: true,
-        device: deviceOf(req),
+        device: deviceOf(req).device,
         customerId: null,
       }),
     );
