@@ -114,13 +114,20 @@ function normaliseIds(value: unknown): unknown {
 }
 
 /**
- * A stable fingerprint of a breakdown, comparable across database seeds.
+ * A stable fingerprint of a breakdown, comparable across database seeds and machines.
  *
  * `calculatedAt` is the wall clock. `contextHash` is a digest over raw ids, so it can never match
- * across seeds; it is asserted separately for presence, determinism and shape.
+ * across seeds; it is asserted separately for presence, determinism and shape. `engineVersion` is
+ * not computed at all - it echoes `PRICING_ENGINE_VERSION` from the local env - so it is asserted
+ * separately too; hashed, it made the fixture pass only where `.env` still said 1 (AUDIT A-160).
  */
 export function fingerprint(breakdown: Record<string, unknown>): string {
-  const { calculatedAt: _calculatedAt, contextHash: _contextHash, ...stable } = breakdown;
+  const {
+    calculatedAt: _calculatedAt,
+    contextHash: _contextHash,
+    engineVersion: _engineVersion,
+    ...stable
+  } = breakdown;
 
   return createHash('sha256')
     .update(JSON.stringify(normaliseIds(stable)))

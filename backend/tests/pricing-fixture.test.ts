@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import { beforeAll, describe, expect, it } from 'vitest';
 
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { pricingFacade } from '../src/modules/pricing/pricing.facade';
 
@@ -59,12 +60,14 @@ describe('the recorded pricing fixture', () => {
   it('produces byte-identical breakdowns', async () => {
     const produced: Record<string, string> = {};
     const totals: number[] = [];
+    const versions = new Set<number>();
 
     for (const entry of cases) {
       const breakdown = await pricingFacade.quoteCart(entry.input);
 
       produced[entry.name] = fingerprint(breakdown as unknown as Record<string, unknown>);
       totals.push(breakdown.grandTotalPaise);
+      versions.add(breakdown.engineVersion);
     }
 
     if (process.env.RECORD_PRICING_FIXTURE === '1') {
@@ -73,9 +76,10 @@ describe('the recorded pricing fixture', () => {
         `${JSON.stringify(
           {
             $comment:
-              'sha256 of each PriceBreakdown with cuids normalised, minus calculatedAt and ' +
-              'contextHash (both are id/clock derived - see pricing-fixture.test.ts). Re-record ' +
-              'with RECORD_PRICING_FIXTURE=1 ONLY for a deliberate pricing change.',
+              'sha256 of each PriceBreakdown with cuids normalised, minus calculatedAt, ' +
+              'contextHash and engineVersion (clock, id and env derived - see ' +
+              'pricing-fixture.test.ts). Re-record with RECORD_PRICING_FIXTURE=1 ONLY for a ' +
+              'deliberate pricing change.',
             caseCount: Object.keys(produced).length,
             cases: produced,
           },
@@ -91,6 +95,8 @@ describe('the recorded pricing fixture', () => {
     expect(Object.keys(fixture.cases).length).toBe(200);
     expect(totals.every((total) => total > 0)).toBe(true);
     expect(Math.min(...totals)).toBeGreaterThan(0);
+    // The version is a label from the env, checked here rather than hashed (A-160).
+    expect([...versions]).toEqual([env.PRICING_ENGINE_VERSION]);
 
     const drifted = Object.entries(produced)
       .filter(([name, hash]) => fixture.cases[name] !== hash)
