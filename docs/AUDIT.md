@@ -12,7 +12,9 @@
 > the id in the phase report.
 >
 > **Status.** Phase 1 (2026-12-05) closed A-001 – A-010, A-016, A-017 and the gate repairs A-160
-> and A-161: §8 lists the commit and the failing-first test for each.
+> and A-161: §8 lists the commit and the failing-first test for each. Raising the coverage of the
+> modules Phase 1 touched surfaced A-162 – A-169 (and additions to A-012, A-040, A-066 and A-097);
+> they are open and planned in the phases the index shows.
 
 ---
 
@@ -68,13 +70,13 @@ it. Findings that could not be proven are marked **SUSPECTED** and say what is u
 |                                                     | P0     | P1     | P2      | Total   |
 | --------------------------------------------------- | ------ | ------ | ------- | ------- |
 | Security and authentication                         | 3      | 7      | 15      | 25      |
-| Orders, checkout, payments, refunds, documents      | 13     | 14     | 9       | 36      |
-| Fulfilment, shipping, returns                       | 1      | 8      | 8       | 17      |
-| Cart, catalog, CMS                                  | 0      | 4      | 15      | 19      |
-| Data layer                                          | 1      | 0      | 17      | 18      |
+| Orders, checkout, payments, refunds, documents      | 13     | 15     | 11      | 39      |
+| Fulfilment, shipping, returns                       | 1      | 8      | 9       | 18      |
+| Cart, catalog, CMS                                  | 0      | 5      | 16      | 21      |
+| Data layer                                          | 1      | 0      | 18      | 19      |
 | Reliability, observability, operations              | 0      | 5      | 13      | 18      |
-| Architecture, API quality, contracts, documentation | 0      | 3      | 25      | 28      |
-| **Total**                                           | **18** | **41** | **102** | **161** |
+| Architecture, API quality, contracts, documentation | 0      | 3      | 26      | 29      |
+| **Total**                                           | **18** | **43** | **108** | **169** |
 
 LIVE P0s (reachable today): A-001 to A-010. LATENT P0s (online payments, Route split): A-011 to A-018.
 Phase 1 closes the LIVE P0s plus A-016 and A-017. A-011 – A-015 and A-018 moved to the start of Phase 3
@@ -83,17 +85,17 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 
 ### Phase plan
 
-| Phase                                                | Closes                                                                                                                                                                                                                                      |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0 — Audit                                            | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                                                                                                                                      |
-| 1 — P0 fixes                                         | A-001 – A-010, A-016, A-017; gate repairs A-160 and A-161 (found during Phase 1)                                                                                                                                                            |
-| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests)                                                                                                                                     |
-| 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083 |
-| 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091                                                                                                                                                                                                                |
-| 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150                                                                                                                       |
-| 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135                                                                                                                                                                                    |
-| 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144                                                                                                                                                                             |
-| 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158                                                                                                                                                  |
+| Phase                                                | Closes                                                                                                                                                                                                                                                                           |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0 — Audit                                            | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                                                                                                                                                                           |
+| 1 — P0 fixes                                         | A-001 – A-010, A-016, A-017; gate repairs A-160 and A-161 (found during Phase 1)                                                                                                                                                                                                 |
+| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests)                                                                                                                                                                          |
+| 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083; A-163, A-164 (found during Phase 1) |
+| 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091; A-166 (found during Phase 1)                                                                                                                                                                                                                       |
+| 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1)                                                                                                                |
+| 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135                                                                                                                                                                                                                         |
+| 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144, A-162 (found during Phase 1)                                                                                                                                                                                    |
+| 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158; A-169 (found during Phase 1)                                                                                                                                                         |
 
 ---
 
@@ -262,6 +264,14 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | [A-159](#a-159) | P2  | LIVE   | No coverage provider is installed: the 85 % line-coverage gate cannot be measured                                                                | 0     |
 | [A-160](#a-160) | P2  | LIVE   | The recorded pricing fixture hashed an env-echoed label: it passed only where the local `.env` still said `PRICING_ENGINE_VERSION=1`             | 1     |
 | [A-161](#a-161) | P2  | LIVE   | A catalog-clock test raced a 1.5 s window against the whole suite: it failed under coverage load                                                 | 1     |
+| [A-162](#a-162) | P2  | LIVE   | An `Idempotency-Key` of 192–200 characters passes validation but cannot be stored: that write runs with no replay protection                     | 7     |
+| [A-163](#a-163) | P1  | LATENT | Route transfers are recorded PROCESSED unless Razorpay said `failed`, and transfer webhooks overwrite a leg's status in any order                | 3     |
+| [A-164](#a-164) | P2  | LIVE   | Split account and split rule edits check `version` on a read: two concurrent edits both land                                                     | 3     |
+| [A-165](#a-165) | P2  | LIVE   | A refund's failed restock is only logged, and the refund is marked restocked all the same                                                        | 5     |
+| [A-166](#a-166) | P2  | LATENT | Courier quotes and bookings ignore the admin's strategy, `force` and `courierId`; a failed quote is a 500; journal statuses outside the union    | 4     |
+| [A-167](#a-167) | P1  | LIVE   | CART-scope discount rules and FREE_SHIPPING rule actions are accepted and never applied; every loaded rule is reported as applied                | 5     |
+| [A-168](#a-168) | P2  | LIVE   | Cart, checkout and wishlist loose ends: a billing-only edit drops the saved shipping address, stats count deleted lists, a hard-coded 6 h        | 5     |
+| [A-169](#a-169) | P2  | LIVE   | Recently viewed is never recorded through the API: its `record` handler has no route                                                             | 8     |
 
 ---
 
@@ -436,6 +446,7 @@ P0 · webhooks · LATENT · CONFIRMED (payload shape from Razorpay's documentati
   - `backend/src/drivers/payment/razorpay.payment.driver.ts:520-521` — `// Razorpay sends the event id in a header; the body id is the fallback.` / ``providerEventId: String(payload.id ?? `${payload.event}:${payload.created_at}`),``
   - `backend/src/modules/orders/webhook.service.ts:97`, `:112` — a known id is stored DUPLICATE and answered 200.
   - `backend/src/drivers/payment/mock.payment.driver.ts:554` — the mock puts an `id` in the body; Razorpay's event body has none, which is why every test passes.
+  - `backend/src/modules/orders/webhook.service.ts:102`, `:110` — a redelivery is recorded as `${providerEventId}:dup:${Date.now()}` and a failed insert is swallowed, so two redeliveries in the same millisecond leave one DUPLICATE row (found during the Phase 1 coverage work).
 - **Impact.** With the live driver every event id is `"<event>:<seconds>"`. Two customers' `payment.captured`, both legs' `transfer.processed`, or two refunds in the same second share an id; the second is DUPLICATE with a 200, so Razorpay never redelivers it. A dropped capture leaves confirmation to the browser; if the tab closed, the paid order expires (A-015, A-016).
 - **Fix.** Pass `req.get('x-razorpay-event-id')` to `webhookService.receive()` as the event id, falling back to `sha256(rawBody)`, never to `event:created_at`. Make the mock send the header and omit the body `id`.
 - **Test.** Two bodies with no top-level `id`, `event: "payment.captured"`, the same `created_at` and different payment ids get different event ids (today both `payment.captured:<t>`); delivered with distinct `x-razorpay-event-id` headers, both orders confirm.
@@ -742,7 +753,7 @@ P1 · order state machine, stock · LIVE · CONFIRMED · Phase 5
 **The ledger verifier and reconciliation cannot see most of the money failures above.**
 P1 · ledger · LIVE · CONFIRMED · Phase 3
 
-- **Evidence.** `backend/src/modules/orders/ledgerIntegrity.service.ts:85` (`paid_equals_captured` passes for a closed order holding captured money), `:149` (DRAFT excluded), `:315` (reservations checked per order only); `backend/src/modules/orders/reconciliation.service.ts:38` (PENDING_PAYMENT only); `backend/src/repositories/payment.repository.ts:76` (`capturedWithoutTransfers` reported, never repaired); `razorpay.payment.driver.ts:380` (`fetchTransfers` unused).
+- **Evidence.** `backend/src/modules/orders/ledgerIntegrity.service.ts:85` (`paid_equals_captured` passes for a closed order holding captured money), `:149` (DRAFT excluded), `:315` (reservations checked per order only); `backend/src/modules/orders/reconciliation.service.ts:38` (PENDING_PAYMENT only); `backend/src/repositories/payment.repository.ts:76` (`capturedWithoutTransfers` reported, never repaired); `razorpay.payment.driver.ts:380` (`fetchTransfers` unused). Found during the Phase 1 coverage work: `reconciliation.service.ts:164-167` only logs when `applyToOrder` refuses an adopted provider refund (`REFUND_EXCEEDS_PAID`, say), so the refund stays PROCESSED with `capacityConfirmed = false`, is never retried and never reaches `GET /admin/payments/attention`; only the ledger check `processed_refunds_equal_order_refunded` shows it.
 - **Impact.** The L4 control reports `ok` for money on closed orders (A-016), a captured payment on an unconfirmed order (A-029), payment and order status disagreeing (A-032), DRAFT orders holding stock (A-027), leaked transfer reservations (A-018) and refund items against line counters. Reconciliation never inspects PAYMENT_FAILED orders, never lists an order's payments at the provider, never reconciles transfers or reversals, and one exception aborts the run before refund verification.
 - **Fix.** A check per condition above; reconcile open orders and recently closed ones (within the 3-day capture window) against the provider's order payments, transfers against payment transfers; per-order failure isolation.
 - **Test.** For the end states produced by the A-014, A-016 and A-029 tests, `ledgerIntegrityService.verifyOrder(id).ok === false` (today `true`).
@@ -937,6 +948,26 @@ P1 · client integration (admin) · LIVE · CONFIRMED · Phase 2
 - **Fix (backend, additive).** Expose membership in position order (`GET /admin/catalog/collections/{id}/products` → `{ productId, position }[]`, or `sort=collectionPosition` with `collectionId`) and make the PUT keep the positions of retained ids and append new ones; the admin then builds its list from position order (handoff).
 - **Test.** Positions C=0, A=1, B=2; PUT `[A, B, C, D]`; the storefront collection lists C, A, B, D (today A, B, C, D).
 
+### A-163
+
+**Route transfers are recorded PROCESSED unless Razorpay answered `failed`, and transfer webhooks overwrite a leg's status in any order.**
+P1 · payments (Route split) · LATENT · CONFIRMED (the code paths; Razorpay's ordering of transfer events and its answer to reversing an unprocessed transfer are SUSPECTED) · Phase 3 (found during the Phase 1 coverage work)
+
+- **Evidence.** `backend/src/modules/payments/split/split.service.ts:274`, `:287` — `isFailed = result.status === 'failed'`; any other status, `created` and `pending` included, is stored PROCESSED with `processedAt`, and `backend/src/modules/payments/refund/refund.service.ts:104` reverses exactly the PROCESSED legs. `backend/src/modules/orders/webhook.service.ts:381-391` — `onTransfer` writes FAILED or PROCESSED by id with no ordering or terminal-state predicate, the transfer twin of A-013.
+- **Impact.** The local record of what a partner holds drifts from Razorpay's: a refund can try to reverse a transfer Razorpay has not processed (a rejected reversal then blocks later refunds, A-018), and a redelivered or out-of-order event can return a leg already offered for retry to PROCESSED, or mark a settled leg FAILED.
+- **Fix.** Map provider statuses explicitly (`processed` → PROCESSED, `created`/`pending` → PENDING, `failed` → FAILED, `reversed`/`partially_reversed` recorded as such); move a transfer forward only, with a predicated update; reverse only legs Razorpay reports processed; same table for webhooks and `createTransfers`.
+- **Test.** A transfer created `pending` is stored PENDING and a refund does not reverse it (today PROCESSED and reversed); `transfer.failed` followed by a redelivered `transfer.processed` leaves the leg FAILED (today PROCESSED).
+
+### A-167
+
+**CART-scope discount rules and FREE_SHIPPING rule actions are accepted by the admin API and never applied; every loaded rule is reported as applied.**
+P1 · pricing · LIVE · CONFIRMED · Phase 5 (found during the Phase 1 coverage work)
+
+- **Evidence.** `shared/src/schemas/pricing.ts:377` accepts `scope: LINE | CART` and `:56` the action types `PERCENT`, `FIXED` and `FREE_SHIPPING` for `POST`/`PATCH /api/v1/admin/pricing/discount-rules`. The engine runs step 7 only for `candidate.scope === 'LINE'` (`backend/src/modules/pricing/pricing.engine.ts:491`) and skips every `FREE_SHIPPING` action (`:517`); no other step reads a rule's scope or actions. `:787` then pushes every rule in the context into `appliedRuleIds`, matched or not.
+- **Impact.** A cart-wide promotion ("₹2,000 off orders above ₹50,000") or a free-shipping rule saves, shows as active in the admin and changes no price, against R8/R9; the breakdown's `appliedRuleIds` claims rules that did nothing, so the audit trail of a price is wrong.
+- **Fix.** Apply CART-scope rules after the line rules against the eligible subtotal (spread across lines like the coupon, with the same stacking rules), apply `FREE_SHIPPING` in step 9 as a coupon does, and record only matched rules; until then refuse `CART` and `FREE_SHIPPING` with 422 rather than store a rule that cannot work.
+- **Test.** An active CART rule of ₹2,000 above ₹50,000 takes ₹2,000 off a ₹60,000 cart and nothing off a ₹40,000 one (today nothing off either); a FREE_SHIPPING rule zeroes shipping; `appliedRuleIds` lists only the rule that matched.
+
 ---
 
 ## 7. P2 — performance, maintainability, documentation, defence in depth
@@ -1001,7 +1032,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 **Anonymous write amplification: beacons, votes and `GET /wishlists` write rows; the quote endpoint is a coupon oracle.** P2 · rate limits · LIVE · CONFIRMED · Phase 7
 
-- **Evidence.** `backend/src/modules/cms/banner.service.ts:197` with `banner.repository.ts:142` upsert a ContentView row for any id; `backend/src/controllers/storefront.controller.ts:247` takes the view-dedupe key from the client; `searchAnalytics.service.ts:50` marks any `queryLogId` clicked; FAQ and help votes have no dedupe; `shared/src/schemas/pricing.ts:100` + `pricing.engine.ts:801` echo `appliedCouponCode` from `POST /pricing/quote` (no limiter, `pricing.routes.ts:281`); `backend/src/controllers/cart.controller.ts:234` + `wishlist.service.ts:49` create a row and a cookie on every cookie-less `GET /wishlists` (contradicts §17); admin "Try a search" is logged as a customer search (`admin_clearwood/src/features/search/search-test.tsx:23`).
+- **Evidence.** `backend/src/modules/cms/banner.service.ts:197` with `banner.repository.ts:142` upsert a ContentView row for any id; `backend/src/controllers/storefront.controller.ts:247` takes the view-dedupe key from the client; `searchAnalytics.service.ts:50` marks any `queryLogId` clicked; FAQ and help votes have no dedupe; `shared/src/schemas/pricing.ts:100` + `pricing.engine.ts:801` echo `appliedCouponCode` from `POST /pricing/quote` (no limiter, `pricing.routes.ts:281`); `backend/src/controllers/cart.controller.ts:234` + `wishlist.service.ts:49` create a row and a cookie on every cookie-less `GET /wishlists` (contradicts §17); admin "Try a search" is logged as a customer search (`admin_clearwood/src/features/search/search-test.tsx:23`). Found during the Phase 1 coverage work: `backend/src/controllers/order.controller.ts:72-73` resolves a cookie-less guest twice for `POST /checkout/init`, so a second random id gets an empty ACTIVE cart that nothing points at before the request answers `CART_EMPTY`.
 - **Impact.** Unbounded ContentView and Wishlist growth from anonymous traffic; inflatable banner CTR, FAQ helpfulness and product popularity; coupon-code guessing at 120/min/IP; polluted search analytics.
 - **Fix.** Touch only existing, live entities; per-IP limiters and server-side (IP, day) dedupe on beacons; drop `couponCode` from the quote or put it behind the coupon limiter and full validation; a read-only `GET /wishlists`; an admin search preview that skips the log.
 - **Test.** `POST /content/banners/<unknown>/impression` creates no row; two cookie-less `GET /wishlists` leave the count unchanged and set no cookie.
@@ -1280,7 +1311,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 **Cart line and quantity limits are bypassable.** P2 · cart · LIVE · CONFIRMED · Phase 5
 
-- **Evidence.** `backend/src/modules/cart/cart.service.ts:105`, `:108` (only IN_CART counted) vs `:222-230` (move back with no cap); per-product ceilings are per line and the line key includes client option ids; `:362` (an inactive default variant is accepted; `storefront.repository.ts:96`).
+- **Evidence.** `backend/src/modules/cart/cart.service.ts:105`, `:108` (only IN_CART counted) vs `:222-230` (move back with no cap); per-product ceilings are per line and the line key includes client option ids; `:362` (an inactive default variant is accepted; `storefront.repository.ts:96`). Found during the Phase 1 coverage work: `TOO_MANY_LINES` (`backend/src/modules/cart/cartValidation.service.ts:111-117`) never reaches a client, because a cart over `CART_MAX_LINES` (default 50, `env.ts:247`) is also over `PRICING_MAX_QUOTE_ITEMS` (default 50, `env.ts:222`) and its quote fails first (`pricingContext.loader.ts:267-270`): `GET /cart` and `/cart/validate` answer 422 `VALIDATION_ERROR` instead of a cart with a blocking issue.
 - **Impact.** Unlimited saved rows per guest cart; per-product maximums circumvented; carts holding lines that are immediately UNAVAILABLE.
 - **Fix.** Cap total rows; check the line cap on move-to-cart; enforce per-product totals across lines; refuse inactive variants at add.
 - **Test.** Fill to `CART_MAX_LINES`, save one, add one, move the saved line back: 422.
@@ -1861,6 +1892,71 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Fix.** Open (and close) the window six seconds out, wait for the boundary rather than a fixed 1.7 s, assert the baseline really ran before the window opened, and give the test a 60 s timeout. The boundary is still crossed by the clock, never by a write.
 - **Test.** The full suite with coverage passes; the test fails with "the window opened before the baseline was read" instead of a misleading assertion if a machine is ever slower than the margin.
 
+### A-162
+
+**The idempotency middleware accepts keys of up to 200 characters, but the ledger column holds 191: a longer key cannot be stored and the write runs unprotected.** P2 · idempotency · LIVE · CONFIRMED · Phase 7 (found while raising the Phase 1 coverage of `middleware/idempotency.ts`)
+
+- **Evidence.** `backend/src/middleware/idempotency.ts:41` refuses only keys shorter than 8 or longer than 200 characters; `backend/prisma/schema.prisma:789` declares `IdempotencyKey.key` as `@db.VarChar(191)`. The insert of a 192–200-character key fails, the failure lands in the "ledger unavailable" branch (`idempotency.ts:123-125`; `:57` and `:109-112` after A-003's `90c07a5`), and the handler runs with nothing recorded. Probe on a throwaway database: the same 195-character key sent twice to `POST /me/addresses` answered 201 twice, created two addresses and left no ledger row.
+- **Impact.** A client that sends such a key loses the retry protection it asked for and gets no error saying so. Today's clients send UUID-based keys (36–60 characters), so nothing reaches it yet; place-order is unaffected because A-003 claims the checkout session in the database.
+- **Fix.** Refuse keys longer than 191 characters with the existing 422 (or widen the column with a migration), and keep the validation and the column in one place so they cannot drift; with A-067 (scope keys per principal).
+- **Test.** A 192-character key answers 422 and creates nothing; a 191-character key is recorded and replayed.
+
+### A-164
+
+**Split account and split rule edits check `version` on a read: two concurrent edits both land.** P2 · payments admin · LIVE · CONFIRMED · Phase 3 (found during the Phase 1 coverage work)
+
+- **Evidence.** `backend/src/modules/payments/paymentAdmin.service.ts:116` and `:166` compare `input.version` with a row read a moment earlier; `:124` and `:180` then update by id alone. The shape of A-092 (cart `If-Match`).
+- **Impact.** Two admins editing one payout account or split rule from the same version both get 200; the later write silently replaces the earlier one, so a changed share or recipient is lost without a 409.
+- **Fix.** Claim the version in the write (`updateMany({ where: { id, version } })`, 409 `STALE_RESOURCE` on a miss) and add both to `tests/predicated-writes.test.ts`.
+- **Test.** `Promise.all` of two `PATCH /api/v1/admin/payments/split-rules/{id}` with the same `version`: exactly one 409 (today two 200s).
+
+### A-165
+
+**A refund's failed restock is only logged, and the refund is marked restocked all the same.** P2 · refunds, inventory · LIVE · CONFIRMED · Phase 5 (found during the Phase 1 coverage work)
+
+- **Evidence.** `backend/src/modules/payments/refund/refund.service.ts:853-888` — `restock` catches a failed `inventoryService.adjust` per item and logs "restock failed — refund stands, stock left for manual correction", then sets `restockedAt` for the whole refund. Nothing records which units failed; neither `GET /api/v1/admin/payments/attention` nor the ledger checks look at restocks.
+- **Impact.** A refund whose units were to go back on sale reads as restocked although some never did; the sellable stock is short and no screen asks anyone to correct it.
+- **Fix.** Record the restocked quantity per refund item (as `ReturnItem.qtyRestocked` does after A-017), set `restockedAt` only when every unit went back, and list partly restocked refunds in the attention queue.
+- **Test.** Fail `inventoryService.adjust` for one line of a two-line restocking refund: the refund stays PROCESSED, `restockedAt` stays null and the attention queue lists it (today `restockedAt` is set and the queue is silent).
+
+### A-166
+
+**Courier quotes and bookings ignore what the admin chose, and a failed quote is a server error.** P2 · fulfilment · LATENT (courier API paths; the seeded MOCK courier reaches them locally) · CONFIRMED · Phase 4 (found during the Phase 1 coverage work)
+
+- **Evidence**
+  - `backend/src/modules/fulfilment/shipment.service.ts:472-476` — a failed quote is logged and the raw `ProviderError` rethrown, against the comment above it; it never passes `toAppError` (`providerGateway.service.ts:273`), so the API answers 500 `INTERNAL_SERVER_ERROR` with the courier's message in `details.hint` outside production (`backend/src/middleware/errorHandler.ts:170`).
+  - `backend/src/controllers/fulfilment.controller.ts:130` never passes a strategy, so `shipment.service.ts:478` always ranks `LOWEST_COST`; the shipping setting `courierStrategy` (`shippingSettingsSchema`, `shared/src/schemas/fulfilment.ts:310`) is read nowhere in `backend/src` (R8).
+  - `shared/src/schemas/fulfilment.ts:57`, `:77` (`courierId`) and `:106` (`force` on cancel) are accepted and never read; `shipment.service.ts:316`, `:416` use a pickup location by code without checking that it is active.
+  - `shipment.service.ts:647-653` — a shipment whose AWB was entered by hand has no `providerShipmentId`, so scheduling its pickup answers 422 "Assign an AWB before scheduling a pickup".
+  - `providerGateway.service.ts:209` and `backend/src/repositories/shipment.repository.ts:422`, `:436` write and read the operation statuses `SUCCESS` and `RETRYING`; `PROVIDER_OPERATION_STATUSES` (`shared/src/enums.ts:256-261`) has PENDING, SUCCEEDED, FAILED and SKIPPED (D2).
+- **Impact.** A courier that cannot quote looks like a server bug; the admin's courier strategy, a forced cancel and a pre-chosen courier silently do nothing; a report or filter on the shared operation statuses misses every successful call.
+- **Fix.** Map quote failures through `toAppError`; read `courierStrategy` from the shipping settings; honour or drop `force` and `courierId` (a logged contract change); refuse an inactive pickup location with 422; give a hand-entered AWB a precise answer; journal `SUCCEEDED` and add `RETRYING` to the shared union or stop writing it.
+- **Test.** A courier timeout on `GET /api/v1/admin/orders/{orderNumber}/serviceability` answers a provider error code, not 500; with `courierStrategy: FASTEST` the quickest courier ranks first; a successful operation is journalled `SUCCEEDED`.
+
+### A-168
+
+**Cart, checkout and wishlist loose ends: a billing-only edit forgets the saved shipping address, wishlist stats count deleted lists, the abandoned filter ignores its setting.** P2 · cart, checkout · LIVE · CONFIRMED · Phase 5 (found during the Phase 1 coverage work)
+
+- **Evidence**
+  - `backend/src/modules/orders/checkout.service.ts:784` starts `shippingAddressId` at null and sets it only when the request names one; `:267` writes it back, so `PATCH /api/v1/checkout/{sessionId}` with only a billing address clears the session's saved shipping address id and the order's shipping address loses its `sourceAddressId`.
+  - `backend/src/repositories/cart.repository.ts:453` (most-wishlisted) and `:485` (item total) count items on soft-deleted wishlists, so a guest list merged at sign-in is counted twice.
+  - `cart.repository.ts:221` — the admin cart list's `abandoned` filter uses a hard-coded 6 h instead of `CART_ABANDON_AFTER_HOURS`, the threshold cleanup uses (`cartExpiry.service.ts`).
+  - `backend/src/modules/cart/cartMerge.service.ts:298` says "the newer row wins" for a recently viewed product seen as guest and customer, but the guest row is always the one dropped.
+  - `backend/prisma/seed/26-demo-addresses.ts:63` says no seeded zone covers 682555, but an uncovered pincode resolves to the default zone as serviceable (`backend/src/modules/pricing/shipping.service.ts:83-87`, by design), so the demo address meant to show "we don't deliver here" never does.
+  - `backend/src/modules/pricing/pricing.engine.ts:614` traces a coupon worth ₹0 on eligible lines as "no eligible items in the cart".
+- **Impact.** Orders lose the link to the saved address they came from; admin wishlist and cart reports disagree with the configured thresholds and with themselves; the demo data cannot show an unserviceable address; price traces mislead whoever debugs a coupon.
+- **Fix.** Keep the session's existing address ids unless the request replaces them; filter soft-deleted lists in both statistics; read `CART_ABANDON_AFTER_HOURS`; keep the newer recently viewed row; seed the unserviceable pincode as an explicit non-serviceable entry; trace a zero coupon as such.
+- **Test.** A billing-only PATCH keeps `shippingAddressId`; after a guest list merges at sign-in each product counts once; with `CART_ABANDON_AFTER_HOURS=2` a cart idle for 3 h is listed as abandoned.
+
+### A-169
+
+**Recently viewed is never recorded through the API: its `record` handler has no route.** P2 · storefront API · LIVE · CONFIRMED · Phase 8 (found during the Phase 1 coverage work)
+
+- **Evidence.** `backend/src/controllers/cart.controller.ts:359` defines `recentlyViewedController.record`; `backend/src/routes/cart.routes.ts:603`, `:609` mount only `list` and `clear`, and nothing else calls `recentlyViewedService.record`. The sign-in merge and the per-owner cap work on rows nothing can create.
+- **Impact.** The storefront's "recently viewed" list is always empty; the feature, its merge and its cap are dead code that tests can reach only by calling the service.
+- **Fix.** Mount `POST /api/v1/me/recently-viewed` (guest or customer, rate limited, product must be live) with OpenAPI and a `docs/api` entry, or record the view server-side when a product page is served; log the new endpoint in `docs/CONTRACT_CHANGES.md`.
+- **Test.** Viewing two products through the API lists them newest first in `GET /api/v1/me/recently-viewed`.
+
 ---
 
 ## 8. Closure log
@@ -1885,6 +1981,7 @@ the top). Each failing-first run and its after-fix run are kept with the phase r
 | A-007 | `a523ede` | `fulfilment-api.test.ts`: cancel and re-draft keeps the COD on one live parcel (was 0); two drafts at once collect once (was twice)                                                             | The order lock is now first in every transaction that touches an order's parcels; A-042 (recompute the remaining quantity under it) stays in Phase 4                        |
 | A-017 | `5d43088` | `refund-execution.test.ts` (second claim, parallel requests, failed retry), `returns.test.ts` (triple "Complete", resumed completion)                                                           | New return status `COMPLETING` in `shared`                                                                                                                                  |
 | A-016 | `c5550f2` | `orders-api.test.ts`: capture after a cancel, late capture after an abandon with a coupon, capture racing an abandon                                                                            | A-014 (Phase 3) stays open: a failed first attempt still fails the order, but its successful retry is now refunded in full instead of kept                                  |
+| A-161 | `d267ad5` | the Phase 1 gate run of the full suite with coverage failed in `catalog-hardening.test.ts` › the catalog clock ("expected true to be false"); it passes with the six-second margins             | Found by the Phase 1 coverage gate; a test-only change                                                                                                                      |
 
 ---
 

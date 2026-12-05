@@ -769,7 +769,7 @@ Contract and measurements in PROJECT_CONTEXT §51; requests in `docs/api/07-stor
 
 ## Production program Phase 1 (P0 fixes, docs/AUDIT.md) — verification
 
-Phase 1 closed A-001 – A-010, A-016, A-017 and A-160; `docs/AUDIT.md` §8 lists the commit and the
+Phase 1 closed A-001 – A-010, A-016, A-017, A-160 and A-161; `docs/AUDIT.md` §8 lists the commit and the
 failing-first test for each. It adds one migration (two indexes on `Order`, DB_MIGRATION_PLAN §4g):
 apply it before starting the API.
 
@@ -780,6 +780,21 @@ npx vitest run tests/documents.test.ts tests/repo-hygiene.test.ts tests/seed-ide
 npm run documents:privatise                 # dry run: lists invoices/credit notes still in public storage
 npm run documents:privatise -- --apply      # moves them (copy, verify SHA-256, delete the public copy)
 ```
+
+The phase gate also asks for at least 85 % of lines in every module the phase touched (A-159). The
+whole suite with coverage writes `backend/coverage/coverage-summary.json` (per-file line totals) and
+an HTML report in `backend/coverage/`:
+
+```powershell
+# from admin_clearwood: the whole suite, a throwaway database per file, with coverage
+.\local-stack\stack.ps1 backend-test --coverage
+```
+
+The tests written for that gate: `auth-account`, `auth-account-production`, `idempotency`,
+`app-security`, `payments-webhooks`, `payments-admin`, `payments-reconciliation`, `payments-refunds`,
+`fulfilment-provider`, `fulfilment-admin`, `fulfilment-admin-documents`, `returns-admin`,
+`wishlist-api`, `checkout-session`, `cart-maintenance` and the engine steps added to `pricing-engine`
+(all under `backend/tests/`).
 
 | Do this                                                                                                                                              | You should see                                                                                                            |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
