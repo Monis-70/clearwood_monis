@@ -26,6 +26,7 @@ import type { BuyerContact } from '../pricing/buyer';
 import { couponRedemptionService } from '../pricing/coupon.redemption.service';
 import { discountService } from '../pricing/discount.service';
 import { shippingService } from '../pricing/shipping.service';
+import { refundService } from '../payments/refund/refund.service';
 import { splitService } from '../payments/split/split.service';
 import { addressRepository, type CartWithItems } from '../../repositories/cart.repository';
 import {
@@ -39,7 +40,7 @@ import { AppError } from '../../utils/AppError';
 import { notificationService } from '../notifications/notification.service';
 
 import { orderNumberService } from './orderNumber.service';
-import { orderStateMachine } from './orderStateMachine';
+import { orderStateMachine, type TransitionContext } from './orderStateMachine';
 
 /**
  * Checkout.
@@ -623,13 +624,21 @@ export const checkoutService = {
 
     const capturedPaise = input.capturedPaise ?? order.grandTotalPaise;
 
-    await orderRepository.update(order.id, {
+    // A-016 — the ORDER decides, under the predicate every path that closes an unpaid order uses:
+    // only an order still waiting for this money is confirmed. One a cancel, expiry, abandon or
+    // failure closed first has given its holds back; reviving it would sell stock and a coupon slot
+    // it no longer holds, and one already paid would be paid twice.
+    const claimed = await orderRepository.claimCapture(order.id, {
       paymentStatus: 'CAPTURED',
       paidPaise: capturedPaise,
       duePaise: Math.max(order.grandTotalPaise - capturedPaise, 0),
       confirmedAt: new Date(),
       expiresAt: null,
     });
+
+    if (!claimed) {
+      return this.refundClosedCapture(order.id, input.paymentId, capturedPaise, input.source);
+    }
 
     const reloaded = (await orderRepository.findById(order.id))!;
 
@@ -650,6 +659,41 @@ export const checkoutService = {
     await notificationService.dispatch('ORDER_CONFIRMED', { orderId: confirmed.id });
 
     return confirmed;
+  },
+
+  /**
+   * A-016 — money captured for an order that did not take it (closed first, or paid already by
+   * another attempt). It is recorded on the order, so `paid_equals_captured` and
+   * `closed_order_holds_no_money` see it, and a full refund is requested at once; the order keeps
+   * its status and the refund waits on `/admin/payments/attention` until it is executed.
+   */
+  async refundClosedCapture(
+    orderId: string,
+    paymentId: string,
+    capturedPaise: number,
+    source: 'VERIFY' | 'WEBHOOK',
+  ): Promise<OrderWithDetail> {
+    const before = (await orderRepository.findById(orderId))!;
+    const alreadyPaid = before.paymentStatus === 'CAPTURED';
+
+    await orderRepository.recordClosedCapture(orderId, capturedPaise);
+    const refund = await refundService.recordAmountRefund(orderId, {
+      paymentId,
+      amountPaise: capturedPaise,
+      reason: alreadyPaid ? 'DUPLICATE_PAYMENT' : 'ORDER_CANCELLED',
+      note: alreadyPaid
+        ? `A second payment captured via ${source.toLowerCase()} for an order already paid`
+        : `Captured via ${source.toLowerCase()} after the order was ${before.status}`,
+      requestedByType: 'SYSTEM',
+      clientReference: `${before.orderNumber}/${paymentId}/REFUND`,
+    });
+
+    logger.error(
+      { orderId, paymentId, status: before.status, refundNumber: refund.refundNumber },
+      'payment captured for an order that did not take it; refund requested',
+    );
+
+    return (await orderRepository.findById(orderId))!;
   },
 
   /* -------------------------------------------------------------- COD */
@@ -782,16 +826,37 @@ export const checkoutService = {
 
   /* ----------------------------------------------------- failure paths */
 
+  /**
+   * A-016 — closes an unpaid order. The status moves FIRST, and only while the payment is still
+   * PENDING; only the caller that moved it releases the holds. A capture that claimed the order
+   * first keeps them, and money that arrives after the close is refunded (`refundClosedCapture`),
+   * never used to revive an order without its holds. `null` when it was no longer this caller's.
+   */
+  async closeUnpaid(
+    order: OrderWithDetail,
+    to: 'PAYMENT_FAILED' | 'EXPIRED' | 'CANCELLED',
+    context: TransitionContext,
+  ): Promise<OrderWithDetail | null> {
+    try {
+      return await orderStateMachine.transition(order, to, {
+        ...context,
+        expect: { paymentStatus: 'PENDING' },
+      });
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'ORDER_CHANGED') return null;
+      throw error;
+    }
+  },
+
   async failOrder(order: OrderWithDetail, reason: string): Promise<OrderWithDetail> {
-    await this.releaseHolds(order, reason);
-
-    await orderRepository.update(order.id, { paymentStatus: 'FAILED' });
-    const reloaded = (await orderRepository.findById(order.id))!;
-
-    const failed = await orderStateMachine.transition(reloaded, 'PAYMENT_FAILED', {
+    const failed = await this.closeUnpaid(order, 'PAYMENT_FAILED', {
       note: reason,
       actorType: 'SYSTEM',
+      data: { paymentStatus: 'FAILED' },
     });
+    if (!failed) return (await orderRepository.findById(order.id))!;
+
+    await this.releaseHolds(failed, reason);
 
     await notificationService.dispatch('PAYMENT_FAILED', { orderId: failed.id });
 
@@ -819,14 +884,15 @@ export const checkoutService = {
     let expired = 0;
 
     for (const order of stale) {
-      await this.releaseHolds(order, 'EXPIRED');
-      await orderRepository.update(order.id, { paymentStatus: 'EXPIRED' });
-
-      const reloaded = (await orderRepository.findById(order.id))!;
-      await orderStateMachine.transition(reloaded, 'EXPIRED', {
+      // A-016 — closed first; a payment captured in the meantime keeps the order and its holds.
+      const closed = await this.closeUnpaid(order, 'EXPIRED', {
         note: 'payment window lapsed',
         actorType: 'SYSTEM',
+        data: { paymentStatus: 'EXPIRED' },
       });
+      if (!closed) continue;
+
+      await this.releaseHolds(closed, 'EXPIRED');
       expired += 1;
     }
 

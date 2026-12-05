@@ -237,6 +237,9 @@ export const paymentAdminService = {
       if (refund.status === 'PROCESSING') {
         return 'Execution has been locked longer than the timeout — the worker probably died.';
       }
+      if (refund.status === 'REQUESTED' || refund.status === 'APPROVED') {
+        return 'The order is closed but still holds this money. Approve and execute the refund.';
+      }
       return refund.errorDescription ?? 'The provider rejected this refund.';
     };
 

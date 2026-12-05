@@ -14,7 +14,7 @@ import {
 import { inventoryService } from '../catalog-admin/inventory.service';
 
 import { checkoutService } from './checkout.service';
-import { COMMITTED_STATUSES, isTerminal, orderStateMachine } from './orderStateMachine';
+import { COMMITTED_STATUSES, isTerminal } from './orderStateMachine';
 
 /**
  * The safety net.
@@ -79,14 +79,15 @@ export const reconciliationService = {
         }
       }
 
-      await checkoutService.releaseHolds(order, 'RECONCILED_EXPIRED');
-      await orderRepository.update(order.id, { paymentStatus: 'EXPIRED' });
-
-      const reloaded = (await orderRepository.findById(order.id))!;
-      await orderStateMachine.transition(reloaded, 'EXPIRED', {
+      // A-016 — closed first; a payment captured in the meantime keeps the order and its holds.
+      const closed = await checkoutService.closeUnpaid(order, 'EXPIRED', {
         note: 'reconciliation: the provider has no payment for this order',
         actorType: 'SYSTEM',
+        data: { paymentStatus: 'EXPIRED' },
       });
+      if (!closed) continue;
+
+      await checkoutService.releaseHolds(closed, 'RECONCILED_EXPIRED');
 
       report.expired += 1;
       report.released += 1;

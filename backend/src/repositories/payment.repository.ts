@@ -370,6 +370,11 @@ export const refundRepository = {
           { status: 'PENDING_VERIFICATION' },
           { status: 'PROCESSING', executionLockedAt: { lt: olderThan } },
           { status: 'FAILED' },
+          // A-016 - money a closed order still holds, waiting for somebody to send it back.
+          {
+            status: { in: ['REQUESTED', 'APPROVED'] },
+            order: { status: { in: ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'] } },
+          },
         ],
       },
       include: { order: { select: { orderNumber: true } } },

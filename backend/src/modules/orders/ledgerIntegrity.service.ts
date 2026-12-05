@@ -185,6 +185,18 @@ export const ledgerIntegrityService = {
       );
     }
 
+    /* 7d. A-016 — a closed order keeps no money: whatever was captured for it goes back. */
+    if (['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'].includes(order.status)) {
+      checks.push(
+        check(
+          'closed_order_holds_no_money',
+          0,
+          Math.max(order.paidPaise - order.refundedPaise, 0),
+          'a cancelled, expired or failed order must refund everything captured for it',
+        ),
+      );
+    }
+
     /* ---- H6: every new money path introduced by refund execution ---- */
 
     /* 8. The refunds that actually processed are exactly what the order claims to have returned. */

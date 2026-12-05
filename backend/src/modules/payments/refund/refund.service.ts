@@ -284,6 +284,62 @@ export const refundService = {
     return refund;
   },
 
+  /**
+   * Records an amount-only refund (no lines) under the order lock: the cancel path's refund of a paid
+   * order, and A-016's refund of money captured for an order that was already closed. A
+   * `clientReference` makes it idempotent, as in `request`.
+   */
+  async recordAmountRefund(
+    orderId: string,
+    input: {
+      paymentId: string;
+      amountPaise: number;
+      reason: string;
+      note: string | null;
+      requestedByType: Actor['actorType'];
+      requestedById?: string | null;
+      clientReference?: string;
+    },
+  ) {
+    return prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
+
+        if (input.clientReference) {
+          const existing = await tx.refund.findUnique({
+            where: { clientReference: input.clientReference },
+          });
+          if (existing) return existing;
+        }
+
+        const order = await tx.order.findUniqueOrThrow({
+          where: { id: orderId },
+          select: { orderNumber: true },
+        });
+        const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
+        const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
+
+        return tx.refund.create({
+          data: {
+            orderId,
+            paymentId: input.paymentId,
+            refundNumber,
+            amountPaise: input.amountPaise,
+            status: 'REQUESTED',
+            reason: input.reason,
+            reasonNote: input.note,
+            isFullRefund: true,
+            requestedByType: input.requestedByType,
+            requestedById: input.requestedById ?? null,
+            restockRequested: false,
+            clientReference: input.clientReference ?? refundNumber,
+          },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  },
+
   async approve(refundId: string, actor: Actor) {
     const refund = await refundRepository.findById(refundId);
     if (!refund) throw AppError.notFound('Refund not found');
@@ -921,10 +977,19 @@ export const refundService = {
     const fresh = await orderRepository.findById(order.id);
     if (!fresh) return;
 
+    // A duplicate payment going back changes nothing about the order the first one paid for.
+    if (refund.reason === 'DUPLICATE_PAYMENT') return;
+
     const fullyRefunded = fresh.refundedPaise >= fresh.paidPaise;
     const target = fullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
 
-    if (!orderStateMachine.canTransition(fresh.status as never, target as never)) return;
+    if (!orderStateMachine.canTransition(fresh.status as never, target as never)) {
+      // A closed order keeps its status, but its payment no longer reads as captured (A-016).
+      if (fullyRefunded && fresh.paymentStatus !== 'REFUNDED') {
+        await orderRepository.update(order.id, { paymentStatus: 'REFUNDED' });
+      }
+      return;
+    }
 
     await orderStateMachine.transition(fresh, target as never, {
       note: `${refund.refundNumber} — ${refund.amountPaise} paise refunded`,

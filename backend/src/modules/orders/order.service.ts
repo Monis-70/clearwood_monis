@@ -48,6 +48,7 @@ import {
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 import { notificationService } from '../notifications/notification.service';
+import { refundService } from '../payments/refund/refund.service';
 import { jsonColumn } from '../../utils/jsonColumn';
 
 import { checkoutService } from './checkout.service';
@@ -321,14 +322,18 @@ export const orderService = {
       );
     }
 
-    await checkoutService.releaseHolds(order, 'CANCELLED');
-
+    // A-016 — the status first: a capture that already claimed an unpaid order keeps it (the
+    // cancel answers 409 ORDER_CHANGED and may be retried on the now-confirmed order), and money
+    // that arrives after this cancel is refunded by `checkoutService.confirmPayment`.
     const cancelled = await orderStateMachine.transition(order, 'CANCELLED', {
       note: input.note ?? input.reason,
       actorType: customerId ? 'CUSTOMER' : 'SYSTEM',
       actorId: customerId,
       data: { cancelledAt: new Date(), cancelReason: input.reason },
+      ...(order.status === 'PENDING_PAYMENT' ? { expect: { paymentStatus: 'PENDING' } } : {}),
     });
+
+    await checkoutService.releaseHolds(cancelled, 'CANCELLED');
 
     if (cancelled.paidPaise > 0) await this.requestRefundFor(cancelled, input);
 
@@ -337,24 +342,25 @@ export const orderService = {
     return this.toDto(cancelled);
   },
 
-  /** Creates the REQUESTED refund row. Execution belongs to 9B. */
+  /**
+   * Creates the REQUESTED refund row for what is still refundable. Execution belongs to 9B. Under
+   * the order lock, with a reference derived from the order, so it is recorded once (A-016).
+   */
   async requestRefundFor(order: OrderWithDetail, input: OrderCancelInput): Promise<void> {
     const captured = await paymentRepository.capturedFor(order.id);
     if (!captured) return;
 
-    const count = await refundRepository.countForOrder(order.id);
+    const amountPaise = order.paidPaise - order.refundedPaise - order.refundReservedPaise;
+    if (amountPaise <= 0) return;
 
-    await refundRepository.create({
-      orderId: order.id,
+    await refundService.recordAmountRefund(order.id, {
       paymentId: captured.id,
-      refundNumber: `${order.orderNumber}/R${count + 1}`,
-      amountPaise: order.paidPaise,
-      status: 'REQUESTED',
+      amountPaise,
       reason: input.reason,
-      reasonNote: input.note ?? null,
-      isFullRefund: true,
+      note: input.note ?? null,
       requestedByType: order.customerId ? 'CUSTOMER' : 'SYSTEM',
       requestedById: order.customerId,
+      clientReference: `${order.orderNumber}/CANCEL/REFUND`,
     });
   },
 

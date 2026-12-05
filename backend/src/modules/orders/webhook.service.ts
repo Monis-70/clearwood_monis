@@ -262,8 +262,10 @@ export const webhookService = {
       return { handled: false, entityType: 'Order', entityId: paymentRow.orderId };
     }
 
-    // A stale event for an order that has already moved on is ignored, not an error.
-    if (order.paymentStatus === 'CAPTURED') {
+    // A replay of a capture this payment already recorded changes nothing. Keyed on the PAYMENT,
+    // not the order: a second payment captured for an order another one already paid must still
+    // reach confirmPayment, which refunds it (A-016).
+    if (paymentRow.status === 'CAPTURED') {
       return {
         handled: true,
         entityType: 'Order',

@@ -194,7 +194,9 @@ registry.registerPath({
   summary: 'Verify a completed payment signature',
   description:
     'The optimistic path. Constant-time HMAC verification; idempotent, so it is a happy no-op if ' +
-    'the webhook confirmed the order first.',
+    'the webhook confirmed the order first. A payment captured for an order that was closed first ' +
+    '(cancelled, expired, abandoned or failed) never revives it: the answer carries that status with ' +
+    'paymentStatus CAPTURED, and a full refund is requested at once (A-016).',
   request: { body: { content: { 'application/json': { schema: verifyPaymentSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Verification result'),
@@ -259,14 +261,17 @@ registry.registerPath({
   summary: 'Cancel an order and release its holds',
   description:
     'Allowed only in PENDING_PAYMENT, CONFIRMED or PROCESSING. A paid order also gets a Refund ' +
-    'row in REQUESTED; executing that refund is Prompt 9B.',
+    'row in REQUESTED for what is still refundable; executing that refund is Prompt 9B. The status ' +
+    'moves before any hold is released: if a payment was captured for an unpaid order a moment ' +
+    'earlier, the cancel answers 409 ORDER_CHANGED and can be repeated on the now-confirmed order; ' +
+    'a payment captured after the cancel is refunded in full (A-016).',
   request: {
     params: orderNumberParamSchema,
     body: { content: { 'application/json': { schema: orderCancelSchema } } },
   },
   responses: {
     200: jsonContent(successBodySchema(orderSchema), 'Cancelled order'),
-    409: jsonContent(errorBodySchema, 'ORDER_NOT_CANCELLABLE'),
+    409: jsonContent(errorBodySchema, 'ORDER_NOT_CANCELLABLE, ORDER_CHANGED'),
     ...commonErrorResponses,
   },
 });
@@ -519,7 +524,8 @@ registry.registerPath({
   tags: ['Admin payments'],
   summary: 'Admin: refunds and reversals that need an operator decision',
   description:
-    '`refunds` and `reversals` the provider never confirmed or rejected, and `stock` (A-010): ' +
+    '`refunds` and `reversals` the provider never confirmed or rejected, refunds still waiting to ' +
+    'send money back from a closed order (A-016), and `stock` (A-010): ' +
     'holds a confirmed order never took off stock (the reconciliation sweep retries them) and ' +
     'holds marked consumed with no ledger row. `total` counts all three.',
   security: [{ adminBearer: [] }],

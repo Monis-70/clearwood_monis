@@ -11,11 +11,14 @@ import { inventoryService } from '../src/modules/catalog-admin/inventory.service
 import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderNumberService } from '../src/modules/orders/orderNumber.service';
+import { orderService } from '../src/modules/orders/order.service';
+import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
+import { expectLedgerOk } from './helpers/ledger';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -1459,6 +1462,113 @@ describe('a held unit becomes a sale under one lock (A-010)', () => {
       await prisma.stockReservation.findUniqueOrThrow({ where: { id: hold!.id } }),
     ).toMatchObject({ status: 'CONSUMED' });
     expect((await ledgerIntegrityService.verifyOrder(order.orderId)).ok).toBe(true);
+  });
+});
+
+/* ------------------------------------------------- closed orders keep no money */
+
+describe('money captured for a closed order goes back (A-016)', () => {
+  function deliverCapture(providerPaymentId: string) {
+    const hook = mock.buildWebhook('payment.captured', mock.paymentEntity(providerPaymentId));
+    return request(app)
+      .post(`${API}/webhooks/razorpay`)
+      .set('Content-Type', 'application/json')
+      .set('X-Razorpay-Signature', hook.signature)
+      .send(hook.body.toString('utf8'));
+  }
+
+  const refundsOf = (orderId: string) => prisma.refund.findMany({ where: { orderId } });
+  const salesOf = (orderId: string) =>
+    prisma.inventoryLedger.count({ where: { refId: orderId, reason: 'ORDER_FULFILLED' } });
+
+  it('refunds a payment captured after the order was cancelled, and never confirms it', async () => {
+    const order = await placeOrder({ slug: 'ashoka-nesting-table-set', contact: newGuest() });
+    // The customer approves the UPI collect only after the order was cancelled.
+    const completed = mock.simulateCheckout(order.providerOrderId!);
+    await orderService.cancelForCustomer(null, order.orderNumber, { reason: 'CUSTOMER_REQUEST' });
+
+    const delivered = await deliverCapture(completed.providerPaymentId);
+    expect(delivered.status, JSON.stringify(delivered.body)).toBe(200);
+
+    const after = await orderRepository.findById(order.orderId);
+    expect(after).toMatchObject({ status: 'CANCELLED', paidPaise: order.amountPaise });
+    expect(await salesOf(order.orderId)).toBe(0);
+
+    const [refund, ...others] = await refundsOf(order.orderId);
+    expect(others).toEqual([]);
+    expect(refund).toMatchObject({ amountPaise: order.amountPaise, status: 'REQUESTED' });
+
+    const ledger = await ledgerIntegrityService.verifyOrder(order.orderId);
+    expect(ledger.checks.filter((entry) => !entry.ok).map((entry) => entry.name)).toEqual([
+      'closed_order_holds_no_money',
+    ]);
+    const queue = await as(superAdmin).get(`${API}/admin/payments/attention`);
+    expect(queue.body.data.refunds).toContainEqual(
+      expect.objectContaining({ refundNumber: refund!.refundNumber }),
+    );
+
+    // Once it is sent back, the order balances again.
+    await refundService.approve(refund!.id, { actorType: 'ADMIN' });
+    await refundService.execute(refund!.id);
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.orderId), {
+      mustInclude: ['closed_order_holds_no_money'],
+    });
+  });
+
+  it('never revives an abandoned order whose stock and coupon slot went back', async () => {
+    const code = `A16LATE${Date.now()}`;
+    await prisma.coupon.create({
+      data: { code, name: 'A-016 late', type: 'FIXED', valuePaise: 50_000, isStackable: true },
+    });
+    const order = await placeOrder({
+      slug: 'jodi-2-seater-dining-set',
+      couponCode: code,
+      contact: newGuest(),
+    });
+    const completed = mock.simulateCheckout(order.providerOrderId!);
+
+    const abandoned = await order.shopper.post(`/checkout/${order.sessionId}/abandon`);
+    expect(abandoned.status, JSON.stringify(abandoned.body)).toBe(200);
+
+    // The capture arrives late, through the browser's verify call.
+    const verified = await order.shopper.post('/checkout/verify', completed);
+    expect(verified.status, JSON.stringify(verified.body)).toBe(200);
+    expect(verified.body.data).toMatchObject({
+      status: 'PAYMENT_FAILED',
+      paymentStatus: 'CAPTURED',
+    });
+
+    expect(await salesOf(order.orderId)).toBe(0);
+    expect(
+      await prisma.couponRedemption.findFirst({ where: { orderId: order.orderId } }),
+    ).toMatchObject({ status: 'RELEASED' });
+    expect(await refundsOf(order.orderId)).toEqual([
+      expect.objectContaining({ amountPaise: order.amountPaise, status: 'REQUESTED' }),
+    ]);
+  });
+
+  it('confirms with its holds or refunds in full when a capture races an abandon', async () => {
+    for (let round = 0; round < 3; round += 1) {
+      const order = await placeOrder({ slug: 'kaveri-3-seater-recliner', contact: newGuest() });
+      const completed = mock.simulateCheckout(order.providerOrderId!);
+
+      await Promise.allSettled([
+        order.shopper.post(`/checkout/${order.sessionId}/abandon`),
+        order.shopper.post('/checkout/verify', completed),
+      ]);
+
+      const after = (await orderRepository.findById(order.orderId))!;
+      if (after.status === 'CONFIRMED') {
+        expect(await salesOf(order.orderId), `round ${round}: confirmed without its stock`).toBe(1);
+        expect(await refundsOf(order.orderId)).toEqual([]);
+      } else {
+        expect(after.status, `round ${round}`).toBe('PAYMENT_FAILED');
+        expect(await salesOf(order.orderId)).toBe(0);
+        expect(await refundsOf(order.orderId), `round ${round}: the money was kept`).toEqual([
+          expect.objectContaining({ amountPaise: order.amountPaise }),
+        ]);
+      }
+    }
   });
 });
 

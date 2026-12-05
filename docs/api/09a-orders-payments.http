@@ -291,7 +291,8 @@ GET {{api}}/me/orders/{{orderNumber}}
 GET {{api}}/me/orders/{{orderNumber}}/timeline
 
 ### 39. Cancel it. Holds are released and a Refund row is created in REQUESTED — executing that
-### refund is Prompt 9B.
+### refund is Prompt 9B. The status moves before any hold is released (A-016): a payment captured
+### after this cancel never revives the order; it is recorded and refunded in full at once.
 POST {{api}}/me/orders/{{orderNumber}}/cancel
 Content-Type: application/json
 

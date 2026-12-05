@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import type { OrderStatus, PaymentStatus } from '@shared/enums';
 
 import { logger } from '../../config/logger';
@@ -73,6 +75,11 @@ export interface TransitionContext {
   data?: Record<string, unknown>;
   /** Set only by the COD path: confirming an order that is legitimately still unpaid. */
   unpaidConfirmation?: boolean;
+  /**
+   * Extra conditions the compare-and-set must also match. A-016: closing an unpaid order requires
+   * `paymentStatus: 'PENDING'`, so a capture that claimed it first keeps its holds.
+   */
+  expect?: Prisma.OrderWhereInput;
 }
 
 /**
@@ -136,10 +143,12 @@ export const orderStateMachine = {
       });
     }
 
-    const won = await orderRepository.transitionStatus(order.id, from, {
-      status: to,
-      ...(context.data ?? {}),
-    });
+    const won = await orderRepository.transitionStatus(
+      order.id,
+      from,
+      { status: to, ...(context.data ?? {}) },
+      context.expect,
+    );
 
     if (!won) {
       const current = await orderRepository.findById(order.id);

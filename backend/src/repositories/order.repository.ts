@@ -63,12 +63,38 @@ export const orderRepository = {
     id: string,
     fromStatus: string,
     data: Prisma.OrderUpdateManyMutationInput,
+    expect: Prisma.OrderWhereInput = {},
   ): Promise<boolean> {
     const { count } = await prisma.order.updateMany({
-      where: { id, status: fromStatus },
+      where: { ...expect, id, status: fromStatus },
       data: { ...data, version: { increment: 1 } },
     });
     return count === 1;
+  },
+
+  /**
+   * A-016 — a captured payment's claim on its order: only an order still waiting for its money
+   * (PENDING_PAYMENT, payment PENDING) may take it. Every path that closes an unpaid order moves it
+   * out of that state first, under the same predicate, before it releases anything.
+   */
+  async claimCapture(orderId: string, data: Prisma.OrderUpdateManyMutationInput): Promise<boolean> {
+    const { count } = await prisma.order.updateMany({
+      where: { id: orderId, status: 'PENDING_PAYMENT', paymentStatus: 'PENDING' },
+      data: { ...data, version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
+  /** A-016 — money captured for an order that did not take it: recorded, so the ledger sees it. */
+  recordClosedCapture(orderId: string, capturedPaise: number) {
+    return prisma.order.update({
+      where: { id: orderId },
+      data: {
+        paidPaise: { increment: capturedPaise },
+        paymentStatus: 'CAPTURED',
+        version: { increment: 1 },
+      },
+    });
   },
 
   recordHistory(
