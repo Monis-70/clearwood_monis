@@ -1,4 +1,4 @@
-import { log, prisma } from './context';
+import { log, prisma, seedOnce } from './context';
 
 /**
  * Shipping zones, real sample pincodes and the rate cards.
@@ -573,88 +573,58 @@ const RATES: {
   },
 ];
 
+/**
+ * CREATE-ONLY, deleted rows included (A-008). Zones, pincodes, ranges and rates decide what a
+ * customer is charged and whether COD is offered, so once written they are the admin's. A zone's
+ * code and a rate's name are editable and pincodes are hard-deleted, so nothing here is a stable
+ * key to match on: the starter set is written once, together, and `seed.shipping` records it.
+ */
 export async function seedShipping(): Promise<void> {
-  const zoneIds = new Map<string, string>();
-
-  for (const zone of ZONES) {
-    const existing = await prisma.shippingZone.findFirst({ where: { code: zone.code } });
-
-    const row = existing
-      ? await prisma.shippingZone.update({
-          where: { id: existing.id },
-          data: { priority: zone.priority, isActive: true, deletedAt: null },
-        })
-      : await prisma.shippingZone.create({ data: { ...zone, isActive: true } });
-
-    zoneIds.set(zone.code, row.id);
-  }
-
-  for (const entry of PINCODES) {
-    const zoneId = zoneIds.get(entry.zone);
-    if (!zoneId) continue;
-
-    await prisma.shippingPincode.upsert({
-      where: { pincode: entry.pincode },
-      update: {
-        zoneId,
-        city: entry.city,
-        state: entry.state,
-        stateCode: entry.stateCode,
-        codAvailable: entry.cod,
-        etaMinDays: entry.eta[0],
-        etaMaxDays: entry.eta[1],
-      },
-      create: {
-        zoneId,
-        pincode: entry.pincode,
-        city: entry.city,
-        state: entry.state,
-        stateCode: entry.stateCode,
-        isServiceable: true,
-        codAvailable: entry.cod,
-        etaMinDays: entry.eta[0],
-        etaMaxDays: entry.eta[1],
-      },
-    });
-  }
-
-  for (const range of RANGES) {
-    const zoneId = zoneIds.get(range.zone);
-    if (!zoneId) continue;
-
-    const existing = await prisma.shippingPincodeRange.findFirst({
-      where: { zoneId, fromPincode: range.fromPincode, toPincode: range.toPincode },
-    });
-    if (existing) continue;
-
-    await prisma.shippingPincodeRange.create({
-      data: {
-        zoneId,
-        fromPincode: range.fromPincode,
-        toPincode: range.toPincode,
-        stateCode: range.stateCode,
-      },
-    });
-  }
-
   let rateCount = 0;
-  for (const rate of RATES) {
-    const zoneId = zoneIds.get(rate.zone);
-    if (!zoneId) continue;
 
-    const existing = await prisma.shippingRate.findFirst({
-      where: { zoneId, method: rate.method, name: rate.name },
-    });
+  const outcome = await seedOnce({
+    marker: 'seed.shipping',
+    hasRows: async () => (await prisma.shippingZone.count()) > 0,
+    write: async () => {
+      const zoneIds = new Map<string, string>();
 
-    if (existing) {
-      await prisma.shippingRate.update({
-        where: { id: existing.id },
-        data: { isActive: true, deletedAt: null, priority: rate.priority },
+      for (const zone of ZONES) {
+        const row = await prisma.shippingZone.create({ data: { ...zone, isActive: true } });
+        zoneIds.set(zone.code, row.id);
+      }
+
+      const zoneOf = (code: string): string => {
+        const id = zoneIds.get(code);
+        if (!id) throw new Error(`seed data names an unknown shipping zone: ${code}`);
+        return id;
+      };
+
+      await prisma.shippingPincode.createMany({
+        data: PINCODES.map((entry) => ({
+          zoneId: zoneOf(entry.zone),
+          pincode: entry.pincode,
+          city: entry.city,
+          state: entry.state,
+          stateCode: entry.stateCode,
+          isServiceable: true,
+          codAvailable: entry.cod,
+          etaMinDays: entry.eta[0],
+          etaMaxDays: entry.eta[1],
+        })),
       });
-    } else {
-      await prisma.shippingRate.create({
-        data: {
-          zoneId,
+
+      await prisma.shippingPincodeRange.createMany({
+        data: RANGES.map((range) => ({
+          zoneId: zoneOf(range.zone),
+          fromPincode: range.fromPincode,
+          toPincode: range.toPincode,
+          stateCode: range.stateCode,
+        })),
+      });
+
+      const rates = await prisma.shippingRate.createMany({
+        data: RATES.map((rate) => ({
+          zoneId: zoneOf(rate.zone),
           method: rate.method,
           name: rate.name,
           conditionType: rate.conditionType,
@@ -667,14 +637,16 @@ export async function seedShipping(): Promise<void> {
           etaMaxDays: rate.eta[1],
           priority: rate.priority,
           isActive: true,
-        },
+        })),
       });
-    }
-    rateCount += 1;
-  }
+      rateCount = rates.count;
+    },
+  });
 
   log(
     'shipping',
-    `${ZONES.length} zones, ${PINCODES.length} pincodes, ${RANGES.length} ranges, ${rateCount} rates ensured`,
+    outcome === 'seeded'
+      ? `${ZONES.length} zones, ${PINCODES.length} pincodes, ${RANGES.length} ranges, ${rateCount} rates seeded`
+      : `${outcome}: shipping configuration is the admin's`,
   );
 }

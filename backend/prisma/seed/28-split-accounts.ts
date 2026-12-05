@@ -36,14 +36,8 @@ export async function seedSplitAccounts(): Promise<void> {
   for (const account of ACCOUNTS) {
     const existing = await prisma.splitAccount.findUnique({ where: { key: account.key } });
 
-    if (existing) {
-      // Only the name and the notes are resynced; the provider id is the admin's to own.
-      await prisma.splitAccount.update({
-        where: { key: account.key },
-        data: { name: account.name, notes: account.notes },
-      });
-      continue;
-    }
+    // CREATE-ONLY (A-008): name, notes, provider id and the primary flag are the admin's.
+    if (existing) continue;
 
     await prisma.splitAccount.create({ data: { ...account, isActive: true } });
     created += 1;

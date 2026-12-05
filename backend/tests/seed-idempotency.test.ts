@@ -5,6 +5,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
+import { pricingSettingsService } from '../src/modules/pricing/pricingAdmin.service';
 
 /**
  * The suite's database is created by tests/global-setup.ts, which runs the seed once. This file
@@ -35,6 +37,14 @@ const SEEDED_MODELS = [
   'customerGroup',
   'brand',
   'searchSynonym',
+  'splitAccount',
+  'splitRule',
+  'shippingZone',
+  'shippingPincode',
+  'shippingPincodeRange',
+  'shippingRate',
+  'shippingProvider',
+  'pickupLocation',
 ] as const;
 
 type SeededModel = (typeof SEEDED_MODELS)[number];
@@ -216,6 +226,108 @@ async function retuneConfiguration(): Promise<ConfigSnapshot> {
   };
 }
 
+/** Money and logistics configuration an admin retuned or removed between two deploys (A-008). */
+const MONEY_EDITS = {
+  retunedRule: 'partner-fixed-1000',
+  deletedRule: 'sofas-partner-percent',
+  renamedAccount: 'PARTNER_A',
+  rekeyedZone: { from: 'METRO', to: 'METRO_CITIES' },
+  deletedZone: 'REST_OF_INDIA',
+  movedPincode: '400001',
+  movedToZone: 'TIER_2',
+  deletedPincode: '751001',
+  renamedProvider: 'MANUAL',
+  pickup: 'MAIN',
+  freeShippingThresholdPaise: 1_234_500,
+} as const;
+
+interface MoneySnapshot {
+  splitEnabled: boolean;
+  deletedRateId: string;
+  disabledRateId: string;
+  renamedRate: { zoneId: string; method: string; seededName: string };
+}
+let money: MoneySnapshot;
+
+/**
+ * The runtime pays, charges and books couriers from these rows. Settings are changed through the
+ * services the admin API calls; the rest the way those endpoints write (pincodes and split rules
+ * are hard-deleted, zones and rates soft-deleted, a zone's code and a rate's name are editable).
+ */
+async function retuneMoneyAndLogistics(): Promise<MoneySnapshot> {
+  const { splitEnabled } = await paymentAdminService.readSettings();
+  await paymentAdminService.updateSettings({ splitEnabled: !splitEnabled });
+  await pricingSettingsService.update({
+    freeShippingThresholdPaise: MONEY_EDITS.freeShippingThresholdPaise,
+  });
+
+  await prisma.splitRule.update({
+    where: { code: MONEY_EDITS.retunedRule },
+    data: { valuePaise: 150_000, recipientKey: 'PRIMARY' },
+  });
+  await prisma.splitRule.delete({ where: { code: MONEY_EDITS.deletedRule } });
+  await prisma.splitAccount.update({
+    where: { key: MONEY_EDITS.renamedAccount },
+    data: { name: 'Workshop Partner A (renamed)', notes: 'Edited by an admin' },
+  });
+
+  await prisma.shippingZone.update({
+    where: { code: MONEY_EDITS.rekeyedZone.from },
+    data: { code: MONEY_EDITS.rekeyedZone.to },
+  });
+  await prisma.shippingZone.update({
+    where: { code: MONEY_EDITS.deletedZone },
+    data: { deletedAt: new Date(), isActive: false },
+  });
+
+  const firstRateIn = (code: string) =>
+    prisma.shippingRate.findFirstOrThrow({ where: { zone: { code } }, orderBy: { name: 'asc' } });
+  const deletedRate = await firstRateIn(MONEY_EDITS.deletedZone);
+  await prisma.shippingRate.update({
+    where: { id: deletedRate.id },
+    data: { deletedAt: new Date(), isActive: false },
+  });
+  const disabledRate = await firstRateIn('TIER_1');
+  await prisma.shippingRate.update({
+    where: { id: disabledRate.id },
+    data: { isActive: false, priority: 999, basePaise: 12_345 },
+  });
+  const renamedRate = await firstRateIn(MONEY_EDITS.movedToZone);
+  await prisma.shippingRate.update({
+    where: { id: renamedRate.id },
+    data: { name: `${renamedRate.name} (renamed)` },
+  });
+
+  const target = await prisma.shippingZone.findUniqueOrThrow({
+    where: { code: MONEY_EDITS.movedToZone },
+  });
+  await prisma.shippingPincode.update({
+    where: { pincode: MONEY_EDITS.movedPincode },
+    data: { zoneId: target.id, codAvailable: false, etaMinDays: 9, etaMaxDays: 19 },
+  });
+  await prisma.shippingPincode.delete({ where: { pincode: MONEY_EDITS.deletedPincode } });
+
+  await prisma.shippingProvider.update({
+    where: { code: MONEY_EDITS.renamedProvider },
+    data: { name: 'Own fleet', notes: 'Edited by an admin' },
+  });
+  await prisma.pickupLocation.update({
+    where: { code: MONEY_EDITS.pickup },
+    data: { name: 'Panvel warehouse', phone: '919820000099', pincode: '410206' },
+  });
+
+  return {
+    splitEnabled,
+    deletedRateId: deletedRate.id,
+    disabledRateId: disabledRate.id,
+    renamedRate: {
+      zoneId: renamedRate.zoneId,
+      method: renamedRate.method,
+      seededName: renamedRate.name,
+    },
+  };
+}
+
 async function bootstrapAdmin(): Promise<BootstrapSnapshot> {
   const row = await prisma.adminUser.findUniqueOrThrow({
     where: { email: BOOTSTRAP_EMAIL },
@@ -301,6 +413,13 @@ describe('seed idempotency', () => {
       navigationItem: before.navigationItem - config.deletedNavItemIds.length,
       attributeGroup: before.attributeGroup - 1,
       searchSynonym: before.searchSynonym - 1,
+    };
+
+    money = await retuneMoneyAndLogistics();
+    before = {
+      ...before,
+      splitRule: before.splitRule - 1,
+      shippingPincode: before.shippingPincode - 1,
     };
 
     runSeed();
@@ -446,6 +565,64 @@ describe('seed idempotency', () => {
     expect(
       await prisma.attributeGroup.count({ where: { code: config.deletedAttributeGroupCode } }),
     ).toBe(0);
+  });
+
+  it('keeps a setting edited through the admin services, value included (A-008)', async () => {
+    const value = async (key: string) =>
+      (await prisma.appSetting.findUniqueOrThrow({ where: { key } })).value;
+
+    expect(await value('payment.split.enabled')).toBe(String(!money.splitEnabled));
+    expect(await value('pricing.free_shipping_threshold_paise')).toBe(
+      String(MONEY_EDITS.freeShippingThresholdPaise),
+    );
+  });
+
+  it('keeps split, shipping, provider and pickup configuration as the admin left it (A-008)', async () => {
+    const rule = await prisma.splitRule.findUniqueOrThrow({
+      where: { code: MONEY_EDITS.retunedRule },
+    });
+    expect(rule).toMatchObject({ valuePaise: 150_000, recipientKey: 'PRIMARY' });
+    expect(await prisma.splitRule.count({ where: { code: MONEY_EDITS.deletedRule } })).toBe(0);
+    expect(
+      await prisma.splitAccount.findUniqueOrThrow({ where: { key: MONEY_EDITS.renamedAccount } }),
+    ).toMatchObject({ name: 'Workshop Partner A (renamed)', notes: 'Edited by an admin' });
+
+    const { from, to } = MONEY_EDITS.rekeyedZone;
+    expect(await prisma.shippingZone.count({ where: { code: from } })).toBe(0);
+    expect(await prisma.shippingZone.count({ where: { code: to } })).toBe(1);
+    expect(
+      await prisma.shippingZone.findUniqueOrThrow({ where: { code: MONEY_EDITS.deletedZone } }),
+    ).toMatchObject({ isActive: false, deletedAt: expect.any(Date) });
+
+    expect(
+      await prisma.shippingRate.findUniqueOrThrow({ where: { id: money.deletedRateId } }),
+    ).toMatchObject({ isActive: false, deletedAt: expect.any(Date) });
+    expect(
+      await prisma.shippingRate.findUniqueOrThrow({ where: { id: money.disabledRateId } }),
+    ).toMatchObject({ isActive: false, priority: 999, basePaise: 12_345 });
+    const { zoneId, method, seededName } = money.renamedRate;
+    expect(await prisma.shippingRate.count({ where: { zoneId, method, name: seededName } })).toBe(
+      0,
+    );
+
+    const moved = await prisma.shippingPincode.findUniqueOrThrow({
+      where: { pincode: MONEY_EDITS.movedPincode },
+      include: { zone: true },
+    });
+    expect(moved.zone.code).toBe(MONEY_EDITS.movedToZone);
+    expect(moved).toMatchObject({ codAvailable: false, etaMinDays: 9, etaMaxDays: 19 });
+    expect(
+      await prisma.shippingPincode.count({ where: { pincode: MONEY_EDITS.deletedPincode } }),
+    ).toBe(0);
+
+    expect(
+      await prisma.shippingProvider.findUniqueOrThrow({
+        where: { code: MONEY_EDITS.renamedProvider },
+      }),
+    ).toMatchObject({ name: 'Own fleet', notes: 'Edited by an admin' });
+    expect(
+      await prisma.pickupLocation.findUniqueOrThrow({ where: { code: MONEY_EDITS.pickup } }),
+    ).toMatchObject({ name: 'Panvel warehouse', phone: '919820000099', pincode: '410206' });
   });
 
   it('still gives the untouched site map its seeded shape', async () => {

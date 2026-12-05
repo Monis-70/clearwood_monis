@@ -2627,8 +2627,16 @@ is missing but never rewrite, reorder, re-activate or resurrect what an admin ch
 - Collections renamed by an admin are found through their `SlugRedirect`, like categories.
 - Brands are create-only; the demo catalog is attached only to demo SKUs and only to a brand the
   same run created, so an admin-created or deliberately unbranded product is never re-branded.
-- Settings seeds keep the stored VALUE; only code-owned metadata (group, type, public flag) is
-  refreshed - the admin API writes values only.
+- Settings seeds are create-only too (AUDIT A-008): an existing row, value and metadata alike, is
+  never written, and `payment.split.enabled` takes `SPLIT_ENABLED` only when it is created.
+  Changing an existing install's setting is the admin's job or a migration's, never the seed's.
+  The one resynced row is `address.indian_states`, reference data no admin API can write.
+- Money and logistics configuration (A-008): split accounts, the pickup location and shipping
+  providers are matched on their immutable `key`/`code` and never updated. Split rules are
+  hard-deleted by the admin API, and a shipping zone's code and a rate's name are editable, so
+  neither has a stable key: their starter sets are written once, recorded by the private
+  `seed.split_rules` and `seed.shipping` settings (an install seeded before the markers existed
+  is marked, not re-filled).
 
 `tests/seed-idempotency.test.ts` edits and deletes every one of these before re-seeding.
 

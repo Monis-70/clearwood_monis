@@ -7,8 +7,9 @@ import { log, prisma } from './context';
 /**
  * Moved unchanged from Prompt 1's seed.ts.
  *
- * Metadata (group / valueType / isPublic) is kept in sync on every run, but an existing `value` is
- * never clobbered — once an admin edits a setting, re-seeding must not undo their change (R8).
+ * CREATE-ONLY (A-008): a missing key is created with its default; an existing row is the admin's,
+ * value and metadata alike, and is never written. Changing an existing install's setting is a
+ * migration's job, not the seed's.
  */
 
 interface SeedSetting {
@@ -77,27 +78,17 @@ const settings: SeedSetting[] = [
     valueType: 'string',
     isPublic: true,
   },
-  {
-    key: 'payment.split.enabled',
-    value: 'false',
-    group: 'payment',
-    valueType: 'boolean',
-    isPublic: true,
-  },
+  // `payment.split.enabled` is created by 30-payment-settings, from SPLIT_ENABLED.
 ];
 
 export async function seedSettings(): Promise<void> {
   for (const setting of settings) {
     await prisma.appSetting.upsert({
       where: { key: setting.key },
-      update: {
-        group: setting.group,
-        valueType: setting.valueType,
-        isPublic: setting.isPublic,
-      },
+      update: {},
       create: setting,
     });
   }
 
-  log('settings', `${settings.length} settings upserted`);
+  log('settings', `${settings.length} settings ensured`);
 }

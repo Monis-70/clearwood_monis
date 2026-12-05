@@ -161,12 +161,8 @@ export async function seedCmsSettings(): Promise<void> {
     await prisma.appSetting.upsert({
       where: { key: setting.key },
       create: setting,
-      // R8 — an admin's edited VALUE survives a re-seed; only the metadata is refreshed.
-      update: {
-        valueType: setting.valueType,
-        group: setting.group,
-        isPublic: setting.isPublic,
-      },
+      // R8, A-008 — CREATE-ONLY: an existing setting is the admin's, value and metadata alike.
+      update: {},
     });
   }
 

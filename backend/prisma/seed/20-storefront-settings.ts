@@ -83,13 +83,10 @@ const STOREFRONT_SETTINGS: SeedSetting[] = [
 
 export async function seedStorefrontSettings(): Promise<void> {
   for (const setting of STOREFRONT_SETTINGS) {
+    // CREATE-ONLY (A-008): an existing setting is the admin's, value and metadata alike.
     await prisma.appSetting.upsert({
       where: { key: setting.key },
-      update: {
-        group: setting.group,
-        valueType: setting.valueType,
-        isPublic: setting.isPublic,
-      },
+      update: {},
       create: setting,
     });
   }

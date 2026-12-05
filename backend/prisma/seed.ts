@@ -51,10 +51,14 @@ import { backfillProductMediaUsage, purgeLegacySvgSeedMedia } from './seed/media
 /**
  * Fully idempotent seed: run it as often as you like.
  *
- * Structural catalog data (tax classes, attributes, categories, collections, navigation, customer
- * groups, brands, synonyms) is CREATE-ONLY: a re-run adds what is missing and never rewrites,
- * reorders, re-activates or resurrects a row an admin changed or removed. Settings rows keep the
- * admin's value; only their code-owned metadata (group, type, public flag) is refreshed.
+ * Every structural step is CREATE-ONLY, deleted rows included: a re-run adds what is missing and
+ * never rewrites, reorders, re-activates or resurrects a row an admin changed or removed. That
+ * covers the catalog (tax classes, attributes, categories, collections, navigation, customer
+ * groups, brands, synonyms), every setting (value and metadata), and the money and logistics
+ * configuration (split accounts and rules, shipping zones, pincodes, ranges and rates, providers,
+ * the pickup location; AUDIT A-008). Families the admin API hard-deletes or lets the admin re-key
+ * are written once and remembered by a private `seed.*` marker setting. The one resynced row is
+ * `address.indian_states`, reference data no admin API can write.
  * The demo steps (SEED_DEMO, development only) may reset their own demo rows.
  */
 

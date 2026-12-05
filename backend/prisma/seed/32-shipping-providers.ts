@@ -58,20 +58,20 @@ const PICKUP = {
 };
 
 export async function seedShippingProviders(): Promise<void> {
+  // CREATE-ONLY (A-008): a provider's name, notes and switch, and the pickup address couriers are
+  // sent to, belong to the admin once they exist.
   for (const provider of PROVIDERS) {
     await prisma.shippingProvider.upsert({
       where: { code: provider.code },
       create: provider,
-      // `isActive` is deliberately NOT overwritten: an admin who disabled a provider should not
-      // find it switched back on by a deploy.
-      update: { name: provider.name, driver: provider.driver, notes: provider.notes },
+      update: {},
     });
   }
 
   await prisma.pickupLocation.upsert({
     where: { code: PICKUP.code },
     create: PICKUP,
-    update: { name: PICKUP.name, phone: PICKUP.phone, pincode: PICKUP.pincode },
+    update: {},
   });
 
   log('shipping-providers', `${PROVIDERS.length} providers, 1 pickup location`);

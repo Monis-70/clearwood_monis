@@ -95,21 +95,14 @@ const SETTINGS: SeedSetting[] = [
 ];
 
 /**
- * Prompt 1 shipped `payment.split.enabled` as a placeholder set to false. 9A owns it now, so its
- * VALUE is resynced here; every other setting's value is an admin's decision once it exists.
+ * CREATE-ONLY (A-008): every value here is an admin's decision once the row exists - including
+ * `payment.split.enabled`, which takes SPLIT_ENABLED on a fresh install and is never resynced.
  */
-const VALUE_OWNED_BY_THIS_STEP = new Set(['payment.split.enabled']);
-
 export async function seedPaymentSettings(): Promise<void> {
   for (const setting of SETTINGS) {
     await prisma.appSetting.upsert({
       where: { key: setting.key },
-      update: {
-        group: setting.group,
-        valueType: setting.valueType,
-        isPublic: setting.isPublic,
-        ...(VALUE_OWNED_BY_THIS_STEP.has(setting.key) ? { value: setting.value } : {}),
-      },
+      update: {},
       create: setting,
     });
   }

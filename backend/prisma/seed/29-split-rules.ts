@@ -1,4 +1,4 @@
-import { log, prisma } from './context';
+import { log, prisma, seedOnce } from './context';
 
 /**
  * The split policy, expressed as data.
@@ -59,37 +59,23 @@ export async function seedSplitRules(): Promise<void> {
   const sofas = await prisma.category.findUnique({ where: { slug: 'sofas' } });
   let created = 0;
 
-  for (const rule of RULES) {
-    const scopeEntityId = rule.scope === 'CATEGORY' ? (sofas?.id ?? null) : null;
+  // The runtime pays from these rows, and the admin API hard-deletes them: written once, then the
+  // admin's - a deploy never rewrites an amount or recipient, nor brings back a deleted rule.
+  const outcome = await seedOnce({
+    marker: 'seed.split_rules',
+    hasRows: async () => (await prisma.splitRule.count()) > 0,
+    write: async () => {
+      for (const rule of RULES) {
+        const scopeEntityId = rule.scope === 'CATEGORY' ? (sofas?.id ?? null) : null;
 
-    // A CATEGORY rule with nothing to point at would never match; skip it rather than store junk.
-    if (rule.scope === 'CATEGORY' && !scopeEntityId) continue;
+        // A CATEGORY rule with nothing to point at would never match; skip it rather than store junk.
+        if (rule.scope === 'CATEGORY' && !scopeEntityId) continue;
 
-    const existing = await prisma.splitRule.findUnique({ where: { code: rule.code } });
+        await prisma.splitRule.create({ data: { ...rule, scopeEntityId } });
+        created += 1;
+      }
+    },
+  });
 
-    if (existing) {
-      // Structure is resynced; `isActive` is the admin's switch and is left alone.
-      await prisma.splitRule.update({
-        where: { code: rule.code },
-        data: {
-          name: rule.name,
-          scope: rule.scope,
-          scopeEntityId,
-          basis: rule.basis,
-          mode: rule.mode,
-          valuePaise: rule.valuePaise,
-          valueBp: rule.valueBp,
-          recipientKey: rule.recipientKey,
-          priority: rule.priority,
-          notes: rule.notes,
-        },
-      });
-      continue;
-    }
-
-    await prisma.splitRule.create({ data: { ...rule, scopeEntityId } });
-    created += 1;
-  }
-
-  log('split-rules', `${RULES.length} split rules ensured (${created} created)`);
+  log('split-rules', `${outcome}: ${created} split rules created`);
 }
