@@ -310,6 +310,14 @@ Content-Type: application/json
 
 { "phone": "919820000777", "purpose": "LOGIN" }
 
+### 28a. A-002 — every guess spends one attempt BEFORE the code is compared, atomically: the fifth
+### wrong guess (or all but four of 25 sent at once) answers 429 OTP_ATTEMPTS_EXCEEDED, code burnt.
+### In production with OTP_DRIVER=log both code endpoints answer 404 CAPABILITY_OFF.
+POST {{api}}/auth/otp/verify
+Content-Type: application/json
+
+{ "destination": "919820000777", "code": "000000", "purpose": "LOGIN" }
+
 ### 29. Sign out
 POST {{api}}/auth/logout
 Authorization: Bearer {{customerToken}}

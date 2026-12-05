@@ -3,8 +3,11 @@ import { describe, expect, it } from 'vitest';
 
 import { prisma } from '../src/config/prisma';
 import { createApp } from '../src/app';
+import { requireCapability } from '../src/middleware/capability';
 import { otpService } from '../src/modules/auth/otp.service';
 import { passwordService } from '../src/modules/auth/password.service';
+
+import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 
 const app = createApp();
 
@@ -139,6 +142,92 @@ describe('customer OTP flow', () => {
     const response = await requestOtp(destination);
     expect(response.status).toBe(403);
     expect(response.body.error.code).toBe('ACCOUNT_DISABLED');
+  });
+});
+
+/* -------------------------------------------- A-002: guesses spent atomically */
+
+describe('one-time code guesses are spent atomically (A-002)', () => {
+  const verify = (destination: string, code: string) =>
+    request(app)
+      .post('/api/v1/auth/otp/verify')
+      .send({ destination, code, purpose: 'LOGIN' })
+      .then((response) => response);
+
+  const wrongFor = (code: string) => (code === '000000' ? '111111' : '000000');
+
+  it('spends one attempt per guess when 25 wrong guesses arrive at once, and burns the code', async () => {
+    const destination = '919820000201';
+    await clearChallenges(destination);
+    const code = (await requestOtp(destination)).body.data.devCode as string;
+
+    const result = await runConcurrently(25, () => verify(destination, wrongFor(code)));
+    expectNoInfrastructureFailures(result);
+
+    const challenge = await prisma.otpChallenge.findFirstOrThrow({
+      where: { destination },
+      orderBy: { createdAt: 'desc' },
+    });
+    const answers = result.values.map((response) => response.body.error?.code as string);
+
+    // At most one comparison per attempt; every other guess was refused before comparing.
+    expect(answers.filter((answer) => answer === 'OTP_INVALID').length).toBeLessThan(
+      challenge.maxAttempts,
+    );
+    expect(new Set(answers)).toEqual(new Set(['OTP_INVALID', 'OTP_ATTEMPTS_EXCEEDED']));
+    expect(challenge.attempts).toBe(challenge.maxAttempts);
+    expect(challenge.consumedAt).not.toBeNull();
+
+    // The burst used the code up: the right code no longer signs anybody in.
+    const right = await verify(destination, code);
+    expect(right.status).toBe(400);
+  }, 60_000);
+
+  it('signs in once when the right code arrives twice at once', async () => {
+    const destination = '919820000202';
+    await clearChallenges(destination);
+    await prisma.customer.deleteMany({ where: { phone: destination } });
+    const code = (await requestOtp(destination)).body.data.devCode as string;
+
+    const answers = await Promise.all([verify(destination, code), verify(destination, code)]);
+
+    expect(answers.map((response) => response.status).sort()).toEqual([200, 400]);
+    expect(await prisma.customer.count({ where: { phone: destination } })).toBe(1);
+  });
+
+  it('does not let a fresh code buy a fresh set of guesses', async () => {
+    const destination = '919820000203';
+    await clearChallenges(destination);
+
+    for (let code = 0; code < 2; code += 1) {
+      const issued = await requestOtp(destination);
+      expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+      // Guess wrong until the code is burnt (five attempts by default).
+      for (let guess = 0; guess < 10; guess += 1) {
+        const response = await verify(destination, wrongFor(issued.body.data.devCode as string));
+        if (response.status === 429) break;
+      }
+      // The resend cooldown is real; step past it as time would.
+      await prisma.otpChallenge.updateMany({
+        where: { destination },
+        data: { lastSentAt: new Date(Date.now() - 600_000) },
+      });
+    }
+
+    const third = await requestOtp(destination);
+    expect(third.status).toBe(429);
+    expect(third.body.error.code).toBe('OTP_RATE_LIMITED');
+  });
+
+  it('switches the code endpoints off where codes cannot be delivered', () => {
+    const outcomes: unknown[] = [];
+    const next = (error?: unknown) => outcomes.push(error ?? 'next');
+
+    requireCapability(true, 'One-time codes')({} as never, {} as never, next as never);
+    requireCapability(false, 'One-time codes')({} as never, {} as never, next as never);
+
+    expect(outcomes[0]).toBe('next');
+    expect(outcomes[1]).toMatchObject({ statusCode: 404, code: 'CAPABILITY_OFF' });
   });
 });
 

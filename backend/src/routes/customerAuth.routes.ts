@@ -15,6 +15,7 @@ import {
 } from '@shared/schemas/auth';
 
 import { customerAuthController } from '../controllers/customerAuth.controller';
+import { env, isProduction } from '../config/env';
 import {
   commonErrorResponses,
   errorBodySchema,
@@ -23,11 +24,23 @@ import {
   successBodySchema,
   z,
 } from '../docs/registry';
-import { asyncHandler, authenticate, authRateLimit, optionalAuth, validate } from '../middleware';
+import {
+  asyncHandler,
+  authenticate,
+  authRateLimit,
+  optionalAuth,
+  requireCapability,
+  validate,
+} from '../middleware';
 import { csrfProtection } from '../modules/auth/csrf.service';
 
 const guard = [authenticate('CUSTOMER'), csrfProtection('CUSTOMER')];
 const unauthorised = { 401: jsonContent(errorBodySchema, 'Not authenticated') };
+/** A-002 — in production the log driver delivers nothing, so the code endpoints are switched off. */
+const oneTimeCodes = requireCapability(
+  !(isProduction && env.OTP_DRIVER === 'log'),
+  'One-time codes',
+);
 
 const customerSchema = registry.register(
   'Customer',
@@ -124,7 +137,11 @@ registry.registerPath({
   path: path('/otp/request'),
   tags: ['Customer auth'],
   summary: 'Send a one-time code',
-  description: `Rate limited: one code per cooldown window, capped per hour and per destination.`,
+  description:
+    'Rate limited: one code per cooldown window, capped per hour and per destination, and a ' +
+    'destination gets two codes’ worth of guesses an hour however many codes it asks for ' +
+    '(429 OTP_RATE_LIMITED). In production with OTP_DRIVER=log nothing would be delivered, so ' +
+    'both code endpoints answer 404 CAPABILITY_OFF (A-002).',
   request: { body: { content: { 'application/json': { schema: otpRequestSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(otpResponseSchema), 'Code dispatched'),
@@ -143,7 +160,9 @@ registry.registerPath({
     'claims it (`claimed: true`): every other session is signed out and the password and any ' +
     'unproven contact detail are removed. If the account has a different proven identifier, the ' +
     'destination is detached from it and the prover gets a new account (`isNewAccount: true`). ' +
-    'A CONTACT_CHANGE code never signs in (422).',
+    'A CONTACT_CHANGE code never signs in (422). A-002: every guess spends one attempt before ' +
+    'the code is compared, atomically, so guesses sent at once cannot share one; past the cap ' +
+    '429 OTP_ATTEMPTS_EXCEEDED, and the right code sent twice at once signs in once.',
   request: { body: { content: { 'application/json': { schema: otpVerifySchema } } } },
   responses: {
     200: jsonContent(successBodySchema(customerSessionSchema), 'Signed in'),
@@ -220,6 +239,7 @@ customerAuthRouter.post(
 
 customerAuthRouter.post(
   '/auth/otp/request',
+  oneTimeCodes,
   authRateLimit('customer-otp'),
   validate({ body: otpRequestSchema }),
   asyncHandler(customerAuthController.requestOtp),
@@ -227,6 +247,7 @@ customerAuthRouter.post(
 
 customerAuthRouter.post(
   '/auth/otp/verify',
+  oneTimeCodes,
   authRateLimit('customer-otp-verify'),
   validate({ body: otpVerifySchema }),
   asyncHandler(customerAuthController.verifyOtp),

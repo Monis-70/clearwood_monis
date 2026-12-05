@@ -785,6 +785,7 @@ npm run documents:privatise -- --apply      # moves them (copy, verify SHA-256, 
 | Send `POST /api/v1/checkout/{id}/place` twice at once (double click), with and without an `Idempotency-Key`                                          | both answer 201 with the same order number, provider and `providerOrderId`; one order exists (A-003)     |
 | Register `{ email, password }`, keep its cookies, then sign in to that email by OTP from another client                                              | the OTP answer says `claimed: true`; the first client's refresh and password both answer 401 (A-001)     |
 | `PATCH /api/v1/auth/me` with a new phone and no `phoneCode`                                                                                          | `422 CONTACT_VERIFICATION_REQUIRED`; with a `CONTACT_CHANGE` code it saves the phone as verified (A-001) |
+| Fire 25 wrong `POST /api/v1/auth/otp/verify` at once for one code                                                                                    | at most 4 answer `OTP_INVALID`, the rest `OTP_ATTEMPTS_EXCEEDED`; the code is burnt (A-002)              |
 
 ---
 

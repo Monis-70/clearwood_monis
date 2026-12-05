@@ -36,6 +36,9 @@ function generateCode(length: number): string {
   return String(randomInt(0, max)).padStart(length, '0');
 }
 
+/** A destination gets this many codes' worth of guesses per hour, however many codes it asks for. */
+const GUESS_BUDGET_CODES = 2;
+
 export const otpService = {
   channelFor(destination: string): OtpChannel {
     return destination.includes('@') ? 'EMAIL' : 'SMS';
@@ -68,6 +71,13 @@ export const otpService = {
     const hourAgo = new Date(Date.now() - 3_600_000);
     const sentThisHour = await otpChallengeRepository.countSince(destination, hourAgo);
     if (sentThisHour >= env.OTP_MAX_PER_HOUR) {
+      throw new AppError(429, 'OTP_RATE_LIMITED', 'Too many codes requested — try again later');
+    }
+
+    // A-002 — a fresh code must not buy a fresh set of guesses: guesses are budgeted per
+    // destination across every code sent to it in the hour.
+    const guessed = await otpChallengeRepository.attemptsSince(destination, hourAgo);
+    if (guessed >= env.OTP_MAX_ATTEMPTS * GUESS_BUDGET_CODES) {
       throw new AppError(429, 'OTP_RATE_LIMITED', 'Too many codes requested — try again later');
     }
 
@@ -114,25 +124,31 @@ export const otpService = {
       throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired');
     }
 
-    if (challenge.attempts >= challenge.maxAttempts) {
-      throw new AppError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many attempts — request a new code');
+    // A-002 — the attempt is spent BEFORE the code is compared, by one conditional increment, so
+    // guesses sent at once cannot share an attempt and those past the cap never reach the compare.
+    const attempt = await otpChallengeRepository.claimAttempt(challenge.id);
+
+    if (attempt === null) {
+      const current = await otpChallengeRepository.findById(challenge.id);
+      if (current && current.attempts >= current.maxAttempts) {
+        throw new AppError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many attempts — request a new code');
+      }
+      throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired');
     }
 
     if (!equals(challenge.codeHash, hashCode(code, normalised))) {
-      const attempts = challenge.attempts + 1;
-      await otpChallengeRepository.update(challenge.id, {
-        attempts,
-        ...(attempts >= challenge.maxAttempts ? { consumedAt: new Date() } : {}),
-      });
-
-      if (attempts >= challenge.maxAttempts) {
+      if (attempt >= challenge.maxAttempts) {
+        await otpChallengeRepository.consume(challenge.id);
         throw new AppError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many attempts — request a new code');
       }
       throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired', {
-        attemptsRemaining: challenge.maxAttempts - attempts,
+        attemptsRemaining: challenge.maxAttempts - attempt,
       });
     }
 
-    await otpChallengeRepository.update(challenge.id, { consumedAt: new Date() });
+    // Success is a compare-and-set as well: the right code sent twice at once is used once.
+    if (!(await otpChallengeRepository.consume(challenge.id))) {
+      throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired');
+    }
   },
 };

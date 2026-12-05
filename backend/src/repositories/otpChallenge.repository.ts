@@ -27,8 +27,53 @@ export const otpChallengeRepository = {
     return prisma.otpChallenge.create({ data });
   },
 
-  update(id: string, data: Prisma.OtpChallengeUncheckedUpdateInput): Promise<OtpChallenge> {
-    return prisma.otpChallenge.update({ where: { id }, data });
+  /**
+   * AUDIT A-002 — spends one attempt on a live challenge, or nothing. The increment is predicated
+   * on the row's own columns (`attempts < maxAttempts`, not consumed, not expired), so N guesses
+   * sent at once spend N attempts; the count read back is this caller's alone, because the row
+   * stays locked by the update until the transaction commits. `null`: nothing was spent.
+   */
+  claimAttempt(id: string): Promise<number | null> {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.otpChallenge.updateMany({
+        where: {
+          id,
+          consumedAt: null,
+          expiresAt: { gt: new Date() },
+          attempts: { lt: prisma.otpChallenge.fields.maxAttempts },
+        },
+        data: { attempts: { increment: 1 } },
+      });
+      if (count === 0) return null;
+
+      const row = await tx.otpChallenge.findUniqueOrThrow({
+        where: { id },
+        select: { attempts: true },
+      });
+      return row.attempts;
+    });
+  },
+
+  /** Ends a challenge exactly once; false when somebody else already ended it. */
+  async consume(id: string): Promise<boolean> {
+    const { count } = await prisma.otpChallenge.updateMany({
+      where: { id, consumedAt: null },
+      data: { consumedAt: new Date() },
+    });
+    return count === 1;
+  },
+
+  /** Guesses spent on a destination since `since`, across every challenge sent to it. */
+  async attemptsSince(destination: string, since: Date): Promise<number> {
+    const { _sum } = await prisma.otpChallenge.aggregate({
+      where: { destination, createdAt: { gte: since } },
+      _sum: { attempts: true },
+    });
+    return _sum.attempts ?? 0;
+  },
+
+  findById(id: string): Promise<OtpChallenge | null> {
+    return prisma.otpChallenge.findUnique({ where: { id } });
   },
 
   /** A new code supersedes any outstanding one for the same destination + purpose. */

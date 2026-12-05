@@ -417,6 +417,12 @@ owns it (`settleProof` in `customer-auth.service.ts`):
   `POST /auth/otp/request` with `purpose: CONTACT_CHANGE` sent to the new value (else
   `422 CONTACT_VERIFICATION_REQUIRED`). Sending back the stored value is not a change. A
   `CONTACT_CHANGE` code never signs anybody in.
+- Guessing a code (AUDIT A-002): `otpChallengeRepository.claimAttempt` spends the attempt with one
+  conditional increment (`attempts < maxAttempts`, same-row field comparison) BEFORE the code is
+  compared, and success consumes with `updateMany({ consumedAt: null })`, so concurrent guesses
+  never share an attempt and the right code sent twice signs in once. A destination gets two codes'
+  worth of guesses an hour however many codes it asks for (`429 OTP_RATE_LIMITED`). In production
+  with `OTP_DRIVER=log` nothing is delivered, so both code endpoints answer `404 CAPABILITY_OFF`.
 
 ### Permissions
 

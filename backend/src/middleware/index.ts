@@ -6,6 +6,7 @@ export { httpLogger } from './httpLogger';
 export { idempotency, purgeExpiredIdempotencyKeys } from './idempotency';
 export { notFound } from './notFound';
 export { optionalAuth } from './optionalAuth';
+export { requireCapability } from './capability';
 export { refusePrivateMedia } from './privateMedia';
 export { apiRateLimiter } from './rateLimiter';
 export {
