@@ -811,6 +811,11 @@ describe('the category contract', () => {
 
 describe('the catalog clock', () => {
   it('opens and closes a collection window in cached menus and lists on the next reconcile', async () => {
+    // A margin, not a race: the baseline reads below must land before the window opens even with
+    // the whole suite and coverage instrumentation competing for the CPU (A-161).
+    const WINDOW_MARGIN_MS = 6_000;
+    const opensAt = Date.now() + WINDOW_MARGIN_MS;
+
     const home = await category('win-home');
     const item = await product('win-item', home.id);
     const collection = await prisma.collection.create({
@@ -818,7 +823,7 @@ describe('the catalog clock', () => {
         name: `CH window ${tag}`,
         slug: `ch-window-${tag}`,
         type: 'MANUAL',
-        startsAt: new Date(Date.now() + 1_500),
+        startsAt: new Date(opensAt),
         products: { create: { productId: item.id, position: 0 } },
       },
     });
@@ -848,10 +853,13 @@ describe('the catalog clock', () => {
         }[]
       ).some((row) => row.slug === collection.slug);
 
-    expect(await inMenu()).toBe(false);
-    expect(await listed()).toBe(false);
+    const menuBefore = await inMenu();
+    const listedBefore = await listed();
+    expect(Date.now(), 'the window opened before the baseline was read').toBeLessThan(opensAt);
+    expect(menuBefore).toBe(false);
+    expect(listedBefore).toBe(false);
 
-    await sleep(1_700);
+    await sleep(Math.max(opensAt - Date.now(), 0) + 200);
     const opened = await listingReconciler.runOnce(`ch-win-open-${tag}`);
     expect(opened.schedule.collectionWindows).toBeGreaterThanOrEqual(1);
     expect(opened.cachesDropped).toBe(true);
@@ -859,16 +867,17 @@ describe('the catalog clock', () => {
     expect(await listed()).toBe(true);
 
     // Closing is a direct write too; the cached menu still shows it until the boundary passes.
+    const closesAt = Date.now() + WINDOW_MARGIN_MS;
     await prisma.collection.update({
       where: { id: collection.id },
-      data: { endsAt: new Date(Date.now() + 1_500) },
+      data: { endsAt: new Date(closesAt) },
     });
-    await sleep(1_700);
+    await sleep(Math.max(closesAt - Date.now(), 0) + 200);
     const closed = await listingReconciler.runOnce(`ch-win-close-${tag}`);
     expect(closed.schedule.collectionWindows).toBeGreaterThanOrEqual(1);
     expect(await inMenu()).toBe(false);
     expect(await listed()).toBe(false);
-  });
+  }, 60_000);
 
   it('ages a product out of the new-arrival window on time, counts included', async () => {
     const set = await api().put('/admin/catalog/settings').send({ newArrivalDays: 1 });

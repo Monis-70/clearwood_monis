@@ -11,8 +11,8 @@
 > (PROJECT_CONTEXT §23 applies to that test). The closing commit and the test are recorded against
 > the id in the phase report.
 >
-> **Status.** Phase 1 (2026-12-05) closed A-001 – A-010, A-016, A-017 and A-160: §8 lists the
-> commit and the failing-first test for each.
+> **Status.** Phase 1 (2026-12-05) closed A-001 – A-010, A-016, A-017 and the gate repairs A-160
+> and A-161: §8 lists the commit and the failing-first test for each.
 
 ---
 
@@ -73,8 +73,8 @@ it. Findings that could not be proven are marked **SUSPECTED** and say what is u
 | Cart, catalog, CMS                                  | 0      | 4      | 15      | 19      |
 | Data layer                                          | 1      | 0      | 17      | 18      |
 | Reliability, observability, operations              | 0      | 5      | 13      | 18      |
-| Architecture, API quality, contracts, documentation | 0      | 3      | 24      | 27      |
-| **Total**                                           | **18** | **41** | **101** | **160** |
+| Architecture, API quality, contracts, documentation | 0      | 3      | 25      | 28      |
+| **Total**                                           | **18** | **41** | **102** | **161** |
 
 LIVE P0s (reachable today): A-001 to A-010. LATENT P0s (online payments, Route split): A-011 to A-018.
 Phase 1 closes the LIVE P0s plus A-016 and A-017. A-011 – A-015 and A-018 moved to the start of Phase 3
@@ -86,7 +86,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | Phase                                                | Closes                                                                                                                                                                                                                                      |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0 — Audit                                            | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                                                                                                                                      |
-| 1 — P0 fixes                                         | A-001 – A-010, A-016, A-017; gate repair A-160 (found during Phase 1)                                                                                                                                                                       |
+| 1 — P0 fixes                                         | A-001 – A-010, A-016, A-017; gate repairs A-160 and A-161 (found during Phase 1)                                                                                                                                                            |
 | 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests)                                                                                                                                     |
 | 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083 |
 | 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091                                                                                                                                                                                                                |
@@ -261,6 +261,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | [A-158](#a-158) | P2  | LIVE   | Stale documentation: README, DB_MIGRATION_PLAN, parts of PROJECT_CONTEXT, code comments                                                          | 8     |
 | [A-159](#a-159) | P2  | LIVE   | No coverage provider is installed: the 85 % line-coverage gate cannot be measured                                                                | 0     |
 | [A-160](#a-160) | P2  | LIVE   | The recorded pricing fixture hashed an env-echoed label: it passed only where the local `.env` still said `PRICING_ENGINE_VERSION=1`             | 1     |
+| [A-161](#a-161) | P2  | LIVE   | A catalog-clock test raced a 1.5 s window against the whole suite: it failed under coverage load                                                 | 1     |
 
 ---
 
@@ -1850,6 +1851,15 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** The full suite was red on every fresh checkout and green only where the stale value survives, and a configuration label was indistinguishable from a pricing regression.
 - **Fix.** Exclude `engineVersion` from the fingerprint and assert it separately against the env; re-record - after proving the current code reproduces the old fixture byte for byte under `PRICING_ENGINE_VERSION=1`.
 - **Test.** The fixture passes with `PRICING_ENGINE_VERSION` 1 and 2.
+
+### A-161
+
+**`the catalog clock` test gave its pre-window assertions 1.5 s of wall clock, and under the full suite with coverage they took longer.** P2 · tooling · LIVE · CONFIRMED · Phase 1 (found by the Phase 1 coverage gate run; gate repair)
+
+- **Evidence.** `backend/tests/catalog-hardening.test.ts:821` created the collection with `startsAt: new Date(Date.now() + 1_500)`, then created a navigation item, refreshed the listing, ran a full reconcile pass and made two HTTP calls before asserting the collection was not yet visible (`:851`). The Phase 1 coverage run (`stack.ps1 backend-test --coverage`, 79 files, 8 workers) failed there: "expected true to be false". The same file alone under coverage passes in 4.3 s.
+- **Impact.** A gate that depends on machine load: the full suite with coverage, which the phase gate requires, could fail with nothing wrong in the code.
+- **Fix.** Open (and close) the window six seconds out, wait for the boundary rather than a fixed 1.7 s, assert the baseline really ran before the window opened, and give the test a 60 s timeout. The boundary is still crossed by the clock, never by a write.
+- **Test.** The full suite with coverage passes; the test fails with "the window opened before the baseline was read" instead of a misleading assertion if a machine is ever slower than the margin.
 
 ---
 
