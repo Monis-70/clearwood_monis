@@ -1,0 +1,310 @@
+# ClearWood — system design (production baseline)
+
+> **What this is.** The production architecture that Phases 3 – 8 of the program in `docs/AUDIT.md`
+> build toward, written in Phase 2 (2026-12-06). Every number is either **measured** (the method is
+> named) or **derived** (the arithmetic is shown). Anything that is not true of `main` today is
+> marked **TARGET** with the phase that delivers it. The engineering rules stay in
+> `.github/copilot-instructions.md` and `docs/PROJECT_CONTEXT.md`; this file says how the pieces fit
+> on the one server the owner has.
+>
+> **LEAD INPUT still needed:** the vCPU count of the VPS (`nproc`). Everything below is planned for
+> 4 vCPU, with the 2- and 8-vCPU variants in §5.
+
+---
+
+## 1. Topology on the single VPS
+
+One Ubuntu VPS: **16 GB RAM, 200 GB disk** (owner, 2026-12-06). Everything below runs on it; only
+nginx listens on a public interface.
+
+```
+                 Internet ──TLS 1.2/1.3──► nginx :443                                 TARGET P7
+                                            │  limit_req per IP · client_max_body_size
+                                            │  proxy timeouts · gzip/brotli
+                                            │  proxy_set_header X-CW-Internal "";  (strips it)
+         ┌──────────────────────────────────┼──────────────────────────────────────┐
+         │                                  │                                      │
+   www.<domain>                       /api/v1, /media                       admin.<domain>
+   storefront Next.js 16              API: PM2 cluster ×4                   admin static export
+   PM2 fork ×1  127.0.0.1:7190        127.0.0.1:7180 (HOST=127.0.0.1)       files served by nginx
+   │  SSR → API on loopback,          routes → controller → service →       (calls the API through
+   │  x-cw-internal (BC-5)            repository (R1)                        its own vhost)
+   └──────────────────────────────────►│        │
+                                       ▼        ▼
+                         MySQL 8 127.0.0.1:3306   Redis 7 127.0.0.1:6380
+                         (4×8 pooled + worker 4   (answer caches, rate-limit
+                          + 1 tunnel + 2 deploy)   counters; noeviction, §5)
+                                       ▲        ▲
+                                       └────────┴──── clearwood-worker  PM2 fork ×1   TARGET P3
+                                                      every scheduled job, each behind a
+                                                      MySQL lease (MaintenanceTask row)
+
+   /media      → today: express.static in the API (local driver); TARGET P7: nginx serves the
+                 upload root directly, `expires 7d`, the API stays the fallback
+   private docs → <LOCAL_UPLOAD_DIR>-private; never under nginx, never on a CDN (A-009, done)
+   later media  → STORAGE_DRIVER=s3 + CDN in front of the bucket (driver exists; §5 says when)
+```
+
+| Process          | Today (verified)                                                                                                                                                                                    | Target                                                                                                                                                                                          |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| nginx            | not configured on the VPS (`infra/README.md`, "What is deliberately not configured"); both clients ship templates (`*/deploy/nginx/*.conf.template`) with neither `limit_req` nor the header strip  | **TARGET P7** (`infra/nginx/` pack) and storefront Prompt 14: TLS, `limit_req`, body limits, timeouts, `X-CW-Internal` stripped on every public location                                        |
+| API              | `infra/ecosystem.config.cjs`: cluster ×4, `--max-old-space-size=384`, `max_memory_restart: 512M`, `kill_timeout: 10000`, loopback bind                                                              | unchanged; web workers run **no timers** once the worker exists                                                                                                                                 |
+| Scheduled work   | only the listing reconciler, offered by every API worker every 60 s under one MySQL lease (`server.ts`, PROJECT_CONTEXT §45); hold expiry, reconciliation, refunds, carts, tracking never scheduled | **TARGET P3** `clearwood-worker` (PM2 fork ×1, 512 MB): checkout and hold expiry, payment reconciliation, refund verification, cart clean-up, tracking polls, listing reconcile, purges (A-028) |
+| Storefront       | `frontend_clearwood/deploy/ecosystem.config.cjs`: fork ×1 on 7190, `max_memory_restart: 768M`                                                                                                       | one instance while its caches live in its memory (D64); two once they move to Redis                                                                                                             |
+| MySQL 8, Redis 7 | on the box, loopback only (`infra/README.md` §2, §2b)                                                                                                                                               | the settings in §5                                                                                                                                                                              |
+
+---
+
+## 2. Request paths and cache layers
+
+```
+browser ── ETag/304 ──► nginx (no proxy cache) ──► API ── Redis answer cache ── MySQL
+   ▲                                                │   (wrap: single-flight per process,
+   │                                                │    epoch-guarded writes, §42)
+   └── storefront SSR cache ◄── revalidate tags ────┘   (BC-13: catalog, nav, cms, settings)
+```
+
+| Route class                                                                                 | Browser / HTTP                                                                                                                                                     | Redis answer cache (TTL, invalidated by)                                                                                                                                                                                                                                                                                                   | Storefront                           |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| **Public catalog** (listing, filters, landing, PDP, tree, navigation, collections, resolve) | weak `ETag` + 304; `public, max-age=60` (lists) / `120` (PDP), `stale-while-revalidate=60`; **`private, max-age=…` when the request is signed in** (BC-7, Phase 2) | `sf:list:` grids and landings by query hash and pricing audience, `sf:facet:`, `sf:pdp:` (`STOREFRONT_CACHE_TTL_SECONDS` 120), `cat:tree:`, `cat:slug:`, `nav:` (300 s), `attr:swatch:`; dropped by the catalog event bus (`catalogCache.service`, PROJECT_CONTEXT §16, §43, §48) and by the reconciler when a clock boundary passes (§47) | `catalog`, `nav` tags                |
+| **Public content** (home, pages, banners, announcement)                                     | `ETag` + 304; `public, max-age=300`; `private` when signed in; **`Vary: User-Agent` when the device was inferred** (BC-7)                                          | `cms:` pages per device and audience (`CMS_CACHE_TTL_SECONDS` 300); every CMS write drops them                                                                                                                                                                                                                                             | `cms` tag                            |
+| **Public settings, sitemap, robots**                                                        | `GET /settings/public` uncached by HTTP; the sitemap sections are cached per page number (**only real page numbers**, BC-6)                                        | `settings:` 60 s (stale after pricing/payment writes: A-146, Phase 5); `cms:sitemap:`                                                                                                                                                                                                                                                      | `settings` tag                       |
+| **Personalised** (cart, wishlist, checkout, account, orders, auth)                          | **never cached**: no `Cache-Control: public`, no ETag                                                                                                              | only request-constant configuration (pricing settings, default group, tax class, zones and rates: `price:set:`, `price:ship:`, 120 s) — never a shopper's answer                                                                                                                                                                           | `private, no-store` (storefront D57) |
+| **Admin**                                                                                   | never cached                                                                                                                                                       | none of its own (reads hit MySQL; the permission cache is per process and keyed on `permissionVersion`, §42)                                                                                                                                                                                                                               | —                                    |
+
+What is **never** cached anywhere: anything behind a customer or admin session, money (quotes are
+recomputed; orders render their frozen snapshot), stock decisions (checkout's locked reservation is
+the only authority), tokens, OTP challenges, idempotency answers outside their ledger.
+
+**No shared HTTP cache today.** nginx is a pass-through; the `private` and `Vary` headers of BC-7
+exist so that adding one later (TARGET, after P7, only for anonymous public GETs) cannot leak a
+customer group's prices or the mobile layout.
+
+---
+
+## 3. Consistency model: one writer per invariant
+
+Every guarantee below is a **database** guarantee (a row lock or a predicated update), proven by a
+parallel-request test. The register of predicated writes is PROJECT_CONTEXT §37
+(`tests/predicated-writes.test.ts` enforces its shape).
+
+| Invariant                                              | The one writer                                                      | Database guarantee                                                                                     | Proof                                                                                |
+| ------------------------------------------------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| `stockQty`, `reservedQty`, the inventory ledger        | `inventory.service` only (`npm run check:stock`)                    | `SELECT … FOR UPDATE` on the variant; reservation status compare-and-set (consume A-010, return A-039) | `orders-api.test.ts` (parallel checkouts, cancels), `admin-inventory-import.test.ts` |
+| `Order.status`                                         | `orderStateMachine.transition`                                      | compare-and-set on the current status (+ `expect` predicate, A-016)                                    | `orders-api.test.ts`                                                                 |
+| One order per checkout session                         | `checkoutSessionRepository.claimForPlacement` / `linkOrder` (A-003) | predicated claim with a lease                                                                          | `orders-api.test.ts`: 8 parallel places → 1 order                                    |
+| Money in and out (capture, refunds, reversals)         | checkout `confirmPayment`, `refundService`, `refundReservation`     | `claimCapture`; reservation `paid >= refunded + reserved + amount`; execution claim                    | `refund-execution.test.ts`, `refund-reservation.test.ts`                             |
+| Coupon usage                                           | `couponRedemptionService`                                           | `usedCount < usageLimit` under the coupon row lock (A-005)                                             | `pricing-api.test.ts`                                                                |
+| COD amount on parcels                                  | `shipment.service` `planCod`                                        | Order row lock, always first in the transaction (A-007)                                                | `fulfilment-api.test.ts`                                                             |
+| OTP guesses                                            | `otpService`                                                        | `claimAttempt`, `consume` (A-002)                                                                      | `auth-customer.test.ts`                                                              |
+| One ACTIVE cart per owner; line quantity; cart version | `cart.service`                                                      | unique `activeOwnerKey`; quantity compare-and-set; version moves on every change (BC-24; A-092 P5)     | `cart-api.test.ts`                                                                   |
+| Order and document numbers                             | `orderSequenceRepository`, `documentSequenceRepository`             | `lastNumber` compare-and-set with retries                                                              | `orders-api.test.ts`, `documents.test.ts`                                            |
+| Refresh-token rotation                                 | `refreshTokenRepository.claim`                                      | `usedAt IS NULL AND revokedAt IS NULL`; reuse revokes the family                                       | `auth-*.test.ts`                                                                     |
+| Admin edits                                            | `repositories/versioned.updateVersioned`                            | `version = <caller's>` → 409 `STALE_RESOURCE` (gaps: A-164, A-170)                                     | `predicated-writes.test.ts`                                                          |
+| Listing index and every scheduled job                  | the lease holder of its `MaintenanceTask` row                       | compare-and-set on `leaseExpiresAt`                                                                    | `listing-reconciler*.test.ts`                                                        |
+
+Rules: no outbound call, event or cache drop inside a transaction (Appendix C of AUDIT: holds for
+all 44 transactions); side effects run after commit; a lost event is repaired by a reconciler, never
+by trusting the event (§45).
+
+---
+
+## 4. Rate-limit model
+
+Two layers, each keyed on something the client cannot choose freely.
+
+| Layer                                | Key                                                                                                                                                                           | Limit (default)                                                                 | Where                                                                                  |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| **Edge** (nginx `limit_req`)         | `$binary_remote_addr`                                                                                                                                                         | `api` 20 r/s burst 40; `auth` (`/api/v1/auth/`, `/admin/auth/`) 30 r/m burst 10 | **TARGET P7** (`infra/nginx/`), storefront 14                                          |
+| **Global API** (`apiRateLimiter`)    | client IP (`req.ip` behind `TRUST_PROXY=loopback`; IPv6 masked to /64)                                                                                                        | `RATE_LIMIT_MAX` 120 / `RATE_LIMIT_WINDOW_MS` 60 s                              | every `/api` request                                                                   |
+| **Trusted SSR**                      | skips the global limiter only when `INTERNAL_SSR_TOKEN` is set, `x-cw-internal` equals it (`timingSafeEqual`) **and** the socket peer is loopback                             | —                                                                               | BC-5, Phase 2; never skips a named limiter                                             |
+| **Credential limiters** (named)      | IP(/64) + the **canonical identifier** read after validation (trimmed, lower-cased email; normalised phone), hashed; login and OTP verify also have an identifier-only bucket | `AUTH_RATE_LIMIT_MAX` 10 / `AUTH_RATE_LIMIT_WINDOW_MS` 60 s                     | register, login, OTP, refresh, forgot, reset, verify, change-password (A-019, Phase 2) |
+| **Shopping limiters** (named)        | the **principal**: customer id, else the verified `cw_cart` session id, else the IP                                                                                           | as above                                                                        | `cart-write`, `product-view` (BC-5)                                                    |
+| **Public forms and lookups** (named) | IP(/64)                                                                                                                                                                       | as above                                                                        | enquiry, coupon checks, pincode lookup, order and AWB tracking (BC-32)                 |
+| **Business caps** (MySQL)            | destination / account                                                                                                                                                         | OTP: 1 code per 45 s, 5 an hour, 10 guesses an hour; login lockout after 5      | `otp.service`, auth services (A-020 reshapes lockout, P5)                              |
+
+All counters live in Redis in production (`{prefix}rl:{limiter}:{key}`, atomic INCR + PEXPIRE, TTL =
+the window), so the four workers share one budget; if Redis fails they count per process and log it
+(§42). Key cardinality is bounded by the global limit × the window, and every key expires with its
+window. The production values and their reasoning are in `docs/handoff/STOREFRONT.md` and §5.
+
+---
+
+## 5. Capacity budget — 16 GB RAM, 200 GB disk, 4 vCPU (LEAD INPUT)
+
+### Memory: ≈ 14.0 GB planned, ≈ 2 GB free for spikes
+
+| Process               | Instances | Budget              | Basis                                                                                                                                                                                             |
+| --------------------- | --------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OS, nginx, page cache | —         | 2.5 GB              | the page cache serves hot `/media` files                                                                                                                                                          |
+| MySQL 8               | 1         | 5.0 GB              | `innodb_buffer_pool_size=4G` (TARGET) + ≈ 1 GB for 120 connections' buffers; the seeded demo database serialises to 2.6 MB of SQL (measured: the test template), so years of data fit in the pool |
+| Redis 7               | 1         | 1.0 GB              | `maxmemory 768mb` + ≈ 25 % allocator overhead; busiest-hour working set derived below ≈ 200 MB                                                                                                    |
+| API                   | 4         | 4 × 512 MB = 2.0 GB | `max_memory_restart: 512M`; measured 353 – 409 MB RSS per worker with the heap flag (PROJECT_CONTEXT §46)                                                                                         |
+| clearwood-worker      | 1         | 0.5 GB              | TARGET P3, same flags as an API worker                                                                                                                                                            |
+| Storefront            | 1         | 1.5 GB              | configured cap 768 MB today; the budget leaves room for its in-memory caches (D64)                                                                                                                |
+| Deploy headroom       | —         | 1.5 GB              | `pm2 reload` overlaps one new worker with the old ones; a `next build` on the box takes 1 – 2 GB, so build outside busy hours or in CI                                                            |
+
+**Redis working set (derived, busiest hour):** per-customer PDP answers 10/s × 120 s × ≈ 40 KB ≈
+48 MB; view de-duplication keys 100/s × 1,800 s × ≈ 150 B ≈ 27 MB; grids, landings, CMS and
+configuration (a few hundred keys per audience) ≤ 50 MB; rate-limit counters (1,000 active
+clients × 3 limiters × ≈ 100 B) < 1 MB. Total well under 200 MB: 768 MB is ≥ 3× headroom. Local
+measurement: the local stack's Redis peaked at 3.8 MB across the storefront e2e runs.
+
+**Eviction policy: `noeviction`.** Every key the API writes has a TTL of at most 24 h (cache:
+`effectiveTtl`, PROJECT_CONTEXT §42; counters: the window), so memory is reclaimed by expiry, not
+eviction. Why not an LRU policy: under `allkeys-lru` (what `infra/README.md` configured before this
+phase) or `volatile-lru` (every key has a TTL, so it is the same thing here) Redis evicts rate-limit
+counters under memory pressure and the limit **silently** resets; under `noeviction` a full Redis
+refuses writes, the cache serves from MySQL and the limiters count per process, and both log it.
+`npm run preflight` refuses another policy, and `tests/redis-integration.test.ts` proves every key
+family carries a TTL (A-176, Phase 2).
+
+### Database connections (≤ `max_connections=120`, TARGET; MySQL's default is 151)
+
+```
+API          4 workers × connection_limit 8   = 32
+worker       1 × connection_limit 4            =  4   (TARGET P3)
+humans       1 tunnel + 1 migrate + 1 seed     =  3
+                                                ----
+                                                 39  of 120 — keep workers × connection_limit ≤ 40
+```
+
+### CPU: planned for 4 vCPU
+
+At this size CPU, not memory, is the ceiling: 4 API workers, 1 storefront, 1 worker, MySQL and Redis
+share the cores. Throughput measured on a 16-core development machine was ≈ 230 rps per API process
+at p95 125 ms (PROJECT_CONTEXT §46), not yet on the VPS (Phase 6 measures there).
+
+| vCPU  | API workers × connection_limit       | Storefront                     | Notes                                                       |
+| ----- | ------------------------------------ | ------------------------------ | ----------------------------------------------------------- |
+| 2     | 2 × 12 (= 24)                        | 1                              | 31 connections in total; expect roughly half the throughput |
+| **4** | **4 × 8 (= 32)**                     | **1**                          | the plan                                                    |
+| 8     | 4 × 8 (the database saturates first) | 2 once its caches are in Redis | spare cores go to MySQL and the storefront                  |
+
+### Disk: 200 GB — media is the only thing that grows fast
+
+**Measured** (one photo through the real pipeline, `imageProcessor.prepareOriginal` +
+`buildRenditions`, quality 82): a detailed 3840 × 2400 JPEG of 5.8 MB is stored as the re-encoded
+original **plus 16 renditions** (8 labels × the source format + WebP, `RENDITION_PRESETS` in
+`shared/src/constants.ts`): 2.32 MB in total at `MAX_IMAGE_DIMENSION=4000` (original 0.80 MB,
+renditions 1.52 MB), **1.95 MB at 2560** (original 0.44 MB). Two smoother 3840 × 2400 photos: 0.89 –
+1.01 MB at 4000, 0.77 – 0.87 MB at 2560. The renditions dominate; the largest one shown is DESKTOP,
+1920 px, so **production should set `MAX_IMAGE_DIMENSION=2560`** (−16 % per detailed photo, −45 % on
+the original; 2560 still covers a 1920 px rendition with zoom headroom). Duplicate source-format
+renditions are recorded as A-177 (Phase 6).
+
+| Use                                    | Estimate (derived)                                                                            | Plan                                                                                                                 |
+| -------------------------------------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| OS, Node, two releases, `node_modules` | ≈ 15 GB (backend `node_modules` measured 466 MB; the storefront build and its modules ≈ 1 GB) | keep the last two releases                                                                                           |
+| MySQL data + binary logs               | < 5 GB at launch                                                                              | `binlog_expire_logs_seconds=259200` (3 days)                                                                         |
+| Product media (local driver)           | ≈ 8 photos × 1.95 MB ≈ 15.6 MB per product at 2560: 1,000 products ≈ 16 GB, 5,000 ≈ 78 GB     | **move to S3-compatible storage + CDN before media passes 100 GB** (`STORAGE_DRIVER=s3`; its timeouts are A-133, P7) |
+| Private documents                      | 2.9 KB per document (measured, local stack) → 100,000 ≈ 0.3 GB                                | backed up with MySQL; never public                                                                                   |
+| Backups kept on the box                | 7 daily + 4 weekly compressed dumps + private documents: < 10 GB at launch                    | also copied off the server (TARGET P7)                                                                               |
+| Logs                                   | `pm2-logrotate` 10 MB × 10 per app (6 processes) ≈ 0.6 GB + nginx ≈ 1 GB                      | ≤ 2 GB                                                                                                               |
+| Alert                                  | disk > 80 %                                                                                   | TARGET P7                                                                                                            |
+
+---
+
+## 6. Service levels
+
+| Route class                                 | p95 server time                               | Measured today (local, MySQL 8 in WSL; not the VPS)                    |
+| ------------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------- |
+| Cached public GET (home, listing, PDP, CMS) | ≤ 50 ms                                       | 10 ms warm grid at 50,000 products (PROJECT_CONTEXT §45)               |
+| Uncached listing, PDP, search               | ≤ 150 ms                                      | grid p1 118 ms at 3,600 products, 533 ms at 50,000 (§45): inside at 5× |
+| Cart and quote                              | ≤ 200 ms                                      | query budgets: cart 27, quote 13 statements (`perf/queryBudgets.ts`)   |
+| Checkout place                              | ≤ 800 ms                                      | not yet measured                                                       |
+| Admin list                                  | ≤ 300 ms                                      | not yet measured; unindexed sort keys are A-109 (P6)                   |
+| Errors                                      | < 0.5 % of requests (validation 4xx excluded) | —                                                                      |
+
+Error budget: 0.5 % of requests per 30 days. **Phase 6** measures each class on the VPS with the
+production limits (load test at 1,000 products and at 5×, EXPLAIN of every hot statement) and may
+adjust a target only with a measurement. **Phase 7** exports the request histogram per route class
+(A-126), alerts on p95 and on the error budget burn, and wires `/ready` to mean ready (A-127).
+
+---
+
+## 7. Failure modes
+
+| Failure                     | Behaviour today                                                                                                     | Target                                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Redis down or slow          | reads from MySQL; limits per process; `/ready` 200 `degraded`; 500 ms command timeout (§42)                         | a circuit breaker for a slow Redis (A-130, P6)                                                                                     |
+| Redis full                  | (with `noeviction`) writes refused and logged; same as down for writes                                              | alert at 80 % `used_memory` (P7)                                                                                                   |
+| MySQL down / pool exhausted | `/ready` 503; requests answer **400** (A-053)                                                                       | 503 `SERVICE_UNAVAILABLE` (A-053, P5); `/ready` with a deadline (A-127, P7)                                                        |
+| Provider timeout            | Razorpay 15 s × 3 retries inside the request (A-011, A-132); Shiprocket 20 s × 2; revalidation 3 s, fire and forget | provider calls idempotent and bounded (P3, P4); slow work in the worker (P5)                                                       |
+| Worker crash                | the listing lease expires after `LISTING_RECONCILE_LEASE_SECONDS` (300 s) and another worker takes it               | every job leased the same way in `clearwood-worker` (A-028, P3); stuck jobs recovered (A-114, P5)                                  |
+| Deploy / restart            | `pm2 reload`; HTTP drained, but events, revalidation tags and the lease are not (A-124)                             | full drain; `kill_timeout` > the app's own 10 s deadline (A-124, P7)                                                               |
+| Disk full                   | uploads fail; MySQL stops writing (→ 400/503)                                                                       | alert at 80 %; log rotation; media to S3 (P7)                                                                                      |
+| Backup / restore            | none on the box                                                                                                     | nightly `mysqldump --single-transaction` + the private-documents folder, copied off the box, one restore drill before go-live (P7) |
+
+---
+
+## 8. Security boundaries
+
+- **Two realms.** Storefront and admin have separate cookies (`cw_cus_*` / admin cookies),
+  JWT secrets and audiences, CSRF tokens (double submit, constant-time compare) and rate-limit
+  buckets. CORS is an allowlist (never `*`). TARGET P5: the admin routes refuse the storefront
+  origin (A-021).
+- **Edge.** Only nginx is public; the API, MySQL, Redis and the storefront bind loopback. nginx
+  strips `X-CW-Internal`; the API skips its global limiter only for that header **and** a loopback
+  socket (BC-5); `TRUST_PROXY=loopback` makes `req.ip` the client nginx saw.
+- **Secrets** live in `backend/.env` only (`chmod 600`), are never logged, and production refuses
+  to boot on a placeholder (`npm run check:production`, PROJECT_CONTEXT §41); the optional
+  `INTERNAL_SSR_TOKEN` is checked the same way when set.
+- **Audit.** Every admin write records an `AuditLog` row with actor, IP and request id; 22 do not
+  yet (A-128, P7). Customer account closure and blocking are audited (Phase 2).
+- **Private documents** (invoices, credit notes) are written to a private root and served only
+  through authenticated, owner-checked routes (A-009, Phase 1).
+- **Development-only surfaces** (`/api/v1/dev/outbox`) mount only when `NODE_ENV` is not
+  production **and** `DEV_OUTBOX_ENABLED=true`; `check:production` fails if it is on (BC-28).
+
+---
+
+## 9. Data lifecycle
+
+| Table(s)                                                     | Retention (TARGET P5, A-114 — today nothing is purged)                                                                                                 |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `IdempotencyKey`                                             | `IDEMPOTENCY_TTL_HOURS` (24 h) after creation                                                                                                          |
+| `RefreshToken`, `OtpChallenge`, `VerificationToken`          | 30 days after expiry or revocation                                                                                                                     |
+| `LoginAttempt`                                               | 90 days                                                                                                                                                |
+| `SearchQueryLog`, `ContentView`, `CartEvent`                 | 180 days (aggregates kept in `ProductStat`)                                                                                                            |
+| `WebhookEvent`, `ProviderOperation`                          | 1 year (provider disputes)                                                                                                                             |
+| `NotificationLog`                                            | 1 year                                                                                                                                                 |
+| `Cart`, `CartItem`                                           | guest 30 days (`CART_GUEST_TTL_DAYS`), customer 180 days after last use                                                                                |
+| `CheckoutSession`                                            | 30 days after expiry                                                                                                                                   |
+| `AuditLog`                                                   | 8 years (it records changes to money and statutory records)                                                                                            |
+| `Order*`, `Payment`, `Refund*`, `Shipment*`, `OrderDocument` | **statutory**: at least 72 months after the due date of the annual GST return for the year (CGST Act s.36), so in practice 8 years; never hard-deleted |
+
+**Customer erasure versus statutory records (BC-29, lead decision 2026-12-06).** A customer who
+closes their account is **anonymised, never deleted**: their personal data (name, email, phone,
+password, addresses, wishlists, carts, recently viewed, sessions) is erased or replaced in one
+transaction, the email and phone become free for a new account, and an audit row records it. Orders,
+order addresses and tax documents are statutory records and stay as they are: the DPDP Act 2023
+lets a data fiduciary keep personal data where retention is required by law (s.8(7)), and the GST
+law requires those records.
+
+---
+
+## 10. Design rules, the findings that enforce them, and when
+
+| Design rule                                                                   | AUDIT / BC ids                      | Phase   |
+| ----------------------------------------------------------------------------- | ----------------------------------- | ------- |
+| Personalised answers are never shared-cached                                  | A-102, BC-7                         | 2       |
+| Only real pages in the sitemap; no cache entry for a page that does not exist | A-103, BC-6                         | 2       |
+| Counts precomputed, never per request                                         | A-104, BC-12                        | 2       |
+| SSR is trusted only with the token on a loopback socket                       | A-058, BC-5                         | 2       |
+| Limiter keys are canonical, hashed, IPv6 /64; every credential path limited   | A-019, BC-32                        | 2       |
+| Every Redis key expires; counters are never evicted                           | A-176                               | 2       |
+| One rule decides cancellability, and a cancel returns its stock               | BC-9, A-039, AG-2                   | 2       |
+| Contracts additive, written down, one register                                | A-155, A-157, BC_REGISTER           | 2, 8    |
+| One writer per invariant, proven by parallel tests                            | §37, A-092, A-164                   | 1 – 5   |
+| No timers in web workers; every job leased in `clearwood-worker`              | A-028, A-114, A-124                 | 3, 5, 7 |
+| Provider calls idempotent, bounded, outside transactions                      | A-011 – A-015, A-018, A-045, A-132  | 3, 4, 5 |
+| MySQL down is 503, not 400                                                    | A-053                               | 5       |
+| Realms isolated at the origin layer                                           | A-021                               | 5       |
+| Retention per table; erasure anonymises, statutory records stay               | A-114, BC-29                        | 5, 2    |
+| Every hot statement indexed and budgeted; 5× catalogue headroom               | A-107 – A-113, A-117 – A-120, A-122 | 6       |
+| A slow Redis cannot slow the API                                              | A-130, A-131                        | 6       |
+| Observable: traceId everywhere, metrics, honest `/ready`, alerts              | A-125, A-126, A-127                 | 7       |
+| nginx pack: TLS, `limit_req`, header strip, body limits, timeouts             | A-058, A-068, BC-5                  | 7       |
+| Backups of MySQL and private documents with a restore drill                   | A-009, §7                           | 7       |
+| OpenAPI complete; handoffs final                                              | A-154 – A-157                       | 8       |
