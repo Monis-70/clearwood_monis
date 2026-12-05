@@ -686,7 +686,9 @@ describe('the listing index stays true over time', () => {
     const closing = await product('closing', { categoryId: win.id, basePricePaise: 7_000_00 });
     await listingReconciler.runOnce('test-baseline');
 
-    const boundary = new Date(Date.now() + 2_000);
+    // A margin, not a race: every "before" read below must land before the boundary even with the
+    // whole suite and coverage instrumentation competing for the CPU (A-161).
+    const boundary = new Date(Date.now() + 6_000);
     const rule = (productId: string, window: { startsAt?: Date; endsAt?: Date }) =>
       priceAdjustmentAdminService.create({
         name: `CC window ${productId}`,
@@ -703,16 +705,22 @@ describe('the listing index stays true over time', () => {
     await rule(closing.id, { endsAt: boundary });
     await catalogEvents.settled();
 
-    expect(await indexed(opening.id)).toBe(7_000_00);
-    expect(await indexed(closing.id)).toBe(5_000_00);
+    const openingBefore = await indexed(opening.id);
+    const closingBefore = await indexed(closing.id);
     // Cached now, before the boundary: the run after it must not leave this entry behind.
-    expect(await gridPrice(opening, win.slug)).toBe(7_000_00);
-
+    const gridBefore = await gridPrice(opening, win.slug);
     const early = await listingReconciler.runOnce('test-early');
+    const openingAfterEarly = await indexed(opening.id);
+    expect(Date.now(), 'the window opened before the early pass finished').toBeLessThan(
+      boundary.getTime(),
+    );
+    expect(openingBefore).toBe(7_000_00);
+    expect(closingBefore).toBe(5_000_00);
+    expect(gridBefore).toBe(7_000_00);
     expect(early.ran).toBe(true);
-    expect(await indexed(opening.id)).toBe(7_000_00);
+    expect(openingAfterEarly).toBe(7_000_00);
 
-    await sleep(Math.max(0, boundary.getTime() - Date.now()) + 50);
+    await sleep(Math.max(0, boundary.getTime() - Date.now()) + 200);
     const late = await listingReconciler.runOnce('test-late');
     expect(late.ran).toBe(true);
     expect(late.windows).toBeGreaterThanOrEqual(2);
@@ -727,7 +735,7 @@ describe('the listing index stays true over time', () => {
     const again = await listingReconciler.runOnce('test-again');
     expect(again.windows).toBe(0);
     expect(await indexed(opening.id)).toBe(5_000_00);
-  });
+  }, 60_000);
 
   it('repairs rows whose writes never announced themselves, and prunes what cannot list', async () => {
     await listingReconciler.runOnce('test-baseline');

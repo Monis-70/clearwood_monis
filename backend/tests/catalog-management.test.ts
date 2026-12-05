@@ -394,7 +394,9 @@ describe('scheduled publication and featured windows', () => {
     // A rebuild request still pending is served here, not by the timed passes below.
     await listingReconciler.runOnce(`cm-drain-${tag}`);
 
-    const boundary = new Date(Date.now() + 3_000);
+    // A margin, not a race: every "before" read below must land before the boundary even with the
+    // whole suite and coverage instrumentation competing for the CPU (A-161).
+    const boundary = new Date(Date.now() + 6_000);
     const home = await category('clock-home');
     const baseline = await product('clock-live', home.id);
     const scheduled = await product('clock-sched', home.id, { publishedAt: boundary });
@@ -404,25 +406,25 @@ describe('scheduled publication and featured windows', () => {
     });
     await searchIndexerService.indexProducts([baseline.id, scheduled.id, featured.id]);
     await fresh();
-    expect((await listingReconciler.runOnce(`cm-baseline-${tag}`)).ran).toBe(true);
-    expect(Date.now()).toBeLessThan(boundary.getTime());
+    const baselinePass = await listingReconciler.runOnce(`cm-baseline-${tag}`);
 
     // Warm the caches before the boundary: the run after it must not leave them behind.
-    expect(slugsOf(await listing({ categorySlug: home.slug }))).toEqual(
-      [baseline.slug, featured.slug].sort(),
-    );
-    expect(slugsOf(await listing({ categorySlug: home.slug, isFeatured: true }))).toEqual([
-      featured.slug,
-    ]);
-    expect(
-      await prisma.searchDocument.count({
-        where: { entityType: 'PRODUCT', entityId: scheduled.id },
-      }),
-    ).toBe(0);
-
+    const listedBefore = slugsOf(await listing({ categorySlug: home.slug }));
+    const featuredBefore = slugsOf(await listing({ categorySlug: home.slug, isFeatured: true }));
+    const scheduledDocumentsBefore = await prisma.searchDocument.count({
+      where: { entityType: 'PRODUCT', entityId: scheduled.id },
+    });
     const admin = await as(catalogManager).get(
       `/admin/catalog/products?publication=SCHEDULED&q=${encodeURIComponent(scheduled.sku)}`,
     );
+    expect(Date.now(), 'the boundary passed before the "before" reads finished').toBeLessThan(
+      boundary.getTime(),
+    );
+
+    expect(baselinePass.ran).toBe(true);
+    expect(listedBefore).toEqual([baseline.slug, featured.slug].sort());
+    expect(featuredBefore).toEqual([featured.slug]);
+    expect(scheduledDocumentsBefore).toBe(0);
     expect(admin.body.data.map((row: { id: string }) => row.id)).toEqual([scheduled.id]);
     expect(admin.body.data[0].publication).toBe('SCHEDULED');
 
@@ -453,7 +455,7 @@ describe('scheduled publication and featured windows', () => {
         where: { entityType: 'PRODUCT', entityId: scheduled.id },
       }),
     ).toBe(1);
-  });
+  }, 60_000);
 });
 
 /* ------------------------------------------ rule categories and new arrivals */

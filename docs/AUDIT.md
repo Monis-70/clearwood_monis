@@ -263,7 +263,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | [A-158](#a-158) | P2  | LIVE   | Stale documentation: README, DB_MIGRATION_PLAN, parts of PROJECT_CONTEXT, code comments                                                          | 8     |
 | [A-159](#a-159) | P2  | LIVE   | No coverage provider is installed: the 85 % line-coverage gate cannot be measured                                                                | 0     |
 | [A-160](#a-160) | P2  | LIVE   | The recorded pricing fixture hashed an env-echoed label: it passed only where the local `.env` still said `PRICING_ENGINE_VERSION=1`             | 1     |
-| [A-161](#a-161) | P2  | LIVE   | A catalog-clock test raced a 1.5 s window against the whole suite: it failed under coverage load                                                 | 1     |
+| [A-161](#a-161) | P2  | LIVE   | Five catalog-clock tests raced 1.2–3 s windows against the whole suite: they failed under coverage load                                          | 1     |
 | [A-162](#a-162) | P2  | LIVE   | An `Idempotency-Key` of 192–200 characters passes validation but cannot be stored: that write runs with no replay protection                     | 7     |
 | [A-163](#a-163) | P1  | LATENT | Route transfers are recorded PROCESSED unless Razorpay said `failed`, and transfer webhooks overwrite a leg's status in any order                | 3     |
 | [A-164](#a-164) | P2  | LIVE   | Split account and split rule edits check `version` on a read: two concurrent edits both land                                                     | 3     |
@@ -1885,12 +1885,12 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-161
 
-**`the catalog clock` test gave its pre-window assertions 1.5 s of wall clock, and under the full suite with coverage they took longer.** P2 · tooling · LIVE · CONFIRMED · Phase 1 (found by the Phase 1 coverage gate run; gate repair)
+**The catalog-clock tests gave their "before" reads 1.2–3 s of wall clock, and under the full suite with coverage those reads took longer.** P2 · tooling · LIVE · CONFIRMED · Phase 1 (found by the Phase 1 coverage gate runs; gate repair)
 
-- **Evidence.** `backend/tests/catalog-hardening.test.ts:821` created the collection with `startsAt: new Date(Date.now() + 1_500)`, then created a navigation item, refreshed the listing, ran a full reconcile pass and made two HTTP calls before asserting the collection was not yet visible (`:851`). The Phase 1 coverage run (`stack.ps1 backend-test --coverage`, 79 files, 8 workers) failed there: "expected true to be false". The same file alone under coverage passes in 4.3 s.
-- **Impact.** A gate that depends on machine load: the full suite with coverage, which the phase gate requires, could fail with nothing wrong in the code.
-- **Fix.** Open (and close) the window six seconds out, wait for the boundary rather than a fixed 1.7 s, assert the baseline really ran before the window opened, and give the test a 60 s timeout. The boundary is still crossed by the clock, never by a write.
-- **Test.** The full suite with coverage passes; the test fails with "the window opened before the baseline was read" instead of a misleading assertion if a machine is ever slower than the margin.
+- **Evidence.** Five tests put a schedule boundary a moment ahead and then do a handful of writes, a reconcile pass and HTTP reads that must all land before it: `backend/tests/catalog-hardening.test.ts:821` and `:864` (a collection window opening and closing 1.5 s out), `:880` (a product leaving the new-arrival window 2 s out), `:906` (a product publishing 1.2 s out, then two racing reconcile workers), `backend/tests/catalog-correctness.test.ts:675` (a price-rule window 2 s out) and `backend/tests/catalog-management.test.ts:397` (a scheduled publication and a featured window 3 s out). The Phase 1 coverage runs (`stack.ps1 backend-test --coverage`, 8 workers) failed twice: at `:851` with 79 files ("expected true to be false": the collection already showed), and, after that test was widened, at `:886` with 101 files ("expected false to be true": the product had already aged out). Each file alone passes.
+- **Impact.** A gate that depends on machine load: the full suite with coverage, which the phase gate requires, could fail with nothing wrong in the code, and the failures read like real catalog bugs.
+- **Fix.** Put every boundary six seconds out, take the "before" readings first and assert that they finished before the boundary (so a slow machine fails with that message, not a misleading one), wait for the boundary itself plus 200 ms instead of a fixed sleep, and give each test 60 s. The boundary is still crossed by the clock, never by a write.
+- **Test.** The full suite with coverage passes; the three files pass alone in 64 s.
 
 ### A-162
 

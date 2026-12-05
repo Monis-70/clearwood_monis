@@ -810,10 +810,11 @@ describe('the category contract', () => {
 /* ------------------------------------------------------------------- the clock */
 
 describe('the catalog clock', () => {
+  // A margin, not a race: each test's "before" reads must land before its boundary even with the
+  // whole suite and coverage instrumentation competing for the CPU (A-161).
+  const WINDOW_MARGIN_MS = 6_000;
+
   it('opens and closes a collection window in cached menus and lists on the next reconcile', async () => {
-    // A margin, not a race: the baseline reads below must land before the window opens even with
-    // the whole suite and coverage instrumentation competing for the CPU (A-161).
-    const WINDOW_MARGIN_MS = 6_000;
     const opensAt = Date.now() + WINDOW_MARGIN_MS;
 
     const home = await category('win-home');
@@ -886,16 +887,23 @@ describe('the catalog clock', () => {
       const root = await category('age-root');
       const shelf = await category('age-shelf', root);
       const arrivals = await category('age-new', root, { kind: 'NEW_ARRIVALS' });
-      const almost = new Date(Date.now() - DAY + 2_000);
+      const agesOutAt = Date.now() + WINDOW_MARGIN_MS;
+      const almost = new Date(agesOutAt - DAY);
       const item = await product('age-item', shelf.id, { publishedAt: almost, createdAt: almost });
       await fresh([item.id]);
       await listingReconciler.runOnce(`ch-age-baseline-${tag}`);
 
-      expect(slugsOf(await listing({ categorySlug: arrivals.slug }))).toEqual([item.slug]);
-      expect((await listing({ categorySlug: shelf.slug }))[0]!.isNewArrival).toBe(true);
-      expect(await countOf(arrivals.id)).toBe(1);
+      const listedBefore = slugsOf(await listing({ categorySlug: arrivals.slug }));
+      const badgeBefore = (await listing({ categorySlug: shelf.slug }))[0]!.isNewArrival;
+      const countBefore = await countOf(arrivals.id);
+      expect(Date.now(), 'the product aged out before the baseline was read').toBeLessThan(
+        agesOutAt,
+      );
+      expect(listedBefore).toEqual([item.slug]);
+      expect(badgeBefore).toBe(true);
+      expect(countBefore).toBe(1);
 
-      await sleep(2_300);
+      await sleep(Math.max(agesOutAt - Date.now(), 0) + 200);
       const run = await listingReconciler.runOnce(`ch-age-late-${tag}`);
       expect(run.schedule.arrivalsAged).toBeGreaterThanOrEqual(1);
       expect(run.schedule.countsUpdated).toBeGreaterThanOrEqual(1);
@@ -908,15 +916,17 @@ describe('the catalog clock', () => {
       const reset = await api().put('/admin/catalog/settings').send({ newArrivalDays: 30 });
       expect(reset.status).toBe(200);
     }
-  });
+  }, 60_000);
 
   it('reports each transition exactly once across racing workers, and a rerun moves nothing', async () => {
     const home = await category('race-home');
-    const item = await product('race-item', home.id, { publishedAt: new Date(Date.now() + 1_200) });
+    const publishesAt = Date.now() + WINDOW_MARGIN_MS;
+    const item = await product('race-item', home.id, { publishedAt: new Date(publishesAt) });
     await fresh();
     await listingReconciler.runOnce(`ch-race-baseline-${tag}`);
+    expect(Date.now(), 'the product went live before the baseline pass').toBeLessThan(publishesAt);
 
-    await sleep(1_400);
+    await sleep(Math.max(publishesAt - Date.now(), 0) + 200);
     const racers = await Promise.all([
       listingReconciler.runOnce(`ch-race-a-${tag}`),
       listingReconciler.runOnce(`ch-race-b-${tag}`),
@@ -932,7 +942,7 @@ describe('the catalog clock', () => {
     expect(
       await prisma.searchDocument.count({ where: { entityType: 'PRODUCT', entityId: item.id } }),
     ).toBe(1);
-  });
+  }, 60_000);
 });
 
 /* ------------------------------------------------------------- badges and CMS */
