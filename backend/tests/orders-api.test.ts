@@ -7,6 +7,7 @@ import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
+import { inventoryService } from '../src/modules/catalog-admin/inventory.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderNumberService } from '../src/modules/orders/orderNumber.service';
@@ -1347,6 +1348,117 @@ describe('coupon terms hold for the buyer, signed in or not (A-005)', () => {
     const row = await prisma.coupon.findUniqueOrThrow({ where: { code } });
     expect(row.usedCount).toBe(1);
     expect(await prisma.couponRedemption.count({ where: { couponId: row.id } })).toBe(1);
+  });
+});
+
+describe('a held unit becomes a sale under one lock (A-010)', () => {
+  const slug = 'malabar-l-shaped-sofa';
+
+  it('never lets another checkout take the last piece while its order is being confirmed', async () => {
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    const variantId = product.variants[0]!.id;
+    const variant = () => prisma.productVariant.findUniqueOrThrow({ where: { id: variantId } });
+
+    // One individually made piece.
+    await setStockForProduct(slug, 1);
+
+    try {
+      const order = await placeOrder({ slug, contact: newGuest() });
+      expect(await variant()).toMatchObject({ stockQty: 1, reservedQty: 1 });
+
+      let rival: unknown;
+      const takeThePiece = () =>
+        inventoryService.reserve(variantId, 1, { type: 'ORDER', id: 'a010-rival' }).then(
+          () => 'RESERVED',
+          (error: unknown) => error,
+        );
+
+      // The old confirmation's window: the hold already freed, the sale not yet written.
+      const release = inventoryService.release.bind(inventoryService);
+      vi.spyOn(inventoryService, 'release').mockImplementation(async (...args) => {
+        const released = await release(...args);
+        rival ??= await takeThePiece();
+        return released;
+      });
+
+      // The confirmation that has no such window: the rival races the sale itself.
+      const service = inventoryService as Partial<typeof inventoryService>;
+      const consume = service.consume?.bind(inventoryService);
+      if (consume) {
+        vi.spyOn(inventoryService, 'consume').mockImplementation(async (...args) => {
+          const [sold, outcome] = await Promise.all([consume(...args), takeThePiece()]);
+          rival ??= outcome;
+          return sold;
+        });
+      }
+
+      const paid = await payFor(order);
+      expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+
+      expect(rival, 'another checkout reserved a piece that was already sold').toMatchObject({
+        code: 'INSUFFICIENT_STOCK',
+      });
+      expect(await variant()).toMatchObject({ stockQty: 0, reservedQty: 0 });
+
+      const sale = await prisma.inventoryLedger.findFirst({
+        where: { variantId, reason: 'ORDER_FULFILLED', refId: order.orderId },
+      });
+      expect(sale?.delta, 'the confirmed order never took its piece off').toBe(-1);
+      expect(
+        await prisma.stockReservation.findFirst({ where: { orderId: order.orderId } }),
+      ).toMatchObject({ status: 'CONSUMED', inventoryLedgerIdOnConsume: sale!.id });
+      expect((await ledgerIntegrityService.verifyOrder(order.orderId)).ok).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      await setStockForProduct(slug, 500);
+    }
+  });
+
+  it('reports a confirmed order whose stock write failed, and the sweep turns its hold into the sale', async () => {
+    // The stock write fails once, after the order is already confirmed.
+    vi.spyOn(inventoryService, 'consume').mockRejectedValueOnce(
+      new Error('A-010: the database went away'),
+    );
+    let order: PlacedOrder;
+    try {
+      // A piece under the COD limit, so the order confirms the moment it is placed.
+      order = await placeOrder({
+        slug: 'mahseer-counter-stool',
+        provider: 'COD',
+        contact: newGuest(),
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('CONFIRMED');
+    const [hold] = await prisma.stockReservation.findMany({ where: { orderId: order.orderId } });
+    // Nothing half-done: still a hold, not a "consumed" unit that never left stock.
+    expect(hold).toMatchObject({ status: 'RESERVED', inventoryLedgerIdOnConsume: null });
+
+    const broken = await ledgerIntegrityService.verifyOrder(order.orderId);
+    expect(broken.checks.filter((entry) => !entry.ok).map((entry) => entry.name)).toEqual([
+      'committed_order_consumed_its_stock',
+    ]);
+
+    const queue = await as(superAdmin).get(`${API}/admin/payments/attention`);
+    expect(queue.status, JSON.stringify(queue.body)).toBe(200);
+    expect(queue.body.data.stock).toContainEqual(
+      expect.objectContaining({ id: hold!.id, orderNumber: order.orderNumber, status: 'RESERVED' }),
+    );
+
+    const swept = await as(superAdmin)
+      .post(`${API}/admin/orders/reconcile`)
+      .send({ olderThanMinutes: 0, limit: 50 });
+    expect(swept.status, JSON.stringify(swept.body)).toBe(200);
+
+    expect(
+      await prisma.stockReservation.findUniqueOrThrow({ where: { id: hold!.id } }),
+    ).toMatchObject({ status: 'CONSUMED' });
+    expect((await ledgerIntegrityService.verifyOrder(order.orderId)).ok).toBe(true);
   });
 });
 

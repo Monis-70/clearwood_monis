@@ -11,9 +11,10 @@ import {
   refundRepository,
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
+import { inventoryService } from '../catalog-admin/inventory.service';
 
 import { checkoutService } from './checkout.service';
-import { orderStateMachine } from './orderStateMachine';
+import { COMMITTED_STATUSES, isTerminal, orderStateMachine } from './orderStateMachine';
 
 /**
  * The safety net.
@@ -106,6 +107,25 @@ export const reconciliationService = {
     }
 
     report.orphanReservations = await stockReservationRepository.countOrphans();
+
+    // A-010 - a confirmed order whose hold never became a sale (its consume failed) is retried
+    // here; whatever still fails stays in the needs-attention queue. A terminal order's leftover
+    // hold is an orphan for a person, never a sale to record now.
+    const consuming = COMMITTED_STATUSES.filter((status) => !isTerminal(status));
+    for (const hold of await stockReservationRepository.heldForOrdersIn(consuming)) {
+      await inventoryService
+        .consume(hold, {
+          refType: 'ORDER',
+          refId: hold.orderId,
+          note: `order ${hold.order.orderNumber} (reconciliation)`,
+        })
+        .catch((error: unknown) =>
+          logger.error(
+            { err: error, reservationId: hold.id, variantId: hold.variantId },
+            'a confirmed order still could not consume its stock reservation',
+          ),
+        );
+    }
 
     // H4 - the only thing allowed to resolve an unverified refund.
     await this.verifyPendingRefunds();

@@ -400,6 +400,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/orders/reconcile`,
   tags: ['Payments'],
   summary: 'Admin: run the reconciliation sweep',
+  description:
+    'Asks the provider before expiring any stale PENDING_PAYMENT order, reports ledger anomalies, ' +
+    'verifies refunds held for verification, and turns the stock hold of a confirmed order whose ' +
+    'consume failed into its sale (A-010).',
   request: { body: { content: { 'application/json': { schema: reconcileSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Reconciliation report'),
@@ -514,6 +518,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/payments/attention`,
   tags: ['Admin payments'],
   summary: 'Admin: refunds and reversals that need an operator decision',
+  description:
+    '`refunds` and `reversals` the provider never confirmed or rejected, and `stock` (A-010): ' +
+    'holds a confirmed order never took off stock (the reconciliation sweep retries them) and ' +
+    'holds marked consumed with no ledger row. `total` counts all three.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

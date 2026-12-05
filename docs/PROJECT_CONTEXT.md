@@ -1174,7 +1174,7 @@ Handled: `payment.authorized`, `payment.captured`, `payment.failed`, `order.paid
 
 ```
 place  → inventory.service.reserve()  + StockReservation RESERVED (expiresAt = now + CHECKOUT_HOLD_MINUTES)
-capture→ inventory.service.release() + inventory.service.adjust(-qty, ORDER_FULFILLED) + CONSUMED
+capture→ inventory.service.consume()  → CONSUMED + stockQty/reservedQty -qty + ORDER_FULFILLED row, one lock
 fail   → inventory.service.release() + RELEASED
 expire → inventory.service.release() + EXPIRED   (the sweep)
 ```
@@ -1183,6 +1183,17 @@ expire → inventory.service.release() + EXPIRED   (the sweep)
 `StockReservation` row exists so the sweep knows exactly what to hand back. Settling is a
 compare-and-set on the row's status, so releasing twice returns the units exactly once. Coupons
 follow the same two-phase shape through the Prompt 6 `coupon.redemption.service`.
+
+**A held unit becomes a sale under one lock (AUDIT A-010).** `consume` settles the reservation,
+drops `stockQty` and `reservedQty` together and writes the ledger row (whose id it stores on the
+reservation as `inventoryLedgerIdOnConsume`) in ONE transaction under the variant's
+`SELECT … FOR UPDATE`. Confirmation used to free the hold and decrement in a second transaction,
+so another checkout could reserve the unit in between and the decrement then failed silently: one
+piece, two confirmed orders. A consume that fails now rolls back completely and leaves the hold
+RESERVED on a confirmed order. That state is never silent: `ledgerIntegrity.verifyOrder` fails
+`committed_order_consumed_its_stock` (and `consumed_reservations_have_ledger_rows` for a CONSUMED
+hold without its ledger row), `GET /api/v1/admin/payments/attention` lists both under `stock`, and
+the reconciliation sweep retries the consume for every non-terminal confirmed order.
 
 ### Redaction rules
 

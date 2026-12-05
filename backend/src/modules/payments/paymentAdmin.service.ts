@@ -12,12 +12,14 @@ import type { SplitAccountDto, SplitRuleDto } from '@shared/types/order';
 
 import { codEnabled, env, splitEnabled } from '../../config/env';
 import { prisma } from '../../config/prisma';
+import { stockReservationRepository } from '../../repositories/order.repository';
 import {
   splitAccountRepository,
   splitRuleRepository,
   refundRepository,
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
+import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
 
 import { splitService } from './split/split.service';
 
@@ -208,11 +210,12 @@ export const paymentAdminService = {
    *
    * PENDING_VERIFICATION is the important entry: it means a provider call may or may not have moved
    * a customer's money, and no sweep is allowed to guess. Everything here waits for a person.
+   * A-010 adds `stock`: holds a confirmed order never took off, and consumptions with no ledger row.
    */
   async needsAttention() {
     const cutoff = new Date(Date.now() - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
 
-    const [refunds, reversals] = await Promise.all([
+    const [refunds, reversals, unsold, unrecorded] = await Promise.all([
       refundRepository.needsAttention(cutoff),
       prisma.transferReversal.findMany({
         where: { status: { in: ['PENDING_VERIFICATION', 'FAILED'] } },
@@ -220,6 +223,9 @@ export const paymentAdminService = {
         orderBy: { createdAt: 'desc' },
         take: 200,
       }),
+      // A-010 — stock a confirmed order never took off, and consumptions with no ledger row.
+      stockReservationRepository.heldForOrdersIn(COMMITTED_STATUSES),
+      stockReservationRepository.consumedWithoutLedger(),
     ]);
 
     const reason = (refund: (typeof refunds)[number]): string => {
@@ -258,7 +264,19 @@ export const paymentAdminService = {
         error: reversal.errorDescription,
         canRetry: reversal.status === 'FAILED',
       })),
-      total: refunds.length + reversals.length,
+      stock: [...unsold, ...unrecorded].map((reservation) => ({
+        id: reservation.id,
+        orderNumber: reservation.order.orderNumber,
+        orderStatus: reservation.order.status,
+        variantId: reservation.variantId,
+        qty: reservation.qty,
+        status: reservation.status,
+        reason:
+          reservation.status === 'RESERVED'
+            ? 'The order is confirmed but this stock was never taken off. The reconciliation sweep retries it; if it keeps failing, check the variant.'
+            : 'This hold is marked consumed but no stock movement was recorded. Check the variant’s stock against its ledger.',
+      })),
+      total: refunds.length + reversals.length + unsold.length + unrecorded.length,
     };
   },
 

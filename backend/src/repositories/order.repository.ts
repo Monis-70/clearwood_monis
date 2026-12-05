@@ -303,6 +303,26 @@ export const stockReservationRepository = {
       },
     });
   },
+
+  /** A-010 — holds an order in one of `statuses` still keeps: its stock never became a sale. */
+  heldForOrdersIn(statuses: string[], limit = 100) {
+    return prisma.stockReservation.findMany({
+      where: { status: 'RESERVED', order: { status: { in: statuses } } },
+      include: { order: { select: { orderNumber: true, status: true } } },
+      orderBy: { reservedAt: 'asc' },
+      take: limit,
+    });
+  },
+
+  /** A-010 — consumptions that recorded no stock movement. */
+  consumedWithoutLedger(limit = 100) {
+    return prisma.stockReservation.findMany({
+      where: { status: 'CONSUMED', inventoryLedgerIdOnConsume: null },
+      include: { order: { select: { orderNumber: true, status: true } } },
+      orderBy: { reservedAt: 'asc' },
+      take: limit,
+    });
+  },
 };
 
 /* --------------------------------------------------------- checkout sessions */

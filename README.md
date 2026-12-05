@@ -789,6 +789,7 @@ npm run documents:privatise -- --apply      # moves them (copy, verify SHA-256, 
 | `POST /api/v1/cart/items { productId, variantId, optionValueIds: [an id that variant does not carry] }`                                              | `422 VARIANT_OPTIONS_MISMATCH`; an older line holding such an id is priced and ordered without it (A-006)        |
 | Apply a coupon with a ₹20,000 minimum to a bigger cart, remove lines below ₹20,000, then `POST /api/v1/checkout/init`                                | the breakdown has no `appliedCouponCode` and no `COUPON` component; switching a coupon off does the same (A-004) |
 | As a guest who has ordered before, apply `WELCOME10` and `POST /api/v1/checkout/init` with the same phone                                            | no `appliedCouponCode`; `issues` has `COUPON_INVALID` with `meta.rejectionCode: FIRST_ORDER_ONLY` (A-005)        |
+| Stock 1: place a prepaid order, then pay it while another checkout tries to reserve the same piece                                                   | the other checkout gets `409 INSUFFICIENT_STOCK`; stock 0, reserved 0, one `ORDER_FULFILLED` row (A-010)         |
 
 ---
 

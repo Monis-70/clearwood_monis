@@ -336,6 +336,96 @@ export const inventoryService = {
     return outcome.releasable;
   },
 
+  /**
+   * Turns an order's held units into a sale (AUDIT A-010).
+   *
+   * ONE transaction under the variant's row lock: the reservation is settled, `stockQty` and
+   * `reservedQty` drop together and the ORDER_FULFILLED ledger row is written, so there is no
+   * moment at which the unit is neither held nor sold for another checkout to reserve. It used to
+   * free the reservation, then decrement in a second transaction, and swallow a decrement that
+   * failed - one piece, two confirmed orders. A failure now rolls all of it back: the reservation
+   * stays RESERVED on a confirmed order, which the ledger check and the needs-attention queue
+   * report and the reconciliation sweep retries.
+   *
+   * Returns `null` when the reservation is no longer RESERVED (already consumed or released), so
+   * consuming twice moves stock once.
+   */
+  async consume(
+    reservation: { id: string; variantId: string; qty: number },
+    ref: { refType: string; refId: string; note?: string | null },
+    actor: Actor = { actorType: 'SYSTEM', actorId: null },
+  ): Promise<{ snapshot: InventorySnapshotDto; entry: InventoryLedgerEntryDto } | null> {
+    const { variantId, qty } = reservation;
+    if (qty <= 0) throw AppError.validation('Consumed quantity must be positive', { qty });
+
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
+
+      // Settled inside the lock: of two confirmations racing, one consumes and one finds nothing.
+      const { count } = await tx.stockReservation.updateMany({
+        where: { id: reservation.id, status: 'RESERVED' },
+        data: { status: 'CONSUMED', consumedAt: new Date() },
+      });
+      if (count === 0) return null;
+
+      const current = await loadVariant(variantId, tx);
+      const nextBalance = current.stockQty - qty;
+      // The held units leave both columns at once, so what others may reserve never moves.
+      const nextReserved = Math.max(0, current.reservedQty - qty);
+
+      if (nextBalance < 0 && !current.allowBackorder) {
+        throw new AppError(
+          409,
+          'INSUFFICIENT_STOCK',
+          `Only ${current.stockQty} in stock; backorders are disabled for this variant`,
+          { variantId, stockQty: current.stockQty, requested: qty },
+        );
+      }
+
+      const stockStatus = stockStatusFor({
+        stockQty: nextBalance,
+        lowStockThreshold: current.lowStockThreshold,
+        allowBackorder: current.allowBackorder,
+        isMadeToOrder: current.product.isMadeToOrder,
+      });
+
+      const variant = await tx.productVariant.update({
+        where: { id: variantId },
+        data: { stockQty: nextBalance, reservedQty: nextReserved, stockStatus },
+      });
+
+      const entry = await tx.inventoryLedger.create({
+        data: {
+          variantId,
+          delta: -qty,
+          balanceAfter: nextBalance,
+          reason: 'ORDER_FULFILLED',
+          refType: ref.refType,
+          refId: ref.refId,
+          note: ref.note ?? null,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+        },
+      });
+
+      await tx.stockReservation.update({
+        where: { id: reservation.id },
+        data: { inventoryLedgerIdOnConsume: entry.id },
+      });
+
+      return {
+        snapshot: toSnapshot(variant),
+        entry: toLedgerDto(entry),
+        productId: current.productId,
+      };
+    });
+
+    if (!result) return null;
+
+    catalogEvents.emit('inventory.changed', { productId: result.productId, variantId });
+    return { snapshot: result.snapshot, entry: result.entry };
+  },
+
   async bulkAdjust(
     items: { variantId: string; delta?: number; absolute?: number; note?: string | null }[],
     reason: InventoryReason,

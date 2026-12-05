@@ -696,44 +696,27 @@ export const checkoutService = {
   /**
    * Turns reservations into a real stock movement and spends the coupon.
    *
-   * `inventory.service.adjust` is the ONLY thing that writes stock — this records the sale through
-   * it with reason ORDER_FULFILLED, which also hands the reserved units back so `reservedQty`
-   * returns to where it was before the order.
+   * `inventory.service` is the ONLY thing that writes stock: `consume` settles each reservation
+   * and records the sale (reason ORDER_FULFILLED) under one row lock, so `stockQty` and
+   * `reservedQty` drop together and the unit is never free for another checkout in between
+   * (A-010). The money has already moved, so a failure is not a rollback of the order - but it is
+   * never silent either: the hold stays RESERVED on a confirmed order, which the ledger check and
+   * the needs-attention queue report and the reconciliation sweep retries.
    */
   async commitHolds(order: OrderWithDetail): Promise<void> {
     const reservations = await stockReservationRepository.active(order.id);
 
     for (const reservation of reservations) {
-      const settled = await stockReservationRepository.settle(reservation.id, 'CONSUMED');
-      if (!settled) continue;
-
       try {
-        await inventoryService.release(reservation.variantId, reservation.qty, {
-          type: 'ORDER',
-          id: order.id,
-        });
-
-        const { entry } = await inventoryService.adjust(
-          reservation.variantId,
-          {
-            delta: -reservation.qty,
-            reason: 'ORDER_FULFILLED',
-            note: `order ${order.orderNumber}`,
-            refType: 'ORDER',
-            refId: order.id,
-          },
+        await inventoryService.consume(
+          reservation,
+          { refType: 'ORDER', refId: order.id, note: `order ${order.orderNumber}` },
           { actorType: 'SYSTEM', actorId: null },
         );
-
-        await prisma.stockReservation.update({
-          where: { id: reservation.id },
-          data: { inventoryLedgerIdOnConsume: entry.id },
-        });
       } catch (error) {
-        // The money already moved; a stock write failing is an operations problem, not a rollback.
         logger.error(
           { err: error, orderId: order.id, variantId: reservation.variantId },
-          'could not consume a stock reservation for a paid order',
+          'could not consume a stock reservation for a confirmed order; it stays held for the sweep',
         );
       }
     }

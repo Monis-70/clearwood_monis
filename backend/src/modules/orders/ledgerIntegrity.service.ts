@@ -1,3 +1,4 @@
+import type { OrderStatus } from '@shared/enums';
 import type { LedgerCheckDto } from '@shared/types/order';
 
 import { env } from '../../config/env';
@@ -11,6 +12,8 @@ import {
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 import { isDispatched } from '../fulfilment/shipmentStateMachine';
+
+import { COMMITTED_STATUSES } from './orderStateMachine';
 
 /**
  * L4 — money movement is double-entry and replayable, so it must BALANCE.
@@ -155,6 +158,29 @@ export const ledgerIntegrityService = {
           0,
           stillHeld,
           'a terminal order must not be holding any stock',
+        ),
+      );
+    }
+
+    /* 7b. A-010 — a consumed hold moved stock: it points at the ledger row that took it off. */
+    checks.push(
+      check(
+        'consumed_reservations_have_ledger_rows',
+        0,
+        reservations.filter((row) => row.status === 'CONSUMED' && !row.inventoryLedgerIdOnConsume)
+          .length,
+        'a CONSUMED stock reservation must point at the ORDER_FULFILLED ledger row it wrote',
+      ),
+    );
+
+    /* 7c. A-010 — a confirmed order has turned every hold into a sale. */
+    if (!terminal && COMMITTED_STATUSES.includes(order.status as OrderStatus)) {
+      checks.push(
+        check(
+          'committed_order_consumed_its_stock',
+          0,
+          reservations.filter((row) => row.status === 'RESERVED').length,
+          'a confirmed order must not still be holding stock it never took off',
         ),
       );
     }

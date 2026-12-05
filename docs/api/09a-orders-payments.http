@@ -300,7 +300,9 @@ Content-Type: application/json
 ### ----------------------------------------------------- the sweep
 
 ### 40. Reconciliation: asks the provider for the truth before releasing anything, then reports
-### captured-without-transfers, allocation mismatches and orphan reservations.
+### captured-without-transfers, allocation mismatches and orphan reservations. It also turns the
+### stock hold of a confirmed order whose consume failed into its sale (A-010); whatever still
+### fails is listed under `stock` in GET {{api}}/admin/payments/attention.
 POST {{api}}/admin/orders/reconcile
 Content-Type: application/json
 
