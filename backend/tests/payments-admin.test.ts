@@ -1,0 +1,450 @@
+import { randomBytes } from 'node:crypto';
+
+import request from 'supertest';
+import { beforeAll, describe, expect, it } from 'vitest';
+
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { passwordService } from '../src/modules/auth/password.service';
+
+/**
+ * The payout side of the admin panel: split accounts (who can be paid) and split rules (who gets
+ * what), driven through `/api/v1/admin/payments/*` the way the admin console calls them.
+ *
+ * These rows decide where money goes, so the guards are the point: one primary account, no two
+ * admins silently overwriting each other (`version`), no rule paying an account that does not exist
+ * or is switched off, one active REMAINDER rule, and no write without `payment.*.update`.
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const PASSWORD = 'Rosewood-Teak-2026';
+const TAG = randomBytes(4).toString('hex');
+
+interface AdminSession {
+  cookie: string;
+  csrf: string;
+}
+
+interface SplitAccount {
+  id: string;
+  key: string;
+  name: string;
+  providerAccountId: string;
+  isActive: boolean;
+  isPrimary: boolean;
+  notes: string | null;
+  version: number;
+}
+
+interface SplitRule {
+  id: string;
+  code: string;
+  name: string;
+  scope: string;
+  mode: string;
+  valuePaise: number | null;
+  valueBp: number | null;
+  recipientKey: string;
+  priority: number;
+  isActive: boolean;
+  version: number;
+}
+
+interface PageMeta {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+  hasNext: boolean;
+}
+
+let superAdmin: AdminSession;
+let admin: AdminSession;
+
+/* ------------------------------------------------------------------ helpers */
+
+function cookiesOf(response: request.Response): string[] {
+  const raw = response.headers['set-cookie'];
+  return Array.isArray(raw) ? raw : raw ? [raw] : [];
+}
+
+async function signIn(roleCode: string): Promise<AdminSession> {
+  const email = `payments.admin.${roleCode.toLowerCase()}.${TAG}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
+  const user = await prisma.adminUser.create({
+    data: {
+      email,
+      name: `Payouts ${roleCode}`,
+      passwordHash: await passwordService.hash(PASSWORD),
+      status: 'ACTIVE',
+    },
+  });
+  await prisma.adminUserRole.create({ data: { adminUserId: user.id, roleId: role.id } });
+
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: PASSWORD });
+  expect(login.status, JSON.stringify(login.body)).toBe(200);
+
+  const cookies = cookiesOf(login);
+  return {
+    cookie: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+    csrf:
+      cookies
+        .find((cookie) => cookie.startsWith('cw_adm_csrf='))
+        ?.split(';')[0]
+        ?.split('=')[1] ?? '',
+  };
+}
+
+function as(session: AdminSession) {
+  const write = (test: request.Test, body: object) =>
+    test.set('Cookie', session.cookie).set('X-CSRF-Token', session.csrf).send(body);
+
+  return {
+    get: (path: string) =>
+      request(app).get(`${API}/admin/payments${path}`).set('Cookie', session.cookie),
+    post: (path: string, body: object) =>
+      write(request(app).post(`${API}/admin/payments${path}`), body),
+    patch: (path: string, body: object) =>
+      write(request(app).patch(`${API}/admin/payments${path}`), body),
+    delete: (path: string) => write(request(app).delete(`${API}/admin/payments${path}`), {}),
+  };
+}
+
+/** R3 - asserts the success envelope and hands back `data`. */
+function dataOf<T>(response: request.Response, status = 200): T {
+  expect(response.status, JSON.stringify(response.body)).toBe(status);
+  expect(response.body).toMatchObject({ success: true });
+  return (response.body as { data: T }).data;
+}
+
+/** R3 - asserts the error envelope and hands back the error. */
+function errorOf(
+  response: request.Response,
+  status: number,
+  code: string,
+): { message: string; details: Record<string, unknown> | null } {
+  expect(response.status, JSON.stringify(response.body)).toBe(status);
+  expect(response.body).toMatchObject({ success: false, error: { code } });
+  const error = (
+    response.body as { error: { message: string; details: unknown; traceId: unknown } }
+  ).error;
+  expect(error.traceId).toEqual(expect.any(String));
+  return { message: error.message, details: error.details as Record<string, unknown> | null };
+}
+
+async function listAccounts(session: AdminSession = superAdmin): Promise<SplitAccount[]> {
+  return dataOf<SplitAccount[]>(await as(session).get('/split-accounts'));
+}
+
+async function createAccount(
+  prefix: string,
+  extra: Record<string, unknown> = {},
+): Promise<SplitAccount> {
+  const response = await as(superAdmin).post('/split-accounts', {
+    key: `${prefix}_${TAG}`,
+    name: `${prefix} workshop`,
+    providerAccountId: `acc_test_${prefix.toLowerCase()}_${TAG}`,
+    ...extra,
+  });
+  return dataOf<SplitAccount>(response, 201);
+}
+
+async function createRule(code: string, extra: Record<string, unknown> = {}): Promise<SplitRule> {
+  const response = await as(superAdmin).post('/split-rules', {
+    code: `${code}-${TAG}`,
+    name: `Rule ${code}`,
+    mode: 'FIXED',
+    valuePaise: 25_000,
+    recipientKey: 'PARTNER_A',
+    priority: 50,
+    isActive: false,
+    ...extra,
+  });
+  return dataOf<SplitRule>(response, 201);
+}
+
+beforeAll(async () => {
+  superAdmin = await signIn('SUPER_ADMIN');
+  admin = await signIn('ADMIN');
+});
+
+/* -------------------------------------------------------------- accounts */
+
+describe('split accounts', () => {
+  it('creates a payout account under a normalised key, audits it and lists it after the primary', async () => {
+    const created = await createAccount('polish', { notes: 'Finishing work on made-to-order' });
+
+    expect(created).toMatchObject({
+      key: `POLISH_${TAG.toUpperCase()}`,
+      name: 'polish workshop',
+      providerAccountId: `acc_test_polish_${TAG}`,
+      isActive: true,
+      isPrimary: false,
+      notes: 'Finishing work on made-to-order',
+      version: 0,
+    });
+
+    const accounts = await listAccounts();
+    expect(accounts.find((account) => account.id === created.id)).toEqual(created);
+    // The primary account always leads: it is the one the residue of every split goes to.
+    expect(accounts[0]).toMatchObject({ key: 'PRIMARY', isPrimary: true });
+
+    expect(
+      await prisma.auditLog.findFirst({ where: { entity: 'SplitAccount', entityId: created.id } }),
+    ).toMatchObject({ action: 'CREATE', severity: 'CRITICAL' });
+  });
+
+  it('refuses a second account under a key that is already taken', async () => {
+    const first = await createAccount('carving');
+
+    const second = await as(superAdmin).post('/split-accounts', {
+      key: first.key.toLowerCase(),
+      name: 'Another carving workshop',
+      providerAccountId: `acc_test_other_${TAG}`,
+    });
+
+    expect(errorOf(second, 409, 'CONFLICT').message).toContain(first.key);
+    expect(await prisma.splitAccount.count({ where: { key: first.key } })).toBe(1);
+  });
+
+  it('keeps exactly one primary account whichever account is promoted', async () => {
+    const original = (await listAccounts()).find((account) => account.key === 'PRIMARY')!;
+
+    try {
+      const promoted = await createAccount('upholstery', { isPrimary: true });
+      expect(promoted.isPrimary).toBe(true);
+
+      let primaries = (await listAccounts()).filter((account) => account.isPrimary);
+      expect(primaries.map((account) => account.id)).toEqual([promoted.id]);
+
+      const renamed = dataOf<SplitAccount>(
+        await as(superAdmin).patch(`/split-accounts/${promoted.id}`, {
+          name: 'Upholstery partner',
+          notes: null,
+          version: promoted.version,
+        }),
+      );
+      expect(renamed).toMatchObject({
+        name: 'Upholstery partner',
+        notes: null,
+        isPrimary: true,
+        version: promoted.version + 1,
+      });
+
+      const restored = dataOf<SplitAccount>(
+        await as(superAdmin).patch(`/split-accounts/${original.id}`, { isPrimary: true }),
+      );
+      expect(restored).toMatchObject({ key: 'PRIMARY', isPrimary: true });
+      expect(restored.version).toBeGreaterThan(original.version);
+
+      primaries = (await listAccounts()).filter((account) => account.isPrimary);
+      expect(primaries.map((account) => account.id)).toEqual([original.id]);
+    } finally {
+      // Whatever happened above, the seeded account goes back to being the one primary.
+      await prisma.splitAccount.updateMany({
+        where: { id: { not: original.id } },
+        data: { isPrimary: false },
+      });
+      await prisma.splitAccount.update({ where: { id: original.id }, data: { isPrimary: true } });
+    }
+  });
+
+  it('refuses a stale version and an unknown account, changing nothing', async () => {
+    const account = await createAccount('lacquer');
+
+    const stale = await as(superAdmin).patch(`/split-accounts/${account.id}`, {
+      name: 'Overwritten by a stale screen',
+      version: account.version + 5,
+    });
+    expect(errorOf(stale, 409, 'STALE_RESOURCE').details).toEqual({
+      expected: account.version + 5,
+      actual: account.version,
+    });
+
+    const stored = await prisma.splitAccount.findUniqueOrThrow({ where: { id: account.id } });
+    expect(stored).toMatchObject({ name: account.name, version: account.version });
+
+    errorOf(
+      await as(superAdmin).patch(`/split-accounts/missing_${TAG}`, { name: 'Nobody here' }),
+      404,
+      'NOT_FOUND',
+    );
+  });
+
+  it('lets an ADMIN read payout accounts but never create or change one', async () => {
+    const account = await createAccount('cane');
+
+    expect((await listAccounts(admin)).map((row) => row.id)).toContain(account.id);
+
+    errorOf(
+      await as(admin).post('/split-accounts', {
+        key: `SNEAKY_${TAG}`,
+        name: 'Unauthorised payee',
+        providerAccountId: `acc_test_sneaky_${TAG}`,
+      }),
+      403,
+      'FORBIDDEN',
+    );
+    errorOf(
+      await as(admin).patch(`/split-accounts/${account.id}`, {
+        providerAccountId: 'acc_elsewhere',
+      }),
+      403,
+      'FORBIDDEN',
+    );
+
+    expect(await prisma.splitAccount.count({ where: { key: `SNEAKY_${TAG.toUpperCase()}` } })).toBe(
+      0,
+    );
+    expect(
+      await prisma.splitAccount.findUniqueOrThrow({ where: { id: account.id } }),
+    ).toMatchObject({ providerAccountId: account.providerAccountId });
+  });
+});
+
+/* ----------------------------------------------------------------- rules */
+
+describe('split rules', () => {
+  it('lists rules a page at a time, filtered by scope and activity, in the order asked for', async () => {
+    const expected = await prisma.splitRule.findMany({
+      where: { scope: 'GLOBAL', isActive: true },
+      orderBy: [{ code: 'asc' }, { id: 'asc' }],
+    });
+    expect(expected.length).toBeGreaterThanOrEqual(2);
+
+    const query = '/split-rules?scope=GLOBAL&isActive=true&sort=code&order=asc&limit=1';
+    const first = await as(superAdmin).get(query);
+    expect(dataOf<SplitRule[]>(first).map((rule) => rule.code)).toEqual([expected[0]!.code]);
+    expect((first.body as { meta: PageMeta }).meta).toEqual({
+      page: 1,
+      limit: 1,
+      total: expected.length,
+      totalPages: expected.length,
+      hasNext: true,
+    });
+
+    const second = await as(superAdmin).get(`${query}&page=2`);
+    expect(dataOf<SplitRule[]>(second).map((rule) => rule.code)).toEqual([expected[1]!.code]);
+
+    // The default order is evaluation order: priority first.
+    const all = dataOf<SplitRule[]>(await as(superAdmin).get('/split-rules?limit=100'));
+    const priorities = all.map((rule) => rule.priority);
+    expect(priorities).toEqual([...priorities].sort((a, b) => a - b));
+
+    const scoped = dataOf<SplitRule[]>(await as(superAdmin).get('/split-rules?scope=CATEGORY'));
+    expect(scoped.length).toBeGreaterThan(0);
+    expect(scoped.every((rule) => rule.scope === 'CATEGORY')).toBe(true);
+    expect(scoped).toContainEqual(
+      expect.objectContaining({ code: 'sofas-partner-percent', isActive: false, valueBp: 1_500 }),
+    );
+
+    errorOf(await as(superAdmin).get('/split-rules?sort=recipientKey'), 422, 'VALIDATION_ERROR');
+  });
+
+  it('updates a rule, bumps its version and audits it, refusing a stale edit', async () => {
+    const rule = await createRule('polishing-fee');
+    expect(rule).toMatchObject({ valuePaise: 25_000, isActive: false, version: 0 });
+
+    const updated = dataOf<SplitRule>(
+      await as(superAdmin).patch(`/split-rules/${rule.id}`, {
+        name: 'Polishing fee (revised)',
+        valuePaise: 30_000,
+        version: rule.version,
+      }),
+    );
+    expect(updated).toMatchObject({
+      id: rule.id,
+      name: 'Polishing fee (revised)',
+      valuePaise: 30_000,
+      mode: 'FIXED',
+      recipientKey: 'PARTNER_A',
+      version: rule.version + 1,
+    });
+    expect(
+      await prisma.auditLog.findFirst({
+        where: { entity: 'SplitRule', entityId: rule.id, action: 'UPDATE' },
+      }),
+    ).not.toBeNull();
+
+    const stale = await as(superAdmin).patch(`/split-rules/${rule.id}`, {
+      valuePaise: 1,
+      version: rule.version,
+    });
+    expect(errorOf(stale, 409, 'STALE_RESOURCE').details).toEqual({
+      expected: rule.version,
+      actual: rule.version + 1,
+    });
+    expect(await prisma.splitRule.findUniqueOrThrow({ where: { id: rule.id } })).toMatchObject({
+      valuePaise: 30_000,
+      version: rule.version + 1,
+    });
+  });
+
+  it('refuses to pay a rule to an account that does not exist or is switched off', async () => {
+    const rule = await createRule('inlay-fee');
+    const nobody = `NOBODY_${TAG}`.toUpperCase();
+
+    const unknown = await as(superAdmin).patch(`/split-rules/${rule.id}`, {
+      recipientKey: nobody,
+    });
+    expect(errorOf(unknown, 422, 'VALIDATION_ERROR').details).toEqual({ key: nobody });
+
+    const dormant = await createAccount('dormant', { isActive: false });
+    expect(dormant.isActive).toBe(false);
+
+    const switchedOff = await as(superAdmin).patch(`/split-rules/${rule.id}`, {
+      recipientKey: dormant.key,
+    });
+    expect(errorOf(switchedOff, 422, 'VALIDATION_ERROR').message).toContain('inactive');
+
+    errorOf(
+      await as(superAdmin).post('/split-rules', {
+        code: `dormant-fee-${TAG}`,
+        name: 'Pays a dormant account',
+        mode: 'FIXED',
+        valuePaise: 10_000,
+        recipientKey: dormant.key,
+      }),
+      422,
+      'VALIDATION_ERROR',
+    );
+
+    expect(await prisma.splitRule.findUniqueOrThrow({ where: { id: rule.id } })).toMatchObject({
+      recipientKey: 'PARTNER_A',
+      version: rule.version,
+    });
+    expect(await prisma.splitRule.count({ where: { code: `dormant-fee-${TAG}` } })).toBe(0);
+  });
+
+  it('refuses to switch on a second REMAINDER rule', async () => {
+    const spare = await createRule('spare-remainder', {
+      mode: 'REMAINDER',
+      valuePaise: null,
+      recipientKey: 'PARTNER_A',
+    });
+    expect(spare).toMatchObject({ mode: 'REMAINDER', isActive: false });
+
+    const activated = await as(superAdmin).patch(`/split-rules/${spare.id}`, { isActive: true });
+    errorOf(activated, 409, 'DUPLICATE_REMAINDER_RULE');
+
+    expect(await prisma.splitRule.findUniqueOrThrow({ where: { id: spare.id } })).toMatchObject({
+      isActive: false,
+      version: spare.version,
+    });
+    expect(await prisma.splitRule.count({ where: { mode: 'REMAINDER', isActive: true } })).toBe(1);
+
+    dataOf(await as(superAdmin).delete(`/split-rules/${spare.id}`));
+    expect(await prisma.splitRule.count({ where: { id: spare.id } })).toBe(0);
+  });
+
+  it('answers 404 for a rule that does not exist', async () => {
+    errorOf(
+      await as(superAdmin).patch(`/split-rules/missing_${TAG}`, { name: 'Nobody here' }),
+      404,
+      'NOT_FOUND',
+    );
+  });
+});
