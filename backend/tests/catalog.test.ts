@@ -175,7 +175,8 @@ describe('GET /api/v1/navigation/:key', () => {
     expect(furnitures?.children[0]?.label).toBe('All Products');
 
     const sofas = furnitures?.children.find((item) => item.categorySlug === 'sofas');
-    expect(sofas?.url).toBe('/c/sofas');
+    // BC-4: categories live at the root, the same address the sitemap and the canonicals use.
+    expect(sofas?.url).toBe('/sofas');
     expect(sofas?.children).toHaveLength(21);
 
     // A service line sits beside "Furnitures", not inside it.
@@ -184,6 +185,32 @@ describe('GET /api/v1/navigation/:key', () => {
     expect(furnitures?.children.some((item) => item.categorySlug === 'contract-based-work')).toBe(
       false,
     );
+  });
+
+  it('links every category item where the sitemap lists that category (BC-4)', async () => {
+    const response = await request(app).get('/api/v1/navigation/MAIN');
+    const menu = navigationMenuDtoSchema.parse(response.body.data);
+
+    type Item = (typeof menu.items)[number];
+    const flat = (items: Item[]): Item[] => items.flatMap((item) => [item, ...flat(item.children)]);
+    const categoryItems = flat(menu.items).filter((item) => item.type === 'CATEGORY');
+
+    const sitemap = await request(app).get('/sitemap-categories.xml');
+    expect(sitemap.status).toBe(200);
+    const listed = new Set(
+      [...sitemap.text.matchAll(/<loc>([^<]+)<\/loc>/g)].map(
+        (match) => new URL(match[1]!).pathname,
+      ),
+    );
+
+    // Neither side may be trivially empty (PROJECT_CONTEXT §23).
+    expect(categoryItems.length).toBeGreaterThan(20);
+    expect(listed.size).toBeGreaterThan(20);
+
+    for (const item of categoryItems) {
+      expect(item.url, item.label).toBe(`/${item.categorySlug}`);
+      expect(listed.has(item.url!), item.label).toBe(true);
+    }
   });
 
   it('carries the three lead-capture items with their form keys', async () => {

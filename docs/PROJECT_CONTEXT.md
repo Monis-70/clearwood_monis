@@ -3041,3 +3041,24 @@ and store photos are a raw "Photo IDs" box. BC-3 makes these images readable, no
 - `withoutEnlargement` keeps `SQUARE` at `min(width, 800) x min(height, 800)`: a source under 800 px
   on one side yields a non-square rendition (1000 x 700 gives 800 x 700). Product gallery images
   cannot be that small (1024 minimum), so cards always get 800 x 800.
+
+## 52. Storefront URLs, SEO, caching and limits (Prompt 02B, production program Phase 2)
+
+The storefront's 02B asks (`frontend_clearwood/docs/prompts/02B-backend-urls-seo-limits.md`),
+delivered in Phase 2 of the program in `docs/AUDIT.md` (A-058, A-102, A-103, A-104). Each entry
+records WHY / ENDPOINTS / RESPONSE CHANGE / BACKWARD COMPATIBILITY / TESTS, and where the code
+differed from what 02B assumed.
+
+### BC-4 - one category URL scheme
+
+- **WHY**: `navigation.service` `resolveUrl()` emitted `/c/{slug}` for CATEGORY items, while the
+  sitemap, `seoService.metaFor` canonicals, the landing `canonicalPath` and the resolver use
+  `/{slug}`; the storefront answered every menu click with a 301.
+- **ENDPOINTS**: `GET /navigation/{key}` (every menu).
+- **RESPONSE CHANGE**: a CATEGORY item's `url` is `/{slug}`. COLLECTION (`/collections/{slug}`),
+  URL, PAGE and LEAD_FORM items are unchanged.
+- **BACKWARD COMPATIBILITY**: a value change, not a shape change. Neither client reads it: the
+  storefront builds category links from `categorySlug` (`src/lib/urls.ts`) and keeps its `/c/` 301
+  for old links; the admin has no `/c/` anywhere in `src` (checked with `git grep`).
+- **TESTS**: `catalog.test.ts` - the seeded MAIN menu's sofas item is `/sofas`, and every CATEGORY
+  item's URL is exactly the path of its entry in `/sitemap-categories.xml`.

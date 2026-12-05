@@ -16,11 +16,15 @@ import { categoryService } from './category.service';
 const NAV_CACHE_PREFIX = 'nav:';
 const TTL_SECONDS = 300;
 
-/** Destinations are derived, never stored twice — a renamed category slug cannot desync the menu. */
+/**
+ * Destinations are derived, never stored twice — a renamed category slug cannot desync the menu.
+ * A category lives at the root (`/{slug}`), the same address as its sitemap entry, its canonical
+ * and the resolver (BC-4); `/c/{slug}` cost every menu click a redirect.
+ */
 function resolveUrl(row: NavigationItemRow): string | null {
   switch (row.type as NavigationItemType) {
     case 'CATEGORY':
-      return row.category ? `/c/${row.category.slug}` : null;
+      return row.category ? `/${row.category.slug}` : null;
     case 'COLLECTION':
       return row.collection ? `/collections/${row.collection.slug}` : null;
     case 'LEAD_FORM':
