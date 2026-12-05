@@ -64,7 +64,7 @@ function toNode(row: Category, images: PublicImages): CategoryNode {
     isFeatured: row.isFeatured,
     shortDescription: row.shortDescription,
     iconMediaId: row.iconMediaId,
-    iconMedia: images.get(row.iconMediaId, PUBLIC_IMAGE_RENDITIONS.icon),
+    iconMedia: images.get(row.iconMediaId, PUBLIC_IMAGE_RENDITIONS.treeTile),
     productCountCache: row.productCountCache,
     children: [],
   };
@@ -112,7 +112,7 @@ export const categoryService = {
         ...(query.depth === undefined ? {} : { maxDepth: query.depth - 1 }),
       });
       const images = await publicImageService.load([
-        { ids: rows.map((row) => row.iconMediaId), labels: PUBLIC_IMAGE_RENDITIONS.icon },
+        { ids: rows.map((row) => row.iconMediaId), labels: PUBLIC_IMAGE_RENDITIONS.treeTile },
       ]);
       return nest(rows, images);
     });
@@ -157,7 +157,7 @@ export const categoryService = {
       ? await publicImageService.load([
           {
             ids: [category, ...children].map((row) => row.iconMediaId),
-            labels: PUBLIC_IMAGE_RENDITIONS.icon,
+            labels: PUBLIC_IMAGE_RENDITIONS.treeTile,
           },
           {
             ids: [category.bannerMediaId, category.mobileBannerMediaId],

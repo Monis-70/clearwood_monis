@@ -141,9 +141,14 @@ export const PUBLIC_IMAGE_RENDITIONS = {
   banner: ['DESKTOP', 'MOBILE', 'LARGE', 'XLARGE'],
   collectionBanner: ['DESKTOP', 'MOBILE', 'LARGE'],
   collectionImage: ['MEDIUM', 'LARGE'],
-  /** Category tiles on a landing page. */
-  categoryTile: ['SMALL', 'MEDIUM'],
-  /** Category tree and navigation icons. */
+  /** Category tiles on a landing page (BC-11: LARGE for a ~330 CSS px tile at 2x). */
+  categoryTile: ['SMALL', 'MEDIUM', 'LARGE'],
+  /**
+   * Category tree nodes (`CategoryNode`: the tree, a category detail and its children), which the
+   * storefront shows as 4:5 tiles (BC-11). Navigation icons keep `icon`.
+   */
+  treeTile: ['SMALL', 'MEDIUM', 'LARGE'],
+  /** Navigation icons. */
   icon: ['THUMB', 'SMALL'],
   swatch: ['THUMB'],
   storePhoto: ['MEDIUM', 'LARGE'],

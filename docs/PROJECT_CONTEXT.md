@@ -3108,3 +3108,42 @@ differed from what 02B assumed.
   with the same max-age, when signed in; home, a page and banners vary on the User-Agent only when
   the device was inferred; the announcement always does; catalog reads never do; a repeat with
   `If-None-Match` is 304 with the same ETag, `Cache-Control` and `Vary`, signed in or not.
+
+### BC-11 - category images big enough to be tiles
+
+- **WHY**: tree nodes carried `icon` (THUMB, SMALL: 320 px at most) and landing children
+  `categoryTile` (SMALL, MEDIUM: 640 px), but the storefront shows both as 4:5 tiles about 330 CSS
+  px wide, which need about 660 px at 2x; tree tiles were visibly soft.
+- **ENDPOINTS**: `GET /catalog/categories/tree`, `GET /catalog/categories/{slug}` (the detail and
+  its children), `GET /catalog/categories/{slug}/landing` (children). Navigation is untouched.
+- **RESPONSE CHANGE**: `PUBLIC_IMAGE_RENDITIONS.treeTile = ['SMALL', 'MEDIUM', 'LARGE']` (new, in
+  `shared/src/constants.ts`) for every `CategoryNode.iconMedia`; `categoryTile` gains `LARGE`.
+  Navigation icons keep `icon` (THUMB, SMALL). This supersedes the `CategoryNode` and landing
+  `children[]` rows of §51's table. No new statement: only the label filter of the existing batched
+  media read widened.
+- **BACKWARD COMPATIBILITY**: `iconMedia` keeps its shape; its `sources[]` lists SMALL, MEDIUM and
+  LARGE (each in every format the ladder produced) where it listed THUMB and SMALL. A client
+  choosing by width (srcset) is unaffected; one that looked for THUMB on a tree node must use
+  SMALL. `shared/src/constants.ts` changed: a re-pin for both clients.
+- **MEASURED** (`CLEARWOOD_MEDIA_MEASURE=1 npx vitest run tests/media-contract-measure.test.ts`,
+  every read cold; bytes raw / gzip; statements in brackets). `seed`: the seed as it is (no
+  category icons). `media`: 02A's scenario, a 400 x 400 icon (too small for MEDIUM or LARGE).
+  `tiles`: a 1200 x 1500 tile on every root, the landing's children and the MAIN top-level items.
+
+  | Path (cold)                 | Scenario | Before               | After                | Change         |
+  | --------------------------- | -------- | -------------------- | -------------------- | -------------- |
+  | `/catalog/categories/tree`  | seed     | 63,643 / 6,501 (1)   | 63,643 / 6,501 (1)   | 0 / 0          |
+  | `/catalog/categories/tree`  | media    | 102,826 / 7,349 (2)  | 90,949 / 7,177 (2)   | −11.6% / −2.3% |
+  | `/catalog/categories/tree`  | tiles    | 102,900 / 7,352 (2)  | 115,073 / 7,545 (2)  | +11.8% / +2.6% |
+  | landing (`sofas`)           | seed     | 55,912 / 8,125 (43)  | 55,912 / 8,125 (43)  | 0 / 0          |
+  | landing (`sofas`)           | tiles    | 105,235 / 9,525 (44) | 112,060 / 9,583 (44) | +6.5% / +0.6%  |
+  | `/catalog/categories/sofas` | tiles    | 51,947 / 5,421 (11)  | 59,185 / 5,505 (11)  | +13.9% / +1.5% |
+  | `/navigation/MAIN`          | tiles    | 62,071 / 6,538 (5)   | 62,071 / 6,539 (5)   | 0 / 0          |
+
+  No statement count moved on any of the fourteen paths in either scenario; the tree is still at 2
+  statements with icons set (its ceiling).
+
+- **TESTS**: `storefront-media-contract.test.ts` - a tree node, a category detail and its child
+  carry exactly SMALL, MEDIUM and LARGE; a landing child tile gains LARGE; a navigation icon keeps
+  THUMB and SMALL; the tree stays at two statements with icons set; the BC-3 surface table expects
+  `treeTile` on the tree and detail-child surfaces.

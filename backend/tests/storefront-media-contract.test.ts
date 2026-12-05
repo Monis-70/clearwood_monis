@@ -525,7 +525,7 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
       },
     });
 
-    const { banner, collectionBanner, collectionImage, categoryTile, icon, swatch } =
+    const { banner, collectionBanner, collectionImage, categoryTile, icon, swatch, treeTile } =
       PUBLIC_IMAGE_RENDITIONS;
     const category = (id: string, field: string) => (mediaId: string | null) =>
       prisma.category.update({ where: { id }, data: { [field]: mediaId } });
@@ -565,7 +565,8 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
       {
         name: 'category tree icon',
         path: '/catalog/categories/tree',
-        labels: icon,
+        // BC-11: tree nodes are shown as tiles, so they carry tile renditions.
+        labels: treeTile,
         set: category(landing.id, 'iconMediaId'),
         read: async () => {
           const node = findNode((await getData('/catalog/categories/tree')) as Json[], landing.id)!;
@@ -585,7 +586,7 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
       {
         name: 'category detail child icon',
         path: `/catalog/categories/${landing.slug}`,
-        labels: icon,
+        labels: treeTile,
         set: category(child.id, 'iconMediaId'),
         read: async () => {
           const data = await getData(`/catalog/categories/${landing.slug}`);
@@ -924,5 +925,97 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
     await catalogCacheService.invalidateAttributes('structure');
 
     expect((await surface.read()).image?.mediaId).toBe(other.id);
+  });
+});
+
+/* ---------------------------------------------- BC-11: category tiles are tile-sized */
+
+describe('BC-11 category images are big enough to be tiles', () => {
+  const labelsOf = (image: Json | null | undefined): string[] =>
+    [
+      ...new Set(((image?.sources ?? []) as { label: string }[]).map((source) => source.label)),
+    ].sort();
+
+  let root: { id: string; slug: string };
+  let child: { id: string };
+  let navItemId: string;
+
+  beforeAll(async () => {
+    // A real 4:5 tile, large enough for every rendition a tile may carry.
+    const tile = await uploadImage('bc11-tile', 1200, 1500, 170);
+    const roots = await prisma.category.findMany({
+      where: { depth: 0, isActive: true, deletedAt: null },
+      include: {
+        children: { where: { isActive: true, deletedAt: null }, orderBy: { slug: 'asc' } },
+      },
+      orderBy: { slug: 'asc' },
+    });
+    const landing = roots.find((row) => row.children.length > 0)!;
+    root = landing;
+    child = landing.children[0]!;
+
+    const main = await prisma.navigationMenu.findUniqueOrThrow({ where: { key: 'MAIN' } });
+    const navItem = await prisma.navigationItem.findFirstOrThrow({
+      where: { menuId: main.id, parentId: null, isActive: true, type: { not: 'CATEGORY' } },
+      orderBy: { position: 'asc' },
+    });
+    navItemId = navItem.id;
+
+    await prisma.category.updateMany({
+      where: { id: { in: [root.id, child.id] } },
+      data: { iconMediaId: tile.id },
+    });
+    await prisma.navigationItem.update({
+      where: { id: navItemId },
+      data: { iconMediaId: tile.id },
+    });
+    await dropCaches();
+  }, 120_000);
+
+  it('gives a tree node SMALL, MEDIUM and LARGE (treeTile)', async () => {
+    const tree = (await getData('/catalog/categories/tree')) as unknown as Json[];
+
+    expect(labelsOf(findNode(tree, root.id)?.iconMedia as Json)).toEqual([
+      'LARGE',
+      'MEDIUM',
+      'SMALL',
+    ]);
+    expect(labelsOf(findNode(tree, child.id)?.iconMedia as Json)).toEqual([
+      'LARGE',
+      'MEDIUM',
+      'SMALL',
+    ]);
+    expect([...PUBLIC_IMAGE_RENDITIONS.treeTile].sort()).toEqual(['LARGE', 'MEDIUM', 'SMALL']);
+  });
+
+  it('gives a category detail and its children the same tree tiles', async () => {
+    const detail = await getData(`/catalog/categories/${root.slug}`);
+    const entry = (detail.children as Json[]).find((row) => row.id === child.id);
+
+    expect(labelsOf(detail.iconMedia as Json)).toEqual(['LARGE', 'MEDIUM', 'SMALL']);
+    expect(labelsOf(entry?.iconMedia as Json)).toEqual(['LARGE', 'MEDIUM', 'SMALL']);
+  });
+
+  it('adds LARGE to a landing child tile (categoryTile)', async () => {
+    const landing = await getData(`/catalog/categories/${root.slug}/landing`);
+    const entry = (landing.children as Json[]).find((row) => row.id === child.id);
+
+    expect(labelsOf(entry?.iconMedia as Json)).toEqual(['LARGE', 'MEDIUM', 'SMALL']);
+  });
+
+  it('leaves navigation icons at THUMB and SMALL', async () => {
+    const menu = await getData('/navigation/MAIN');
+
+    expect(labelsOf(findNode(menu.items as Json[], navItemId)?.icon as Json)).toEqual([
+      'SMALL',
+      'THUMB',
+    ]);
+  });
+
+  it('keeps the tree at two statements with icons set: the media read is the same one', async () => {
+    await dropCaches();
+    const { count } = await countQueries(() => getData('/catalog/categories/tree'));
+
+    expect(count).toBe(2);
   });
 });

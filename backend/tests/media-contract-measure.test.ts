@@ -208,6 +208,33 @@ describe.skipIf(!enabled)('storefront media contract measurement', () => {
     await prisma.banner.updateMany({ data: { mobileMediaId: mobile } });
 
     await measureAll('media');
+    expect(report.length).toBe(Object.keys(paths).length * 2);
+  }, 300_000);
+
+  /*
+   * BC-11 (PROJECT_CONTEXT §52): category tiles with a real tile-sized image (4:5, 1200 x 1500),
+   * large enough for every rendition a tile may carry, on every root, the landing's children and
+   * the MAIN menu's top-level items. Only the payloads BC-11 touches.
+   */
+  it('measures category tiles with a full-size tile image', async () => {
+    const tile = await upload('measure-tile', 1200, 1500);
+    const landingSlug = paths.landing!.split('/').at(-2)!;
+    const landing = await prisma.category.findUniqueOrThrow({ where: { slug: landingSlug } });
+
+    await prisma.category.updateMany({ where: { depth: 0 }, data: { iconMediaId: tile } });
+    await prisma.category.updateMany({
+      where: { parentId: landing.id },
+      data: { iconMediaId: tile },
+    });
+    const main = await prisma.navigationMenu.findUniqueOrThrow({ where: { key: 'MAIN' } });
+    await prisma.navigationItem.updateMany({
+      where: { menuId: main.id, parentId: null },
+      data: { iconMediaId: tile },
+    });
+
+    for (const label of ['tree', 'landing', 'categoryDetail', 'navMain']) {
+      await measure('tiles', label, paths[label]!);
+    }
 
     if (OUT) writeFileSync(OUT, JSON.stringify(report, null, 2));
     console.log(
@@ -220,6 +247,6 @@ describe.skipIf(!enabled)('storefront media contract measurement', () => {
         )
         .join('\n'),
     );
-    expect(report.length).toBe(Object.keys(paths).length * 2);
+    expect(report.length).toBe(Object.keys(paths).length * 2 + 4);
   }, 300_000);
 });
