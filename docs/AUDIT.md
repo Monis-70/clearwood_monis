@@ -30,11 +30,11 @@ it. Findings that could not be proven are marked **SUSPECTED** and say what is u
 
 ### Severity
 
-|        | Meaning                                                                                                                                                                                                                                                                                                                                |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **P0** | A security vulnerability (account takeover, authorization bypass, exposure of customer data), data loss, or a **money error**: a wrong amount charged, refunded or discounted, money moved twice, money kept or lost without a record, or a unique made-to-order piece sold twice. All P0s are fixed in Phase 1, LATENT ones included. |
-| **P1** | A correctness or availability defect without a direct money or security effect (wrong or stuck state, a broken gate, an outage amplifier), or a security weakness that needs a precondition such as XSS elsewhere or a privileged attacker.                                                                                            |
-| **P2** | Performance, maintainability, missing documentation or observability, defence in depth.                                                                                                                                                                                                                                                |
+|        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **P0** | A security vulnerability (account takeover, authorization bypass, exposure of customer data), data loss, or a **money error**: a wrong amount charged, refunded or discounted, money moved twice, money kept or lost without a record, or a unique made-to-order piece sold twice. Every P0 is fixed before its switch can be turned on: the LIVE ones, A-016 and A-017 in Phase 1; the Razorpay ones (A-011 – A-015, A-018) first in Phase 3. |
+| **P1** | A correctness or availability defect without a direct money or security effect (wrong or stuck state, a broken gate, an outage amplifier), or a security weakness that needs a precondition such as XSS elsewhere or a privileged attacker.                                                                                                                                                                                                    |
+| **P2** | Performance, maintainability, missing documentation or observability, defence in depth.                                                                                                                                                                                                                                                                                                                                                        |
 
 | Reach      | Meaning                                                                                                                                                                                                                                                                                |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -74,20 +74,23 @@ it. Findings that could not be proven are marked **SUSPECTED** and say what is u
 | **Total**                                           | **18** | **41** | **100** | **159** |
 
 LIVE P0s (reachable today): A-001 to A-010. LATENT P0s (online payments, Route split): A-011 to A-018.
+Phase 1 closes the LIVE P0s plus A-016 and A-017. A-011 – A-015 and A-018 moved to the start of Phase 3
+(lead decision, 2026-12-05): they live in the Razorpay driver, webhook, reconciliation and Route split
+code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) until they are fixed.
 
 ### Phase plan
 
-| Phase                                                | Closes                                                                                                                   |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| 0 — Audit                                            | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                   |
-| 1 — P0 fixes                                         | A-001 – A-018                                                                                                            |
-| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests)                  |
-| 3 — Razorpay, production-complete behind the flag    | A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083 |
-| 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091                                                                                             |
-| 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150    |
-| 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135                                                                 |
-| 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144                                                          |
-| 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158                               |
+| Phase                                                | Closes                                                                                                                                                                                                                                      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0 — Audit                                            | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                                                                                                                                      |
+| 1 — P0 fixes                                         | A-001 – A-010, A-016, A-017                                                                                                                                                                                                                 |
+| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests)                                                                                                                                     |
+| 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083 |
+| 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091                                                                                                                                                                                                                |
+| 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150                                                                                                                       |
+| 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135                                                                                                                                                                                    |
+| 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144                                                                                                                                                                             |
+| 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158                                                                                                                                                  |
 
 ---
 
@@ -105,14 +108,14 @@ LIVE P0s (reachable today): A-001 to A-010. LATENT P0s (online payments, Route s
 | [A-008](#a-008) | P0  | LIVE   | A structural re-seed rewrites admin-owned money and logistics configuration                                                                      | 1     |
 | [A-009](#a-009) | P0  | LIVE   | Tax invoices and credit notes are downloadable without authentication from `/media`                                                              | 1     |
 | [A-010](#a-010) | P0  | LIVE   | Confirmation frees the reservation before it decrements stock (oversell window), and a failed decrement is swallowed                             | 1     |
-| [A-011](#a-011) | P0  | LATENT | The Razorpay driver re-sends refund, transfer and reversal POSTs after timeouts with a header Razorpay does not honour                           | 1     |
-| [A-012](#a-012) | P0  | LATENT | Webhook de-duplication ignores `x-razorpay-event-id`; distinct events in the same second are dropped as duplicates                               | 1     |
-| [A-013](#a-013) | P0  | LATENT | Refund webhooks are read against the payment entity; refund status regresses; a failed refund is never compensated                               | 1     |
-| [A-014](#a-014) | P0  | LATENT | A failed first payment attempt fails the order; the customer's successful retry is captured and dropped                                          | 1     |
-| [A-015](#a-015) | P0  | LATENT | Reconciliation expires orders that Razorpay reports as `paid`                                                                                    | 1     |
+| [A-011](#a-011) | P0  | LATENT | The Razorpay driver re-sends refund, transfer and reversal POSTs after timeouts with a header Razorpay does not honour                           | 3     |
+| [A-012](#a-012) | P0  | LATENT | Webhook de-duplication ignores `x-razorpay-event-id`; distinct events in the same second are dropped as duplicates                               | 3     |
+| [A-013](#a-013) | P0  | LATENT | Refund webhooks are read against the payment entity; refund status regresses; a failed refund is never compensated                               | 3     |
+| [A-014](#a-014) | P0  | LATENT | A failed first payment attempt fails the order; the customer's successful retry is captured and dropped                                          | 3     |
+| [A-015](#a-015) | P0  | LATENT | Reconciliation expires orders that Razorpay reports as `paid`                                                                                    | 3     |
 | [A-016](#a-016) | P0  | LATENT | Money captured for a closed or released order is kept with no refund; a late capture revives an order without its holds                          | 1     |
 | [A-017](#a-017) | P0  | LATENT | The same units can be refunded twice; completing a return twice restocks and refunds twice                                                       | 1     |
-| [A-018](#a-018) | P0  | LATENT | Route split: ambiguous transfers are recorded FAILED and never reconciled, retries can pay a partner twice, failed reversals block later refunds | 1     |
+| [A-018](#a-018) | P0  | LATENT | Route split: ambiguous transfers are recorded FAILED and never reconciled, retries can pay a partner twice, failed reversals block later refunds | 3     |
 | [A-019](#a-019) | P1  | LIVE   | Credential rate-limit keys reset per request (decoy field, whitespace, IPv6); change-password is unthrottled                                     | 2     |
 | [A-020](#a-020) | P1  | LIVE   | Progressive lockout is a permanent, session-killing denial-of-service lever                                                                      | 5     |
 | [A-021](#a-021) | P1  | LIVE   | Realm isolation is not enforced at the origin layer: the storefront origin gets credentialed CORS on `/api/v1/admin`                             | 5     |
@@ -407,7 +410,7 @@ P0 · stock, money · LIVE · CONFIRMED (interleaving not executed) · Phase 1
 ### A-011
 
 **The Razorpay driver re-sends refund, transfer and reversal POSTs after timeouts with a header Razorpay does not honour.**
-P0 · payments · LATENT (`RAZORPAY_ENABLED`) · CONFIRMED (code and Razorpay documentation) · Phase 1
+P0 · payments · LATENT (`RAZORPAY_ENABLED`) · CONFIRMED (code and Razorpay documentation) · Phase 3 (first; moved from Phase 1 on 2026-12-05)
 
 - **Evidence**
   - `backend/src/drivers/payment/razorpay.payment.driver.ts:161` — `if (method === 'POST') headers['X-Razorpay-Idempotency'] = idempotencyKey;`
@@ -421,7 +424,7 @@ P0 · payments · LATENT (`RAZORPAY_ENABLED`) · CONFIRMED (code and Razorpay do
 ### A-012
 
 **Webhook de-duplication ignores `x-razorpay-event-id`; distinct events in the same second are dropped as duplicates.**
-P0 · webhooks · LATENT · CONFIRMED (payload shape from Razorpay's documentation) · Phase 1
+P0 · webhooks · LATENT · CONFIRMED (payload shape from Razorpay's documentation) · Phase 3 (first; moved from Phase 1 on 2026-12-05)
 
 - **Evidence**
   - `backend/src/controllers/order.controller.ts:157` — the only header read is the signature; `x-razorpay-event-id` appears nowhere in `backend/src`.
@@ -435,7 +438,7 @@ P0 · webhooks · LATENT · CONFIRMED (payload shape from Razorpay's documentati
 ### A-013
 
 **Refund webhooks are read against the payment entity; refund status regresses; a failed refund is never compensated.**
-P0 · webhooks, refunds · LATENT · CONFIRMED · Phase 1
+P0 · webhooks, refunds · LATENT · CONFIRMED · Phase 3 (first; moved from Phase 1 on 2026-12-05)
 
 - **Evidence**
   - `backend/src/drivers/payment/razorpay.payment.driver.ts:515-517` — the first non-empty entity in the order payment, refund, transfer, settlement, order is taken; a `refund.*` event carries both `refund` and `payment`, so the payment wins (same order in replay, `webhook.service.ts:146`, and in the mock).
@@ -449,7 +452,7 @@ P0 · webhooks, refunds · LATENT · CONFIRMED · Phase 1
 ### A-014
 
 **A failed first payment attempt fails the order; the customer's successful retry is captured and dropped.**
-P0 · payments · LATENT · CONFIRMED · Phase 1
+P0 · payments · LATENT · CONFIRMED · Phase 3 (first; moved from Phase 1 on 2026-12-05)
 
 - **Evidence**
   - `backend/src/modules/orders/webhook.service.ts:338-346` — `payment.failed` marks the order's Payment row FAILED and calls `checkoutService.failOrder(order, 'PAYMENT_FAILED_WEBHOOK')`, which releases the holds.
@@ -463,7 +466,7 @@ P0 · payments · LATENT · CONFIRMED · Phase 1
 ### A-015
 
 **Reconciliation expires orders that Razorpay reports as `paid`.**
-P0 · reconciliation · LATENT · CONFIRMED · Phase 1
+P0 · reconciliation · LATENT · CONFIRMED · Phase 3 (first; moved from Phase 1 on 2026-12-05)
 
 - **Evidence**
   - `backend/src/modules/orders/reconciliation.service.ts:57-60` — a `paid` provider order is confirmed only if our row already knows the payment id: `if (providerOrder.status === 'paid') { … if (providerPaymentId) {`
@@ -503,7 +506,7 @@ P0 · refunds, returns · LATENT (refunds need an online payment; returns need A
 ### A-018
 
 **Route split: ambiguous transfers are recorded FAILED and never reconciled, retries can pay a partner twice, failed reversals block later refunds.**
-P0 · payments (Route split) · LATENT · CONFIRMED (that Razorpay rejects a duplicate transfer set is SUSPECTED) · Phase 1
+P0 · payments (Route split) · LATENT · CONFIRMED (that Razorpay rejects a duplicate transfer set is SUSPECTED) · Phase 3 (first; moved from Phase 1 on 2026-12-05)
 
 - **Evidence**
   - `backend/src/modules/payments/split/split.service.ts:229`, `:247-260` — read-then-call; any error, timeouts included, records every leg FAILED with `TRANSFER_REQUEST_FAILED` and no provider id.
