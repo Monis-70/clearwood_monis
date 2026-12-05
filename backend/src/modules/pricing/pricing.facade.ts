@@ -13,6 +13,7 @@ import { cache } from '../../container';
 import { AppError } from '../../utils/AppError';
 import { PRICING_CACHE_PREFIXES } from '../catalog-admin/catalogCache.service';
 
+import { type BuyerContact } from './buyer';
 import { discountService } from './discount.service';
 import { PricingInvariantError, pricingEngine } from './pricing.engine';
 import { pricingContextLoader, type LoadContextInput } from './pricingContext.loader';
@@ -35,6 +36,8 @@ export interface QuoteInput {
   channel?: PricingChannel;
   shippingMethod?: ShippingMethod;
   customerId?: string | null;
+  /** See LoadContextInput.buyerContact: a guest's checkout contact, set by checkout only. */
+  buyerContact?: BuyerContact | null;
   customerGroupId?: string | null;
   now?: Date;
   /** See LoadContextInput.reachableOnly: set by the public quote endpoints. */
@@ -52,6 +55,7 @@ function toLoadInput(input: QuoteInput, now: Date): LoadContextInput {
       qty: item.qty,
     })),
     customerId: input.customerId ?? null,
+    ...(input.buyerContact ? { buyerContact: input.buyerContact } : {}),
     customerGroupId: input.customerGroupId ?? null,
     couponCode: input.couponCode ?? null,
     pincode: input.pincode ?? null,
@@ -230,6 +234,7 @@ export const pricingFacade = {
     return discountService.validate({
       coupon,
       customerId: context.customerId,
+      contact: context.customerId ? null : (input.buyerContact ?? null),
       customerGroupId: context.customerGroup?.id ?? null,
       isFirstOrder: context.isFirstOrder,
       eligibleSubtotalPaise,

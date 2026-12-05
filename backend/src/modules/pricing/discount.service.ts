@@ -13,8 +13,10 @@ import type {
 
 import { prisma } from '../../config/prisma';
 import { notDeleted } from '../../repositories/helpers';
+import { buyerHistoryRepository } from '../../repositories/buyerHistory.repository';
 import { jsonColumn } from '../../utils/jsonColumn';
 
+import { buyerFor, perBuyerLimit, type BuyerContact } from './buyer';
 import { couponDiscountFor } from './pricing.engine';
 
 /**
@@ -49,6 +51,8 @@ export function toPricingCoupon(coupon: Coupon): PricingCoupon {
 export interface CouponCheckInput {
   coupon: Coupon;
   customerId: string | null;
+  /** A guest's checkout contact: how "once per customer" recognises them (A-005). */
+  contact?: BuyerContact | null;
   customerGroupId: string | null;
   isFirstOrder: boolean;
   /** Net of any automatic line discounts already applied. */
@@ -151,7 +155,10 @@ export const discountService = {
    */
   async rejectionNow(
     coupon: Coupon,
-    input: Pick<CouponCheckInput, 'customerId' | 'customerGroupId' | 'isFirstOrder' | 'now'>,
+    input: Pick<
+      CouponCheckInput,
+      'customerId' | 'contact' | 'customerGroupId' | 'isFirstOrder' | 'now'
+    >,
   ): Promise<CouponValidationResult | null> {
     const { now } = input;
 
@@ -184,15 +191,12 @@ export const discountService = {
       return reject('FIRST_ORDER_ONLY', 'This coupon is for first orders only', coupon);
     }
 
-    if (coupon.perCustomerLimit !== null && input.customerId) {
-      const used = await prisma.couponRedemption.count({
-        where: {
-          couponId: coupon.id,
-          customerId: input.customerId,
-          status: { in: ['RESERVED', 'CONFIRMED'] },
-        },
-      });
-      if (used >= coupon.perCustomerLimit) {
+    // A-005 — per buyer, signed in or as a guest by their checkout contact; `reserve` repeats this
+    // under the coupon's row lock, where the money is committed.
+    const limit = perBuyerLimit(coupon);
+    if (limit !== null) {
+      const buyer = await buyerFor(input.customerId, input.contact);
+      if (buyer && (await buyerHistoryRepository.countRedemptions(buyer, coupon.id)) >= limit) {
         return reject('CUSTOMER_LIMIT_REACHED', 'You have already used this coupon', coupon);
       }
     }

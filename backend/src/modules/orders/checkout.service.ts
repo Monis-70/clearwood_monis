@@ -22,6 +22,7 @@ import { cartService } from '../cart/cart.service';
 import { cartPricingService } from '../cart/cartPricing.service';
 import { cartValidationService } from '../cart/cartValidation.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
+import type { BuyerContact } from '../pricing/buyer';
 import { couponRedemptionService } from '../pricing/coupon.redemption.service';
 import { discountService } from '../pricing/discount.service';
 import { shippingService } from '../pricing/shipping.service';
@@ -86,6 +87,24 @@ interface ResolvedAddresses {
   billing: OrderAddressDto;
   shippingAddressId: string | null;
   billingAddressId: string | null;
+}
+
+/**
+ * A-005 — the contact a guest gave is how "first order" and "once per customer" recognise them; a
+ * signed-in customer is recognised by their account instead, so their contact is not passed.
+ */
+function buyerContactOf(
+  owner: CheckoutOwner,
+  contact: { email?: string | null; phone?: string | null } | null | undefined,
+): BuyerContact | null {
+  if (owner.customerId || !contact) return null;
+  const email = contact.email ?? null;
+  const phone = contact.phone ?? null;
+  return email || phone ? { email, phone } : null;
+}
+
+function sessionContactOf(owner: CheckoutOwner, session: NonNullable<SessionRow>) {
+  return buyerContactOf(owner, { email: session.contactEmail, phone: session.contactPhone });
 }
 
 /** The quote the shopper agreed to, reduced to one comparable string. */
@@ -153,9 +172,11 @@ export const checkoutService = {
       throw new AppError(422, 'CART_EMPTY', 'There is nothing in your cart to check out');
     }
 
+    const contact = buyerContactOf(owner, input.contact);
     const validation = await cartValidationService.validate(cart, {
       autoFix: false,
       customerId: owner.customerId,
+      contact,
     });
 
     if (!validation.isCheckoutReady) {
@@ -182,7 +203,7 @@ export const checkoutService = {
       cart = await cartService.reload(cart.id);
     }
 
-    const breakdown = await this.quote(cart, owner.customerId);
+    const breakdown = await this.quote(cart, owner.customerId, contact);
 
     const existing = await checkoutSessionRepository.findActiveForCart(cart.id);
     const payload = {
@@ -219,10 +240,15 @@ export const checkoutService = {
   async get(sessionId: string, owner: CheckoutOwner): Promise<CheckoutSessionDto> {
     const session = await this.owned(sessionId, owner);
     const cart = await cartService.reload(session.cartId);
+    const contact = sessionContactOf(owner, session);
 
     const [breakdown, validation] = await Promise.all([
-      this.quote(cart, owner.customerId),
-      cartValidationService.validate(cart, { autoFix: false, customerId: owner.customerId }),
+      this.quote(cart, owner.customerId, contact),
+      cartValidationService.validate(cart, {
+        autoFix: false,
+        customerId: owner.customerId,
+        contact,
+      }),
     ]);
 
     const addresses = this.addressesOf(session);
@@ -290,7 +316,11 @@ export const checkoutService = {
     }
 
     const reloaded = await cartService.reload(refreshed.cartId);
-    const breakdown = await this.quote(reloaded, owner.customerId);
+    const breakdown = await this.quote(
+      reloaded,
+      owner.customerId,
+      sessionContactOf(owner, refreshed),
+    );
 
     await checkoutSessionRepository.update(sessionId, {
       quoteHash: hashQuote(breakdown),
@@ -407,10 +437,12 @@ export const checkoutService = {
     meta: RequestMeta,
   ): Promise<PlaceOrderResultDto> {
     const cart = await cartService.reload(session.cartId);
+    const contact = sessionContactOf(owner, session);
 
     const validation = await cartValidationService.validate(cart, {
       autoFix: false,
       customerId: owner.customerId,
+      contact,
     });
     if (!validation.isCheckoutReady) {
       throw new AppError(422, 'CART_NOT_CHECKOUT_READY', 'Some items need attention', {
@@ -418,7 +450,7 @@ export const checkoutService = {
       });
     }
 
-    const breakdown = await this.quote(cart, owner.customerId);
+    const breakdown = await this.quote(cart, owner.customerId, contact);
 
     // L1/L2: what the shopper agreed to is compared with what the engine says NOW, and a difference
     // stops the order rather than quietly charging a different number.
@@ -821,8 +853,16 @@ export const checkoutService = {
 
   /* ------------------------------------------------------------ helpers */
 
-  async quote(cart: CartWithItems, customerId: string | null): Promise<PriceBreakdown> {
-    const { breakdown } = await cartPricingService.quote(cart, { customerId, persist: false });
+  async quote(
+    cart: CartWithItems,
+    customerId: string | null,
+    contact: BuyerContact | null = null,
+  ): Promise<PriceBreakdown> {
+    const { breakdown } = await cartPricingService.quote(cart, {
+      customerId,
+      persist: false,
+      ...(contact ? { contact } : {}),
+    });
     return breakdown;
   },
 
@@ -1278,6 +1318,7 @@ export const checkoutService = {
         await couponRedemptionService.reserve({
           couponId,
           customerId: owner.customerId,
+          contact: owner.customerId ? null : { email: order.guestEmail, phone: order.guestPhone },
           orderId: order.id,
           amountPaise: order.discountPaise,
         });

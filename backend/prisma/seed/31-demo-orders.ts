@@ -49,7 +49,8 @@ const SPECS: OrderSpec[] = [
     qty: 2,
     provider: 'RAZORPAY',
     outcome: 'PAID',
-    couponCode: 'WELCOME10',
+    // Aarav's second order, so not WELCOME10: that one is first-order-only (A-005). Same ₹2,000 off.
+    couponCode: 'FLAT2000',
   },
   { key: 'failed', slug: 'nilgiri-rocking-chair', qty: 1, provider: 'RAZORPAY', outcome: 'FAILED' },
   {

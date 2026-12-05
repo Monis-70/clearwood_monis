@@ -166,7 +166,11 @@ registry.registerPath({
     'anything is created, and a concurrent or repeated submit answers with the same order, its ' +
     'real provider and providerOrderId. 409 CHECKOUT_PLACEMENT_IN_PROGRESS means another submit ' +
     'is still placing it - read the session or the orders, do not place again. With an ' +
-    'Idempotency-Key, a twin replays the first answer or gets 409 IDEMPOTENCY_IN_PROGRESS.',
+    'Idempotency-Key, a twin replays the first answer or gets 409 IDEMPOTENCY_IN_PROGRESS. The ' +
+    'applied coupon is reserved under its row lock: 409 COUPON_EXHAUSTED when it is full, ' +
+    'COUPON_NOT_ACTIVE when it was switched off or left its window, and COUPON_NOT_ELIGIBLE ' +
+    '(details.rejectionCode CUSTOMER_LIMIT_REACHED or FIRST_ORDER_ONLY) when this buyer - the ' +
+    "account, or a guest's checkout contact - may not use it again.",
   request: {
     params: checkoutSessionParamSchema,
     body: { content: { 'application/json': { schema: placeOrderSchema } } },
@@ -175,7 +179,8 @@ registry.registerPath({
     201: jsonContent(successBodySchema(anyObject), 'Order created'),
     409: jsonContent(
       errorBodySchema,
-      'PRICE_CHANGED, CHECKOUT_PLACEMENT_IN_PROGRESS, IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_KEY_REUSED',
+      'PRICE_CHANGED, CHECKOUT_PLACEMENT_IN_PROGRESS, IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_KEY_REUSED, ' +
+        'COUPON_EXHAUSTED, COUPON_NOT_ACTIVE, COUPON_NOT_ELIGIBLE',
     ),
     ...commonErrorResponses,
     422: jsonContent(errorBodySchema, 'CART_NOT_CHECKOUT_READY, COD_LIMIT_EXCEEDED'),

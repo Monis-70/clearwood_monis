@@ -261,9 +261,23 @@ beforeAll(async () => {
       { customerId: customer.plain, groupId: groupPlain.id },
     ],
   });
-  const coupon = await prisma.coupon.findFirstOrThrow({ where: { deletedAt: null } });
-  await prisma.couponRedemption.create({
-    data: { couponId: coupon.id, customerId: customer.returning, status: 'CONFIRMED' },
+  // Returning means an order that really happened (A-005), not merely a coupon once used.
+  await prisma.order.create({
+    data: {
+      orderNumber: `CC-RETURNING-${tag}`,
+      customerId: customer.returning,
+      status: 'DELIVERED',
+      placeOfSupply: 'MH',
+      sellerStateCode: 'MH',
+      subtotalPaise: 0,
+      discountPaise: 0,
+      shippingPaise: 0,
+      taxPaise: 0,
+      grandTotalPaise: 0,
+      breakdownJson: '{}',
+      pricingEngineVersion: '2',
+      pricingContextHash: '0'.repeat(64),
+    },
   });
 
   const all = [...VIS.map((key) => vis[key].id), host.id, priced.id];

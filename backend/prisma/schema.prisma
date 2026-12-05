@@ -1775,6 +1775,9 @@ model Order {
   @@index([paymentStatus])
   @@index([orderNumber])
   @@index([status, expiresAt])
+  /// A-005: "first order" and "once per customer" find a guest's earlier orders by their contact.
+  @@index([guestEmail])
+  @@index([guestPhone])
 }
 
 model OrderItem {

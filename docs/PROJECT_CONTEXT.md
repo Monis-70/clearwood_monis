@@ -789,11 +789,13 @@ tax-exclusive addition and `taxFromInclusive` extraction.
 
 Two-phase, so a coupon can never be over-redeemed by concurrent checkouts:
 
-1. **RESERVE** — a compare-and-set on `Coupon.usedCount` (up to five attempts). Losing the race
-   returns `409 COUPON_CONFLICT`; hitting the limit returns `409 COUPON_EXHAUSTED`.
+1. **RESERVE** — one conditional increment of `Coupon.usedCount` whose WHERE clause carries the
+   limit, the active flag and the window, committed with the redemption row: `409 COUPON_EXHAUSTED`
+   when full, `409 COUPON_NOT_ACTIVE` when switched off or out of its window (A-004),
+   `409 COUPON_NOT_ELIGIBLE` when the buyer's terms refuse it (A-005, below).
 2. **CONFIRM** — idempotent, called after payment succeeds. Confirming a released reservation
    returns `409 REDEMPTION_RELEASED`.
-3. **RELEASE** — idempotent, called on failure or abandonment; decrements `usedCount` back.
+3. **RELEASE** — idempotent, called on failure or abandonment; decrements `usedCount` back, once.
 
 Prompt 9 drives this from the order flow. Validation failures before reservation are reported as
 one of the eleven `COUPON_REJECTION_CODES`, never as a thrown error.
@@ -807,6 +809,24 @@ meets a rule discount - the same definitions `validateCoupon` uses. The breakdow
 no `appliedCouponCode`, so checkout neither charges nor reserves it (it reserves the APPLIED code,
 not the one the cart holds), and `reserve` itself requires the coupon active and inside its window
 (`409 COUPON_NOT_ACTIVE` otherwise).
+
+**Coupon terms hold per buyer, where the money is committed (AUDIT A-005).** A buyer is a
+signed-in customer's account plus the email and phone they have proven, or a guest's checkout
+contact plus any account that has proven it (`repositories/buyerHistory.repository.ts`); an
+unproven identifier on an account never counts. "First order" means no earlier order of that buyer
+that really happened (any status but DRAFT, PAYMENT_FAILED, CANCELLED and EXPIRED), coupon or not.
+A guest nobody has identified yet (a cart before checkout) is priced as a first-time buyer;
+checkout passes the contact into every quote and validation, so from `/checkout/init` on a
+returning guest's quote drops a first-order or once-per-customer coupon and the session shows the
+`COUPON_INVALID` issue. `perCustomerLimit` counts the buyer's RESERVED and CONFIRMED redemptions,
+and a first-order coupon is once per buyer. `reserve` decides both again inside its transaction,
+after the increment has locked the coupon row (READ COMMITTED, so it sees what the previous lock
+holder committed): two placements by one buyer cannot both pass (`409 COUPON_NOT_ELIGIBLE` with
+`details.rejectionCode`). CONFIRM and RELEASE are conditional updates on `status = 'RESERVED'`,
+and RELEASE moves the counter in the same transaction only when its update matched, so parallel
+releases of one reservation return one slot and a confirm racing a release loses cleanly. A guest's
+contact is unverified (A-026), so for guests this stops casual reuse; the guarantee is for signed-in
+customers.
 
 ### Cache keys
 

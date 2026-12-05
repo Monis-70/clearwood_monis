@@ -393,6 +393,84 @@ describe('coupon redemption lifecycle', () => {
     });
   });
 
+  it('hands back exactly one slot when one reservation is released five times at once (A-005)', async () => {
+    // Four uses already spent, so a double release shows as a count instead of hitting zero.
+    const coupon = await throwawayCoupon({ usageLimit: 10, usedCount: 4 });
+    const reservation = await couponRedemptionService.reserve({
+      couponId: coupon.id,
+      amountPaise: 100_000,
+    });
+    expect((await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } })).usedCount).toBe(5);
+
+    // Abandon, `payment.failed` and the expiry sweep can all release the same order's coupon.
+    const result = await runConcurrently(5, () => couponRedemptionService.release(reservation.id));
+    expectNoInfrastructureFailures(result);
+    expect(result.ok).toBe(5);
+
+    const after = await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } });
+    expect(after.usedCount, 'a parallel release returned the slot more than once').toBe(4);
+    expect(
+      (await prisma.couponRedemption.findUniqueOrThrow({ where: { id: reservation.id } })).status,
+    ).toBe('RELEASED');
+  });
+
+  it('confirms or releases a reservation, never both, when the two race (A-005)', async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const coupon = await throwawayCoupon({ usedCount: 4 });
+      const reservation = await couponRedemptionService.reserve({
+        couponId: coupon.id,
+        amountPaise: 100_000,
+      });
+
+      const [confirmed] = await Promise.allSettled([
+        couponRedemptionService.confirm(reservation.id),
+        couponRedemptionService.release(reservation.id),
+      ]);
+
+      const row = await prisma.couponRedemption.findUniqueOrThrow({
+        where: { id: reservation.id },
+      });
+      const { usedCount } = await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } });
+
+      if (row.status === 'CONFIRMED') {
+        // A kept use keeps its slot.
+        expect(usedCount, `round ${round}: a confirmed use lost its slot`).toBe(5);
+        expect(confirmed.status).toBe('fulfilled');
+      } else {
+        expect(row.status).toBe('RELEASED');
+        expect(usedCount, `round ${round}`).toBe(4);
+        expect(confirmed, `round ${round}: the losing confirm reported success`).toMatchObject({
+          status: 'rejected',
+          reason: { code: 'REDEMPTION_RELEASED' },
+        });
+      }
+    }
+  });
+
+  it('lets one customer take a once-per-customer coupon once, however many placements race (A-005)', async () => {
+    const coupon = await throwawayCoupon({ perCustomerLimit: 1 });
+    const buyer = await prisma.customer.create({
+      data: { email: `a005.once.${Date.now()}@example.com`, name: 'Once Only', status: 'ACTIVE' },
+    });
+
+    const result = await runConcurrently(6, () =>
+      couponRedemptionService.reserve({
+        couponId: coupon.id,
+        customerId: buyer.id,
+        amountPaise: 100_000,
+      }),
+    );
+
+    expectNoInfrastructureFailures(result);
+    expect(result.ok).toBe(1);
+    expect(result.contended).toBe(0);
+    expect(result.reasons).toEqual(['AppError COUPON_NOT_ELIGIBLE']);
+
+    const after = await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } });
+    expect(after.usedCount, 'a refused placement kept its slot').toBe(1);
+    expect(await prisma.couponRedemption.count({ where: { couponId: coupon.id } })).toBe(1);
+  });
+
   it('12 parallel reservations against usageLimit 10 yield exactly 10 successes', async () => {
     const coupon = await throwawayCoupon({ usageLimit: 10 });
 

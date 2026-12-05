@@ -305,3 +305,40 @@ POST {{api}}/admin/orders/reconcile
 Content-Type: application/json
 
 { "olderThanMinutes": 0, "limit": 50 }
+
+### ------------------------------------- coupon terms follow the buyer (A-005)
+
+### 41. Whoever is buying here has ordered before (the guest contact at steps 7 and 34, or Aarav
+### after step 35), so a first-order coupon is not theirs any more. A cart cannot know who is
+### buying, so applying WELCOME10 to a new cart still answers `applied: true`.
+POST {{api}}/cart/items
+Content-Type: application/json
+
+{ "productId": "{{productId}}", "variantId": "{{variantId}}", "qty": 1 }
+
+### 42.
+POST {{api}}/cart/coupon
+Content-Type: application/json
+
+{ "code": "WELCOME10" }
+
+### 43. Checkout knows the buyer: the quote leaves WELCOME10 out (no `appliedCouponCode`) and
+### `issues` carries COUPON_INVALID with meta.rejectionCode FIRST_ORDER_ONLY; placing it places
+### the order without the coupon. Two placements racing for one buyer's once-per-customer coupon:
+### one reserves it, the other answers 409 COUPON_NOT_ELIGIBLE with details.rejectionCode.
+POST {{api}}/checkout/init
+Content-Type: application/json
+
+{
+  "contact": { "email": "guest@example.com", "phone": "919810000099" },
+  "shippingAddress": {
+    "fullName": "Guest Shopper",
+    "phone": "919810000099",
+    "line1": "9 Marine Drive",
+    "city": "Mumbai",
+    "state": "Maharashtra",
+    "stateCode": "MH",
+    "pincode": "400001"
+  },
+  "sameAsShipping": true
+}

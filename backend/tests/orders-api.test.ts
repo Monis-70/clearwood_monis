@@ -175,6 +175,7 @@ async function placeOrder(
     qty?: number;
     provider?: 'RAZORPAY' | 'COD';
     couponCode?: string;
+    contact?: { email: string; phone: string };
   } = {},
 ): Promise<PlacedOrder> {
   const shopper = new Shopper();
@@ -194,7 +195,7 @@ async function placeOrder(
   if (options.couponCode) await shopper.post('/cart/coupon', { code: options.couponCode });
 
   const init = await shopper.post('/checkout/init', {
-    contact: { email: 'guest.order@example.com', phone: '919810000099' },
+    contact: options.contact ?? { email: 'guest.order@example.com', phone: '919810000099' },
     shippingAddress: ADDRESS,
     sameAsShipping: true,
   });
@@ -221,6 +222,15 @@ async function placeOrder(
 async function payFor(order: PlacedOrder): Promise<request.Response> {
   const completed = mock.simulateCheckout(order.providerOrderId!);
   return order.shopper.post('/checkout/verify', completed);
+}
+
+let guestSequence = 0;
+
+/** A guest nobody has seen: "first order" and "once per customer" follow the contact (A-005). */
+function newGuest(): { email: string; phone: string } {
+  guestSequence += 1;
+  const digits = `${Date.now() % 100_000}${guestSequence}`.padStart(7, '0').slice(-7);
+  return { email: `guest.${Date.now()}.${guestSequence}@example.com`, phone: `91987${digits}` };
 }
 
 let superAdmin: Session;
@@ -518,8 +528,13 @@ describe('L5 — every hold has a release path', () => {
   it('confirms a coupon on capture and releases it on failure', async () => {
     const coupon = await prisma.coupon.findFirstOrThrow({ where: { code: 'WELCOME10' } });
 
+    // Two different first-time guests: WELCOME10 is first-order-only, per buyer (A-005).
     const paidBefore = coupon.usedCount;
-    const paid = await placeOrder({ slug: 'kabir-3-seater-fabric-sofa', couponCode: 'WELCOME10' });
+    const paid = await placeOrder({
+      slug: 'kabir-3-seater-fabric-sofa',
+      couponCode: 'WELCOME10',
+      contact: newGuest(),
+    });
 
     const reserved = await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } });
     expect(reserved.usedCount).toBe(paidBefore + 1);
@@ -539,6 +554,7 @@ describe('L5 — every hold has a release path', () => {
     const failed = await placeOrder({
       slug: 'kabir-3-seater-fabric-sofa',
       couponCode: 'WELCOME10',
+      contact: newGuest(),
     });
     const failedRow = await orderRepository.findById(failed.orderId);
     await checkoutService.failOrder(failedRow!, 'TEST_FAILURE');
@@ -1228,6 +1244,109 @@ describe('a coupon is priced only while it is eligible (A-004)', () => {
       ).rejects.toMatchObject({ code: 'COUPON_NOT_ACTIVE' });
       expect((await prisma.coupon.findUniqueOrThrow({ where: { id: row.id } })).usedCount).toBe(0);
     }
+  });
+});
+
+describe('coupon terms hold for the buyer, signed in or not (A-005)', () => {
+  async function lineOf(slug: string) {
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    return { productId: product.id, variantId: product.variants[0]!.id };
+  }
+
+  it('treats a customer who has ordered before as returning, coupon history or not', async () => {
+    const session = await customer(`a005.returning.${Date.now()}@example.com`);
+    const ask = () =>
+      as(session)
+        .post(`${API}/pricing/validate-coupon`)
+        .send({ items: [{ slug: 'mahseer-counter-stool', qty: 1 }], code: 'WELCOME10' });
+
+    // G1: the welcome coupon is genuinely open to this customer first.
+    const before = await ask();
+    expect(before.status, JSON.stringify(before.body)).toBe(200);
+    expect(before.body.data.valid).toBe(true);
+
+    // One delivered order, with no coupon anywhere in it.
+    const order = await placeOrder({
+      slug: 'mahseer-counter-stool',
+      provider: 'COD',
+      contact: newGuest(),
+    });
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { customerId: session.id, isGuest: false, status: 'DELIVERED' },
+    });
+    expect(await prisma.couponRedemption.count({ where: { customerId: session.id } })).toBe(0);
+
+    const after = await ask();
+    expect(after.body.data).toMatchObject({ valid: false, rejectionCode: 'FIRST_ORDER_ONLY' });
+  });
+
+  it('lets a guest use a once-per-customer coupon once per contact, and only on a first order', async () => {
+    const code = `A5ONCE${Date.now()}`;
+    await prisma.coupon.create({
+      data: {
+        code,
+        name: 'A-005 once per customer',
+        type: 'FIXED',
+        valuePaise: 50_000,
+        perCustomerLimit: 1,
+        isStackable: true,
+      },
+    });
+    const guest = newGuest();
+
+    const first = await placeOrder({
+      slug: 'mahseer-counter-stool',
+      provider: 'COD',
+      couponCode: code,
+      contact: guest,
+    });
+    expect((await orderRepository.findById(first.orderId))!.couponCode).toBe(code);
+
+    // The same phone behind another email is the same buyer.
+    const again = { email: `again.${guest.email}`, phone: guest.phone };
+    const refusals = [
+      [code, 'CUSTOMER_LIMIT_REACHED'],
+      ['WELCOME10', 'FIRST_ORDER_ONLY'],
+    ] as const;
+
+    for (const [coupon, rejectionCode] of refusals) {
+      const shopper = new Shopper();
+      await shopper.post('/cart/items', { ...(await lineOf('mahseer-counter-stool')), qty: 1 });
+
+      // A cart does not know who is buying yet, so it still takes the code.
+      const applied = await shopper.post('/cart/coupon', { code: coupon });
+      expect(applied.body.data.breakdown.appliedCouponCode, JSON.stringify(applied.body)).toBe(
+        coupon,
+      );
+
+      const init = await shopper.post('/checkout/init', {
+        contact: again,
+        shippingAddress: ADDRESS,
+        sameAsShipping: true,
+      });
+      expect(init.status, JSON.stringify(init.body)).toBe(201);
+      expect(init.body.data.breakdown.appliedCouponCode, coupon).toBeUndefined();
+      expect(init.body.data.issues).toContainEqual(
+        expect.objectContaining({
+          code: 'COUPON_INVALID',
+          meta: expect.objectContaining({ code: coupon, rejectionCode }),
+        }),
+      );
+
+      const placed = await shopper.post(`/checkout/${init.body.data.id}/place`, {
+        paymentProvider: 'COD',
+      });
+      expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+      expect((await orderRepository.findById(placed.body.data.orderId))!.couponCode).toBeNull();
+    }
+
+    const row = await prisma.coupon.findUniqueOrThrow({ where: { code } });
+    expect(row.usedCount).toBe(1);
+    expect(await prisma.couponRedemption.count({ where: { couponId: row.id } })).toBe(1);
   });
 });
 

@@ -5,6 +5,7 @@ import { logger } from '../../config/logger';
 import type { CartWithItems } from '../../repositories/cart.repository';
 import { cartRepository } from '../../repositories/cart.repository';
 import { pricingFacade, type QuoteInput } from '../pricing/pricing.facade';
+import type { BuyerContact } from '../pricing/buyer';
 
 /**
  * RULE 1 — the cart never stores authoritative money.
@@ -37,7 +38,11 @@ export const cartPricingService = {
 
   buildQuoteRequest(
     cart: CartWithItems,
-    options: { customerId?: string | null; includeCoupon?: boolean } = {},
+    options: {
+      customerId?: string | null;
+      includeCoupon?: boolean;
+      contact?: BuyerContact | null;
+    } = {},
   ): QuoteInput {
     const items = this.activeItems(cart);
 
@@ -54,6 +59,7 @@ export const cartPricingService = {
       ...(cart.pincode ? { pincode: cart.pincode } : {}),
       channel: 'WEB',
       customerId: options.customerId ?? cart.customerId,
+      ...(options.contact ? { buyerContact: options.contact } : {}),
     };
   },
 
@@ -65,7 +71,13 @@ export const cartPricingService = {
    */
   async quote(
     cart: CartWithItems,
-    options: { customerId?: string | null; includeCoupon?: boolean; persist?: boolean } = {},
+    options: {
+      customerId?: string | null;
+      includeCoupon?: boolean;
+      persist?: boolean;
+      /** A guest's checkout contact (A-005); only checkout knows it. */
+      contact?: BuyerContact | null;
+    } = {},
   ): Promise<QuoteOutcome> {
     const items = this.activeItems(cart);
 

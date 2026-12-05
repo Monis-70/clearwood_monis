@@ -255,6 +255,21 @@ file a dry run validated (registered in `caseSensitiveColumns.ts` like every oth
 validated again before it can be committed. Rollback: the previous build ignores the column;
 `ALTER TABLE ImportJob DROP COLUMN fileChecksum` undoes it.
 
+## 4g. `20261205090000_order_guest_contact_index` (production program Phase 1, AUDIT A-005)
+
+Additive only: `Order_guestEmail_idx` on `Order(guestEmail)` and `Order_guestPhone_idx` on
+`Order(guestPhone)`. No column or data changes. "First order" and "once per customer" recognise a
+guest by the contact given at checkout, so every guest checkout quote and every coupon reservation
+looks up earlier orders by `guestEmail` or `guestPhone` (OR'd with `customerId`, which already has
+an index); without these two indexes each of those lookups scans the Order table.
+
+- Online safety: MySQL 8 builds a secondary index in place (`ALGORITHM=INPLACE, LOCK=NONE`), so
+  orders keep being written during `prisma migrate deploy`; the build reads the table once.
+- After deploying, nothing has to be run by hand.
+- Rollback: the previous build does not use the indexes;
+  `` DROP INDEX Order_guestEmail_idx ON `Order` `` and
+  `` DROP INDEX Order_guestPhone_idx ON `Order` `` undo it.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

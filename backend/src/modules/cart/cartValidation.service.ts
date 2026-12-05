@@ -5,6 +5,7 @@ import { env } from '../../config/env';
 import type { CartWithItems } from '../../repositories/cart.repository';
 import { cartRepository } from '../../repositories/cart.repository';
 import { isReachable } from '../../repositories/storefront.repository';
+import type { BuyerContact } from '../pricing/buyer';
 import { pricingContextLoader } from '../pricing/pricingContext.loader';
 import { pricingFacade } from '../pricing/pricing.facade';
 import { shippingService } from '../pricing/shipping.service';
@@ -97,6 +98,8 @@ export const cartValidationService = {
     options: {
       autoFix?: boolean;
       customerId?: string | null;
+      /** A guest's checkout contact (A-005): the coupon check recognises a returning guest. */
+      contact?: BuyerContact | null;
       /** A caller that already reads this cart's facts or quote passes them instead of re-reading. */
       facts?: Promise<LineFacts[]>;
       quoted?: Promise<QuoteOutcome>;
@@ -230,6 +233,7 @@ export const cartValidationService = {
       const { breakdown } = await (options.quoted ??
         cartPricingService.quote(cart, {
           ...(options.customerId === undefined ? {} : { customerId: options.customerId }),
+          ...(options.contact ? { contact: options.contact } : {}),
           persist: false,
         }));
 
@@ -251,7 +255,10 @@ export const cartValidationService = {
       if (cart.couponCode) {
         const result = await pricingFacade.validateCoupon(
           cart.couponCode,
-          cartPricingService.buildQuoteRequest(cart, { includeCoupon: false }),
+          cartPricingService.buildQuoteRequest(cart, {
+            includeCoupon: false,
+            ...(options.contact ? { contact: options.contact } : {}),
+          }),
         );
 
         if (!result.valid) {

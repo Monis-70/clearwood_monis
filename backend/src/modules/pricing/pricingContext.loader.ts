@@ -20,6 +20,7 @@ import { jsonColumn } from '../../utils/jsonColumn';
 import { requestScope } from '../../utils/requestScope';
 import { PRICING_CACHE_PREFIXES } from '../catalog-admin/catalogCache.service';
 
+import { isFirstOrderFor, type BuyerContact } from './buyer';
 import { discountService } from './discount.service';
 import { shippingService } from './shipping.service';
 import { taxService } from './tax.service';
@@ -47,6 +48,11 @@ export interface LoadContextInput {
     qty: number;
   }[];
   customerId?: string | null;
+  /**
+   * A guest's checkout contact (A-005): "first order" and "once per customer" recognise a guest by
+   * it. Server-side only, never read from a request body; ignored for a signed-in customer.
+   */
+  buyerContact?: BuyerContact | null;
   /** The simulator can force a group; otherwise it is derived from the customer. */
   customerGroupId?: string | null;
   couponCode?: string | null;
@@ -254,9 +260,7 @@ export const pricingContextLoader = {
       requestScope.once(`pricing:group:${customerId}:`, () =>
         resolveCustomerGroup(customerId, null),
       ),
-      requestScope.once(`pricing:firstOrder:${customerId ?? ''}`, () =>
-        checkFirstOrder(customerId),
-      ),
+      isFirstOrderFor(customerId),
     ]);
     return { group, isFirstOrder };
   },
@@ -271,6 +275,7 @@ export const pricingContextLoader = {
 
     const channel = input.channel ?? 'WEB';
     const customerId = input.customerId ?? null;
+    const buyerContact = customerId ? null : (input.buyerContact ?? null);
 
     const [settings, customerGroup, defaultTaxClass] = await Promise.all([
       readSettings(),
@@ -502,9 +507,7 @@ export const pricingContextLoader = {
       requestScope.once('pricing:discountRules', () =>
         discountService.activeDiscountRules(input.now),
       ),
-      requestScope.once(`pricing:firstOrder:${customerId ?? ''}`, () =>
-        checkFirstOrder(customerId),
-      ),
+      isFirstOrderFor(customerId, buyerContact),
     ]);
 
     // A-004 — a coupon is priced only while it is usable NOW, not because a cart still holds it;
@@ -514,6 +517,7 @@ export const pricingContextLoader = {
       !(await discountService.rejectionNow(found, {
         now: input.now,
         customerId,
+        contact: buyerContact,
         customerGroupId: customerGroup?.id ?? null,
         isFirstOrder,
       }))
@@ -687,13 +691,4 @@ async function loadPriceListItems(input: {
     minQty: row.minQty,
     pricePaise: row.pricePaise,
   }));
-}
-
-/** Orders arrive in Prompt 9; until then every customer is on their first order. */
-async function checkFirstOrder(customerId: string | null): Promise<boolean> {
-  if (!customerId) return true;
-  const confirmed = await prisma.couponRedemption.count({
-    where: { customerId, status: 'CONFIRMED' },
-  });
-  return confirmed === 0;
 }
