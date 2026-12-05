@@ -280,6 +280,30 @@ schedule the one-shot command - it takes the same lease, so an overlap with a sl
 * * * * * cd /srv/clearwood/backend && npm run listing:reconcile >> /var/log/clearwood/reconcile.log 2>&1
 ```
 
+### Private documents: invoices and credit notes
+
+Issued tax invoices and credit notes carry customer names, addresses, phone numbers and GSTINs, so
+they are written to **private storage**, never to the folder `/media` serves (docs/AUDIT.md A-009):
+
+- local driver: `<LOCAL_UPLOAD_DIR>-private` (for `./storage/uploads`: `backend/storage/uploads-private`)
+- S3 driver: the same bucket under `<S3_UPLOAD_PREFIX>-private/` (`clearwood-private/`), always with
+  the `private` ACL. A CDN in front of the bucket must serve only the `S3_UPLOAD_PREFIX` path.
+
+They are downloadable only through `GET /api/v1/admin/documents/{documentNumber}/download` and the
+owner's `GET /api/v1/me/orders/{orderNumber}/invoice`. Never point nginx or a CDN at the private
+folder, and back it up with the database: these are statutory records.
+
+Once, after deploying the release that introduced it, move documents issued before it:
+
+```bash
+cd /srv/clearwood/backend
+npm run documents:privatise              # dry run: what would move, nothing changes
+npm run documents:privatise -- --apply   # copy, verify the SHA-256, delete the public copy
+```
+
+It exits 1 when something needs a person (a public copy that differs from the private one, a
+document on record that is in neither store); running it again is harmless.
+
 ---
 
 ## 7. Verify

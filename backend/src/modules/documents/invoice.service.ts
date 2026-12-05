@@ -1,7 +1,7 @@
 import type { DocumentType } from '@shared/enums';
 
 import { logger } from '../../config/logger';
-import { storage } from '../../container';
+import { privateStorage } from '../../container';
 import {
   documentRepository,
   documentSequenceRepository,
@@ -12,6 +12,7 @@ import { notificationService } from '../notifications/notification.service';
 import { financialYearKey } from '../orders/orderNumber.service';
 
 import { amountInWords } from './amountInWords';
+import { documentStorageKey, readDocumentBytes } from './documentStorage';
 import {
   checksumOf,
   renderInvoicePdf,
@@ -138,8 +139,9 @@ export const invoiceService = {
     const data = await this.buildInvoiceData(order, documentNumber, 'TAX_INVOICE');
     const rendered = await renderInvoicePdf(data);
 
-    const storageKey = `documents/${order.id}/${documentNumber.replace(/\//g, '-')}.pdf`;
-    await storage.put(storageKey, rendered.bytes, { contentType: 'application/pdf' });
+    // Private storage: an invoice carries the customer's address and GSTIN (A-009).
+    const storageKey = documentStorageKey(order.id, documentNumber);
+    await privateStorage.put(storageKey, rendered.bytes, { contentType: 'application/pdf' });
 
     const document = await documentRepository.create({
       orderId: order.id,
@@ -206,8 +208,8 @@ export const invoiceService = {
     );
     const rendered = await renderInvoicePdf(data);
 
-    const storageKey = `documents/${order.id}/${documentNumber.replace(/\//g, '-')}.pdf`;
-    await storage.put(storageKey, rendered.bytes, { contentType: 'application/pdf' });
+    const storageKey = documentStorageKey(order.id, documentNumber);
+    await privateStorage.put(storageKey, rendered.bytes, { contentType: 'application/pdf' });
 
     const document = await documentRepository.create({
       orderId: order.id,
@@ -390,7 +392,7 @@ export const invoiceService = {
     const document = await documentRepository.findByNumber(documentNumber);
     if (!document) throw AppError.notFound('Document not found');
 
-    const bytes = await storage.get(document.storageKey);
+    const bytes = await readDocumentBytes(document.storageKey);
 
     if (checksumOf(bytes) !== document.checksum) {
       logger.error(

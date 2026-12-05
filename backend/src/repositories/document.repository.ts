@@ -45,6 +45,15 @@ export const documentRepository = {
   create(data: Prisma.OrderDocumentUncheckedCreateInput, tx: Prisma.TransactionClient = prisma) {
     return tx.orderDocument.create({ data });
   },
+
+  /** Every stored document's key, for the one-off `documents:privatise` audit. */
+  async listStorageKeys(): Promise<string[]> {
+    const rows = await prisma.orderDocument.findMany({
+      select: { storageKey: true },
+      orderBy: { issuedAt: 'asc' },
+    });
+    return rows.map((row) => row.storageKey);
+  },
 };
 
 /* ------------------------------------------------------------- numbering */

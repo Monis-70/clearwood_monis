@@ -24,6 +24,8 @@ backend/prisma/test.db*
 # local uploads (StorageDriver=local)
 backend/storage/uploads/*
 !backend/storage/uploads/.gitkeep
+# private documents (invoices, credit notes) - customer data, never committed
+backend/storage/uploads-private/
 
 # logs
 *.log

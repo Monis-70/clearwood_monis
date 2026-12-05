@@ -84,6 +84,7 @@ describe('repository hygiene', () => {
       'node_modules/left-pad/index.js',
       'certs/server.key',
       'backend/storage/uploads/invoice.pdf',
+      'backend/storage/uploads-private/documents/order/INV-2026-27-000001.pdf',
     ];
 
     expect(countOffences(forbidden)).toBe(forbidden.length);

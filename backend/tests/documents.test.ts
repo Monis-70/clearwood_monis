@@ -1,12 +1,28 @@
+import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { S3Client } from '@aws-sdk/client-s3';
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
+import { env, type Env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
-import { payment as paymentDriver } from '../src/container';
+import { payment as paymentDriver, privateStorage, storage } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
+import {
+  createPrivateStorage,
+  LocalStorageDriver,
+  PrivateStorage,
+  privateLocalDir,
+  privateS3Prefix,
+  type PrivateStorageDriver,
+} from '../src/drivers/storage';
 import { passwordService } from '../src/modules/auth/password.service';
 import { amountInWords } from '../src/modules/documents/amountInWords';
+import { privatiseDocuments } from '../src/modules/documents/documentStorage';
 import { invoiceService } from '../src/modules/documents/invoice.service';
 import { renderInvoicePdf, type InvoiceDocumentData } from '../src/modules/documents/pdf.renderer';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
@@ -442,5 +458,281 @@ describe('the customer document surface', () => {
   it('refuses an anonymous invoice download', async () => {
     const response = await request(app).get(`${API}/me/orders/CW%2F2026-27%2F000001/invoice`);
     expect([401, 403]).toContain(response.status);
+  });
+});
+
+/* ------------------------------------------------------- A-009: never /media */
+
+describe('documents are never served from /media (AUDIT A-009)', () => {
+  const uploadRoot = path.resolve(env.LOCAL_UPLOAD_DIR);
+
+  async function issuedKey(): Promise<{ documentNumber: string; storageKey: string }> {
+    const { documentNumber } = await invoicedOrder();
+    const { storageKey } = await prisma.orderDocument.findUniqueOrThrow({
+      where: { documentNumber },
+    });
+    return { documentNumber, storageKey };
+  }
+
+  /** Every way a path can name `documents/...` to the static server on Linux or Windows. */
+  function spellingsOf(storageKey: string): string[] {
+    const [, orderId, file] = storageKey.split('/');
+    return [
+      `/media/${storageKey}`,
+      `/media/DOCUMENTS/${orderId}/${file}`,
+      `/media/%64ocuments/${orderId}/${file}`,
+      `/media/%5Cdocuments%5C${orderId}%5C${file}`,
+      `/media//documents/${orderId}/${file}`,
+      `/media/./documents/${orderId}/${file}`,
+      `/media/seed/%2e%2e/documents/${orderId}/${file}`,
+      `/media/documents./${orderId}/${file}`,
+      `/media/documents%20/${orderId}/${file}`,
+      `/media/documents::$DATA/${orderId}/${file}`,
+    ];
+  }
+
+  async function expectNeverServed(storageKey: string): Promise<void> {
+    for (const spelling of spellingsOf(storageKey)) {
+      const response = await request(app).get(spelling);
+
+      expect(response.status, spelling).toBe(404);
+      expect(String(response.headers['content-type'] ?? ''), spelling).not.toContain('pdf');
+    }
+  }
+
+  it('refuses an issued invoice at its storage path, however the path is spelt', async () => {
+    const { storageKey } = await issuedKey();
+
+    await expectNeverServed(storageKey);
+  });
+
+  it('writes documents to private storage, outside the folder /media serves', async () => {
+    const { storageKey } = await issuedKey();
+
+    expect(await privateStorage.exists(storageKey)).toBe(true);
+    expect(await storage.exists(storageKey)).toBe(false);
+    await expect(fs.access(path.join(privateLocalDir(uploadRoot), storageKey))).resolves.toBe(
+      undefined,
+    );
+
+    const stored = await privateStorage.put(`${storageKey}.copy`, Buffer.from('%PDF-'));
+    expect(stored).toEqual({ key: `${storageKey}.copy`, size: 5 });
+    await privateStorage.delete(`${storageKey}.copy`);
+  });
+
+  it('lets the customer who owns the order download it through the authenticated route', async () => {
+    const { order, documentNumber } = await invoicedOrder(1);
+    const owner = await prisma.customer.findUniqueOrThrow({
+      where: { email: 'aarav.mehta@example.com' },
+    });
+    await prisma.order.update({ where: { id: order.orderId }, data: { customerId: owner.id } });
+
+    const login = await request(app)
+      .post(`${API}/auth/login`)
+      .send({ identifier: 'aarav.mehta@example.com', password: 'CustomerDemo@2026' });
+    const cookie = cookiesOf(login)
+      .map((entry) => entry.split(';')[0])
+      .join('; ');
+
+    const mine = await request(app)
+      .get(`${API}/me/orders/${enc(order.orderNumber)}/invoice`)
+      .set('Cookie', cookie);
+    const issued = await get(superAdmin, `/documents/${enc(documentNumber)}/download`);
+
+    expect(mine.status).toBe(200);
+    expect(mine.headers['content-type']).toContain('application/pdf');
+    expect(Buffer.compare(mine.body as Buffer, issued.body as Buffer)).toBe(0);
+  });
+
+  it('never serves a copy an earlier release left in public storage, and still downloads it', async () => {
+    const { documentNumber, storageKey } = await issuedKey();
+    const bytes = await privateStorage.get(storageKey);
+
+    // The pre-A-009 layout: the only copy sits in the public upload root.
+    await storage.put(storageKey, bytes, { contentType: 'application/pdf' });
+    await privateStorage.delete(storageKey);
+
+    try {
+      await expectNeverServed(storageKey);
+
+      const signed = new URL(await storage.signedUrl(storageKey));
+      const viaSigned = await request(app).get(`${signed.pathname}${signed.search}`);
+      expect(viaSigned.status).toBe(404);
+      expect(viaSigned.body.success).toBe(false);
+
+      const malformed = await request(app).get('/media/%E0%A4%A/documents');
+      expect(malformed.status).toBe(404);
+
+      const download = await get(superAdmin, `/documents/${enc(documentNumber)}/download`);
+      expect(download.status).toBe(200);
+      expect(Buffer.compare(download.body as Buffer, bytes)).toBe(0);
+    } finally {
+      await storage.delete(storageKey);
+    }
+  });
+
+  it('refuses a link inside the upload root that resolves into private storage', async () => {
+    const { storageKey } = await issuedKey();
+    const [, orderId, file] = storageKey.split('/');
+    const alias = `alias-${randomUUID()}`;
+
+    // Without the guard, express.static follows the link and serves the private file.
+    await fs.symlink(
+      path.join(privateLocalDir(uploadRoot), 'documents'),
+      path.join(uploadRoot, alias),
+      'junction',
+    );
+
+    try {
+      const response = await request(app).get(`/media/${alias}/${orderId}/${file}`);
+      expect(response.status).toBe(404);
+
+      // Ordinary media still flows through the same mount.
+      const ordinary = `a009/${randomUUID()}.txt`;
+      await storage.put(ordinary, 'public bytes', { contentType: 'text/plain' });
+      const served = await request(app).get(`/media/${ordinary}`);
+      await storage.delete(ordinary);
+      expect(served.status).toBe(200);
+      expect(served.text).toBe('public bytes');
+    } finally {
+      await fs.unlink(path.join(uploadRoot, alias));
+    }
+  });
+
+  describe('npm run documents:privatise', () => {
+    let root: string;
+    let publicStore: LocalStorageDriver;
+    let privateStore: PrivateStorageDriver;
+
+    const legacy = 'documents/order-a/INV-2026-27-000001.pdf';
+    const twin = 'documents/order-a/CN-2026-27-000001.pdf';
+    const clash = 'documents/order-b/INV-2026-27-000002.pdf';
+    const lost = 'documents/order-c/INV-2026-27-000003.pdf';
+    const image = 'products/2026/01/teak-sideboard.jpg';
+
+    function local(uploadDir: string): LocalStorageDriver {
+      return new LocalStorageDriver({
+        uploadDir,
+        publicBaseUrl: 'http://localhost/media',
+        signedBaseUrl: 'http://localhost/media-signed',
+        signingSecret: 'privatise-test',
+        defaultSignedTtlSeconds: 60,
+      });
+    }
+
+    beforeEach(async () => {
+      root = path.join(os.tmpdir(), `cw-privatise-${randomUUID()}`);
+      publicStore = local(path.join(root, 'uploads'));
+      privateStore = new PrivateStorage(local(privateLocalDir(path.join(root, 'uploads'))));
+
+      await publicStore.put(legacy, Buffer.from('%PDF-legacy'));
+      await publicStore.put(twin, Buffer.from('%PDF-twin'));
+      await privateStore.put(twin, Buffer.from('%PDF-twin'));
+      await publicStore.put(clash, Buffer.from('%PDF-public'));
+      await privateStore.put(clash, Buffer.from('%PDF-private'));
+      await publicStore.put(image, Buffer.from('jpeg'));
+    });
+
+    afterEach(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    const recordedKeys = [legacy, twin, clash, lost];
+
+    it('reports without changing anything unless asked to apply', async () => {
+      const report = await privatiseDocuments({
+        publicStore,
+        privateStore,
+        recordedKeys,
+        apply: false,
+      });
+
+      expect(report).toEqual({
+        apply: false,
+        moved: [legacy],
+        duplicates: [twin],
+        conflicts: [clash],
+        missing: [lost],
+        truncated: false,
+      });
+      expect(await publicStore.exists(legacy)).toBe(true);
+      expect(await publicStore.exists(twin)).toBe(true);
+      expect(await privateStore.exists(legacy)).toBe(false);
+    });
+
+    it('moves every public copy, keeps conflicts for a person, and is a no-op the second time', async () => {
+      const options = { publicStore, privateStore, recordedKeys, apply: true };
+
+      const first = await privatiseDocuments(options);
+
+      expect(first).toMatchObject({ moved: [legacy], duplicates: [twin], conflicts: [clash] });
+      expect(first.missing).toEqual([lost]);
+      expect((await privateStore.get(legacy)).toString()).toBe('%PDF-legacy');
+      expect(await publicStore.exists(legacy)).toBe(false);
+      expect(await publicStore.exists(twin)).toBe(false);
+      expect((await publicStore.get(clash)).toString()).toBe('%PDF-public');
+      expect((await privateStore.get(clash)).toString()).toBe('%PDF-private');
+      expect(await publicStore.exists(image)).toBe(true);
+
+      const second = await privatiseDocuments(options);
+      expect(second).toMatchObject({ moved: [], duplicates: [], conflicts: [clash] });
+    });
+
+    it('keeps the public copy when the private one does not read back identical', async () => {
+      const corrupting: PrivateStorageDriver = {
+        name: privateStore.name,
+        put: (key, body, options) => privateStore.put(key, body, options),
+        get: async () => Buffer.from('%PDF-corrupted'),
+        exists: (key) => privateStore.exists(key),
+        stat: (key) => privateStore.stat(key),
+        delete: (key) => privateStore.delete(key),
+        list: (prefix) => privateStore.list(prefix),
+      };
+      await publicStore.delete(twin);
+      await publicStore.delete(clash);
+
+      await expect(
+        privatiseDocuments({ publicStore, privateStore: corrupting, recordedKeys, apply: true }),
+      ).rejects.toThrow(/does not match/);
+      expect((await publicStore.get(legacy)).toString()).toBe('%PDF-legacy');
+    });
+  });
+
+  it('keeps documents under a private prefix with a private ACL on S3, whatever S3_ACL says', async () => {
+    const sent: { name: string; input: Record<string, unknown> }[] = [];
+    const send = vi.spyOn(S3Client.prototype, 'send').mockImplementation((async (command: {
+      constructor: { name: string };
+      input: Record<string, unknown>;
+    }) => {
+      sent.push({ name: command.constructor.name, input: command.input });
+      return {};
+    }) as never);
+
+    try {
+      const store = createPrivateStorage({
+        ...env,
+        STORAGE_DRIVER: 's3',
+        S3_BUCKET: 'clearwood-test',
+        AWS_REGION: 'ap-south-1',
+        S3_UPLOAD_PREFIX: 'clearwood/',
+        S3_PUBLIC_BASE_URL: 'https://clearwood-test.s3.example.test',
+        S3_ACL: 'public-read',
+      } as Env);
+
+      const stored = await store.put('documents/order-a/INV-1.pdf', Buffer.from('%PDF-'), {
+        contentType: 'application/pdf',
+      });
+
+      expect(store.name).toBe('s3');
+      expect(stored).toEqual({ key: 'documents/order-a/INV-1.pdf', size: 5 });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        name: 'PutObjectCommand',
+        input: { Key: 'clearwood-private/documents/order-a/INV-1.pdf', ACL: 'private' },
+      });
+      expect(privateS3Prefix('')).toBe('private/');
+    } finally {
+      send.mockRestore();
+    }
   });
 });

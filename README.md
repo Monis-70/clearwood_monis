@@ -767,6 +767,23 @@ Contract and measurements in PROJECT_CONTEXT §51; requests in `docs/api/07-stor
 
 ---
 
+## Production program Phase 1 (P0 fixes, docs/AUDIT.md) — verification
+
+```powershell
+cd backend
+npx vitest run tests/documents.test.ts tests/repo-hygiene.test.ts
+npm run documents:privatise                 # dry run: lists invoices/credit notes still in public storage
+npm run documents:privatise -- --apply      # moves them (copy, verify SHA-256, delete the public copy)
+```
+
+| Do this                                                                                                 | You should see                                                                    |
+| ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Issue an invoice, then `GET /media/documents/{orderId}/{INV-…}.pdf` (any case, encoding or slash)       | `404` in the error envelope; the PDF sits in `<LOCAL_UPLOAD_DIR>-private` (A-009) |
+| `GET /api/v1/admin/documents/{documentNumber}/download` or `/api/v1/me/orders/{n}/invoice` as its owner | `200 application/pdf`, checksum-verified                                          |
+| `npm run documents:privatise -- --apply` twice                                                          | the first run moves every public copy; the second reports nothing to move         |
+
+---
+
 ## Repository layout
 
 ```

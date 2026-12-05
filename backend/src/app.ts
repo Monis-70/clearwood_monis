@@ -12,7 +12,7 @@ import swaggerUi from 'swagger-ui-express';
 import { env } from './config/env';
 import { logger } from './config/logger';
 import { buildOpenApiDocument } from './docs/openapi';
-import { normaliseStorageKey, verifyKeySignature } from './drivers/storage';
+import { normaliseStorageKey, privateLocalDir, verifyKeySignature } from './drivers/storage';
 import { registerCatalogSubscribers } from './events/subscribers';
 import {
   apiRateLimiter,
@@ -23,7 +23,7 @@ import {
   requestId,
   requestScopeContext,
 } from './middleware';
-import { asyncHandler } from './middleware';
+import { asyncHandler, refusePrivateMedia } from './middleware';
 import { seoRootController } from './controllers/content.controller';
 import { apiRouter, healthRouter, webhookRouter } from './routes';
 import { AppError } from './utils/AppError';
@@ -110,6 +110,12 @@ export function createApp(): Express {
   if (env.STORAGE_DRIVER === 'local') {
     const uploadDir = path.resolve(env.LOCAL_UPLOAD_DIR);
     fs.mkdirSync(uploadDir, { recursive: true });
+
+    // A-009 — invoices and credit notes are never served from here, however the path is spelt.
+    const roots = { publicRoot: uploadDir, privateRoot: privateLocalDir(uploadDir) };
+    app.use('/media', refusePrivateMedia(roots));
+    app.use('/media-signed', refusePrivateMedia(roots));
+
     app.use(
       '/media',
       express.static(uploadDir, { index: false, dotfiles: 'deny', maxAge: '7d', etag: true }),

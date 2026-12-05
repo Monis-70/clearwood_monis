@@ -34,6 +34,11 @@ const FORBIDDEN = [
     pattern: /backend\/storage\/uploads\/(?!\.gitkeep$).+/,
     why: 'a locally uploaded file',
   },
+  {
+    // The private store holds issued invoices and credit notes: customer data, never committed.
+    pattern: /backend\/storage\/uploads-private\//,
+    why: 'a private document (invoice or credit note)',
+  },
 ];
 
 function tracked(staged) {

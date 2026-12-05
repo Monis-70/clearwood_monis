@@ -5,7 +5,12 @@ import { createOtpSender, type OtpDriver } from './drivers/otp';
 import { createPayment, type PaymentDriver } from './drivers/payment';
 import { createSearch, type SearchDriver } from './drivers/search';
 import { createShipping, type ShippingProviderDriverContract } from './drivers/shipping';
-import { createStorage, type StorageDriver } from './drivers/storage';
+import {
+  createPrivateStorage,
+  createStorage,
+  type PrivateStorageDriver,
+  type StorageDriver,
+} from './drivers/storage';
 
 /**
  * Driver instances are created once, here, from `env`. Services depend on these interfaces —
@@ -14,6 +19,8 @@ import { createStorage, type StorageDriver } from './drivers/storage';
 
 export const cache: CacheDriver = createCache(env);
 export const storage: StorageDriver = createStorage(env);
+/** Invoices and credit notes: never public, read back only through authenticated routes. */
+export const privateStorage: PrivateStorageDriver = createPrivateStorage(env);
 export const mailer: MailDriver = createMailer(env);
 export const otpSender: OtpDriver = createOtpSender(env);
 export const search: SearchDriver = createSearch(env);

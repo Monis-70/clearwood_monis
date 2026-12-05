@@ -471,6 +471,14 @@ products/2026/01/clx8s2k10000-teak-sideboard-medium.webp  ← rendition
 - Private assets are served through `GET /media-signed/*?expires=&signature=`, an HMAC-SHA256
   (base64url, constant-time compare) stand-in for an S3 presigned GET so both drivers behave alike.
   `MEDIA_SIGNING_SECRET` must be changed in production; the app refuses to boot with the default.
+- **Issued documents are not media** (AUDIT A-009). Tax invoices and credit notes go to
+  `privateStorage` (`container.ts`): `<LOCAL_UPLOAD_DIR>-private` locally, `<S3_UPLOAD_PREFIX>-private/`
+  with a forced `private` ACL on S3. That driver has no `url()` or `signedUrl()`; the bytes leave
+  only through the authenticated document routes, which verify the checksum.
+  `middleware/privateMedia.ts` refuses the `documents/` family on `/media` and `/media-signed`
+  however the path is spelt (case, percent-encoding, backslashes, dot segments, Windows trailing
+  dots, links), with the same 404 as a missing file. `npm run documents:privatise` (dry run by
+  default, `-- --apply` to move) clears copies written before the change.
 
 ### Rendition presets
 
