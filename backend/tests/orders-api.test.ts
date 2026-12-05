@@ -11,6 +11,7 @@ import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderNumberService } from '../src/modules/orders/orderNumber.service';
 import { splitService } from '../src/modules/payments/split/split.service';
+import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
@@ -1112,6 +1113,122 @@ describe('one order per checkout session (A-003)', () => {
       spy.mockRestore();
     }
   }, 60_000);
+});
+
+/* ------------------------------------- A-004: a coupon is priced while it is eligible */
+
+describe('a coupon is priced only while it is eligible (A-004)', () => {
+  let sequence = 0;
+  const uniqueCode = (prefix: string) => `${prefix}${Date.now()}${(sequence += 1)}`;
+
+  async function line(slug: string) {
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    return { productId: product.id, variantId: product.variants[0]!.id };
+  }
+
+  const initFor = (shopper: Shopper) =>
+    shopper.post('/checkout/init', {
+      contact: { email: 'a004.buyer@example.com', phone: '919810000099' },
+      shippingAddress: ADDRESS,
+      sameAsShipping: true,
+    });
+
+  const couponComponents = (breakdown: { lines: { components: { kind: string }[] }[] }) =>
+    breakdown.lines.flatMap((entry) => entry.components).filter((c) => c.kind === 'COUPON');
+
+  it('drops a coupon whose minimum spend the cart no longer meets', async () => {
+    const code = uniqueCode('A4MIN');
+    await prisma.coupon.create({
+      data: {
+        code,
+        name: 'A-004 minimum spend',
+        type: 'FIXED',
+        valuePaise: 200_000,
+        minSubtotalPaise: 2_000_000,
+        isStackable: true,
+      },
+    });
+
+    const shopper = new Shopper();
+    const big = await line('kabir-3-seater-fabric-sofa');
+    const small = await line('mahseer-counter-stool');
+    await shopper.post('/cart/items', { ...big, qty: 1 });
+    await shopper.post('/cart/items', { ...small, qty: 1 });
+
+    const applied = await shopper.post('/cart/coupon', { code });
+    expect(applied.body.data.breakdown.appliedCouponCode, JSON.stringify(applied.body)).toBe(code);
+
+    // The line that made the cart qualify goes; the coupon stays attached to the cart.
+    const bigLine = (applied.body.data.lines as { id: string; productId: string }[]).find(
+      (entry) => entry.productId === big.productId,
+    )!;
+    const removed = await request(app)
+      .delete(`${API}/cart/items/${bigLine.id}`)
+      .set('Cookie', shopper.cookie);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect(removed.body.data.breakdown.subtotalPaise).toBeLessThan(2_000_000);
+
+    const init = await initFor(shopper);
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    expect(init.body.data.breakdown.appliedCouponCode).toBeUndefined();
+    expect(couponComponents(init.body.data.breakdown)).toEqual([]);
+  });
+
+  it('stops discounting a cart once the coupon is switched off', async () => {
+    const code = uniqueCode('A4OFF');
+    await prisma.coupon.create({
+      data: {
+        code,
+        name: 'A-004 switched off',
+        type: 'PERCENT',
+        valueBp: 1_000,
+        isStackable: true,
+      },
+    });
+
+    const shopper = new Shopper();
+    await shopper.post('/cart/items', { ...(await line('mahseer-counter-stool')), qty: 1 });
+    const applied = await shopper.post('/cart/coupon', { code });
+    expect(applied.body.data.breakdown.appliedCouponCode).toBe(code);
+
+    await prisma.coupon.update({ where: { code }, data: { isActive: false } });
+
+    const init = await initFor(shopper);
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    expect(init.body.data.breakdown.appliedCouponCode).toBeUndefined();
+    expect(couponComponents(init.body.data.breakdown)).toEqual([]);
+  });
+
+  it('takes no slot on a coupon switched off or expired since it was applied', async () => {
+    const off = await prisma.coupon.create({
+      data: {
+        code: uniqueCode('A4RSV'),
+        name: 'off',
+        type: 'PERCENT',
+        valueBp: 500,
+        isActive: false,
+      },
+    });
+    const expired = await prisma.coupon.create({
+      data: {
+        code: uniqueCode('A4EXP'),
+        name: 'expired',
+        type: 'PERCENT',
+        valueBp: 500,
+        endsAt: new Date(Date.now() - 60_000),
+      },
+    });
+
+    for (const row of [off, expired]) {
+      await expect(
+        couponRedemptionService.reserve({ couponId: row.id, amountPaise: 100 }),
+      ).rejects.toMatchObject({ code: 'COUPON_NOT_ACTIVE' });
+      expect((await prisma.coupon.findUniqueOrThrow({ where: { id: row.id } })).usedCount).toBe(0);
+    }
+  });
 });
 
 /* ------------------------------------------------------------- signatures */

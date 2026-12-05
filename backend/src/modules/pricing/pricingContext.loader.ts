@@ -488,7 +488,7 @@ export const pricingContextLoader = {
         )
       : [];
 
-    const coupon = input.couponCode
+    const found = input.couponCode
       ? await discountService.findCouponByCode(input.couponCode)
       : null;
 
@@ -506,6 +506,19 @@ export const pricingContextLoader = {
         checkFirstOrder(customerId),
       ),
     ]);
+
+    // A-004 — a coupon is priced only while it is usable NOW, not because a cart still holds it;
+    // the cart-dependent conditions (minimum spend, stacking) are the engine's, at the coupon step.
+    const coupon =
+      found &&
+      !(await discountService.rejectionNow(found, {
+        now: input.now,
+        customerId,
+        customerGroupId: customerGroup?.id ?? null,
+        isFirstOrder,
+      }))
+        ? found
+        : null;
 
     return {
       settings,

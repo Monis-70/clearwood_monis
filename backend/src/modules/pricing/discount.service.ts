@@ -144,11 +144,16 @@ export const discountService = {
   },
 
   /**
-   * The full eligibility check. Order matters: existence, then window, then limits, then cart
-   * conditions — so the customer gets the most actionable reason first.
+   * The checks that do not depend on what is in the cart: active, window, usage, customer group,
+   * first order and per-customer use. The quote carries a coupon only while these pass at its
+   * `now` (AUDIT A-004): a coupon deactivated, expired or used up after a shopper applied it stops
+   * discounting the carts that still hold it. `null` means none of them refuses.
    */
-  async validate(input: CouponCheckInput): Promise<CouponValidationResult> {
-    const { coupon, now } = input;
+  async rejectionNow(
+    coupon: Coupon,
+    input: Pick<CouponCheckInput, 'customerId' | 'customerGroupId' | 'isFirstOrder' | 'now'>,
+  ): Promise<CouponValidationResult | null> {
+    const { now } = input;
 
     if (!coupon.isActive || coupon.deletedAt) {
       return reject('INACTIVE', 'This coupon is no longer active', coupon);
@@ -191,6 +196,19 @@ export const discountService = {
         return reject('CUSTOMER_LIMIT_REACHED', 'You have already used this coupon', coupon);
       }
     }
+
+    return null;
+  },
+
+  /**
+   * The full eligibility check. Order matters: existence, then window, then limits, then cart
+   * conditions — so the customer gets the most actionable reason first.
+   */
+  async validate(input: CouponCheckInput): Promise<CouponValidationResult> {
+    const { coupon } = input;
+
+    const refused = await this.rejectionNow(coupon, input);
+    if (refused) return refused;
 
     if (!input.hasEligibleItems) {
       return reject(

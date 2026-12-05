@@ -68,6 +68,8 @@ Content-Type: application/json
 { "pincode": "400001" }
 
 ### 8. Apply the seeded welcome coupon.
+### A-004 — applying is not a licence: every later quote re-judges the code (active, window, usage,
+### minimum spend, stacking). Remove lines below its minimum and the breakdown simply drops it.
 POST {{api}}/cart/coupon
 Content-Type: application/json
 

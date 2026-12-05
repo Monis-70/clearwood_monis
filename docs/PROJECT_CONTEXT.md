@@ -798,6 +798,16 @@ Two-phase, so a coupon can never be over-redeemed by concurrent checkouts:
 Prompt 9 drives this from the order flow. Validation failures before reservation are reported as
 one of the eleven `COUPON_REJECTION_CODES`, never as a thrown error.
 
+**A coupon is priced only while it is eligible (AUDIT A-004).** Applying a code is not a licence:
+every quote re-judges it. The loader carries the cart's coupon only when
+`discountService.rejectionNow` (active, window, usage, customer group, first order, per-customer)
+passes at the quote's `now`; the engine's coupon step then refuses it when the cart's pre-coupon net
+subtotal is below `minSubtotalPaise`, nothing in the cart is eligible, or a non-stackable coupon
+meets a rule discount - the same definitions `validateCoupon` uses. The breakdown then simply has
+no `appliedCouponCode`, so checkout neither charges nor reserves it (it reserves the APPLIED code,
+not the one the cart holds), and `reserve` itself requires the coupon active and inside its window
+(`409 COUPON_NOT_ACTIVE` otherwise).
+
 ### Cache keys
 
 Pricing reuses the Prompt 5 cache service rather than introducing a second one:

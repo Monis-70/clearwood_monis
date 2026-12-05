@@ -42,24 +42,44 @@ export const couponRedemptionService = {
    * decrement in a catch block, which leaked a slot permanently if the process died between them.
    */
   async reserve(input: ReserveInput): Promise<CouponRedemption> {
+    const now = new Date();
+
     return prisma.$transaction(async (tx) => {
+      // A-004 — active and inside its window at the moment money is committed, not merely when
+      // the code was applied: a coupon switched off or expired since then takes no slot.
       const { count } = await tx.coupon.updateMany({
         where: {
           id: input.couponId,
           deletedAt: null,
-          OR: [{ usageLimit: null }, { usedCount: { lt: prisma.coupon.fields.usageLimit } }],
+          isActive: true,
+          AND: [
+            { OR: [{ startsAt: null }, { startsAt: { lte: now } }] },
+            { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
+            { OR: [{ usageLimit: null }, { usedCount: { lt: prisma.coupon.fields.usageLimit } }] },
+          ],
         },
         data: { usedCount: { increment: 1 } },
       });
 
       if (count === 0) {
-        // Only now is a read worth paying for: it separates "no such coupon" from "full".
+        // Only now is a read worth paying for: it separates "no such coupon", "not usable" and
+        // "full".
         const coupon = await tx.coupon.findFirst({
           where: { id: input.couponId, deletedAt: null },
-          select: { id: true, usageLimit: true },
+          select: { id: true, usageLimit: true, isActive: true, startsAt: true, endsAt: true },
         });
 
         if (!coupon) throw AppError.notFound('Coupon not found', { couponId: input.couponId });
+
+        const usable =
+          coupon.isActive &&
+          (!coupon.startsAt || coupon.startsAt <= now) &&
+          (!coupon.endsAt || coupon.endsAt >= now);
+        if (!usable) {
+          throw new AppError(409, 'COUPON_NOT_ACTIVE', 'This coupon can no longer be used', {
+            couponId: coupon.id,
+          });
+        }
 
         throw new AppError(409, 'COUPON_EXHAUSTED', 'This coupon has been fully claimed', {
           couponId: coupon.id,

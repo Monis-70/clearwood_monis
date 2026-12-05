@@ -1067,7 +1067,11 @@ export const checkoutService = {
 
     const [snapshots, coupon, serviceability] = await Promise.all([
       orderRepository.productSnapshotFacts(items.map((item) => item.productId)),
-      cart.couponCode ? discountService.findCouponByCode(cart.couponCode) : Promise.resolve(null),
+      // The coupon the breakdown APPLIED, not the one the cart holds: an ineligible code must not
+      // take a slot it was never priced with (A-004).
+      breakdown.appliedCouponCode
+        ? discountService.findCouponByCode(breakdown.appliedCouponCode)
+        : Promise.resolve(null),
       shippingService.serviceability(addresses.shipping.pincode),
     ]);
 

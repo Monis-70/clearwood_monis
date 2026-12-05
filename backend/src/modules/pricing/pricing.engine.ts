@@ -565,7 +565,36 @@ export function calculate(
       0,
     );
 
-    if (coupon.type === 'FREE_SHIPPING') {
+    // A-004 — the cart-dependent conditions, judged on THIS cart at THIS step exactly as
+    // `validateCoupon` judges them: a coupon applied to a bigger cart does not survive the lines
+    // that made it qualify being removed.
+    const preCouponSubtotal = drafts.reduce(
+      (total, draft) => total + draft.subtotalPaise - draft.discountPaise,
+      0,
+    );
+    const refusal =
+      eligible.length === 0
+        ? 'no eligible items in the cart'
+        : coupon.minSubtotalPaise !== null && preCouponSubtotal < coupon.minSubtotalPaise
+          ? 'the cart is below the minimum spend'
+          : !coupon.isStackable &&
+              drafts.some((draft) =>
+                draft.components.some((component) => component.kind === 'DISCOUNT'),
+              )
+            ? 'it does not combine with the discount already applied'
+            : null;
+
+    if (refusal) {
+      if (options.collectTrace) {
+        trace.push({
+          step: 'coupon',
+          ruleId: coupon.id,
+          ruleName: `Coupon ${coupon.code}`,
+          matched: false,
+          reason: refusal,
+        });
+      }
+    } else if (coupon.type === 'FREE_SHIPPING') {
       couponGrantsFreeShipping = true;
       appliedCouponCode = coupon.code;
       appliedRuleIds.push(coupon.id);
