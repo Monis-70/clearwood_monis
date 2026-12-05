@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
@@ -11,8 +11,9 @@ import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderNumberService } from '../src/modules/orders/orderNumber.service';
 import { splitService } from '../src/modules/payments/split/split.service';
-import { orderRepository } from '../src/repositories/order.repository';
+import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
 
+import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -970,6 +971,147 @@ describe('cash on delivery', () => {
     expect(placed.status).toBe(422);
     expect(placed.body.error.code).toBe('COD_LIMIT_EXCEEDED');
   });
+});
+
+/* ------------------------------------------- A-003: one order per session */
+
+describe('one order per checkout session (A-003)', () => {
+  const SLUG = 'mahseer-counter-stool';
+
+  async function readySession(): Promise<{
+    shopper: Shopper;
+    sessionId: string;
+    cartId: string;
+    variantId: string;
+  }> {
+    const shopper = new Shopper();
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug: SLUG },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    const variantId = product.variants[0]!.id;
+
+    await shopper.post('/cart/items', { productId: product.id, variantId, qty: 1 });
+    const init = await shopper.post('/checkout/init', {
+      contact: { email: 'guest.order@example.com', phone: '919810000099' },
+      shippingAddress: ADDRESS,
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+
+    return { shopper, sessionId: init.body.data.id, cartId: init.body.data.cartId, variantId };
+  }
+
+  function placeCod(shopper: Shopper, sessionId: string, key?: string): Promise<request.Response> {
+    const req = request(app)
+      .post(`${API}/checkout/${sessionId}/place`)
+      .set('Cookie', shopper.cookie);
+    return (key ? req.set('Idempotency-Key', key) : req)
+      .send({ paymentProvider: 'COD' })
+      .then((response) => response);
+  }
+
+  const stockOf = (variantId: string) =>
+    prisma.productVariant.findUniqueOrThrow({
+      where: { id: variantId },
+      select: { stockQty: true, reservedQty: true },
+    });
+
+  it('creates one order when the same session is placed eight times at once', async () => {
+    const { shopper, sessionId, cartId, variantId } = await readySession();
+    const before = await stockOf(variantId);
+
+    const result = await runConcurrently(8, () => placeCod(shopper, sessionId));
+    expectNoInfrastructureFailures(result);
+
+    // Every caller gets the first order back, described as what it is: COD, nothing to pay online.
+    expect(result.values.map((response) => response.status)).toEqual(Array(8).fill(201));
+    expect(new Set(result.values.map((response) => response.body.data.orderNumber)).size).toBe(1);
+    for (const response of result.values) {
+      expect(response.body.data).toMatchObject({
+        provider: 'COD',
+        providerOrderId: null,
+        requiresPayment: false,
+        status: 'CONFIRMED',
+      });
+    }
+
+    expect(await prisma.order.count({ where: { cartId } })).toBe(1);
+    expect(await stockOf(variantId)).toEqual({
+      stockQty: before.stockQty - 1,
+      reservedQty: before.reservedQty,
+    });
+  }, 60_000);
+
+  it('creates one order when eight submits share one Idempotency-Key, and replays it', async () => {
+    const { shopper, sessionId, cartId } = await readySession();
+
+    const result = await runConcurrently(8, () =>
+      placeCod(shopper, sessionId, `place-${sessionId}`),
+    );
+    expectNoInfrastructureFailures(result);
+
+    expect(result.values.map((response) => response.status)).toEqual(Array(8).fill(201));
+    expect(new Set(result.values.map((response) => response.body.data.orderNumber)).size).toBe(1);
+    // The handler ran once; the other seven were answered by the ledger, not by a second run.
+    expect(
+      result.values.filter((response) => response.headers['idempotent-replay'] === 'true'),
+    ).toHaveLength(7);
+    expect(await prisma.order.count({ where: { cartId } })).toBe(1);
+  }, 60_000);
+
+  it('keeps the first linked order when a placement outlives its claim', async () => {
+    const { shopper, sessionId, cartId, variantId } = await readySession();
+    const before = await stockOf(variantId);
+
+    // The first placement stalls after creating its order and holds, before linking it.
+    let reachedLink!: () => void;
+    const atLink = new Promise<void>((resolve) => (reachedLink = resolve));
+    let resume!: () => void;
+    const stalled = new Promise<void>((resolve) => (resume = resolve));
+    const link = checkoutSessionRepository.linkOrder.bind(checkoutSessionRepository);
+    const spy = vi
+      .spyOn(checkoutSessionRepository, 'linkOrder')
+      .mockImplementationOnce(async (id, orderId) => {
+        reachedLink();
+        await stalled;
+        return link(id, orderId);
+      });
+
+    try {
+      const first = placeCod(shopper, sessionId);
+      await atLink;
+
+      // ...long enough for its claim to lapse, so a retry may take over.
+      await prisma.checkoutSession.update({
+        where: { id: sessionId },
+        data: { updatedAt: new Date(Date.now() - 10 * 60_000) },
+      });
+      const second = await placeCod(shopper, sessionId);
+      resume();
+      const late = await first;
+
+      expect(second.status, JSON.stringify(second.body)).toBe(201);
+      expect(late.status).toBe(409);
+      expect(late.body.error.code).toBe('CHECKOUT_PLACEMENT_IN_PROGRESS');
+
+      const orders = await prisma.order.findMany({
+        where: { cartId },
+        select: { id: true, status: true },
+      });
+      expect(orders.map((order) => order.status).sort()).toEqual(['CANCELLED', 'CONFIRMED']);
+      const session = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: sessionId } });
+      expect(session.orderId).toBe(second.body.data.orderId);
+
+      // The duplicate gave back its hold; only the order that stands moved stock.
+      expect(await stockOf(variantId)).toEqual({
+        stockQty: before.stockQty - 1,
+        reservedQty: before.reservedQty,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60_000);
 });
 
 /* ------------------------------------------------------------- signatures */

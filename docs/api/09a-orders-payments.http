@@ -84,6 +84,15 @@ Idempotency-Key: demo-place-0001
 
 { "paymentProvider": "RAZORPAY" }
 
+### 8b. Without a key it is still the SAME order (A-003): the session is claimed before anything is
+### created, so a double click, a retry or a second tab answers 201 with this order, its provider
+### and providerOrderId. A submit that arrives while another is still placing waits for it; after
+### 15 s it answers 409 CHECKOUT_PLACEMENT_IN_PROGRESS rather than placing a second order.
+POST {{api}}/checkout/{{sessionId}}/place
+Content-Type: application/json
+
+{ "paymentProvider": "RAZORPAY" }
+
 ### -------------------------------------------------------- payment
 
 ### 9. Admin login — needed for the ledger and split views below.

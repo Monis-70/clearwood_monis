@@ -814,8 +814,12 @@ describe('idempotency', () => {
 
     createdProductIds.push(created[0]!.body.data.id);
 
-    // A caller that arrives while the first is still running is told so rather than duplicating.
+    // A caller that arrives while the first is still running is told so rather than duplicating -
+    // by code: a duplicate execution answering 409 SKU_TAKEN must not pass as "in flight" (A-003).
     expect(replayed.length + inFlight.length).toBe(4);
+    for (const response of inFlight) {
+      expect(response.body.error.code).toBe('IDEMPOTENCY_IN_PROGRESS');
+    }
     for (const response of replayed) {
       expect(response.body.data.id).toBe(created[0]!.body.data.id);
     }

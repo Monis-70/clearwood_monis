@@ -330,6 +330,40 @@ export const checkoutSessionRepository = {
     });
   },
 
+  /**
+   * A-003 — the one writer that may place this session's order. A conditional update on the row's
+   * own columns, so of N simultaneous submits exactly one matches; a claim older than
+   * `staleBefore` belonged to a request that died and may be taken over.
+   */
+  async claimForPlacement(id: string, staleBefore: Date): Promise<boolean> {
+    const { count } = await prisma.checkoutSession.updateMany({
+      where: {
+        id,
+        orderId: null,
+        OR: [{ status: 'ACTIVE' }, { status: 'PLACING', updatedAt: { lt: staleBefore } }],
+      },
+      data: { status: 'PLACING', version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
+  /** The first order linked wins; a second placement that outlived its claim gets false. */
+  async linkOrder(id: string, orderId: string): Promise<boolean> {
+    const { count } = await prisma.checkoutSession.updateMany({
+      where: { id, orderId: null },
+      data: { orderId, step: 'PAYMENT', version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
+  /** Ends a claim: back to ACTIVE, unless the placement already completed the session. */
+  releasePlacementClaim(id: string) {
+    return prisma.checkoutSession.updateMany({
+      where: { id, status: 'PLACING' },
+      data: { status: 'ACTIVE', version: { increment: 1 } },
+    });
+  },
+
   expireStale(now: Date) {
     return prisma.checkoutSession.updateMany({
       where: { status: 'ACTIVE', expiresAt: { lt: now } },

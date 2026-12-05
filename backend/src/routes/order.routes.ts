@@ -161,14 +161,22 @@ registry.registerPath({
   description:
     'Re-quotes and compares with the agreed hash; a difference is a 409 PRICE_CHANGED carrying ' +
     'the new breakdown rather than a silent charge. On success the order, its items, its address ' +
-    'snapshots, its stock reservations and its split allocations are written in one transaction.',
+    'snapshots, its stock reservations and its split allocations are written in one transaction. ' +
+    'One order per session, whatever the race: the session is claimed (status PLACING) before ' +
+    'anything is created, and a concurrent or repeated submit answers with the same order, its ' +
+    'real provider and providerOrderId. 409 CHECKOUT_PLACEMENT_IN_PROGRESS means another submit ' +
+    'is still placing it - read the session or the orders, do not place again. With an ' +
+    'Idempotency-Key, a twin replays the first answer or gets 409 IDEMPOTENCY_IN_PROGRESS.',
   request: {
     params: checkoutSessionParamSchema,
     body: { content: { 'application/json': { schema: placeOrderSchema } } },
   },
   responses: {
     201: jsonContent(successBodySchema(anyObject), 'Order created'),
-    409: jsonContent(errorBodySchema, 'PRICE_CHANGED'),
+    409: jsonContent(
+      errorBodySchema,
+      'PRICE_CHANGED, CHECKOUT_PLACEMENT_IN_PROGRESS, IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_KEY_REUSED',
+    ),
     ...commonErrorResponses,
     422: jsonContent(errorBodySchema, 'CART_NOT_CHECKOUT_READY, COD_LIMIT_EXCEEDED'),
   },
@@ -584,7 +592,8 @@ checkoutRouter.post(
   '/checkout/:sessionId/place',
   ...guestGuard,
   authRateLimit('checkout-place'),
-  idempotency('checkout-place'),
+  // A twin of a placement waits for it (A-003): placing an order takes longer than a stock write.
+  idempotency('checkout-place', { waitMs: 15_000 }),
   validate({ params: checkoutSessionParamSchema, body: placeOrderSchema }),
   asyncHandler(checkoutController.place),
 );

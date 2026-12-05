@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
@@ -280,6 +280,58 @@ describe('reservations', () => {
     expect(history.status).toBe(200);
     expect(history.body.data).toHaveLength(1);
   });
+
+  it('applies five identical keyed adjustments once when every key read beats every insert (A-003)', async () => {
+    const variant = await freshVariant();
+    const key = `adjust-race-${variant.id}`;
+
+    // Hold the first five reads of this key until all five have read "no such key", so every
+    // request reaches the insert believing it is first - the race the ledger must settle.
+    const read = prisma.idempotencyKey.findUnique.bind(prisma.idempotencyKey);
+    let reads = 0;
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const spy = vi.spyOn(prisma.idempotencyKey, 'findUnique').mockImplementation((async (
+      args: Parameters<typeof read>[0],
+    ) => {
+      const row = await read(args);
+      if (args.where.scope_key?.key !== key || reads >= 5) return row;
+
+      reads += 1;
+      if (reads === 5) open();
+      await gate;
+      return row;
+    }) as never);
+
+    try {
+      const result = await runConcurrently(5, () =>
+        request(app)
+          .post(`/api/v1/admin/catalog/variants/${variant.id}/inventory/adjust`)
+          .set('Cookie', superAdmin.header)
+          .set('X-CSRF-Token', superAdmin.csrf)
+          .set('Idempotency-Key', key)
+          .send({ delta: 3, reason: 'PURCHASE', note: 'one delivery, five clicks' }),
+      );
+      expectNoInfrastructureFailures(result);
+
+      expect(reads).toBe(5);
+      expect(await prisma.inventoryLedger.count({ where: { variantId: variant.id } })).toBe(1);
+      expect((await inventoryService.snapshot(variant.id)).stockQty).toBe(3);
+
+      const executed = result.values.filter(
+        (response) => response.status === 200 && response.headers['idempotent-replay'] !== 'true',
+      );
+      expect(executed).toHaveLength(1);
+      for (const response of result.values.filter((value) => value !== executed[0])) {
+        // A twin either replays the stored answer or says the first is still running - by code.
+        if (response.status === 409)
+          expect(response.body.error.code).toBe('IDEMPOTENCY_IN_PROGRESS');
+        else expect(response.headers['idempotent-replay']).toBe('true');
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60_000);
 });
 
 describe('CSV safety', () => {

@@ -64,6 +64,11 @@ import { orderStateMachine } from './orderStateMachine';
 
 type SessionRow = Awaited<ReturnType<typeof checkoutSessionRepository.findById>>;
 
+/** A placement claim older than this belonged to a request that died; another may take over. */
+const PLACEMENT_LEASE_MS = 120_000;
+/** How long a concurrent submit waits for the placement in flight before answering 409. */
+const PLACEMENT_WAIT_MS = 15_000;
+
 export interface CheckoutOwner {
   customerId: string | null;
   sessionId: string | null;
@@ -312,6 +317,22 @@ export const checkoutService = {
     owner: CheckoutOwner,
     meta: RequestMeta = {},
   ): Promise<PlaceOrderResultDto> {
+    return this.placeAttempt(sessionId, input, owner, meta, 1);
+  },
+
+  /**
+   * A-003 — one order per checkout session, whatever the race. The session row is claimed with a
+   * conditional update before anything is created, so of N simultaneous submits (double click,
+   * client retry, two tabs) exactly one places; the others wait for it and answer with the same
+   * order. The idempotency middleware is a convenience on top, not the guarantee.
+   */
+  async placeAttempt(
+    sessionId: string,
+    input: PlaceOrderInput,
+    owner: CheckoutOwner,
+    meta: RequestMeta,
+    attempt: number,
+  ): Promise<PlaceOrderResultDto> {
     const session = await this.owned(sessionId, owner);
 
     if (session.orderId) {
@@ -320,6 +341,71 @@ export const checkoutService = {
       if (existing) return this.toPlaceResult(existing, owner);
     }
 
+    const claimed = await checkoutSessionRepository.claimForPlacement(
+      session.id,
+      new Date(Date.now() - PLACEMENT_LEASE_MS),
+    );
+    if (!claimed) return this.awaitPlacement(sessionId, input, owner, meta, attempt);
+
+    try {
+      return await this.placeClaimed(session, input, owner, meta);
+    } finally {
+      await checkoutSessionRepository
+        .releasePlacementClaim(session.id)
+        .catch((error: unknown) =>
+          logger.error({ err: error, sessionId }, 'could not release a placement claim'),
+        );
+    }
+  },
+
+  /**
+   * Another request holds the claim: wait until it lets go, then answer with its order. If it
+   * failed before creating one, try once more ourselves - the same refusal comes back, or the
+   * cart is fine now.
+   */
+  async awaitPlacement(
+    sessionId: string,
+    input: PlaceOrderInput,
+    owner: CheckoutOwner,
+    meta: RequestMeta,
+    attempt: number,
+  ): Promise<PlaceOrderResultDto> {
+    const deadline = Date.now() + PLACEMENT_WAIT_MS;
+    let delay = 25;
+
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(delay * 2, 250);
+
+      const session = await this.owned(sessionId, owner);
+      const held =
+        session.status === 'PLACING' &&
+        session.updatedAt.getTime() > Date.now() - PLACEMENT_LEASE_MS;
+      if (held) continue;
+
+      if (session.orderId) {
+        const order = await orderRepository.findById(session.orderId);
+        if (order) return this.toPlaceResult(order, owner);
+      }
+
+      if (attempt < 2) return this.placeAttempt(sessionId, input, owner, meta, attempt + 1);
+      break;
+    }
+
+    throw new AppError(
+      409,
+      'CHECKOUT_PLACEMENT_IN_PROGRESS',
+      'Your order is still being placed. Check your orders in a moment before trying again.',
+      { sessionId },
+    );
+  },
+
+  async placeClaimed(
+    session: NonNullable<SessionRow>,
+    input: PlaceOrderInput,
+    owner: CheckoutOwner,
+    meta: RequestMeta,
+  ): Promise<PlaceOrderResultDto> {
     const cart = await cartService.reload(session.cartId);
 
     const validation = await cartValidationService.validate(cart, {
@@ -932,19 +1018,26 @@ export const checkoutService = {
     };
   },
 
-  toPlaceResult(order: OrderWithDetail, _owner: CheckoutOwner): PlaceOrderResultDto {
+  async toPlaceResult(order: OrderWithDetail, _owner: CheckoutOwner): Promise<PlaceOrderResultDto> {
+    // The answer a second caller gets must describe the same order the first one got: the
+    // provider it was placed with and its provider order, not an assumption (A-003, A-080).
+    const payments = await paymentRepository.forOrder(order.id);
+    const payment = payments[payments.length - 1];
+    const provider = (payment?.provider ?? 'RAZORPAY') as PaymentProvider;
+    const online = provider !== 'COD';
+
     return {
       orderId: order.id,
       orderNumber: order.orderNumber,
       status: order.status as PlaceOrderResultDto['status'],
       paymentStatus: order.paymentStatus as PlaceOrderResultDto['paymentStatus'],
-      provider: 'RAZORPAY',
-      providerOrderId: null,
+      provider,
+      providerOrderId: payment?.providerOrderId ?? null,
       amountPaise: order.grandTotalPaise,
       currency: 'INR',
-      keyId: env.RAZORPAY_KEY_ID ?? null,
+      keyId: online ? (env.RAZORPAY_KEY_ID ?? 'rzp_test_mock0000000000') : null,
       prefill: { name: null, email: null, contact: null },
-      requiresPayment: order.paymentStatus !== 'CAPTURED',
+      requiresPayment: online && order.paymentStatus !== 'CAPTURED',
     };
   },
 
@@ -1112,7 +1205,22 @@ export const checkoutService = {
       await splitService.persistForOrder(order, transferable, tx);
     });
 
-    await checkoutSessionRepository.update(session.id, { orderId: order.id, step: 'PAYMENT' });
+    if (!(await checkoutSessionRepository.linkOrder(session.id, order.id))) {
+      // Only reachable when this placement outlived its claim and a retry placed first: the first
+      // order linked stands, this one gives back everything it took (A-003).
+      await this.releaseHolds(order, 'DUPLICATE_PLACEMENT');
+      await orderStateMachine.transition(order, 'CANCELLED', {
+        note: 'a second placement for one checkout session; the first order stands',
+        actorType: 'SYSTEM',
+        isCustomerVisible: false,
+      });
+      throw new AppError(
+        409,
+        'CHECKOUT_PLACEMENT_IN_PROGRESS',
+        'Your order is still being placed. Check your orders in a moment before trying again.',
+        { sessionId: session.id },
+      );
+    }
 
     const pending = await orderStateMachine.transition(order, 'PENDING_PAYMENT', {
       note: 'awaiting payment',

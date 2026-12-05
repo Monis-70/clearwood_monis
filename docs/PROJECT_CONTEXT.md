@@ -630,7 +630,17 @@ accept an optional `Idempotency-Key` header.
   `Idempotent-Replay: true` and never re-executes the handler.
 - The same key with a different payload is 409 `IDEMPOTENCY_KEY_REUSED`; a still-running twin waits
   briefly and then answers 409 `IDEMPOTENCY_IN_PROGRESS`.
+- That includes a twin that read "no such key" at the same moment and lost the insert on the
+  unique `(scope, key)` index: it answers as a twin and never runs the handler (AUDIT A-003). Only a
+  ledger that cannot be reached at all falls through without replay support.
 - Non-2xx responses release the key so the caller can correct the request and retry.
+- The key is a convenience, not the guarantee. Placing an order is guaranteed by the checkout
+  session itself: `checkoutSessionRepository.claimForPlacement` moves the session to `PLACING` with
+  one conditional update before anything is created, `linkOrder` attaches an order only while
+  `orderId` is still null, and every other submit waits for the claim and answers with the same
+  order (409 `CHECKOUT_PLACEMENT_IN_PROGRESS` after 15 s). A claim older than two minutes belonged
+  to a request that died and may be taken over; the first order linked stands and a late duplicate
+  cancels itself and releases its holds.
 
 ### Import safety
 
