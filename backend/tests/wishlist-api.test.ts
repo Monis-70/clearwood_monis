@@ -1,0 +1,586 @@
+import request from 'supertest';
+import { beforeAll, describe, expect, it } from 'vitest';
+
+import { createApp } from '../src/app';
+import { env } from '../src/config/env';
+import { prisma } from '../src/config/prisma';
+import { passwordService } from '../src/modules/auth/password.service';
+import { wishlistRepository } from '../src/repositories/cart.repository';
+
+/**
+ * Wishlists beyond the default list: named lists, their limits, item edits, ownership, the guest
+ * lists that fold into an account at sign-in, and the admin "most wished for" view.
+ *
+ * Everything is driven through the HTTP API the storefront and the admin use; every customer and
+ * list is created here with a per-run tag, so the file depends on nothing but the seed catalog.
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const ADMIN_PASSWORD = 'Rosewood-Teak-2026';
+const CUSTOMER_PASSWORD = 'WishlistTester@2026';
+const TAG = Math.random().toString(36).slice(2, 8);
+
+/* ------------------------------------------------------------------ helpers */
+
+interface Session {
+  header: string;
+  csrf: string;
+  id: string;
+}
+
+interface WishlistItemBody {
+  id: string;
+  lineKey: string;
+  productId: string;
+  variantId: string | null;
+  priority: string;
+  note: string | null;
+  position: number;
+}
+
+interface WishlistBody {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  isPublic: boolean;
+  shareToken: string | null;
+  itemCount: number;
+  items: WishlistItemBody[];
+  version: number;
+}
+
+function cookiesOf(response: request.Response): string[] {
+  const raw = response.headers['set-cookie'];
+  return Array.isArray(raw) ? raw : raw ? [raw] : [];
+}
+
+function sessionFrom(response: request.Response, csrfCookie: string, id: string): Session {
+  const cookies = cookiesOf(response);
+  return {
+    header: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+    csrf:
+      cookies
+        .find((cookie) => cookie.startsWith(`${csrfCookie}=`))
+        ?.split(';')[0]
+        ?.split('=')[1] ?? '',
+    id,
+  };
+}
+
+async function admin(email: string, roleCode: string): Promise<Session> {
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
+  const user = await prisma.adminUser.upsert({
+    where: { email },
+    update: { status: 'ACTIVE', failedLoginCount: 0, lockedUntil: null, deletedAt: null },
+    create: {
+      email,
+      name: `Wishlist ${roleCode}`,
+      passwordHash: await passwordService.hash(ADMIN_PASSWORD),
+      status: 'ACTIVE',
+    },
+  });
+
+  await prisma.adminUserRole.upsert({
+    where: { adminUserId_roleId: { adminUserId: user.id, roleId: role.id } },
+    update: {},
+    create: { adminUserId: user.id, roleId: role.id },
+  });
+
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: ADMIN_PASSWORD });
+  expect(login.status).toBe(200);
+
+  return sessionFrom(login, 'cw_adm_csrf', user.id);
+}
+
+async function customer(name: string): Promise<Session> {
+  const email = `wishlist.${name}.${TAG}@example.com`;
+  const row = await prisma.customer.create({
+    data: {
+      email,
+      name: `Wishlist ${name}`,
+      status: 'ACTIVE',
+      passwordHash: await passwordService.hash(CUSTOMER_PASSWORD),
+      emailVerifiedAt: new Date(),
+    },
+  });
+
+  const login = await request(app)
+    .post(`${API}/auth/login`)
+    .send({ identifier: email, password: CUSTOMER_PASSWORD });
+  expect(login.status).toBe(200);
+
+  return sessionFrom(login, 'cw_cus_csrf', row.id);
+}
+
+function as(session: Session) {
+  const withCsrf = (req: request.Test) =>
+    req.set('Cookie', session.header).set('X-CSRF-Token', session.csrf);
+
+  return {
+    get: (url: string) => request(app).get(`${API}${url}`).set('Cookie', session.header),
+    post: (url: string) => withCsrf(request(app).post(`${API}${url}`)),
+    patch: (url: string) => withCsrf(request(app).patch(`${API}${url}`)),
+    delete: (url: string) => withCsrf(request(app).delete(`${API}${url}`)),
+  };
+}
+
+/** A guest browser: the signed cart cookie is what identifies its lists. */
+class Guest {
+  cookie = '';
+
+  private capture(response: request.Response): request.Response {
+    const cart = cookiesOf(response).find((value) => value.startsWith('cw_cart='));
+    if (cart) this.cookie = cart.split(';')[0]!;
+    return response;
+  }
+
+  private send(req: request.Test, body?: unknown): Promise<request.Response> {
+    const withCookie = this.cookie ? req.set('Cookie', this.cookie) : req;
+    return withCookie.send(body ?? {}).then((response) => this.capture(response));
+  }
+
+  post(url: string, body?: unknown) {
+    return this.send(request(app).post(`${API}${url}`), body);
+  }
+
+  patch(url: string, body?: unknown) {
+    return this.send(request(app).patch(`${API}${url}`), body);
+  }
+
+  delete(url: string) {
+    return this.send(request(app).delete(`${API}${url}`));
+  }
+}
+
+interface ProductFixture {
+  id: string;
+  slug: string;
+  name: string;
+  sku: string;
+  variantId: string;
+}
+
+async function product(slug: string): Promise<ProductFixture> {
+  const row = await prisma.product.findUniqueOrThrow({
+    where: { slug },
+    include: { variants: { where: { deletedAt: null }, orderBy: { sku: 'asc' }, take: 1 } },
+  });
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    sku: row.sku,
+    variantId: row.variants[0]!.id,
+  };
+}
+
+async function listsOf(session: Session): Promise<WishlistBody[]> {
+  const lists = await as(session).get('/wishlists');
+  expect(lists.status).toBe(200);
+  return lists.body.data as WishlistBody[];
+}
+
+async function defaultListOf(session: Session): Promise<WishlistBody> {
+  const found = (await listsOf(session)).find((list) => list.isDefault);
+  expect(found).toBeDefined();
+  return found!;
+}
+
+/**
+ * Starts the default list the way a shopper does, by moving a cart line into it. A write, so the
+ * test does not lean on `GET /wishlists` creating rows (AUDIT A-066 wants that read write-free).
+ */
+async function defaultListByMove(session: Session, item: ProductFixture): Promise<WishlistBody> {
+  const added = await as(session)
+    .post('/cart/items')
+    .send({ productId: item.id, variantId: item.variantId, qty: 1 });
+  expect(added.status, JSON.stringify(added.body)).toBe(201);
+  const lineId = (added.body.data.lines as { id: string }[])[0]!.id;
+
+  const moved = await as(session).post(`/cart/items/${lineId}/move-to-wishlist`).send({});
+  expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+  expect(moved.body.data.lines).toStrictEqual([]);
+
+  const fallback = await defaultListOf(session);
+  expect(fallback.items.map((entry) => entry.productId)).toStrictEqual([item.id]);
+  return fallback;
+}
+
+async function createList(session: Session, name: string): Promise<WishlistBody> {
+  const created = await as(session).post('/wishlists').send({ name });
+  expect(created.status, JSON.stringify(created.body)).toBe(201);
+  return created.body.data as WishlistBody;
+}
+
+let sofa: ProductFixture;
+let table: ProductFixture;
+let chair: ProductFixture;
+let orderManager: Session;
+let catalogManager: Session;
+
+beforeAll(async () => {
+  sofa = await product('kabir-3-seater-fabric-sofa');
+  table = await product('ashoka-nesting-table-set');
+  chair = await product('nilgiri-rocking-chair');
+  orderManager = await admin(`wishlist.order.${TAG}@clearwood.local`, 'ORDER_MANAGER');
+  catalogManager = await admin(`wishlist.catalog.${TAG}@clearwood.local`, 'CATALOG_MANAGER');
+});
+
+/* ------------------------------------------------------------ named lists */
+
+describe('named wishlists', () => {
+  it('creates a named list beside the default one and lists the default first', async () => {
+    const shopper = await customer('named');
+    const fallback = await defaultListByMove(shopper, table);
+
+    const created = await as(shopper)
+      .post('/wishlists')
+      .send({ name: '  Bedroom ideas  ', isPublic: false });
+
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject({
+      success: true,
+      data: {
+        name: 'Bedroom ideas',
+        isDefault: false,
+        isPublic: false,
+        shareToken: null,
+        itemCount: 0,
+        items: [],
+      },
+    });
+
+    const lists = await listsOf(shopper);
+    expect(lists.map((list) => [list.id, list.isDefault])).toStrictEqual([
+      [fallback.id, true],
+      [created.body.data.id, false],
+    ]);
+    expect(lists[1]!.name).toBe('Bedroom ideas');
+  });
+
+  it('renames a list only against the version the shopper last saw', async () => {
+    const shopper = await customer('rename');
+    const list = await createList(shopper, 'Study corner');
+
+    const renamed = await as(shopper)
+      .patch(`/wishlists/${list.id}`)
+      .send({ name: 'Study corner, final', version: list.version });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.data).toMatchObject({
+      name: 'Study corner, final',
+      isPublic: false,
+      version: list.version + 1,
+    });
+
+    const published = await as(shopper)
+      .patch(`/wishlists/${list.id}`)
+      .send({ isPublic: true, version: list.version + 1 });
+    expect(published.status).toBe(200);
+    expect(published.body.data).toMatchObject({
+      name: 'Study corner, final',
+      isPublic: true,
+      version: list.version + 2,
+    });
+
+    // A second tab still holding the first version loses, and is told which version is current.
+    const stale = await as(shopper)
+      .patch(`/wishlists/${list.id}`)
+      .send({ name: 'Overwritten', version: list.version });
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'STALE_RESOURCE',
+        details: { yourVersion: list.version, currentVersion: list.version + 2 },
+      },
+    });
+
+    const lists = await listsOf(shopper);
+    expect(lists.find((entry) => entry.id === list.id)!.name).toBe('Study corner, final');
+  });
+
+  it('deletes a named list, revoking its share link, and refuses to delete the default', async () => {
+    const shopper = await customer('delete');
+    const fallback = await defaultListByMove(shopper, table);
+    const list = await createList(shopper, 'Gift ideas');
+
+    const shared = await as(shopper).post(`/wishlists/${list.id}/share`);
+    const token = shared.body.data.shareToken as string;
+    expect((await request(app).get(`${API}/wishlists/shared/${token}`)).status).toBe(200);
+
+    const deleted = await as(shopper).delete(`/wishlists/${list.id}`);
+    expect(deleted.status).toBe(200);
+    expect(deleted.body).toMatchObject({ success: true, data: { deleted: true } });
+
+    expect((await listsOf(shopper)).map((entry) => entry.id)).toStrictEqual([fallback.id]);
+    expect((await request(app).get(`${API}/wishlists/shared/${token}`)).status).toBe(404);
+
+    const row = await prisma.wishlist.findUniqueOrThrow({ where: { id: list.id } });
+    expect(row.deletedAt).not.toBeNull();
+    expect(row.shareToken).toBeNull();
+    expect(row.isPublic).toBe(false);
+
+    expect((await as(shopper).delete(`/wishlists/${list.id}`)).status).toBe(404);
+
+    const refused = await as(shopper).delete(`/wishlists/${fallback.id}`);
+    expect(refused.status).toBe(422);
+    expect(refused.body.error.code).toBe('WISHLIST_DEFAULT');
+    expect((await listsOf(shopper)).map((entry) => entry.id)).toStrictEqual([fallback.id]);
+  });
+
+  it('caps the number of lists a customer keeps, counting only lists not deleted', async () => {
+    const shopper = await customer('cap');
+    await createList(shopper, 'List 0');
+
+    let last: WishlistBody | null = null;
+    for (let count = (await listsOf(shopper)).length; count < env.WISHLIST_MAX_LISTS; count += 1) {
+      last = await createList(shopper, `List ${count}`);
+    }
+
+    const over = await as(shopper).post('/wishlists').send({ name: 'One too many' });
+    expect(over.status).toBe(422);
+    expect(over.body).toMatchObject({
+      success: false,
+      error: { code: 'WISHLIST_LIMIT_REACHED', details: { max: env.WISHLIST_MAX_LISTS } },
+    });
+    expect((await listsOf(shopper)).length).toBe(env.WISHLIST_MAX_LISTS);
+
+    expect((await as(shopper).delete(`/wishlists/${last!.id}`)).status).toBe(200);
+    const again = await as(shopper).post('/wishlists').send({ name: 'Room again' });
+    expect(again.status).toBe(201);
+    expect(again.body.data.name).toBe('Room again');
+  });
+});
+
+/* ------------------------------------------------------------------ items */
+
+describe('wishlist items', () => {
+  it('edits an item’s priority, note and position, then removes it', async () => {
+    const shopper = await customer('items');
+    const list = await createList(shopper, 'Living room');
+
+    const added = await as(shopper)
+      .post(`/wishlists/${list.id}/items`)
+      .send({ slug: sofa.slug, variantId: sofa.variantId, priority: 'LOW', note: 'Maybe in grey' });
+    expect(added.status).toBe(201);
+    const item = (added.body.data as WishlistBody).items[0]!;
+    expect(item).toMatchObject({ productId: sofa.id, priority: 'LOW', note: 'Maybe in grey' });
+
+    const edited = await as(shopper)
+      .patch(`/wishlists/${list.id}/items/${item.id}`)
+      .send({ priority: 'HIGH', note: 'For the reading nook', position: 3 });
+    expect(edited.status).toBe(200);
+    expect((edited.body.data as WishlistBody).items[0]).toMatchObject({
+      id: item.id,
+      priority: 'HIGH',
+      note: 'For the reading nook',
+      position: 3,
+    });
+
+    // Clearing the note leaves the other fields alone.
+    const cleared = await as(shopper)
+      .patch(`/wishlists/${list.id}/items/${item.id}`)
+      .send({ note: null });
+    expect((cleared.body.data as WishlistBody).items[0]).toMatchObject({
+      priority: 'HIGH',
+      note: null,
+      position: 3,
+    });
+
+    const removed = await as(shopper).delete(`/wishlists/${list.id}/items/${item.id}`);
+    expect(removed.status).toBe(200);
+    expect(removed.body.data).toMatchObject({ id: list.id, itemCount: 0, items: [] });
+    expect((await prisma.wishlist.findUniqueOrThrow({ where: { id: list.id } })).itemCount).toBe(0);
+
+    const missing = await as(shopper).delete(`/wishlists/${list.id}/items/${item.id}`);
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe('NOT_FOUND');
+    expect(
+      (await as(shopper).patch(`/wishlists/${list.id}/items/${item.id}`).send({ priority: 'LOW' }))
+        .status,
+    ).toBe(404);
+  });
+
+  it('refuses another item once a list holds the maximum', async () => {
+    const shopper = await customer('full');
+    const list = await createList(shopper, 'Everything');
+
+    // A list filled to the limit; adding hundreds one by one through the API would only be slower.
+    await prisma.wishlistItem.createMany({
+      data: Array.from({ length: env.WISHLIST_MAX_ITEMS }, (_, index) => ({
+        wishlistId: list.id,
+        productId: table.id,
+        variantId: table.variantId,
+        lineKey: `fill-${TAG}-${index}`,
+        addedPricePaise: 100_000,
+        position: index,
+      })),
+    });
+    await wishlistRepository.recount(list.id);
+
+    const refused = await as(shopper)
+      .post(`/wishlists/${list.id}/items`)
+      .send({ productId: sofa.id, variantId: sofa.variantId });
+    expect(refused.status).toBe(422);
+    expect(refused.body).toMatchObject({
+      success: false,
+      error: { code: 'WISHLIST_FULL', details: { max: env.WISHLIST_MAX_ITEMS } },
+    });
+
+    expect(await prisma.wishlistItem.count({ where: { wishlistId: list.id } })).toBe(
+      env.WISHLIST_MAX_ITEMS,
+    );
+    expect(
+      await prisma.wishlistItem.count({ where: { wishlistId: list.id, productId: sofa.id } }),
+    ).toBe(0);
+  });
+
+  it('finds a saved item by its line key only within its own list', async () => {
+    const shopper = await customer('linekey');
+    const list = await createList(shopper, 'Keyed');
+    const other = await createList(shopper, 'Elsewhere');
+
+    const added = await as(shopper)
+      .post(`/wishlists/${list.id}/items`)
+      .send({ productId: table.id, variantId: table.variantId });
+    const item = (added.body.data as WishlistBody).items[0]!;
+
+    const found = await wishlistRepository.findItemByKey(list.id, item.lineKey);
+    expect(found).toMatchObject({ id: item.id, wishlistId: list.id, productId: table.id });
+    expect(await wishlistRepository.findItemByKey(other.id, item.lineKey)).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------- ownership */
+
+describe('wishlist ownership', () => {
+  it('answers 404 to every write on somebody else’s list and leaves it untouched', async () => {
+    const owner = await customer('owner');
+    const stranger = await customer('stranger');
+    const list = await createList(owner, 'Mine');
+    const added = await as(owner)
+      .post(`/wishlists/${list.id}/items`)
+      .send({ productId: table.id, variantId: table.variantId, note: 'keep' });
+    const item = (added.body.data as WishlistBody).items[0]!;
+
+    const attempts = [
+      as(stranger).patch(`/wishlists/${list.id}`).send({ name: 'Taken', version: 1 }),
+      as(stranger).delete(`/wishlists/${list.id}`),
+      as(stranger).post(`/wishlists/${list.id}/items`).send({ productId: sofa.id }),
+      as(stranger).patch(`/wishlists/${list.id}/items/${item.id}`).send({ note: 'mine now' }),
+      as(stranger).delete(`/wishlists/${list.id}/items/${item.id}`),
+      request(app).delete(`${API}/wishlists/${list.id}`),
+    ];
+
+    for (const response of await Promise.all(attempts)) {
+      expect(response.status).toBe(404);
+      expect(response.body).toMatchObject({ success: false, error: { code: 'NOT_FOUND' } });
+    }
+
+    const lists = (await as(owner).get('/wishlists')).body.data as WishlistBody[];
+    const mine = lists.find((entry) => entry.id === list.id)!;
+    expect(mine.name).toBe('Mine');
+    expect(mine.items).toHaveLength(1);
+    expect(mine.items[0]).toMatchObject({ id: item.id, note: 'keep' });
+  });
+
+  it('ties a guest’s list to its cookie, so another browser cannot touch it', async () => {
+    const guest = new Guest();
+    const created = await guest.post('/wishlists', { name: 'Guest picks' });
+    expect(created.status).toBe(201);
+    expect(guest.cookie).not.toBe('');
+    const list = created.body.data as WishlistBody;
+
+    const otherBrowser = new Guest();
+    const intruder = await otherBrowser.patch(`/wishlists/${list.id}`, {
+      name: 'Hijacked',
+      version: list.version,
+    });
+    expect(intruder.status).toBe(404);
+
+    const renamed = await guest.patch(`/wishlists/${list.id}`, {
+      name: 'Guest picks, sorted',
+      version: list.version,
+    });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.data.name).toBe('Guest picks, sorted');
+  });
+});
+
+/* ------------------------------------------------------------ sign-in merge */
+
+describe('guest lists at sign-in', () => {
+  it('moves a guest’s saved items into the account’s default list and retires the guest list', async () => {
+    const guest = new Guest();
+    const created = await guest.post('/wishlists', { name: 'Before signing in' });
+    const guestList = created.body.data as WishlistBody;
+    const added = await guest.post(`/wishlists/${guestList.id}/items`, {
+      productId: table.id,
+      variantId: table.variantId,
+      priority: 'HIGH',
+    });
+    expect(added.status).toBe(201);
+
+    const shopper = await customer('merge');
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${shopper.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', shopper.csrf)
+      .send({});
+
+    expect(merged.status).toBe(200);
+    expect(merged.body).toMatchObject({ success: true, data: { wishlistItemsMoved: 1 } });
+
+    const target = await defaultListOf(shopper);
+    expect(target.items).toHaveLength(1);
+    expect(target.items[0]).toMatchObject({ productId: table.id, priority: 'HIGH' });
+    expect(target.itemCount).toBe(1);
+
+    const retired = await prisma.wishlist.findUniqueOrThrow({ where: { id: guestList.id } });
+    expect(retired.deletedAt).not.toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------ admin */
+
+describe('admin wishlist stats', () => {
+  it('ranks the most-wished-for products with their names and counts', async () => {
+    const shoppers = [await customer('fan1'), await customer('fan2'), await customer('fan3')];
+    for (const shopper of shoppers) {
+      const list = await createList(shopper, 'Favourites');
+      const added = await as(shopper)
+        .post(`/wishlists/${list.id}/items`)
+        .send({ productId: chair.id, variantId: chair.variantId });
+      expect(added.status).toBe(201);
+    }
+
+    const stats = await as(orderManager).get('/admin/wishlists/stats');
+    expect(stats.status).toBe(200);
+    expect(stats.body.success).toBe(true);
+
+    const ranked = stats.body.data.mostWishlisted as {
+      productId: string;
+      name: string;
+      sku: string;
+      count: number;
+    }[];
+    expect(ranked).toContainEqual({
+      productId: chair.id,
+      name: chair.name,
+      sku: chair.sku,
+      count: shoppers.length,
+    });
+    const counts = ranked.map((row) => row.count);
+    expect(counts).toStrictEqual([...counts].sort((a, b) => b - a));
+    expect(stats.body.data.totals.items).toBeGreaterThanOrEqual(shoppers.length);
+  });
+
+  it('is withheld from an admin without customer access', async () => {
+    const refused = await as(catalogManager).get('/admin/wishlists/stats');
+    expect(refused.status).toBe(403);
+    expect(refused.body.success).toBe(false);
+  });
+});

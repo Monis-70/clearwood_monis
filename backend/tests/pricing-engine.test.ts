@@ -960,3 +960,573 @@ describe('the ₹6,000 split sanity check', () => {
     expect(split.reduce((total, row) => total + row.amountPaise, 0)).toBe(600_000);
   });
 });
+
+/* ------------------------------------------------- steps 4 – 8 beyond the basics */
+
+type DiscountRuleFixture = PricingContext['discountRules'][number];
+type CouponFixture = NonNullable<PricingContext['coupon']>;
+type RateFixture = PricingContext['shippingRates'][number];
+type ComponentFixture = NonNullable<
+  PriceRequest['lines'][number]['customizationAdjustments']
+>[number];
+
+function lineRule(
+  overrides: Partial<DiscountRuleFixture> & Pick<DiscountRuleFixture, 'id' | 'code' | 'actions'>,
+): DiscountRuleFixture {
+  return {
+    name: overrides.name ?? overrides.code,
+    scope: 'LINE',
+    priority: 100,
+    stopFurtherRules: false,
+    conditions: null,
+    ...overrides,
+  };
+}
+
+function coupon(
+  overrides: Partial<CouponFixture> & Pick<CouponFixture, 'id' | 'code' | 'type'>,
+): CouponFixture {
+  return {
+    name: overrides.code,
+    valueBp: null,
+    valuePaise: null,
+    minSubtotalPaise: null,
+    maxDiscountPaise: null,
+    isStackable: true,
+    isAutoApply: false,
+    firstOrderOnly: false,
+    appliesTo: null,
+    termsText: null,
+    ...overrides,
+  };
+}
+
+function requestFor(lines: PricingLineContext[], qty: number[] = []): PriceRequest {
+  return {
+    lines: lines.map((row, index) => ({
+      lineId: row.lineId,
+      productId: row.productId,
+      variantId: row.variantId,
+      qty: qty[index] ?? 1,
+    })),
+    channel: 'WEB',
+    now: NOW,
+  };
+}
+
+const codesOf = (components: { code: string }[]) => components.map((component) => component.code);
+
+describe('an adjustment type the engine does not know', () => {
+  it('leaves the price alone and explains the skip in the trace', () => {
+    const ctx = context({
+      lines: [
+        line({
+          adjustments: [
+            adjustment({ id: 'mystery', adjustmentType: 'BUY_ONE_GET_ONE', valuePaise: 250_000 }),
+          ],
+        }),
+      ],
+    });
+
+    const { breakdown, trace } = calculate(ctx, request(2), { collectTrace: true });
+
+    // ₹10,000 x 2 untouched, plus 18% GST on ₹20,000.
+    expect(breakdown.lines[0]!.unitPricePaise).toBe(1_000_000);
+    expect(breakdown.lines[0]!.subtotalPaise).toBe(2_000_000);
+    expect(codesOf(breakdown.lines[0]!.components)).toStrictEqual(['BASE', 'GST_18']);
+    expect(breakdown.grandTotalPaise).toBe(2_360_000);
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'L1:adjustment',
+        ruleId: 'mystery',
+        matched: false,
+        reason: 'unknown adjustment type "BUY_ONE_GET_ONE"',
+      }),
+    );
+  });
+});
+
+describe('customisation surcharges (step 5)', () => {
+  const velvet: ComponentFixture = {
+    code: 'CUSTOM_VELVET',
+    label: 'Velvet upgrade',
+    kind: 'ADJUSTMENT',
+    amountPaise: 150_000,
+    sourceType: 'CUSTOMIZATION',
+    sourceId: 'opt-velvet',
+  };
+
+  it('adds a configurator surcharge to every unit and keeps the components summing', () => {
+    const { breakdown, trace } = calculate(
+      context(),
+      {
+        ...request(2),
+        lines: [
+          {
+            lineId: 'L1',
+            productId: 'prod-1',
+            variantId: 'var-1',
+            qty: 2,
+            customizationAdjustments: [velvet],
+          },
+        ],
+      },
+      { collectTrace: true },
+    );
+
+    const priced = breakdown.lines[0]!;
+    // ₹10,000 + ₹1,500 velvet = ₹11,500 a unit; two units ₹23,000; GST 18% = ₹4,140.
+    expect(priced.unitPricePaise).toBe(1_150_000);
+    expect(priced.subtotalPaise).toBe(2_300_000);
+    expect(priced.components.find((component) => component.code === 'CUSTOM_VELVET')).toMatchObject(
+      {
+        amountPaise: 300_000,
+        sourceType: 'CUSTOMIZATION',
+        kind: 'ADJUSTMENT',
+      },
+    );
+    expect(priced.taxPaise).toBe(414_000);
+    expect(breakdown.grandTotalPaise).toBe(2_714_000);
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'L1:customization',
+        ruleId: 'opt-velvet',
+        matched: true,
+        amountPaise: 150_000,
+        runningUnitPaise: 1_150_000,
+      }),
+    );
+  });
+
+  it('floors a credit larger than the price at zero with an explicit FLOOR component', () => {
+    const credit: ComponentFixture = { ...velvet, code: 'CUSTOM_CREDIT', amountPaise: -1_500_000 };
+
+    const { breakdown } = calculate(context(), {
+      ...request(1),
+      lines: [
+        {
+          lineId: 'L1',
+          productId: 'prod-1',
+          variantId: 'var-1',
+          qty: 1,
+          customizationAdjustments: [credit],
+        },
+      ],
+    });
+
+    const priced = breakdown.lines[0]!;
+    expect(priced.unitPricePaise).toBe(0);
+    // ₹10,000 base − ₹15,000 credit = −₹5,000, so the floor puts ₹5,000 back.
+    expect(priced.components.find((component) => component.code === 'FLOOR')!.amountPaise).toBe(
+      500_000,
+    );
+    expect(priced.totalPaise).toBe(0);
+    expect(breakdown.grandTotalPaise).toBe(0);
+  });
+});
+
+describe('automatic LINE discount rules (step 7)', () => {
+  const sofa = line({
+    lineId: 'L1',
+    productId: 'prod-1',
+    variantId: 'var-1',
+    baseUnitPaise: 1_000_000,
+  });
+  const table = line({
+    lineId: 'L2',
+    productId: 'prod-2',
+    variantId: 'var-2',
+    baseUnitPaise: 400_000,
+    categoryIds: ['cat-tables'],
+  });
+
+  it('takes a capped percentage off the lines whose conditions match, and only those', () => {
+    const sofasOnly = lineRule({
+      id: 'rule-sofa',
+      code: 'SOFA10',
+      conditions: {
+        match: 'ALL',
+        conditions: [{ field: 'categoryId', operator: 'IN', value: ['cat-sofas'] }],
+      },
+      actions: [{ type: 'PERCENT', valueBp: 1000, maxDiscountPaise: 80_000 }],
+    });
+
+    const { breakdown, trace } = calculate(
+      context({ lines: [sofa, table], discountRules: [sofasOnly] }),
+      requestFor([sofa, table], [1, 2]),
+      { collectTrace: true },
+    );
+
+    const [first, second] = breakdown.lines;
+    // 10% of ₹10,000 is ₹1,000, capped at ₹800.
+    expect(first!.discountPaise).toBe(80_000);
+    expect(first!.components.find((component) => component.code === 'RULE_SOFA10')).toMatchObject({
+      kind: 'DISCOUNT',
+      amountPaise: -80_000,
+      sourceType: 'DISCOUNT_RULE',
+    });
+    expect(second!.discountPaise).toBe(0);
+    // (₹9,200 + 18%) + (₹8,000 + 18%) = ₹10,856 + ₹9,440.
+    expect(first!.totalPaise).toBe(1_085_600);
+    expect(second!.totalPaise).toBe(944_000);
+    expect(breakdown.discountPaise).toBe(80_000);
+    expect(breakdown.grandTotalPaise).toBe(2_029_600);
+
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'L1:discountRule',
+        ruleId: 'rule-sofa',
+        matched: true,
+        amountPaise: -80_000,
+      }),
+    );
+    expect(trace).toContainEqual(
+      expect.objectContaining({ step: 'L2:discountRule', ruleId: 'rule-sofa', matched: false }),
+    );
+  });
+
+  it('applies a fixed amount and stops at a rule that says no further rules apply', () => {
+    const first = lineRule({
+      id: 'rule-first',
+      code: 'FIRST500',
+      stopFurtherRules: true,
+      actions: [{ type: 'FREE_SHIPPING' }, { type: 'FIXED', valuePaise: 50_000 }],
+    });
+    const second = lineRule({
+      id: 'rule-second',
+      code: 'SECOND300',
+      actions: [{ type: 'FIXED', valuePaise: 30_000 }],
+    });
+
+    const { breakdown } = calculate(
+      context({ lines: [sofa], discountRules: [first, second] }),
+      requestFor([sofa]),
+    );
+
+    const priced = breakdown.lines[0]!;
+    expect(priced.discountPaise).toBe(50_000);
+    expect(codesOf(priced.components)).toStrictEqual(['BASE', 'RULE_FIRST500', 'GST_18']);
+    // ₹9,500 + 18% GST.
+    expect(breakdown.grandTotalPaise).toBe(1_121_000);
+  });
+
+  it('never discounts a line below zero however many rules stack', () => {
+    const rules = [
+      lineRule({ id: 'r1', code: 'BIG1', actions: [{ type: 'FIXED', valuePaise: 600_000 }] }),
+      lineRule({ id: 'r2', code: 'BIG2', actions: [{ type: 'FIXED', valuePaise: 600_000 }] }),
+      lineRule({ id: 'r3', code: 'TINY', actions: [{ type: 'FIXED', valuePaise: 100 }] }),
+    ];
+
+    const { breakdown } = calculate(
+      context({ lines: [sofa], discountRules: rules }),
+      requestFor([sofa]),
+    );
+
+    const priced = breakdown.lines[0]!;
+    // ₹6,000 + the ₹4,000 left; nothing remains for the third rule to take.
+    expect(
+      priced.components.map((component) => [component.code, component.amountPaise]),
+    ).toStrictEqual([
+      ['BASE', 1_000_000],
+      ['RULE_BIG1', -600_000],
+      ['RULE_BIG2', -400_000],
+    ]);
+    expect(priced.discountPaise).toBe(1_000_000);
+    expect(priced.totalPaise).toBe(0);
+    expect(breakdown.grandTotalPaise).toBe(0);
+  });
+});
+
+describe('which lines a coupon covers (step 8)', () => {
+  const lines = [
+    line({ lineId: 'L1', productId: 'prod-1', variantId: 'var-1', baseUnitPaise: 1_000_000 }),
+    line({ lineId: 'L2', productId: 'prod-2', variantId: 'var-2', baseUnitPaise: 600_000 }),
+    line({
+      lineId: 'L3',
+      productId: 'prod-3',
+      variantId: 'var-3',
+      baseUnitPaise: 300_000,
+      categoryIds: ['cat-tables'],
+      collectionIds: ['col-festive'],
+    }),
+    line({
+      lineId: 'L4',
+      productId: 'prod-4',
+      variantId: 'var-4',
+      baseUnitPaise: 400_000,
+      categoryIds: ['cat-tables', 'cat-clearance'],
+      collectionIds: ['col-festive'],
+    }),
+  ];
+
+  const discountsOf = (ctx: PricingContext) =>
+    calculate(ctx, requestFor(lines)).breakdown.lines.map((row) => row.discountPaise);
+
+  it('honours category and collection targets and both kinds of exclusion', () => {
+    const festive = coupon({
+      id: 'c-festive',
+      code: 'FESTIVE10',
+      type: 'PERCENT',
+      valueBp: 1000,
+      appliesTo: {
+        categoryIds: ['cat-sofas'],
+        collectionIds: ['col-festive'],
+        excludeProductIds: ['prod-2'],
+        excludeCategoryIds: ['cat-clearance'],
+      },
+    });
+
+    const { breakdown } = calculate(context({ lines, coupon: festive }), requestFor(lines));
+
+    // Covered: L1 (sofa category) and L3 (festive collection). L2 and L4 are excluded.
+    // 10% of (₹10,000 + ₹3,000) = ₹1,300, allocated ₹1,000 / ₹300.
+    expect(breakdown.lines.map((row) => row.discountPaise)).toStrictEqual([100_000, 0, 30_000, 0]);
+    expect(breakdown.discountPaise).toBe(130_000);
+    expect(breakdown.appliedCouponCode).toBe('FESTIVE10');
+  });
+
+  it('honours product and variant targets', () => {
+    const targeted = coupon({
+      id: 'c-targeted',
+      code: 'PICKED500',
+      type: 'FIXED',
+      valuePaise: 50_000,
+      appliesTo: { productIds: ['prod-2'], variantIds: ['var-4'] },
+    });
+
+    // ₹500 over L2 (₹6,000) and L4 (₹4,000) in proportion: ₹300 and ₹200.
+    expect(discountsOf(context({ lines, coupon: targeted }))).toStrictEqual([0, 30_000, 0, 20_000]);
+  });
+
+  it('refuses a coupon that covers nothing in the cart and says why', () => {
+    const elsewhere = coupon({
+      id: 'c-elsewhere',
+      code: 'ELSEWHERE',
+      type: 'PERCENT',
+      valueBp: 1000,
+      appliesTo: { productIds: ['prod-not-in-cart'] },
+    });
+
+    const { breakdown, trace } = calculate(
+      context({ lines, coupon: elsewhere }),
+      requestFor(lines),
+      {
+        collectTrace: true,
+      },
+    );
+
+    expect(breakdown.discountPaise).toBe(0);
+    expect(breakdown.appliedCouponCode).toBeUndefined();
+    expect(trace).toContainEqual({
+      step: 'coupon',
+      ruleId: 'c-elsewhere',
+      ruleName: 'Coupon ELSEWHERE',
+      matched: false,
+      reason: 'no eligible items in the cart',
+    });
+  });
+});
+
+describe('a coupon next to an automatic discount (step 8)', () => {
+  const sofa = line({ baseUnitPaise: 1_000_000 });
+  const houseRule = lineRule({
+    id: 'rule-house',
+    code: 'HOUSE1000',
+    actions: [{ type: 'FIXED', valuePaise: 100_000 }],
+  });
+
+  it('refuses a non-stackable coupon once a rule has discounted the cart', () => {
+    const solo = coupon({
+      id: 'c-solo',
+      code: 'SOLO10',
+      type: 'PERCENT',
+      valueBp: 1000,
+      isStackable: false,
+    });
+
+    const { breakdown, trace } = calculate(
+      context({ lines: [sofa], discountRules: [houseRule], coupon: solo }),
+      request(),
+      { collectTrace: true },
+    );
+
+    expect(breakdown.discountPaise).toBe(100_000);
+    expect(breakdown.appliedCouponCode).toBeUndefined();
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'coupon',
+        ruleId: 'c-solo',
+        matched: false,
+        reason: 'it does not combine with the discount already applied',
+      }),
+    );
+  });
+
+  it('applies a stackable coupon on the price the rule left, and traces the amount', () => {
+    const stacking = coupon({ id: 'c-stack', code: 'STACK10', type: 'PERCENT', valueBp: 1000 });
+
+    const { breakdown, trace } = calculate(
+      context({ lines: [sofa], discountRules: [houseRule], coupon: stacking }),
+      request(),
+      { collectTrace: true },
+    );
+
+    // ₹1,000 from the rule, then 10% of the remaining ₹9,000.
+    expect(breakdown.discountPaise).toBe(190_000);
+    expect(breakdown.appliedCouponCode).toBe('STACK10');
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'coupon',
+        ruleId: 'c-stack',
+        matched: true,
+        amountPaise: -90_000,
+      }),
+    );
+  });
+
+  it('does not report a coupon worth nothing as applied', () => {
+    const empty = coupon({ id: 'c-zero', code: 'ZERO', type: 'FIXED', valuePaise: 0 });
+
+    const { breakdown, trace } = calculate(context({ lines: [sofa], coupon: empty }), request(), {
+      collectTrace: true,
+    });
+
+    expect(breakdown.discountPaise).toBe(0);
+    expect(breakdown.appliedCouponCode).toBeUndefined();
+    expect(codesOf(breakdown.lines[0]!.components)).not.toContain('COUPON_ZERO');
+    expect(trace).toContainEqual(
+      expect.objectContaining({ step: 'coupon', ruleId: 'c-zero', matched: false }),
+    );
+  });
+});
+
+describe('shipping bands by item count and the free-shipping coupon trace', () => {
+  const band = (overrides: Partial<RateFixture> & Pick<RateFixture, 'id'>): RateFixture => ({
+    zoneId: 'zone-1',
+    zoneCode: 'METRO',
+    method: 'STANDARD',
+    name: overrides.id,
+    conditionType: 'ITEM_COUNT',
+    minValue: null,
+    maxValue: null,
+    basePaise: 0,
+    perUnitPaise: null,
+    freeAbovePaise: null,
+    etaMinDays: 2,
+    etaMaxDays: 5,
+    priority: 10,
+    ...overrides,
+  });
+
+  const few = band({
+    id: 'few',
+    minValue: 1,
+    maxValue: 2,
+    basePaise: 49_900,
+    perUnitPaise: 10_000,
+  });
+  const many = band({ id: 'many', minValue: 3, basePaise: 99_900, priority: 20 });
+
+  it('chooses the band for the number of items and charges its per-unit extra', () => {
+    const ctx = context({ shippingRates: [few, many] });
+
+    const two = calculate(ctx, request(2)).breakdown;
+    const three = calculate(ctx, request(3)).breakdown;
+
+    // Two items: ₹499 + ₹100 for the second. Three items: the flat ₹999 band.
+    expect(two.shippingPaise).toBe(59_900);
+    expect(two.grandTotalPaise).toBe(2_000_000 + 360_000 + 59_900);
+    expect(three.shippingPaise).toBe(99_900);
+    expect(three.grandTotalPaise).toBe(3_000_000 + 540_000 + 99_900);
+  });
+
+  it('names the free-shipping coupon as the reason the charge is zero', () => {
+    const freeShip = coupon({ id: 'c-ship', code: 'SHIPFREE', type: 'FREE_SHIPPING' });
+
+    const { breakdown, trace } = calculate(
+      context({ shippingRates: [few], coupon: freeShip }),
+      request(1),
+      { collectTrace: true },
+    );
+
+    expect(breakdown.shippingPaise).toBe(0);
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'shipping',
+        ruleId: 'few',
+        amountPaise: 0,
+        reason: 'free shipping coupon',
+      }),
+    );
+  });
+});
+
+describe('the engine refuses what it cannot explain', () => {
+  it('throws for a requested line that has no pricing context', () => {
+    let caught: unknown;
+    try {
+      calculate(context(), {
+        ...request(),
+        lines: [{ lineId: 'GHOST', productId: 'prod-x', qty: 1 }],
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(PricingInvariantError);
+    expect((caught as PricingInvariantError).details).toStrictEqual({ lineId: 'GHOST' });
+  });
+
+  it('throws when one line’s components stop summing to that line’s total', () => {
+    const { breakdown } = calculate(context(), request());
+    const original = breakdown.lines[0]!;
+    const tampered = {
+      ...breakdown,
+      lines: [
+        {
+          ...original,
+          components: original.components.map((component, index) =>
+            index === 0 ? { ...component, amountPaise: component.amountPaise + 1 } : component,
+          ),
+        },
+      ],
+    };
+
+    let caught: unknown;
+    try {
+      pricingEngine.assertInvariant(tampered);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(PricingInvariantError);
+    expect((caught as PricingInvariantError).message).toBe(
+      'Line components do not sum to the line total',
+    );
+    expect((caught as PricingInvariantError).details).toMatchObject({
+      lineId: 'L1',
+      componentSum: 1_180_001,
+      totalPaise: 1_180_000,
+    });
+  });
+});
+
+describe('the cart-level entry point', () => {
+  it('prices every line of a cart and totals them', () => {
+    const lines = [
+      line({ lineId: 'L1', productId: 'prod-1', variantId: 'var-1', baseUnitPaise: 1_000_000 }),
+      line({ lineId: 'L2', productId: 'prod-2', variantId: 'var-2', baseUnitPaise: 250_000 }),
+    ];
+
+    const { breakdown } = pricingEngine.calculateCart(
+      context({ lines }),
+      requestFor(lines, [1, 2]),
+    );
+
+    // ₹10,000 + 2 x ₹2,500 = ₹15,000, plus 18% GST of ₹2,700.
+    expect(breakdown.lines.map((row) => row.subtotalPaise)).toStrictEqual([1_000_000, 500_000]);
+    expect(breakdown.subtotalPaise).toBe(1_500_000);
+    expect(breakdown.taxPaise).toBe(270_000);
+    expect(breakdown.grandTotalPaise).toBe(1_770_000);
+  });
+});

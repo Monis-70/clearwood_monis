@@ -1,0 +1,1114 @@
+import request from 'supertest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { payment as paymentDriver } from '../src/container';
+import type { MockPaymentDriver } from '../src/drivers/payment';
+import { passwordService } from '../src/modules/auth/password.service';
+import { checkoutService } from '../src/modules/orders/checkout.service';
+import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
+import { checkoutSessionRepository } from '../src/repositories/order.repository';
+import { AppError } from '../src/utils/AppError';
+
+import { setStockForProduct } from './helpers/stock';
+
+/**
+ * The checkout session between "open checkout" and "order placed": reading it back with a fresh
+ * quote, amending it, saved and inline addresses, the refusals on the way to an order, a placement
+ * that waits for another in flight, provider failure, and the coupon slot a placement reserves.
+ *
+ * Driven through the HTTP API the storefront uses. Where two requests have to interleave in one
+ * exact order, the interleaving is pinned with a spy on the service step it happens at, never with
+ * a sleep; the outcome each test asserts is the system's, not the spy's.
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const ADMIN_PASSWORD = 'Rosewood-Teak-2026';
+const CUSTOMER_PASSWORD = 'CheckoutTester@2026';
+const TAG = Math.random().toString(36).slice(2, 8);
+
+const mock = paymentDriver as MockPaymentDriver;
+
+/* ------------------------------------------------------------------ helpers */
+
+interface Session {
+  header: string;
+  csrf: string;
+  id: string;
+}
+
+interface Breakdown {
+  grandTotalPaise: number;
+  appliedCouponCode?: string;
+  placeOfSupply: { buyerStateCode: string; isIntraState: boolean };
+  taxSplit: { cgstPaise: number; sgstPaise: number; igstPaise: number };
+}
+
+interface CheckoutBody {
+  id: string;
+  cartId: string;
+  orderId: string | null;
+  step: string;
+  status: string;
+  contactEmail: string | null;
+  shippingAddress: Record<string, unknown> | null;
+  billingAddress: Record<string, unknown> | null;
+  sameAsShipping: boolean;
+  breakdown: Breakdown;
+  quotedTotalPaise: number;
+  quoteHash: string;
+  priceChanged: boolean;
+  methods: { provider: string; isAvailable: boolean; unavailableReason: string | null }[];
+  issues: { code: string; severity: string; lineId: string | null }[];
+  isCheckoutReady: boolean;
+  codAvailable: boolean;
+}
+
+function cookiesOf(response: request.Response): string[] {
+  const raw = response.headers['set-cookie'];
+  return Array.isArray(raw) ? raw : raw ? [raw] : [];
+}
+
+function sessionFrom(response: request.Response, csrfCookie: string, id: string): Session {
+  const cookies = cookiesOf(response);
+  return {
+    header: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+    csrf:
+      cookies
+        .find((cookie) => cookie.startsWith(`${csrfCookie}=`))
+        ?.split(';')[0]
+        ?.split('=')[1] ?? '',
+    id,
+  };
+}
+
+async function admin(email: string, roleCode: string): Promise<Session> {
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
+  const user = await prisma.adminUser.upsert({
+    where: { email },
+    update: { status: 'ACTIVE', failedLoginCount: 0, lockedUntil: null, deletedAt: null },
+    create: {
+      email,
+      name: `Checkout ${roleCode}`,
+      passwordHash: await passwordService.hash(ADMIN_PASSWORD),
+      status: 'ACTIVE',
+    },
+  });
+
+  await prisma.adminUserRole.upsert({
+    where: { adminUserId_roleId: { adminUserId: user.id, roleId: role.id } },
+    update: {},
+    create: { adminUserId: user.id, roleId: role.id },
+  });
+
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: ADMIN_PASSWORD });
+  expect(login.status).toBe(200);
+
+  return sessionFrom(login, 'cw_adm_csrf', user.id);
+}
+
+async function customer(name: string): Promise<Session> {
+  const email = `checkout.${name}.${TAG}@example.com`;
+  const row = await prisma.customer.create({
+    data: {
+      email,
+      name: `Checkout ${name}`,
+      status: 'ACTIVE',
+      passwordHash: await passwordService.hash(CUSTOMER_PASSWORD),
+      emailVerifiedAt: new Date(),
+    },
+  });
+
+  const login = await request(app)
+    .post(`${API}/auth/login`)
+    .send({ identifier: email, password: CUSTOMER_PASSWORD });
+  expect(login.status).toBe(200);
+
+  return sessionFrom(login, 'cw_cus_csrf', row.id);
+}
+
+function as(session: Session) {
+  const withCsrf = (req: request.Test) =>
+    req.set('Cookie', session.header).set('X-CSRF-Token', session.csrf);
+
+  return {
+    get: (url: string) => request(app).get(`${API}${url}`).set('Cookie', session.header),
+    post: (url: string) => withCsrf(request(app).post(`${API}${url}`)),
+    patch: (url: string) => withCsrf(request(app).patch(`${API}${url}`)),
+  };
+}
+
+/** A guest browser that carries its signed cart cookie forward by hand. */
+class Shopper {
+  cookie = '';
+
+  private capture(response: request.Response): request.Response {
+    const cart = cookiesOf(response).find((value) => value.startsWith('cw_cart='));
+    if (cart) this.cookie = cart.split(';')[0]!;
+    return response;
+  }
+
+  private send(req: request.Test, body?: unknown): Promise<request.Response> {
+    const withCookie = this.cookie ? req.set('Cookie', this.cookie) : req;
+    return withCookie.send(body ?? {}).then((response) => this.capture(response));
+  }
+
+  get(url: string): Promise<request.Response> {
+    const req = request(app).get(`${API}${url}`);
+    return (this.cookie ? req.set('Cookie', this.cookie) : req).then((response) =>
+      this.capture(response),
+    );
+  }
+
+  post(url: string, body?: unknown) {
+    return this.send(request(app).post(`${API}${url}`), body);
+  }
+
+  patch(url: string, body?: unknown) {
+    return this.send(request(app).patch(`${API}${url}`), body);
+  }
+
+  delete(url: string) {
+    return this.send(request(app).delete(`${API}${url}`));
+  }
+}
+
+interface Line {
+  productId: string;
+  variantId: string;
+}
+
+async function lineOf(slug: string): Promise<Line> {
+  const product = await prisma.product.findUniqueOrThrow({
+    where: { slug },
+    include: { variants: { where: { deletedAt: null }, orderBy: { sku: 'asc' }, take: 1 } },
+  });
+  return { productId: product.id, variantId: product.variants[0]!.id };
+}
+
+const MUMBAI = {
+  fullName: 'Checkout Tester',
+  phone: '919810000123',
+  line1: '14 Marine Drive',
+  city: 'Mumbai',
+  state: 'Maharashtra',
+  stateCode: 'MH',
+  pincode: '400001',
+};
+const SURAT = {
+  ...MUMBAI,
+  line1: '3 Ring Road',
+  city: 'Surat',
+  state: 'Gujarat',
+  stateCode: 'GJ',
+  pincode: '395001',
+};
+const BHUBANESWAR = {
+  ...MUMBAI,
+  line1: '8 Janpath',
+  city: 'Bhubaneswar',
+  state: 'Odisha',
+  stateCode: 'OR',
+  pincode: '751001',
+};
+/** Marked "we do not deliver here" by the admin in the test that uses it. */
+const UNSERVED = {
+  ...MUMBAI,
+  line1: '1 Backwater Lane',
+  city: 'Kochi',
+  state: 'Kerala',
+  stateCode: 'KL',
+  pincode: '682999',
+};
+
+let contactSequence = 0;
+
+/** A buyer nobody has seen, so "first order" and "once per customer" start clean. */
+function newContact(): { email: string; phone: string } {
+  contactSequence += 1;
+  const digits = `${Date.now() % 1_000_000}${contactSequence}`.padStart(8, '0').slice(-8);
+  return { email: `checkout.${TAG}.${contactSequence}@example.com`, phone: `9198${digits}` };
+}
+
+/** A guest with one line in the cart and an open checkout. */
+async function readySession(
+  slug: string,
+  options: { qty?: number; couponCode?: string; address?: typeof MUMBAI } = {},
+): Promise<{ shopper: Shopper; session: CheckoutBody; line: Line }> {
+  const shopper = new Shopper();
+  const line = await lineOf(slug);
+
+  const added = await shopper.post('/cart/items', { ...line, qty: options.qty ?? 1 });
+  expect(added.status, JSON.stringify(added.body)).toBe(201);
+
+  if (options.couponCode) {
+    const applied = await shopper.post('/cart/coupon', { code: options.couponCode });
+    expect(applied.body.data.coupon.applied, JSON.stringify(applied.body)).toBe(true);
+  }
+
+  const init = await shopper.post('/checkout/init', {
+    contact: newContact(),
+    shippingAddress: options.address ?? MUMBAI,
+    sameAsShipping: true,
+  });
+  expect(init.status, JSON.stringify(init.body)).toBe(201);
+
+  return { shopper, session: init.body.data as CheckoutBody, line };
+}
+
+function place(shopper: Shopper, sessionId: string, provider: 'RAZORPAY' | 'COD') {
+  return shopper.post(`/checkout/${sessionId}/place`, { paymentProvider: provider });
+}
+
+const variantRow = (variantId: string) =>
+  prisma.productVariant.findUniqueOrThrow({ where: { id: variantId } });
+
+const SLUGS = [
+  'mahseer-counter-stool',
+  'nilgiri-rocking-chair',
+  'pathshala-study-chair',
+  'atithi-visitor-chair',
+  'goli-pouffe',
+  'taal-bar-stool',
+  'paas-sofa-side-table',
+  'chai-balcony-table',
+  'bindu-side-table',
+  'sukhad-foam-mattress',
+  'karya-office-chair',
+  'vani-dining-bench',
+  'konark-storage-bench',
+  'veda-armchair',
+  'neel-single-seater-sofa',
+  'dridh-bonnell-mattress',
+  'choti-balcony-set',
+  'jhula-balcony-swing',
+  'vishram-storage-ottoman',
+];
+
+let superAdmin: Session;
+
+beforeAll(async () => {
+  superAdmin = await admin(`checkout.super.${TAG}@clearwood.local`, 'SUPER_ADMIN');
+  mock.setScenario('success');
+  // Through inventory.service, so every unit this file sells has a ledger entry explaining it.
+  for (const slug of SLUGS) await setStockForProduct(slug, 50);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  mock.setScenario('success');
+});
+
+/* ------------------------------------------------------------- reading */
+
+describe('reading a checkout session', () => {
+  it('shows the owner the session with a fresh quote and hides it from everyone else', async () => {
+    const shopper = new Shopper();
+    await shopper.post('/cart/items', { ...(await lineOf('mahseer-counter-stool')), qty: 1 });
+    const init = await shopper.post('/checkout/init', {
+      contact: newContact(),
+      shippingAddress: {
+        ...MUMBAI,
+        line2: 'Second floor',
+        landmark: 'Opposite the clock tower',
+        deliveryInstructions: 'Ring twice',
+      },
+      sameAsShipping: true,
+      customerNote: 'Please call before delivery',
+    });
+    expect(init.status).toBe(201);
+    const opened = init.body.data as CheckoutBody;
+
+    const read = await shopper.get(`/checkout/${opened.id}`);
+    expect(read.status).toBe(200);
+    expect(read.body.success).toBe(true);
+
+    const session = read.body.data as CheckoutBody;
+    expect(session).toMatchObject({
+      id: opened.id,
+      cartId: opened.cartId,
+      orderId: null,
+      step: 'REVIEW',
+      status: 'ACTIVE',
+      priceChanged: false,
+      quotedTotalPaise: opened.breakdown.grandTotalPaise,
+      isCheckoutReady: true,
+    });
+    expect(session.breakdown.grandTotalPaise).toBe(opened.breakdown.grandTotalPaise);
+    expect(session.breakdown.grandTotalPaise).toBeGreaterThan(0);
+    expect(session.shippingAddress).toMatchObject({
+      type: 'SHIPPING',
+      line1: MUMBAI.line1,
+      line2: 'Second floor',
+      landmark: 'Opposite the clock tower',
+      deliveryInstructions: 'Ring twice',
+      altPhone: null,
+    });
+    expect(session.billingAddress).toMatchObject({
+      type: 'BILLING',
+      line1: MUMBAI.line1,
+      line2: 'Second floor',
+    });
+    expect(session.methods.map((method) => method.provider)).toStrictEqual(['RAZORPAY', 'COD']);
+
+    // A miss and somebody else's session look identical, so ids cannot be probed.
+    const stranger = new Shopper();
+    await stranger.post('/cart/items', { ...(await lineOf('mahseer-counter-stool')), qty: 1 });
+    for (const response of [
+      await stranger.get(`/checkout/${opened.id}`),
+      await request(app).get(`${API}/checkout/${opened.id}`),
+    ]) {
+      expect(response.status).toBe(404);
+      expect(response.body).toMatchObject({ success: false, error: { code: 'NOT_FOUND' } });
+    }
+  });
+
+  it('flags a price that moved since the quote without changing what was agreed', async () => {
+    const { shopper, session, line } = await readySession('nilgiri-rocking-chair');
+    const product = await prisma.product.findUniqueOrThrow({ where: { id: line.productId } });
+
+    try {
+      await prisma.product.update({
+        where: { id: product.id },
+        data: { basePricePaise: product.basePricePaise + 500_000 },
+      });
+
+      const read = await shopper.get(`/checkout/${session.id}`);
+      expect(read.status).toBe(200);
+      const current = read.body.data as CheckoutBody;
+
+      expect(current.priceChanged).toBe(true);
+      expect(current.quotedTotalPaise).toBe(session.breakdown.grandTotalPaise);
+      // ₹5,000 more on the unit, plus its 18% GST: at least ₹5,000 more in total.
+      expect(current.breakdown.grandTotalPaise).toBeGreaterThanOrEqual(
+        session.breakdown.grandTotalPaise + 500_000,
+      );
+    } finally {
+      await prisma.product.update({
+        where: { id: product.id },
+        data: { basePricePaise: product.basePricePaise },
+      });
+    }
+
+    const settled = await shopper.get(`/checkout/${session.id}`);
+    expect(settled.body.data.priceChanged).toBe(false);
+  });
+});
+
+/* ------------------------------------------------------------ amending */
+
+describe('amending a checkout session', () => {
+  it('records the contact, notes and payment choice on the session', async () => {
+    const { shopper, session } = await readySession('pathshala-study-chair');
+    const contact = newContact();
+
+    const patched = await shopper.patch(`/checkout/${session.id}`, {
+      contact,
+      customerNote: 'Leave with the guard',
+      giftMessage: 'Happy housewarming!',
+      paymentProvider: 'COD',
+      paymentMethodHint: 'cash',
+      sameAsShipping: true,
+    });
+
+    expect(patched.status).toBe(200);
+    expect(patched.body.data).toMatchObject({
+      id: session.id,
+      contactEmail: contact.email,
+      priceChanged: false,
+      shippingAddress: { line1: MUMBAI.line1, pincode: MUMBAI.pincode },
+    });
+
+    const row = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: session.id } });
+    expect(row).toMatchObject({
+      contactEmail: contact.email,
+      customerNote: 'Leave with the guard',
+      giftMessage: 'Happy housewarming!',
+      paymentProvider: 'COD',
+      paymentMethodHint: 'cash',
+      sameAsShipping: true,
+      quoteHash: session.quoteHash,
+    });
+  });
+
+  it('re-quotes for a new delivery state, so placing straight after does not answer PRICE_CHANGED', async () => {
+    const { shopper, session } = await readySession('atithi-visitor-chair');
+    expect(session.breakdown.placeOfSupply).toMatchObject({
+      buyerStateCode: 'MH',
+      isIntraState: true,
+    });
+
+    const patched = await shopper.patch(`/checkout/${session.id}`, { shippingAddress: SURAT });
+    expect(patched.status).toBe(200);
+
+    const moved = patched.body.data as CheckoutBody;
+    expect(moved.shippingAddress).toMatchObject({
+      type: 'SHIPPING',
+      city: 'Surat',
+      pincode: '395001',
+    });
+    // sameAsShipping still holds, so the billing copy follows the new address.
+    expect(moved.billingAddress).toMatchObject({ type: 'BILLING', pincode: '395001' });
+    // Gujarat is another state: GST becomes IGST.
+    expect(moved.breakdown.placeOfSupply).toMatchObject({
+      buyerStateCode: 'GJ',
+      isIntraState: false,
+    });
+    expect(moved.breakdown.taxSplit.igstPaise).toBeGreaterThan(0);
+    expect(moved.breakdown.taxSplit.cgstPaise).toBe(0);
+    expect(moved.priceChanged).toBe(false);
+    expect(moved.quotedTotalPaise).toBe(moved.breakdown.grandTotalPaise);
+
+    const cart = await prisma.cart.findUniqueOrThrow({ where: { id: session.cartId } });
+    expect(cart.pincode).toBe('395001');
+
+    const placed = await place(shopper, session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    expect(placed.body.data.amountPaise).toBe(moved.breakdown.grandTotalPaise);
+
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id: placed.body.data.orderId },
+      include: { addresses: true },
+    });
+    expect(order.placeOfSupply).toBe('GJ');
+    expect(order.addresses.map((address) => [address.type, address.pincode]).sort()).toStrictEqual([
+      ['BILLING', '395001'],
+      ['SHIPPING', '395001'],
+    ]);
+  });
+
+  it('refuses to amend a session that has already placed its order', async () => {
+    const { shopper, session } = await readySession('goli-pouffe');
+    const placed = await place(shopper, session.id, 'RAZORPAY');
+    expect(placed.status).toBe(201);
+
+    const refused = await shopper.patch(`/checkout/${session.id}`, { customerNote: 'Too late' });
+    expect(refused.status).toBe(409);
+    expect(refused.body).toMatchObject({
+      success: false,
+      error: { code: 'CHECKOUT_ALREADY_PLACED' },
+    });
+
+    const row = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: session.id } });
+    expect(row.customerNote).toBeNull();
+    expect(row.orderId).toBe(placed.body.data.orderId);
+  });
+
+  it('keeps one active session per cart: opening checkout again updates it', async () => {
+    const { shopper, session } = await readySession('taal-bar-stool');
+    const second = newContact();
+
+    const again = await shopper.post('/checkout/init', {
+      contact: second,
+      shippingAddress: SURAT,
+      sameAsShipping: true,
+    });
+
+    expect(again.status).toBe(201);
+    expect(again.body.data).toMatchObject({ id: session.id, contactEmail: second.email });
+    expect(again.body.data.shippingAddress).toMatchObject({ pincode: '395001' });
+
+    const sessions = await prisma.checkoutSession.findMany({ where: { cartId: session.cartId } });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]!.contactEmail).toBe(second.email);
+  });
+});
+
+/* ------------------------------------------------------- saved addresses */
+
+describe('saved addresses at checkout', () => {
+  async function saveAddress(session: Session, body: Record<string, unknown>) {
+    const created = await as(session).post('/me/addresses').send(body);
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    return created.body.data as { id: string; version: number };
+  }
+
+  it('snapshots a saved shipping and a separate saved billing address onto the order', async () => {
+    const shopper = await customer('book');
+    const home = await saveAddress(shopper, { ...MUMBAI, label: 'Home' });
+    const office = await saveAddress(shopper, {
+      ...SURAT,
+      label: 'Office',
+      line2: 'Floor 5',
+      altPhone: '919810000456',
+    });
+
+    await as(shopper)
+      .post('/cart/items')
+      .send({ ...(await lineOf('paas-sofa-side-table')), qty: 1 });
+    const init = await as(shopper).post('/checkout/init').send({
+      shippingAddressId: home.id,
+      sameAsShipping: false,
+      billingAddressId: office.id,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    const opened = init.body.data as CheckoutBody;
+    expect(opened.shippingAddress).toMatchObject({
+      type: 'SHIPPING',
+      line1: MUMBAI.line1,
+      pincode: '400001',
+    });
+    expect(opened.billingAddress).toMatchObject({
+      type: 'BILLING',
+      line1: SURAT.line1,
+      line2: 'Floor 5',
+      pincode: '395001',
+    });
+    expect(opened.billingAddress!.altPhone).not.toBeNull();
+
+    const stored = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: opened.id } });
+    expect(stored).toMatchObject({
+      shippingAddressId: home.id,
+      billingAddressId: office.id,
+      sameAsShipping: false,
+    });
+
+    // The owner reads it back signed in; the address book is the source, the session a snapshot.
+    const read = await as(shopper).get(`/checkout/${opened.id}`);
+    expect(read.status).toBe(200);
+    expect(read.body.data.billingAddress).toMatchObject({ line1: SURAT.line1 });
+
+    const placed = await as(shopper)
+      .post(`/checkout/${opened.id}/place`)
+      .send({ paymentProvider: 'RAZORPAY' });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+
+    // Editing the saved address afterwards never rewrites the order.
+    const edited = await as(shopper)
+      .patch(`/me/addresses/${home.id}`)
+      .send({ line1: '99 Changed Street', version: home.version });
+    expect(edited.status).toBe(200);
+
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id: placed.body.data.orderId },
+      include: { addresses: true },
+    });
+    const shipping = order.addresses.find((address) => address.type === 'SHIPPING')!;
+    const billing = order.addresses.find((address) => address.type === 'BILLING')!;
+    expect(shipping).toMatchObject({ line1: MUMBAI.line1, sourceAddressId: home.id });
+    expect(billing).toMatchObject({
+      line1: SURAT.line1,
+      line2: 'Floor 5',
+      sourceAddressId: office.id,
+    });
+  });
+
+  it('takes an inline billing address in place of a saved one', async () => {
+    const shopper = await customer('inline');
+    const home = await saveAddress(shopper, { ...MUMBAI, label: 'Home' });
+
+    await as(shopper)
+      .post('/cart/items')
+      .send({ ...(await lineOf('paas-sofa-side-table')), qty: 1 });
+    const init = await as(shopper).post('/checkout/init').send({
+      shippingAddressId: home.id,
+      sameAsShipping: true,
+    });
+    expect(init.status).toBe(201);
+    const opened = init.body.data as CheckoutBody;
+
+    const patched = await as(shopper)
+      .patch(`/checkout/${opened.id}`)
+      .send({ sameAsShipping: false, billingAddress: { ...SURAT, fullName: 'Accounts Desk' } });
+    expect(patched.status, JSON.stringify(patched.body)).toBe(200);
+    expect(patched.body.data.billingAddress).toMatchObject({
+      type: 'BILLING',
+      fullName: 'Accounts Desk',
+      pincode: '395001',
+    });
+    expect(patched.body.data.shippingAddress).toMatchObject({ line1: MUMBAI.line1 });
+
+    const stored = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: opened.id } });
+    expect(stored.billingAddressId).toBeNull();
+    expect(stored.sameAsShipping).toBe(false);
+  });
+
+  it('refuses a saved address the shopper cannot use, and opens nothing', async () => {
+    const owner = await customer('owner');
+    const theirs = await saveAddress(owner, { ...MUMBAI, label: 'Theirs' });
+
+    const shopper = await customer('borrower');
+    const mine = await saveAddress(shopper, { ...MUMBAI, label: 'Mine' });
+    await as(shopper)
+      .post('/cart/items')
+      .send({ ...(await lineOf('chai-balcony-table')), qty: 1 });
+
+    const foreignShipping = await as(shopper)
+      .post('/checkout/init')
+      .send({ shippingAddressId: theirs.id, sameAsShipping: true });
+    const foreignBilling = await as(shopper).post('/checkout/init').send({
+      shippingAddressId: mine.id,
+      sameAsShipping: false,
+      billingAddressId: theirs.id,
+    });
+    for (const response of [foreignShipping, foreignBilling]) {
+      expect(response.status).toBe(404);
+      expect(response.body).toMatchObject({ success: false, error: { code: 'NOT_FOUND' } });
+    }
+
+    // A guest has no address book at all.
+    const guest = new Shopper();
+    await guest.post('/cart/items', { ...(await lineOf('chai-balcony-table')), qty: 1 });
+    const guestShipping = await guest.post('/checkout/init', {
+      shippingAddressId: mine.id,
+      sameAsShipping: true,
+    });
+    const guestBilling = await guest.post('/checkout/init', {
+      shippingAddress: MUMBAI,
+      sameAsShipping: false,
+      billingAddressId: mine.id,
+    });
+    for (const response of [guestShipping, guestBilling]) {
+      // Signed out is 401; the code is not pinned here because AUDIT A-149 renames it.
+      expect(response.status).toBe(401);
+      expect(response.body.success).toBe(false);
+    }
+
+    const carts = await prisma.cart.findMany({
+      where: {
+        OR: [{ customerId: shopper.id }, { sessionId: guest.cookie.split('=')[1]!.split('.')[0] }],
+      },
+      select: { id: true },
+    });
+    expect(carts).toHaveLength(2);
+    expect(
+      await prisma.checkoutSession.count({
+        where: { cartId: { in: carts.map((cart) => cart.id) } },
+      }),
+    ).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------ opening checkout */
+
+describe('opening a checkout', () => {
+  it('refuses a cart the shopper has just emptied', async () => {
+    const shopper = new Shopper();
+    const added = await shopper.post('/cart/items', {
+      ...(await lineOf('bindu-side-table')),
+      qty: 2,
+    });
+    const cartId = added.body.data.id as string;
+
+    const cleared = await shopper.delete('/cart');
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.data).toMatchObject({
+      id: cartId,
+      itemCount: 0,
+      quantityTotal: 0,
+      lines: [],
+    });
+    expect(await prisma.cartItem.count({ where: { cartId } })).toBe(0);
+
+    const init = await shopper.post('/checkout/init', {
+      contact: newContact(),
+      shippingAddress: MUMBAI,
+      sameAsShipping: true,
+    });
+    expect(init.status).toBe(422);
+    expect(init.body).toMatchObject({ success: false, error: { code: 'CART_EMPTY' } });
+    expect(await prisma.checkoutSession.count({ where: { cartId } })).toBe(0);
+  });
+
+  it('refuses a shipping pincode the admin has marked as not delivered to', async () => {
+    const zone = await prisma.shippingZone.findFirstOrThrow({ where: { code: 'REST_OF_INDIA' } });
+    const marked = await as(superAdmin).post('/admin/pricing/shipping-pincodes').send({
+      zoneId: zone.id,
+      pincode: UNSERVED.pincode,
+      city: UNSERVED.city,
+      state: UNSERVED.state,
+      stateCode: UNSERVED.stateCode,
+      isServiceable: false,
+    });
+    expect(marked.status, JSON.stringify(marked.body)).toBe(201);
+
+    const shopper = new Shopper();
+    const added = await shopper.post('/cart/items', {
+      ...(await lineOf('bindu-side-table')),
+      qty: 1,
+    });
+
+    const init = await shopper.post('/checkout/init', {
+      contact: newContact(),
+      shippingAddress: UNSERVED,
+      sameAsShipping: true,
+    });
+
+    expect(init.status).toBe(422);
+    expect(init.body).toMatchObject({
+      success: false,
+      error: { code: 'NOT_SERVICEABLE', details: { pincode: UNSERVED.pincode } },
+    });
+    expect(await prisma.checkoutSession.count({ where: { cartId: added.body.data.id } })).toBe(0);
+    const cart = await prisma.cart.findUniqueOrThrow({ where: { id: added.body.data.id } });
+    expect(cart.pincode).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------- placing */
+
+describe('placing an order', () => {
+  it('answers a repeated place with the order it already created', async () => {
+    const { shopper, session } = await readySession('sukhad-foam-mattress');
+
+    const first = await place(shopper, session.id, 'RAZORPAY');
+    const second = await place(shopper, session.id, 'RAZORPAY');
+
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+    expect(second.body.data).toMatchObject({
+      orderId: first.body.data.orderId,
+      orderNumber: first.body.data.orderNumber,
+      provider: 'RAZORPAY',
+      providerOrderId: first.body.data.providerOrderId,
+      amountPaise: first.body.data.amountPaise,
+    });
+    expect(first.body.data.providerOrderId).toBeTruthy();
+
+    expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(1);
+    expect(await prisma.payment.count({ where: { orderId: first.body.data.orderId } })).toBe(1);
+  });
+
+  it('waits for a placement in flight and places itself once that one fails without an order', async () => {
+    const { shopper, session } = await readySession('karya-office-chair');
+    const realAwait = checkoutService.awaitPlacement.bind(checkoutService);
+
+    let firstInside!: () => void;
+    const firstReached = new Promise<void>((resolve) => (firstInside = resolve));
+    let failFirst!: () => void;
+    const firstMayFail = new Promise<void>((resolve) => (failFirst = resolve));
+    let secondWaiting!: () => void;
+    const secondReached = new Promise<void>((resolve) => (secondWaiting = resolve));
+
+    // The first request holds the claim and then fails the way a refused cart does.
+    vi.spyOn(checkoutService, 'placeClaimed').mockImplementationOnce(async () => {
+      firstInside();
+      await firstMayFail;
+      throw new AppError(422, 'CART_NOT_CHECKOUT_READY', 'Some items need attention', {
+        issues: [],
+      });
+    });
+    vi.spyOn(checkoutService, 'awaitPlacement').mockImplementation(async (...args) => {
+      secondWaiting();
+      return realAwait(...args);
+    });
+
+    const first = place(shopper, session.id, 'RAZORPAY');
+    await firstReached;
+    const second = place(shopper, session.id, 'RAZORPAY');
+    await secondReached;
+    failFirst();
+
+    const [, placed] = await Promise.all([first, second]);
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    expect(placed.body.data).toMatchObject({ provider: 'RAZORPAY', status: 'PENDING_PAYMENT' });
+    expect(placed.body.data.providerOrderId).toBeTruthy();
+
+    const orders = await prisma.order.findMany({ where: { cartId: session.cartId } });
+    expect(orders.map((order) => order.id)).toStrictEqual([placed.body.data.orderId]);
+    const row = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: session.id } });
+    expect(row.orderId).toBe(placed.body.data.orderId);
+  });
+
+  it('gives up with 409 when the claim stays taken and no order ever appears', async () => {
+    const { shopper, session } = await readySession('vani-dining-bench');
+
+    // Every claim attempt finds another placement holding the session.
+    vi.spyOn(checkoutSessionRepository, 'claimForPlacement').mockResolvedValue(false);
+
+    const response = await place(shopper, session.id, 'RAZORPAY');
+
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({
+      success: false,
+      error: { code: 'CHECKOUT_PLACEMENT_IN_PROGRESS', details: { sessionId: session.id } },
+    });
+    expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
+    const row = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: session.id } });
+    expect(row).toMatchObject({ status: 'ACTIVE', orderId: null });
+  });
+
+  it('refuses to place once the cart needs attention, and creates nothing', async () => {
+    const { shopper, session, line } = await readySession('konark-storage-bench');
+
+    try {
+      await setStockForProduct('konark-storage-bench', 0);
+
+      const response = await place(shopper, session.id, 'RAZORPAY');
+      expect(response.status).toBe(422);
+      expect(response.body.error.code).toBe('CART_NOT_CHECKOUT_READY');
+      expect(response.body.error.details.issues).toContainEqual(
+        expect.objectContaining({ code: 'OUT_OF_STOCK', severity: 'BLOCKING' }),
+      );
+
+      expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
+      const row = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: session.id } });
+      expect(row).toMatchObject({ status: 'ACTIVE', orderId: null });
+      expect((await variantRow(line.variantId)).reservedQty).toBe(0);
+    } finally {
+      await setStockForProduct('konark-storage-bench', 50);
+    }
+  });
+
+  it('gives back every hold when the payment provider cannot open a payment', async () => {
+    const { shopper, session, line } = await readySession('veda-armchair', { qty: 2 });
+    const before = await variantRow(line.variantId);
+
+    mock.setScenario('timeout');
+    const response = await place(shopper, session.id, 'RAZORPAY');
+
+    expect(response.status).toBe(504);
+    expect(response.body).toMatchObject({
+      success: false,
+      error: { code: 'PAYMENT_PROVIDER_TIMEOUT' },
+    });
+
+    // The order was created before the provider was called; the failure closed it. (Whether the
+    // session should keep pointing at it is AUDIT A-080, so the order is found by its cart.)
+    const order = await prisma.order.findFirstOrThrow({ where: { cartId: session.cartId } });
+    expect(order).toMatchObject({ status: 'PAYMENT_FAILED', paymentStatus: 'FAILED' });
+
+    const holds = await prisma.stockReservation.findMany({ where: { orderId: order.id } });
+    expect(holds.map((hold) => [hold.variantId, hold.qty, hold.status])).toStrictEqual([
+      [line.variantId, 2, 'RELEASED'],
+    ]);
+    expect((await variantRow(line.variantId)).reservedQty).toBe(before.reservedQty);
+  });
+
+  it('refuses cash on delivery at a pincode that does not offer it', async () => {
+    const { shopper, session } = await readySession('neel-single-seater-sofa', {
+      address: BHUBANESWAR,
+    });
+
+    expect(session.codAvailable).toBe(false);
+    expect(session.methods.find((method) => method.provider === 'COD')).toEqual({
+      provider: 'COD',
+      label: 'Cash on delivery',
+      isAvailable: false,
+      unavailableReason: 'Not offered at this pincode',
+    });
+
+    const response = await place(shopper, session.id, 'COD');
+    expect(response.status).toBe(422);
+    expect(response.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'COD_UNAVAILABLE',
+        message: 'Cash on delivery is not offered at that pincode',
+      },
+    });
+    expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
+  });
+
+  it('refuses to verify a payment for a provider order nobody is waiting on', async () => {
+    const stray = await mock.createOrder({
+      amountPaise: 123_400,
+      currency: 'INR',
+      receipt: `stray-${TAG}`,
+    });
+    const completed = mock.simulateCheckout(stray.providerOrderId);
+
+    const unknown = await request(app).post(`${API}/checkout/verify`).send(completed);
+    expect(unknown.status).toBe(404);
+    expect(unknown.body).toMatchObject({
+      success: false,
+      error: { code: 'NOT_FOUND', details: { providerOrderId: stray.providerOrderId } },
+    });
+
+    const forged = await request(app)
+      .post(`${API}/checkout/verify`)
+      .send({ ...completed, signature: 'f'.repeat(completed.signature.length) });
+    expect(forged.status).toBe(400);
+    expect(forged.body.error.code).toBe('INVALID_PAYMENT_SIGNATURE');
+
+    expect(await prisma.payment.count({ where: { providerOrderId: stray.providerOrderId } })).toBe(
+      0,
+    );
+  });
+});
+
+/* ----------------------------------------------------- coupon redemptions */
+
+describe('coupon redemptions', () => {
+  it('shows the admin each redemption of a coupon as it moves from reserved to confirmed', async () => {
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: `REDEEM${TAG}`.toUpperCase(),
+        name: 'Redemption ledger',
+        type: 'PERCENT',
+        valueBp: 500,
+        isStackable: true,
+      },
+    });
+
+    const first = await readySession('dridh-bonnell-mattress', { couponCode: coupon.code });
+    const placed = await place(first.shopper, first.session.id, 'RAZORPAY');
+    expect(placed.status).toBe(201);
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: placed.body.data.orderId } });
+    expect(order.couponCode).toBe(coupon.code);
+    expect(order.discountPaise).toBeGreaterThan(0);
+
+    const detail = await as(superAdmin).get(`/admin/pricing/coupons/${coupon.id}`);
+    expect(detail.status).toBe(200);
+    expect(detail.body.data.redemptions).toEqual({ reserved: 1, confirmed: 0, released: 0 });
+
+    const reserved = await as(superAdmin).get(`/admin/pricing/coupons/${coupon.id}/redemptions`);
+    expect(reserved.status).toBe(200);
+    expect(reserved.body.success).toBe(true);
+    expect(reserved.body.data).toHaveLength(1);
+    expect(reserved.body.data[0]).toMatchObject({
+      couponId: coupon.id,
+      orderId: order.id,
+      status: 'RESERVED',
+      amountPaise: order.discountPaise,
+      confirmedAt: null,
+    });
+
+    const paid = await first.shopper.post(
+      '/checkout/verify',
+      mock.simulateCheckout(placed.body.data.providerOrderId as string),
+    );
+    expect(paid.status).toBe(200);
+
+    const second = await readySession('dridh-bonnell-mattress', { couponCode: coupon.code });
+    const placedAgain = await place(second.shopper, second.session.id, 'RAZORPAY');
+    expect(placedAgain.status).toBe(201);
+
+    const after = await as(superAdmin).get(`/admin/pricing/coupons/${coupon.id}`);
+    expect(after.body.data.redemptions).toEqual({ reserved: 1, confirmed: 1, released: 0 });
+
+    // Newest first: the second order's hold, then the first order's spent use.
+    const listed = await as(superAdmin).get(`/admin/pricing/coupons/${coupon.id}/redemptions`);
+    expect(
+      (listed.body.data as { orderId: string; status: string }[]).map((row) => [
+        row.orderId,
+        row.status,
+      ]),
+    ).toStrictEqual([
+      [placedAgain.body.data.orderId, 'RESERVED'],
+      [order.id, 'CONFIRMED'],
+    ]);
+    expect(listed.body.data[1].confirmedAt).not.toBeNull();
+  });
+
+  it('refuses a first-order coupon at reservation once the buyer has an order behind them', async () => {
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: `FIRSTONLY${TAG}`.toUpperCase(),
+        name: 'First order only',
+        type: 'FIXED',
+        valuePaise: 10_000,
+        usageLimit: 10,
+        firstOrderOnly: true,
+        isStackable: true,
+      },
+    });
+
+    // A customer whose earlier order went through (placed, awaiting payment).
+    const returning = await customer('returning');
+    await as(returning)
+      .post('/cart/items')
+      .send({ ...(await lineOf('choti-balcony-set')), qty: 1 });
+    const init = await as(returning)
+      .post('/checkout/init')
+      .send({ shippingAddress: MUMBAI, sameAsShipping: true });
+    expect(init.status).toBe(201);
+    const earlier = await as(returning)
+      .post(`/checkout/${init.body.data.id}/place`)
+      .send({ paymentProvider: 'RAZORPAY' });
+    expect(earlier.status).toBe(201);
+    const email = (await prisma.customer.findUniqueOrThrow({ where: { id: returning.id } })).email!;
+
+    // Signed in, or as a guest giving the account's verified email: the same returning buyer.
+    for (const buyer of [{ customerId: returning.id }, { contact: { email } }]) {
+      await expect(
+        couponRedemptionService.reserve({ couponId: coupon.id, amountPaise: 10_000, ...buyer }),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'COUPON_NOT_ELIGIBLE',
+        details: { couponId: coupon.id, rejectionCode: 'FIRST_ORDER_ONLY' },
+      });
+    }
+
+    // Refused before anything was taken: the slot is still there for a genuine first order.
+    expect((await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } })).usedCount).toBe(0);
+    expect(await prisma.couponRedemption.count({ where: { couponId: coupon.id } })).toBe(0);
+
+    const newcomer = await customer('newcomer');
+    const held = await couponRedemptionService.reserve({
+      couponId: coupon.id,
+      customerId: newcomer.id,
+      amountPaise: 10_000,
+    });
+    expect(held).toMatchObject({
+      couponId: coupon.id,
+      customerId: newcomer.id,
+      status: 'RESERVED',
+    });
+    expect((await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } })).usedCount).toBe(1);
+  });
+
+  it('gives the last use of a coupon to one of two racing checkouts; the other keeps nothing held', async () => {
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: `LASTONE${TAG}`.toUpperCase(),
+        name: 'The last use',
+        type: 'FIXED',
+        valuePaise: 20_000,
+        usageLimit: 1,
+        isStackable: true,
+      },
+    });
+
+    // Both checkouts were quoted while the coupon still had its one use.
+    const late = await readySession('vishram-storage-ottoman', { couponCode: coupon.code });
+    const early = await readySession('jhula-balcony-swing', { couponCode: coupon.code });
+    expect(late.session.breakdown.appliedCouponCode).toBe(coupon.code);
+    expect(early.session.breakdown.appliedCouponCode).toBe(coupon.code);
+    const lateBefore = await variantRow(late.line.variantId);
+
+    // The late placement has priced the coupon and created its order; hold it before it holds stock.
+    const realTakeHolds = checkoutService.takeHolds.bind(checkoutService);
+    let lateInside!: () => void;
+    const lateReached = new Promise<void>((resolve) => (lateInside = resolve));
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => (resume = resolve));
+    vi.spyOn(checkoutService, 'takeHolds').mockImplementationOnce(async (...args) => {
+      lateInside();
+      await gate;
+      return realTakeHolds(...args);
+    });
+
+    const lateResponse = place(late.shopper, late.session.id, 'RAZORPAY');
+    await lateReached;
+    const earlyResponse = await place(early.shopper, early.session.id, 'RAZORPAY');
+    resume();
+    const lost = await lateResponse;
+
+    expect(earlyResponse.status, JSON.stringify(earlyResponse.body)).toBe(201);
+    expect(lost.status).toBe(409);
+    expect(lost.body).toMatchObject({
+      success: false,
+      error: { code: 'COUPON_EXHAUSTED', details: { couponId: coupon.id, usageLimit: 1 } },
+    });
+
+    // The loser handed back the unit it had already put on hold.
+    expect((await variantRow(late.line.variantId)).reservedQty).toBe(lateBefore.reservedQty);
+    expect(
+      await prisma.stockReservation.count({
+        where: { variantId: late.line.variantId, status: 'RESERVED' },
+      }),
+    ).toBe(0);
+
+    // One use, and it is the winner's.
+    expect((await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } })).usedCount).toBe(1);
+    const redemptions = await prisma.couponRedemption.findMany({ where: { couponId: coupon.id } });
+    expect(redemptions.map((row) => [row.orderId, row.status])).toStrictEqual([
+      [earlyResponse.body.data.orderId, 'RESERVED'],
+    ]);
+  });
+});
