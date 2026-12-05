@@ -769,9 +769,14 @@ Contract and measurements in PROJECT_CONTEXT §51; requests in `docs/api/07-stor
 
 ## Production program Phase 1 (P0 fixes, docs/AUDIT.md) — verification
 
+Phase 1 closed A-001 – A-010, A-016, A-017 and A-160; `docs/AUDIT.md` §8 lists the commit and the
+failing-first test for each. It adds one migration (two indexes on `Order`, DB_MIGRATION_PLAN §4g):
+apply it before starting the API.
+
 ```powershell
 cd backend
-npx vitest run tests/documents.test.ts tests/repo-hygiene.test.ts tests/seed-idempotency.test.ts tests/orders-api.test.ts tests/admin-inventory-import.test.ts tests/auth-customer.test.ts
+npm run db:deploy                           # prisma migrate deploy (20261205090000_order_guest_contact_index)
+npx vitest run tests/documents.test.ts tests/repo-hygiene.test.ts tests/seed-idempotency.test.ts tests/orders-api.test.ts tests/admin-inventory-import.test.ts tests/auth-customer.test.ts tests/pricing-fixture.test.ts tests/cart-api.test.ts tests/pricing-api.test.ts tests/catalog-correctness.test.ts tests/fulfilment-api.test.ts tests/refund-execution.test.ts tests/refund-hardening.test.ts tests/refund-reservation.test.ts tests/returns.test.ts
 npm run documents:privatise                 # dry run: lists invoices/credit notes still in public storage
 npm run documents:privatise -- --apply      # moves them (copy, verify SHA-256, delete the public copy)
 ```

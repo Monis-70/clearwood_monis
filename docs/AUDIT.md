@@ -10,6 +10,9 @@
 > **Ownership.** An item is closed only by a commit that carries a test which fails without the fix
 > (PROJECT_CONTEXT §23 applies to that test). The closing commit and the test are recorded against
 > the id in the phase report.
+>
+> **Status.** Phase 1 (2026-12-05) closed A-001 – A-010, A-016, A-017 and A-160: §8 lists the
+> commit and the failing-first test for each.
 
 ---
 
@@ -1847,6 +1850,31 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** The full suite was red on every fresh checkout and green only where the stale value survives, and a configuration label was indistinguishable from a pricing regression.
 - **Fix.** Exclude `engineVersion` from the fingerprint and assert it separately against the env; re-record - after proving the current code reproduces the old fixture byte for byte under `PRICING_ENGINE_VERSION=1`.
 - **Test.** The fixture passes with `PRICING_ENGINE_VERSION` 1 and 2.
+
+---
+
+## 8. Closure log
+
+An id is closed by the commit that carries a test which fails without the fix (see **Ownership** at
+the top). Each failing-first run and its after-fix run are kept with the phase report.
+
+### Phase 1 — the LIVE P0s, A-016 and A-017 (2026-12-05)
+
+| Id    | Closed by | Test that failed without the fix                                                                                                                                                                | Notes                                                                                                                                                                       |
+| ----- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A-009 | `5a5c161` | `documents.test.ts`: `GET /media/documents/{orderId}/{number}.pdf` answers 404 in every spelling (was 200 `application/pdf`)                                                                    | Documents live under the private root; existing files move with `npm run documents:privatise` (dry run by default, `-- --apply` to move)                                    |
+| A-008 | `da86f44` | `seed-idempotency.test.ts`: edited settings, split rules, shipping zones, rates, pincodes, providers and the pickup location survive a re-seed                                                  | Also makes split accounts and shipping providers create-only, part of A-121 (the rest of A-121 stays in Phase 5)                                                            |
+| A-003 | `90c07a5` | `orders-api.test.ts`: 8 parallel places of one session create one order; `admin-inventory-import.test.ts`: 5 keyed twins write one ledger row                                                   | A replay now carries the real provider and `providerOrderId`, the replay half of A-080 (the failed-session half stays in Phase 3)                                           |
+| A-001 | `39502bc` | `auth-customer.test.ts`: 5 cases (claim on first proof, split account, contact change needs a code, register needs a password, `CONTACT_CHANGE` cannot sign in)                                 | A-063 (the email-verification token is not bound to the address) stays open, Phase 7                                                                                        |
+| A-160 | `ebb04d8` | `pricing-fixture.test.ts` under `PRICING_ENGINE_VERSION` 1 and 2                                                                                                                                | Found during Phase 1; the fixture was re-recorded only after proving byte equality under version 1                                                                          |
+| A-002 | `4d447e9` | `auth-customer.test.ts`: 25 parallel wrong guesses spend at most the cap; the right code twice at once signs in once                                                                            | In production with `OTP_DRIVER=log` the OTP routes answer 404 `CAPABILITY_OFF`                                                                                              |
+| A-006 | `c57e4f2` | `cart-api.test.ts`: an option id the variant does not carry is 422; an older line's foreign id is neither priced nor ordered                                                                    |                                                                                                                                                                             |
+| A-004 | `3b6c0f5` | `orders-api.test.ts`: a coupon below its minimum, switched off or expired is not priced and takes no slot                                                                                       |                                                                                                                                                                             |
+| A-005 | `52eee4e` | `pricing-api.test.ts` (parallel releases, confirm racing release, parallel reserves by one customer), `orders-api.test.ts` (returning customer, returning guest), `catalog-correctness.test.ts` | Migration `20261205090000_order_guest_contact_index`. A guest's contact is unverified (A-026): for guests this stops casual reuse; the guarantee is for signed-in customers |
+| A-010 | `5b2b8de` | `orders-api.test.ts`: a rival checkout cannot reserve the last piece while its order is confirmed; a failed consume is reported and swept                                                       |                                                                                                                                                                             |
+| A-007 | `a523ede` | `fulfilment-api.test.ts`: cancel and re-draft keeps the COD on one live parcel (was 0); two drafts at once collect once (was twice)                                                             | The order lock is now first in every transaction that touches an order's parcels; A-042 (recompute the remaining quantity under it) stays in Phase 4                        |
+| A-017 | `5d43088` | `refund-execution.test.ts` (second claim, parallel requests, failed retry), `returns.test.ts` (triple "Complete", resumed completion)                                                           | New return status `COMPLETING` in `shared`                                                                                                                                  |
+| A-016 | `c5550f2` | `orders-api.test.ts`: capture after a cancel, late capture after an abandon with a coupon, capture racing an abandon                                                                            | A-014 (Phase 3) stays open: a failed first attempt still fails the order, but its successful retry is now refunded in full instead of kept                                  |
 
 ---
 
