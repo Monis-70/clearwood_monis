@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { prisma } from '../src/config/prisma';
 import { createApp } from '../src/app';
 import { otpService } from '../src/modules/auth/otp.service';
+import { passwordService } from '../src/modules/auth/password.service';
 
 const app = createApp();
 
@@ -250,5 +251,181 @@ describe('customer session rotation', () => {
 
     expect(replay.status).toBe(401);
     expect(replay.body.error.code).toBe('TOKEN_REUSE');
+  });
+});
+
+/* -------------------------------------------- A-001: unproven identifiers */
+
+describe('an identifier belongs to whoever proves it (A-001)', () => {
+  interface Client {
+    cookie: string;
+    csrf: string;
+  }
+
+  function clientOf(response: request.Response): Client {
+    const cookies = (response.headers['set-cookie'] as unknown as string[] | undefined) ?? [];
+    return {
+      cookie: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+      csrf:
+        cookies
+          .find((cookie) => cookie.startsWith('cw_cus_csrf='))
+          ?.split(';')[0]
+          ?.split('=')[1] ?? '',
+    };
+  }
+
+  const PASSWORD = 'Squatter-Teak-2026';
+  let sequence = 0;
+  const unique = () => `${Date.now()}${(sequence += 1)}`.slice(-7);
+
+  async function register(body: { email: string; phone?: string }): Promise<Client> {
+    const response = await request(app)
+      .post('/api/v1/auth/register')
+      .send({ name: 'Registrant', password: PASSWORD, ...body });
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    return clientOf(response);
+  }
+
+  async function proveByCode(destination: string) {
+    await clearChallenges(destination);
+    const issued = await requestOtp(destination);
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+    return request(app)
+      .post('/api/v1/auth/otp/verify')
+      .send({ destination, code: issued.body.data.devCode, purpose: 'LOGIN' });
+  }
+
+  const refresh = (client: Client) =>
+    request(app)
+      .post('/api/v1/auth/refresh')
+      .set('Cookie', client.cookie)
+      .set('X-CSRF-Token', client.csrf)
+      .send({});
+
+  it('hands an email registered with someone else’s password to whoever proves it', async () => {
+    const email = `squatted.${unique()}@example.com`;
+    const squatter = await register({ email });
+
+    const owner = await proveByCode(email);
+    expect(owner.status).toBe(200);
+
+    // The squatter's session and password are both gone.
+    expect((await refresh(squatter)).status).toBe(401);
+    const login = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ identifier: email, password: PASSWORD });
+    expect(login.status).toBe(401);
+    expect(login.body.error.code).toBe('INVALID_CREDENTIALS');
+
+    expect(owner.body.data).toMatchObject({ isNewAccount: false, claimed: true });
+    expect(owner.body.data.customer).toMatchObject({ email, emailVerified: true });
+  });
+
+  it('removes the other unproven contact detail when a claimed phone changes hands', async () => {
+    const email = `registrant.${unique()}@example.com`;
+    const phone = `9198${unique()}1`.slice(0, 12);
+    const squatter = await register({ email, phone });
+
+    const owner = await proveByCode(phone);
+
+    expect(owner.status, JSON.stringify(owner.body)).toBe(200);
+    expect((await refresh(squatter)).status).toBe(401);
+    expect(await prisma.customer.count({ where: { email } })).toBe(0);
+    expect(owner.body.data.claimed).toBe(true);
+    expect(owner.body.data.customer).toMatchObject({ phone, phoneVerified: true, email: null });
+  });
+
+  it('gives the prover an account of their own when the account already has a proven identifier', async () => {
+    const phone = `9197${unique()}2`.slice(0, 12);
+    const email = `proven.${unique()}@example.com`;
+    const original = await prisma.customer.create({
+      data: {
+        name: 'Proven Owner',
+        email,
+        phone,
+        emailVerifiedAt: new Date(),
+        passwordHash: await passwordService.hash(PASSWORD),
+        referralCode: `CWT${unique()}`,
+      },
+    });
+
+    const prover = await proveByCode(phone);
+
+    expect(prover.status).toBe(200);
+    expect(prover.body.data.customer.id).not.toBe(original.id);
+    expect(prover.body.data).toMatchObject({ isNewAccount: true, claimed: false });
+    expect(prover.body.data.customer).toMatchObject({ phone, phoneVerified: true });
+
+    // The owner of the proven email keeps the account and its password, minus the stray phone.
+    const kept = await prisma.customer.findUniqueOrThrow({ where: { id: original.id } });
+    expect(kept).toMatchObject({ email, phone: null });
+    const login = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ identifier: email, password: PASSWORD });
+    expect(login.status).toBe(200);
+  });
+
+  it('refuses to create an account without a password', async () => {
+    const phone = `9196${unique()}3`.slice(0, 12);
+    const email = `nopassword.${unique()}@example.com`;
+
+    for (const body of [{ phone }, { email }]) {
+      const response = await request(app)
+        .post('/api/v1/auth/register')
+        .send({ name: 'No Password', ...body });
+
+      expect(response.status).toBe(422);
+      expect(response.body.error.code).toBe('PASSWORD_REQUIRED');
+      expect(clientOf(response).cookie).not.toContain('cw_cus_rt=');
+    }
+    expect(await prisma.customer.count({ where: { OR: [{ phone }, { email }] } })).toBe(0);
+  });
+
+  it('stores a new email or phone on the profile only with a code sent to it', async () => {
+    const email = `profile.${unique()}@example.com`;
+    const me = await register({ email });
+    const patch = (body: Record<string, unknown>) =>
+      request(app)
+        .patch('/api/v1/auth/me')
+        .set('Cookie', me.cookie)
+        .set('X-CSRF-Token', me.csrf)
+        .send(body);
+
+    // The profile form sends the stored email back with every save: that is not a change.
+    const renamed = await patch({ name: 'Renamed Customer', email });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.data.customer).toMatchObject({ name: 'Renamed Customer', email });
+
+    const newEmail = `moved.${unique()}@example.com`;
+    const newPhone = `9195${unique()}4`.slice(0, 12);
+    for (const [field, body] of [
+      ['email', { email: newEmail }],
+      ['phone', { phone: newPhone }],
+    ] as const) {
+      const refused = await patch(body);
+      expect(refused.status).toBe(422);
+      expect(refused.body.error).toMatchObject({
+        code: 'CONTACT_VERIFICATION_REQUIRED',
+        details: { field, purpose: 'CONTACT_CHANGE' },
+      });
+    }
+    expect(await prisma.customer.count({ where: { email } })).toBe(1);
+
+    await clearChallenges(newPhone);
+    const code = (await requestOtp(newPhone, 'CONTACT_CHANGE')).body.data.devCode as string;
+
+    // The code proves the number; it is not a way to sign in to anything.
+    const asSignIn = await request(app)
+      .post('/api/v1/auth/otp/verify')
+      .send({ destination: newPhone, code, purpose: 'CONTACT_CHANGE' });
+    expect(asSignIn.status).toBe(422);
+
+    const wrong = await patch({ phone: newPhone, phoneCode: '000000' });
+    expect(wrong.status).toBe(400);
+    expect(wrong.body.error.code).toBe('OTP_INVALID');
+
+    const moved = await patch({ phone: newPhone, phoneCode: code });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect(moved.body.data.customer).toMatchObject({ phone: newPhone, phoneVerified: true });
   });
 });

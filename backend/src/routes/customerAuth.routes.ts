@@ -52,6 +52,15 @@ const customerSessionSchema = registry.register(
   z.object({
     customer: customerSchema,
     isNewAccount: z.boolean().optional(),
+    claimed: z
+      .boolean()
+      .optional()
+      .openapi({
+        description:
+          'OTP sign-in only (A-001): the code was the first proof of anything on the account, so ' +
+          'every other session was signed out and the password and any unproven contact detail ' +
+          'were removed.',
+      }),
     tokens: z.object({
       accessToken: z.string(),
       expiresIn: z.number().int(),
@@ -97,10 +106,16 @@ registry.registerPath({
   path: path('/register'),
   tags: ['Customer auth'],
   summary: 'Create a storefront account',
+  description:
+    'Email and password (a phone number is optional). Signs in at once; the email and phone stay ' +
+    'unproven until a one-time code proves them. Without a password: 422 PASSWORD_REQUIRED - sign ' +
+    'up with `POST /auth/otp/verify` instead (A-001).',
   request: { body: { content: { 'application/json': { schema: customerRegisterSchema } } } },
   responses: {
     201: jsonContent(successBodySchema(customerSessionSchema), 'Account created'),
     ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'An account with those details already exists'),
+    422: jsonContent(errorBodySchema, 'PASSWORD_REQUIRED, VALIDATION_ERROR'),
   },
 });
 
@@ -122,6 +137,13 @@ registry.registerPath({
   path: path('/otp/verify'),
   tags: ['Customer auth'],
   summary: 'Verify a code — signs in, or creates the account if the destination is new',
+  description:
+    'A-001: a code proves the destination, and the proof decides who owns it. If the account had ' +
+    'proven it before, an ordinary sign-in. If nothing on the account was ever proven, the prover ' +
+    'claims it (`claimed: true`): every other session is signed out and the password and any ' +
+    'unproven contact detail are removed. If the account has a different proven identifier, the ' +
+    'destination is detached from it and the prover gets a new account (`isNewAccount: true`). ' +
+    'A CONTACT_CHANGE code never signs in (422).',
   request: { body: { content: { 'application/json': { schema: otpVerifySchema } } } },
   responses: {
     200: jsonContent(successBodySchema(customerSessionSchema), 'Signed in'),
@@ -154,6 +176,29 @@ registry.registerPath({
     200: jsonContent(successBodySchema(z.object({ customer: customerSchema })), 'Current customer'),
     ...unauthorised,
     ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: path('/me'),
+  tags: ['Customer auth'],
+  summary: 'Update the signed-in customer’s details',
+  description:
+    'An email or phone number equal to the stored one is not a change and needs nothing. A NEW ' +
+    'one needs `emailCode` / `phoneCode`: a one-time code from `POST /auth/otp/request` with ' +
+    '`purpose: CONTACT_CHANGE`, sent to the new value. Without it 422 ' +
+    'CONTACT_VERIFICATION_REQUIRED (`details.field` says which); a wrong code 400 OTP_INVALID; a ' +
+    'value another account holds 409 (A-001).',
+  request: {
+    body: { content: { 'application/json': { schema: customerProfileUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ customer: customerSchema })), 'Updated'),
+    ...unauthorised,
+    ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'The email or phone number belongs to another account'),
+    422: jsonContent(errorBodySchema, 'CONTACT_VERIFICATION_REQUIRED, VALIDATION_ERROR'),
   },
 });
 

@@ -277,6 +277,33 @@ Content-Type: application/json
 
 { "phone": "919810000003", "purpose": "LOGIN" }
 
+### 27a. A-001 — no account without a password: 422 PASSWORD_REQUIRED (sign up with a code instead)
+POST {{api}}/auth/register
+Content-Type: application/json
+
+{ "name": "Phone Only", "phone": "919820000778" }
+
+### 27b. A-001 — a NEW phone number needs proof: 422 CONTACT_VERIFICATION_REQUIRED
+PATCH {{api}}/auth/me
+Authorization: Bearer {{customerToken}}
+Content-Type: application/json
+
+{ "phone": "919820000779" }
+
+### 27c. …so send a CONTACT_CHANGE code to the new number (this code can never sign anybody in)
+# @name contactCode
+POST {{api}}/auth/otp/request
+Content-Type: application/json
+
+{ "phone": "919820000779", "purpose": "CONTACT_CHANGE" }
+
+### 27d. …and save it with the code: the phone is stored as verified
+PATCH {{api}}/auth/me
+Authorization: Bearer {{customerToken}}
+Content-Type: application/json
+
+{ "phone": "919820000779", "phoneCode": "{{contactCode.response.body.$.data.devCode}}" }
+
 ### 28. Resend before the cooldown -> 429 OTP_RESEND_TOO_SOON
 POST {{api}}/auth/otp/request
 Content-Type: application/json

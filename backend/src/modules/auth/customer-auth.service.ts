@@ -110,6 +110,96 @@ function assertUsable(customer: Customer): void {
   }
 }
 
+/**
+ * AUDIT A-001 — what a freshly proven email or phone number means for the account that already
+ * carries it. Whoever registered an identifier did not prove it, so the proof decides:
+ *
+ *  - proven before: an ordinary sign-in;
+ *  - unproven, and the account has a DIFFERENT proven identifier: two people have proven things
+ *    about one row, so the unproven claim is detached and the prover gets an account of their own
+ *    (`customer: null`; the caller creates it);
+ *  - unproven, and nothing on the account was ever proven: the prover is the first to prove
+ *    anything, so the account is theirs. Every session is revoked and every unproven way in - the
+ *    password, the other contact detail - is removed, because whoever set them may not be them.
+ */
+async function settleProof(
+  req: Request,
+  customer: Customer,
+  isEmail: boolean,
+): Promise<{ customer: Customer | null; claimed: boolean }> {
+  const now = new Date();
+  const signedIn = { failedLoginCount: 0, lockedUntil: null, lastLoginAt: now };
+
+  if (isEmail ? customer.emailVerifiedAt : customer.phoneVerifiedAt) {
+    const updated = await customerRepository.update(customer.id, {
+      ...signedIn,
+      ...(customer.status === 'PENDING_VERIFICATION' ? { status: 'ACTIVE' } : {}),
+    });
+    return { customer: updated, claimed: false };
+  }
+
+  const audit = {
+    entity: 'Customer',
+    entityId: customer.id,
+    actorType: 'SYSTEM' as PrincipalType,
+    realm: REALM,
+    severity: 'CRITICAL' as const,
+    requestId: req.requestId,
+    ip: clientIp(req),
+  };
+
+  if (isEmail ? customer.phoneVerifiedAt : customer.emailVerifiedAt) {
+    await customerRepository.update(
+      customer.id,
+      isEmail ? { email: null, emailVerifiedAt: null } : { phone: null, phoneVerifiedAt: null },
+    );
+    void auditService.record({
+      ...audit,
+      action: 'UPDATE',
+      meta: { released: isEmail ? 'EMAIL' : 'PHONE', reason: 'PROVEN_BY_SOMEONE_ELSE' },
+    });
+    return { customer: null, claimed: false };
+  }
+
+  await tokenService.revokeAllForPrincipal(PRINCIPAL, customer.id, 'OWNERSHIP_PROVEN');
+  const claimed = await customerRepository.update(customer.id, {
+    ...signedIn,
+    ...(isEmail
+      ? { emailVerifiedAt: now, phone: null, phoneVerifiedAt: null }
+      : { phoneVerifiedAt: now, email: null, emailVerifiedAt: null }),
+    passwordHash: null,
+    status: 'ACTIVE',
+  });
+  void auditService.record({
+    ...audit,
+    action: 'SESSION_REVOKED',
+    meta: {
+      reason: 'OWNERSHIP_PROVEN',
+      via: isEmail ? 'EMAIL' : 'PHONE',
+      passwordRemoved: customer.passwordHash !== null,
+      contactRemoved: (isEmail ? customer.phone : customer.email) !== null,
+    },
+  });
+  return { customer: claimed, claimed: true };
+}
+
+/** A-001 — a new email or phone number is stored only with a code that was sent to it. */
+async function proveNewContact(
+  destination: string,
+  code: string | undefined,
+  field: 'email' | 'phone',
+): Promise<void> {
+  if (!code) {
+    throw new AppError(
+      422,
+      'CONTACT_VERIFICATION_REQUIRED',
+      `Confirm the new ${field === 'email' ? 'email address' : 'phone number'} with the code we send to it`,
+      { field, purpose: 'CONTACT_CHANGE' },
+    );
+  }
+  await otpService.verify(destination, code, 'CONTACT_CHANGE');
+}
+
 export const customerAuthService = {
   toCustomerDto,
 
@@ -129,6 +219,16 @@ export const customerAuthService = {
       throw AppError.validation('An email address or a phone number is required');
     }
 
+    // A-001: without a password the only key to the account would be an identifier nobody has
+    // proven - somebody else's phone or inbox, squatted. Sign up with a one-time code instead.
+    if (!input.password) {
+      throw new AppError(
+        422,
+        'PASSWORD_REQUIRED',
+        'Choose a password to create an account, or sign up with a one-time code instead',
+      );
+    }
+
     const existing = input.email
       ? await customerRepository.findByEmail(input.email)
       : await customerRepository.findByPhone(input.phone!);
@@ -137,16 +237,15 @@ export const customerAuthService = {
       throw AppError.conflict('An account with those details already exists');
     }
 
-    if (input.password) {
-      passwordService.assertPolicy(input.password, { email: input.email, phone: input.phone });
-    }
+    passwordService.assertPolicy(input.password, { email: input.email, phone: input.phone });
 
     const customer = await customerRepository.create({
       name: input.name,
       email: input.email ?? null,
       phone: input.phone ?? null,
-      passwordHash: input.password ? await passwordService.hash(input.password) : null,
-      status: input.email && !input.password ? 'PENDING_VERIFICATION' : 'ACTIVE',
+      passwordHash: await passwordService.hash(input.password),
+      // The identifiers stay unproven until a code proves them (`settleProof`).
+      status: 'ACTIVE',
       marketingOptIn: input.marketingOptIn,
       acceptsWhatsapp: input.acceptsWhatsapp,
       referralCode: newReferralCode(),
@@ -271,13 +370,30 @@ export const customerAuthService = {
     accessToken: string;
     expiresIn: number;
     isNewAccount: boolean;
+    claimed: boolean;
   }> {
+    // A code that confirms a new contact detail proves the detail, not who may sign in with it.
+    if (input.purpose === 'CONTACT_CHANGE') {
+      throw AppError.validation(
+        'This code confirms a new email or phone number; it cannot sign in',
+        {
+          field: 'purpose',
+        },
+      );
+    }
+
     await otpService.verify(input.destination, input.code, input.purpose);
 
     const destination = input.destination.trim().toLowerCase();
     const isEmail = destination.includes('@');
     let customer = await customerRepository.findByIdentifier(destination);
     let isNewAccount = false;
+    let claimed = false;
+
+    if (customer) {
+      assertUsable(customer);
+      ({ customer, claimed } = await settleProof(req, customer, isEmail));
+    }
 
     if (!customer) {
       customer = await customerRepository.create({
@@ -290,15 +406,6 @@ export const customerAuthService = {
         referralCode: newReferralCode(),
       });
       isNewAccount = true;
-    } else {
-      assertUsable(customer);
-      customer = await customerRepository.update(customer.id, {
-        ...(isEmail ? { emailVerifiedAt: new Date() } : { phoneVerifiedAt: new Date() }),
-        ...(customer.status === 'PENDING_VERIFICATION' ? { status: 'ACTIVE' } : {}),
-        failedLoginCount: 0,
-        lockedUntil: null,
-        lastLoginAt: new Date(),
-      });
     }
 
     const context = { ...contextFromRequest(req), deviceLabel: input.deviceLabel ?? null };
@@ -326,7 +433,7 @@ export const customerAuthService = {
       meta: { via: 'OTP', purpose: input.purpose },
     });
 
-    return { customer: toCustomerDto(customer), ...session, isNewAccount };
+    return { customer: toCustomerDto(customer), ...session, isNewAccount, claimed };
   },
 
   /** Cookie first; the body field exists only for REST Client / tests and is barred in production. */
@@ -429,6 +536,8 @@ export const customerAuthService = {
       name?: string;
       email?: string;
       phone?: string;
+      emailCode?: string;
+      phoneCode?: string;
       marketingOptIn?: boolean;
       acceptsWhatsapp?: boolean;
     },
@@ -437,29 +546,29 @@ export const customerAuthService = {
     const customer = await customerRepository.findById(auth.principalId);
     if (!customer) throw AppError.notFound('Account not found');
 
-    if (input.email && input.email !== customer.email) {
-      const clash = await customerRepository.findByEmail(input.email);
+    // The profile form sends the current email and phone back with every save; only a different
+    // value is a change, and only a change needs proving.
+    const email = input.email?.toLowerCase();
+    const emailChanged = email !== undefined && email !== customer.email?.toLowerCase();
+    const phoneChanged = input.phone !== undefined && input.phone !== customer.phone;
+
+    if (emailChanged) {
+      const clash = await customerRepository.findByEmail(email);
       if (clash) throw AppError.conflict('That email address is already in use');
     }
-    if (input.phone && input.phone !== customer.phone) {
-      const clash = await customerRepository.findByPhone(input.phone);
+    if (phoneChanged) {
+      const clash = await customerRepository.findByPhone(input.phone!);
       if (clash) throw AppError.conflict('That phone number is already in use');
     }
 
+    if (emailChanged) await proveNewContact(email, input.emailCode, 'email');
+    if (phoneChanged) await proveNewContact(input.phone!, input.phoneCode, 'phone');
+
+    const now = new Date();
     const updated = await customerRepository.update(customer.id, {
       ...(input.name === undefined ? {} : { name: input.name }),
-      ...(input.email === undefined
-        ? {}
-        : {
-            email: input.email,
-            emailVerifiedAt: input.email === customer.email ? customer.emailVerifiedAt : null,
-          }),
-      ...(input.phone === undefined
-        ? {}
-        : {
-            phone: input.phone,
-            phoneVerifiedAt: input.phone === customer.phone ? customer.phoneVerifiedAt : null,
-          }),
+      ...(emailChanged ? { email, emailVerifiedAt: now } : {}),
+      ...(phoneChanged ? { phone: input.phone, phoneVerifiedAt: now } : {}),
       ...(input.marketingOptIn === undefined ? {} : { marketingOptIn: input.marketingOptIn }),
       ...(input.acceptsWhatsapp === undefined ? {} : { acceptsWhatsapp: input.acceptsWhatsapp }),
     });

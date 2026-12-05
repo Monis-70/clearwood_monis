@@ -1264,6 +1264,8 @@ export const OTP_PURPOSES = [
   'PHONE_VERIFY',
   'PASSWORD_RESET',
   'ORDER_CONFIRM',
+  /** Proves a NEW email or phone number before `PATCH /auth/me` stores it; never signs in. */
+  'CONTACT_CHANGE',
 ] as const;
 export type OtpPurpose = (typeof OTP_PURPOSES)[number];
 export const OtpPurpose = enumFrom(OTP_PURPOSES);

@@ -49,6 +49,7 @@ export const customerAuthController = {
     ok(res, {
       customer: result.customer,
       isNewAccount: result.isNewAccount,
+      claimed: result.claimed,
       tokens: { accessToken: result.accessToken, expiresIn: result.expiresIn, tokenType: 'Bearer' },
     });
   },

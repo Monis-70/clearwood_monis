@@ -771,18 +771,20 @@ Contract and measurements in PROJECT_CONTEXT §51; requests in `docs/api/07-stor
 
 ```powershell
 cd backend
-npx vitest run tests/documents.test.ts tests/repo-hygiene.test.ts tests/seed-idempotency.test.ts tests/orders-api.test.ts tests/admin-inventory-import.test.ts
+npx vitest run tests/documents.test.ts tests/repo-hygiene.test.ts tests/seed-idempotency.test.ts tests/orders-api.test.ts tests/admin-inventory-import.test.ts tests/auth-customer.test.ts
 npm run documents:privatise                 # dry run: lists invoices/credit notes still in public storage
 npm run documents:privatise -- --apply      # moves them (copy, verify SHA-256, delete the public copy)
 ```
 
-| Do this                                                                                                                                              | You should see                                                                                       |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Issue an invoice, then `GET /media/documents/{orderId}/{INV-…}.pdf` (any case, encoding or slash)                                                    | `404` in the error envelope; the PDF sits in `<LOCAL_UPLOAD_DIR>-private` (A-009)                    |
-| `GET /api/v1/admin/documents/{documentNumber}/download` or `/api/v1/me/orders/{n}/invoice` as its owner                                              | `200 application/pdf`, checksum-verified                                                             |
-| `npm run documents:privatise -- --apply` twice                                                                                                       | the first run moves every public copy; the second reports nothing to move                            |
-| Change the split rule `partner-fixed-1000`, turn the split switch in `PUT /api/v1/admin/payments/settings`, delete a pincode, then `npm run db:seed` | every edit and deletion survives; nothing is re-created (A-008)                                      |
-| Send `POST /api/v1/checkout/{id}/place` twice at once (double click), with and without an `Idempotency-Key`                                          | both answer 201 with the same order number, provider and `providerOrderId`; one order exists (A-003) |
+| Do this                                                                                                                                              | You should see                                                                                           |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Issue an invoice, then `GET /media/documents/{orderId}/{INV-…}.pdf` (any case, encoding or slash)                                                    | `404` in the error envelope; the PDF sits in `<LOCAL_UPLOAD_DIR>-private` (A-009)                        |
+| `GET /api/v1/admin/documents/{documentNumber}/download` or `/api/v1/me/orders/{n}/invoice` as its owner                                              | `200 application/pdf`, checksum-verified                                                                 |
+| `npm run documents:privatise -- --apply` twice                                                                                                       | the first run moves every public copy; the second reports nothing to move                                |
+| Change the split rule `partner-fixed-1000`, turn the split switch in `PUT /api/v1/admin/payments/settings`, delete a pincode, then `npm run db:seed` | every edit and deletion survives; nothing is re-created (A-008)                                          |
+| Send `POST /api/v1/checkout/{id}/place` twice at once (double click), with and without an `Idempotency-Key`                                          | both answer 201 with the same order number, provider and `providerOrderId`; one order exists (A-003)     |
+| Register `{ email, password }`, keep its cookies, then sign in to that email by OTP from another client                                              | the OTP answer says `claimed: true`; the first client's refresh and password both answer 401 (A-001)     |
+| `PATCH /api/v1/auth/me` with a new phone and no `phoneCode`                                                                                          | `422 CONTACT_VERIFICATION_REQUIRED`; with a `CONTACT_CHANGE` code it saves the phone as verified (A-001) |
 
 ---
 

@@ -116,6 +116,11 @@ export interface AdminLoginResponse extends AdminMeDto {
 export interface CustomerLoginResponse extends CustomerMeDto {
   tokens: AuthTokensDto;
   isNewAccount?: boolean;
+  /**
+   * OTP sign-in only: true when this code was the first proof of anything on the account, so every
+   * other session was signed out and the password and any unproven contact detail were removed.
+   */
+  claimed?: boolean;
 }
 
 export interface OtpRequestResponse {

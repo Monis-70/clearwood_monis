@@ -399,6 +399,25 @@ rules 3/5. What stays separate is guards, secrets, cookies and TTLs.
 - Progressive lockout: `LOGIN_MAX_ATTEMPTS` consecutive failures lock the account for
   `LOGIN_LOCK_MINUTES`; every attempt is written to `LoginAttempt`.
 
+### Customer identifiers belong to whoever proves them (AUDIT A-001)
+
+Registering an email or phone number proves nothing, so the proof - a one-time code - decides who
+owns it (`settleProof` in `customer-auth.service.ts`):
+
+- `POST /auth/register` needs a password (email + password, phone optional) and signs in at once;
+  the identifiers stay unproven. Without a password it is `422 PASSWORD_REQUIRED`: an account whose
+  only key is an unproven identifier is squatting, so password-less sign-up goes through
+  `POST /auth/otp/verify`.
+- `POST /auth/otp/verify` on an identifier the account already proved is an ordinary sign-in. If the
+  account never proved anything, the prover **claims** it (`claimed: true`): every refresh family is
+  revoked and the password and the other, unproven, contact detail are removed - whoever set them
+  may not be the prover. If the account has a different **proven** identifier, the unproven one is
+  detached and the prover gets a new account (`isNewAccount: true`). Both are CRITICAL audit rows.
+- `PATCH /auth/me` stores a NEW email or phone only with `emailCode` / `phoneCode`: a code from
+  `POST /auth/otp/request` with `purpose: CONTACT_CHANGE` sent to the new value (else
+  `422 CONTACT_VERIFICATION_REQUIRED`). Sending back the stored value is not a change. A
+  `CONTACT_CHANGE` code never signs anybody in.
+
 ### Permissions
 
 86 codes shaped `group.resource.action`, seeded into the `Permission` table from

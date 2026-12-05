@@ -234,6 +234,10 @@ export const customerProfileUpdateSchema = z
     name: displayNameSchema.optional(),
     email: emailSchema.optional(),
     phone: phoneSchema.optional(),
+    /** A `CONTACT_CHANGE` code sent to a NEW email; an unchanged email needs none. */
+    emailCode: otpCodeSchema.optional(),
+    /** A `CONTACT_CHANGE` code sent to a NEW phone number; an unchanged one needs none. */
+    phoneCode: otpCodeSchema.optional(),
     marketingOptIn: z.boolean().optional(),
     acceptsWhatsapp: z.boolean().optional(),
   })
