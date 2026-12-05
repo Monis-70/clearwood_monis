@@ -370,6 +370,19 @@ export const cartService = {
       throw AppError.notFound('That option is not available', { variantId });
     }
 
+    // A-006 — options are the chosen variant's own values. Anything else would be priced (an
+    // option-value price rule) and frozen onto the order as the build instruction.
+    const ownValueIds = new Set(variant?.attributeValues.map((link) => link.attributeValueId));
+    const foreign = input.optionValueIds.filter((id) => !ownValueIds.has(id));
+    if (foreign.length > 0) {
+      throw new AppError(
+        422,
+        'VARIANT_OPTIONS_MISMATCH',
+        'Those options do not belong to the chosen variant',
+        { variantId, invalid: foreign },
+      );
+    }
+
     const optionValueIds =
       input.optionValueIds.length > 0
         ? input.optionValueIds
@@ -412,6 +425,19 @@ export const cartService = {
   async findBySlug(slug: string) {
     const card = await storefrontRepository.findCardBySlug(slug);
     return card ? storefrontRepository.findIndexableById(card.id) : null;
+  },
+
+  /**
+   * A-006 — stored option ids (a wishlist item, an older line) re-entering the add path: the ones
+   * the variant does not carry are dropped rather than failing the move, and are never priced.
+   */
+  async keepVariantOptions(variantId: string | null, optionValueIds: string[]): Promise<string[]> {
+    if (optionValueIds.length === 0 || !variantId) return [];
+
+    const own = new Set(
+      (await cartRepository.findVariantOptionIds([variantId])).map((row) => row.attributeValueId),
+    );
+    return optionValueIds.filter((id) => own.has(id));
   },
 
   /* ------------------------------------------------------------ projection */
@@ -486,7 +512,7 @@ export const cartService = {
 
     if (items.length === 0) return [];
 
-    const [products, variants, values, facts] = await Promise.all([
+    const [products, variants, values, facts, variantOptions] = await Promise.all([
       cartRepository.findProductFacts(items.map((item) => item.productId)),
       cartRepository.findVariantFacts(
         items.map((item) => item.variantId).filter((id): id is string => id !== null),
@@ -495,12 +521,20 @@ export const cartService = {
         ...new Set(items.flatMap((item) => parseOptions(item.selectedOptionsJson))),
       ]),
       preloadedFacts ?? cartValidationService.factsFor(cart),
+      cartRepository.findVariantOptionIds([
+        ...new Set(items.map((item) => item.variantId).filter((id): id is string => id !== null)),
+      ]),
     ]);
 
     const productById = new Map(products.map((product) => [product.id, product]));
     const variantById = new Map(variants.map((variant) => [variant.id, variant]));
     const valueById = new Map(values.map((value) => [value.id, value]));
     const factsByLine = new Map(facts.map((fact) => [fact.lineId, fact]));
+    // A-006 — a line written before options were checked may hold ids its variant does not carry;
+    // they are dropped here, as they are from pricing and from the order.
+    const ownOptions = new Set(
+      variantOptions.map((row) => `${row.variantId}:${row.attributeValueId}`),
+    );
 
     const galleries = await galleryResolver.resolveManyProductGalleries(
       items.map((item) => ({
@@ -521,6 +555,7 @@ export const cartService = {
       const media = images[index];
 
       const options: CartLineOptionDto[] = parseOptions(item.selectedOptionsJson)
+        .filter((valueId) => ownOptions.has(`${item.variantId ?? ''}:${valueId}`))
         .map((valueId) => valueById.get(valueId))
         .filter((value): value is NonNullable<typeof value> => value !== undefined)
         .map((value) => ({

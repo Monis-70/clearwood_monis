@@ -205,7 +205,10 @@ export const wishlistService = {
     await cartService.addItem(cart, {
       productId: item.productId,
       variantId: item.variantId,
-      optionValueIds: parseOptions(item.selectedOptionsJson),
+      optionValueIds: await cartService.keepVariantOptions(
+        item.variantId,
+        parseOptions(item.selectedOptionsJson),
+      ),
       qty: input.qty,
     });
 

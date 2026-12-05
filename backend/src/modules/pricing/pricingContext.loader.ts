@@ -401,10 +401,12 @@ export const pricingContextLoader = {
         ]),
       ];
 
-      // Variant-defining values count as selected options even when not passed explicitly.
+      // Variant-defining values count as selected options even when not passed explicitly, and
+      // they are the only options a line can have: an id the variant does not carry is never
+      // priced, whoever stored or sent it (AUDIT A-006).
       const variantValues = variant ? (valuesByVariant.get(variant.id) ?? []) : [];
 
-      const optionValueIds = [...new Set([...(requested.optionValueIds ?? []), ...variantValues])];
+      const optionValueIds = [...new Set(variantValues)];
 
       lines.push({
         lineId: requested.lineId,

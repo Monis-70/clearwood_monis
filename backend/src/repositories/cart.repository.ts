@@ -356,6 +356,16 @@ export const cartRepository = {
       include: { attribute: { select: { id: true, code: true, name: true } } },
     });
   },
+
+  /** The option values each variant really carries (A-006), for every variant asked, in one read. */
+  findVariantOptionIds(variantIds: string[]) {
+    if (variantIds.length === 0) return Promise.resolve([]);
+
+    return prisma.variantAttributeValue.findMany({
+      where: { variantId: { in: variantIds } },
+      select: { variantId: true, attributeValueId: true },
+    });
+  },
 };
 
 /* --------------------------------------------------------------- wishlist */

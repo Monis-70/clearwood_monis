@@ -4,8 +4,11 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { buildLineKey } from '../src/modules/cart/lineKey';
 import { passwordService } from '../src/modules/auth/password.service';
+
+import { setStockForVariant } from './helpers/stock';
 
 /**
  * Prompt 8 — cart, wishlist, addresses and recently-viewed.
@@ -883,4 +886,128 @@ describe('admin carts', () => {
     );
     expect(detail.body.data.events.length).toBeGreaterThan(0);
   });
+});
+
+/* ------------------------------------------ A-006: a line's options are its variant's */
+
+describe('a cart line carries only its variant’s options (A-006)', () => {
+  /** An option value the sofa's first variant does not carry, with a −₹1,000 price rule on it. */
+  async function discountedForeignValue(): Promise<{
+    valueId: string;
+    cleanup: () => Promise<void>;
+  }> {
+    const own = await prisma.variantAttributeValue.findMany({
+      where: { variantId: sofa.variantA },
+      select: { attributeValueId: true },
+    });
+    expect(own.length).toBeGreaterThan(0);
+
+    const foreign = await prisma.attributeValue.findFirstOrThrow({
+      where: { id: { notIn: own.map((row) => row.attributeValueId) } },
+      orderBy: { id: 'asc' },
+    });
+    const rule = await prisma.priceAdjustment.create({
+      data: {
+        name: `A-006 injected option ${foreign.id}`,
+        scope: 'ATTRIBUTE_VALUE',
+        adjustmentType: 'FIXED_AMOUNT',
+        valuePaise: -100_000,
+        attributeValueId: foreign.id,
+      },
+    });
+    await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+
+    return {
+      valueId: foreign.id,
+      cleanup: async () => {
+        await prisma.priceAdjustment.delete({ where: { id: rule.id } });
+        await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+      },
+    };
+  }
+
+  it('refuses an option value the chosen variant does not carry', async () => {
+    const { valueId, cleanup } = await discountedForeignValue();
+
+    try {
+      const response = await new Guest().post('/cart/items', {
+        productId: sofa.id,
+        variantId: sofa.variantA,
+        optionValueIds: [valueId],
+        qty: 1,
+      });
+
+      expect(response.status).toBe(422);
+      expect(response.body.error).toMatchObject({
+        code: 'VARIANT_OPTIONS_MISMATCH',
+        details: { variantId: sofa.variantA, invalid: [valueId] },
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('never prices, shows or orders a foreign option an older cart line still holds', async () => {
+    const { valueId, cleanup } = await discountedForeignValue();
+
+    try {
+      await setStockForVariant(sofa.variantA, 50);
+      const guest = new Guest();
+      const added = await guest.post('/cart/items', {
+        productId: sofa.id,
+        variantId: sofa.variantA,
+        qty: 1,
+      });
+      expect(added.status).toBe(201);
+      const honest = added.body.data.lines[0].unitPricePaise as number;
+
+      // The line as an add from before the fix left it: the injected id stored next to its own.
+      const line = await prisma.cartItem.findFirstOrThrow({
+        where: { cartId: added.body.data.id },
+      });
+      await prisma.cartItem.update({
+        where: { id: line.id },
+        data: {
+          selectedOptionsJson: JSON.stringify([
+            ...(JSON.parse(line.selectedOptionsJson ?? '[]') as string[]),
+            valueId,
+          ]),
+        },
+      });
+
+      const read = (await guest.get('/cart')).body.data;
+      expect(read.lines[0].unitPricePaise).toBe(honest);
+      expect(
+        read.lines[0].options.map((option: { valueId: string }) => option.valueId),
+      ).not.toContain(valueId);
+
+      const init = await guest.post('/checkout/init', {
+        contact: { email: 'a006.buyer@example.com', phone: '919810000155' },
+        shippingAddress: {
+          fullName: 'Option Buyer',
+          phone: '919810000155',
+          line1: '9 Test Road',
+          city: 'Mumbai',
+          state: 'Maharashtra',
+          stateCode: 'MH',
+          pincode: '400001',
+        },
+        sameAsShipping: true,
+      });
+      expect(init.status, JSON.stringify(init.body)).toBe(201);
+
+      const placed = await guest.post(`/checkout/${init.body.data.id}/place`, {
+        paymentProvider: 'RAZORPAY',
+      });
+      expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+
+      const item = await prisma.orderItem.findFirstOrThrow({
+        where: { orderId: placed.body.data.orderId },
+      });
+      expect(item.unitPricePaise).toBe(honest);
+      expect(JSON.parse(item.selectedOptionsJson ?? '[]') as string[]).not.toContain(valueId);
+    } finally {
+      await cleanup();
+    }
+  }, 60_000);
 });

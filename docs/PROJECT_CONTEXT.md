@@ -943,6 +943,13 @@ configuration increments the quantity instead of creating a twin row, and ten pa
 adds collapse to one line of quantity ten. The trailing customization segment is reserved for
 Prompt 11, so adding a configurator changes neither the formula nor the schema.
 
+**A line's options are its variant's own values (AUDIT A-006).** `resolveLine` answers
+`422 VARIANT_OPTIONS_MISMATCH` (`details.invalid`) for an option id the chosen variant - named or
+resolved from the options - does not carry. The pricing loader prices only the line variant's own
+values whatever a request or a stored line says, the cart line DTO lists only those, and the order
+item freezes only those, so a line written before the check (or a wishlist item moved to the cart)
+loses a foreign id silently instead of being priced by an option-value rule.
+
 ### The cart cookie contract
 
 | Property   | Value                                                                       |

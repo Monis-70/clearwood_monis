@@ -45,6 +45,18 @@ Content-Type: application/json
 
 { "productId": "{{productId}}", "variantId": "{{beigeCotton}}", "qty": 1 }
 
+### 5a. A-006 — an option the variant does not carry (here Velvet's values on the Cotton variant)
+### is 422 VARIANT_OPTIONS_MISMATCH; it would otherwise be priced by any option-value price rule.
+POST {{api}}/cart/items
+Content-Type: application/json
+
+{
+  "productId": "{{productId}}",
+  "variantId": "{{beigeCotton}}",
+  "optionValueIds": {{sofa.response.body.data.variants.1.optionValueIds}},
+  "qty": 1
+}
+
 ### 6. Read it back: two lines, a full PriceBreakdown, issues and priceChanges.
 # @name guestCart
 GET {{api}}/cart

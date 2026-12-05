@@ -1093,7 +1093,11 @@ export const checkoutService = {
           primaryCategoryPath: snapshot?.categories[0]?.category.path ?? null,
           imageMediaId: dto?.image?.mediaId ?? item.imageMediaIdSnapshot,
           imageUrlSnapshot: dto?.image?.url ?? null,
-          selectedOptionsJson: item.selectedOptionsJson,
+          // The line's own options as the cart shows them: an id its variant does not carry is
+          // never frozen onto the order as the build instruction (A-006).
+          selectedOptionsJson: dto
+            ? JSON.stringify(dto.options.map((option) => option.valueId))
+            : item.selectedOptionsJson,
           optionLabelsJson: JSON.stringify(
             (dto?.options ?? []).map((option) => ({
               label: option.attributeName,
