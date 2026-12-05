@@ -75,6 +75,22 @@ export const returnRepository = {
     return count === 1;
   },
 
+  /**
+   * A-017 — the completion claim: INSPECTED becomes COMPLETING for exactly one caller. A COMPLETING
+   * return untouched since `staleBefore` belonged to a request that died, and may be taken over;
+   * every step after the claim is idempotent, so finishing its work again is safe.
+   */
+  async claimCompletion(id: string, staleBefore: Date): Promise<boolean> {
+    const { count } = await prisma.returnRequest.updateMany({
+      where: {
+        id,
+        OR: [{ status: 'INSPECTED' }, { status: 'COMPLETING', updatedAt: { lt: staleBefore } }],
+      },
+      data: { status: 'COMPLETING', updatedAt: new Date(), version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
   updateItem(
     id: string,
     data: Prisma.ReturnItemUpdateInput,

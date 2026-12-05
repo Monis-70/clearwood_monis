@@ -283,6 +283,29 @@ export const refundRepository = {
     });
   },
 
+  /**
+   * A-017 — refunds that still claim money and order lines: requested, approved, executing or
+   * unverified, and not yet applied to the order. An applied refund is already counted in
+   * `OrderItem.refundedQty`; a failed, rejected or cancelled one claims nothing.
+   */
+  openClaims(orderId: string, tx: Prisma.TransactionClient = prisma, exceptRefundId?: string) {
+    return tx.refund.findMany({
+      where: {
+        orderId,
+        ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}),
+        status: {
+          in: ['REQUESTED', 'APPROVED', 'PROCESSING', 'PENDING_VERIFICATION', 'PROCESSED'],
+        },
+        capacityConfirmed: false,
+      },
+      select: {
+        amountPaise: true,
+        capacityReserved: true,
+        items: { select: { orderItemId: true, qty: true, amountPaise: true } },
+      },
+    });
+  },
+
   findById(id: string) {
     return prisma.refund.findUnique({ where: { id }, include: { items: true } });
   },

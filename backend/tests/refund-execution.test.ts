@@ -8,6 +8,7 @@ import type { MockPaymentDriver } from '../src/drivers/payment';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 
+import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -413,6 +414,133 @@ describe('refund execution', () => {
         { actorType: 'ADMIN' },
       ),
     ).rejects.toThrow();
+  });
+});
+
+/* ------------------------------------------------------------------ restock */
+
+describe('a unit is refunded once, however many refunds ask for it (A-017)', () => {
+  const ADMIN = { actorType: 'ADMIN' as const };
+  const STOOL = 'mahseer-counter-stool';
+
+  beforeAll(async () => {
+    await setStockForProduct(STOOL, 500);
+  });
+
+  /** Line A, a ₹7,499 stool, and line B, a ₹18,999 chair: one unit each, paid online. */
+  async function twoLineOrder() {
+    const shopper = new Shopper();
+
+    for (const slug of [STOOL, 'nilgiri-rocking-chair']) {
+      const product = await prisma.product.findUniqueOrThrow({
+        where: { slug },
+        include: { variants: { where: { deletedAt: null }, take: 1 } },
+      });
+      const added = await shopper.post('/cart/items', {
+        productId: product.id,
+        variantId: product.variants[0]?.id ?? null,
+        qty: 1,
+      });
+      expect(added.status, JSON.stringify(added.body)).toBe(201);
+    }
+
+    const init = await shopper.post('/checkout/init', {
+      contact: { email: 'a017.refunds@example.com', phone: '919810000123' },
+      shippingAddress: ADDRESS,
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+
+    const placed = await shopper.post(`/checkout/${init.body.data.id}/place`, {
+      paymentProvider: 'RAZORPAY',
+    });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const verified = await shopper.post(
+      '/checkout/verify',
+      mock.simulateCheckout(placed.body.data.providerOrderId),
+    );
+    expect(verified.status, JSON.stringify(verified.body)).toBe(200);
+
+    const order = (await orderRepository.findByNumber(placed.body.data.orderNumber))!;
+    const stoolProduct = await prisma.product.findUniqueOrThrow({ where: { slug: STOOL } });
+    const stool = order.items.find((item) => item.productId === stoolProduct.id)!;
+    expect(order.items).toHaveLength(2);
+    // G1: the order total covers the stool twice, so only the line rule can stop a double refund.
+    expect(order.paidPaise).toBeGreaterThan(2 * stool.lineTotalPaise);
+
+    return { orderNumber: order.orderNumber, stool };
+  }
+
+  const refundOneStool = (orderNumber: string, orderItemId: string) =>
+    refundService.request(
+      orderNumber,
+      {
+        lines: [{ orderItemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: false,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+
+  const refundedFor = async (orderItemId: string) =>
+    (
+      await prisma.refundItem.aggregate({
+        where: { orderItemId, refund: { status: 'PROCESSED' } },
+        _sum: { amountPaise: true },
+      })
+    )._sum.amountPaise ?? 0;
+
+  it('refuses a second refund of a unit an unexecuted refund already claims', async () => {
+    const { orderNumber, stool } = await twoLineOrder();
+
+    // Only requested: no money has moved yet, but the unit is spoken for.
+    const first = await refundOneStool(orderNumber, stool.id);
+    await expect(refundOneStool(orderNumber, stool.id)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'REFUND_CALCULATION_INVALID',
+    });
+
+    await refundService.approve(first.id, ADMIN);
+    await refundService.execute(first.id);
+    expect(await refundedFor(stool.id)).toBe(stool.lineTotalPaise);
+  });
+
+  it('lets exactly one of several simultaneous requests claim the unit', async () => {
+    const { orderNumber, stool } = await twoLineOrder();
+
+    const result = await runConcurrently(4, () => refundOneStool(orderNumber, stool.id));
+
+    expectNoInfrastructureFailures(result);
+    expect(result.ok).toBe(1);
+    expect(result.reasons).toEqual(['AppError REFUND_CALCULATION_INVALID']);
+    expect(await prisma.refund.count({ where: { order: { orderNumber } } })).toBe(1);
+  });
+
+  it('checks the lines again before the provider call when a failed refund is retried', async () => {
+    const { orderNumber, stool } = await twoLineOrder();
+
+    const first = await refundOneStool(orderNumber, stool.id);
+    await refundService.approve(first.id, ADMIN);
+    mock.setScenario('refund-failure');
+    try {
+      await expect(refundService.execute(first.id)).rejects.toThrow();
+    } finally {
+      mock.setScenario('success');
+    }
+
+    // FAILED gave its claim back, so another refund may take the unit...
+    const second = await refundOneStool(orderNumber, stool.id);
+    await refundService.approve(second.id, ADMIN);
+    await refundService.execute(second.id);
+
+    // ...and the first, retried, must not pay for it again.
+    await expect(refundService.execute(first.id)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'REFUND_LINE_EXCEEDED',
+    });
+    expect(await refundedFor(stool.id)).toBe(stool.lineTotalPaise);
   });
 });
 

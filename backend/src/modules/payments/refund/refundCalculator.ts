@@ -102,6 +102,72 @@ export function remainingQty(line: RefundableLine): number {
   return Math.max(line.qty - line.cancelledQty - line.refundedQty, 0);
 }
 
+/** A refund still in flight: requested, approved, executing or unverified, and not yet applied. */
+export interface OpenRefundClaim {
+  amountPaise: number;
+  /** True once execution has reserved it on the order, where `refundReservedPaise` counts it. */
+  capacityReserved: boolean;
+  items: { orderItemId: string; qty: number; amountPaise: number }[];
+}
+
+/**
+ * A-017 — the order as a new refund must see it: every refund still in flight counts as if it had
+ * already been paid, per line and on the order, so two refunds can never both take the same unit or
+ * the same money. `refundedQty` used to move only after execution, so a return refund and a manual
+ * refund of the same chair both passed.
+ */
+export function withOpenClaims(
+  order: RefundOrderContext,
+  claims: OpenRefundClaim[],
+): RefundOrderContext {
+  const byLine = new Map<string, { qty: number; amountPaise: number }>();
+  let unreservedPaise = 0;
+
+  for (const claim of claims) {
+    if (!claim.capacityReserved) unreservedPaise += claim.amountPaise;
+
+    for (const item of claim.items) {
+      const entry = byLine.get(item.orderItemId) ?? { qty: 0, amountPaise: 0 };
+      byLine.set(item.orderItemId, {
+        qty: entry.qty + item.qty,
+        amountPaise: entry.amountPaise + item.amountPaise,
+      });
+    }
+  }
+
+  return {
+    ...order,
+    refundReservedPaise: (order.refundReservedPaise ?? 0) + unreservedPaise,
+    lines: order.lines.map((line) => {
+      const claimed = byLine.get(line.orderItemId);
+      return claimed
+        ? {
+            ...line,
+            refundedQty: line.refundedQty + claimed.qty,
+            refundedAmountPaise: line.refundedAmountPaise + claimed.amountPaise,
+          }
+        : line;
+    }),
+  };
+}
+
+/** A-017 — the lines of a stored refund that no longer fit what is left of the order. */
+export function linesThatNoLongerFit(
+  order: RefundOrderContext,
+  items: { orderItemId: string; qty: number; amountPaise: number }[],
+): string[] {
+  const byId = new Map(order.lines.map((line) => [line.orderItemId, line]));
+
+  return items
+    .filter((item) => {
+      const line = byId.get(item.orderItemId);
+      return (
+        !line || item.qty > remainingQty(line) || item.amountPaise > remainingLineValuePaise(line)
+      );
+    })
+    .map((item) => item.orderItemId);
+}
+
 /**
  * Everything a line is still worth, in paise.
  *

@@ -10,6 +10,7 @@ import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 
 import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
+import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { expectLedgerOk } from './helpers/ledger';
 import { setStockForProduct } from './helpers/stock';
 
@@ -430,5 +431,103 @@ describe('inspecting and completing', () => {
     await refundService.execute(completed.refundId!);
 
     expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.orderId), { minChecks: 10 });
+  });
+});
+
+/* ------------------------------------------------------- completing once */
+
+describe('a return is completed once (A-017)', () => {
+  /** Delivered, returned, received and inspected: one resellable unit to restock and refund. */
+  async function inspectedReturn() {
+    const order = await deliveredOrder(2);
+    const variantId = await variantOf(order.itemId);
+    expect(variantId, 'the fixture must have stock to restock').not.toBeNull();
+
+    const request = await raiseReturn(order, 1);
+    await approveAll(request.returnNumber);
+    await returnService.markReceived(request.returnNumber, ADMIN);
+    await returnService.inspect(
+      request.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: request.items[0]!.id,
+            qtyReceived: 1,
+            condition: 'RESELLABLE',
+            restock: true,
+          },
+        ],
+      },
+      ADMIN,
+    );
+
+    return { order, request, variantId: variantId! };
+  }
+
+  it('restocks and refunds once when "Complete" is clicked three times at once', async () => {
+    const { order, request, variantId } = await inspectedReturn();
+    const before = await stockOf(variantId);
+
+    const result = await runConcurrently(3, () =>
+      returnService.complete(request.returnNumber, ADMIN),
+    );
+
+    expectNoInfrastructureFailures(result);
+    expect(result.ok).toBe(1);
+    expect(result.refused).toBe(2);
+    for (const reason of result.reasons) {
+      expect([
+        'AppError RETURN_ALREADY_COMPLETING',
+        'AppError RETURN_TRANSITION_INVALID',
+      ]).toContain(reason);
+    }
+
+    expect(await stockOf(variantId), 'the unit went back on sale more than once').toBe(before + 1);
+    expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(1);
+
+    const done = await returnService.getByNumber(request.returnNumber);
+    expect(done.status).toBe('COMPLETED');
+    expect(done.items[0]!.qtyRestocked).toBe(1);
+  });
+
+  it('finishes a completion a dead request left half way, without a second refund', async () => {
+    const { order, request, variantId } = await inspectedReturn();
+    const before = await stockOf(variantId);
+
+    // A request that claimed the return and raised its refund, then died.
+    await prisma.returnRequest.update({
+      where: { id: request.id },
+      data: { status: 'COMPLETING' },
+    });
+    const raised = await refundService.request(
+      order.orderNumber,
+      {
+        lines: [{ orderItemId: order.itemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: false,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+      { clientReference: `${request.returnNumber}/REFUND` },
+    );
+
+    // Still fresh: somebody may be working on it.
+    await expect(returnService.complete(request.returnNumber, ADMIN)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'RETURN_ALREADY_COMPLETING',
+    });
+
+    await prisma.returnRequest.update({
+      where: { id: request.id },
+      data: { updatedAt: new Date(Date.now() - 10 * 60_000) },
+    });
+    const finished = await returnService.complete(request.returnNumber, ADMIN);
+
+    expect(finished.status).toBe('COMPLETED');
+    expect(finished.refundId).toBe(raised.id);
+    expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(1);
+    expect(await stockOf(variantId)).toBe(before + 1);
   });
 });

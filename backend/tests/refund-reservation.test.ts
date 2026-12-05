@@ -11,7 +11,11 @@ import { refundReservation } from '../src/modules/payments/refund/refundReservat
 import { orderRepository } from '../src/repositories/order.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
-import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
+import {
+  placeAndPayOrder,
+  recordAmountOnlyRefunds,
+  type PaidOrderFixture,
+} from './helpers/paidOrder';
 import { expectLedgerOk } from './helpers/ledger';
 import { setStockForProduct } from './helpers/stock';
 
@@ -54,12 +58,9 @@ describe('H7 - the LOCAL guard rejects an over-refund', () => {
 
     const order = await placeAndPayOrder({ qty: 5, slug: 'arjun-wingback-lounge-chair' });
 
-    const refunds: { id: string }[] = [];
-    for (let i = 0; i < 5; i += 1) {
-      const refund = await requestRefund(order, 2);
-      await refundService.approve(refund.id, { actorType: 'ADMIN' });
-      refunds.push(refund);
-    }
+    // Five refunds of 40% each. A-017 refuses the third at request time, so they are recorded the
+    // way the cancel path records one; the reservation must still admit exactly two.
+    const refunds = await recordAmountOnlyRefunds(order, 5, Math.floor((order.paidPaise * 2) / 5));
 
     const measured = await runConcurrently(refunds.length, (index) =>
       refundService.execute(refunds[index]!.id),

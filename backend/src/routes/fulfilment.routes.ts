@@ -414,6 +414,11 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/returns/{returnNumber}/complete`,
   tags: ['Admin returns'],
   summary: 'Admin: close the return, restock and raise the refund',
+  description:
+    'Happens once (A-017): the return is claimed (INSPECTED \u2192 COMPLETING) before anything moves, so ' +
+    'a second click answers 409 RETURN_ALREADY_COMPLETING. Each line restocks once and the refund ' +
+    'carries the reference `{returnNumber}/REFUND`, so a completion a dead request left in ' +
+    'COMPLETING is finished, not repeated, by calling this again after two minutes.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,
@@ -450,7 +455,9 @@ registry.registerPath({
   summary: 'Admin: raise a refund (records it; moves no money)',
   description:
     'The amount is derived from the frozen order lines and FROZEN on the refund, so the figures ' +
-    'an approver sees are the figures that will be paid.',
+    'an approver sees are the figures that will be paid. Refunds still in flight (requested, ' +
+    'approved, executing or unverified) already claim their units and money, so a unit is never ' +
+    'claimed twice: 422 REFUND_CALCULATION_INVALID (A-017).',
   security: [{ adminBearer: [] }],
   request: {
     ...orderNumberParam,
@@ -485,7 +492,9 @@ registry.registerPath({
   summary: 'Admin: send the refund to the provider',
   description:
     'Reserves the capacity, then calls the provider. A timeout is held as PENDING_VERIFICATION ' +
-    'and can only be resolved by reconciliation \u2014 never retried from here.',
+    'and can only be resolved by reconciliation \u2014 never retried from here. The refund\u2019s lines ' +
+    'are checked again inside that reservation: a retried FAILED refund whose units another refund ' +
+    'has taken since answers 409 REFUND_LINE_EXCEEDED and calls nobody (A-017).',
   security: [{ adminBearer: [] }],
   request: {
     params: idParamSchema,

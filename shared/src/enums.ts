@@ -306,6 +306,8 @@ export const RETURN_STATUSES = [
   'IN_TRANSIT',
   'RECEIVED',
   'INSPECTED',
+  /** Being closed out (restock, then the refund): claimed so it can only happen once (A-017). */
+  'COMPLETING',
   'COMPLETED',
   'CANCELLED',
 ] as const;

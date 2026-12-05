@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 
 import { prisma } from '../../../config/prisma';
 import { logger } from '../../../config/logger';
@@ -35,19 +35,29 @@ export const refundReservation = {
    *
    * All-or-nothing: if any transfer cannot take its share, the whole thing rolls back and no
    * provider call happens. A partially reserved refund would be worse than a rejected one.
+   *
+   * `inLock` runs inside the same transaction, after the order row is locked by its capacity
+   * claim: A-017 checks the refund's LINES there, before the provider call, where a failure can
+   * still stop it (the per-line guard used to run after the money had moved, and only logged).
    */
   async reserve(
     orderId: string,
     amountPaise: number,
     reversals: ReversalReservation[],
+    inLock?: (tx: Prisma.TransactionClient) => Promise<void>,
   ): Promise<void> {
-    await prisma.$transaction(async (tx) => {
-      await this.reserveOrder(orderId, amountPaise, tx);
+    await prisma.$transaction(
+      async (tx) => {
+        await this.reserveOrder(orderId, amountPaise, tx);
+        if (inLock) await inLock(tx);
 
-      for (const reversal of reversals) {
-        await this.reserveTransfer(reversal.transferId, reversal.amountPaise, tx);
-      }
-    });
+        for (const reversal of reversals) {
+          await this.reserveTransfer(reversal.transferId, reversal.amountPaise, tx);
+        }
+      },
+      // The reads in `inLock` must see what the previous holder of the order lock committed.
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   },
 
   async reserveOrder(orderId: string, amountPaise: number, tx: Tx = prisma): Promise<void> {

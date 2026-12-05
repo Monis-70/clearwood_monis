@@ -72,6 +72,46 @@ export interface PaidOrderFixture {
   itemQty: number;
 }
 
+/**
+ * Approved refunds recorded the way the cancel path records one: an amount and no lines.
+ *
+ * `refundService.request` refuses an over-claim up front since A-017, by units and by money, so
+ * this is how an over-claim can still reach execution, where the capacity reservation has to hold
+ * on its own.
+ */
+export async function recordAmountOnlyRefunds(
+  order: { orderId: string; orderNumber: string },
+  count: number,
+  amountPaise: number,
+): Promise<{ id: string }[]> {
+  const captured = await prisma.payment.findFirstOrThrow({
+    where: { orderId: order.orderId, status: 'CAPTURED' },
+  });
+
+  const refunds: { id: string }[] = [];
+  for (let index = 1; index <= count; index += 1) {
+    const reference = `${order.orderNumber}/X${String(index).padStart(2, '0')}`;
+    refunds.push(
+      await prisma.refund.create({
+        data: {
+          orderId: order.orderId,
+          paymentId: captured.id,
+          refundNumber: reference,
+          clientReference: reference,
+          amountPaise,
+          status: 'APPROVED',
+          approvedAt: new Date(),
+          reason: 'CUSTOMER_REQUEST',
+          requestedByType: 'ADMIN',
+          restockRequested: false,
+        },
+      }),
+    );
+  }
+
+  return refunds;
+}
+
 export async function placeAndPayOrder(
   options: { qty?: number; slug?: string } = {},
 ): Promise<PaidOrderFixture> {

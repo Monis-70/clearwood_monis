@@ -1,3 +1,5 @@
+import { Prisma, type Order, type OrderItem } from '@prisma/client';
+
 import type { RefundRequestInput } from '@shared/schemas/fulfilment';
 
 import { logger } from '../../../config/logger';
@@ -17,7 +19,9 @@ import { orderStateMachine } from '../../orders/orderStateMachine';
 
 import {
   calculateRefund,
+  linesThatNoLongerFit,
   RefundCalculationError,
+  withOpenClaims,
   type RefundComputation,
   type RefundOrderContext,
 } from './refundCalculator';
@@ -66,7 +70,19 @@ export interface RefundPreview {
   blockedReason: string | null;
 }
 
-function toRefundContext(order: OrderWithDetail): RefundOrderContext {
+/** What the calculator needs from an order: its money columns and its frozen lines. */
+type RefundableOrder = Pick<
+  Order,
+  | 'id'
+  | 'grandTotalPaise'
+  | 'paidPaise'
+  | 'refundedPaise'
+  | 'refundReservedPaise'
+  | 'shippingPaise'
+  | 'roundingPaise'
+> & { items: OrderItem[] };
+
+function toRefundContext(order: RefundableOrder): RefundOrderContext {
   return {
     orderId: order.id,
     grandTotalPaise: order.grandTotalPaise,
@@ -126,7 +142,12 @@ export const refundService = {
     const order = await orderRepository.findByNumber(orderNumber);
     if (!order) throw AppError.notFound('Order not found');
 
-    const computation = calculateRefund(toRefundContext(order), input.lines, {
+    // What `request` would allow: refunds still in flight already claim their lines (A-017).
+    const context = withOpenClaims(
+      toRefundContext(order),
+      await refundRepository.openClaims(order.id),
+    );
+    const computation = calculateRefund(context, input.lines, {
       ...(input.includeShipping === undefined ? {} : { includeShipping: input.includeShipping }),
     });
 
@@ -164,61 +185,99 @@ export const refundService = {
    *
    * Splitting request from execution is what makes approval meaningful: the figures an approver
    * sees are the figures that will be paid, because they were computed once and stored.
+   *
+   * A-017 — requests on one order queue on its row, and each is calculated as if every refund
+   * still in flight had already been paid, so two of them can never claim the same unit or the
+   * same money. `clientReference` makes a request idempotent: a caller that names one (a return
+   * names its own) gets the refund already recorded under it instead of a second.
    */
-  async request(orderNumber: string, input: RefundRequestInput, actor: Actor) {
-    const order = await orderRepository.findByNumber(orderNumber);
-    if (!order) throw AppError.notFound('Order not found');
+  async request(
+    orderNumber: string,
+    input: RefundRequestInput,
+    actor: Actor,
+    options: { clientReference?: string } = {},
+  ) {
+    const found = await orderRepository.findByNumber(orderNumber);
+    if (!found) throw AppError.notFound('Order not found');
 
-    const blocked = await this.blockedReason(order);
+    const blocked = await this.blockedReason(found);
     if (blocked) throw new AppError(422, 'REFUND_NOT_POSSIBLE', blocked);
 
-    const captured = await paymentRepository.capturedFor(order.id);
+    const captured = await paymentRepository.capturedFor(found.id);
     if (!captured) throw new AppError(422, 'REFUND_NOT_POSSIBLE', 'No captured payment');
 
-    let computation: RefundComputation;
-    try {
-      computation = calculateRefund(toRefundContext(order), input.lines, {
-        ...(input.includeShipping === undefined ? {} : { includeShipping: input.includeShipping }),
-      });
-    } catch (error) {
-      if (error instanceof RefundCalculationError) {
-        throw new AppError(422, error.code, error.message, error.details);
-      }
-      throw error;
-    }
+    const refund = await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${found.id} FOR UPDATE`;
 
-    const sequence = (await refundRepository.countForOrder(order.id)) + 1;
-    const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
+        if (options.clientReference) {
+          const existing = await tx.refund.findUnique({
+            where: { clientReference: options.clientReference },
+            include: { items: true },
+          });
+          if (existing) return existing;
+        }
 
-    const refund = await prisma.refund.create({
-      data: {
-        orderId: order.id,
-        paymentId: captured.id,
-        refundNumber,
-        // Frozen here. Execution reads this and never recomputes.
-        amountPaise: computation.totalPaise,
-        status: 'REQUESTED',
-        reason: input.reason,
-        reasonNote: input.note ?? null,
-        isFullRefund: computation.isFullRefund,
-        requestedByType: actor.actorType,
-        requestedById: actor.actorId ?? null,
-        restockRequested: input.restock,
-        clientReference: refundNumber,
-        items: {
-          create: computation.lines.map((line) => ({
-            orderItemId: line.orderItemId,
-            qty: line.qty,
-            amountPaise: line.amountPaise,
-            taxPaise: line.taxPaise,
-          })),
-        },
+        const order = await tx.order.findUniqueOrThrow({
+          where: { id: found.id },
+          include: { items: { orderBy: { position: 'asc' } } },
+        });
+        const context = withOpenClaims(
+          toRefundContext(order),
+          await refundRepository.openClaims(order.id, tx),
+        );
+
+        let computation: RefundComputation;
+        try {
+          computation = calculateRefund(context, input.lines, {
+            ...(input.includeShipping === undefined
+              ? {}
+              : { includeShipping: input.includeShipping }),
+          });
+        } catch (error) {
+          if (error instanceof RefundCalculationError) {
+            throw new AppError(422, error.code, error.message, error.details);
+          }
+          throw error;
+        }
+
+        // Counted under the lock, so two requests can no longer draw the same number.
+        const sequence = (await tx.refund.count({ where: { orderId: order.id } })) + 1;
+        const refundNumber = `${found.orderNumber}/R${String(sequence).padStart(2, '0')}`;
+
+        return tx.refund.create({
+          data: {
+            orderId: order.id,
+            paymentId: captured.id,
+            refundNumber,
+            // Frozen here. Execution reads this and never recomputes.
+            amountPaise: computation.totalPaise,
+            status: 'REQUESTED',
+            reason: input.reason,
+            reasonNote: input.note ?? null,
+            isFullRefund: computation.isFullRefund,
+            requestedByType: actor.actorType,
+            requestedById: actor.actorId ?? null,
+            restockRequested: input.restock,
+            clientReference: options.clientReference ?? refundNumber,
+            items: {
+              create: computation.lines.map((line) => ({
+                orderItemId: line.orderItemId,
+                qty: line.qty,
+                amountPaise: line.amountPaise,
+                taxPaise: line.taxPaise,
+              })),
+            },
+          },
+          include: { items: true },
+        });
       },
-      include: { items: true },
-    });
+      // Reads after the lock must see what the previous holder committed.
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
 
     logger.info(
-      { refundNumber, orderNumber, amountPaise: computation.totalPaise },
+      { refundNumber: refund.refundNumber, orderNumber, amountPaise: refund.amountPaise },
       'refund requested',
     );
 
@@ -368,7 +427,9 @@ export const refundService = {
 
     if (!alreadyReserved) {
       try {
-        await refundReservation.reserve(order.id, refund.amountPaise, reservations);
+        await refundReservation.reserve(order.id, refund.amountPaise, reservations, (tx) =>
+          this.assertLinesStillFit(refund, tx),
+        );
         await refundRepository.update(refundId, { capacityReserved: true });
       } catch (error) {
         // Nothing was claimed and nothing was sent. Hand the lock back so it can be retried.
@@ -444,6 +505,42 @@ export const refundService = {
     );
 
     return refundRepository.findById(refundId);
+  },
+
+  /**
+   * A-017 — run inside the capacity reservation, under the order lock, before the provider call:
+   * the refund's lines must still fit what is left once every OTHER refund in flight is counted. A
+   * FAILED refund gave its claim back, so retrying one has to win it again here.
+   */
+  async assertLinesStillFit(
+    refund: {
+      id: string;
+      orderId: string;
+      refundNumber: string;
+      items: { orderItemId: string; qty: number; amountPaise: number }[];
+    },
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    if (refund.items.length === 0) return;
+
+    const order = await tx.order.findUniqueOrThrow({
+      where: { id: refund.orderId },
+      include: { items: true },
+    });
+    const context = withOpenClaims(
+      toRefundContext(order),
+      await refundRepository.openClaims(order.id, tx, refund.id),
+    );
+
+    const exceeded = linesThatNoLongerFit(context, refund.items);
+    if (exceeded.length > 0) {
+      throw new AppError(
+        409,
+        'REFUND_LINE_EXCEEDED',
+        'Another refund has already returned some of these units',
+        { refundNumber: refund.refundNumber, orderItemIds: exceeded },
+      );
+    }
   },
 
   /**

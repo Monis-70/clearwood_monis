@@ -14,6 +14,7 @@ import { orderRepository } from '../src/repositories/order.repository';
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 
 import { expectLedgerOk } from './helpers/ledger';
+import { recordAmountOnlyRefunds } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -193,13 +194,9 @@ describe('H2 - the over-refund guard is part of the write', () => {
   it('5 parallel refunds of 40% each yield exactly 2 successes', async () => {
     const order = await placeAndPay(5);
 
-    // 2 of 5 units is 40% of the order, so three of these cannot all fit inside what was paid.
-    const refunds: { id: string }[] = [];
-    for (let i = 0; i < 5; i += 1) {
-      const refund = await requestRefund(order, 2);
-      await refundService.approve(refund.id, { actorType: 'ADMIN' });
-      refunds.push(refund);
-    }
+    // 40% each, so three of these cannot all fit inside what was paid. A-017 refuses the third at
+    // request time, so they are recorded the way the cancel path records one (an amount, no lines).
+    const refunds = await recordAmountOnlyRefunds(order, 5, Math.floor((order.paidPaise * 2) / 5));
 
     const result = await runConcurrently(refunds.length, (index) =>
       refundService.execute(refunds[index]!.id),

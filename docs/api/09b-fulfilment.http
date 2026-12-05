@@ -3,8 +3,9 @@
 ###
 ### The story so far covers cash on delivery (AUDIT A-007): a COD order with two lines ships in two
 ### parcels, one is cancelled and drafted again, and the cash is collected exactly once whatever
-### happens to the parcels. Place a COD order with two lines first (09a-orders-payments.http,
-### steps 30-34, with a second item in the cart) and paste its number and line ids below.
+### happens to the parcels. Then returns and refunds happen once (A-017). Place a COD order with two
+### lines first (09a-orders-payments.http, steps 30-34, with a second item in the cart) and paste its
+### number and line ids below.
 ###
 ### Run the API with SHIPPING_DRIVER=manual. No courier account is needed.
 
@@ -59,3 +60,29 @@ Content-Type: application/json
 
 ### 7. The order's shipments: the live parcels' `codAmountPaise` add up to exactly what is due.
 GET {{api}}/admin/orders/{{orderNumber}}/shipments
+
+### ------------------------------------------------ returns and refunds (A-017)
+### For a delivered, paid order with an inspected return (one resellable unit). Paste its number.
+
+@returnNumber = CWR/2026-27/000001
+@paidOrderNumber = CW/2026-27/000002
+@paidLine = paste-an-order-item-id
+
+### 8. Complete the return: it is claimed (INSPECTED -> COMPLETING) first, restocks each line once,
+### and raises one refund with clientReference `{returnNumber}/REFUND`.
+POST {{api}}/admin/returns/{{returnNumber}}/complete
+
+### 9. The same click again: 409 RETURN_ALREADY_COMPLETING while the first runs, or
+### RETURN_TRANSITION_INVALID once it is COMPLETED - never a second restock or refund.
+POST {{api}}/admin/returns/{{returnNumber}}/complete
+
+### 10. A refund of a unit a refund still in flight already claims: 422 REFUND_CALCULATION_INVALID.
+POST {{api}}/admin/orders/{{paidOrderNumber}}/refunds
+Content-Type: application/json
+
+{
+  "lines": [{ "orderItemId": "{{paidLine}}", "qty": 1 }],
+  "reason": "CUSTOMER_REQUEST",
+  "restock": false,
+  "reversalPolicy": "PROPORTIONAL"
+}

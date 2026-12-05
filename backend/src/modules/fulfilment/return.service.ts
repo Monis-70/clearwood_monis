@@ -44,13 +44,18 @@ interface Actor {
 /** Statuses from which goods can legitimately be sent back. */
 const RETURNABLE_ORDER_STATUSES = ['DELIVERED', 'RETURN_REQUESTED', 'PARTIALLY_REFUNDED'];
 
+/** A COMPLETING return untouched this long belonged to a request that died (A-017). */
+const COMPLETION_LEASE_MS = 120_000;
+
 export const RETURN_TRANSITIONS: Record<ReturnStatus, ReturnStatus[]> = {
   REQUESTED: ['APPROVED', 'REJECTED', 'CANCELLED'],
   APPROVED: ['PICKUP_SCHEDULED', 'IN_TRANSIT', 'RECEIVED', 'CANCELLED'],
   PICKUP_SCHEDULED: ['IN_TRANSIT', 'RECEIVED', 'CANCELLED'],
   IN_TRANSIT: ['RECEIVED', 'CANCELLED'],
   RECEIVED: ['INSPECTED'],
-  INSPECTED: ['COMPLETED', 'REJECTED'],
+  INSPECTED: ['COMPLETING', 'REJECTED'],
+  // Claimed by one `complete` call; the restock and the refund happen in between (A-017).
+  COMPLETING: ['COMPLETED'],
   // Terminal.
   COMPLETED: [],
   REJECTED: [],
@@ -461,6 +466,13 @@ export const returnService = {
    * Restock comes first because it cannot fail the customer — if it goes wrong, the money still
    * needs to go back, and stock can be corrected by hand. The refund is the part that must not be
    * skipped.
+   *
+   * A-017 — it happens ONCE. The return is claimed (INSPECTED → COMPLETING) before anything moves,
+   * so a second click or a retried request answers 409 instead of restocking and refunding again.
+   * Each step after the claim is idempotent on its own as well: every line restocks through one
+   * predicated `qtyRestocked` update in the same transaction as its ledger row, and the refund
+   * carries a reference derived from the return, so a request that died half way can be finished
+   * by the next `complete` once its claim has gone stale.
    */
   async complete(
     returnNumber: string,
@@ -468,20 +480,32 @@ export const returnService = {
     options: { refund?: boolean } = {},
   ): Promise<ReturnWithDetail> {
     const request = await this.getByNumber(returnNumber);
-    assertTransition(returnNumber, request.status as ReturnStatus, 'COMPLETED');
+    const status = request.status as ReturnStatus;
+    if (status !== 'COMPLETING') assertTransition(returnNumber, status, 'COMPLETING');
 
     const order = await orderRepository.findById(request.orderId);
     if (!order) throw AppError.notFound('Order not found');
 
-    await this.restock(request, actor);
+    const staleBefore = new Date(Date.now() - COMPLETION_LEASE_MS);
+    if (!(await returnRepository.claimCompletion(request.id, staleBefore))) {
+      throw new AppError(
+        409,
+        'RETURN_ALREADY_COMPLETING',
+        `Return ${returnNumber} is already being completed`,
+        { returnNumber },
+      );
+    }
+
+    const claimed = await this.getByNumber(returnNumber);
+    await this.restock(claimed, actor);
 
     let refundId: string | null = null;
 
     // An exchange sends a replacement rather than money back, so there is nothing to refund.
-    const wantsRefund = options.refund ?? request.resolution === 'REFUND';
+    const wantsRefund = options.refund ?? claimed.resolution === 'REFUND';
 
     if (wantsRefund) {
-      const lines = request.items
+      const lines = claimed.items
         .filter((item) => item.qtyReceived > 0)
         .map((item) => ({ orderItemId: item.orderItemId, qty: item.qtyReceived }));
 
@@ -499,13 +523,15 @@ export const returnService = {
             reversalPolicy: 'PROPORTIONAL',
           },
           actor,
+          // One refund per return, whoever gets here: a resumed completion finds this one.
+          { clientReference: `${returnNumber}/REFUND` },
         );
 
         refundId = refund.id;
       }
     }
 
-    await returnRepository.update(request.id, {
+    await returnRepository.update(claimed.id, {
       status: 'COMPLETED',
       completedAt: new Date(),
       ...(refundId ? { refundId } : {}),
@@ -521,7 +547,7 @@ export const returnService = {
    *
    * ONLY `RESELLABLE` condition, and ONLY through `inventory.service` — so the movement is
    * ledgered and auditable rather than a quiet `stockQty` bump. Damaged goods are written off by a
-   * human who can look at them.
+   * human who can look at them. Each line moves once (`inventoryService.restockReturnItem`).
    */
   async restock(request: ReturnWithDetail, actor: Actor): Promise<void> {
     const order = await orderRepository.findById(request.orderId);
@@ -540,22 +566,16 @@ export const returnService = {
       // A made-to-order piece has no variant stock to return.
       if (!variantId) continue;
 
-      const qty = item.qtyReceived - item.qtyRestocked;
-
       try {
-        await inventoryService.adjust(
-          variantId,
+        await inventoryService.restockReturnItem(
           {
-            delta: qty,
-            reason: 'RETURN',
-            note: `Restocked from return ${request.returnNumber}`,
-            refType: 'ReturnRequest',
-            refId: request.id,
+            returnItemId: item.id,
+            returnRequestId: request.id,
+            variantId,
+            note: `Restocked from return ${request.returnNumber} (${item.sku})`,
           },
           { actorType: actor.actorType, actorId: actor.actorId ?? null },
         );
-
-        await returnRepository.updateItem(item.id, { qtyRestocked: item.qtyReceived });
       } catch (error) {
         // A restock failure must never block the refund the customer is owed.
         logger.error(

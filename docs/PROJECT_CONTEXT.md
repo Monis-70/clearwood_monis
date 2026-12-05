@@ -1408,6 +1408,32 @@ Ledger additions: `refundedPaise + refundReservedPaise <= paidPaise`;
 belong to a refund in `PROCESSING` or `PENDING_VERIFICATION` - capacity held by nothing is capacity
 nobody will ever release.
 
+### A unit is refunded once; a return is completed once (AUDIT A-017)
+
+H7 reserves capacity at EXECUTION, and `OrderItem.refundedQty` moves only after the money has, so a
+return refund plus a manual refund of the same chair (or two clicks on "Complete") both used to
+pass the calculator and execute while the order total still covered them. Now:
+
+- **Request.** `refundService.request` takes the order's row lock and calculates as if every refund
+  still in flight (requested, approved, executing, unverified, or executed but not yet applied) had
+  already been paid: `withOpenClaims` adds their units and amounts to the lines, and the ones not yet
+  reserved to `refundReservedPaise`. A unit or rupee already claimed is refused with 422
+  `REFUND_CALCULATION_INVALID`; parallel requests queue on the lock (the refund number is drawn
+  under it too). A failed, rejected or cancelled refund claims nothing.
+- **Execution.** The same per-line test runs again inside the H7 reservation transaction, before
+  the provider call (`assertLinesStillFit`), against every OTHER open refund: a retried FAILED
+  refund whose units have been taken since answers 409 `REFUND_LINE_EXCEEDED` and calls nobody.
+  The old per-line guard ran after the money had moved and could only log.
+- **Return completion.** `returnService.complete` claims the return (INSPECTED -> COMPLETING) before
+  anything moves; a second caller gets 409 `RETURN_ALREADY_COMPLETING`. Each line restocks through
+  `inventoryService.restockReturnItem`: `qtyRestocked` moves by a predicate on the row's own
+  columns in the transaction that writes the stock and its RETURN ledger row. The refund is
+  requested with `clientReference = {returnNumber}/REFUND` (unique), so a completion a dead request
+  left in COMPLETING is finished, not repeated, by the next `complete` after the two-minute lease.
+
+Refunds recorded without lines (the cancel path's amount-only refund) claim money, not units; the
+execution-time money guard above still holds against them on its own.
+
 ---
 
 ## 21. Guardrails added before Prompt 9B item 6
@@ -2061,19 +2087,21 @@ guard proves it fires against a fixture written to temp and deleted.
 Every site that inspects the row count of a predicated write, and whether a zero there can ONLY
 mean the business rule refused:
 
-| Site                                               | Predicate                                                       | On zero rows                                                                  | Zero means only "refused"?                                             |
-| -------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `coupon.redemption.service.reserve`                | `usedCount < usageLimit` (field reference)                      | COUPON_EXHAUSTED                                                              | yes                                                                    |
-| `refundReservation.reserveOrder`                   | `paidPaise >= refundedPaise + refundReservedPaise + amount`     | REFUND_EXCEEDS_PAID                                                           | yes                                                                    |
-| `refundReservation.reserveTransfer`                | `amountPaise >= reversedPaise + reversalReservedPaise + amount` | REVERSAL_EXCEEDS_TRANSFER                                                     | yes                                                                    |
-| `refundReservation.confirm*` / `release*`          | `reserved >= amount`                                            | returns false                                                                 | yes                                                                    |
-| `refundRepository.claimForExecution`               | `executionLockedAt IS NULL`                                     | REFUND_ALREADY_EXECUTING (a registered contention code)                       | yes - and it says so honestly                                          |
-| `inventory.service.adjust` / `reserve` / `release` | none - an explicit `SELECT ... FOR UPDATE` instead              | the floor throws INSUFFICIENT_STOCK under the lock                            | yes                                                                    |
-| `repositories/versioned.updateVersioned`           | `version = <the caller's>`                                      | STALE_RESOURCE                                                                | yes - the caller ASSERTED the version, so a miss is a true answer      |
-| `stockReservationRepository.settle`                | `status = 'RESERVED'`                                           | returns false                                                                 | yes - idempotent by design                                             |
-| `documentSequenceRepository.next`                  | `lastNumber = <read>`                                           | RETRIES; throws a plain Error only after 250                                  | n/a - never reported as a refusal                                      |
-| `orderSequenceRepository.next`                     | `lastNumber = <read>`                                           | RETRIES; throws a plain Error only after 250                                  | n/a - never reported as a refusal                                      |
-| `refreshTokenRepository.claim`                     | `usedAt IS NULL AND revokedAt IS NULL`                          | re-read: used means TOKEN_REUSE (family revoked), revoked means TOKEN_INVALID | no - deliberately: strict rotation treats a concurrent use as a replay |
+| Site                                               | Predicate                                                                     | On zero rows                                                                  | Zero means only "refused"?                                             |
+| -------------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `coupon.redemption.service.reserve`                | `usedCount < usageLimit` (field reference)                                    | COUPON_EXHAUSTED                                                              | yes                                                                    |
+| `refundReservation.reserveOrder`                   | `paidPaise >= refundedPaise + refundReservedPaise + amount`                   | REFUND_EXCEEDS_PAID                                                           | yes                                                                    |
+| `refundReservation.reserveTransfer`                | `amountPaise >= reversedPaise + reversalReservedPaise + amount`               | REVERSAL_EXCEEDS_TRANSFER                                                     | yes                                                                    |
+| `refundReservation.confirm*` / `release*`          | `reserved >= amount`                                                          | returns false                                                                 | yes                                                                    |
+| `refundRepository.claimForExecution`               | `executionLockedAt IS NULL`                                                   | REFUND_ALREADY_EXECUTING (a registered contention code)                       | yes - and it says so honestly                                          |
+| `inventory.service.adjust` / `reserve` / `release` | none - an explicit `SELECT ... FOR UPDATE` instead                            | the floor throws INSUFFICIENT_STOCK under the lock                            | yes                                                                    |
+| `repositories/versioned.updateVersioned`           | `version = <the caller's>`                                                    | STALE_RESOURCE                                                                | yes - the caller ASSERTED the version, so a miss is a true answer      |
+| `stockReservationRepository.settle`                | `status = 'RESERVED'`                                                         | returns false                                                                 | yes - idempotent by design                                             |
+| `documentSequenceRepository.next`                  | `lastNumber = <read>`                                                         | RETRIES; throws a plain Error only after 250                                  | n/a - never reported as a refusal                                      |
+| `orderSequenceRepository.next`                     | `lastNumber = <read>`                                                         | RETRIES; throws a plain Error only after 250                                  | n/a - never reported as a refusal                                      |
+| `refreshTokenRepository.claim`                     | `usedAt IS NULL AND revokedAt IS NULL`                                        | re-read: used means TOKEN_REUSE (family revoked), revoked means TOKEN_INVALID | no - deliberately: strict rotation treats a concurrent use as a replay |
+| `returnRepository.claimCompletion` (A-017)         | `status = 'INSPECTED'`, or `'COMPLETING'` older than the lease                | RETURN_ALREADY_COMPLETING                                                     | yes - somebody else holds the completion                               |
+| `inventory.service.restockReturnItem` (A-017)      | `qtyRestocked < qtyReceived` (field reference), under `SELECT ... FOR UPDATE` | returns null: nothing left to restock                                         | yes                                                                    |
 
 `tests/predicated-writes.test.ts` enforces the shape mechanically: no `updateMany` may pin a
 mutable column to a value the caller read earlier, outside the two sequence allocators which retry
