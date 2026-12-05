@@ -247,6 +247,38 @@ export const storefrontRepository = {
     return prisma.product.count({ where: searchableWhere() });
   },
 
+  /* -------------------------------------------------------------- sitemap */
+
+  /** BC-6: a product has a page of its own exactly when it is reachable (§45). */
+  countReachable(now: Date): Promise<number> {
+    return prisma.product.count({ where: reachableWhere(now) });
+  },
+
+  findReachableForSitemap(now: Date, skip: number, take: number) {
+    return prisma.product.findMany({
+      where: reachableWhere(now),
+      select: { slug: true, updatedAt: true },
+      orderBy: { slug: 'asc' },
+      skip,
+      take,
+    });
+  },
+
+  /** BC-6: a collection has a page while it is live and inside its window. */
+  countLiveCollections(now: Date): Promise<number> {
+    return prisma.collection.count({ where: liveCollectionWhere(now) });
+  },
+
+  findLiveCollectionsForSitemap(now: Date, skip: number, take: number) {
+    return prisma.collection.findMany({
+      where: liveCollectionWhere(now),
+      select: { slug: true, updatedAt: true },
+      orderBy: { slug: 'asc' },
+      skip,
+      take,
+    });
+  },
+
   async listIndexableIds(): Promise<string[]> {
     const rows = await prisma.product.findMany({
       where: searchableWhere(),

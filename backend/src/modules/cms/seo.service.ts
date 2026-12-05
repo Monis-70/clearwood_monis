@@ -2,6 +2,9 @@ import { env } from '../../config/env';
 import { helpRepository } from '../../repositories/faq.repository';
 import { pageRepository } from '../../repositories/page.repository';
 import { prisma } from '../../config/prisma';
+import { categoryRepository } from '../../repositories/category.repository';
+import { storefrontRepository } from '../../repositories/storefront.repository';
+import { categoryService } from '../../services/category.service';
 import { settingService } from '../../services/setting.service';
 
 import { cmsCacheService } from './cmsCache.service';
@@ -11,7 +14,9 @@ import { cmsCacheService } from './cmsCache.service';
  *
  * The rule the whole file turns on: **only what a search engine should actually index**. A sitemap
  * that lists drafts, `noIndex` pages or soft-deleted rows is worse than no sitemap — it teaches
- * the crawler that our URLs 404, and that reputation is slow to repair.
+ * the crawler that our URLs 404, and that reputation is slow to repair. BC-6: a URL is listed
+ * exactly when the storefront would open it - reachable products (§45), effectively live
+ * categories (§47) and collections inside their window - by the storefront's own predicates.
  */
 
 export const SITEMAP_SECTIONS = ['products', 'categories', 'collections', 'pages', 'help'] as const;
@@ -58,19 +63,39 @@ export const seoService = {
     return env.SITEMAP_BASE_URL.replace(/\/+$/, '');
   },
 
-  /** How many pages each section needs at SITEMAP_PAGE_SIZE. */
+  /** How many entries each section has, by the same predicates the sections list. */
   async sectionCounts(): Promise<Record<SitemapSection, number>> {
-    const now = new Date();
+    const counts = await Promise.all(
+      SITEMAP_SECTIONS.map(async (section) => [section, await this.entryCount(section)] as const),
+    );
+    return Object.fromEntries(counts) as Record<SitemapSection, number>;
+  },
 
-    const [products, categories, collections, pages, help] = await Promise.all([
-      prisma.product.count({ where: { status: 'ACTIVE', deletedAt: null } }),
-      prisma.category.count({ where: { isActive: true, deletedAt: null } }),
-      prisma.collection.count({ where: { isActive: true, deletedAt: null } }),
-      pageRepository.countPublished(now),
-      helpRepository.countPublished(),
-    ]);
+  /** Cached per section (five keys at most), and dropped with the sections themselves. */
+  async entryCount(section: SitemapSection): Promise<number> {
+    return cmsCacheService.wrap(cmsCacheService.sitemapCountKey(section), () =>
+      this.countEntries(section, new Date()),
+    );
+  },
 
-    return { products, categories, collections, pages, help };
+  async countEntries(section: SitemapSection, now: Date): Promise<number> {
+    switch (section) {
+      case 'products':
+        return storefrontRepository.countReachable(now);
+      case 'categories':
+        return (await categoryService.liveIds()).size;
+      case 'collections':
+        return storefrontRepository.countLiveCollections(now);
+      case 'pages':
+        return pageRepository.countPublished(now);
+      case 'help':
+        return helpRepository.countPublished();
+    }
+  },
+
+  /** A section always has page 1, even when it is empty, so the index never links a 404. */
+  async lastPage(section: SitemapSection): Promise<number> {
+    return Math.max(1, Math.ceil((await this.entryCount(section)) / env.SITEMAP_PAGE_SIZE));
   },
 
   /** The index, listing one child sitemap per section per page. */
@@ -95,6 +120,16 @@ export const seoService = {
     return `<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${children.join('\n')}\n</sitemapindex>\n`;
   },
 
+  /**
+   * What `/sitemap-{section}-{page}.xml` serves: `null` (a 404) for a page that does not exist.
+   * Decided BEFORE anything is cached, so made-up page numbers cannot fill the cache (BC-6).
+   */
+  async servePage(section: SitemapSection, page: number): Promise<string | null> {
+    if (!Number.isSafeInteger(page) || page < 1) return null;
+    if (page > (await this.lastPage(section))) return null;
+    return this.section(section, page);
+  },
+
   async section(section: SitemapSection, page = 1): Promise<string> {
     return cmsCacheService.wrap(cmsCacheService.sitemapKey(section, page), () =>
       this.buildSection(section, page),
@@ -102,7 +137,7 @@ export const seoService = {
   },
 
   async buildSection(section: SitemapSection, page: number): Promise<string> {
-    const skip = (page - 1) * env.SITEMAP_PAGE_SIZE;
+    const skip = (Math.max(1, page) - 1) * env.SITEMAP_PAGE_SIZE;
     const take = env.SITEMAP_PAGE_SIZE;
     const base = this.baseUrl();
     const now = new Date();
@@ -111,13 +146,7 @@ export const seoService = {
 
     switch (section) {
       case 'products': {
-        const rows = await prisma.product.findMany({
-          where: { status: 'ACTIVE', deletedAt: null },
-          select: { slug: true, updatedAt: true },
-          orderBy: { slug: 'asc' },
-          skip,
-          take,
-        });
+        const rows = await storefrontRepository.findReachableForSitemap(now, skip, take);
 
         entries = rows.map((row) => ({
           loc: `${base}/products/${row.slug}`,
@@ -129,13 +158,8 @@ export const seoService = {
       }
 
       case 'categories': {
-        const rows = await prisma.category.findMany({
-          where: { isActive: true, deletedAt: null },
-          select: { slug: true, updatedAt: true },
-          orderBy: { slug: 'asc' },
-          skip,
-          take,
-        });
+        const live = await categoryService.liveIds();
+        const rows = await categoryRepository.findForSitemap([...live], skip, take);
 
         entries = rows.map((row) => ({
           loc: `${base}/${row.slug}`,
@@ -147,13 +171,7 @@ export const seoService = {
       }
 
       case 'collections': {
-        const rows = await prisma.collection.findMany({
-          where: { isActive: true, deletedAt: null },
-          select: { slug: true, updatedAt: true },
-          orderBy: { slug: 'asc' },
-          skip,
-          take,
-        });
+        const rows = await storefrontRepository.findLiveCollectionsForSitemap(now, skip, take);
 
         entries = rows.map((row) => ({
           loc: `${base}/collections/${row.slug}`,

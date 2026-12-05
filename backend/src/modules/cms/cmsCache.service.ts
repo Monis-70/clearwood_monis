@@ -38,6 +38,11 @@ export const cmsCacheService = {
     return `${CMS_CACHE.cmsSitemap}${section}:${page}`;
   },
 
+  /** How many entries a sitemap section has: one key per section, never one per request. */
+  sitemapCountKey(section: string): string {
+    return `${CMS_CACHE.cmsSitemap}${section}:count`;
+  },
+
   ttl(): number {
     return env.CMS_CACHE_TTL_SECONDS;
   },

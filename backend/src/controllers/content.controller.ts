@@ -290,14 +290,19 @@ export const seoRootController = {
     const name = match?.[1] as SitemapSection | undefined;
     const page = match?.[2] ? Number(match[2]) : 1;
 
-    if (!name || !SITEMAP_SECTIONS.includes(name)) {
+    // BC-6: an unknown section and a page past the last one are the same 404, and neither is
+    // cached.
+    const xml =
+      name && SITEMAP_SECTIONS.includes(name) ? await seoService.servePage(name, page) : null;
+
+    if (xml === null) {
       res.status(404).setHeader('Content-Type', 'application/xml; charset=utf-8');
       res.send('<?xml version="1.0" encoding="UTF-8"?>\n<urlset/>\n');
       return;
     }
 
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.send(await seoService.section(name, page));
+    res.send(xml);
   },
 
   async robots(_req: Request, res: Response): Promise<void> {

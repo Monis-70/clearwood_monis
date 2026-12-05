@@ -51,6 +51,17 @@ export const categoryRepository = {
     });
   },
 
+  /** BC-6: one sitemap page of the given (live) categories, in slug order. */
+  findForSitemap(ids: string[], skip: number, take: number) {
+    return prisma.category.findMany({
+      where: { id: { in: ids }, ...notDeleted },
+      select: { slug: true, updatedAt: true },
+      orderBy: { slug: 'asc' },
+      skip,
+      take,
+    });
+  },
+
   /** Flat, ordered list used to assemble the tree in one query (no N+1). */
   findAllForTree(filter: CategoryFilter = {}): Promise<Category[]> {
     return prisma.category.findMany({

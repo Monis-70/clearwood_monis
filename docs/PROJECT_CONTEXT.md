@@ -3062,3 +3062,26 @@ differed from what 02B assumed.
   for old links; the admin has no `/c/` anywhere in `src` (checked with `git grep`).
 - **TESTS**: `catalog.test.ts` - the seeded MAIN menu's sofas item is `/sofas`, and every CATEGORY
   item's URL is exactly the path of its entry in `/sitemap-categories.xml`.
+
+### BC-6 - a sitemap that lists only real pages
+
+- **WHY**: the products section listed every ACTIVE, undeleted product (HIDDEN and scheduled ones
+  included), categories ignored an inactive ancestor and collections ignored their window, so
+  slugs of hidden and future products reached search engines (§45). Any `/sitemap-products-<n>.xml`
+  was built and cached; `-0` answered 500 (a negative offset), found on the way.
+- **ENDPOINTS**: `GET /sitemap.xml`, `GET /sitemap-{section}[-{page}].xml` (root-mounted).
+- **RESPONSE CHANGE**: products by `reachableWhere` (ACTIVE, not deleted, not HIDDEN, published),
+  categories by `categoryService.liveIds()`, collections by `liveCollectionWhere`, through
+  repository reads (`storefrontRepository.findReachableForSitemap`, `findLiveCollectionsForSitemap`,
+  `categoryRepository.findForSitemap`). Each section's entry count is cached once
+  (`cms:sitemap:{section}:count`) and `seoService.servePage` refuses a page past the last one, or
+  below 1, with the same 404 as an unknown section BEFORE any page is built or cached. The index
+  uses the same counts, so it never links a page the sections refuse. Pages and help are unchanged
+  (live scheduled pages are A-101, Phase 5).
+- **BACKWARD COMPATIBILITY**: fewer URLs, no shape change. Crawlers only; neither client reads the
+  sitemap.
+- **TESTS**: `sitemap-live.test.ts` - one test per state (draft, archived, hidden, scheduled and
+  soft-deleted products; a child of an inactive parent; a collection before and after its window,
+  and an inactive one), each absent while a live one is present; CATALOG_ONLY and SEARCH_ONLY
+  products stay; page 7 is 404 with no cache key written; page 0 is 404; every page the index
+  lists answers 200.
