@@ -856,6 +856,10 @@ npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache
 | `docs/BC_REGISTER.md`, then `npm run docs:handoff --workspace backend`                                                                                                                                                                                                           | one row per ask, BC-1 to BC-39, AG-1 and AG-2, each with owner repo, status, closing commit and phase; the command prints `unchanged` for both `docs/handoff/*.md` (after a new CONTRACT_CHANGES row it prints `updated` and the row appears in each client's words) (A-157)                                                         |
 | Any cart write the storefront sends (`PATCH`/`DELETE /api/v1/cart/items/{lineId}`, the three line moves, `POST /api/v1/cart/reorder`, `DELETE /api/v1/cart`, `PUT /api/v1/cart/pincode`, `POST`/`DELETE /api/v1/cart/coupon`) with `If-Match: <a version older than the cart's>` | 409 `CART_CONFLICT` with `details.currentVersion` and the cart unchanged; with the current version it succeeds and the version moves (BC-24 regression test)                                                                                                                                                                         |
 
+The phase gate's 85 % of lines in every touched file (A-159) needed three more test files:
+`admin-content-walk`, `admin-catalog-walk` and `env-validation` (under `backend/tests/`); run them
+with the rest through `.\local-stack\stack.ps1 backend-test --coverage` from `admin_clearwood`.
+
 ---
 
 ## Repository layout
