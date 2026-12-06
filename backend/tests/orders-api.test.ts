@@ -1093,10 +1093,10 @@ describe('one order per checkout session (A-003)', () => {
     const link = checkoutSessionRepository.linkOrder.bind(checkoutSessionRepository);
     const spy = vi
       .spyOn(checkoutSessionRepository, 'linkOrder')
-      .mockImplementationOnce(async (id, orderId) => {
+      .mockImplementationOnce(async (id, orderId, orderNumber) => {
         reachedLink();
         await stalled;
-        return link(id, orderId);
+        return link(id, orderId, orderNumber);
       });
 
     try {

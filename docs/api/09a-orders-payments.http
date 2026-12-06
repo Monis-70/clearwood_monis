@@ -93,6 +93,10 @@ Content-Type: application/json
 
 { "paymentProvider": "RAZORPAY" }
 
+### 8c. BC-30 — the session names the order it placed: `orderNumber` equals {{orderNumber}} (it is
+### null until a placement links its order), so a confirmation page can check the number it shows.
+GET {{api}}/checkout/{{sessionId}}
+
 ### -------------------------------------------------------- payment
 
 ### 9. Admin login — needed for the ledger and split views below.

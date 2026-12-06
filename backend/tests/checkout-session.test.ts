@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -50,6 +53,7 @@ interface CheckoutBody {
   id: string;
   cartId: string;
   orderId: string | null;
+  orderNumber: string | null;
   step: string;
   status: string;
   contactEmail: string | null;
@@ -771,6 +775,39 @@ describe('placing an order', () => {
 
     expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(1);
     expect(await prisma.payment.count({ where: { orderId: first.body.data.orderId } })).toBe(1);
+  });
+
+  it('names the order it placed on the session itself (BC-30)', async () => {
+    const { shopper, session } = await readySession('bindu-side-table');
+    expect(session.orderNumber).toBeNull();
+
+    const placed = await place(shopper, session.id, 'COD');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+
+    const read = await shopper.get(`/checkout/${session.id}`);
+    expect(read.status, JSON.stringify(read.body)).toBe(200);
+    expect(read.body.data).toMatchObject({
+      orderId: placed.body.data.orderId,
+      orderNumber: placed.body.data.orderNumber,
+    });
+
+    // A session linked before the column existed is filled in by the migration's backfill.
+    await prisma.checkoutSession.update({ where: { id: session.id }, data: { orderNumber: null } });
+    const migration = readFileSync(
+      path.join(
+        __dirname,
+        '..',
+        'prisma',
+        'migrations',
+        '20261206110000_checkout_session_order_number',
+        'migration.sql',
+      ),
+      'utf8',
+    );
+    await prisma.$executeRawUnsafe(migration.slice(migration.indexOf('UPDATE')));
+    expect(
+      (await prisma.checkoutSession.findUniqueOrThrow({ where: { id: session.id } })).orderNumber,
+    ).toBe(placed.body.data.orderNumber);
   });
 
   it('waits for a placement in flight and places itself once that one fails without an order', async () => {

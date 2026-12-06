@@ -2255,6 +2255,8 @@ model CheckoutSession {
   sessionId  String? @db.VarChar(64)
   step       String  @default("CART") @db.VarChar(64)
   orderId    String? @db.VarChar(64)
+  /// BC-30: the placed order's number, written with `orderId`, so a read needs no second statement.
+  orderNumber String? @db.VarChar(191)
 
   shippingAddressId String? @db.VarChar(64)
   billingAddressId  String? @db.VarChar(64)

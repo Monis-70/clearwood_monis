@@ -1083,6 +1083,7 @@ export const checkoutService = {
       step: session.step as CheckoutSessionDto['step'],
       cartId: session.cartId,
       orderId: session.orderId,
+      orderNumber: session.orderNumber,
       contactEmail: session.contactEmail,
       contactPhone: session.contactPhone,
       shippingAddress: addresses.shipping,
@@ -1302,7 +1303,7 @@ export const checkoutService = {
       await splitService.persistForOrder(order, transferable, tx);
     });
 
-    if (!(await checkoutSessionRepository.linkOrder(session.id, order.id))) {
+    if (!(await checkoutSessionRepository.linkOrder(session.id, order.id, order.orderNumber))) {
       // Only reachable when this placement outlived its claim and a retry placed first: the first
       // order linked stands, this one gives back everything it took (A-003).
       await this.releaseHolds(order, 'DUPLICATE_PLACEMENT');

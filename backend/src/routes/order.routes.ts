@@ -80,6 +80,10 @@ const checkoutSessionSchema = registry.register(
     .object({
       id: z.string(),
       step: z.string(),
+      orderNumber: z
+        .string()
+        .nullable()
+        .describe('BC-30: the number of the order this session placed; null until it places one'),
       breakdown: anyObject.describe('A live quote — frozen onto the order only at placement'),
       quotedTotalPaise: z.number().int(),
       priceChanged: z

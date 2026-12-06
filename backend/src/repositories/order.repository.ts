@@ -395,10 +395,10 @@ export const checkoutSessionRepository = {
   },
 
   /** The first order linked wins; a second placement that outlived its claim gets false. */
-  async linkOrder(id: string, orderId: string): Promise<boolean> {
+  async linkOrder(id: string, orderId: string, orderNumber: string): Promise<boolean> {
     const { count } = await prisma.checkoutSession.updateMany({
       where: { id, orderId: null },
-      data: { orderId, step: 'PAYMENT', version: { increment: 1 } },
+      data: { orderId, orderNumber, step: 'PAYMENT', version: { increment: 1 } },
     });
     return count === 1;
   },

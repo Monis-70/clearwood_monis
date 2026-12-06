@@ -198,6 +198,8 @@ export interface CheckoutSessionDto {
   step: CheckoutStep;
   cartId: string;
   orderId: string | null;
+  /** BC-30: the number of the order this session placed; null until it places one. */
+  orderNumber: string | null;
   contactEmail: string | null;
   contactPhone: string | null;
   shippingAddress: OrderAddressDto | null;

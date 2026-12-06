@@ -304,6 +304,20 @@ seeded before the fix is repaired by this migration: every `AppSetting.valueType
 - Rollback: the previous build reads the canonical type names too, so nothing needs undoing; to
   restore the retired key, insert it again with `valueType` `number` and `isPublic` true.
 
+## 4j. `20261206110000_checkout_session_order_number` (production program Phase 2, BC-30)
+
+Additive: `CheckoutSession.orderNumber VARCHAR(191) NULL`, written together with `orderId` when a
+placement links its order (`checkoutSessionRepository.linkOrder`), so `GET /checkout/{sessionId}`
+answers `orderNumber` with no second statement. The migration backfills every session already
+linked from its order; an order number never changes, so the copy cannot go stale.
+
+- Online safety: MySQL 8 adds the nullable column in place (`ALGORITHM=INSTANT`); the backfill is
+  one `UPDATE ... JOIN` over sessions that placed an order (one row per order), which takes row
+  locks on those sessions only.
+- After deploying, nothing has to be run by hand.
+- Rollback: the previous build ignores the column (it never reads it);
+  `ALTER TABLE CheckoutSession DROP COLUMN orderNumber` undoes it.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

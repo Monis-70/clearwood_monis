@@ -3475,3 +3475,18 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   `adminUser.repository` had no caller at all, so it was removed rather than tested (A-139, part).
 - **RESULT**: all 43 touched source files are at 86 % or more; lines 89.06 % overall (85.57 %
   before).
+
+### BC-30 - a checkout session names the order it placed
+
+- **WHY**: a session that made its order carried `orderId` but not the number, so the storefront's
+  confirmation had to trust the number in its own address and a guest's confirmation could not
+  check that the number belongs to this session.
+- **ENDPOINTS**: `GET /checkout/{sessionId}` and every `CheckoutSessionDto` (init, PATCH).
+- **RESPONSE CHANGE**: `orderNumber: string | null` beside `orderId`. Stored on the session in the
+  same conditional update that links the order (`linkOrder`), so a read costs no extra statement;
+  migration `20261206110000_checkout_session_order_number` adds the column and backfills linked
+  sessions (DB_MIGRATION_PLAN §4j).
+- **BACKWARD COMPATIBILITY**: additive.
+- **TESTS**: `checkout-session.test.ts` - null before place, the placed number after it, and the
+  migration's backfill restores a session linked before the column existed (fails on `073dffb`:
+  the field is absent).

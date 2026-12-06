@@ -825,8 +825,9 @@ Phase 2 delivers the storefront's 02B asks, contract hygiene and the checkout an
 (`docs/AUDIT.md` §8 lists the commits; the system design they build toward is
 `docs/SYSTEM_DESIGN.md`; each contract change is in `docs/CONTRACT_CHANGES.md`, each cross-repo ask
 in `docs/BC_REGISTER.md`, and each client's re-pin in `docs/handoff/`). New migrations,
-in order: `20261206090000_category_listing_count` (DB_MIGRATION_PLAN §4h) and
-`20261206100000_public_settings_contract` (§4i, data only) - apply them before starting the API.
+in order: `20261206090000_category_listing_count` (DB_MIGRATION_PLAN §4h),
+`20261206100000_public_settings_contract` (§4i, data only) and
+`20261206110000_checkout_session_order_number` (§4j) - apply them before starting the API.
 
 ```powershell
 cd backend
@@ -855,6 +856,7 @@ npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache
 | `GET /openapi.json` (or browse `/docs`)                                                                                                                                                                                                                                          | `/api/v1/cart/reorder`, `/api/v1/wishlists/{id}/items/{itemId}/move-to-cart`, `/api/v1/me/addresses/{id}`, `/api/v1/auth/logout` and the other routes the storefront calls are documented; `docs/openapi-debt.json` counts 139, all under `/api/v1/admin` except `/openapi.json` and `/media-signed/*` (A-155)                       |
 | `docs/BC_REGISTER.md`, then `npm run docs:handoff --workspace backend`                                                                                                                                                                                                           | one row per ask, BC-1 to BC-39, AG-1 and AG-2, each with owner repo, status, closing commit and phase; the command prints `unchanged` for both `docs/handoff/*.md` (after a new CONTRACT_CHANGES row it prints `updated` and the row appears in each client's words) (A-157)                                                         |
 | Any cart write the storefront sends (`PATCH`/`DELETE /api/v1/cart/items/{lineId}`, the three line moves, `POST /api/v1/cart/reorder`, `DELETE /api/v1/cart`, `PUT /api/v1/cart/pincode`, `POST`/`DELETE /api/v1/cart/coupon`) with `If-Match: <a version older than the cart's>` | 409 `CART_CONFLICT` with `details.currentVersion` and the cart unchanged; with the current version it succeeds and the version moves (BC-24 regression test)                                                                                                                                                                         |
+| `GET /api/v1/checkout/{sessionId}` before and after `POST …/place`                                                                                                                                                                                                               | `orderNumber` is `null`, then the placed order's number (the same one place answered) (BC-30)                                                                                                                                                                                                                                        |
 
 The phase gate's 85 % of lines in every touched file (A-159) needed three more test files:
 `admin-content-walk`, `admin-catalog-walk` and `env-validation` (under `backend/tests/`); run them
