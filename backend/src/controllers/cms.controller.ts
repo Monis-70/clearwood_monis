@@ -12,6 +12,7 @@ import type {
   BlockReorderInput,
   BlockUpdateInput,
   CmsReorderInput,
+  ContentAnnouncementQuery,
   ContentPageQuery,
   PageCreateInput,
   PageDuplicateInput,
@@ -19,7 +20,7 @@ import type {
   PageScheduleInput,
   PageUpdateInput,
 } from '@shared/schemas/cms';
-import type { DeviceKind } from '@shared/enums';
+import type { ContentDevice, DeviceKind } from '@shared/enums';
 
 import { env } from '../config/env';
 import { auditService } from '../modules/auth/audit.service';
@@ -42,13 +43,13 @@ function customerIdOf(req: Request): string | null {
   return req.auth?.realm === 'CUSTOMER' ? req.auth.principalId : null;
 }
 
-interface DeviceChoice {
-  device: DeviceKind;
+interface DeviceChoice<D extends ContentDevice = ContentDevice> {
+  device: D | DeviceKind;
   /** Read from the User-Agent rather than asked for: the answer must say `Vary: User-Agent`. */
   inferred: boolean;
 }
 
-function deviceOf(req: Request, explicit?: DeviceKind): DeviceChoice {
+function deviceOf<D extends ContentDevice>(req: Request, explicit?: D): DeviceChoice<D> {
   if (explicit) return { device: explicit, inferred: false };
 
   const agent = String(req.headers['user-agent'] ?? '');
@@ -175,7 +176,8 @@ export const contentController = {
   },
 
   async announcement(req: Request, res: Response): Promise<void> {
-    const choice = deviceOf(req);
+    const query = req.query as unknown as ContentAnnouncementQuery;
+    const choice = deviceOf(req, query.device);
     const announcement = await announcementService.current(choice.device);
 
     if (withETag(req, res, announcement, choice)) return;

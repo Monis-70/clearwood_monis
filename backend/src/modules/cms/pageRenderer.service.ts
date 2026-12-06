@@ -1,5 +1,10 @@
 import { mediaIdsIn } from '@shared/cms/blockRegistry';
-import { isBlockType, type BlockType, type DeviceKind } from '@shared/enums';
+import {
+  isBlockType,
+  type BlockType,
+  type ContentDevice,
+  type DeviceVisibility,
+} from '@shared/enums';
 
 import { logger } from '../../config/logger';
 import { storage } from '../../container';
@@ -38,7 +43,8 @@ const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.co
  */
 
 export interface RenderOptions {
-  device?: DeviceKind;
+  /** `ALL` (BC-8): every block, whatever its device; each says which devices show it. */
+  device?: ContentDevice;
   customerId?: string | null;
   customerGroupId?: string | null;
   /** Admin preview: render drafts and ignore scheduling. */
@@ -49,6 +55,8 @@ export interface RenderedBlock {
   id: string;
   type: BlockType;
   position: number;
+  /** BC-8: which devices show this block, so one `device=ALL` page can serve every device. */
+  deviceVisibility: DeviceVisibility;
   anchorId: string | null;
   cssClass: string | null;
   config: Record<string, unknown>;
@@ -110,8 +118,8 @@ function inWindow(startsAt: Date | null, endsAt: Date | null, now: Date): boolea
   return true;
 }
 
-function matchesDevice(visibility: string, device: DeviceKind): boolean {
-  if (visibility === 'ALL') return true;
+function matchesDevice(visibility: string, device: ContentDevice): boolean {
+  if (visibility === 'ALL' || device === 'ALL') return true;
   return visibility === (device === 'MOBILE' ? 'MOBILE_ONLY' : 'DESKTOP_ONLY');
 }
 
@@ -550,6 +558,7 @@ export const pageRendererService = {
         id: block.id,
         type,
         position: block.position,
+        deviceVisibility: block.deviceVisibility as DeviceVisibility,
         anchorId: block.anchorId,
         cssClass: block.cssClass,
         config,

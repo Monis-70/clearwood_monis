@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
+import { DEVICE_VISIBILITIES } from '@shared/enums';
 import { publicImageDtoSchema } from '@shared/schemas/catalog';
 import { idParamSchema } from '@shared/schemas/common';
 import {
@@ -15,6 +16,7 @@ import {
   blockUpdateSchema,
   cmsReorderSchema,
   cmsSlugParamSchema,
+  contentAnnouncementQuerySchema,
   contentPageQuerySchema,
   pageCreateSchema,
   pageDuplicateSchema,
@@ -75,6 +77,9 @@ const renderedPageSchema = registry.register(
           id: z.string(),
           type: z.string().openapi({ example: 'HERO_SLIDER' }),
           position: z.number().int(),
+          deviceVisibility: z
+            .enum(DEVICE_VISIBILITIES)
+            .describe('Which devices show the block (BC-8); `device=ALL` returns every block'),
           config: anyObject,
           data: anyObject.describe('Hydrated, render-ready payload for this block type'),
         }),
@@ -143,7 +148,9 @@ registry.registerPath({
     'Every block arrives render-ready: product blocks carry priced cards from the P6 engine for ' +
     'the caller\u2019s customer group, media carries its source set. Every media object has an ' +
     'absolute `url` and every `sources[]` entry its own `url` beside the storage `path`. ETag and ' +
-    '304 supported.',
+    '304 supported. `device` DESKTOP or MOBILE drops the other device\u2019s blocks; `ALL` ' +
+    '(BC-8) keeps every block, each with its `deviceVisibility`, so one cached page serves every ' +
+    'device; without `device` it is read from the User-Agent (`Vary: User-Agent`).',
   request: { query: contentPageQuerySchema },
   responses: {
     ...commonErrorResponses,
@@ -156,7 +163,9 @@ registry.registerPath({
   path: `${API_PREFIX}/content/pages/{slug}`,
   tags: ['Content'],
   summary: 'A published page, fully hydrated',
-  description: 'A draft, scheduled-for-later or expired page answers 404, never 403.',
+  description:
+    'A draft, scheduled-for-later or expired page answers 404, never 403. `device` as for the ' +
+    'home page, `ALL` included (BC-8).',
   request: { params: cmsSlugParamSchema, query: contentPageQuerySchema },
   responses: {
     ...commonErrorResponses,
@@ -206,6 +215,10 @@ registry.registerPath({
   path: `${API_PREFIX}/content/announcement`,
   tags: ['Content'],
   summary: 'The announcement bar showing right now, or null',
+  description:
+    'For `device` (DESKTOP or MOBILE; BC-8); without it the device is read from the User-Agent ' +
+    'and the answer says `Vary: User-Agent`. Other query parameters are ignored.',
+  request: { query: contentAnnouncementQuerySchema },
   responses: {
     ...commonErrorResponses,
     200: jsonContent(successBodySchema(anyObject.nullable()), 'Announcement'),
@@ -499,7 +512,11 @@ contentRouter.get(
   asyncHandler(contentController.banners),
 );
 
-contentRouter.get('/content/announcement', asyncHandler(contentController.announcement));
+contentRouter.get(
+  '/content/announcement',
+  validate({ query: contentAnnouncementQuerySchema }),
+  asyncHandler(contentController.announcement),
+);
 
 contentRouter.post(
   '/content/banners/:id/impression',

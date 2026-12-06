@@ -1530,3 +1530,12 @@ export const DEVICE_KINDS = ['DESKTOP', 'MOBILE'] as const;
 export type DeviceKind = (typeof DEVICE_KINDS)[number];
 export const DeviceKind = enumFrom(DEVICE_KINDS);
 export const isDeviceKind = guard(DEVICE_KINDS);
+
+/**
+ * BC-8: what a page read may ask for - one device, or `ALL`: every block, each with its
+ * `deviceVisibility`, so one cached page serves every device and the client hides by CSS.
+ */
+export const CONTENT_DEVICES = [...DEVICE_KINDS, 'ALL'] as const;
+export type ContentDevice = (typeof CONTENT_DEVICES)[number];
+export const ContentDevice = enumFrom(CONTENT_DEVICES);
+export const isContentDevice = guard(CONTENT_DEVICES);

@@ -3242,3 +3242,32 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   account from 11 IPv6 clients is a 429; five wrong current passwords lock the account in both
   realms (the right one then answers 401 `ACCOUNT_LOCKED`, and so does sign-in) with five recorded
   attempts; two wrong then the right one clears the count.
+
+### BC-8 - one cached page for every device
+
+- **WHY**: the storefront's page cache keeps a desktop and a mobile copy of every CMS page because
+  the API drops the other device's blocks; asking for all of them once, each marked with the devices
+  that show it, lets one copy serve both and the browser hide blocks with CSS (storefront 02B,
+  optional; AUDIT A-104).
+- **ENDPOINTS**: `GET /content/home`, `GET /content/pages/{slug}`, `GET /content/announcement`.
+- **RESPONSE CHANGE**: additive. `contentPageQuerySchema.device` accepts `ALL` (new
+  `CONTENT_DEVICES` in `shared/src/enums.ts`; `DEVICE_KINDS` is unchanged, so banners and the
+  admin preview are too). With `device=ALL` the renderer keeps every block whatever its
+  `deviceVisibility`, and the HERO_SLIDER gets every live HOME_HERO banner (its banner DTOs already
+  carry `deviceVisibility`). Every rendered block now carries `deviceVisibility` (`ALL`,
+  `DESKTOP_ONLY` or `MOBILE_ONLY`), whatever the device asked for. An explicit device - `ALL`
+  included - never says `Vary: User-Agent`, so `device=ALL` is one ETag for every device. The
+  page cache keys on the device as before (`ALL` is a third key; invalidation is by prefix).
+  `GET /content/announcement` validates `?device=DESKTOP|MOBILE` (`contentAnnouncementQuerySchema`,
+  deliberately not strict: the route never validated its query, so other parameters are still
+  ignored); explicit, it picks that device's bar and drops `Vary: User-Agent`; `ALL` is a 422 there
+  (one bar per answer).
+- **BACKWARD COMPATIBILITY**: without `device` nothing changes (the device is read from the
+  User-Agent, the other device's blocks are dropped); the new block field is additive.
+- **TESTS**: `cms-hydration.test.ts` - `device=ALL` renders exactly the union of the desktop and
+  mobile blocks, a mobile-only and a desktop-only block each with its visibility, while each device
+  still drops the other's; the hero carries a mobile-only banner under `ALL` and not on desktop;
+  home and a page over HTTP with every block's visibility, `device=TABLET` 422; the announcement
+  picks the bar of the device asked for whatever the User-Agent, unchanged without it, ignores other
+  keys, refuses `ALL`. `http-cache-headers.test.ts` - `device=ALL` and the announcement's explicit
+  device do not vary on User-Agent, and `device=ALL` has one ETag for an iPhone and a desktop.

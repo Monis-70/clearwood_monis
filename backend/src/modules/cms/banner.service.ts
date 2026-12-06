@@ -9,7 +9,7 @@ import type {
   BannerUpdateInput,
   CmsReorderInput,
 } from '@shared/schemas/cms';
-import type { DeviceKind } from '@shared/enums';
+import type { ContentDevice, DeviceKind } from '@shared/enums';
 
 import { prisma } from '../../config/prisma';
 import {
@@ -27,8 +27,8 @@ import { cmsCacheService } from './cmsCache.service';
 
 const idList = jsonColumn<string[]>(undefined, 'Banner targets');
 
-function matchesDevice(visibility: string, device: DeviceKind): boolean {
-  if (visibility === 'ALL') return true;
+function matchesDevice(visibility: string, device: ContentDevice): boolean {
+  if (visibility === 'ALL' || device === 'ALL') return true;
   return visibility === (device === 'MOBILE' ? 'MOBILE_ONLY' : 'DESKTOP_ONLY');
 }
 
@@ -155,9 +155,10 @@ export const bannerService = {
 
   /**
    * Several placements in one query, for the page renderer's fixed query budget. Rows, not DTOs:
-   * the renderer resolves their media inside the page's one media query.
+   * the renderer resolves their media inside the page's one media query. `ALL` (BC-8): every
+   * device's banners; each DTO says its `deviceVisibility`.
    */
-  async forPlacements(placements: string[], device: DeviceKind, now = new Date()) {
+  async forPlacements(placements: string[], device: ContentDevice, now = new Date()) {
     const rows = await bannerRepository.liveForPlacements(placements, now);
     return rows.filter((banner) => matchesDevice(banner.deviceVisibility, device));
   },

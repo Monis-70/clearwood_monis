@@ -4,6 +4,7 @@ import { NAVIGATION_MENU_COLUMN_MAX } from '../constants';
 import {
   BANNER_PLACEMENTS,
   BLOCK_TYPES,
+  CONTENT_DEVICES,
   CONTENT_STATUSES,
   DEVICE_KINDS,
   DEVICE_VISIBILITIES,
@@ -408,9 +409,18 @@ export type StoreUpdateInput = z.infer<typeof storeUpdateSchema>;
 /* ------------------------------------------------------- public rendering */
 
 export const contentPageQuerySchema = z
-  .object({ device: z.enum(DEVICE_KINDS).optional(), preview: z.coerce.boolean().optional() })
+  .object({ device: z.enum(CONTENT_DEVICES).optional(), preview: z.coerce.boolean().optional() })
   .strict();
 export type ContentPageQuery = z.infer<typeof contentPageQuerySchema>;
+
+/**
+ * BC-8: the announcement bar for one device; absent, read from the User-Agent. Not strict: this
+ * route never validated its query, so anything else a client sends is still ignored.
+ */
+export const contentAnnouncementQuerySchema = z.object({
+  device: z.enum(DEVICE_KINDS).optional(),
+});
+export type ContentAnnouncementQuery = z.infer<typeof contentAnnouncementQuerySchema>;
 
 export const cmsSlugParamSchema = z.object({ slug });
 export const categorySlugParamSchema = z.object({ categorySlug: slug });

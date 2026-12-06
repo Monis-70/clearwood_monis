@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
 
 import { countQueries } from './helpers/queryCounter';
@@ -336,5 +337,131 @@ describe('the public content routes', () => {
     expect(response.status).toBe(200);
     expect(response.body.data).not.toBeNull();
     expect(String(response.body.data.message).length).toBeGreaterThan(10);
+  });
+});
+
+describe('one answer for every device (BC-8)', () => {
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148';
+  const DESKTOP = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
+  const idsOf = (page: { blocks: { id: string }[] }) => page.blocks.map((block) => block.id).sort();
+
+  it('device=ALL renders every block of either device, each with its deviceVisibility', async () => {
+    const home = await prisma.page.findUniqueOrThrow({ where: { slug: 'home' } });
+    const only = await Promise.all(
+      (['MOBILE_ONLY', 'DESKTOP_ONLY'] as const).map((deviceVisibility, index) =>
+        prisma.pageBlock.create({
+          data: {
+            pageId: home.id,
+            type: 'SPACER',
+            position: 910 + index,
+            isActive: true,
+            deviceVisibility,
+            configJson: JSON.stringify({ heightPx: 48, showDivider: false }),
+          },
+        }),
+      ),
+    );
+
+    try {
+      const all = await pageRendererService.renderHome({ device: 'ALL' });
+      const desktop = await pageRendererService.renderHome({ device: 'DESKTOP' });
+      const mobile = await pageRendererService.renderHome({ device: 'MOBILE' });
+      const visibilityOf = (page: typeof all, id: string) =>
+        page.blocks.find((block) => block.id === id)?.deviceVisibility;
+
+      expect(visibilityOf(all, only[0]!.id)).toBe('MOBILE_ONLY');
+      expect(visibilityOf(all, only[1]!.id)).toBe('DESKTOP_ONLY');
+      expect(idsOf(all)).toEqual([...new Set([...idsOf(desktop), ...idsOf(mobile)])].sort());
+
+      // The single-device answers are unchanged: each still drops the other device's block.
+      expect(visibilityOf(desktop, only[0]!.id)).toBeUndefined();
+      expect(visibilityOf(mobile, only[1]!.id)).toBeUndefined();
+      expect(visibilityOf(desktop, only[1]!.id)).toBe('DESKTOP_ONLY');
+    } finally {
+      await prisma.pageBlock.deleteMany({ where: { id: { in: only.map((block) => block.id) } } });
+    }
+  });
+
+  it('device=ALL gives the hero every live banner, each with its deviceVisibility', async () => {
+    const served = await request(app).get(`${API}/content/banners?placement=HOME_HERO`);
+    const bannerId = (served.body.data as { id: string }[])[0]!.id;
+    const banner = await prisma.banner.findUniqueOrThrow({ where: { id: bannerId } });
+    await prisma.banner.update({
+      where: { id: bannerId },
+      data: { deviceVisibility: 'MOBILE_ONLY' },
+    });
+
+    try {
+      const heroBanners = (page: Awaited<ReturnType<typeof pageRendererService.renderHome>>) =>
+        (page.blocks.find((block) => block.type === 'HERO_SLIDER')?.data.banners ?? []) as {
+          id: string;
+          deviceVisibility: string;
+        }[];
+
+      const all = heroBanners(await pageRendererService.renderHome({ device: 'ALL' }));
+      const desktop = heroBanners(await pageRendererService.renderHome({ device: 'DESKTOP' }));
+
+      expect(all.find((entry) => entry.id === bannerId)?.deviceVisibility).toBe('MOBILE_ONLY');
+      expect(desktop.some((entry) => entry.id === bannerId)).toBe(false);
+    } finally {
+      await prisma.banner.update({
+        where: { id: bannerId },
+        data: { deviceVisibility: banner.deviceVisibility },
+      });
+    }
+  });
+
+  it('serves device=ALL over HTTP for the home page and a page, and refuses an unknown device', async () => {
+    const home = await request(app).get(`${API}/content/home?device=ALL`).set('User-Agent', IPHONE);
+    const about = await request(app).get(`${API}/content/pages/about-us?device=ALL`);
+    const tablet = await request(app).get(`${API}/content/home?device=TABLET`);
+
+    expect(home.status).toBe(200);
+    expect(about.status).toBe(200);
+    for (const block of [...home.body.data.blocks, ...about.body.data.blocks] as {
+      deviceVisibility: string;
+    }[]) {
+      expect(['ALL', 'DESKTOP_ONLY', 'MOBILE_ONLY']).toContain(block.deviceVisibility);
+    }
+    expect(tablet.status).toBe(422);
+  });
+
+  it('GET /content/announcement?device= picks the bar for that device, whatever the User-Agent', async () => {
+    const active = await prisma.announcementBar.findMany({
+      where: { isActive: true, deletedAt: null },
+      select: { id: true },
+    });
+    await prisma.announcementBar.updateMany({
+      where: { id: { in: active.map((row) => row.id) } },
+      data: { isActive: false },
+    });
+    const bars = await Promise.all(
+      (['DESKTOP_ONLY', 'MOBILE_ONLY'] as const).map((deviceVisibility) =>
+        prisma.announcementBar.create({
+          data: { message: `BC-8 ${deviceVisibility} bar`, isActive: true, deviceVisibility },
+        }),
+      ),
+    );
+    const [desktopBar, mobileBar] = bars;
+    await catalogCacheService.invalidateCmsBanners();
+
+    try {
+      const get = (query: string, agent: string) =>
+        request(app).get(`${API}/content/announcement${query}`).set('User-Agent', agent);
+
+      expect((await get('?device=MOBILE', DESKTOP)).body.data.id).toBe(mobileBar!.id);
+      expect((await get('?device=DESKTOP', IPHONE)).body.data.id).toBe(desktopBar!.id);
+      // Unchanged without it: the device is read from the User-Agent, and other keys are ignored.
+      expect((await get('', IPHONE)).body.data.id).toBe(mobileBar!.id);
+      expect((await get('?v=2', DESKTOP)).body.data.id).toBe(desktopBar!.id);
+      expect((await get('?device=ALL', IPHONE)).status).toBe(422);
+    } finally {
+      await prisma.announcementBar.deleteMany({ where: { id: { in: bars.map((bar) => bar.id) } } });
+      await prisma.announcementBar.updateMany({
+        where: { id: { in: active.map((row) => row.id) } },
+        data: { isActive: true },
+      });
+      await catalogCacheService.invalidateCmsBanners();
+    }
   });
 });

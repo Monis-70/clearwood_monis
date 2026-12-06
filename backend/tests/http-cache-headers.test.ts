@@ -93,11 +93,26 @@ describe('answers chosen by device', () => {
     '/content/home?device=MOBILE',
     '/content/pages/about-us?device=DESKTOP',
     '/content/banners?placement=HOME_HERO&device=MOBILE',
+    '/content/home?device=ALL',
+    '/content/pages/about-us?device=ALL',
+    '/content/announcement?device=MOBILE',
   ])('%s does not vary on User-Agent when the device is explicit', async (path) => {
     const response = await request(app).get(`${API}${path}`).set('User-Agent', IPHONE);
 
     expect(response.status).toBe(200);
     expect(vary(response)).not.toContain('user-agent');
+  });
+
+  it('device=ALL is one answer for every device: the same ETag whatever the User-Agent (BC-8)', async () => {
+    const phone = await request(app)
+      .get(`${API}/content/home?device=ALL`)
+      .set('User-Agent', IPHONE);
+    const desk = await request(app)
+      .get(`${API}/content/home?device=ALL`)
+      .set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)');
+
+    expect(phone.status).toBe(200);
+    expect(phone.headers.etag).toBe(desk.headers.etag);
   });
 
   it('the announcement bar varies on User-Agent: it picks a bar per device', async () => {
