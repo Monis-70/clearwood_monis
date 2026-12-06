@@ -564,7 +564,7 @@ export const refundRepository = {
    * anything left PROCESSING by a worker that died holding the lock. A user action must never
    * touch either, which is why this lives here and not behind a route.
    */
-  async reclaimStaleLocks(olderThan: Date) {
+  async reclaimStaleLocks(olderThan: Date, limit = 100) {
     return prisma.refund.findMany({
       where: {
         OR: [
@@ -580,6 +580,7 @@ export const refundRepository = {
         ],
       },
       orderBy: { updatedAt: 'asc' },
+      take: limit,
     });
   },
 

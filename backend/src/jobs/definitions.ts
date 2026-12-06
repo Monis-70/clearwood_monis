@@ -1,0 +1,104 @@
+import type { ReconciliationReportDto } from '@shared/types/order';
+
+import { env } from '../config/env';
+import { checkoutService } from '../modules/orders/checkout.service';
+import { reconciliationService } from '../modules/orders/reconciliation.service';
+import { refundService } from '../modules/payments/refund/refund.service';
+import { listingReconciler } from '../modules/storefront/listingReconciler.service';
+
+import { JOB_CODES } from './codes';
+import type { JobDefinition } from './jobRunner';
+
+/**
+ * A-028 - the jobs the clearwood-worker runs (D6), one MaintenanceTask row each. The same table is
+ * in infra/README.md and SYSTEM_DESIGN §1; keep the three together. Intervals are seconds; every
+ * run is bounded by its batch and stopped by its timeout, which is shorter than its lease.
+ */
+
+/** Unpaid orders past their hold, asked about at Razorpay first (A-015); transfers; ledger report. */
+export const paymentReconciliationJob: JobDefinition<
+  ReconciliationReportDto,
+  { olderThanMinutes?: number }
+> = {
+  code: JOB_CODES.paymentReconciliation,
+  description:
+    'Asks Razorpay about unpaid orders past their hold and settles them; settles transfer legs and reversals; reports ledger anomalies.',
+  intervalSeconds: 300,
+  jitterSeconds: 30,
+  leaseSeconds: 600,
+  timeoutSeconds: 480,
+  batchSize: 100,
+  run: (context, input) =>
+    reconciliationService.run({
+      limit: context.batchSize,
+      ...(input?.olderThanMinutes === undefined
+        ? {}
+        : { olderThanMinutes: input.olderThanMinutes }),
+      keepAlive: context.keepAlive,
+    }),
+};
+
+/** Refunds and reversals Razorpay never answered, read back (H4, A-034). */
+export const refundVerificationJob: JobDefinition<{
+  refunds: { checked: number; resolved: number };
+  reversals: { checked: number; resolved: number };
+}> = {
+  code: JOB_CODES.refundVerification,
+  description: 'Reads back from Razorpay the refunds and reversals it never answered.',
+  intervalSeconds: 120,
+  jitterSeconds: 15,
+  leaseSeconds: 300,
+  timeoutSeconds: 240,
+  batchSize: 100,
+  run: async (context) => ({
+    refunds: await reconciliationService.verifyPendingRefunds({
+      limit: context.batchSize,
+      keepAlive: context.keepAlive,
+    }),
+    reversals: await refundService.verifyPendingReversals(new Date(), {
+      limit: context.batchSize,
+      keepAlive: context.keepAlive,
+    }),
+  }),
+};
+
+/** Checkout sessions past their expiry end (orders are never expired here: A-015). */
+export const checkoutSessionExpiryJob: JobDefinition<{ expired: number }> = {
+  code: JOB_CODES.checkoutSessionExpiry,
+  description: 'Ends checkout sessions past their expiry.',
+  intervalSeconds: 300,
+  jitterSeconds: 30,
+  leaseSeconds: 120,
+  timeoutSeconds: 60,
+  batchSize: 1_000,
+  run: async (context) => ({
+    expired: await checkoutService.expireStaleSessions(new Date(), context.batchSize),
+  }),
+};
+
+/** The listing index and the clock-driven catalog facts (PROJECT_CONTEXT §45, §47). */
+export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
+  code: JOB_CODES.listingReconcile,
+  description: 'Re-prices the listing index as price windows open and close.',
+  intervalSeconds: env.LISTING_RECONCILE_INTERVAL_SECONDS,
+  jitterSeconds: 10,
+  leaseSeconds: env.LISTING_RECONCILE_LEASE_SECONDS,
+  timeoutSeconds: env.LISTING_RECONCILE_LEASE_SECONDS,
+  batchSize: 1,
+  // It leases its own row ('listing-index') and renews it between batches.
+  selfLeased: true,
+  run: async () => ({ ran: (await listingReconciler.run()).ran }),
+};
+
+/** Every job the runner offers; a listing interval of 0 switches that one off. */
+export function scheduledJobs(): JobDefinition<unknown, never>[] {
+  const jobs: JobDefinition<unknown, never>[] = [
+    paymentReconciliationJob as JobDefinition<unknown, never>,
+    refundVerificationJob as JobDefinition<unknown, never>,
+    checkoutSessionExpiryJob as JobDefinition<unknown, never>,
+  ];
+  if (env.LISTING_RECONCILE_INTERVAL_SECONDS > 0) {
+    jobs.push(listingReconcileJob as JobDefinition<unknown, never>);
+  }
+  return jobs;
+}

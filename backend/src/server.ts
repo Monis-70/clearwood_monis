@@ -1,10 +1,12 @@
 import type { Server } from 'node:http';
 
 import { createApp } from './app';
-import { activeDrivers, env, isProduction } from './config/env';
+import { activeDrivers, env, isProduction, jobsInProcess } from './config/env';
 import { logger } from './config/logger';
 import { disconnectPrisma } from './config/prisma';
 import { closeDrivers } from './container';
+import { scheduledJobs } from './jobs/definitions';
+import { JobRunner } from './jobs/jobRunner';
 import { listingReconciler } from './modules/storefront/listingReconciler.service';
 
 const app = createApp();
@@ -34,19 +36,15 @@ const server: Server = app.listen(env.API_PORT, env.HOST, () => {
 });
 
 /*
- * Every worker offers to reconcile the listing index on this interval; the MySQL lease lets one of
- * them do it (listingReconciler.service). Price windows open and close with no write to react to,
- * so something has to look at the clock.
+ * A-028 - web workers run no timers: scheduled work (the listing reconciler included) runs in the
+ * clearwood-worker (`npm run worker`), each job under its MySQL lease. Only in development may the
+ * API host the job runner itself (JOBS_IN_PROCESS=true; production refuses it).
  */
-const reconcileTimer =
-  env.LISTING_RECONCILE_INTERVAL_SECONDS > 0
-    ? setInterval(() => {
-        listingReconciler
-          .run()
-          .catch((error: unknown) => logger.warn({ err: error }, 'listing reconcile failed'));
-      }, env.LISTING_RECONCILE_INTERVAL_SECONDS * 1_000)
-    : null;
-reconcileTimer?.unref();
+const inProcessJobs = jobsInProcess ? new JobRunner(scheduledJobs()) : null;
+inProcessJobs?.start();
+if (inProcessJobs) {
+  logger.info({ owner: inProcessJobs.owner }, 'job runner hosted in the API process (development)');
+}
 
 server.on('error', (error: NodeJS.ErrnoException) => {
   if (error.code === 'EADDRINUSE') {
@@ -75,7 +73,7 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   forceExit.unref();
 
   try {
-    if (reconcileTimer) clearInterval(reconcileTimer);
+    await inProcessJobs?.stop();
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });

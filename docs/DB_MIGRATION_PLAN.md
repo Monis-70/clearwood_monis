@@ -398,6 +398,21 @@ before this release was recorded after its request was sent, so existing rows ge
   move any leg this release left `PENDING` with no `providerTransferId` to `FAILED` by hand, so the
   previous release's retry can send it; it has no other way to reach such a leg.
 
+## 4o. `20261206170000_job_runner` (production program Phase 3, AUDIT A-028)
+
+Additive, on `MaintenanceTask` (one row per scheduled job, seeded create-only by
+`prisma/seed/44-maintenance-tasks.ts`): `nextRunAt DATETIME(3) NULL` (a scheduled job is not run
+again before it, so it runs once per interval however many runners offer it), and the per-run
+metric `lastDurationMs INT NULL`, `lastResultJson TEXT NULL` (a short JSON summary of what the run
+did) and `failCount INT NOT NULL DEFAULT 0`.
+
+- Online safety: MySQL 8 adds the four columns in place (`ALGORITHM=INSTANT`); existing rows read
+  NULL and 0, which means "due now, never measured".
+- After deploying: start `clearwood-worker` with the API (`pm2 start infra/ecosystem.config.cjs`
+  starts both); nothing has to be run by hand. The seed adds the job rows on its next run, and the
+  worker would create a missing row itself.
+- Rollback: drop the four columns (the previous release never reads them); stop the worker first.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

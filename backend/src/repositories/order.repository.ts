@@ -428,9 +428,17 @@ export const checkoutSessionRepository = {
     });
   },
 
-  expireStale(now: Date) {
-    return prisma.checkoutSession.updateMany({
+  /** Sessions past their expiry end, oldest first and a bounded batch at a time (M8). */
+  async expireStale(now: Date, limit = 1_000) {
+    const stale = await prisma.checkoutSession.findMany({
       where: { status: 'ACTIVE', expiresAt: { lt: now } },
+      select: { id: true },
+      orderBy: { expiresAt: 'asc' },
+      take: limit,
+    });
+    if (stale.length === 0) return { count: 0 };
+    return prisma.checkoutSession.updateMany({
+      where: { id: { in: stale.map((session) => session.id) }, status: 'ACTIVE' },
       data: { status: 'EXPIRED' },
     });
   },

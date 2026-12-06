@@ -2,7 +2,7 @@ import { PrismaClient } from '@prisma/client';
 
 import { queryInsights } from '../perf/queryInsights';
 
-import { isDevelopment, isProduction } from './env';
+import { env, isDevelopment, isProduction } from './env';
 import { logger } from './logger';
 
 /**
@@ -15,8 +15,22 @@ const globalForPrisma = globalThis as unknown as {
   __clearwoodPrismaBase?: PrismaClient;
 };
 
+/**
+ * A-028 - a MySQL URL with this process's pool size (`connection_limit`), so the worker can run
+ * with 4 connections from the same DATABASE_URL the API uses with 8. Other URLs are left alone.
+ */
+export function withConnectionLimit(url: string, limit: number | undefined): string {
+  if (limit === undefined || !/^mysql:\/\//i.test(url)) return url;
+  const parsed = new URL(url);
+  parsed.searchParams.set('connection_limit', String(limit));
+  return parsed.toString();
+}
+
 function createPrismaClient(): { client: PrismaClient; base: PrismaClient } {
   const base = new PrismaClient({
+    ...(env.DATABASE_CONNECTION_LIMIT === undefined
+      ? {}
+      : { datasourceUrl: withConnectionLimit(env.DATABASE_URL, env.DATABASE_CONNECTION_LIMIT) }),
     log: [
       { emit: 'event', level: 'query' },
       { emit: 'event', level: 'warn' },

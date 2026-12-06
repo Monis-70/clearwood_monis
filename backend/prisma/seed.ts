@@ -45,6 +45,7 @@ import { seedBanners } from './seed/40-banners';
 import { seedFaqs } from './seed/41-faqs';
 import { seedHelpCenter } from './seed/42-help-center';
 import { seedTestimonialsAndStores } from './seed/43-testimonials-stores';
+import { seedMaintenanceTasks } from './seed/44-maintenance-tasks';
 import { log, prisma, rowCounts } from './seed/context';
 import { backfillProductMediaUsage, purgeLegacySvgSeedMedia } from './seed/media-assets';
 
@@ -91,6 +92,8 @@ async function main(): Promise<void> {
   await seedFulfilmentSettings();
   // Templates are structural: an order placed on a fresh install must still be able to email.
   await seedNotificationTemplates();
+  // One row per scheduled job (A-028): its lease, schedule and metric.
+  await seedMaintenanceTasks();
 
   /*
    * CMS. Order matters: the homepage references FAQs and testimonials, so they exist first.

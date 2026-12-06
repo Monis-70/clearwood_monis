@@ -35,6 +35,7 @@ describe('the BC register (A-157)', () => {
       'AG-1',
       'AG-2',
       'AG-3',
+      'AG-4',
     ]);
   });
 

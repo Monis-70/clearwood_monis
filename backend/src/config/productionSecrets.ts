@@ -35,7 +35,7 @@ export const GUARDED_SECRETS = [
 export const OPTIONAL_GUARDED_SECRETS = ['INTERNAL_SSR_TOKEN'] as const;
 
 /** Development switches production must never run with (BC-28: the outbox publishes tokens). */
-export const DEVELOPMENT_ONLY_FLAGS = ['DEV_OUTBOX_ENABLED'] as const;
+export const DEVELOPMENT_ONLY_FLAGS = ['DEV_OUTBOX_ENABLED', 'JOBS_IN_PROCESS'] as const;
 
 /** Short enough that swapping a placeholder for "abc" does not pass. */
 const MINIMUM_LENGTH: Record<string, number> = {

@@ -1286,7 +1286,10 @@ export const refundService = {
    * is overdue: one Razorpay made is recorded; one it never made is FAILED and its reservation
    * released, for staff to retry. Reconciliation runs this; nothing else may decide them.
    */
-  async verifyPendingReversals(now = new Date()): Promise<{ checked: number; resolved: number }> {
+  async verifyPendingReversals(
+    now = new Date(),
+    options: { limit?: number; keepAlive?: () => Promise<void> } = {},
+  ): Promise<{ checked: number; resolved: number }> {
     const rows = await prisma.transferReversal.findMany({
       where: {
         status: 'PENDING_VERIFICATION',
@@ -1297,11 +1300,12 @@ export const refundService = {
       },
       include: { transfer: true },
       orderBy: { createdAt: 'asc' },
-      take: 100,
+      take: options.limit ?? 100,
     });
 
     let resolved = 0;
     for (const row of rows) {
+      await options.keepAlive?.();
       const providerTransferId = row.transfer.providerTransferId;
       if (!providerTransferId) continue;
       try {

@@ -295,22 +295,50 @@ it after a reboot. Doing only one of the two is the usual reason a server comes 
 ```bash
 pm2 status
 pm2 logs clearwood-api --lines 50
+pm2 logs clearwood-worker --lines 50
 ```
 
-### Scheduled work: the listing reconciler
+### Scheduled work: the clearwood-worker (A-028)
 
-Price rules open and close on their own schedule, with no write to react to, so something has to
-look at the clock (docs/PROJECT_CONTEXT.md §45). By default every worker offers to run the listing
-reconciler every `LISTING_RECONCILE_INTERVAL_SECONDS` (60); a MySQL lease (`MaintenanceTask`) lets
-exactly one of the four do the work, so nothing extra has to be configured.
+Everything that has to look at the clock runs in **one** process, `clearwood-worker` (the second
+app in `infra/ecosystem.config.cjs`: PM2 fork ×1, the API's flags, 512 MB, a pool of 4 through
+`DATABASE_CONNECTION_LIMIT=4`). The four API workers run **no timers** in production. Each job is
+one `MaintenanceTask` row (seeded, create-only): a run takes the row's lease with one compare-and-set
+UPDATE, so exactly one process runs a job at a time and once per interval, and a run stops itself
+at its timeout (shorter than its lease) between items. Every run leaves its metric on the row
+(`runCount`, `failCount`, `lastDurationMs`, `lastResultJson`, `lastError`, `nextRunAt`) and one log
+line (`job run completed` / `job run failed`).
 
-To keep that work out of the web workers instead, set `LISTING_RECONCILE_INTERVAL_SECONDS=0` and
-schedule the one-shot command - it takes the same lease, so an overlap with a slow run is harmless:
+| Job (row name)            | Does                                                                                                                                    | Every          | Lease | Timeout | Batch |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ----- | ------- | ----- |
+| `payment-reconciliation`  | asks Razorpay about unpaid orders past their hold before releasing anything (A-015); settles transfer legs and reversals; ledger report | 300 s + 0–30 s | 600 s | 480 s   | 100   |
+| `refund-verification`     | reads back refunds and reversals Razorpay never answered (H4, A-034)                                                                    | 120 s + 0–15 s | 300 s | 240 s   | 100   |
+| `checkout-session-expiry` | ends checkout sessions past their expiry (orders are never expired on the clock alone)                                                  | 300 s + 0–30 s | 120 s | 60 s    | 1000  |
+| `listing-index`           | the listing reconciler: price windows that opened or closed (PROJECT_CONTEXT §45, §47); it leases this row itself                       | 60 s + 0–10 s  | 300 s | 300 s   | —     |
+
+The admin's **Reconcile** (`POST /api/v1/admin/orders/reconcile`) runs `payment-reconciliation`
+now under the same lease: while the worker is running it, the click answers 409
+`RECONCILIATION_RUNNING`. Not scheduled yet: cart clean-up (A-051, Phase 5), tracking polls
+(Phase 4), purges (A-114, Phase 5).
+
+```bash
+pm2 logs clearwood-worker --lines 50     # one "job run completed" line per run
+```
+
+**The cron alternative.** A host that runs no worker schedules one-shot runs instead; each takes the
+same lease, so an overlap with a slow run (or with a worker) is harmless:
 
 ```bash
 # crontab -e (as the deploy user)
+*/5 * * * * cd /srv/clearwood/backend && npm run job -- payment-reconciliation >> /var/log/clearwood/jobs.log 2>&1
+*/2 * * * * cd /srv/clearwood/backend && npm run job -- refund-verification >> /var/log/clearwood/jobs.log 2>&1
+*/5 * * * * cd /srv/clearwood/backend && npm run job -- checkout-session-expiry >> /var/log/clearwood/jobs.log 2>&1
 * * * * * cd /srv/clearwood/backend && npm run listing:reconcile >> /var/log/clearwood/reconcile.log 2>&1
 ```
+
+`npm run job -- <name> --force` runs a job now whatever its schedule (never beside a live lease).
+In development the API can host the runner itself with `JOBS_IN_PROCESS=true` (production refuses
+it), or run `npm run dev:worker` beside `npm run dev`.
 
 ### Private documents: invoices and credit notes
 

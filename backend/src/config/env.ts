@@ -117,6 +117,8 @@ const envSchema = z
       .string()
       .min(1)
       .default('mysql://clearwood:clearwood@127.0.0.1:3306/clearwood_db'),
+    /** A-028 - this process's pool size, written into DATABASE_URL (the worker runs with 4). */
+    DATABASE_CONNECTION_LIMIT: z.coerce.number().int().min(1).max(100).optional(),
 
     CACHE_DRIVER: z.enum(CACHE_DRIVERS).default('memory'),
     REDIS_URL: z
@@ -263,6 +265,11 @@ const envSchema = z
 
     /** BC-28: the development outbox. Never mounted in production; production refuses `true`. */
     DEV_OUTBOX_ENABLED: z.enum(['true', 'false']).default('false'),
+    /**
+     * A-028: the API hosts the job runner in development; production refuses `true` (the
+     * clearwood-worker runs the jobs there, and web workers run no timers).
+     */
+    JOBS_IN_PROCESS: z.enum(['true', 'false']).default('false'),
 
     PAYMENT_DRIVER: z.enum(PAYMENT_DRIVERS).default('mock'),
     /**
@@ -591,6 +598,15 @@ const envSchema = z
           message: 'must be false in production',
         });
       }
+
+      // A-028: production schedules work only in the clearwood-worker.
+      if (value.JOBS_IN_PROCESS === 'true') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['JOBS_IN_PROCESS'],
+          message: 'must be false in production (the clearwood-worker runs the jobs)',
+        });
+      }
     }
   });
 
@@ -663,6 +679,12 @@ export function resolveDevOutbox(nodeEnv: string, flag: string): boolean {
   return nodeEnv !== 'production' && flag === 'true';
 }
 export const devOutboxEnabled = resolveDevOutbox(env.NODE_ENV, env.DEV_OUTBOX_ENABLED);
+
+/** A-028: whether this API process hosts the job runner. Never in production. */
+export function resolveJobsInProcess(nodeEnv: string, flag: string): boolean {
+  return nodeEnv !== 'production' && flag === 'true';
+}
+export const jobsInProcess = resolveJobsInProcess(env.NODE_ENV, env.JOBS_IN_PROCESS);
 export const avifEnabled = env.ENABLE_AVIF === 'true';
 export const blurhashEnabled = env.GENERATE_BLURHASH === 'true';
 export const typoToleranceEnabled = env.SEARCH_TYPO_TOLERANCE === 'true';

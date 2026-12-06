@@ -917,8 +917,8 @@ export const checkoutService = {
    * Checkout sessions past their expiry end. Unpaid ORDERS are not expired here, on the clock
    * alone: one is given up only after Razorpay has been asked (reconciliation, A-015).
    */
-  async expireStaleSessions(now = new Date()): Promise<number> {
-    const { count } = await checkoutSessionRepository.expireStale(now);
+  async expireStaleSessions(now = new Date(), limit = 1_000): Promise<number> {
+    const { count } = await checkoutSessionRepository.expireStale(now, limit);
     return count;
   },
 

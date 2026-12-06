@@ -98,4 +98,53 @@ export const maintenanceTaskRepository = {
       SET rebuildRequestedAt = GREATEST(COALESCE(rebuildRequestedAt, ${at}), ${at}), updatedAt = ${at}
       WHERE name = ${name}`;
   },
+
+  /**
+   * A-028 - takes a scheduled job's lease: nobody holds a live one, and (unless `force`, the
+   * admin's run-now) the job is due. True means this caller runs it now.
+   */
+  async tryAcquireJob(
+    name: string,
+    owner: string,
+    now: Date,
+    until: Date,
+    force: boolean,
+  ): Promise<boolean> {
+    const taken = await prisma.$executeRaw`
+      UPDATE MaintenanceTask
+      SET leaseOwner = ${owner}, leaseExpiresAt = ${until}, lastStartedAt = ${now},
+        runCount = runCount + 1, updatedAt = ${now}
+      WHERE name = ${name} AND (leaseExpiresAt IS NULL OR leaseExpiresAt < ${now})
+        AND (${force} OR nextRunAt IS NULL OR nextRunAt <= ${now})`;
+    return taken === 1;
+  },
+
+  /** A finished run: the metric, when it is next due, and the lease freed - by its owner only. */
+  async completeJob(
+    name: string,
+    owner: string,
+    done: { completedAt: Date; nextRunAt: Date; durationMs: number; resultJson: string },
+  ): Promise<boolean> {
+    const written = await prisma.$executeRaw`
+      UPDATE MaintenanceTask
+      SET lastCompletedAt = ${done.completedAt}, nextRunAt = ${done.nextRunAt},
+        lastDurationMs = ${done.durationMs}, lastResultJson = ${done.resultJson}, lastError = NULL,
+        leaseOwner = NULL, leaseExpiresAt = NULL, updatedAt = ${done.completedAt}
+      WHERE name = ${name} AND leaseOwner = ${owner}`;
+    return written === 1;
+  },
+
+  /** A failed run: counted, its error kept, due again at `nextRunAt`, the lease freed. */
+  async failJob(
+    name: string,
+    owner: string,
+    failed: { at: Date; nextRunAt: Date; durationMs: number; error: string },
+  ): Promise<void> {
+    await prisma.$executeRaw`
+      UPDATE MaintenanceTask
+      SET lastError = ${failed.error.slice(0, 1000)}, failCount = failCount + 1,
+        lastDurationMs = ${failed.durationMs}, nextRunAt = ${failed.nextRunAt},
+        leaseOwner = NULL, leaseExpiresAt = NULL, updatedAt = ${failed.at}
+      WHERE name = ${name} AND leaseOwner = ${owner}`;
+  },
 };

@@ -24,12 +24,13 @@ import type {
 } from '@shared/schemas/order';
 
 import { auditService } from '../modules/auth/audit.service';
+import { paymentReconciliationJob } from '../jobs/definitions';
+import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
 import { cartIdentity } from '../modules/cart/cartIdentity';
 import { cartService } from '../modules/cart/cart.service';
 import { checkoutService, type CheckoutOwner } from '../modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../modules/orders/ledgerIntegrity.service';
 import { orderService } from '../modules/orders/order.service';
-import { reconciliationService } from '../modules/orders/reconciliation.service';
 import { webhookService } from '../modules/orders/webhook.service';
 import { paymentAdminService } from '../modules/payments/paymentAdmin.service';
 import { refundService } from '../modules/payments/refund/refund.service';
@@ -268,7 +269,24 @@ export const adminOrderController = {
   },
 
   async reconcile(req: Request, res: Response): Promise<void> {
-    const report = await reconciliationService.run(req.body as ReconcileInput);
+    const input = req.body as ReconcileInput;
+
+    // A-028, A-034 - under the worker's lease and within its batch: a click never runs beside it.
+    const run = await runJob(paymentReconciliationJob, {
+      owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
+      force: true,
+      ...(input.limit === undefined ? {} : { batchSize: input.limit }),
+      input:
+        input.olderThanMinutes === undefined ? {} : { olderThanMinutes: input.olderThanMinutes },
+    });
+    if (!run.ran || !run.result) {
+      throw new AppError(
+        409,
+        'RECONCILIATION_RUNNING',
+        'Reconciliation is already running. Try again in a minute.',
+      );
+    }
+    const report = run.result;
 
     await auditService.recordFromRequest(req, {
       action: 'UPDATE',

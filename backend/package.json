@@ -26,7 +26,10 @@
     "documents:privatise": "tsx scripts/privatise-documents.ts",
     "catalog:backfill-category-attributes": "tsx scripts/backfill-category-attributes.ts",
     "docs:handoff": "tsx scripts/handoff-sync.ts",
-    "postinstall": "node scripts/ensure-env.cjs && node scripts/sync-prisma-provider.cjs && prisma generate"
+    "postinstall": "node scripts/ensure-env.cjs && node scripts/sync-prisma-provider.cjs && prisma generate",
+    "worker": "node dist/worker.js",
+    "dev:worker": "tsx watch src/worker.ts",
+    "job": "tsx scripts/run-job.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

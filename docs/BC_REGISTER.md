@@ -64,6 +64,7 @@ commit fills the hash in, as in `docs/CONTRACT_CHANGES.md`); the contract change
 | AG-1  | Customers in the admin: find, view, block and unblock (blocking ends the customer's sessions)                                                                                                                | backend (API, Phase 2 C13); admin (screen, its final prompt) | DONE     | `fc5f5e2`      | Phase 2 (C13, the API); the screen: the admin's final prompt      |
 | AG-2  | The admin's "Cancel order" dialog says the stock is released; cancelling now returns the order's units, so the words are true (A-039)                                                                        | backend                                                      | DONE     | `3fab82c`      | Phase 2                                                           |
 | AG-3  | `stack.ps1` starts the API for the storefront's real-stack proofs: `DEV_OUTBOX_ENABLED=true` and `INTERNAL_SSR_TOKEN` from the storefront's `.env.local` (as it already reads `CLEARWOOD_REVALIDATE_SECRET`) | admin (`local-stack/stack.ps1`)                              | OPEN     | —              | the admin's next pass                                             |
+| AG-4  | The local stack runs the jobs again: no API timers since Phase 3 (A-028), so `stack.ps1` gains a `worker` command (`npm run dev:worker`) or sets `JOBS_IN_PROCESS=true` for its API                          | admin (`local-stack/stack.ps1`)                              | OPEN     | —              | the admin's next pass                                             |
 
 ## Where each ask was raised
 
@@ -86,3 +87,4 @@ Paths are in `frontend_clearwood/docs/` unless another repository is named.
   and "BC-41" (those ids were already given to the admin's asks).
 - BC-45: the admin's `docs/ADMIN_ARCHITECTURE.md` §23, pass 2 (ADM-38, "Asks for the lead").
 - AG-3: `DECISIONS.md` D71.
+- AG-4: the Phase 3 brief, B6 ("If the admin's local stack needs a `worker` command, that is an AG entry").

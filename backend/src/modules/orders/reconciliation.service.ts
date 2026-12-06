@@ -71,8 +71,15 @@ function attemptOf(orderId: string, providerOrderId: string, payment: ProviderPa
 
 export const reconciliationService = {
   async run(
-    options: { olderThanMinutes?: number; limit?: number } = {},
+    options: {
+      olderThanMinutes?: number;
+      limit?: number;
+      /** The job runner's: renews its lease, and stops a run past its time (A-028). */
+      keepAlive?: () => Promise<void>;
+    } = {},
   ): Promise<ReconciliationReportDto> {
+    const keepAlive = options.keepAlive ?? (async () => undefined);
+    const limit = options.limit ?? 100;
     const now = new Date();
     const lapsedBefore = new Date(now.getTime() - (options.olderThanMinutes ?? 0) * 60_000);
     const settings = await paymentAdminService.readSettings();
@@ -81,7 +88,7 @@ export const reconciliationService = {
       now,
       recheckMs: settings.holdMinutes * 60_000,
     };
-    const due = await orderRepository.findPaymentChecksDue(lapsedBefore, now, options.limit ?? 100);
+    const due = await orderRepository.findPaymentChecksDue(lapsedBefore, now, limit);
 
     const report: ReconciliationReportDto = {
       scanned: due.length,
@@ -96,6 +103,7 @@ export const reconciliationService = {
     };
 
     for (const order of due) {
+      await keepAlive();
       let outcome: OrderOutcome;
       try {
         outcome = await this.reconcileOrder(order, context);
@@ -158,12 +166,12 @@ export const reconciliationService = {
     }
 
     // H4 - the only thing allowed to resolve an unverified refund.
-    await this.verifyPendingRefunds();
+    await this.verifyPendingRefunds({ limit, keepAlive });
 
     // A-018 - transfer legs not settled, and reversals with no answer, settled with Razorpay.
-    await splitService.reconcileTransfers({ now });
+    await splitService.reconcileTransfers({ now, limit });
     const { refundService } = await import('../payments/refund/refund.service');
-    await refundService.verifyPendingReversals(now);
+    await refundService.verifyPendingReversals(now, { limit, keepAlive });
 
     return report;
   },
@@ -322,14 +330,17 @@ export const reconciliationService = {
    * leaves a refund that looks busy forever, and only something that can verify provider state is
    * entitled to decide the lock is dead.
    */
-  async verifyPendingRefunds(): Promise<{ checked: number; resolved: number }> {
+  async verifyPendingRefunds(
+    options: { limit?: number; keepAlive?: () => Promise<void> } = {},
+  ): Promise<{ checked: number; resolved: number }> {
     const cutoff = new Date(Date.now() - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
-    const candidates = await refundRepository.reclaimStaleLocks(cutoff);
+    const candidates = await refundRepository.reclaimStaleLocks(cutoff, options.limit ?? 100);
     const { refundService } = await import('../payments/refund/refund.service');
 
     let resolved = 0;
 
     for (const refund of candidates) {
+      await options.keepAlive?.();
       const payment = await paymentRepository.findById(refund.paymentId);
       if (!payment?.providerPaymentId) continue;
 

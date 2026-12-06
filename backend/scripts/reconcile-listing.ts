@@ -3,9 +3,9 @@
 //
 //   npm run listing:reconcile            -> prints the outcome as JSON
 //
-// For deployments that turn the in-process timer off (LISTING_RECONCILE_INTERVAL_SECONDS=0) and
-// schedule this from cron or a PM2 cron app instead. It takes the same MySQL lease as the API
-// workers, so running it while they tick - or twice at once - does the work once.
+// For deployments that run no clearwood-worker and schedule this from cron instead (A-028;
+// infra/README.md). It takes the same MySQL lease as the worker's job, so running it while the
+// worker runs - or twice at once - does the work once.
 import { disconnectPrisma } from '../src/config/prisma';
 import { closeDrivers } from '../src/container';
 import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';

@@ -1467,6 +1467,13 @@ model MaintenanceTask {
   lastCompletedAt    DateTime?
   lastError          String?   @db.VarChar(1000)
   runCount           Int       @default(0)
+  /// A-028 - a scheduled job is not run again before this (one run per interval, whatever the
+  /// number of runners); a forced run (the admin's reconcile) ignores it.
+  nextRunAt          DateTime?
+  /// A-028 - the last run's duration and what it did: the per-job metric.
+  lastDurationMs     Int?
+  lastResultJson     String?   @db.Text
+  failCount          Int       @default(0)
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 }

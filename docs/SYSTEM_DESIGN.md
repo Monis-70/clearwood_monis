@@ -35,7 +35,7 @@ nginx listens on a public interface.
                          (4×8 pooled + worker 4   (answer caches, rate-limit
                           + 1 tunnel + 2 deploy)   counters; noeviction, §5)
                                        ▲        ▲
-                                       └────────┴──── clearwood-worker  PM2 fork ×1   TARGET P3
+                                       └────────┴──── clearwood-worker  PM2 fork ×1   Phase 3
                                                       every scheduled job, each behind a
                                                       MySQL lease (MaintenanceTask row)
 
@@ -45,13 +45,30 @@ nginx listens on a public interface.
    later media  → STORAGE_DRIVER=s3 + CDN in front of the bucket (driver exists; §5 says when)
 ```
 
-| Process          | Today (verified)                                                                                                                                                                                    | Target                                                                                                                                                                                          |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| nginx            | not configured on the VPS (`infra/README.md`, "What is deliberately not configured"); both clients ship templates (`*/deploy/nginx/*.conf.template`) with neither `limit_req` nor the header strip  | **TARGET P7** (`infra/nginx/` pack) and storefront Prompt 14: TLS, `limit_req`, body limits, timeouts, `X-CW-Internal` stripped on every public location                                        |
-| API              | `infra/ecosystem.config.cjs`: cluster ×4, `--max-old-space-size=384`, `max_memory_restart: 512M`, `kill_timeout: 10000`, loopback bind                                                              | unchanged; web workers run **no timers** once the worker exists                                                                                                                                 |
-| Scheduled work   | only the listing reconciler, offered by every API worker every 60 s under one MySQL lease (`server.ts`, PROJECT_CONTEXT §45); hold expiry, reconciliation, refunds, carts, tracking never scheduled | **TARGET P3** `clearwood-worker` (PM2 fork ×1, 512 MB): checkout and hold expiry, payment reconciliation, refund verification, cart clean-up, tracking polls, listing reconcile, purges (A-028) |
-| Storefront       | `frontend_clearwood/deploy/ecosystem.config.cjs`: fork ×1 on 7190, `max_memory_restart: 768M`                                                                                                       | one instance while its caches live in its memory (D64); two once they move to Redis                                                                                                             |
-| MySQL 8, Redis 7 | on the box, loopback only (`infra/README.md` §2, §2b)                                                                                                                                               | the settings in §5                                                                                                                                                                              |
+| Process          | Today (verified)                                                                                                                                                                                                                              | Target                                                                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| nginx            | not configured on the VPS (`infra/README.md`, "What is deliberately not configured"); both clients ship templates (`*/deploy/nginx/*.conf.template`) with neither `limit_req` nor the header strip                                            | **TARGET P7** (`infra/nginx/` pack) and storefront Prompt 14: TLS, `limit_req`, body limits, timeouts, `X-CW-Internal` stripped on every public location |
+| API              | `infra/ecosystem.config.cjs`: cluster ×4, `--max-old-space-size=384`, `max_memory_restart: 512M`, `kill_timeout: 10000`, loopback bind                                                                                                        | unchanged; web workers run **no timers** once the worker exists                                                                                          |
+| Scheduled work   | `clearwood-worker` (`src/worker.ts`, PM2 fork ×1, 512 MB, pool 4; Phase 3, A-028): payment reconciliation, refund verification, checkout-session expiry, the listing reconciler, each leased (the job table below); web workers run no timers | cart clean-up (A-051, P5), tracking polls (P4), purges (A-114, P5) join the same runner                                                                  |
+| Storefront       | `frontend_clearwood/deploy/ecosystem.config.cjs`: fork ×1 on 7190, `max_memory_restart: 768M`                                                                                                                                                 | one instance while its caches live in its memory (D64); two once they move to Redis                                                                      |
+| MySQL 8, Redis 7 | on the box, loopback only (`infra/README.md` §2, §2b)                                                                                                                                                                                         | the settings in §5                                                                                                                                       |
+
+### The job table (A-028, D6)
+
+One `MaintenanceTask` row per job, seeded create-only (`src/jobs/codes.ts`); `src/jobs/definitions.ts`
+holds the same table and `infra/README.md` repeats it for operators. A run takes the row's lease
+by compare-and-set, renews it between items (`keepAlive`), stops itself at its timeout (shorter
+than the lease), isolates each item, and records its metric on the row (`runCount`, `failCount`,
+`lastDurationMs`, `lastResultJson`, `lastError`) and one log line. `nextRunAt` makes it one run per
+interval however many runners offer it; the admin's reconcile ignores the schedule but never a
+live lease (409 `RECONCILIATION_RUNNING`).
+
+| Job                       | Interval + jitter | Lease | Timeout | Batch | Per item                         |
+| ------------------------- | ----------------- | ----- | ------- | ----- | -------------------------------- |
+| `payment-reconciliation`  | 300 s + 0–30 s    | 600 s | 480 s   | 100   | an order; a payment's legs       |
+| `refund-verification`     | 120 s + 0–15 s    | 300 s | 240 s   | 100   | a refund (claimed); a reversal   |
+| `checkout-session-expiry` | 300 s + 0–30 s    | 120 s | 60 s    | 1000  | one bounded UPDATE               |
+| `listing-index`           | 60 s + 0–10 s     | 300 s | 300 s   | —     | a re-price batch (its own lease) |
 
 ---
 
@@ -225,16 +242,16 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
 
 ## 7. Failure modes
 
-| Failure                     | Behaviour today                                                                                                     | Target                                                                                                                             |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Redis down or slow          | reads from MySQL; limits per process; `/ready` 200 `degraded`; 500 ms command timeout (§42)                         | a circuit breaker for a slow Redis (A-130, P6)                                                                                     |
-| Redis full                  | (with `noeviction`) writes refused and logged; same as down for writes                                              | alert at 80 % `used_memory` (P7)                                                                                                   |
-| MySQL down / pool exhausted | `/ready` 503; requests answer **400** (A-053)                                                                       | 503 `SERVICE_UNAVAILABLE` (A-053, P5); `/ready` with a deadline (A-127, P7)                                                        |
-| Provider timeout            | Razorpay 15 s × 3 retries inside the request (A-011, A-132); Shiprocket 20 s × 2; revalidation 3 s, fire and forget | provider calls idempotent and bounded (P3, P4); slow work in the worker (P5)                                                       |
-| Worker crash                | the listing lease expires after `LISTING_RECONCILE_LEASE_SECONDS` (300 s) and another worker takes it               | every job leased the same way in `clearwood-worker` (A-028, P3); stuck jobs recovered (A-114, P5)                                  |
-| Deploy / restart            | `pm2 reload`; HTTP drained, but events, revalidation tags and the lease are not (A-124)                             | full drain; `kill_timeout` > the app's own 10 s deadline (A-124, P7)                                                               |
-| Disk full                   | uploads fail; MySQL stops writing (→ 400/503)                                                                       | alert at 80 %; log rotation; media to S3 (P7)                                                                                      |
-| Backup / restore            | none on the box                                                                                                     | nightly `mysqldump --single-transaction` + the private-documents folder, copied off the box, one restore drill before go-live (P7) |
+| Failure                     | Behaviour today                                                                                                                                  | Target                                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Redis down or slow          | reads from MySQL; limits per process; `/ready` 200 `degraded`; 500 ms command timeout (§42)                                                      | a circuit breaker for a slow Redis (A-130, P6)                                                                                     |
+| Redis full                  | (with `noeviction`) writes refused and logged; same as down for writes                                                                           | alert at 80 % `used_memory` (P7)                                                                                                   |
+| MySQL down / pool exhausted | `/ready` 503; requests answer **400** (A-053)                                                                                                    | 503 `SERVICE_UNAVAILABLE` (A-053, P5); `/ready` with a deadline (A-127, P7)                                                        |
+| Provider timeout            | Razorpay 15 s × 3 retries inside the request (A-011, A-132); Shiprocket 20 s × 2; revalidation 3 s, fire and forget                              | provider calls idempotent and bounded (P3, P4); slow work in the worker (P5)                                                       |
+| Worker crash                | every job's lease expires (its lease column in the job table) and the restarted worker takes it; a run cut short is safe (every step predicated) | stuck jobs recovered (A-114, P5)                                                                                                   |
+| Deploy / restart            | `pm2 reload`; HTTP drained, but events, revalidation tags and the lease are not (A-124)                                                          | full drain; `kill_timeout` > the app's own 10 s deadline (A-124, P7)                                                               |
+| Disk full                   | uploads fail; MySQL stops writing (→ 400/503)                                                                                                    | alert at 80 %; log rotation; media to S3 (P7)                                                                                      |
+| Backup / restore            | none on the box                                                                                                                                  | nightly `mysqldump --single-transaction` + the private-documents folder, copied off the box, one restore drill before go-live (P7) |
 
 ---
 

@@ -109,6 +109,7 @@ describe('the environment check at boot', () => {
       RAZORPAY_ENABLED: 'true',
       RAZORPAY_KEY_SECRET: 'dev_access_secret_change_me',
       DEV_OUTBOX_ENABLED: 'true',
+      JOBS_IN_PROCESS: 'true',
     });
 
     for (const line of [
@@ -123,6 +124,7 @@ describe('the environment check at boot', () => {
       'CART_COOKIE_SECRET: must not use the development default in production',
       'RAZORPAY_KEY_SECRET: must not use the development default in production',
       'DEV_OUTBOX_ENABLED: must be false in production',
+      'JOBS_IN_PROCESS: must be false in production (the clearwood-worker runs the jobs)',
     ]) {
       expect(report).toContain(line);
     }

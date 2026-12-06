@@ -1,0 +1,14 @@
+/**
+ * A-028 - every scheduled job's MaintenanceTask name. Stable: a code is never renamed or reused,
+ * because the row holds the job's lease, schedule and metric. The seed creates one row per code
+ * (create-only) and `definitions.ts` runs them.
+ */
+export const JOB_CODES = {
+  paymentReconciliation: 'payment-reconciliation',
+  refundVerification: 'refund-verification',
+  checkoutSessionExpiry: 'checkout-session-expiry',
+  /** The listing reconciler leases this row itself ('listing-index'); the runner schedules it. */
+  listingReconcile: 'listing-index',
+} as const;
+
+export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];
