@@ -1,0 +1,382 @@
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
+
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { passwordService } from '../src/modules/auth/password.service';
+
+/**
+ * The admin's CMS and content screens end to end over HTTP: a page's whole life (blocks,
+ * revisions, publishing, scheduling, preview, duplicate), banners with their beacons and stats,
+ * announcements, testimonials, stores, the navigation editor, the sitemap rebuild and the SEO
+ * preview of every entity type. Every record is created here and removed again.
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const tag = Date.now().toString(36);
+const PASSWORD = 'Walnut-Rosewood-2031';
+
+let token = '';
+const as = {
+  get: (url: string) =>
+    request(app).get(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`),
+  post: (url: string, body: object = {}) =>
+    request(app).post(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
+  patch: (url: string, body: object) =>
+    request(app).patch(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
+  put: (url: string, body: object) =>
+    request(app).put(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
+  delete: (url: string) =>
+    request(app).delete(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`),
+};
+
+const expectOk = (response: request.Response, status = 200) => {
+  expect(response.status, JSON.stringify(response.body)).toBe(status);
+  return response.body.data;
+};
+
+beforeAll(async () => {
+  const email = `cms.walk.${tag}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'SUPER_ADMIN' } });
+  const user = await prisma.adminUser.create({
+    data: {
+      email,
+      name: 'CMS walk',
+      status: 'ACTIVE',
+      passwordHash: await passwordService.hash(PASSWORD),
+      roles: { create: { roleId: role.id } },
+    },
+  });
+  expect(user.id).toBeTruthy();
+
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: PASSWORD });
+  token = expectOk(login).tokens.accessToken as string;
+});
+
+describe('the page builder', () => {
+  const slug = `walk-page-${tag}`;
+  const copySlug = `walk-copy-${tag}`;
+  const pageIds: string[] = [];
+
+  afterAll(async () => {
+    await prisma.page.deleteMany({ where: { id: { in: pageIds } } });
+  });
+
+  it('takes a page from draft to published and back, keeping every revision', async () => {
+    const created = expectOk(await as.post('/cms/pages', { slug, title: 'Walk page' }), 201);
+    pageIds.push(created.id);
+    expect(created).toMatchObject({ slug, status: 'DRAFT' });
+
+    const listed = await as.get(`/cms/pages?q=${slug}&status=DRAFT`);
+    expect(expectOk(listed).map((row: { id: string }) => row.id)).toContain(created.id);
+    expect(listed.body.meta.total).toBeGreaterThanOrEqual(1);
+
+    const updated = expectOk(
+      await as.patch(`/cms/pages/${created.id}`, {
+        title: 'Walk page, edited',
+        seoTitle: 'Walk',
+        version: created.version,
+      }),
+    );
+    expect(updated.title).toBe('Walk page, edited');
+    expect(
+      (await as.patch(`/cms/pages/${created.id}`, { title: 'Stale', version: created.version }))
+        .status,
+    ).toBe(409);
+
+    const text = expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: BLOCK_REGISTRY.RICH_TEXT.defaultConfig,
+      }),
+      201,
+    );
+    const spacer = expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'SPACER',
+        config: BLOCK_REGISTRY.SPACER.defaultConfig,
+        deviceVisibility: 'DESKTOP_ONLY',
+      }),
+      201,
+    );
+    const textId = (text.blocks ?? [text]).find(
+      (block: { type: string }) => block.type === 'RICH_TEXT',
+    ).id;
+    const spacerId = (spacer.blocks ?? [spacer]).find(
+      (block: { type: string }) => block.type === 'SPACER',
+    ).id;
+
+    expectOk(await as.patch(`/cms/pages/${created.id}/blocks/${textId}`, { anchorId: 'intro' }));
+    expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks/reorder`, {
+        order: [
+          { id: spacerId, position: 0 },
+          { id: textId, position: 1 },
+        ],
+      }),
+    );
+    const read = expectOk(await as.get(`/cms/pages/${created.id}`));
+    expect(read.blocks.map((block: { id: string }) => block.id)).toEqual([spacerId, textId]);
+
+    expectOk(await as.delete(`/cms/pages/${created.id}/blocks/${spacerId}`));
+
+    const published = expectOk(await as.post(`/cms/pages/${created.id}/publish`));
+    expect(published.status).toBe('PUBLISHED');
+    expect((await request(app).get(`${API}/content/pages/${slug}`)).status).toBe(200);
+
+    const preview = expectOk(await as.post(`/cms/pages/${created.id}/preview`));
+    expect(preview).toBeTruthy();
+
+    expect(expectOk(await as.post(`/cms/pages/${created.id}/unpublish`)).status).toBe('DRAFT');
+    expect((await request(app).get(`${API}/content/pages/${slug}`)).status).toBe(404);
+
+    const later = new Date(Date.now() + 86_400_000).toISOString();
+    expect(
+      expectOk(await as.post(`/cms/pages/${created.id}/schedule`, { scheduledAt: later })).status,
+    ).toBe('SCHEDULED');
+
+    const revisions = expectOk(await as.get(`/cms/pages/${created.id}/revisions`));
+    expect(revisions.length).toBeGreaterThan(0);
+    const oldest = revisions[revisions.length - 1].version as number;
+    expectOk(await as.post(`/cms/pages/${created.id}/revisions/${oldest}/restore`));
+
+    const copy = expectOk(
+      await as.post(`/cms/pages/${created.id}/duplicate`, { slug: copySlug, title: 'Walk copy' }),
+      201,
+    );
+    pageIds.push(copy.id);
+    expect(copy).toMatchObject({ slug: copySlug, status: 'DRAFT' });
+
+    expectOk(await as.delete(`/cms/pages/${copy.id}`));
+    expect((await as.get(`/cms/pages/${copy.id}`)).status).toBe(404);
+  });
+});
+
+describe('banners and the announcement bar', () => {
+  const bannerIds: string[] = [];
+  const announcementIds: string[] = [];
+
+  afterAll(async () => {
+    await prisma.banner.deleteMany({ where: { id: { in: bannerIds } } });
+    await prisma.announcementBar.deleteMany({ where: { id: { in: announcementIds } } });
+  });
+
+  it('creates, targets, edits, reorders, counts and deletes a banner', async () => {
+    const category = await prisma.category.findFirstOrThrow({
+      where: { deletedAt: null, isActive: true },
+    });
+    const first = expectOk(
+      await as.post('/cms/banners', {
+        name: `Walk banner ${tag}`,
+        placement: 'CATEGORY_TOP',
+        headline: 'Made in our workshop',
+        targetCategoryIds: [category.id],
+      }),
+      201,
+    );
+    const second = expectOk(
+      await as.post('/cms/banners', { name: `Walk banner 2 ${tag}`, placement: 'CATEGORY_TOP' }),
+      201,
+    );
+    bannerIds.push(first.id, second.id);
+
+    const targeted = await request(app).get(
+      `${API}/content/banners?placement=CATEGORY_TOP&device=DESKTOP&categoryId=${category.id}`,
+    );
+    expect(expectOk(targeted).map((row: { id: string }) => row.id)).toContain(first.id);
+
+    const edited = expectOk(
+      await as.patch(`/cms/banners/${first.id}`, { headline: 'Edited', version: first.version }),
+    );
+    expect(edited.headline).toBe('Edited');
+    expect(
+      (await as.patch(`/cms/banners/${first.id}`, { headline: 'Stale', version: first.version }))
+        .status,
+    ).toBe(409);
+
+    expectOk(
+      await as.post('/cms/banners/reorder', {
+        order: [
+          { id: second.id, position: 0 },
+          { id: first.id, position: 1 },
+        ],
+      }),
+    );
+    const listed = expectOk(await as.get('/cms/banners?placement=CATEGORY_TOP&isActive=true'));
+    expect(listed.map((row: { id: string }) => row.id)).toEqual(
+      expect.arrayContaining([first.id, second.id]),
+    );
+
+    expect((await request(app).post(`${API}/content/banners/${first.id}/impression`)).status).toBe(
+      202,
+    );
+    expect((await request(app).post(`${API}/content/banners/${first.id}/click`)).status).toBe(202);
+    const stats = expectOk(await as.get(`/cms/banners/${first.id}/stats`));
+    expect(stats).toBeTruthy();
+
+    expectOk(await as.delete(`/cms/banners/${second.id}`));
+    expect((await as.patch(`/cms/banners/${second.id}`, { version: 0 })).status).toBe(404);
+  });
+
+  it('creates, edits and deletes an announcement', async () => {
+    const created = expectOk(
+      await as.post('/cms/announcements', { message: `Walk announcement ${tag}` }),
+      201,
+    );
+    announcementIds.push(created.id);
+    expect(expectOk(await as.get('/cms/announcements')).length).toBeGreaterThan(0);
+
+    const edited = expectOk(
+      await as.patch(`/cms/announcements/${created.id}`, {
+        message: 'Edited announcement',
+        version: created.version,
+      }),
+    );
+    expect(edited.message).toBe('Edited announcement');
+    expectOk(await as.delete(`/cms/announcements/${created.id}`));
+  });
+});
+
+describe('testimonials, stores and the navigation editor', () => {
+  const created = { testimonials: [] as string[], stores: [] as string[], items: [] as string[] };
+
+  afterAll(async () => {
+    await prisma.testimonial.deleteMany({ where: { id: { in: created.testimonials } } });
+    await prisma.storeLocation.deleteMany({ where: { id: { in: created.stores } } });
+    await prisma.navigationItem.deleteMany({ where: { id: { in: created.items } } });
+  });
+
+  it('manages testimonials', async () => {
+    const a = expectOk(
+      await as.post('/cms/testimonials', { authorName: 'Walk A', quote: `Lovely ${tag}` }),
+      201,
+    );
+    const b = expectOk(
+      await as.post('/cms/testimonials', { authorName: 'Walk B', quote: `Sturdy ${tag}` }),
+      201,
+    );
+    created.testimonials.push(a.id, b.id);
+
+    expect(
+      expectOk(
+        await as.patch(`/cms/testimonials/${a.id}`, { isFeatured: true, version: a.version }),
+      ).isFeatured,
+    ).toBe(true);
+    expectOk(
+      await as.post('/cms/testimonials/reorder', {
+        order: [
+          { id: b.id, position: 0 },
+          { id: a.id, position: 1 },
+        ],
+      }),
+    );
+    expectOk(await as.delete(`/cms/testimonials/${b.id}`));
+    const listed = expectOk(await as.get('/cms/testimonials'));
+    expect(listed.map((row: { id: string }) => row.id)).not.toContain(b.id);
+  });
+
+  it('manages stores', async () => {
+    const store = expectOk(
+      await as.post('/cms/stores', {
+        name: `Walk store ${tag}`,
+        slug: `walk-store-${tag}`,
+        addressLine1: '12 Workshop Lane',
+        city: 'Jodhpur',
+        state: 'Rajasthan',
+        stateCode: 'RJ',
+        pincode: '342001',
+      }),
+      201,
+    );
+    created.stores.push(store.id);
+
+    expect(
+      expectOk(
+        await as.patch(`/cms/stores/${store.id}`, { city: 'Udaipur', version: store.version }),
+      ).city,
+    ).toBe('Udaipur');
+    expectOk(await as.post('/cms/stores/reorder', { order: [{ id: store.id, position: 0 }] }));
+    expectOk(await as.delete(`/cms/stores/${store.id}`));
+    const listed = expectOk(await as.get('/cms/stores'));
+    expect(listed.map((row: { id: string }) => row.id)).not.toContain(store.id);
+  });
+
+  it('edits, reorders and removes navigation items', async () => {
+    const menus = expectOk(await as.get('/navigation'));
+    const key = (menus[0]?.key ?? 'MAIN') as string;
+
+    const first = expectOk(
+      await as.post(`/navigation/${key}/items`, { label: `Walk ${tag}`, type: 'URL', url: '/faq' }),
+      201,
+    );
+    const second = expectOk(
+      await as.post(`/navigation/${key}/items`, {
+        label: `Walk 2 ${tag}`,
+        type: 'URL',
+        url: '/contact',
+      }),
+      201,
+    );
+    const firstId = (
+      first.items
+        ? first.items.find((row: { label: string }) => row.label === `Walk ${tag}`)
+        : first
+    ).id as string;
+    const secondId = (
+      second.items
+        ? second.items.find((row: { label: string }) => row.label === `Walk 2 ${tag}`)
+        : second
+    ).id as string;
+    created.items.push(firstId, secondId);
+
+    expectOk(await as.patch(`/navigation/items/${firstId}`, { label: `Walk edited ${tag}` }));
+    expectOk(
+      await as.post(`/navigation/${key}/reorder`, {
+        order: [
+          { id: secondId, position: 0 },
+          { id: firstId, position: 1 },
+        ],
+      }),
+    );
+    expectOk(await as.delete(`/navigation/items/${secondId}`));
+
+    const menu = expectOk(await as.get(`/navigation/${key}`));
+    const labels = JSON.stringify(menu);
+    expect(labels).toContain(`Walk edited ${tag}`);
+    expect(labels).not.toContain(`Walk 2 ${tag}`);
+  });
+});
+
+describe('SEO tools', () => {
+  it('rebuilds the sitemap and previews the meta of every entity type', async () => {
+    const rebuilt = expectOk(await as.post('/seo/sitemap/rebuild'));
+    expect(rebuilt.sections).toBeTruthy();
+
+    const [product, category, collection, page, article] = await Promise.all([
+      prisma.product.findFirstOrThrow({ where: { deletedAt: null, status: 'ACTIVE' } }),
+      prisma.category.findFirstOrThrow({ where: { deletedAt: null } }),
+      prisma.collection.findFirstOrThrow({ where: { deletedAt: null } }),
+      prisma.page.findFirstOrThrow({ where: { deletedAt: null } }),
+      prisma.helpArticle.findFirstOrThrow({ where: { deletedAt: null } }),
+    ]);
+
+    for (const [type, id] of [
+      ['PRODUCT', product.id],
+      ['CATEGORY', category.id],
+      ['COLLECTION', collection.id],
+      ['PAGE', page.id],
+      ['HELP_ARTICLE', article.id],
+    ] as const) {
+      const meta = expectOk(await as.get(`/seo/preview/${type.toLowerCase()}/${id}`));
+      expect(meta.title, type).toBeTruthy();
+    }
+
+    expect((await as.get('/seo/preview/widget/x')).status).toBe(422);
+    expect((await request(app).get('/robots.txt')).status).toBe(200);
+  });
+});
