@@ -10,34 +10,29 @@ import type {
   RefreshInput,
   ResetPasswordInput,
 } from '@shared/schemas/auth';
+import type { CustomerSignInResponse } from '@shared/types/auth';
 
 import { customerAuthService } from '../modules/auth/customer-auth.service';
 import { ok } from '../utils/response';
 
+/** BC-26: every sign-in answers the same shape, the cart-merge report included. */
+function signedIn(result: Awaited<ReturnType<typeof customerAuthService.login>>) {
+  return {
+    customer: result.customer,
+    tokens: { accessToken: result.accessToken, expiresIn: result.expiresIn, tokenType: 'Bearer' },
+    mergeReport: result.mergeReport,
+  } satisfies CustomerSignInResponse;
+}
+
 export const customerAuthController = {
   async register(req: Request, res: Response): Promise<void> {
     const result = await customerAuthService.register(req, res, req.body as CustomerRegisterInput);
-    ok(
-      res,
-      {
-        customer: result.customer,
-        tokens: {
-          accessToken: result.accessToken,
-          expiresIn: result.expiresIn,
-          tokenType: 'Bearer',
-        },
-      },
-      null,
-      201,
-    );
+    ok(res, signedIn(result), null, 201);
   },
 
   async login(req: Request, res: Response): Promise<void> {
     const result = await customerAuthService.login(req, res, req.body as CustomerLoginInput);
-    ok(res, {
-      customer: result.customer,
-      tokens: { accessToken: result.accessToken, expiresIn: result.expiresIn, tokenType: 'Bearer' },
-    });
+    ok(res, signedIn(result));
   },
 
   async requestOtp(req: Request, res: Response): Promise<void> {
@@ -47,11 +42,10 @@ export const customerAuthController = {
   async verifyOtp(req: Request, res: Response): Promise<void> {
     const result = await customerAuthService.verifyOtp(req, res, req.body as OtpVerifyInput);
     ok(res, {
-      customer: result.customer,
+      ...signedIn(result),
       isNewAccount: result.isNewAccount,
       claimed: result.claimed,
-      tokens: { accessToken: result.accessToken, expiresIn: result.expiresIn, tokenType: 'Bearer' },
-    });
+    } satisfies CustomerSignInResponse);
   },
 
   async refresh(req: Request, res: Response): Promise<void> {

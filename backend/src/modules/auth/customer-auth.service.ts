@@ -5,6 +5,7 @@ import type { Request, Response } from 'express';
 
 import type { AuthRealm, CustomerStatus, OtpPurpose, PrincipalType } from '@shared/enums';
 import type { CustomerDto, OtpRequestResponse } from '@shared/types/auth';
+import type { CartMergeReportDto } from '@shared/types/cart';
 
 import { env, isProduction } from '../../config/env';
 import { logger } from '../../config/logger';
@@ -25,6 +26,14 @@ const REALM: AuthRealm = 'CUSTOMER';
 const PRINCIPAL: PrincipalType = 'CUSTOMER';
 const RESET_TTL_MS = 60 * 60 * 1000;
 const VERIFY_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** What a sign-in (password, registration, one-time code) hands its controller (BC-26). */
+interface SignedIn {
+  customer: CustomerDto;
+  accessToken: string;
+  expiresIn: number;
+  mergeReport: CartMergeReportDto | null;
+}
 
 export function toCustomerDto(customer: Customer): CustomerDto {
   return {
@@ -101,9 +110,14 @@ async function establishSession(
  * Prompt 8 — the guest cart follows the shopper into their account.
  *
  * Deliberately best-effort: a merge problem must never turn a successful sign-in into a failure.
- * The dynamic import keeps the auth module free of a cart dependency at load time.
+ * The dynamic import keeps the auth module free of a cart dependency at load time. BC-26: the
+ * report is part of the sign-in answer; null when no guest cart cookie came, or the merge failed.
  */
-async function adoptGuestCart(req: Request, res: Response, customerId: string): Promise<void> {
+async function adoptGuestCart(
+  req: Request,
+  res: Response,
+  customerId: string,
+): Promise<CartMergeReportDto | null> {
   try {
     const [{ cartIdentity, parseCartCookie }, { cartMergeService }] = await Promise.all([
       import('../cart/cartIdentity'),
@@ -111,14 +125,16 @@ async function adoptGuestCart(req: Request, res: Response, customerId: string): 
     ]);
 
     const sessionId = parseCartCookie(req.cookies?.[cartIdentity.cookieName] as string | undefined);
-    if (!sessionId) return;
+    if (!sessionId) return null;
 
-    await cartMergeService.mergeGuestIntoCustomer(sessionId, customerId);
+    const report = await cartMergeService.mergeGuestIntoCustomer(sessionId, customerId);
 
     // The guest identity is spent either way — it must not linger and re-attach to the next visitor.
     cartIdentity.clear(res);
+    return report;
   } catch (error) {
     logger.warn({ err: error, customerId }, 'guest cart merge skipped');
+    return null;
   }
 }
 
@@ -235,7 +251,7 @@ export const customerAuthService = {
       marketingOptIn: boolean;
       acceptsWhatsapp: boolean;
     },
-  ): Promise<{ customer: CustomerDto; accessToken: string; expiresIn: number }> {
+  ): Promise<SignedIn> {
     if (!input.email && !input.phone) {
       throw AppError.validation('An email address or a phone number is required');
     }
@@ -273,7 +289,7 @@ export const customerAuthService = {
     });
 
     const session = await establishSession(res, customer, contextFromRequest(req));
-    await adoptGuestCart(req, res, customer.id);
+    const mergeReport = await adoptGuestCart(req, res, customer.id);
 
     void auditService.record({
       action: 'CREATE',
@@ -287,14 +303,14 @@ export const customerAuthService = {
       ip: clientIp(req),
     });
 
-    return { customer: toCustomerDto(customer), ...session };
+    return { customer: toCustomerDto(customer), ...session, mergeReport };
   },
 
   async login(
     req: Request,
     res: Response,
     input: { identifier: string; password: string; deviceLabel?: string },
-  ): Promise<{ customer: CustomerDto; accessToken: string; expiresIn: number }> {
+  ): Promise<SignedIn> {
     const context = { ...contextFromRequest(req), deviceLabel: input.deviceLabel ?? null };
     const customer = await customerRepository.findByIdentifier(input.identifier);
 
@@ -337,7 +353,7 @@ export const customerAuthService = {
     });
 
     const session = await establishSession(res, customer, context);
-    await adoptGuestCart(req, res, customer.id);
+    const mergeReport = await adoptGuestCart(req, res, customer.id);
 
     void auditService.record({
       action: 'LOGIN',
@@ -352,7 +368,7 @@ export const customerAuthService = {
       userAgent: context.userAgent,
     });
 
-    return { customer: toCustomerDto(customer), ...session };
+    return { customer: toCustomerDto(customer), ...session, mergeReport };
   },
 
   async requestOtp(
@@ -386,13 +402,7 @@ export const customerAuthService = {
       name?: string;
       deviceLabel?: string;
     },
-  ): Promise<{
-    customer: CustomerDto;
-    accessToken: string;
-    expiresIn: number;
-    isNewAccount: boolean;
-    claimed: boolean;
-  }> {
+  ): Promise<SignedIn & { isNewAccount: boolean; claimed: boolean }> {
     // A code that confirms a new contact detail proves the detail, not who may sign in with it.
     if (input.purpose === 'CONTACT_CHANGE') {
       throw AppError.validation(
@@ -431,7 +441,7 @@ export const customerAuthService = {
 
     const context = { ...contextFromRequest(req), deviceLabel: input.deviceLabel ?? null };
     const session = await establishSession(res, customer, context);
-    await adoptGuestCart(req, res, customer.id);
+    const mergeReport = await adoptGuestCart(req, res, customer.id);
 
     await loginAttemptRepository.record({
       realm: REALM,
@@ -454,7 +464,13 @@ export const customerAuthService = {
       meta: { via: 'OTP', purpose: input.purpose },
     });
 
-    return { customer: toCustomerDto(customer), ...session, isNewAccount, claimed };
+    return {
+      customer: toCustomerDto(customer),
+      ...session,
+      mergeReport,
+      isNewAccount,
+      claimed,
+    };
   },
 
   /** Cookie first; the body field exists only for REST Client / tests and is barred in production. */

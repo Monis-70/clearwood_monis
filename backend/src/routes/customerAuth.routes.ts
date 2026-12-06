@@ -35,6 +35,8 @@ import {
 import { IDENTIFY } from '../middleware/authRateLimit';
 import { csrfProtection } from '../modules/auth/csrf.service';
 
+import { cartMergeReportSchema } from './cart.routes';
+
 const guard = [authenticate('CUSTOMER'), csrfProtection('CUSTOMER')];
 const unauthorised = { 401: jsonContent(errorBodySchema, 'Not authenticated') };
 /** A-002 — in production the log driver delivers nothing, so the code endpoints are switched off. */
@@ -83,6 +85,19 @@ const customerSessionSchema = registry.register(
   }),
 );
 
+/** BC-26: the shared `CustomerSignInResponse` - the session plus what became of the guest cart. */
+const customerSignInSchema = registry.register(
+  'CustomerSignIn',
+  customerSessionSchema.extend({
+    mergeReport: cartMergeReportSchema.nullable().openapi({
+      description:
+        'What became of the guest cart the cart cookie named (that cookie is then cleared). Null ' +
+        'when no guest cart cookie was sent, or when the merge could not run: the sign-in ' +
+        'succeeds either way and that guest cart stays on its cookie.',
+    }),
+  }),
+);
+
 const otpResponseSchema = registry.register(
   'OtpChallenge',
   z.object({
@@ -106,10 +121,12 @@ registry.registerPath({
   path: path('/login'),
   tags: ['Customer auth'],
   summary: 'Sign in with email or phone plus password',
-  description: 'Sets cw_cus_at / cw_cus_rt (httpOnly) and cw_cus_csrf (readable) on `/`.',
+  description:
+    'Sets cw_cus_at / cw_cus_rt (httpOnly) and cw_cus_csrf (readable) on `/`. A guest cart on the ' +
+    'cart cookie is merged into the account and the report answered as `mergeReport` (BC-26).',
   request: { body: { content: { 'application/json': { schema: customerLoginSchema } } } },
   responses: {
-    200: jsonContent(successBodySchema(customerSessionSchema), 'Signed in'),
+    200: jsonContent(successBodySchema(customerSignInSchema), 'Signed in'),
     ...unauthorised,
     ...commonErrorResponses,
   },
@@ -123,10 +140,11 @@ registry.registerPath({
   description:
     'Email and password (a phone number is optional). Signs in at once; the email and phone stay ' +
     'unproven until a one-time code proves them. Without a password: 422 PASSWORD_REQUIRED - sign ' +
-    'up with `POST /auth/otp/verify` instead (A-001).',
+    'up with `POST /auth/otp/verify` instead (A-001). A guest cart is merged as on login ' +
+    '(`mergeReport`, BC-26).',
   request: { body: { content: { 'application/json': { schema: customerRegisterSchema } } } },
   responses: {
-    201: jsonContent(successBodySchema(customerSessionSchema), 'Account created'),
+    201: jsonContent(successBodySchema(customerSignInSchema), 'Account created'),
     ...commonErrorResponses,
     409: jsonContent(errorBodySchema, 'An account with those details already exists'),
     422: jsonContent(errorBodySchema, 'PASSWORD_REQUIRED, VALIDATION_ERROR'),
@@ -163,10 +181,11 @@ registry.registerPath({
     'destination is detached from it and the prover gets a new account (`isNewAccount: true`). ' +
     'A CONTACT_CHANGE code never signs in (422). A-002: every guess spends one attempt before ' +
     'the code is compared, atomically, so guesses sent at once cannot share one; past the cap ' +
-    '429 OTP_ATTEMPTS_EXCEEDED, and the right code sent twice at once signs in once.',
+    '429 OTP_ATTEMPTS_EXCEEDED, and the right code sent twice at once signs in once. A guest ' +
+    'cart is merged as on login (`mergeReport`, BC-26).',
   request: { body: { content: { 'application/json': { schema: otpVerifySchema } } } },
   responses: {
-    200: jsonContent(successBodySchema(customerSessionSchema), 'Signed in'),
+    200: jsonContent(successBodySchema(customerSignInSchema), 'Signed in'),
     ...commonErrorResponses,
   },
 });

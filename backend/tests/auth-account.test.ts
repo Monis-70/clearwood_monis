@@ -3,6 +3,8 @@ import { randomInt, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
+import type { CartMergeReportDto } from '@shared/types/cart';
+
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
@@ -512,11 +514,93 @@ describe('the guest cart on sign-in', () => {
     expect(response.status).toBe(201);
     expect(merge).toHaveBeenCalledWith(expect.any(String), response.body.data.customer.id);
     expect(cookieValue(response, 'cw_cus_rt')).not.toBe('');
+    // BC-26: no report to give, and the guest cart stays on its cookie for the next sign-in.
+    expect(response.body.data).toHaveProperty('mergeReport', null);
+    expect(clearedCookies(response)).not.toContain(env.CART_COOKIE_NAME);
 
     const me = await request(app)
       .get(`${API}/auth/me`)
       .set('Authorization', `Bearer ${response.body.data.tokens.accessToken as string}`);
     expect(me.status).toBe(200);
     expect(me.body.data.customer.email).toBe(email);
+  });
+
+  it('answers what became of the guest cart on every sign-in, and null without one (BC-26)', async () => {
+    // Every key the shared type declares: the compiler keeps this list equal to the type.
+    const reportKeys = {
+      merged: true,
+      cartId: true,
+      guestCartId: true,
+      added: true,
+      incremented: true,
+      clamped: true,
+      skipped: true,
+      couponOutcome: true,
+      couponReason: true,
+      wishlistItemsMoved: true,
+      recentlyViewedMerged: true,
+    } satisfies Record<keyof CartMergeReportDto, true>;
+
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug: 'kabir-3-seater-fabric-sofa' },
+      include: { variants: { where: { deletedAt: null }, orderBy: { sku: 'asc' }, take: 1 } },
+    });
+    const guestCart = async (): Promise<string> => {
+      const added = await request(app)
+        .post(`${API}/cart/items`)
+        .send({ productId: product.id, variantId: product.variants[0]!.id });
+      expect(added.status, JSON.stringify(added.body)).toBe(201);
+      return `${env.CART_COOKIE_NAME}=${cookieValue(added, env.CART_COOKIE_NAME)}`;
+    };
+    const expectMerged = (response: request.Response) => {
+      const report = response.body.data.mergeReport as CartMergeReportDto;
+      expect(Object.keys(report).sort()).toEqual(Object.keys(reportKeys).sort());
+      expect(report.merged).toBe(true);
+      expect(report.guestCartId).toEqual(expect.any(String));
+      expect(report.added + report.incremented).toBe(1);
+      // The guest identity is spent: the cookie is cleared in the same answer.
+      expect(clearedCookies(response)).toContain(env.CART_COOKIE_NAME);
+    };
+
+    const email = uniqueEmail('merge.report');
+    const registered = await request(app)
+      .post(`${API}/auth/register`)
+      .set('Cookie', await guestCart())
+      .send({ name: 'Merge Report', email, password: PASSWORD });
+    expect(registered.status, JSON.stringify(registered.body)).toBe(201);
+    expectMerged(registered);
+    expect(registered.body.data.mergeReport.added).toBe(1);
+
+    const loggedIn = await request(app)
+      .post(`${API}/auth/login`)
+      .set('Cookie', await guestCart())
+      .send({ identifier: email, password: PASSWORD });
+    expect(loggedIn.status, JSON.stringify(loggedIn.body)).toBe(200);
+    expectMerged(loggedIn);
+
+    const phone = uniquePhone();
+    const issued = await request(app)
+      .post(`${API}/auth/otp/request`)
+      .send({ phone, purpose: 'LOGIN' });
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+    const verified = await request(app)
+      .post(`${API}/auth/otp/verify`)
+      .set('Cookie', await guestCart())
+      .send({ destination: phone, code: issued.body.data.devCode, purpose: 'LOGIN', name: 'Code' });
+    expect(verified.status, JSON.stringify(verified.body)).toBe(200);
+    expectMerged(verified);
+    expect(verified.body.data.isNewAccount).toBe(true);
+
+    // No guest cart cookie: the key is there, and null.
+    const plain = await login(email, PASSWORD);
+    expect(plain.status).toBe(200);
+    expect(plain.body.data).toHaveProperty('mergeReport', null);
+
+    // /docs says the same (the sign-in schema extends CustomerSession, so it renders as allOf).
+    const docs = await request(app).get('/openapi.json');
+    expect(JSON.stringify(docs.body.components.schemas.CustomerSignIn)).toContain('"mergeReport"');
+    expect(Object.keys(docs.body.components.schemas.CartMergeReport.properties).sort()).toEqual(
+      Object.keys(reportKeys).sort(),
+    );
   });
 });

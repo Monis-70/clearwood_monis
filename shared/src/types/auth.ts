@@ -7,6 +7,7 @@ import type {
   Permission,
   PrincipalType,
 } from '../enums';
+import type { CartMergeReportDto } from './cart';
 
 /** Auth DTOs — the exact shapes the API returns and both frontends consume. */
 
@@ -121,6 +122,19 @@ export interface CustomerLoginResponse extends CustomerMeDto {
    * other session was signed out and the password and any unproven contact detail were removed.
    */
   claimed?: boolean;
+}
+
+/**
+ * BC-26: what `POST /auth/login`, `POST /auth/register` and `POST /auth/otp/verify` answer. The
+ * refresh answer is a `CustomerLoginResponse` without the report.
+ */
+export interface CustomerSignInResponse extends CustomerLoginResponse {
+  /**
+   * What became of the guest cart the request's cart cookie named (that cookie is then cleared).
+   * Null when no guest cart cookie was sent, or when the merge could not run: the sign-in succeeds
+   * either way, and that guest cart stays on its cookie for the next sign-in.
+   */
+  mergeReport: CartMergeReportDto | null;
 }
 
 export interface OtpRequestResponse {

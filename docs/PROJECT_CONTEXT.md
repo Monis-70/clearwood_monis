@@ -3604,3 +3604,20 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   on `null` with the row gone and every other key unchanged; eight wrong shapes are 422 and write
   nothing; the named form is accepted by `POST /enquiries` only while set. The set cases fail on
   `29227b1`.
+
+### BC-26 - the cart-merge report in the sign-in answer
+
+- **WHY**: sign-in merged the guest cart and threw the report away, so the storefront signed in
+  without its guest cookie and merged again to tell the shopper what happened: two calls, and a
+  window in which the guest cart was neither merged nor shown.
+- **ENDPOINT**: `POST /auth/login`, `POST /auth/register`, `POST /auth/otp/verify`.
+- **RESPONSE CHANGE**: `mergeReport: CartMergeReportDto | null` beside `customer` and `tokens`, typed
+  as the new shared `CustomerSignInResponse`; the controller builds all three answers through one
+  helper that `satisfies` it. Null when no guest cart cookie was sent, or when the best-effort merge
+  failed (the cookie is then kept, as before). OpenAPI registers `CustomerSignIn` and
+  `CartMergeReport` (now also `POST /cart/merge`'s answer).
+- **BACKWARD COMPATIBILITY**: additive; the refresh answer and every other field are unchanged.
+- **TESTS**: `auth-account.test.ts` - register, login and OTP verify each answer a report with the
+  shared type's exact keys and clear the cookie; a sign-in without the cookie answers `null`; a
+  failed merge answers `null` and keeps the cookie; `/openapi.json` documents both schemas. Both
+  fail on `2fb2c74`.

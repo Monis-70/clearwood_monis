@@ -120,6 +120,31 @@ const cartSummarySchema = registry.register(
   }),
 );
 
+/** The shared `CartMergeReportDto`: `POST /cart/merge`, and `mergeReport` in every sign-in (BC-26). */
+export const cartMergeReportSchema = registry.register(
+  'CartMergeReport',
+  z.object({
+    merged: z.boolean(),
+    cartId: z.string(),
+    guestCartId: z.string().nullable(),
+    added: z.number().int(),
+    incremented: z.number().int(),
+    clamped: z.array(
+      z.object({
+        lineKey: z.string(),
+        requestedQty: z.number().int(),
+        finalQty: z.number().int(),
+        reason: z.string(),
+      }),
+    ),
+    skipped: z.array(z.object({ lineKey: z.string(), reason: z.string() })),
+    couponOutcome: z.enum(['KEPT_CUSTOMER', 'TOOK_GUEST', 'DROPPED', 'NONE']),
+    couponReason: z.string().nullable(),
+    wishlistItemsMoved: z.number().int(),
+    recentlyViewedMerged: z.number().int(),
+  }),
+);
+
 registry.registerPath({
   method: 'get',
   path: `${API_PREFIX}/cart`,
@@ -243,10 +268,12 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/merge`,
   tags: ['Cart'],
   summary: 'Fold the guest cart into the signed-in customer cart',
-  description: 'Idempotent. The login and OTP-verify flows call the same service automatically.',
+  description:
+    'Idempotent. Sign-in (login, register, OTP verify) calls the same service by itself and ' +
+    'answers this report as `mergeReport` (BC-26).',
   request: { body: jsonContent(cartMergeSchema, 'Strategy') },
   responses: {
-    200: jsonContent(successBodySchema(anyObject), 'Merge report'),
+    200: jsonContent(successBodySchema(cartMergeReportSchema), 'Merge report'),
     ...unauthorised,
     ...commonErrorResponses,
   },
