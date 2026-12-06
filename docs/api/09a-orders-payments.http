@@ -248,8 +248,17 @@ GET {{api}}/admin/webhooks?limit=20
 ### 25. Replay one from the admin. Idempotent by construction.
 POST {{api}}/admin/webhooks/REPLACE_WITH_EVENT_ID/replay
 
-### 26. Payment settings.
+### 26. Payment settings. `captureWindowMinutes` (12 to 7200, default 4320) is how long after a
+### payment starts Razorpay can still capture it; every Razorpay order is created with it and the
+### capture mode (A-015). An unpaid order whose payment failed keeps its stock that long.
 GET {{api}}/admin/payments/settings
+
+### 26a. Shorten the capture window: Razorpay then refunds a late authorisation instead of
+### capturing it, and held stock is freed sooner. Below 12 answers 422 VALIDATION_ERROR.
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{ "captureWindowMinutes": 60 }
 
 ### ----------------------------------------------- a failed payment
 
@@ -381,10 +390,14 @@ Content-Type: application/json
 
 ### ----------------------------------------------------- the sweep
 
-### 40. Reconciliation: asks the provider for the truth before releasing anything, then reports
-### captured-without-transfers, allocation mismatches and orphan reservations. It also turns the
-### stock hold of a confirmed order whose consume failed into its sale (A-010); whatever still
-### fails is listed under `stock` in GET {{api}}/admin/payments/attention.
+### 40. Reconciliation: asks Razorpay for each lapsed unpaid order and every payment on it before
+### releasing anything (A-015): a captured payment confirms the order; an authorised one keeps it
+### waiting (captured first in MANUAL capture mode); failed attempts keep it until their capture
+### window ends; only an order with no payment, or whose attempts all ended, expires. `waiting`
+### and `unreachable` count the orders kept and the ones Razorpay could not be asked about. Then
+### it reports captured-without-transfers, allocation mismatches and orphan reservations. It also
+### turns the stock hold of a confirmed order whose consume failed into its sale (A-010);
+### whatever still fails is listed under `stock` in GET {{api}}/admin/payments/attention.
 POST {{api}}/admin/orders/reconcile
 Content-Type: application/json
 

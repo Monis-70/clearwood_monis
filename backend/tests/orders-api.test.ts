@@ -13,6 +13,7 @@ import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.se
 import { orderNumberService } from '../src/modules/orders/orderNumber.service';
 import { orderService } from '../src/modules/orders/order.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
+import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
@@ -511,7 +512,7 @@ describe('L5 — every hold has a release path', () => {
     expect(twice.reservedQty).toBe(once.reservedQty);
   });
 
-  it('expires a stale PENDING_PAYMENT order and never touches a CONFIRMED one', async () => {
+  it('expires a stale PENDING_PAYMENT order Razorpay holds no payment for, and never touches a CONFIRMED one', async () => {
     const stale = await placeOrder({ slug: 'coorg-outdoor-lounger' });
     const safe = await placeOrder({ slug: 'sahyadri-6-seater-dining-set' });
     await payFor(safe);
@@ -521,7 +522,8 @@ describe('L5 — every hold has a release path', () => {
       data: { expiresAt: new Date(Date.now() - 60_000) },
     });
 
-    await checkoutService.expireStaleOrders(50);
+    // The only expiry of an unpaid order: after asking Razorpay (A-015).
+    await reconciliationService.run({ limit: 50 });
 
     const staleAfter = await orderRepository.findById(stale.orderId);
     const safeAfter = await orderRepository.findById(safe.orderId);

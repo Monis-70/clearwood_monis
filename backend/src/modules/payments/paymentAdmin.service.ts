@@ -38,6 +38,11 @@ export interface PaymentSettings {
   codFeePaise: number;
   methodsEnabled: string[];
   captureMode: 'AUTOMATIC' | 'MANUAL';
+  /**
+   * A-015 - how long after a payment is created it can still be captured; sent with every
+   * Razorpay order, and the time an unpaid order whose payment failed keeps its holds.
+   */
+  captureWindowMinutes: number;
   holdMinutes: number;
   cancellationWindowHours: number;
   autoConfirmCod: boolean;
@@ -50,10 +55,18 @@ const SETTING_KEYS = {
   codFeePaise: { key: 'payment.cod.fee_paise', type: 'number' as const },
   methodsEnabled: { key: 'payment.methods_enabled', type: 'json' as const },
   captureMode: { key: 'payment.capture_mode', type: 'string' as const },
+  captureWindowMinutes: { key: 'payment.capture_window_minutes', type: 'number' as const },
   holdMinutes: { key: 'payment.hold_minutes', type: 'number' as const },
   cancellationWindowHours: { key: 'order.cancellation_window_hours', type: 'number' as const },
   autoConfirmCod: { key: 'order.auto_confirm_cod', type: 'boolean' as const },
 };
+
+/**
+ * Razorpay's own default (capture-settings): payments authorised within 3 days are captured, and
+ * a late authorisation can arrive up to then. Lower it (Razorpay allows 12 minutes at least) to
+ * free held stock sooner; Razorpay then refunds a later authorisation instead of capturing it.
+ */
+export const DEFAULT_CAPTURE_WINDOW_MINUTES = 4320;
 
 function toAccountDto(row: SplitAccount): SplitAccountDto {
   return {
@@ -320,6 +333,10 @@ export const paymentAdminService = {
       methodsEnabled: methods,
       captureMode:
         (byKey.get(SETTING_KEYS.captureMode.key) as 'AUTOMATIC' | 'MANUAL') ?? 'AUTOMATIC',
+      captureWindowMinutes: num(
+        SETTING_KEYS.captureWindowMinutes.key,
+        DEFAULT_CAPTURE_WINDOW_MINUTES,
+      ),
       holdMinutes: num(SETTING_KEYS.holdMinutes.key, env.CHECKOUT_HOLD_MINUTES),
       cancellationWindowHours: num(SETTING_KEYS.cancellationWindowHours.key, 24),
       autoConfirmCod: bool(SETTING_KEYS.autoConfirmCod.key, true),

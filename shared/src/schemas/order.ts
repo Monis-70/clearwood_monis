@@ -325,6 +325,8 @@ export const paymentSettingsSchema = z
     codFeePaise: paiseSchema.optional(),
     methodsEnabled: z.array(z.enum(PAYMENT_PROVIDERS)).min(1).optional(),
     captureMode: z.enum(['AUTOMATIC', 'MANUAL']).optional(),
+    // Razorpay's capture window, in minutes: at least 12, at most 7200 (5 days).
+    captureWindowMinutes: z.number().int().min(12).max(7200).optional(),
     holdMinutes: z.number().int().min(1).max(1440).optional(),
     cancellationWindowHours: z.number().int().min(0).max(720).optional(),
     autoConfirmCod: z.boolean().optional(),

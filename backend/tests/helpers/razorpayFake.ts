@@ -71,6 +71,8 @@ interface OrderRecord {
   receipt: string;
   notes: Record<string, string>;
   createdAt: number;
+  /** The order's `payment` capture settings, as sent (A-015). */
+  capture: Record<string, unknown> | null;
 }
 
 interface PaymentRecord {
@@ -80,6 +82,8 @@ interface PaymentRecord {
   status: RazorpayPaymentStatus;
   refunded: number;
   createdAt: number;
+  /** Ever captured: false for an authorisation Razorpay refunded uncaptured. */
+  captured: boolean;
 }
 
 interface RefundRecord {
@@ -254,6 +258,7 @@ export class FakeRazorpay {
       status: outcome === 'failed' ? 'failed' : 'authorized',
       refunded: 0,
       createdAt: seconds(),
+      captured: false,
     };
     this.payments.set(payment.id, payment);
 
@@ -286,6 +291,30 @@ export class FakeRazorpay {
     if (!payment) throw new Error(`fake: no payment ${providerPaymentId}`);
     payment.status = 'authorized';
     this.capture(payment);
+  }
+
+  /** Makes an attempt `minutes` older, as if the shopper had paid that long ago. */
+  age(providerPaymentId: string, minutes: number): void {
+    const payment = this.payments.get(providerPaymentId);
+    if (!payment) throw new Error(`fake: no payment ${providerPaymentId}`);
+    payment.createdAt -= minutes * 60;
+  }
+
+  /** The capture window ended with the payment still authorised: Razorpay refunds it uncaptured. */
+  endAuthorization(providerPaymentId: string): void {
+    const payment = this.payments.get(providerPaymentId);
+    if (!payment) throw new Error(`fake: no payment ${providerPaymentId}`);
+    if (payment.status !== 'authorized')
+      throw new Error(`fake: ${providerPaymentId} not authorized`);
+    payment.status = 'refunded';
+    payment.refunded = payment.amount;
+  }
+
+  /** The capture settings an order was created with (its `payment` field), or null. */
+  captureSettingsOf(providerOrderId: string): Record<string, unknown> | null {
+    const order = this.orders.get(providerOrderId);
+    if (!order) throw new Error(`fake: no order ${providerOrderId}`);
+    return order.capture;
   }
 
   /** Moves pending transfers to a final state, as Razorpay does later, and queues the events. */
@@ -376,6 +405,7 @@ export class FakeRazorpay {
       amount: payment.amount,
       status: payment.status,
       amountRefunded: payment.refunded,
+      captured: payment.captured,
       fee: Math.round(payment.amount * 0.02),
       tax: Math.round(payment.amount * 0.02 * 0.18),
       error:
@@ -405,14 +435,21 @@ export class FakeRazorpay {
     amount: number,
     status: RazorpayPaymentStatus = 'captured',
   ): RazorpayEntity {
-    return this.paymentEntity({ id, orderId, amount, status, refunded: 0, createdAt: seconds() });
+    return this.paymentEntity({
+      id,
+      orderId,
+      amount,
+      status,
+      refunded: 0,
+      createdAt: seconds(),
+      captured: status === 'captured' || status === 'refunded',
+    });
   }
 
   private orderEntity(order: OrderRecord): RazorpayEntity {
     const attempts = [...this.payments.values()].filter((entry) => entry.orderId === order.id);
-    const paid = attempts.some(
-      (entry) => entry.status === 'captured' || entry.status === 'refunded',
-    );
+    // Razorpay: an order is paid once a payment is captured, and stays paid after a refund.
+    const paid = attempts.some((entry) => entry.captured);
     const status: RazorpayOrderStatus = paid
       ? 'paid'
       : attempts.length > 0
@@ -635,6 +672,8 @@ export class FakeRazorpay {
       throw badRequest('The amount must be at least INR 1.00', 'amount');
     }
     if (receipt.length > 40) throw badRequest('receipt: the length must not exceed 40', 'receipt');
+    const capture = (body.payment as Record<string, unknown> | undefined) ?? null;
+    if (capture) this.checkCaptureSettings(capture);
 
     const order: OrderRecord = {
       id: newId('order'),
@@ -642,13 +681,37 @@ export class FakeRazorpay {
       receipt,
       notes: (body.notes as Record<string, string> | undefined) ?? {},
       createdAt: seconds(),
+      capture,
     };
     this.orders.set(order.id, order);
     return this.orderEntity(order);
   }
 
+  /** The documented rules for an order's capture settings (payments/capture-settings/api). */
+  private checkCaptureSettings(payment: Record<string, unknown>): void {
+    const options = (payment.capture_options ?? {}) as Record<string, unknown>;
+    const automatic = options.automatic_expiry_period;
+    const manual = options.manual_expiry_period ?? 7200;
+    if (payment.capture !== 'automatic' && payment.capture !== 'manual') {
+      throw badRequest('capture must be automatic or manual', 'capture');
+    }
+    if (options.refund_speed !== 'normal' && options.refund_speed !== 'optimum') {
+      throw badRequest('refund_speed is required', 'refund_speed');
+    }
+    if (payment.capture === 'automatic' && !(Number(automatic) >= 12)) {
+      throw badRequest('automatic_expiry_period must be at least 12', 'automatic_expiry_period');
+    }
+    if (Number(manual) > 7200 || (automatic !== undefined && Number(manual) < Number(automatic))) {
+      throw badRequest(
+        'manual_expiry_period must be at most 7200 and not below automatic_expiry_period',
+        'manual_expiry_period',
+      );
+    }
+  }
+
   private capture(payment: PaymentRecord): void {
     payment.status = 'captured';
+    payment.captured = true;
     this.queue('payment.captured', { payment: this.paymentEntity(payment) });
     const order = this.orders.get(payment.orderId)!;
     this.queue('order.paid', {
@@ -679,7 +742,7 @@ export class FakeRazorpay {
     }
 
     const payment = this.mustFind(this.payments, paymentId, 'payment');
-    if (payment.status !== 'captured' && payment.status !== 'refunded') {
+    if (!payment.captured) {
       throw badRequest('The payment has not been captured');
     }
     const amount =
@@ -826,6 +889,7 @@ export class FakeRazorpay {
 const DRIVER_METHODS = [
   'createOrder',
   'fetchOrder',
+  'fetchOrderPayments',
   'verifyPaymentSignature',
   'fetchPayment',
   'capturePayment',

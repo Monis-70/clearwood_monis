@@ -26,6 +26,7 @@ import type { BuyerContact } from '../pricing/buyer';
 import { couponRedemptionService } from '../pricing/coupon.redemption.service';
 import { discountService } from '../pricing/discount.service';
 import { shippingService } from '../pricing/shipping.service';
+import { paymentAdminService } from '../payments/paymentAdmin.service';
 import { refundService } from '../payments/refund/refund.service';
 import { splitService } from '../payments/split/split.service';
 import { addressRepository, type CartWithItems } from '../../repositories/cart.repository';
@@ -65,6 +66,9 @@ import { orderStateMachine, type TransitionContext } from './orderStateMachine';
  */
 
 type SessionRow = Awaited<ReturnType<typeof checkoutSessionRepository.findById>>;
+
+/** Who confirmed a payment: the browser's verify, a webhook, or the reconciliation sweep. */
+export type ConfirmationSource = 'VERIFY' | 'WEBHOOK' | 'RECONCILIATION';
 
 /** A placement claim older than this belonged to a request that died; another may take over. */
 const PLACEMENT_LEASE_MS = 120_000;
@@ -502,6 +506,9 @@ export const checkoutService = {
 
     if (provider === 'COD') return this.confirmCod(order, owner);
 
+    // A-015 - the order carries its capture policy, so Razorpay and reconciliation share a window.
+    const settings = await paymentAdminService.readSettings();
+
     // Everything above is committed; only now do we talk to the outside world.
     try {
       const providerOrder = await paymentDriver.createOrder({
@@ -509,6 +516,7 @@ export const checkoutService = {
         currency: 'INR',
         receipt: order.orderNumber,
         notes: { orderId: order.id, orderNumber: order.orderNumber },
+        capture: { mode: settings.captureMode, windowMinutes: settings.captureWindowMinutes },
       });
 
       const paymentRow = await paymentRepository.create({
@@ -624,7 +632,7 @@ export const checkoutService = {
     methodDetail?: string | null;
     capturedPaise?: number;
     feePaise?: number | null;
-    source: 'VERIFY' | 'WEBHOOK';
+    source: ConfirmationSource;
   }): Promise<OrderWithDetail> {
     const order = await orderRepository.findById(input.orderId);
     if (!order) throw AppError.notFound('Order not found', { orderId: input.orderId });
@@ -698,7 +706,7 @@ export const checkoutService = {
     orderId: string,
     paymentId: string,
     capturedPaise: number,
-    source: 'VERIFY' | 'WEBHOOK',
+    source: ConfirmationSource,
   ): Promise<OrderWithDetail> {
     const before = (await orderRepository.findById(orderId))!;
     const alreadyPaid = before.paymentStatus === 'CAPTURED';
@@ -905,26 +913,13 @@ export const checkoutService = {
     return { released: true };
   },
 
-  /** The sweep. Anything still PENDING_PAYMENT past its expiry gives its holds back. */
-  async expireStaleOrders(limit = 100, now = new Date()): Promise<number> {
-    const stale = await orderRepository.findExpired(now, limit);
-    let expired = 0;
-
-    for (const order of stale) {
-      // A-016 — closed first; a payment captured in the meantime keeps the order and its holds.
-      const closed = await this.closeUnpaid(order, 'EXPIRED', {
-        note: 'payment window lapsed',
-        actorType: 'SYSTEM',
-        data: { paymentStatus: 'EXPIRED' },
-      });
-      if (!closed) continue;
-
-      await this.releaseHolds(closed, 'EXPIRED');
-      expired += 1;
-    }
-
-    await checkoutSessionRepository.expireStale(now);
-    return expired;
+  /**
+   * Checkout sessions past their expiry end. Unpaid ORDERS are not expired here, on the clock
+   * alone: one is given up only after Razorpay has been asked (reconciliation, A-015).
+   */
+  async expireStaleSessions(now = new Date()): Promise<number> {
+    const { count } = await checkoutSessionRepository.expireStale(now);
+    return count;
   },
 
   /* ------------------------------------------------------------ helpers */

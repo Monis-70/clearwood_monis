@@ -6,7 +6,10 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { refundIdempotencyKey } from '../src/drivers/payment';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
-import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
+import {
+  DEFAULT_CAPTURE_WINDOW_MINUTES,
+  paymentAdminService,
+} from '../src/modules/payments/paymentAdmin.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 
 import { placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
@@ -330,5 +333,211 @@ describe('a failed attempt fails only itself; the order stays payable (A-014)', 
     expect(await paymentsOf(placed.orderId)).toEqual([
       { providerPaymentId: attempt.providerPaymentId, status: 'CAPTURED' },
     ]);
+  });
+});
+
+describe('reconciliation asks Razorpay for every payment on an order before giving it up (A-015)', () => {
+  /** The hold lapsed `ms` ago; a test cannot wait out the hold minutes. */
+  function lapse(orderId: string, ms = 60_000) {
+    return prisma.order.update({
+      where: { id: orderId },
+      data: { expiresAt: new Date(Date.now() - ms) },
+    });
+  }
+
+  /** The next payment check is due now. */
+  function dueNow(orderId: string) {
+    return prisma.order.update({
+      where: { id: orderId },
+      data: { paymentCheckAt: new Date(Date.now() - 1_000) },
+    });
+  }
+
+  function heldUnits(orderId: string) {
+    return prisma.stockReservation.count({ where: { orderId, status: 'RESERVED' } });
+  }
+
+  function nextCheckOf(orderId: string) {
+    return prisma.order
+      .findUniqueOrThrow({ where: { id: orderId }, select: { paymentCheckAt: true } })
+      .then((row) => row.paymentCheckAt);
+  }
+
+  it('creates every Razorpay order with its capture mode and window', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+
+    expect(fake.captureSettingsOf(placed.providerOrderId)).toEqual({
+      capture: 'automatic',
+      capture_options: {
+        automatic_expiry_period: DEFAULT_CAPTURE_WINDOW_MINUTES,
+        manual_expiry_period: DEFAULT_CAPTURE_WINDOW_MINUTES,
+        refund_speed: 'normal',
+      },
+    });
+  });
+
+  it('confirms an order Razorpay reports paid when no webhook and no verify named the payment', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const paid = fake.pay(placed.providerOrderId, 'captured');
+    fake.outbox.splice(0); // every webhook is lost
+    await lapse(placed.orderId);
+
+    const report = await reconciliationService.run();
+
+    expect(report.confirmed).toBeGreaterThanOrEqual(1);
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(
+      await prisma.payment.findFirstOrThrow({
+        where: { orderId: placed.orderId, status: 'CAPTURED' },
+      }),
+    ).toMatchObject({ providerPaymentId: paid.providerPaymentId });
+    expect(await heldUnits(placed.orderId)).toBe(0);
+    expect(
+      await prisma.inventoryLedger.count({
+        where: { refType: 'ORDER', refId: placed.orderId, reason: 'ORDER_FULFILLED' },
+      }),
+    ).toBe(1);
+  });
+
+  it('keeps an order whose payment is authorised, with its hold, and confirms it once Razorpay captures', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const attempt = fake.pay(placed.providerOrderId, 'authorized');
+    fake.outbox.splice(0);
+    await lapse(placed.orderId);
+
+    const first = await reconciliationService.run();
+
+    expect(first.waiting).toBeGreaterThanOrEqual(1);
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'PENDING_PAYMENT',
+      paymentStatus: 'PENDING',
+    });
+    expect(await heldUnits(placed.orderId)).toBe(1);
+    expect(
+      await prisma.payment.findFirstOrThrow({
+        where: { providerPaymentId: attempt.providerPaymentId },
+      }),
+    ).toMatchObject({ status: 'AUTHORIZED' });
+    // Asked about again later, not on every run.
+    expect((await nextCheckOf(placed.orderId))!.getTime()).toBeGreaterThan(Date.now());
+
+    fake.capturePayment(attempt.providerPaymentId);
+    fake.outbox.splice(0);
+    await dueNow(placed.orderId);
+    await reconciliationService.run();
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+  });
+
+  it('keeps an order whose attempt failed until that attempt can no longer be captured', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const attempt = fake.pay(placed.providerOrderId, 'failed');
+    await fake.deliver(deliver);
+    await lapse(placed.orderId);
+
+    await reconciliationService.run();
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'PENDING_PAYMENT',
+      paymentStatus: 'PENDING',
+    });
+    expect(await heldUnits(placed.orderId)).toBe(1);
+
+    // Its capture window is over: Razorpay would refund a late authorisation now, not capture it.
+    fake.age(attempt.providerPaymentId, DEFAULT_CAPTURE_WINDOW_MINUTES + 1);
+    await dueNow(placed.orderId);
+    const report = await reconciliationService.run();
+
+    expect(report.expired).toBeGreaterThanOrEqual(1);
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'EXPIRED',
+      paymentStatus: 'EXPIRED',
+    });
+    expect(await heldUnits(placed.orderId)).toBe(0);
+  });
+
+  it('gives an order up once Razorpay ends an authorisation nobody captured', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const attempt = fake.pay(placed.providerOrderId, 'authorized');
+    fake.outbox.splice(0);
+    await lapse(placed.orderId);
+
+    await reconciliationService.run();
+    expect(await orderStatus(placed.orderId)).toMatchObject({ status: 'PENDING_PAYMENT' });
+
+    fake.endAuthorization(attempt.providerPaymentId);
+    await dueNow(placed.orderId);
+    await reconciliationService.run();
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'EXPIRED',
+      paymentStatus: 'EXPIRED',
+    });
+    expect(await heldUnits(placed.orderId)).toBe(0);
+  });
+
+  it('in MANUAL capture mode, captures an authorised payment once and then confirms', async () => {
+    await paymentAdminService.updateSettings({ captureMode: 'MANUAL' });
+    try {
+      const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+      expect(fake.captureSettingsOf(placed.providerOrderId)).toEqual({
+        capture: 'manual',
+        capture_options: {
+          manual_expiry_period: DEFAULT_CAPTURE_WINDOW_MINUTES,
+          refund_speed: 'normal',
+        },
+      });
+      const attempt = fake.pay(placed.providerOrderId, 'authorized');
+      fake.outbox.splice(0);
+      await lapse(placed.orderId);
+      const before = fake.calls('POST', /\/capture$/).length;
+
+      await reconciliationService.run();
+      await reconciliationService.run();
+
+      const captures = fake.calls('POST', /\/capture$/).slice(before);
+      expect(captures.map((call) => call.path)).toEqual([
+        `/v1/payments/${attempt.providerPaymentId}/capture`,
+      ]);
+      expect(captures[0]!.body).toMatchObject({ amount: placed.amountPaise });
+      expect(await orderStatus(placed.orderId)).toEqual({
+        status: 'CONFIRMED',
+        paymentStatus: 'CAPTURED',
+      });
+    } finally {
+      await paymentAdminService.updateSettings({ captureMode: 'AUTOMATIC' });
+    }
+  });
+
+  it('asks about a waiting order once, then again only later, so the orders behind it are reached', async () => {
+    const waiting = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    fake.pay(waiting.providerOrderId, 'failed');
+    const paid = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    fake.pay(paid.providerOrderId, 'captured');
+    fake.outbox.splice(0);
+    // The waiting order lapsed first, so it is asked about before the paid one.
+    await lapse(waiting.orderId, 120_000);
+    await lapse(paid.orderId, 60_000);
+    const askedAbout = (providerOrderId: string) =>
+      fake.calls('GET', new RegExp(`/v1/orders/${providerOrderId}$`)).length;
+
+    // One order per run, as a busy shop's bounded batch would reach them.
+    for (let run = 0; run < 10; run += 1) {
+      if ((await orderStatus(paid.orderId)).status === 'CONFIRMED') break;
+      await reconciliationService.run({ limit: 1 });
+    }
+
+    expect(await orderStatus(paid.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(await orderStatus(waiting.orderId)).toMatchObject({ status: 'PENDING_PAYMENT' });
+    expect(askedAbout(waiting.providerOrderId)).toBe(1);
   });
 });

@@ -199,6 +199,8 @@ export interface ProviderPayment {
   errorSource: string | null;
   errorStep: string | null;
   errorReason: string | null;
+  /** When Razorpay created the attempt (its `created_at`); its capture window counts from here. */
+  createdAt: Date | null;
   raw: Record<string, unknown>;
 }
 
@@ -265,6 +267,21 @@ export interface CreateOrderInput {
   notes?: Record<string, string>;
   /** Route transfers attached at order time; we attach ours after capture instead. */
   transfers?: ProviderTransferRequest[];
+  /**
+   * A-015 - how this order's payments are captured, sent with the order so Razorpay and the
+   * reconciliation sweep work to the same window (it overrides the Dashboard's capture settings).
+   */
+  capture?: OrderCapturePolicy;
+}
+
+/**
+ * Who captures an authorised payment, and for how long after a payment is created it can still
+ * be captured: Razorpay auto-captures (AUTOMATIC) or we must (MANUAL) within `windowMinutes`;
+ * after that Razorpay refunds the authorisation instead.
+ */
+export interface OrderCapturePolicy {
+  mode: 'AUTOMATIC' | 'MANUAL';
+  windowMinutes: number;
 }
 
 export interface CreateRefundInput {
@@ -283,6 +300,8 @@ export interface PaymentDriver {
 
   createOrder(input: CreateOrderInput): Promise<ProviderOrder>;
   fetchOrder(providerOrderId: string): Promise<ProviderOrder>;
+  /** A-015 - every payment attempt made on a provider order, whatever became of it. */
+  fetchOrderPayments(providerOrderId: string): Promise<ProviderPayment[]>;
 
   /** HMAC-SHA256 of `${providerOrderId}|${providerPaymentId}`, compared in constant time. */
   verifyPaymentSignature(input: {

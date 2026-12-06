@@ -424,6 +424,10 @@ export interface ReconciliationReportDto {
   confirmed: number;
   released: number;
   expired: number;
+  /** Kept with their holds: a payment is authorised, or a failed one may still be (A-015). */
+  waiting: number;
+  /** Left as they were: Razorpay could not be asked, or a step failed. The next run asks again. */
+  unreachable: number;
   capturedWithoutTransfers: string[];
   allocationMismatches: string[];
   orphanReservations: number;

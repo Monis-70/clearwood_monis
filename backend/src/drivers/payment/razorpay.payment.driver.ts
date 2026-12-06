@@ -16,6 +16,7 @@ import {
 import type {
   CreateOrderInput,
   CreateRefundInput,
+  OrderCapturePolicy,
   ParsedWebhook,
   PaymentDriver,
   PaymentDriverCapabilities,
@@ -100,6 +101,29 @@ function intOrNull(value: unknown): number | null {
 
 function stringOrNull(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * The order's `payment` capture settings (docs: payments/payments/capture-settings/api). In
+ * AUTOMATIC mode Razorpay captures what is authorised within the window; in MANUAL mode we must
+ * capture it within the window. Either way an authorisation still uncaptured when the window ends
+ * is refunded by Razorpay, so nothing can be captured after it (A-015).
+ */
+export function captureSettings(policy: OrderCapturePolicy): Record<string, unknown> {
+  const window = policy.windowMinutes;
+  return policy.mode === 'MANUAL'
+    ? {
+        capture: 'manual',
+        capture_options: { manual_expiry_period: window, refund_speed: 'normal' },
+      }
+    : {
+        capture: 'automatic',
+        capture_options: {
+          automatic_expiry_period: window,
+          manual_expiry_period: window,
+          refund_speed: 'normal',
+        },
+      };
 }
 
 export class RazorpayPaymentDriver implements PaymentDriver {
@@ -274,6 +298,7 @@ export class RazorpayPaymentDriver implements PaymentDriver {
       currency: input.currency ?? 'INR',
       receipt: input.receipt,
       notes: input.notes ?? {},
+      ...(input.capture ? { payment: captureSettings(input.capture) } : {}),
       ...(input.transfers?.length
         ? {
             transfers: input.transfers.map((transfer) => ({
@@ -348,6 +373,7 @@ export class RazorpayPaymentDriver implements PaymentDriver {
       errorSource: stringOrNull(error.error_source),
       errorStep: stringOrNull(error.error_step),
       errorReason: stringOrNull(error.error_reason),
+      createdAt: typeof raw.created_at === 'number' ? new Date(raw.created_at * 1000) : null,
       raw: redactProviderPayload(raw) as Record<string, unknown>,
     };
   }
@@ -356,6 +382,16 @@ export class RazorpayPaymentDriver implements PaymentDriver {
     return this.toPayment(
       await this.call('GET', `/v1/payments/${encodeURIComponent(providerPaymentId)}`),
     );
+  }
+
+  async fetchOrderPayments(providerOrderId: string): Promise<ProviderPayment[]> {
+    const raw = await this.call(
+      'GET',
+      `/v1/orders/${encodeURIComponent(providerOrderId)}/payments`,
+    );
+
+    const items = Array.isArray(raw.items) ? (raw.items as Record<string, unknown>[]) : [];
+    return items.map((item) => this.toPayment(item));
   }
 
   async capturePayment(

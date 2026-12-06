@@ -364,6 +364,21 @@ index.
 - After deploying, nothing has to be run by hand.
 - Rollback: `DROP INDEX Payment_providerOrderId_idx ON Payment` (the code still works, scanning).
 
+## 4m. `20261206150000_order_payment_check` (production program Phase 3, AUDIT A-015)
+
+Additive: `Order.paymentCheckAt DATETIME(3) NULL`, when reconciliation next asks Razorpay about an
+unpaid order that is still waiting for a payment (one authorised, or a failed attempt still inside
+its capture window). The sweep takes due orders never checked first (NULL, meaning "at
+`expiresAt`"), then the longest-waiting, so orders waiting on Razorpay never fill every bounded
+batch and crowd out the rest.
+
+- Online safety: MySQL 8 adds a nullable column with no default in place (`ALGORITHM=INSTANT`);
+  existing rows read NULL, which is what they mean today.
+- No index: the sweep selects `status = 'PENDING_PAYMENT' AND expiresAt < ?` on the existing
+  `Order_status_expiresAt_idx`, and the check time only orders those few rows.
+- After deploying, nothing has to be run by hand.
+- Rollback: ``ALTER TABLE `Order` DROP COLUMN paymentCheckAt`` (the previous release never reads it).
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

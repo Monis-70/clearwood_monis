@@ -185,14 +185,31 @@ export const orderRepository = {
     return pageResult(items, total, query);
   },
 
-  /** Orders whose payment hold has lapsed — the sweep's input (L5). */
-  findExpired(now: Date, limit: number): Promise<OrderWithDetail[]> {
+  /**
+   * Unpaid orders whose hold has lapsed and that are due a payment check - the reconciliation
+   * sweep's input (L5, A-015). One never checked comes first, then the longest-waiting check, so
+   * orders still waiting on Razorpay never crowd out the rest of a bounded batch.
+   */
+  findPaymentChecksDue(lapsedBefore: Date, now: Date, limit: number): Promise<OrderWithDetail[]> {
     return prisma.order.findMany({
-      where: { status: 'PENDING_PAYMENT', expiresAt: { lt: now } },
+      where: {
+        status: 'PENDING_PAYMENT',
+        expiresAt: { lt: lapsedBefore },
+        OR: [{ paymentCheckAt: null }, { paymentCheckAt: { lte: now } }],
+      },
       include: withDetail,
-      orderBy: { expiresAt: 'asc' },
+      orderBy: [{ paymentCheckAt: { sort: 'asc', nulls: 'first' } }, { expiresAt: 'asc' }],
       take: limit,
     });
+  },
+
+  /** A-015 - asks Razorpay about a still-unpaid order again at `at`; a no-op once it moved on. */
+  async schedulePaymentCheck(orderId: string, at: Date): Promise<boolean> {
+    const { count } = await prisma.order.updateMany({
+      where: { id: orderId, status: 'PENDING_PAYMENT' },
+      data: { paymentCheckAt: at },
+    });
+    return count === 1;
   },
 
   async countsByStatus(): Promise<{ status: string; count: number }[]> {

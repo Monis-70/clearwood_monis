@@ -1756,12 +1756,15 @@ model Order {
   referrer  String? @db.VarChar(512)
   utmJson   String? @db.LongText
 
-  placedAt     DateTime?
-  confirmedAt  DateTime?
-  cancelledAt  DateTime?
-  cancelReason String?   @db.VarChar(1000)
+  placedAt       DateTime?
+  confirmedAt    DateTime?
+  cancelledAt    DateTime?
+  cancelReason   String?   @db.VarChar(1000)
   /// When a PENDING_PAYMENT hold lapses and the reconciliation sweep may release it (L5).
-  expiresAt    DateTime?
+  expiresAt      DateTime?
+  /// A-015 - when reconciliation next asks Razorpay about an order that is still waiting for a
+  /// payment (one authorised, or a failed one inside its capture window); null: at `expiresAt`.
+  paymentCheckAt DateTime?
 
   estimatedDeliveryMinDays Int?
   estimatedDeliveryMaxDays Int?

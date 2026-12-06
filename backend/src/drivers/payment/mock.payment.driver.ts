@@ -70,6 +70,8 @@ interface MockOrderRecord {
   receipt: string;
   status: string;
   notes: Record<string, string>;
+  /** As the order asked (A-015): in `manual` a completed checkout stays `authorized`. */
+  capture: 'automatic' | 'manual';
 }
 
 interface MockPaymentRecord {
@@ -81,6 +83,8 @@ interface MockPaymentRecord {
   status: string;
   method: string;
   scenario: MockScenario;
+  /** Unix milliseconds. */
+  createdAt: number;
 }
 
 /** Deterministic ids: the same seed always produces the same id, so fixtures are stable. */
@@ -191,6 +195,7 @@ export class MockPaymentDriver implements PaymentDriver {
       receipt: input.receipt,
       status: 'created',
       notes: input.notes ?? {},
+      capture: input.capture?.mode === 'MANUAL' ? 'manual' : 'automatic',
     };
     this.orders.set(providerOrderId, record);
 
@@ -201,6 +206,15 @@ export class MockPaymentDriver implements PaymentDriver {
     const record = this.orders.get(providerOrderId);
     if (!record) throw AppError.notFound('No such provider order', { providerOrderId });
     return { ...record, raw: this.orderEntity(record) };
+  }
+
+  async fetchOrderPayments(providerOrderId: string): Promise<ProviderPayment[]> {
+    if (!this.orders.has(providerOrderId)) {
+      throw AppError.notFound('No such provider order', { providerOrderId });
+    }
+    return [...this.payments.values()]
+      .filter((record) => record.providerOrderId === providerOrderId)
+      .map((record) => this.toProviderPayment(record));
   }
 
   /** M7 - the order the way Razorpay reports it (`razorpay.shapes`). */
@@ -230,19 +244,23 @@ export class MockPaymentDriver implements PaymentDriver {
 
     const providerPaymentId = stableId('pay_mock', providerOrderId);
     const scenario = this.scenarioForAmount(order.amountPaise);
+    // In manual capture the money is only authorised until somebody captures it.
+    const settled =
+      scenario === 'failure' ? 'failed' : order.capture === 'manual' ? 'authorized' : 'captured';
 
     this.payments.set(providerPaymentId, {
       providerPaymentId,
       providerOrderId,
       amountPaise: order.amountPaise,
-      capturedPaise: scenario === 'failure' ? 0 : order.amountPaise,
+      capturedPaise: settled === 'captured' ? order.amountPaise : 0,
       refundedPaise: 0,
-      status: scenario === 'failure' ? 'failed' : 'captured',
+      status: settled,
       method: 'upi',
       scenario,
+      createdAt: Date.now(),
     });
 
-    if (scenario !== 'failure') order.status = 'paid';
+    order.status = settled === 'captured' ? 'paid' : 'attempted';
 
     const signature =
       scenario === 'signature-mismatch'
@@ -292,6 +310,8 @@ export class MockPaymentDriver implements PaymentDriver {
     // Razorpay captures exactly the authorised amount; there is no partial capture.
     record.capturedPaise = amountPaise;
     record.status = 'captured';
+    const order = this.orders.get(record.providerOrderId);
+    if (order) order.status = 'paid';
 
     return { ...this.toProviderPayment(record), currency };
   }
@@ -315,6 +335,7 @@ export class MockPaymentDriver implements PaymentDriver {
       errorSource: failed ? 'customer' : null,
       errorStep: failed ? 'payment_authentication' : null,
       errorReason: failed ? 'payment_failed' : null,
+      createdAt: new Date(record.createdAt),
       raw: this.paymentEntity(record.providerPaymentId),
     };
   }
@@ -663,6 +684,7 @@ export class MockPaymentDriver implements PaymentDriver {
             reason: 'payment_failed',
           }
         : null,
+      createdAt: Math.floor(record.createdAt / 1000),
     });
   }
 }

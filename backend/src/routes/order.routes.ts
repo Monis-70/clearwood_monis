@@ -471,9 +471,15 @@ registry.registerPath({
   tags: ['Payments'],
   summary: 'Admin: run the reconciliation sweep',
   description:
-    'Asks the provider before expiring any stale PENDING_PAYMENT order, reports ledger anomalies, ' +
-    'verifies refunds held for verification, and turns the stock hold of a confirmed order whose ' +
-    'consume failed into its sale (A-010).',
+    'Asks Razorpay about each PENDING_PAYMENT order past its hold (oldest check first) and decides ' +
+    'by the one confirmation policy (A-015): an order with a captured payment is confirmed; one ' +
+    'with an authorised payment waits (in MANUAL capture mode the authorised payment is captured ' +
+    'first); one whose attempts failed waits until their capture window ends; only an order with ' +
+    'no payment, or whose attempts have all ended, is expired and gives its holds back. A waiting ' +
+    'order is asked about again after the hold minutes or when its window ends, whichever is ' +
+    'sooner (`waiting`); one Razorpay could not be asked about is left as it is (`unreachable`). ' +
+    'Also reports ledger anomalies, verifies refunds held for verification, and turns the stock ' +
+    'hold of a confirmed order whose consume failed into its sale (A-010).',
   request: { body: { content: { 'application/json': { schema: reconcileSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Reconciliation report'),

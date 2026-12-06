@@ -67,8 +67,13 @@ export const razorpayShapes = {
     tax?: number | null;
     error?: RazorpayErrorDetail | null;
     createdAt?: number;
+    /**
+     * Whether it was ever captured. A `refunded` payment was captured and refunded, unless
+     * Razorpay refunded an authorisation nobody captured in time (then `false`).
+     */
+    captured?: boolean;
   }): RazorpayEntity {
-    const captured = input.status === 'captured' || input.status === 'refunded';
+    const captured = input.captured ?? (input.status === 'captured' || input.status === 'refunded');
     const refunded = input.amountRefunded ?? 0;
     const error = input.error ?? null;
 

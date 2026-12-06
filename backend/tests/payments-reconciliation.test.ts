@@ -30,11 +30,10 @@ import { setStockForProduct } from './helpers/stock';
  * against what the provider actually holds.
  *
  * Open findings this file deliberately does not pin (docs/AUDIT.md, all fixed in Phase 3):
- *  - A-015: a provider order reported `paid` is only exercised when our payment row already knows
- *    the payment id; the "paid but unknown payment id" and `attempted` cases are not asserted.
  *  - A-018: adopting a provider refund is asserted for `processed` refunds only, and nothing is
  *    asserted about transfer reversals on that path.
  *  - A-034: every sweep here runs alone; overlapping runs are not exercised.
+ * A-015 (a `paid` or `attempted` Razorpay order) is pinned in `razorpay-flows.test.ts`.
  */
 
 const app = createApp();
@@ -73,6 +72,8 @@ interface ReconciliationReport {
   confirmed: number;
   released: number;
   expired: number;
+  waiting: number;
+  unreachable: number;
   capturedWithoutTransfers: string[];
   allocationMismatches: string[];
   orphanReservations: number;
@@ -364,6 +365,7 @@ describe('the sweep of expired checkouts asks the provider first', () => {
 
     const blind = await reconcile();
     expect(blind).toMatchObject({ expired: 0, confirmed: 0 });
+    expect(blind.unreachable).toBeGreaterThanOrEqual(1);
     expect(await orderRow(order.orderId)).toMatchObject({
       status: 'PENDING_PAYMENT',
       paymentStatus: 'PENDING',
