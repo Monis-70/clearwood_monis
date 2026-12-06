@@ -1,12 +1,16 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 import type { PaymentDriver as PaymentDriverName } from '@shared/enums';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
-import { AppError } from '../../utils/AppError';
 
-import { redactProviderPayload } from './payment.driver';
+import {
+  isPreConnectError,
+  ProviderCallError,
+  redactProviderPayload,
+  REFUND_IDEMPOTENCY_KEY,
+} from './payment.driver';
 import type {
   CreateOrderInput,
   CreateRefundInput,
@@ -29,9 +33,12 @@ import type {
  *
  *  1. **No amount conversion.** Razorpay's API speaks integer paise and so do we, so an amount
  *     crosses this boundary untouched. There is deliberately not a single `* 100` in this file.
- *  2. **Retries cannot double-charge.** Only 5xx and network failures are retried, never a 4xx, and
- *     every retryable write carries an `X-Razorpay-Idempotency` key generated once per logical
- *     call — so a retry after a timeout returns the original result instead of charging again.
+ *  2. **A request is sent once (M1, A-011).** Only a connection refused before anything was sent
+ *     is tried again. Every other failure - a timeout, a reset after connecting, a 5xx, a 409, an
+ *     unreadable answer - leaves us not knowing whether Razorpay acted, so it surfaces as an
+ *     UNKNOWN `ProviderCallError` and the caller settles it by READING Razorpay back (refunds by
+ *     payment, transfers by `notes.allocationId`, an order by its receipt), never by sending again.
+ *     Refunds carry Razorpay's documented `X-Refund-Idempotency` key; no other header is invented.
  *  3. **Constant-time signatures.** Both verifications use `timingSafeEqual`.
  *  4. **The key secret never escapes.** It is used to build an Authorization header and to sign,
  *     and it is never logged, never put in an error and never stored — responses go through
@@ -81,8 +88,6 @@ interface RazorpayErrorBody {
   error?: { code?: string; description?: string; reason?: string; step?: string; source?: string };
 }
 
-const RETRYABLE_STATUS = (status: number): boolean => status >= 500;
-
 function asRecord(value: unknown): Record<string, unknown> {
   return (value ?? {}) as Record<string, unknown>;
 }
@@ -102,6 +107,8 @@ export class RazorpayPaymentDriver implements PaymentDriver {
   private readonly keySecret: string;
   private readonly webhookSecret: string;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
+  private readonly preConnectRetries: number;
 
   constructor(
     private readonly http: PaymentHttpClient = fetchHttpClient,
@@ -110,6 +117,10 @@ export class RazorpayPaymentDriver implements PaymentDriver {
       keySecret?: string;
       webhookSecret?: string;
       baseUrl?: string;
+      /** Per request (`PAYMENT_HTTP_TIMEOUT_MS`). */
+      timeoutMs?: number;
+      /** Retries of a request whose connection was refused before it was sent (`PAYMENT_MAX_RETRIES`). */
+      preConnectRetries?: number;
     } = {},
   ) {
     // env already refuses to boot with PAYMENT_DRIVER=razorpay and any of these missing.
@@ -117,6 +128,8 @@ export class RazorpayPaymentDriver implements PaymentDriver {
     this.keySecret = options.keySecret ?? env.RAZORPAY_KEY_SECRET ?? '';
     this.webhookSecret = options.webhookSecret ?? env.RAZORPAY_WEBHOOK_SECRET ?? '';
     this.baseUrl = (options.baseUrl ?? env.RAZORPAY_API_BASE).replace(/\/+$/, '');
+    this.timeoutMs = options.timeoutMs ?? env.PAYMENT_HTTP_TIMEOUT_MS;
+    this.preConnectRetries = options.preConnectRetries ?? env.PAYMENT_MAX_RETRIES;
   }
 
   capabilities(): PaymentDriverCapabilities {
@@ -144,110 +157,133 @@ export class RazorpayPaymentDriver implements PaymentDriver {
     return `Basic ${Buffer.from(`${this.keyId}:${this.keySecret}`).toString('base64')}`;
   }
 
+  /**
+   * One request. A connection refused before anything was sent is the only failure tried again
+   * (nothing can have reached Razorpay); everything else ends the call at once, because sending a
+   * POST again after an ambiguous outcome is how one refund becomes two. A 4xx can therefore never
+   * follow an ambiguous attempt inside one call. A failed read is RETRYABLE (a read changes
+   * nothing); a failed write is UNKNOWN unless Razorpay answered it with a 4xx (TERMINAL) - and a
+   * 409 means an earlier request with the same key is still being processed, so it is UNKNOWN too.
+   */
   private async call(
     method: 'GET' | 'POST',
     path: string,
     body?: unknown,
-    options: { idempotencyKey?: string } = {},
+    options: { refundIdempotencyKey?: string } = {},
   ): Promise<Record<string, unknown>> {
     const url = `${this.baseUrl}${path}`;
-    // Generated ONCE per logical call, so every retry of this call is the same request to Razorpay.
-    const idempotencyKey = options.idempotencyKey ?? randomUUID();
+    const write = method === 'POST';
 
     const headers: Record<string, string> = {
       Authorization: this.authHeader(),
       Accept: 'application/json',
     };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    if (method === 'POST') headers['X-Razorpay-Idempotency'] = idempotencyKey;
+    if (options.refundIdempotencyKey !== undefined) {
+      if (!REFUND_IDEMPOTENCY_KEY.test(options.refundIdempotencyKey)) {
+        throw new Error('X-Refund-Idempotency needs at least 10 characters of [A-Za-z0-9_-]');
+      }
+      headers['X-Refund-Idempotency'] = options.refundIdempotencyKey;
+    }
 
-    let lastError: unknown = null;
-
-    for (let attempt = 0; attempt <= env.PAYMENT_MAX_RETRIES; attempt += 1) {
+    for (let attempt = 0; ; attempt += 1) {
+      let response: HttpResponse;
       try {
-        const response = await this.http.request({
+        response = await this.http.request({
           method,
           url,
           headers,
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-          timeoutMs: env.PAYMENT_HTTP_TIMEOUT_MS,
+          timeoutMs: this.timeoutMs,
         });
-
-        if (response.status >= 200 && response.status < 300) return asRecord(response.body);
-
-        // A 4xx is the provider's considered answer: retrying it can only waste time or double-charge.
-        if (!RETRYABLE_STATUS(response.status)) throw this.toAppError(response);
-
-        lastError = this.toAppError(response);
       } catch (error) {
-        if (error instanceof AppError && error.statusCode < 500) throw error;
-        lastError = error;
+        if (isPreConnectError(error)) {
+          if (attempt < this.preConnectRetries) {
+            await this.backoff(attempt);
+            continue;
+          }
+          throw new ProviderCallError('RETRYABLE', 'The payment provider could not be reached', {
+            details: { method, path },
+          });
+        }
+
+        logger.warn(
+          { method, path, err: error },
+          write
+            ? 'razorpay write ended without an answer - outcome unknown, to be read back'
+            : 'razorpay read failed',
+        );
+        throw new ProviderCallError(
+          write ? 'UNKNOWN' : 'RETRYABLE',
+          write
+            ? 'The payment provider did not confirm this request'
+            : 'The payment provider could not be read',
+          { details: { method, path } },
+        );
       }
 
-      if (attempt < env.PAYMENT_MAX_RETRIES) await this.backoff(attempt);
+      if (response.status >= 200 && response.status < 300) return asRecord(response.body);
+      throw this.toProviderError(method, path, response);
     }
-
-    logger.error(
-      { path, method, attempts: env.PAYMENT_MAX_RETRIES + 1 },
-      'razorpay call failed after retries',
-    );
-
-    throw lastError instanceof AppError
-      ? lastError
-      : new AppError(502, 'PAYMENT_PROVIDER_UNAVAILABLE', 'The payment provider is unreachable');
   }
 
   /** Exponential with full jitter, so a provider blip does not turn into a thundering herd. */
   private async backoff(attempt: number): Promise<void> {
-    const ceiling = Math.min(2_000 * 2 ** attempt, 10_000);
+    const ceiling = Math.min(500 * 2 ** attempt, 4_000);
     const delay = Math.floor(Math.random() * ceiling);
     await new Promise((resolve) => setTimeout(resolve, delay));
   }
 
-  private toAppError(response: HttpResponse): AppError {
+  private toProviderError(
+    method: 'GET' | 'POST',
+    path: string,
+    response: HttpResponse,
+  ): ProviderCallError {
     const error = (response.body as RazorpayErrorBody | null)?.error ?? {};
-    const status = response.status >= 500 ? 502 : 422;
+    const considered = response.status >= 400 && response.status < 500 && response.status !== 409;
+    const outcome = considered ? 'TERMINAL' : method === 'POST' ? 'UNKNOWN' : 'RETRYABLE';
 
     // The description is the provider's own words; the secret is never part of it.
-    return new AppError(
-      status,
-      status === 502 ? 'PAYMENT_PROVIDER_ERROR' : 'PAYMENT_REQUEST_REJECTED',
-      error.description ?? 'The payment provider rejected the request',
+    return new ProviderCallError(
+      outcome,
+      error.description ??
+        (response.status === 409
+          ? 'The payment provider is still processing an earlier request with this key'
+          : 'The payment provider rejected the request'),
       {
         providerCode: error.code ?? null,
-        reason: error.reason ?? null,
-        step: error.step ?? null,
-        source: error.source ?? null,
+        status: response.status,
+        details: {
+          method,
+          path,
+          reason: error.reason ?? null,
+          step: error.step ?? null,
+          source: error.source ?? null,
+        },
       },
     );
   }
-
   /* ------------------------------------------------------------- orders */
 
   async createOrder(input: CreateOrderInput): Promise<ProviderOrder> {
-    const raw = await this.call(
-      'POST',
-      '/v1/orders',
-      {
-        // Already paise on both sides — no conversion, deliberately.
-        amount: input.amountPaise,
-        currency: input.currency ?? 'INR',
-        receipt: input.receipt,
-        notes: input.notes ?? {},
-        ...(input.transfers?.length
-          ? {
-              transfers: input.transfers.map((transfer) => ({
-                account: transfer.account,
-                amount: transfer.amountPaise,
-                currency: transfer.currency ?? 'INR',
-                notes: transfer.notes ?? {},
-                on_hold: transfer.onHold ? 1 : 0,
-              })),
-            }
-          : {}),
-      },
-      { idempotencyKey: `order:${input.receipt}` },
-    );
+    const raw = await this.call('POST', '/v1/orders', {
+      // Already paise on both sides — no conversion, deliberately.
+      amount: input.amountPaise,
+      currency: input.currency ?? 'INR',
+      receipt: input.receipt,
+      notes: input.notes ?? {},
+      ...(input.transfers?.length
+        ? {
+            transfers: input.transfers.map((transfer) => ({
+              account: transfer.account,
+              amount: transfer.amountPaise,
+              currency: transfer.currency ?? 'INR',
+              notes: transfer.notes ?? {},
+              on_hold: transfer.onHold ? 1 : 0,
+            })),
+          }
+        : {}),
+    });
 
     return {
       providerOrderId: String(raw.id),
@@ -326,12 +362,10 @@ export class RazorpayPaymentDriver implements PaymentDriver {
     currency = 'INR',
   ): Promise<ProviderPayment> {
     return this.toPayment(
-      await this.call(
-        'POST',
-        `/v1/payments/${encodeURIComponent(providerPaymentId)}/capture`,
-        { amount: amountPaise, currency },
-        { idempotencyKey: `capture:${providerPaymentId}:${amountPaise}` },
-      ),
+      await this.call('POST', `/v1/payments/${encodeURIComponent(providerPaymentId)}/capture`, {
+        amount: amountPaise,
+        currency,
+      }),
     );
   }
 
@@ -372,7 +406,6 @@ export class RazorpayPaymentDriver implements PaymentDriver {
             : {}),
         })),
       },
-      { idempotencyKey: `transfers:${providerPaymentId}` },
     );
 
     const items = Array.isArray(raw.items) ? raw.items : [];
@@ -396,7 +429,6 @@ export class RazorpayPaymentDriver implements PaymentDriver {
       'POST',
       `/v1/transfers/${encodeURIComponent(providerTransferId)}/reversals`,
       { amount: amountPaise },
-      { idempotencyKey: `reversal:${providerTransferId}:${amountPaise}` },
     );
 
     return {
@@ -443,9 +475,7 @@ export class RazorpayPaymentDriver implements PaymentDriver {
         },
         ...(input.reverseAllTransfers ? { reverse_all: 1 } : {}),
       },
-      {
-        idempotencyKey: input.idempotencyKey ?? `refund:${providerPaymentId}:${input.amountPaise}`,
-      },
+      input.idempotencyKey === undefined ? {} : { refundIdempotencyKey: input.idempotencyKey },
     );
 
     return this.toRefund(raw);

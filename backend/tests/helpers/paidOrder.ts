@@ -112,8 +112,15 @@ export async function recordAmountOnlyRefunds(
   return refunds;
 }
 
+/** What the checkout widget hands back after the shopper pays a provider order. */
+export type PayProviderOrder = (providerOrderId: string) => {
+  providerOrderId: string;
+  providerPaymentId: string;
+  signature: string;
+};
+
 export async function placeAndPayOrder(
-  options: { qty?: number; slug?: string } = {},
+  options: { qty?: number; slug?: string; pay?: PayProviderOrder } = {},
 ): Promise<PaidOrderFixture> {
   const shopper = new Shopper();
   const slug = options.slug ?? 'nilgiri-rocking-chair';
@@ -147,11 +154,12 @@ export async function placeAndPayOrder(
     throw new Error(`checkout/place failed: ${placed.status} ${JSON.stringify(placed.body)}`);
   }
 
-  const completed = mock.simulateCheckout(placed.body.data.providerOrderId);
+  const pay = options.pay ?? ((providerOrderId: string) => mock.simulateCheckout(providerOrderId));
+  const completed = pay(placed.body.data.providerOrderId);
   const verified = await shopper.post('/checkout/verify', completed);
 
   if (verified.status !== 200) {
-    throw new Error(`checkout/verify failed: ${verified.status}`);
+    throw new Error(`checkout/verify failed: ${verified.status} ${JSON.stringify(verified.body)}`);
   }
 
   const order = await orderRepository.findByNumber(placed.body.data.orderNumber);

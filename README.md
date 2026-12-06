@@ -884,9 +884,10 @@ corrects the GST documents and moves scheduled work into `clearwood-worker` (`do
 the commits; each contract change is in `docs/CONTRACT_CHANGES.md`, each cross-repo ask in
 `docs/BC_REGISTER.md`).
 
-| Do this                                                                                                                                                     | You should see                                                                                                                                                 |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /api/v1/admin/orders/{id}/status { "status": "CANCELLED" }` on a confirmed order (also `EXPIRED`, `PAYMENT_FAILED`, `REFUNDED`, `PARTIALLY_REFUNDED`) | `422 STATUS_REQUIRES_ACTION` with `details.action` (`CANCEL` or `REFUND`) and `details.use` naming the cancel or refunds route; the order is unchanged (A-030) |
+| Do this                                                                                                                                                                                               | You should see                                                                                                                                                                               |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/admin/orders/{id}/status { "status": "CANCELLED" }` on a confirmed order (also `EXPIRED`, `PAYMENT_FAILED`, `REFUNDED`, `PARTIALLY_REFUNDED`)                                           | `422 STATUS_REQUIRES_ACTION` with `details.action` (`CANCEL` or `REFUND`) and `details.use` naming the cancel or refunds route; the order is unchanged (A-030)                               |
+| Point `RAZORPAY_API_BASE` at a server that resets the connection after reading a refund POST (the suite's fake Razorpay: `npx vitest run tests/razorpay-driver.test.ts tests/razorpay-flows.test.ts`) | one POST, carrying `X-Refund-Idempotency: cw-refund-<refund id>`; the refund is `PENDING_VERIFICATION` with its capacity held, and reconciliation books the one refund Razorpay made (A-011) |
 
 ---
 

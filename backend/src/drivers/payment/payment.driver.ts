@@ -1,5 +1,7 @@
 import type { PaymentDriver as PaymentDriverName, ProviderOutcome } from '@shared/enums';
 
+import { AppError } from '../../utils/AppError';
+
 /**
  * The payment provider boundary.
  *
@@ -39,12 +41,16 @@ export interface PaymentDriverCapabilities {
  * A timeout is not a failure. The request may well have been received, processed and charged; all
  * that failed is our knowledge of it. Collapsing that into "failed" is how a customer gets refunded
  * twice.
+ *
+ * It is also an `AppError`, so a route that lets one through answers the shopper or the admin in the
+ * envelope: 422 `PAYMENT_REQUEST_REJECTED` when the provider said no, 502
+ * `PAYMENT_PROVIDER_UNAVAILABLE` otherwise; `details.outcome` says which of the three it was.
  */
-export class ProviderCallError extends Error {
+export class ProviderCallError extends AppError {
   readonly outcome: ProviderOutcome;
   readonly providerCode: string | null;
+  /** The provider's HTTP status, when it answered at all. */
   readonly status: number | null;
-  readonly details: Record<string, unknown>;
 
   constructor(
     outcome: ProviderOutcome,
@@ -55,13 +61,63 @@ export class ProviderCallError extends Error {
       details?: Record<string, unknown>;
     } = {},
   ) {
-    super(message);
+    const terminal = outcome === 'TERMINAL';
+    super(
+      terminal ? 422 : 502,
+      terminal ? 'PAYMENT_REQUEST_REJECTED' : 'PAYMENT_PROVIDER_UNAVAILABLE',
+      message,
+      {
+        outcome,
+        providerCode: options.providerCode ?? null,
+        providerStatus: options.status ?? null,
+        ...(options.details ?? {}),
+      },
+    );
     this.name = 'ProviderCallError';
     this.outcome = outcome;
     this.providerCode = options.providerCode ?? null;
     this.status = options.status ?? null;
-    this.details = options.details ?? {};
   }
+}
+
+/**
+ * Connection failures that happen BEFORE a request is sent: nothing can have reached the provider,
+ * so these alone may be retried, even for a POST (M1, A-011). `fetch` (undici) puts the code on
+ * `error.cause`.
+ */
+const PRE_CONNECT_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+function errorCodeOf(error: unknown): string | null {
+  const candidate = error as { code?: unknown; cause?: { code?: unknown } } | null;
+  if (!candidate || typeof candidate !== 'object') return null;
+  if (typeof candidate.code === 'string') return candidate.code;
+  if (candidate.cause && typeof candidate.cause.code === 'string') return candidate.cause.code;
+  return null;
+}
+
+export function isPreConnectError(error: unknown): boolean {
+  const code = errorCodeOf(error);
+  return code !== null && PRE_CONNECT_CODES.has(code);
+}
+
+/**
+ * Razorpay's refund idempotency key (`X-Refund-Idempotency`): at least 10 characters of letters,
+ * digits, hyphens and underscores (Appendix I). Derived from the Refund row's id, so every attempt
+ * at one refund sends the same key and no two refunds share one.
+ */
+export const REFUND_IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{10,}$/;
+
+export function refundIdempotencyKey(refundId: string): string {
+  const key = `cw-refund-${refundId.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+  if (!REFUND_IDEMPOTENCY_KEY.test(key)) {
+    throw new Error(`cannot build a refund idempotency key from ${JSON.stringify(refundId)}`);
+  }
+  return key;
 }
 
 export interface ProviderTransferRequest {
@@ -239,15 +295,17 @@ export function classifyProviderError(error: unknown): ProviderOutcome {
   const candidate = error as { name?: string; code?: string; statusCode?: number };
 
   // An aborted request: the provider may have received and processed it regardless.
-  if (candidate.name === 'AbortError' || candidate.code === 'ETIMEDOUT') return 'UNKNOWN';
+  if (candidate.name === 'AbortError' || candidate.name === 'TimeoutError') return 'UNKNOWN';
 
   // Never established a connection, so nothing can have been received.
-  if (candidate.code === 'ECONNREFUSED' || candidate.code === 'ENOTFOUND') return 'RETRYABLE';
+  if (isPreConnectError(error)) return 'RETRYABLE';
 
-  // Reset mid-flight: the request may have been fully delivered before the socket died.
-  if (candidate.code === 'ECONNRESET' || candidate.code === 'EPIPE') return 'UNKNOWN';
+  // Reset mid-flight (`ECONNRESET`, `EPIPE`, undici's `UND_ERR_SOCKET`): the request may have been
+  // fully delivered before the socket died. The default below says so.
 
   if (typeof candidate.statusCode === 'number') {
+    // 409: Razorpay is still processing an earlier request with this key - verify later.
+    if (candidate.statusCode === 409) return 'UNKNOWN';
     // The provider considered it and rejected it. Retrying cannot change the answer.
     if (candidate.statusCode >= 400 && candidate.statusCode < 500) return 'TERMINAL';
   }

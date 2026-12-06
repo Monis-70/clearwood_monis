@@ -114,6 +114,7 @@ export class MockPaymentDriver implements PaymentDriver {
   private readonly payments = new Map<string, MockPaymentRecord>();
   private readonly transfers = new Map<string, ProviderTransfer[]>();
   private readonly refunds = new Map<string, ProviderRefund>();
+  private readonly refundKeys = new Map<string, { refundId: string; amountPaise: number }>();
 
   /** Tests drive the simulator through this rather than through magic amounts. */
   setScenario(scenario: MockScenario): void {
@@ -128,6 +129,7 @@ export class MockPaymentDriver implements PaymentDriver {
     this.payments.clear();
     this.transfers.clear();
     this.refunds.clear();
+    this.refundKeys.clear();
   }
 
   /** ₹x.97/.98/.99 endings pick a scenario, so seeds and .http files can too. */
@@ -427,14 +429,21 @@ export class MockPaymentDriver implements PaymentDriver {
     const record = this.payments.get(providerPaymentId);
     if (!record) throw AppError.notFound('No such payment', { providerPaymentId });
 
-    // A client reference we have already seen means this is a RETRY of a refund the provider
-    // accepted. Returning the original is what a real idempotent provider does, and it is what
-    // stops an ambiguous timeout becoming a second refund.
-    if (input.clientReference) {
-      const existing = [...this.refunds.values()].find(
-        (refund) => refund.clientReference === input.clientReference,
-      );
-      if (existing) return existing;
+    // M7 - Razorpay de-duplicates a refund by its `X-Refund-Idempotency` key: the same key and
+    // body answer the original refund; the same key with another body is a BAD_REQUEST. It never
+    // de-duplicates by notes, so neither does this.
+    if (input.idempotencyKey) {
+      const seen = this.refundKeys.get(input.idempotencyKey);
+      if (seen) {
+        if (seen.amountPaise !== input.amountPaise) {
+          throw new ProviderCallError(
+            'TERMINAL',
+            'The request body differs from the earlier request with this key',
+            { status: 400, providerCode: 'BAD_REQUEST_ERROR' },
+          );
+        }
+        return this.refunds.get(seen.refundId)!;
+      }
     }
 
     // The provider considered the request and said no. Nothing moved.
@@ -504,6 +513,12 @@ export class MockPaymentDriver implements PaymentDriver {
     };
 
     this.refunds.set(refund.providerRefundId, refund);
+    if (input.idempotencyKey) {
+      this.refundKeys.set(input.idempotencyKey, {
+        refundId: refund.providerRefundId,
+        amountPaise: input.amountPaise,
+      });
+    }
 
     // THE DANGEROUS CASE: the provider has recorded the refund, and then the answer is lost. We
     // must not know whether it worked.

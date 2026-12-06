@@ -1,0 +1,190 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  ProviderCallError,
+  REFUND_IDEMPOTENCY_KEY,
+  refundIdempotencyKey,
+  type RazorpayPaymentDriver,
+} from '../src/drivers/payment';
+
+import { FakeRazorpay } from './helpers/razorpayFake';
+
+/**
+ * A-011 (Phase 3 A2, M1) - the live Razorpay driver sends a request once.
+ *
+ * Only a connection refused before anything was sent is tried again. Every other failure leaves
+ * us not knowing whether Razorpay acted, so it is UNKNOWN and nothing is sent again: the caller
+ * reads Razorpay back. Refunds carry Razorpay's own `X-Refund-Idempotency`; no other header is
+ * invented. Driven against the fake Razorpay over real sockets, so the real `fetch` client's
+ * errors are the ones classified.
+ */
+
+const fake = new FakeRazorpay();
+let driver: RazorpayPaymentDriver;
+
+beforeAll(async () => {
+  await fake.start();
+  // Windows takes up to ~2 s to refuse a closed port; the budget must outlast that.
+  driver = fake.driver({ timeoutMs: 5_000, preConnectRetries: 2 });
+});
+afterAll(() => fake.stop());
+afterEach(() => {
+  fake.outbox.splice(0);
+});
+
+let receipt = 0;
+async function capturedPayment(amountPaise = 100_000) {
+  receipt += 1;
+  const order = await driver.createOrder({ amountPaise, receipt: `CW/DRIVER/${receipt}` });
+  return fake.pay(order.providerOrderId, 'captured');
+}
+
+async function failureOf(promise: Promise<unknown>): Promise<ProviderCallError> {
+  const error = await promise.then(
+    () => null,
+    (caught: unknown) => caught,
+  );
+  expect(error).toBeInstanceOf(ProviderCallError);
+  return error as ProviderCallError;
+}
+
+describe("a refund is sent once, with Razorpay's idempotency key (A-011)", () => {
+  it('reports UNKNOWN, and sends nothing again, when Razorpay committed it and the answer was lost', async () => {
+    const paid = await capturedPayment();
+    const key = refundIdempotencyKey('cm4refund0000000000000001');
+    const before = fake.calls('POST', /\/refund$/).length;
+
+    fake.inject({ method: 'POST', path: /\/refund$/ }, { kind: 'lost-after-commit' });
+    const failure = await failureOf(
+      driver.createRefund(paid.providerPaymentId, {
+        amountPaise: 40_000,
+        clientReference: 'CW-DRIVER-R01',
+        idempotencyKey: key,
+      }),
+    );
+
+    expect(failure.outcome).toBe('UNKNOWN');
+    const sent = fake.calls('POST', /\/refund$/).slice(before);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.headers['x-refund-idempotency']).toBe(key);
+    expect(sent[0]!.headers['x-refund-idempotency']).toMatch(/^[A-Za-z0-9_-]{10,}$/);
+
+    // Razorpay did refund it; reading back finds it, once.
+    const atRazorpay = await driver.fetchRefundsForPayment(paid.providerPaymentId);
+    expect(atRazorpay.map((refund) => refund.clientReference)).toEqual(['CW-DRIVER-R01']);
+  });
+
+  it('answers the original refund when the same key is sent again, and refuses a changed body', async () => {
+    const paid = await capturedPayment();
+    const key = refundIdempotencyKey('cm4refund0000000000000002');
+    const first = await driver.createRefund(paid.providerPaymentId, {
+      amountPaise: 10_000,
+      idempotencyKey: key,
+    });
+    const again = await driver.createRefund(paid.providerPaymentId, {
+      amountPaise: 10_000,
+      idempotencyKey: key,
+    });
+    expect(again.providerRefundId).toBe(first.providerRefundId);
+
+    const changed = await failureOf(
+      driver.createRefund(paid.providerPaymentId, { amountPaise: 20_000, idempotencyKey: key }),
+    );
+    expect(changed.outcome).toBe('TERMINAL');
+  });
+
+  it('treats 409 - an earlier request with this key still being processed - as UNKNOWN', async () => {
+    const paid = await capturedPayment();
+    fake.inject({ method: 'POST', path: /\/refund$/ }, { kind: 'refund-in-progress' });
+
+    const failure = await failureOf(
+      driver.createRefund(paid.providerPaymentId, {
+        amountPaise: 10_000,
+        idempotencyKey: refundIdempotencyKey('cm4refund0000000000000003'),
+      }),
+    );
+    expect(failure.outcome).toBe('UNKNOWN');
+    expect(failure.status).toBe(409);
+  });
+
+  it('builds a key Razorpay accepts from any refund id, and never sends an invalid one', async () => {
+    expect(refundIdempotencyKey('cm4a1b2c3d4e5f6g7h8i9j0k1')).toMatch(REFUND_IDEMPOTENCY_KEY);
+    expect(refundIdempotencyKey('CW/2026-27/000123/R01')).toBe('cw-refund-CW_2026-27_000123_R01');
+    expect(refundIdempotencyKey('x')).toMatch(REFUND_IDEMPOTENCY_KEY);
+
+    const paid = await capturedPayment();
+    await expect(
+      driver.createRefund(paid.providerPaymentId, { amountPaise: 1_000, idempotencyKey: 'short' }),
+    ).rejects.toThrow(/X-Refund-Idempotency/);
+  });
+});
+
+describe('every other write is sent once too (A-011)', () => {
+  it('retries a request whose connection was refused before it was sent, and nothing else', async () => {
+    const before = fake.calls('POST', /^\/v1\/orders$/).length;
+    fake.inject({ method: 'POST', path: /^\/v1\/orders$/ }, { kind: 'reset-before-connect' });
+
+    const order = await driver.createOrder({ amountPaise: 50_000, receipt: 'CW/DRIVER/REFUSED' });
+
+    const calls = fake.calls('POST', /^\/v1\/orders$/).slice(before);
+    expect(calls.map((call) => call.outcome)).toEqual(['reset-before-connect', 200]);
+    expect(order.status).toBe('created');
+  });
+
+  it.each([
+    ['a 5xx', { kind: 'status', status: 502 }],
+    ['a reset after the request arrived', { kind: 'reset-before-commit' }],
+    ['an answer lost after Razorpay acted', { kind: 'lost-after-commit' }],
+    ['an answer slower than the budget', { kind: 'delay', ms: 2_500 }],
+  ] as const)('reports %s on a write as UNKNOWN and sends it once', async (_label, fault) => {
+    const paid = await capturedPayment();
+    const before = fake.calls('POST', /\/transfers$/).length;
+    fake.inject({ method: 'POST', path: /\/transfers$/ }, fault);
+    // A short budget, so the slow answer outlasts it.
+    const budgeted = fake.driver({ timeoutMs: 1_000 });
+
+    const failure = await failureOf(
+      budgeted.createTransfers(paid.providerPaymentId, [
+        { account: 'acc_PartnerA0000001', amountPaise: 10_000, notes: { allocationId: 'alloc_x' } },
+      ]),
+    );
+
+    expect(failure.outcome).toBe('UNKNOWN');
+    expect(fake.calls('POST', /\/transfers$/).slice(before)).toHaveLength(1);
+  });
+
+  it('reports a 4xx - Razorpay considered it and said no - as TERMINAL', async () => {
+    const paid = await capturedPayment(10_000);
+    const failure = await failureOf(
+      driver.createRefund(paid.providerPaymentId, {
+        amountPaise: 50_000,
+        idempotencyKey: refundIdempotencyKey('cm4refund0000000000000004'),
+      }),
+    );
+    expect(failure.outcome).toBe('TERMINAL');
+    expect(failure.message).toBe('The refund amount provided is greater than amount captured.');
+  });
+
+  it('reports a failed read as RETRYABLE without reading again', async () => {
+    const paid = await capturedPayment();
+    const before = fake.calls('GET', /^\/v1\/payments\/[^/]+$/).length;
+    fake.inject(
+      { method: 'GET', path: /^\/v1\/payments\/[^/]+$/ },
+      { kind: 'status', status: 503 },
+    );
+
+    const failure = await failureOf(driver.fetchPayment(paid.providerPaymentId));
+    expect(failure.outcome).toBe('RETRYABLE');
+    expect(fake.calls('GET', /^\/v1\/payments\/[^/]+$/).slice(before)).toHaveLength(1);
+  });
+
+  it('sends no header Razorpay does not document', () => {
+    expect(fake.requests.length).toBeGreaterThan(10);
+    for (const call of fake.requests) {
+      expect(Object.keys(call.headers)).not.toContain('x-razorpay-idempotency');
+      if (!call.path.endsWith('/refund')) {
+        expect(Object.keys(call.headers)).not.toContain('x-refund-idempotency');
+      }
+    }
+  });
+});

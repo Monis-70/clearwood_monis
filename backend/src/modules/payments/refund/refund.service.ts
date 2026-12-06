@@ -5,7 +5,11 @@ import type { RefundRequestInput } from '@shared/schemas/fulfilment';
 import { logger } from '../../../config/logger';
 import { prisma } from '../../../config/prisma';
 import { payment as paymentDriver } from '../../../container';
-import { classifyProviderError, redactedJson } from '../../../drivers/payment';
+import {
+  classifyProviderError,
+  redactedJson,
+  refundIdempotencyKey,
+} from '../../../drivers/payment';
 import { orderRepository, type OrderWithDetail } from '../../../repositories/order.repository';
 import {
   paymentRepository,
@@ -514,7 +518,9 @@ export const refundService = {
           speed: options.speed ?? 'NORMAL',
           notes: { refundNumber: refund.refundNumber, orderNumber: order.orderNumber },
           clientReference,
-          idempotencyKey: clientReference,
+          // A-011 - Razorpay's own refund idempotency, one key per Refund row: an earlier
+          // attempt that did land is answered back, never paid twice.
+          idempotencyKey: refundIdempotencyKey(refund.id),
           // Exactly one side reverses. See H5 above.
           reverseAllTransfers: providerReverses && wantsReversal,
         });

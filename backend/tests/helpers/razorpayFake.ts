@@ -2,7 +2,15 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { fetchHttpClient, type PaymentHttpClient } from '../../src/drivers/payment';
+import { vi } from 'vitest';
+
+import { payment as containerPayment } from '../../src/container';
+import {
+  fetchHttpClient,
+  RazorpayPaymentDriver,
+  type PaymentDriver,
+  type PaymentHttpClient,
+} from '../../src/drivers/payment';
 import {
   razorpayShapes,
   type RazorpayEntity,
@@ -46,8 +54,8 @@ export interface RecordedRequest {
   path: string;
   headers: Record<string, string>;
   body: Record<string, unknown> | null;
-  /** What the client was told: a status code, or the fault that answered instead. */
-  outcome: number | FakeFault['kind'];
+  /** What the client was told: a status code, the fault that answered instead, or pending. */
+  outcome: number | FakeFault['kind'] | 'pending';
 }
 
 export interface FakeWebhook {
@@ -205,6 +213,18 @@ export class FakeRazorpay {
         return fetchHttpClient.request(init);
       },
     };
+  }
+
+  /** The live driver, pointed at this fake through `client()`. */
+  driver(options: { timeoutMs?: number; preConnectRetries?: number } = {}): RazorpayPaymentDriver {
+    return new RazorpayPaymentDriver(this.client(), {
+      keyId: this.keyId,
+      keySecret: this.keySecret,
+      webhookSecret: this.webhookSecret,
+      baseUrl: this.url,
+      timeoutMs: options.timeoutMs ?? 5_000,
+      preConnectRetries: options.preConnectRetries ?? 2,
+    });
   }
 
   /** Requests the fake received (or refused), optionally filtered. */
@@ -443,8 +463,10 @@ export class FakeRazorpay {
     );
     const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
 
+    // Recorded on arrival; the outcome is filled in when it is known.
+    const entry = this.record(method, url.pathname + url.search, headers, raw, 'pending');
     const answer = (status: number, payload: unknown) => {
-      this.record(method, url.pathname + url.search, headers, raw, status);
+      entry.outcome = status;
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(payload));
     };
@@ -458,7 +480,7 @@ export class FakeRazorpay {
     const fault = this.takeFault(method, url.pathname);
     if (fault && fault.kind !== 'delay') {
       if (fault.kind === 'reset-before-commit') {
-        this.record(method, url.pathname + url.search, headers, raw, fault.kind);
+        entry.outcome = fault.kind;
         req.socket.destroy();
         return;
       }
@@ -485,7 +507,7 @@ export class FakeRazorpay {
         return;
       }
       if (fault.kind === 'lost-after-commit') {
-        this.record(method, url.pathname + url.search, headers, raw, fault.kind);
+        entry.outcome = fault.kind;
         try {
           this.route(method, url, headers, body);
         } finally {
@@ -503,7 +525,6 @@ export class FakeRazorpay {
       else answer(500, razorpayShapes.error({ code: 'SERVER_ERROR', description: String(error) }));
     }
   }
-
   private route(
     method: string,
     url: URL,
@@ -777,8 +798,8 @@ export class FakeRazorpay {
     headers: Record<string, string>,
     raw: string | undefined,
     outcome: RecordedRequest['outcome'],
-  ): void {
-    this.requests.push({
+  ): RecordedRequest {
+    const entry: RecordedRequest = {
       method,
       path,
       headers: Object.fromEntries(
@@ -786,6 +807,44 @@ export class FakeRazorpay {
       ),
       body: raw ? (JSON.parse(raw) as Record<string, unknown>) : null,
       outcome,
-    });
+    };
+    this.requests.push(entry);
+    return entry;
   }
+}
+
+const DRIVER_METHODS = [
+  'createOrder',
+  'fetchOrder',
+  'verifyPaymentSignature',
+  'fetchPayment',
+  'capturePayment',
+  'createTransfers',
+  'fetchTransfers',
+  'reverseTransfer',
+  'createRefund',
+  'fetchRefund',
+  'fetchRefundsForPayment',
+  'fetchSettlements',
+  'verifyWebhookSignature',
+  'parseWebhook',
+  'capabilities',
+] as const satisfies readonly (keyof PaymentDriver)[];
+
+/**
+ * Points the application's payment driver (the container's single instance) at `target` - a
+ * `RazorpayPaymentDriver` aimed at a `FakeRazorpay`, say - so checkout, webhooks, refunds and
+ * reconciliation run the live driver's code end to end. Test-only, by spies: production code has
+ * no seam for it. Returns the undo.
+ */
+export function routeContainerTo(target: PaymentDriver): () => void {
+  const spies = DRIVER_METHODS.map((name) =>
+    vi
+      .spyOn(containerPayment, name)
+      .mockImplementation(((...args: unknown[]) =>
+        (target[name] as (...values: unknown[]) => unknown).apply(target, args)) as never),
+  );
+  return () => {
+    for (const spy of spies) spy.mockRestore();
+  };
 }

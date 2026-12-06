@@ -278,7 +278,12 @@ const envSchema = z
 
     // --- orders, payments and the Route split (Prompt 9A) ---
     RAZORPAY_API_BASE: z.string().url().default('https://api.razorpay.com'),
+    /** One Razorpay request's budget; a request is sent once (A-011). */
     PAYMENT_HTTP_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
+    /**
+     * Retries of a Razorpay request whose connection was refused before it was sent - the only
+     * failure that is safe to repeat. Anything else is settled by reading Razorpay back (A-011).
+     */
     PAYMENT_MAX_RETRIES: z.coerce.number().int().min(0).max(10).default(3),
     /** How long a PENDING_PAYMENT order keeps its stock and coupon holds. */
     CHECKOUT_HOLD_MINUTES: z.coerce.number().int().min(1).max(1_440).default(20),

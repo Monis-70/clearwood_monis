@@ -21,6 +21,7 @@ export type {
 } from './payment.driver';
 export { redactProviderPayload, redactedJson, REDACTED } from './payment.driver';
 export { ProviderCallError, classifyProviderError } from './payment.driver';
+export { isPreConnectError, refundIdempotencyKey, REFUND_IDEMPOTENCY_KEY } from './payment.driver';
 export {
   MockPaymentDriver,
   MOCK_KEY_ID,
