@@ -1706,6 +1706,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** The obvious job to schedule is the unsafe one; duplicated rules drift (A-023 is the result).
 - **Fix.** Delete or wire the dead code; one provider HTTP client with explicit idempotent and non-idempotent policies; one `requestContext(req)`; `knip` or `ts-prune` in CI.
 - **Test.** An unused-export check reports zero for `backend/src`.
+- **Phase 2.** The helpers no code called in files Phase 2 touched are gone (found by the Phase 2 coverage gate): `collectionRepository.findBySlug`, `.findAll`, `.list`, `.slugExists` and `.count` (with `CollectionFilter`), `cmsCacheService.bannerKey`, `.faqKey`, `.helpKey` and `.ttl`, and `adminUserRepository.count`. The rest of A-139 stays in Phase 8.
 
 ### A-140
 

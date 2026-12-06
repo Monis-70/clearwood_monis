@@ -22,18 +22,6 @@ export const cmsCacheService = {
     return `${CMS_CACHE.cmsPage}${slug}:${audience ?? 'anon'}:${device}`;
   },
 
-  bannerKey(placement: string, device: string): string {
-    return `${CMS_CACHE.cmsBanner}${placement}:${device}`;
-  },
-
-  faqKey(scope: string): string {
-    return `${CMS_CACHE.cmsFaq}${scope}`;
-  },
-
-  helpKey(scope: string): string {
-    return `${CMS_CACHE.cmsHelp}${scope}`;
-  },
-
   sitemapKey(section: string, page: number): string {
     return `${CMS_CACHE.cmsSitemap}${section}:${page}`;
   },
@@ -41,10 +29,6 @@ export const cmsCacheService = {
   /** How many entries a sitemap section has: one key per section, never one per request. */
   sitemapCountKey(section: string): string {
     return `${CMS_CACHE.cmsSitemap}${section}:count`;
-  },
-
-  ttl(): number {
-    return env.CMS_CACHE_TTL_SECONDS;
   },
 
   /** Read-through; with CMS_CACHE_TTL_SECONDS=0 every call renders. */

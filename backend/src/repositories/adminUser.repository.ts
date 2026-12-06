@@ -104,8 +104,4 @@ export const adminUserRepository = {
   lockUntil(id: string, lockedUntil: Date): Promise<AdminUser> {
     return prisma.adminUser.update({ where: { id }, data: { lockedUntil } });
   },
-
-  count(): Promise<number> {
-    return prisma.adminUser.count({ where: notDeleted });
-  },
 };

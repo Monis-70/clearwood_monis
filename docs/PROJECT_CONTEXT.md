@@ -3456,3 +3456,22 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   `docs/handoff/ADMIN.md` maps every risk in the admin's register to its backend id.
 - **AUDIT**: 177 findings (116 P2); the phase plan and index carry the new ids; §8 has the Phase 2
   closure table (Part C adds its rows).
+
+### The Phase 2 coverage gate - every touched file at 85 % of lines or more
+
+- **WHY**: the gate asks for at least 85 % of lines in every source file a phase touches (A-159).
+  The first full run with coverage found nine below it, all code no test reached over HTTP:
+  `cms.controller` 37 %, `content.controller` 45 %, `collection.repository` 51 %,
+  `adminUser.repository` 65 %, `env` 72 %, `catalogAdmin.controller` 73 %, `banner.service` 74 %,
+  `cmsCache.service` 77 %, `seo.service` 77 %.
+- **TESTS** (`e191d58`): `admin-content-walk.test.ts` (a CMS page's whole life, banners with their
+  beacons and stats, announcements, testimonials, stores, the navigation editor, the sitemap
+  rebuild, the SEO preview of every entity type), `admin-catalog-walk.test.ts` (attribute groups,
+  attributes and values, category links, brands, tax classes, variants, inventory bulk adjust,
+  price adjustments, import templates and jobs, the admin user directory), `env-validation.test.ts`
+  (the boot-time refusal of a driver without its keys, `TRUST_PROXY=true`, and production with
+  development secrets).
+- **DEAD CODE**: what stayed uncovered in `collection.repository`, `cmsCache.service` and
+  `adminUser.repository` had no caller at all, so it was removed rather than tested (A-139, part).
+- **RESULT**: all 43 touched source files are at 86 % or more; lines 89.06 % overall (85.57 %
+  before).
