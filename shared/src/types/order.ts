@@ -202,6 +202,8 @@ export interface CheckoutSessionDto {
   orderNumber: string | null;
   contactEmail: string | null;
   contactPhone: string | null;
+  /** BC-36: the shopper's note, from init, PATCH or place; the order copies it. */
+  customerNote: string | null;
   shippingAddress: OrderAddressDto | null;
   billingAddress: OrderAddressDto | null;
   sameAsShipping: boolean;

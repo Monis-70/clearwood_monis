@@ -84,6 +84,10 @@ const checkoutSessionSchema = registry.register(
         .string()
         .nullable()
         .describe('BC-30: the number of the order this session placed; null until it places one'),
+      customerNote: z
+        .string()
+        .nullable()
+        .describe('BC-36: the note from init, PATCH or place; the order copies it'),
       breakdown: anyObject.describe('A live quote — frozen onto the order only at placement'),
       quotedTotalPaise: z.number().int(),
       priceChanged: z

@@ -58,6 +58,13 @@ Content-Type: application/json
 ### 5. Read it back. `priceChanged` is false while the quote still matches.
 GET {{api}}/checkout/{{sessionId}}
 
+### 5b. BC-36 — a note for the delivery team. The session shows it as `customerNote` (init and PATCH
+### set it; a note sent with place replaces it), and the order copies the session's note.
+PATCH {{api}}/checkout/{{sessionId}}
+Content-Type: application/json
+
+{ "customerNote": "Please call before delivery" }
+
 ### 6. L1 — a body carrying an amount is REFUSED (422), not quietly ignored.
 POST {{api}}/checkout/{{sessionId}}/place
 Content-Type: application/json

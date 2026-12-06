@@ -54,6 +54,7 @@ interface CheckoutBody {
   cartId: string;
   orderId: string | null;
   orderNumber: string | null;
+  customerNote: string | null;
   step: string;
   status: string;
   contactEmail: string | null;
@@ -437,6 +438,41 @@ describe('amending a checkout session', () => {
       sameAsShipping: true,
       quoteHash: session.quoteHash,
     });
+  });
+
+  it('shows the note from init and PATCH, and the order keeps the one sent with place (BC-36)', async () => {
+    const shopper = new Shopper();
+    const line = await lineOf('goli-pouffe');
+    expect((await shopper.post('/cart/items', { ...line, qty: 1 })).status).toBe(201);
+
+    const init = await shopper.post('/checkout/init', {
+      contact: newContact(),
+      shippingAddress: MUMBAI,
+      sameAsShipping: true,
+      customerNote: 'Please call before delivery',
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    const session = init.body.data as CheckoutBody;
+    expect(session.customerNote).toBe('Please call before delivery');
+
+    const patched = await shopper.patch(`/checkout/${session.id}`, {
+      customerNote: 'Leave with the guard',
+    });
+    expect(patched.body.data.customerNote).toBe('Leave with the guard');
+
+    const placed = await shopper.post(`/checkout/${session.id}/place`, {
+      paymentProvider: 'COD',
+      customerNote: 'Ring the bell twice',
+    });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id: placed.body.data.orderId as string },
+    });
+    expect(order.customerNote).toBe('Ring the bell twice');
+    expect((await shopper.get(`/checkout/${session.id}`)).body.data.customerNote).toBe(
+      'Ring the bell twice',
+    );
   });
 
   it('re-quotes for a new delivery state, so placing straight after does not answer PRICE_CHANGED', async () => {

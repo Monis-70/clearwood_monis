@@ -471,6 +471,13 @@ export const checkoutService = {
       throw new AppError(422, 'ADDRESS_REQUIRED', 'A shipping address is needed to place an order');
     }
 
+    // BC-36: a note sent with place is the shopper's last word; the order copies the session's.
+    const note = input.customerNote === undefined ? undefined : input.customerNote || null;
+    if (note !== undefined && note !== session.customerNote) {
+      await checkoutSessionRepository.update(session.id, { customerNote: note });
+      session = { ...session, customerNote: note };
+    }
+
     const order = await this.createOrder({
       cart,
       session,
@@ -1086,6 +1093,7 @@ export const checkoutService = {
       orderNumber: session.orderNumber,
       contactEmail: session.contactEmail,
       contactPhone: session.contactPhone,
+      customerNote: session.customerNote,
       shippingAddress: addresses.shipping,
       billingAddress: addresses.billing,
       sameAsShipping: session.sameAsShipping,

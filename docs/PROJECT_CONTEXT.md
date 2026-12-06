@@ -3490,3 +3490,18 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `checkout-session.test.ts` - null before place, the placed number after it, and the
   migration's backfill restores a session linked before the column existed (fails on `073dffb`:
   the field is absent).
+
+### BC-36 - the shopper's note is part of the checkout session
+
+- **WHY**: `CheckoutSessionDto` had no note, so the storefront could neither show nor prefill it
+  after "Change", and `POST /checkout/{id}/place` accepted a `customerNote` and ignored it while
+  the order copied the session's.
+- **ENDPOINTS**: init, `PATCH /checkout/{sessionId}`, `POST /checkout/{sessionId}/place`, and every
+  `CheckoutSessionDto`.
+- **RESPONSE CHANGE**: `customerNote: string | null` on the session. Place stores a note it is sent
+  (an empty one clears it) before the order is created, so the order copies the last note given;
+  one extra statement only when place carries a different note.
+- **BACKWARD COMPATIBILITY**: additive; a client that sent a note with place now has it kept.
+- **TESTS**: `checkout-session.test.ts` - the init note, the PATCHed note, and the note sent with
+  place on the order and the session (fails on `bc5b092`: no field, and the order kept the
+  PATCHed note).
