@@ -7,6 +7,7 @@ import { prisma } from '../config/prisma';
 import { notDeleted, orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 const SORTABLE = ['name', 'slug', 'position', 'createdAt', 'updatedAt'] as const;
+const MEMBER_SORTABLE = ['position', 'createdAt'] as const;
 
 export interface CollectionFilter {
   includeInactive?: boolean;
@@ -58,5 +59,34 @@ export const collectionRepository = {
 
   count(filter: CollectionFilter = {}): Promise<number> {
     return prisma.collection.count({ where: where(filter) });
+  },
+
+  /** A-059: a collection's members in its own order (position, then id), paginated. */
+  async listMembers(collectionId: string, query: ListQuery) {
+    const membersWhere = { collectionId, product: notDeleted };
+    const [items, total] = await Promise.all([
+      prisma.collectionProduct.findMany({
+        where: membersWhere,
+        ...skipTake(query),
+        orderBy: orderBy(query.sort, query.order, MEMBER_SORTABLE, [{ position: 'asc' }]),
+        select: {
+          productId: true,
+          position: true,
+          product: {
+            select: {
+              sku: true,
+              name: true,
+              slug: true,
+              status: true,
+              visibility: true,
+              publishedAt: true,
+              deletedAt: true,
+            },
+          },
+        },
+      }),
+      prisma.collectionProduct.count({ where: membersWhere }),
+    ]);
+    return pageResult(items, total, query);
   },
 };

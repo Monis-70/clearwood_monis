@@ -126,6 +126,25 @@ GET {{api}}/admin/catalog/collections?includeDeleted=true
 POST {{api}}/admin/catalog/collections/{{collectionId}}/restore
 X-CSRF-Token: {{csrf}}
 
+### 14a. A-059 - its members in its own order (what the storefront shows), paginated
+# @name collectionMembers
+GET {{api}}/admin/catalog/collections/{{collectionId}}/products?limit=20
+
+### 14b. A-059 - MANUAL only: who is in, never the order. A product already in keeps its place, a
+### new one goes at the end, one not listed leaves; a product listed twice is 422.
+PUT {{api}}/admin/catalog/collections/{{collectionId}}/products
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "productIds": ["{{collectionMembers.response.body.data.0.productId}}"] }
+
+### 14c. The order changes here, and only here
+POST {{api}}/admin/catalog/collections/{{collectionId}}/products/reorder
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "items": [{ "id": "PRODUCT_ID", "position": 0 }] }
+
 ### ------------------------------------------------------------ contract work
 
 ### 15. The contract-work service line: kind SERVICE, leadFormKey "contract-work"

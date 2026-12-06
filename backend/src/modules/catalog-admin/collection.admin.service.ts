@@ -9,8 +9,11 @@ import type {
   ReorderInput,
 } from '@shared/schemas/catalogAdmin';
 import type { CollectionRules } from '@shared/schemas/catalogAdmin';
+import type { ListQuery } from '@shared/schemas/common';
+import type { AdminCollectionProductDto } from '@shared/types/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
+import { collectionRepository } from '../../repositories/collection.repository';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
@@ -20,6 +23,7 @@ import { mediaUsageService } from '../media/media-usage.service';
 import { collectionRulesService } from '../storefront/collectionRules.service';
 
 import { catalogCacheService } from './catalogCache.service';
+import { publicationOf } from './product.admin.service';
 import { slugRedirectService } from './slugRedirect.service';
 
 /**
@@ -196,7 +200,12 @@ export const collectionAdminService = {
     return this.get(id);
   },
 
-  /** MANUAL collections only — an automatic one is defined by its rules. */
+  /**
+   * A-059 — MANUAL collections only: the list says WHO is in, never the order. A retained product
+   * keeps its position, a new one is appended after the last retained one in the order given, and
+   * an absent one leaves; `POST …/products/reorder` is how the order changes. It used to delete
+   * every member and renumber from the array, so each add or remove re-sorted the collection.
+   */
   async setProducts(id: string, input: CollectionProductsInput): Promise<number> {
     const collection = await this.get(id);
     if (collection.type !== 'MANUAL') {
@@ -208,6 +217,13 @@ export const collectionAdminService = {
       );
     }
 
+    const repeated = input.productIds.filter(
+      (productId, index) => input.productIds.indexOf(productId) !== index,
+    );
+    if (repeated.length > 0) {
+      throw AppError.validation('A product may appear only once', { productIds: repeated });
+    }
+
     const found = await prisma.product.findMany({
       where: { id: { in: input.productIds }, ...notDeleted },
       select: { id: true },
@@ -217,13 +233,32 @@ export const collectionAdminService = {
     if (missing.length > 0) throw AppError.validation('Unknown product', { productIds: missing });
 
     await prisma.$transaction(async (tx) => {
-      await tx.collectionProduct.deleteMany({ where: { collectionId: id } });
-      if (input.productIds.length > 0) {
+      // One membership write at a time per collection: both would read the same "existing".
+      await tx.$queryRaw`SELECT id FROM Collection WHERE id = ${id} FOR UPDATE`;
+
+      const wanted = new Set(input.productIds);
+      const existing = await tx.collectionProduct.findMany({
+        where: { collectionId: id },
+        select: { productId: true, position: true },
+      });
+
+      const leaving = existing.filter((row) => !wanted.has(row.productId));
+      if (leaving.length > 0) {
+        await tx.collectionProduct.deleteMany({
+          where: { collectionId: id, productId: { in: leaving.map((row) => row.productId) } },
+        });
+      }
+
+      const kept = existing.filter((row) => wanted.has(row.productId));
+      const present = new Set(kept.map((row) => row.productId));
+      const after = kept.reduce((last, row) => Math.max(last, row.position), -1);
+      const joining = input.productIds.filter((productId) => !present.has(productId));
+      if (joining.length > 0) {
         await tx.collectionProduct.createMany({
-          data: input.productIds.map((productId, index) => ({
+          data: joining.map((productId, index) => ({
             collectionId: id,
             productId,
-            position: index,
+            position: after + 1 + index,
           })),
         });
       }
@@ -231,6 +266,25 @@ export const collectionAdminService = {
 
     await catalogCacheService.invalidateCollection();
     return input.productIds.length;
+  },
+
+  /** A-059 — the members in the collection's own order, as the storefront shows them. */
+  async listProducts(id: string, query: ListQuery): Promise<PageResult<AdminCollectionProductDto>> {
+    await this.get(id);
+    const page = await collectionRepository.listMembers(id, query);
+    return {
+      ...page,
+      items: page.items.map((member) => ({
+        productId: member.productId,
+        sku: member.product.sku,
+        name: member.product.name,
+        slug: member.product.slug,
+        status: member.product.status,
+        visibility: member.product.visibility,
+        publication: publicationOf(member.product),
+        position: member.position,
+      })),
+    };
   },
 
   async reorderProducts(id: string, input: ReorderInput): Promise<number> {

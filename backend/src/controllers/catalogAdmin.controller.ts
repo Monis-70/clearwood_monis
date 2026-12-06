@@ -941,6 +941,12 @@ export const adminCollectionController = {
     ok(res, { products: count });
   },
 
+  async products(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as unknown as IdParam;
+    const page = await collectionAdminService.listProducts(id, req.query as unknown as ListQuery);
+    paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
+  },
+
   async reorderProducts(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
     const count = await collectionAdminService.reorderProducts(id, req.body as ReorderInput);

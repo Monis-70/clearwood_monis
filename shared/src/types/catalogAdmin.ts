@@ -71,6 +71,18 @@ export interface AdminCategoryProductDto {
   position: number;
 }
 
+/** A-059: one member of a collection, in the collection's own order (what the storefront shows). */
+export interface AdminCollectionProductDto {
+  productId: string;
+  sku: string;
+  name: string;
+  slug: string;
+  status: string;
+  visibility: string;
+  publication: PublicationState;
+  position: number;
+}
+
 /** What a delete would actually touch, so the UI can warn before anything happens. */
 export interface CategoryDeleteImpactDto {
   categoryId: string;

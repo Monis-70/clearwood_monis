@@ -1243,3 +1243,74 @@ describe('media follows its owners', () => {
     ]);
   });
 });
+
+/* ------------------------------------------------------- collection order (A-059) */
+
+describe('a manual collection keeps its order through membership edits (A-059)', () => {
+  it('keeps retained positions, appends new products and reads back in that order', async () => {
+    const home = await category('a059-home');
+    const [a, b, c, d] = await Promise.all(
+      ['a', 'b', 'c', 'd'].map((key) => product(`a059-${key}`, home.id)),
+    );
+    await fresh([a!.id, b!.id, c!.id, d!.id]);
+
+    const created = await api()
+      .post('/admin/catalog/collections')
+      .send({ name: `CH A059 ${tag}`, slug: `ch-a059-${tag}` });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const id = created.body.data.id as string;
+    const members = async (query = '') => {
+      const response = await api().get(`/admin/catalog/collections/${id}/products${query}`);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return response;
+    };
+    const order = async () =>
+      ((await members()).body.data as { productId: string }[]).map((row) => row.productId);
+    const put = (productIds: string[]) =>
+      api().put(`/admin/catalog/collections/${id}/products`).send({ productIds });
+
+    // The merchandiser's order: C, A, B.
+    expect((await put([a!.id, b!.id, c!.id])).status).toBe(200);
+    const reordered = await api()
+      .post(`/admin/catalog/collections/${id}/products/reorder`)
+      .send({
+        items: [
+          { id: c!.id, position: 0 },
+          { id: a!.id, position: 1 },
+          { id: b!.id, position: 2 },
+        ],
+      });
+    expect(reordered.status, JSON.stringify(reordered.body)).toBe(200);
+
+    // The admin adds D by sending its whole list, in the order it happens to hold it.
+    expect((await put([a!.id, b!.id, c!.id, d!.id])).status).toBe(200);
+    await settle();
+
+    // What shoppers see keeps the merchandiser's order, D at the end.
+    expect(
+      (await listing({ collectionSlug: `ch-a059-${tag}`, includeFacets: false })).map(
+        (card) => card.id,
+      ),
+    ).toEqual([c!.id, a!.id, b!.id, d!.id]);
+
+    expect(await order()).toEqual([c!.id, a!.id, b!.id, d!.id]);
+    const first = await members('?limit=2');
+    expect(first.body.data[0]).toMatchObject({
+      productId: c!.id,
+      sku: c!.sku,
+      publication: 'LIVE',
+      position: 0,
+    });
+    expect(first.body.meta).toMatchObject({ total: 4, hasNext: true });
+
+    // Taking one out leaves the others where they were.
+    expect((await put([d!.id, b!.id, c!.id])).status).toBe(200);
+    await settle();
+    expect(await order()).toEqual([c!.id, b!.id, d!.id]);
+
+    // A product listed twice is refused, and nothing changes.
+    const twice = await put([c!.id, c!.id]);
+    expect(twice.status).toBe(422);
+    expect(await order()).toEqual([c!.id, b!.id, d!.id]);
+  });
+});

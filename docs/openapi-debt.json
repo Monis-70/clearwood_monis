@@ -3,7 +3,7 @@
     "Legacy debt from Prompts 1-8. This list may only shrink.",
     "Adding an entry is a review failure. Burn-down is scheduled for Prompt 15/16."
   ],
-  "count": 164,
+  "count": 162,
   "routes": [
     "DELETE /api/v1/admin/auth/sessions/{id}",
     "DELETE /api/v1/admin/catalog/attribute-groups/{id}",
@@ -116,7 +116,6 @@
     "POST /api/v1/admin/catalog/categories/{id}/move",
     "POST /api/v1/admin/catalog/categories/{id}/restore",
     "POST /api/v1/admin/catalog/collections",
-    "POST /api/v1/admin/catalog/collections/{id}/products/reorder",
     "POST /api/v1/admin/catalog/import/jobs/{id}/commit",
     "POST /api/v1/admin/catalog/inventory/bulk-adjust",
     "POST /api/v1/admin/catalog/price-adjustments",
@@ -164,7 +163,6 @@
     "POST /api/v1/wishlists/{id}/items",
     "POST /api/v1/wishlists/{id}/items/{itemId}/move-to-cart",
     "POST /api/v1/wishlists/{id}/share",
-    "PUT /api/v1/admin/catalog/collections/{id}/products",
     "PUT /api/v1/admin/catalog/products/{id}/attribute-values",
     "PUT /api/v1/admin/catalog/products/{id}/categories",
     "PUT /api/v1/admin/pricing/price-lists/{id}/items",

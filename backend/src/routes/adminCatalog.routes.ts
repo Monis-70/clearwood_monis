@@ -328,6 +328,86 @@ registry.registerPath({
   },
 });
 
+const collectionProductSchema = registry.register(
+  'AdminCollectionProduct',
+  z.object({
+    productId: z.string(),
+    sku: z.string(),
+    name: z.string(),
+    slug: z.string(),
+    status: z.string(),
+    visibility: z.string(),
+    publication: z.enum(['DRAFT', 'SCHEDULED', 'LIVE', 'ARCHIVED']),
+    position: z.number().int(),
+  }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: path('/catalog/collections/{id}/products'),
+  tags: ['Admin catalog'],
+  summary: "A collection's products in its own order (what the storefront shows)",
+  description:
+    'A-059: position order (then id), paginated; MANUAL and AUTOMATIC alike. Build the editor ' +
+    'list from this, not from the product list.',
+  request: { params: idParamSchema, query: listQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(collectionProductSchema)), 'Paginated members'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'put',
+  path: path('/catalog/collections/{id}/products'),
+  tags: ['Admin catalog'],
+  summary: "Set a MANUAL collection's members (who is in, never the order)",
+  description:
+    'A-059: a product already in the collection keeps its position, a new one is appended after ' +
+    'the last retained one in the order given, and one not listed leaves. Change the order with ' +
+    '`POST …/products/reorder`. A product listed twice is 422; an AUTOMATIC collection is 409 ' +
+    'COLLECTION_NOT_MANUAL.',
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: collectionProductsSchema } } },
+  },
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.object({ products: z.number().int() })),
+      'How many products the collection now has',
+    ),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'COLLECTION_NOT_MANUAL'),
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/catalog/collections/{id}/products/reorder'),
+  tags: ['Admin catalog'],
+  summary: "Set members' positions inside a collection's order",
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: reorderSchema } } },
+  },
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.object({ reordered: z.number().int() })),
+      'Positions written',
+    ),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+  },
+});
+
 registry.registerPath({
   method: 'post',
   path: path('/catalog/products/{id}/publish'),
@@ -1203,6 +1283,14 @@ adminCatalogRouter.post(
   requirePermission('catalog.collection.update'),
   validate({ params: idParamSchema }),
   asyncHandler(adminCollectionController.restore),
+);
+
+adminCatalogRouter.get(
+  '/catalog/collections/:id/products',
+  authenticate('ADMIN'),
+  requirePermission('catalog.collection.read'),
+  validate({ params: idParamSchema, query: listQuerySchema }),
+  asyncHandler(adminCollectionController.products),
 );
 
 adminCatalogRouter.put(

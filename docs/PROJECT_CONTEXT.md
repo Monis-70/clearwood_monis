@@ -3349,3 +3349,25 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   engine's threshold is a number. `settings-contract-migration.test.ts` - on a database seeded the
   old way the migration stores every type under a decoded name, deletes the retired key, leaves the
   rest alone and changes nothing the second time.
+
+### A-059 - a collection's order survives membership edits
+
+- **WHY**: the admin built a MANUAL collection's product list from the product list (sorted by name)
+  and PUT that whole list back on every add or remove, and the PUT deleted every member and
+  renumbered from the array, so each edit silently re-sorted the storefront collection
+  alphabetically and the merchandiser's order was lost (AUDIT A-059).
+- **ENDPOINTS**: new `GET /admin/catalog/collections/{id}/products`; `PUT
+/admin/catalog/collections/{id}/products` (changed); `POST …/products/reorder` (documented).
+- **RESPONSE CHANGE**: the GET answers the members in the collection's own order (position, then
+  id), paginated, as `AdminCollectionProductDto` (`productId`, `sku`, `name`, `slug`, `status`,
+  `visibility`, `publication`, `position`), MANUAL and AUTOMATIC alike (`catalog.collection.read`).
+  The PUT now says who is in, never the order: a retained product keeps its position, a new one is
+  appended after the last retained one in the order given, an absent one leaves; it runs under the
+  collection's row lock, and a product listed twice is 422 (it was a database error). The reorder
+  endpoint is how the order changes. OpenAPI debt 164 → 162.
+- **BACKWARD COMPATIBILITY**: additive endpoint; the PUT keeps its body and answer. An admin that
+  still sends its whole list on every edit now keeps the order instead of destroying it; one that
+  meant to reorder by PUT must use the reorder endpoint.
+- **TESTS**: `catalog-hardening.test.ts` - order C, A, B; a PUT of A, B, C, D leaves the storefront
+  collection and the GET at C, A, B, D (it was A, B, C, D); the GET pages with `total` and
+  `hasNext`; removing A keeps C, B, D in place; a repeated id is 422 and changes nothing.
