@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import type { PaymentDriver as PaymentDriverName, ProviderOutcome } from '@shared/enums';
 
 import { AppError } from '../../utils/AppError';
@@ -118,6 +120,22 @@ export function refundIdempotencyKey(refundId: string): string {
     throw new Error(`cannot build a refund idempotency key from ${JSON.stringify(refundId)}`);
   }
   return key;
+}
+
+/** What an `x-razorpay-event-id` may look like; anything else is not trusted as an id. */
+const WEBHOOK_EVENT_ID = /^[A-Za-z0-9_.:-]{1,150}$/;
+
+/**
+ * A-012 - the identity of a webhook delivery. Razorpay sends the event id in the
+ * `x-razorpay-event-id` header and none in the body; without it (or with one that is not an id)
+ * the SHA-256 of the raw body stands in, so two different events can never share an id the way
+ * `event:created_at` made two captures in one second share one. A redelivery of the same event
+ * keeps its id either way.
+ */
+export function webhookEventId(rawBody: Buffer, header: string | null | undefined): string {
+  const given = header?.trim();
+  if (given && WEBHOOK_EVENT_ID.test(given)) return given;
+  return `sha256:${createHash('sha256').update(rawBody).digest('hex')}`;
 }
 
 export interface ProviderTransferRequest {
@@ -276,7 +294,11 @@ export interface PaymentDriver {
 
   /** HMAC-SHA256 of the RAW request body, compared in constant time. */
   verifyWebhookSignature(rawBody: Buffer, signatureHeader: string): boolean;
-  parseWebhook(rawBody: Buffer): ParsedWebhook;
+  /**
+   * `eventId` is the `x-razorpay-event-id` header: Razorpay's body carries no event id (A-012).
+   * Without one, the event is identified by the SHA-256 of its raw body (`webhookEventId`).
+   */
+  parseWebhook(rawBody: Buffer, eventId?: string | null): ParsedWebhook;
 
   capabilities(): PaymentDriverCapabilities;
 }

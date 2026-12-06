@@ -172,6 +172,7 @@ async function deliverEvent(
     .post(`${API}/webhooks/razorpay`)
     .set('Content-Type', 'application/json')
     .set('X-Razorpay-Signature', signature)
+    .set('X-Razorpay-Event-Id', hook.eventId)
     .send(hook.body.toString('utf8'));
   return dataOf<{ status: string }>(response);
 }

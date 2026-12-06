@@ -119,9 +119,18 @@ export type PayProviderOrder = (providerOrderId: string) => {
   signature: string;
 };
 
-export async function placeAndPayOrder(
-  options: { qty?: number; slug?: string; pay?: PayProviderOrder } = {},
-): Promise<PaidOrderFixture> {
+export interface PlacedOnlineOrder {
+  shopper: Shopper;
+  orderId: string;
+  orderNumber: string;
+  providerOrderId: string;
+  amountPaise: number;
+}
+
+/** Cart to a placed, unpaid online order, the way a shopper gets there. */
+export async function placeOnlineOrder(
+  options: { qty?: number; slug?: string } = {},
+): Promise<PlacedOnlineOrder> {
   const shopper = new Shopper();
   const slug = options.slug ?? 'nilgiri-rocking-chair';
 
@@ -154,15 +163,29 @@ export async function placeAndPayOrder(
     throw new Error(`checkout/place failed: ${placed.status} ${JSON.stringify(placed.body)}`);
   }
 
+  return {
+    shopper,
+    orderId: placed.body.data.orderId,
+    orderNumber: placed.body.data.orderNumber,
+    providerOrderId: placed.body.data.providerOrderId,
+    amountPaise: placed.body.data.amountPaise,
+  };
+}
+
+export async function placeAndPayOrder(
+  options: { qty?: number; slug?: string; pay?: PayProviderOrder } = {},
+): Promise<PaidOrderFixture> {
+  const placed = await placeOnlineOrder(options);
+
   const pay = options.pay ?? ((providerOrderId: string) => mock.simulateCheckout(providerOrderId));
-  const completed = pay(placed.body.data.providerOrderId);
-  const verified = await shopper.post('/checkout/verify', completed);
+  const completed = pay(placed.providerOrderId);
+  const verified = await placed.shopper.post('/checkout/verify', completed);
 
   if (verified.status !== 200) {
     throw new Error(`checkout/verify failed: ${verified.status} ${JSON.stringify(verified.body)}`);
   }
 
-  const order = await orderRepository.findByNumber(placed.body.data.orderNumber);
+  const order = await orderRepository.findByNumber(placed.orderNumber);
   if (!order) throw new Error('order not found after payment');
 
   return {

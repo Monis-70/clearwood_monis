@@ -153,8 +153,10 @@ export const webhookController = {
   async razorpay(req: Request, res: Response): Promise<void> {
     const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body));
     const signature = req.get('x-razorpay-signature') ?? undefined;
+    // A-012 - Razorpay identifies the event here; its body carries no id.
+    const eventId = req.get('x-razorpay-event-id') ?? null;
 
-    const result = await webhookService.receive('RAZORPAY', rawBody, signature);
+    const result = await webhookService.receive('RAZORPAY', rawBody, signature, eventId);
 
     // Always 200 once the signature checks out: a processing failure is ours to retry, not the
     // provider's to hammer.

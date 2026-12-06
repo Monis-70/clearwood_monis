@@ -188,3 +188,36 @@ describe('every other write is sent once too (A-011)', () => {
     }
   });
 });
+
+describe("an event is identified by Razorpay's event id, never by its type and second (A-012)", () => {
+  const capture = (paymentId: string) =>
+    fake.webhook(
+      'payment.captured',
+      { payment: fake.paymentEntityFor(paymentId, 'order_SameSecond01', 150_000) },
+      { createdAt: 1_796_000_000, eventId: `evt_${paymentId}` },
+    );
+
+  it('takes the x-razorpay-event-id header, else the hash of the raw body', () => {
+    const one = capture('pay_SameSecond0001');
+    const two = capture('pay_SameSecond0002');
+
+    // Same event type, same created_at, no id in either body: two different events.
+    expect(JSON.parse(one.body.toString('utf8'))).not.toHaveProperty('id');
+    expect(driver.parseWebhook(one.body).providerEventId).not.toBe(
+      driver.parseWebhook(two.body).providerEventId,
+    );
+    expect(driver.parseWebhook(one.body).providerEventId).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    // The header is the id; a redelivery without it keeps the body's hash.
+    expect(driver.parseWebhook(one.body, one.eventId).providerEventId).toBe(
+      'evt_pay_SameSecond0001',
+    );
+    expect(driver.parseWebhook(one.body, null).providerEventId).toBe(
+      driver.parseWebhook(Buffer.from(one.body)).providerEventId,
+    );
+    // Something that is not an id is not trusted as one.
+    expect(driver.parseWebhook(one.body, 'not an id; drop table').providerEventId).toMatch(
+      /^sha256:/,
+    );
+  });
+});

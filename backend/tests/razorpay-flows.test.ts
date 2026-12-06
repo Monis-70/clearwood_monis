@@ -1,12 +1,15 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { createApp } from '../src/app';
 
 import { prisma } from '../src/config/prisma';
 import { refundIdempotencyKey } from '../src/drivers/payment';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 
-import { placeAndPayOrder } from './helpers/paidOrder';
-import { FakeRazorpay, routeContainerTo } from './helpers/razorpayFake';
+import { placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
+import { FakeRazorpay, routeContainerTo, type FakeWebhook } from './helpers/razorpayFake';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -18,6 +21,7 @@ import { setStockForProduct } from './helpers/stock';
  * including the network failures the fake injects. Nothing reaches the internet.
  */
 
+const app = createApp();
 const fake = new FakeRazorpay();
 let undo: () => void;
 
@@ -105,5 +109,72 @@ describe('a refund whose answer is lost is verified, never paid twice (A-011)', 
       refundReservedPaise: 0,
     });
     fake.outbox.splice(0);
+  });
+});
+
+/** A delivery exactly as Razorpay makes it: the raw bytes, the signature and the event id. */
+function deliver(hook: FakeWebhook) {
+  return request(app)
+    .post('/api/v1/webhooks/razorpay')
+    .set(hook.headers)
+    .send(hook.body.toString('utf8'));
+}
+
+function orderStatus(orderId: string) {
+  return prisma.order.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { status: true, paymentStatus: true },
+  });
+}
+
+describe('two captures in the same second are two events (A-012)', () => {
+  it('confirms both orders, and records two redeliveries in one millisecond as two rows', async () => {
+    const first = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const second = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const paidFirst = fake.pay(first.providerOrderId, 'captured');
+    const paidSecond = fake.pay(second.providerOrderId, 'captured');
+    fake.outbox.splice(0);
+
+    // Razorpay's bodies carry no event id; these two share the event type and the second.
+    const at = Math.floor(Date.now() / 1000);
+    const captureOf = (providerPaymentId: string) =>
+      fake.webhook(
+        'payment.captured',
+        { payment: fake.payment(providerPaymentId) },
+        { createdAt: at },
+      );
+    const hookFirst = captureOf(paidFirst.providerPaymentId);
+    const hookSecond = captureOf(paidSecond.providerPaymentId);
+
+    for (const hook of [hookFirst, hookSecond]) {
+      const answer = await deliver(hook);
+      expect(answer.status).toBe(200);
+      expect(answer.body.data.status).toBe('PROCESSED');
+    }
+    expect(await orderStatus(first.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(await orderStatus(second.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+
+    // Two redeliveries of the first, both inside one millisecond.
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      const answers = await Promise.all([deliver(hookFirst), deliver(hookFirst)]);
+      expect(answers.map((answer) => answer.body.data.status)).toEqual(['DUPLICATE', 'DUPLICATE']);
+    } finally {
+      now.mockRestore();
+    }
+    expect(
+      await prisma.webhookEvent.count({
+        where: {
+          providerEventId: { startsWith: `${hookFirst.eventId}:dup:` },
+          status: 'DUPLICATE',
+        },
+      }),
+    ).toBe(2);
   });
 });

@@ -18,7 +18,7 @@ import type {
   ProviderTransfer,
   ProviderTransferRequest,
 } from './payment.driver';
-import { ProviderCallError } from './payment.driver';
+import { ProviderCallError, webhookEventId } from './payment.driver';
 import {
   razorpayShapes,
   type RazorpayOrderStatus,
@@ -588,7 +588,7 @@ export class MockPaymentDriver implements PaymentDriver {
     return timingSafeEqual(expected, provided);
   }
 
-  parseWebhook(rawBody: Buffer): ParsedWebhook {
+  parseWebhook(rawBody: Buffer, eventId?: string | null): ParsedWebhook {
     const payload = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
     const event = String(payload.event ?? 'unknown');
     const container = (payload.payload ?? {}) as Record<
@@ -606,7 +606,8 @@ export class MockPaymentDriver implements PaymentDriver {
       null;
 
     return {
-      providerEventId: String(payload.id ?? stableId('evt_mock', rawBody.toString('utf8'))),
+      // A-012 - as Razorpay: the header's id, else the body's hash.
+      providerEventId: webhookEventId(rawBody, eventId),
       eventType: event,
       entity,
       payload,
@@ -614,34 +615,40 @@ export class MockPaymentDriver implements PaymentDriver {
   }
 
   /**
-   * Test-only: builds a signed webhook delivery for an event, so the webhook path can be driven
-   * end to end without a network or a provider dashboard.
+   * Test-only: a signed delivery of an event, as Razorpay sends it (M7): the documented envelope
+   * with no id in the body, the event id in `x-razorpay-event-id`, the HMAC of the raw body in
+   * `x-razorpay-signature`. `order.paid` carries the payment by default, like Razorpay's.
    */
   buildWebhook(
     eventType: string,
     entity: Record<string, unknown>,
     options: { eventId?: string; entityKey?: string } = {},
-  ): { body: Buffer; signature: string; eventId: string } {
-    const entityKey = options.entityKey ?? eventType.split('.')[0]!;
+  ): { body: Buffer; signature: string; eventId: string; headers: Record<string, string> } {
+    const entityKey =
+      options.entityKey ?? (eventType === 'order.paid' ? 'payment' : eventType.split('.')[0]!);
     const eventId =
       options.eventId ?? stableId('evt_mock', `${eventType}:${JSON.stringify(entity)}`);
 
     const body = Buffer.from(
-      JSON.stringify({
-        id: eventId,
-        event: eventType,
-        created_at: Math.floor(Date.now() / 1000),
-        payload: { [entityKey]: { entity } },
-      }),
+      JSON.stringify(
+        razorpayShapes.event(eventType, {
+          [entityKey]: entity,
+        } as Parameters<typeof razorpayShapes.event>[1]),
+      ),
     );
+    const signature = createHmac('sha256', this.webhookSecret).update(body).digest('hex');
 
     return {
       body,
-      signature: createHmac('sha256', this.webhookSecret).update(body).digest('hex'),
+      signature,
       eventId,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Razorpay-Signature': signature,
+        'X-Razorpay-Event-Id': eventId,
+      },
     };
   }
-
   /**
    * Test-only: the payment as Razorpay reports it (M7: `razorpay.shapes`, the documented fields and
    * nothing else - Razorpay has no `amount_captured`; a captured payment is `captured: true`).

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import type { WebhookStatus } from '@shared/enums';
 
 import { env } from '../../config/env';
@@ -73,6 +75,7 @@ export const webhookService = {
     provider: string,
     rawBody: Buffer,
     signature: string | undefined,
+    eventId: string | null = null,
   ): Promise<WebhookResult> {
     if (!signature || !paymentDriver.verifyWebhookSignature(rawBody, signature)) {
       // Not persisted: an unauthenticated body is not evidence of anything and storing it would
@@ -83,7 +86,8 @@ export const webhookService = {
 
     let parsed;
     try {
-      parsed = paymentDriver.parseWebhook(rawBody);
+      // A-012 - the event id is Razorpay's `x-razorpay-event-id`, else the hash of the raw body.
+      parsed = paymentDriver.parseWebhook(rawBody, eventId);
     } catch (error) {
       logger.warn({ err: error }, 'webhook rejected: unparseable body');
       throw new AppError(400, 'INVALID_WEBHOOK_PAYLOAD', 'The webhook body could not be read');
@@ -95,19 +99,19 @@ export const webhookService = {
     );
 
     if (existing) {
-      // A duplicate is normal — providers retry. It is recorded, not acted on.
-      await webhookEventRepository
-        .create({
-          provider,
-          providerEventId: `${parsed.providerEventId}:dup:${Date.now()}`,
-          eventType: parsed.eventType,
-          signatureValid: true,
-          status: 'DUPLICATE',
-          payloadJson: redactedJson(parsed.payload),
-          relatedEntityType: existing.relatedEntityType,
-          relatedEntityId: existing.relatedEntityId,
-        })
-        .catch(() => undefined);
+      // A duplicate is normal - providers retry. It is recorded, not acted on. The suffix is
+      // random, so two redeliveries in one millisecond are two rows (A-012), and a failed insert
+      // is not swallowed: the delivery is answered 5xx and Razorpay sends it again.
+      await webhookEventRepository.create({
+        provider,
+        providerEventId: `${parsed.providerEventId}:dup:${randomUUID()}`,
+        eventType: parsed.eventType,
+        signatureValid: true,
+        status: 'DUPLICATE',
+        payloadJson: redactedJson(parsed.payload),
+        relatedEntityType: existing.relatedEntityType,
+        relatedEntityId: existing.relatedEntityId,
+      });
 
       return { status: 'DUPLICATE', eventId: existing.id, handled: false };
     }

@@ -398,6 +398,16 @@ export class FakeRazorpay {
     return this.paymentEntity(payment);
   }
 
+  /** A payment entity for any ids, holding no state - for hand-built deliveries. */
+  paymentEntityFor(
+    id: string,
+    orderId: string,
+    amount: number,
+    status: RazorpayPaymentStatus = 'captured',
+  ): RazorpayEntity {
+    return this.paymentEntity({ id, orderId, amount, status, refunded: 0, createdAt: seconds() });
+  }
+
   private orderEntity(order: OrderRecord): RazorpayEntity {
     const attempts = [...this.payments.values()].filter((entry) => entry.orderId === order.id);
     const paid = attempts.some(

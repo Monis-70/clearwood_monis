@@ -159,12 +159,13 @@ function sign(body: Buffer): string {
 }
 
 /** Sent as a string so supertest writes exactly the bytes the signature was computed over. */
-function deliver(body: Buffer, signature = sign(body)) {
-  return request(app)
+function deliver(body: Buffer, signature = sign(body), eventId?: string) {
+  const call = request(app)
     .post(`${API}/webhooks/razorpay`)
     .set('Content-Type', 'application/json')
-    .set('X-Razorpay-Signature', signature)
-    .send(body.toString('utf8'));
+    .set('X-Razorpay-Signature', signature);
+  // Razorpay sends the event id in a header; without it the body's hash identifies the event.
+  return (eventId ? call.set('X-Razorpay-Event-Id', eventId) : call).send(body.toString('utf8'));
 }
 
 let eventSequence = 0;
@@ -180,7 +181,7 @@ async function send(
   entity: Record<string, unknown>,
 ): Promise<{ eventId: string; result: WebhookResult }> {
   const hook = eventFor(eventType, entity);
-  const result = dataOf<WebhookResult>(await deliver(hook.body, hook.signature));
+  const result = dataOf<WebhookResult>(await deliver(hook.body, hook.signature, hook.eventId));
   expect(result.eventId).toEqual(expect.any(String));
   return { eventId: result.eventId!, result };
 }

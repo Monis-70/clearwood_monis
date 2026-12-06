@@ -689,13 +689,14 @@ describe('L4 — the split and the ledger', () => {
 /* ---------------------------------------------------- L3: webhook authority */
 
 describe('L3 — the webhook is the source of truth', () => {
-  function deliver(body: Buffer, signature: string) {
+  function deliver(body: Buffer, signature: string, eventId?: string) {
     // Sent as a string so superagent writes the exact bytes the signature was computed over.
-    return request(app)
+    const call = request(app)
       .post(`${API}/webhooks/razorpay`)
       .set('Content-Type', 'application/json')
-      .set('X-Razorpay-Signature', signature)
-      .send(body.toString('utf8'));
+      .set('X-Razorpay-Signature', signature);
+    // Razorpay sends the event id in a header (A-012).
+    return (eventId ? call.set('X-Razorpay-Event-Id', eventId) : call).send(body.toString('utf8'));
   }
 
   it('confirms an order entirely on its own, before any verify call', async () => {
@@ -706,7 +707,7 @@ describe('L3 — the webhook is the source of truth', () => {
       'payment.captured',
       mock.paymentEntity(completed.providerPaymentId),
     );
-    const delivered = await deliver(hook.body, hook.signature);
+    const delivered = await deliver(hook.body, hook.signature, hook.eventId);
 
     expect(delivered.status).toBe(200);
     expect(delivered.body.data.status).toBe('PROCESSED');
@@ -731,7 +732,7 @@ describe('L3 — the webhook is the source of truth', () => {
     );
 
     const responses = await Promise.all(
-      Array.from({ length: 5 }, () => deliver(hook.body, hook.signature)),
+      Array.from({ length: 5 }, () => deliver(hook.body, hook.signature, hook.eventId)),
     );
 
     responses.forEach((response) => expect(response.status).toBe(200));
@@ -795,7 +796,7 @@ describe('L3 — the webhook is the source of truth', () => {
       { eventId: `stale-${order.orderId}` },
     );
 
-    const delivered = await deliver(stale.body, stale.signature);
+    const delivered = await deliver(stale.body, stale.signature, stale.eventId);
     expect(delivered.status).toBe(200);
     expect(delivered.body.data.message).toContain('already paid');
 
@@ -812,7 +813,7 @@ describe('L3 — the webhook is the source of truth', () => {
       'payment.captured',
       mock.paymentEntity(completed.providerPaymentId),
     );
-    await deliver(hook.body, hook.signature);
+    await deliver(hook.body, hook.signature, hook.eventId);
 
     const stored = await prisma.webhookEvent.findFirstOrThrow({
       where: { providerEventId: hook.eventId },
@@ -1475,6 +1476,7 @@ describe('money captured for a closed order goes back (A-016)', () => {
       .post(`${API}/webhooks/razorpay`)
       .set('Content-Type', 'application/json')
       .set('X-Razorpay-Signature', hook.signature)
+      .set('X-Razorpay-Event-Id', hook.eventId)
       .send(hook.body.toString('utf8'));
   }
 

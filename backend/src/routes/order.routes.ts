@@ -347,9 +347,20 @@ registry.registerPath({
   summary: 'Razorpay webhook (signature-authenticated, raw body)',
   description:
     'The source of truth. The HMAC is verified over the raw body BEFORE parsing; the event is ' +
-    'persisted before it is acted on; a duplicate event id is recorded and ignored. A validly ' +
-    'signed event always answers 200 — processing failures are surfaced as status FAILED and ' +
-    'replayed from the admin rather than by making the provider retry.',
+    'persisted before it is acted on; a duplicate event id is recorded and ignored. The event ' +
+    'id is the `x-razorpay-event-id` header (Razorpay puts none in the body), else the SHA-256 ' +
+    'of the raw body (A-012). A validly signed event always answers 200 — processing failures ' +
+    'are surfaced as status FAILED and replayed from the admin rather than by making the ' +
+    'provider retry.',
+  request: {
+    headers: z.object({
+      'x-razorpay-signature': z.string().describe('HMAC-SHA256 of the raw body, hex'),
+      'x-razorpay-event-id': z
+        .string()
+        .optional()
+        .describe('Razorpay event id; the de-duplication key'),
+    }),
+  },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Accepted'),
     400: jsonContent(errorBodySchema, 'INVALID_WEBHOOK_SIGNATURE'),
