@@ -173,6 +173,28 @@ export const checkoutService = {
       throw new AppError(422, 'CART_EMPTY', 'There is nothing in your cart to check out');
     }
 
+    // BC-33: the address comes first. The cart is validated against the pincode the order will be
+    // delivered to, so a pincode typed into the cart's delivery check never blocks a good address.
+    const addresses = await this.resolveAddresses(input, owner);
+
+    // BC-31 (A-026): a guest order must be reachable, so a guest names an email or a mobile number.
+    if (!owner.customerId && !input.contact?.email && !input.contact?.phone) {
+      throw new AppError(
+        422,
+        'CONTACT_REQUIRED',
+        'Give an email address or a mobile number so we can reach you about this order',
+        { field: 'contact.email' },
+      );
+    }
+
+    // The shipping pincode decides both the delivery promise and whether COD is on the table.
+    const serviceability = await this.assertServiceable(addresses.shipping.pincode);
+
+    if (cart.pincode !== addresses.shipping.pincode) {
+      await cartService.setPincode(cart, addresses.shipping.pincode);
+      cart = await cartService.reload(cart.id);
+    }
+
     const contact = buyerContactOf(owner, input.contact);
     const validation = await cartValidationService.validate(cart, {
       autoFix: false,
@@ -187,31 +209,6 @@ export const checkoutService = {
         'Some items need attention before you can check out',
         { issues: validation.issues },
       );
-    }
-
-    const addresses = await this.resolveAddresses(input, owner);
-
-    // BC-31 (A-026): a guest order must be reachable, so a guest names an email or a mobile number.
-    if (!owner.customerId && !input.contact?.email && !input.contact?.phone) {
-      throw new AppError(
-        422,
-        'CONTACT_REQUIRED',
-        'Give an email address or a mobile number so we can reach you about this order',
-        { field: 'contact.email' },
-      );
-    }
-
-    // The shipping pincode decides both the delivery promise and whether COD is on the table.
-    const serviceability = await shippingService.serviceability(addresses.shipping.pincode);
-    if (!serviceability.isServiceable) {
-      throw new AppError(422, 'NOT_SERVICEABLE', 'We do not deliver to that pincode yet', {
-        pincode: addresses.shipping.pincode,
-      });
-    }
-
-    if (cart.pincode !== addresses.shipping.pincode) {
-      await cartService.setPincode(cart, addresses.shipping.pincode);
-      cart = await cartService.reload(cart.id);
     }
 
     const breakdown = await this.quote(cart, owner.customerId, contact);
@@ -295,6 +292,11 @@ export const checkoutService = {
             current,
           )
         : null;
+
+    // BC-33: a new delivery address is refused here, as init refuses it, not first at place.
+    if (resolved && resolved.shipping.pincode !== current.shipping?.pincode) {
+      await this.assertServiceable(resolved.shipping.pincode);
+    }
 
     const data: Prisma.CheckoutSessionUpdateInput = {
       ...(input.contact?.email !== undefined ? { contactEmail: input.contact.email } : {}),
@@ -1012,6 +1014,17 @@ export const checkoutService = {
     }
 
     return { shipping, billing, shippingAddressId, billingAddressId };
+  },
+
+  /** The delivery promise for a pincode; 422 NOT_SERVICEABLE when the shop does not deliver there. */
+  async assertServiceable(pincode: string) {
+    const serviceability = await shippingService.serviceability(pincode);
+    if (!serviceability.isServiceable) {
+      throw new AppError(422, 'NOT_SERVICEABLE', 'We do not deliver to that pincode yet', {
+        pincode,
+      });
+    }
+    return serviceability;
   },
 
   async assertProviderAllowed(

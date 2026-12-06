@@ -183,6 +183,9 @@ registry.registerPath({
   path: `${API_PREFIX}/checkout/{sessionId}`,
   tags: ['Checkout'],
   summary: 'Change the address, contact or payment method and re-quote',
+  description:
+    'A new delivery address the shop does not deliver to is refused here, as init refuses it: ' +
+    '422 NOT_SERVICEABLE with `details.pincode`, and nothing changes (BC-33).',
   request: {
     params: checkoutSessionParamSchema,
     body: { content: { 'application/json': { schema: checkoutPatchSchema } } },
@@ -190,6 +193,7 @@ registry.registerPath({
   responses: {
     200: jsonContent(successBodySchema(checkoutSessionSchema), 'Checkout session'),
     ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'NOT_SERVICEABLE (`details.pincode`) or VALIDATION_ERROR'),
   },
 });
 

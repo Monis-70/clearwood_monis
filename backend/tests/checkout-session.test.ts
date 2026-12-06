@@ -182,6 +182,10 @@ class Shopper {
     return this.send(request(app).patch(`${API}${url}`), body);
   }
 
+  put(url: string, body?: unknown) {
+    return this.send(request(app).put(`${API}${url}`), body);
+  }
+
   delete(url: string) {
     return this.send(request(app).delete(`${API}${url}`));
   }
@@ -821,6 +825,67 @@ describe('opening a checkout', () => {
     expect(await prisma.checkoutSession.count({ where: { cartId: added.body.data.id } })).toBe(0);
     const cart = await prisma.cart.findUniqueOrThrow({ where: { id: added.body.data.id } });
     expect(cart.pincode).toBeNull();
+  });
+
+  /** Marks UNSERVED as not delivered to, through the admin API (which expires the shipping cache). */
+  async function markUnserved(): Promise<void> {
+    if (await prisma.shippingPincode.findFirst({ where: { pincode: UNSERVED.pincode } })) return;
+    const zone = await prisma.shippingZone.findFirstOrThrow({ where: { code: 'REST_OF_INDIA' } });
+    const marked = await as(superAdmin).post('/admin/pricing/shipping-pincodes').send({
+      zoneId: zone.id,
+      pincode: UNSERVED.pincode,
+      city: UNSERVED.city,
+      state: UNSERVED.state,
+      stateCode: UNSERVED.stateCode,
+      isServiceable: false,
+    });
+    expect(marked.status, JSON.stringify(marked.body)).toBe(201);
+  }
+
+  it('opens a checkout to a delivered address although the cart remembers one it is not (BC-33)', async () => {
+    await markUnserved();
+    const shopper = new Shopper();
+    const added = await shopper.post('/cart/items', {
+      ...(await lineOf('taal-bar-stool')),
+      qty: 1,
+    });
+    expect((await shopper.put('/cart/pincode', { pincode: UNSERVED.pincode })).status).toBe(200);
+    const blocked = await shopper.get('/cart');
+    expect(
+      (blocked.body.data.issues as { severity: string }[]).some(
+        (issue) => issue.severity === 'BLOCKING',
+      ),
+    ).toBe(true);
+
+    const init = await shopper.post('/checkout/init', {
+      contact: newContact(),
+      shippingAddress: MUMBAI,
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    expect(init.body.data.isCheckoutReady).toBe(true);
+    const cart = await prisma.cart.findUniqueOrThrow({ where: { id: added.body.data.id } });
+    expect(cart.pincode).toBe(MUMBAI.pincode);
+  });
+
+  it('refuses to move a checkout to an address the shop does not deliver to (BC-33)', async () => {
+    await markUnserved();
+    const { shopper, session } = await readySession('paas-sofa-side-table');
+
+    const patched = await shopper.patch(`/checkout/${session.id}`, {
+      shippingAddress: UNSERVED,
+      sameAsShipping: true,
+    });
+    expect(patched.status).toBe(422);
+    expect(patched.body.error).toMatchObject({
+      code: 'NOT_SERVICEABLE',
+      details: { pincode: UNSERVED.pincode },
+    });
+
+    const read = await shopper.get(`/checkout/${session.id}`);
+    expect(read.body.data.shippingAddress).toMatchObject({ pincode: MUMBAI.pincode });
+    const cart = await prisma.cart.findUniqueOrThrow({ where: { id: session.cartId } });
+    expect(cart.pincode).toBe(MUMBAI.pincode);
   });
 });
 

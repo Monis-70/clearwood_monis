@@ -3537,3 +3537,21 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `checkout-session.test.ts` - no contact and an empty contact are 422 and open nothing;
   a landline is `VALIDATION_ERROR`; an email alone or a mobile alone opens the checkout (fails on
   `7cc19f1`: 201). Every test file that opens a checkout passes unchanged (265 tests).
+
+### BC-33 - the delivery address decides, at init and at PATCH
+
+- **WHY**: `PATCH /checkout/{id}` accepted a delivery address the shop does not serve (the refusal
+  came only at place), so the storefront re-ran init from the details for every change; and init
+  validated the cart against the cart's own older pincode before it looked at the address, so a
+  pincode typed into the cart's delivery check blocked checkout to a good address (D58).
+- **ENDPOINTS**: `PATCH /checkout/{sessionId}`, `POST /checkout/init`.
+- **RESPONSE CHANGE**: PATCH with a new shipping pincode the shop does not deliver to is 422
+  `NOT_SERVICEABLE` (`details.pincode`) before anything is written. Init resolves the addresses
+  first, refuses an unserviceable one, sets the cart's pincode to the shipping pincode and only
+  then validates the cart; the one check lives in `checkoutService.assertServiceable`. The init
+  statement count is unchanged (the same steps in a new order; `query-budgets.test.ts`).
+- **BACKWARD COMPATIBILITY**: PATCH refuses what place refused anyway; init accepts carts it
+  wrongly refused.
+- **TESTS**: `checkout-session.test.ts` - a cart holding an undelivered pincode opens a ready
+  checkout to Mumbai and the cart's pincode follows; PATCH to the undelivered pincode is 422 and
+  the session and cart keep Mumbai. Both fail on `0f61136`.

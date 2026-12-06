@@ -87,6 +87,27 @@ Content-Type: application/json
 
 { "customerNote": "Please call before delivery" }
 
+### 5c. BC-33 — moving the checkout to an address the shop does not deliver to is refused at once:
+### 422 NOT_SERVICEABLE with `details.pincode`, and the session keeps its address. (Mark 682999 as
+### not delivered to first: POST {{api}}/admin/pricing/shipping-pincodes with isServiceable false.)
+### Init, for its part, validates the cart against the address's pincode, not the one the cart's
+### delivery check last remembered.
+PATCH {{api}}/checkout/{{sessionId}}
+Content-Type: application/json
+
+{
+  "shippingAddress": {
+    "fullName": "Guest Shopper",
+    "phone": "919810000099",
+    "line1": "1 Backwater Lane",
+    "city": "Kochi",
+    "state": "Kerala",
+    "stateCode": "KL",
+    "pincode": "682999"
+  },
+  "sameAsShipping": true
+}
+
 ### 6. L1 — a body carrying an amount is REFUSED (422), not quietly ignored.
 POST {{api}}/checkout/{{sessionId}}/place
 Content-Type: application/json
