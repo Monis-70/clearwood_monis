@@ -185,14 +185,28 @@ export const orderStateMachine = {
         client,
       );
 
+    // The status, the work that must commit with it and its history row: one transaction, so a
+    // crash can never leave a status without the row that says how it got there.
     const { within } = context;
-    const won = within
-      ? await prisma.$transaction(async (tx) => {
-          if (!(await write(tx))) return false;
-          await within(tx);
-          return true;
-        })
-      : await write(prisma);
+    const won = await prisma.$transaction(async (tx) => {
+      if (!(await write(tx))) return false;
+      if (within) await within(tx);
+      await orderRepository.recordHistory(
+        {
+          orderId: order.id,
+          fromStatus: from,
+          toStatus: to,
+          note: context.note ?? null,
+          actorType: context.actorType ?? 'SYSTEM',
+          actorId: context.actorId ?? null,
+          actorName: context.actorName ?? null,
+          isCustomerVisible: context.isCustomerVisible ?? true,
+          metaJson: context.meta ? JSON.stringify(context.meta) : null,
+        },
+        tx,
+      );
+      return true;
+    });
 
     if (!won) {
       const current = await orderRepository.findById(order.id);
@@ -207,31 +221,61 @@ export const orderStateMachine = {
       );
     }
 
-    await orderRepository.recordHistory({
-      orderId: order.id,
-      fromStatus: from,
-      toStatus: to,
-      note: context.note ?? null,
-      actorType: context.actorType ?? 'SYSTEM',
-      actorId: context.actorId ?? null,
-      actorName: context.actorName ?? null,
-      isCustomerVisible: context.isCustomerVisible ?? true,
-      metaJson: context.meta ? JSON.stringify(context.meta) : null,
-    });
-
     logger.info({ orderId: order.id, from, to }, 'order status changed');
 
-    if (to === 'CONFIRMED') {
-      for (const item of order.items) {
-        // Prompt 7 left ProductStat.purchaseCount at zero on purpose; this is where it starts moving.
-        catalogEvents.emit('order.confirmed', {
-          productId: item.productId,
-          variantId: item.variantId,
-          qty: item.qty,
-        });
-      }
-    }
+    if (to === 'CONFIRMED') orderStateMachine.emitConfirmed(order);
 
     return (await orderRepository.findById(order.id))!;
+  },
+
+  /**
+   * A-029 - the confirmation's own move, inside the caller's transaction (the one holding the
+   * payment's compare-and-set): PENDING_PAYMENT -> CONFIRMED only while the order still waits for
+   * its money (payment PENDING, A-016), with the capture's columns and the history row. False when
+   * the order no longer waits. The caller calls `emitConfirmed` once its transaction committed.
+   */
+  async confirmCaptureIn(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    data: Prisma.OrderUpdateManyMutationInput & { paymentStatus: 'CAPTURED' },
+    note: string,
+  ): Promise<boolean> {
+    const moved = await orderRepository.transitionStatus(
+      orderId,
+      'PENDING_PAYMENT',
+      { ...data, status: 'CONFIRMED' },
+      { paymentStatus: 'PENDING' },
+      tx,
+    );
+    if (!moved) return false;
+
+    await orderRepository.recordHistory(
+      {
+        orderId,
+        fromStatus: 'PENDING_PAYMENT',
+        toStatus: 'CONFIRMED',
+        note,
+        actorType: 'SYSTEM',
+        actorId: null,
+        actorName: null,
+        isCustomerVisible: true,
+        metaJson: null,
+      },
+      tx,
+    );
+    return true;
+  },
+
+  /** What a confirmation tells the catalog, once it has committed. */
+  emitConfirmed(order: Pick<OrderWithDetail, 'id' | 'items'>): void {
+    logger.info({ orderId: order.id, to: 'CONFIRMED' }, 'order confirmed');
+    for (const item of order.items) {
+      // Prompt 7 left ProductStat.purchaseCount at zero on purpose; this is where it starts moving.
+      catalogEvents.emit('order.confirmed', {
+        productId: item.productId,
+        variantId: item.variantId,
+        qty: item.qty,
+      });
+    }
   },
 };

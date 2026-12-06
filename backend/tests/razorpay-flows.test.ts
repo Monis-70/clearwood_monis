@@ -5,7 +5,7 @@ import { createApp } from '../src/app';
 
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
-import { webhookProcessingJob } from '../src/jobs/definitions';
+import { orderFollowUpJob, webhookProcessingJob } from '../src/jobs/definitions';
 import { runJob } from '../src/jobs/jobRunner';
 import { orderRepository } from '../src/repositories/order.repository';
 import { refundRepository, webhookEventRepository } from '../src/repositories/payment.repository';
@@ -155,6 +155,15 @@ function orderStatus(orderId: string) {
     where: { id: orderId },
     select: { status: true, paymentStatus: true },
   });
+}
+
+/** A placed order paid at the fake; its capture webhook, held back from delivery. */
+async function capturedAtRazorpay() {
+  const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+  fake.outbox.splice(0);
+  const paid = fake.pay(placed.providerOrderId, 'captured');
+  const captured = fake.outbox.splice(0).find((hook) => hook.event === 'payment.captured')!;
+  return { placed, paid, captured };
 }
 
 describe('two captures in the same second are two events (A-012)', () => {
@@ -936,15 +945,6 @@ describe('a webhook is stored and answered at once, then processed by the worker
     return prisma.webhookEvent.findUniqueOrThrow({ where: { id } });
   }
 
-  /** A placed order paid at the fake; its capture webhook, held back from delivery. */
-  async function capturedAtRazorpay() {
-    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
-    fake.outbox.splice(0);
-    const paid = fake.pay(placed.providerOrderId, 'captured');
-    const captured = fake.outbox.splice(0).find((hook) => hook.event === 'payment.captured')!;
-    return { placed, paid, captured };
-  }
-
   /** The event stored as a processor left it, without any delivery of ours. */
   function storedAs(hook: FakeWebhook, data: Record<string, unknown>) {
     return prisma.webhookEvent.create({
@@ -1228,6 +1228,165 @@ describe('a webhook is stored and answered at once, then processed by the worker
     });
     const processed = await eventOf(answer);
     expect(processed).toMatchObject({ status: 'PROCESSED', relatedEntityType: 'Order' });
+  });
+});
+
+describe('a confirmation is one transaction, and what follows it runs in the worker (A-029)', () => {
+  function legsOf(orderId: string) {
+    return prisma.paymentTransfer.findMany({ where: { payment: { orderId } } });
+  }
+
+  function confirmationEmails(orderId: string) {
+    return prisma.notificationLog.count({ where: { orderId, event: 'ORDER_CONFIRMED' } });
+  }
+
+  function confirmations(orderId: string) {
+    return prisma.orderStatusHistory.count({ where: { orderId, toStatus: 'CONFIRMED' } });
+  }
+
+  it('leaves nothing half-done when a confirmation fails part-way, and its replay confirms the order once', async () => {
+    const { placed, paid, captured } = await capturedAtRazorpay();
+
+    // The confirmation fails after the payment's compare-and-set, before it finishes.
+    const history = vi
+      .spyOn(orderRepository, 'recordHistory')
+      .mockRejectedValueOnce(new Error('Lock wait timeout exceeded; try restarting transaction'));
+    try {
+      await deliver(captured);
+    } finally {
+      history.mockRestore();
+    }
+
+    const event = await prisma.webhookEvent.findFirstOrThrow({
+      where: { providerEventId: captured.eventId },
+    });
+    expect(event.status).toBe('FAILED');
+    // All or nothing: the payment is not CAPTURED on our side either, so nothing is stuck.
+    const attempt = await prisma.payment.findFirstOrThrow({
+      where: { providerPaymentId: paid.providerPaymentId },
+    });
+    expect(attempt.status).not.toBe('CAPTURED');
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'PENDING_PAYMENT',
+      paymentStatus: 'PENDING',
+    });
+
+    expect(await webhookService.replay(event.id)).toMatchObject({ status: 'PROCESSED' });
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(await confirmations(placed.orderId)).toBe(1);
+    // The worker confirmed it, so what follows ran at once: the transfers and one email.
+    expect((await legsOf(placed.orderId)).length).toBeGreaterThan(0);
+    expect(await confirmationEmails(placed.orderId)).toBe(1);
+    expect(
+      await prisma.order.findUniqueOrThrow({
+        where: { id: placed.orderId },
+        select: { followUpAt: true, confirmedPaymentId: true },
+      }),
+    ).toEqual({ followUpAt: null, confirmedPaymentId: attempt.id });
+  });
+
+  it('confirms an order a crash left waiting with its payment captured, when the capture comes again', async () => {
+    const { placed, paid, captured } = await capturedAtRazorpay();
+    // What a confirmation that died between its writes left before A-029: the payment CAPTURED,
+    // the order still waiting for it.
+    const anchor = await prisma.payment.findFirstOrThrow({ where: { orderId: placed.orderId } });
+    await prisma.payment.update({
+      where: { id: anchor.id },
+      data: {
+        status: 'CAPTURED',
+        providerPaymentId: paid.providerPaymentId,
+        capturedPaise: placed.amountPaise,
+        capturedAt: new Date(),
+      },
+    });
+
+    await deliver(captured);
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(
+      await prisma.order.findUniqueOrThrow({
+        where: { id: placed.orderId },
+        select: { paidPaise: true, confirmedPaymentId: true },
+      }),
+    ).toEqual({ paidPaise: placed.amountPaise, confirmedPaymentId: anchor.id });
+    expect(await confirmations(placed.orderId)).toBe(1);
+    expect(await prisma.refund.count({ where: { orderId: placed.orderId } })).toBe(0);
+
+    // A repeat now changes nothing.
+    const repeat = fake.webhook('payment.captured', {
+      payment: fake.payment(paid.providerPaymentId),
+    });
+    await deliver(repeat);
+    expect(await confirmations(placed.orderId)).toBe(1);
+    expect(await prisma.refund.count({ where: { orderId: placed.orderId } })).toBe(0);
+  });
+
+  it('answers verify without the transfers or the email, which the worker then runs once, and again after a failure', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const completed = payAtRazorpay(placed.providerOrderId);
+    fake.outbox.splice(0);
+    const posts = fake.calls('POST', /\/v1\/payments\/[^/]+\/transfers$/).length;
+
+    const verified = await placed.shopper.post('/checkout/verify', completed);
+    expect(verified.status, JSON.stringify(verified.body)).toBe(200);
+    expect(verified.body.data).toMatchObject({ status: 'CONFIRMED', paymentStatus: 'CAPTURED' });
+
+    // Verify called Razorpay for nothing more and sent no mail; the holds became the sale.
+    expect(fake.calls('POST', /\/v1\/payments\/[^/]+\/transfers$/)).toHaveLength(posts);
+    expect(await legsOf(placed.orderId)).toEqual([]);
+    expect(await confirmationEmails(placed.orderId)).toBe(0);
+    expect(
+      (await prisma.stockReservation.findMany({ where: { orderId: placed.orderId } })).map(
+        (hold) => hold.status,
+      ),
+    ).toEqual(['CONSUMED']);
+    const due = await prisma.order.findUniqueOrThrow({ where: { id: placed.orderId } });
+    expect(due.followUpAt).not.toBeNull();
+    expect(due.confirmedPaymentId).toEqual(expect.any(String));
+
+    // The worker's first run fails part-way: the steps wait for their next attempt, with why.
+    const transfers = vi
+      .spyOn(splitService, 'createTransfers')
+      .mockRejectedValueOnce(new Error('Deadlock found when trying to get lock'));
+    try {
+      await runJob(orderFollowUpJob, { force: true });
+    } finally {
+      transfers.mockRestore();
+    }
+    const waiting = await prisma.order.findUniqueOrThrow({ where: { id: placed.orderId } });
+    expect(waiting).toMatchObject({
+      followUpAttempts: 1,
+      followUpError: 'Deadlock found when trying to get lock',
+    });
+    expect(waiting.followUpAt!.getTime()).toBeGreaterThan(Date.now() + 50_000);
+    expect(await confirmationEmails(placed.orderId)).toBe(0);
+
+    // Due again: every step runs; a further run repeats none of them.
+    await prisma.order.update({
+      where: { id: placed.orderId },
+      data: { followUpAt: new Date(Date.now() - 1_000) },
+    });
+    await runJob(orderFollowUpJob, { force: true });
+    await runJob(orderFollowUpJob, { force: true });
+
+    expect(
+      await prisma.order.findUniqueOrThrow({
+        where: { id: placed.orderId },
+        select: { followUpAt: true, followUpError: true },
+      }),
+    ).toEqual({ followUpAt: null, followUpError: null });
+    const legs = await legsOf(placed.orderId);
+    expect(legs.length).toBeGreaterThan(0);
+    expect(fake.calls('POST', /\/v1\/payments\/[^/]+\/transfers$/)).toHaveLength(posts + 1);
+    expect(await confirmationEmails(placed.orderId)).toBe(1);
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(placed.orderId));
   });
 });
 

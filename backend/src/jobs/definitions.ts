@@ -2,6 +2,7 @@ import type { ReconciliationReportDto } from '@shared/types/order';
 
 import { env } from '../config/env';
 import { checkoutService } from '../modules/orders/checkout.service';
+import { orderFollowUpService, type FollowUpRun } from '../modules/orders/orderFollowUp.service';
 import { reconciliationService } from '../modules/orders/reconciliation.service';
 import { webhookService, type WebhookRun } from '../modules/orders/webhook.service';
 import { refundService } from '../modules/payments/refund/refund.service';
@@ -100,6 +101,24 @@ export const webhookProcessingJob: JobDefinition<Omit<WebhookRun, 'results'>> = 
   },
 };
 
+/**
+ * A-029 - what follows a confirmation (holds, Route transfers, the confirmation email), for every
+ * order whose steps are due: confirmed by verify since the last run, or whose steps failed or
+ * whose runner died. Each order on its own lease; each step safe to run again.
+ */
+export const orderFollowUpJob: JobDefinition<FollowUpRun> = {
+  code: JOB_CODES.orderFollowUp,
+  description:
+    'Runs what follows a confirmation: holds become the sale, Route transfers, the confirmation email.',
+  intervalSeconds: 15,
+  jitterSeconds: 5,
+  leaseSeconds: 300,
+  timeoutSeconds: 240,
+  batchSize: 50,
+  run: (context) =>
+    orderFollowUpService.runDue({ limit: context.batchSize, keepAlive: context.keepAlive }),
+};
+
 /** The listing index and the clock-driven catalog facts (PROJECT_CONTEXT §45, §47). */
 export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
   code: JOB_CODES.listingReconcile,
@@ -118,6 +137,7 @@ export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
     webhookProcessingJob as JobDefinition<unknown, never>,
+    orderFollowUpJob as JobDefinition<unknown, never>,
     paymentReconciliationJob as JobDefinition<unknown, never>,
     refundVerificationJob as JobDefinition<unknown, never>,
     checkoutSessionExpiryJob as JobDefinition<unknown, never>,

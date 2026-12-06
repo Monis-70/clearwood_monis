@@ -9,6 +9,7 @@ import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
+import { processFollowUps } from './helpers/followUps';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -117,6 +118,8 @@ async function placeAndPay(qty = 2): Promise<PaidOrder> {
   const completed = mock.simulateCheckout(placed.body.data.providerOrderId);
   const verified = await shopper.post('/checkout/verify', completed);
   expect(verified.status).toBe(200);
+  // The worker's next run: the Route transfers follow the confirmation (A-029).
+  await processFollowUps();
 
   const order = await orderRepository.findByNumber(placed.body.data.orderNumber);
   expect(order?.paidPaise).toBeGreaterThan(0);

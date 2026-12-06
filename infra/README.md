@@ -312,6 +312,7 @@ line (`job run completed` / `job run failed`).
 | Job (row name)            | Does                                                                                                                                    | Every          | Lease | Timeout | Batch |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ----- | ------- | ----- |
 | `webhook-processing`      | processes stored Razorpay events: new ones, FAILED ones due a retry, and ones whose processor stopped, each on its own lease (A-033)    | 10 s + 0–5 s   | 300 s | 240 s   | 50    |
+| `order-follow-up`         | what follows a confirmation: holds become the sale, the Route transfers, the confirmation email; re-run after a failure (A-029)         | 15 s + 0–5 s   | 300 s | 240 s   | 50    |
 | `payment-reconciliation`  | asks Razorpay about unpaid orders past their hold before releasing anything (A-015); settles transfer legs and reversals; ledger report | 300 s + 0–30 s | 600 s | 480 s   | 100   |
 | `refund-verification`     | reads back refunds and reversals Razorpay never answered (H4, A-034)                                                                    | 120 s + 0–15 s | 300 s | 240 s   | 100   |
 | `checkout-session-expiry` | ends checkout sessions past their expiry (orders are never expired on the clock alone)                                                  | 300 s + 0–30 s | 120 s | 60 s    | 1000  |
@@ -322,12 +323,15 @@ now under the same lease: while the worker is running it, the click answers 409
 `RECONCILIATION_RUNNING`. Not scheduled yet: cart clean-up (A-051, Phase 5), tracking polls
 (Phase 4), purges (A-114, Phase 5).
 
-**Webhooks need the worker.** `POST /api/v1/webhooks/razorpay` only stores a signed event and
-answers; `webhook-processing` acts on it, so with the worker stopped events wait (stored, never
-lost) and online orders confirm through the shopper's verify call or reconciliation only. A
-confirmation only a webhook brings takes up to 15 s with the worker up (a minute with the cron
-alternative below). `GET /api/v1/admin/webhooks?status=FAILED` lists events that ran out of
-attempts; replay them once the cause is fixed.
+**Webhooks, confirmation emails and Route transfers need the worker.** `POST
+/api/v1/webhooks/razorpay` only stores a signed event and answers; `webhook-processing` acts on
+it, so with the worker stopped events wait (stored, never lost) and online orders confirm through
+the shopper's verify call or reconciliation only. What follows a confirmation - the Route
+transfers and the confirmation email - is `order-follow-up`'s (A-029): with the worker stopped,
+paid orders stay confirmed and wait for both. A confirmation only a webhook brings takes up to
+15 s with the worker up (a minute with the cron alternative below).
+`GET /api/v1/admin/webhooks?status=FAILED` lists events that ran out of attempts; replay them once
+the cause is fixed.
 
 ```bash
 pm2 logs clearwood-worker --lines 50     # one "job run completed" line per run
@@ -339,6 +343,7 @@ same lease, so an overlap with a slow run (or with a worker) is harmless:
 ```bash
 # crontab -e (as the deploy user)
 * * * * * cd /srv/clearwood/backend && npm run job -- webhook-processing >> /var/log/clearwood/jobs.log 2>&1
+* * * * * cd /srv/clearwood/backend && npm run job -- order-follow-up >> /var/log/clearwood/jobs.log 2>&1
 */5 * * * * cd /srv/clearwood/backend && npm run job -- payment-reconciliation >> /var/log/clearwood/jobs.log 2>&1
 */2 * * * * cd /srv/clearwood/backend && npm run job -- refund-verification >> /var/log/clearwood/jobs.log 2>&1
 */5 * * * * cd /srv/clearwood/backend && npm run job -- checkout-session-expiry >> /var/log/clearwood/jobs.log 2>&1

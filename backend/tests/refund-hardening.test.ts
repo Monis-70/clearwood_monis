@@ -14,6 +14,7 @@ import { orderRepository } from '../src/repositories/order.repository';
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 
 import { expectLedgerOk } from './helpers/ledger';
+import { processFollowUps } from './helpers/followUps';
 import { recordAmountOnlyRefunds } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
 
@@ -116,6 +117,8 @@ async function placeAndPay(qty = 5): Promise<PaidOrder> {
 
   const completed = mock.simulateCheckout(placed.body.data.providerOrderId);
   expect((await shopper.post('/checkout/verify', completed)).status).toBe(200);
+  // The worker's next run: the Route transfers follow the confirmation (A-029).
+  await processFollowUps();
 
   const order = await orderRepository.findByNumber(placed.body.data.orderNumber);
 

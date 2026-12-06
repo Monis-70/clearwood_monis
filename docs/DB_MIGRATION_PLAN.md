@@ -433,6 +433,26 @@ slice of the table.
   again and ignores events this one left RECEIVED: replay them from the admin (or deliver them
   again from the Razorpay Dashboard) before rolling back.
 
+## 4q. `20261206190000_order_follow_up` (production program Phase 3, AUDIT A-029)
+
+Additive, on `Order`: `confirmedPaymentId VARCHAR(64) NULL` (the payment whose capture confirmed
+the order, written in the confirmation's transaction; the one its Route transfers are made from),
+`followUpAt DATETIME(3) NULL` (the confirmation's follow-up steps - holds, transfers, the
+confirmation email - are due from then; while a runner holds them, the end of its lease; NULL when
+done), `followUpAttempts INT NOT NULL DEFAULT 0` and `followUpError VARCHAR(1000) NULL` (the last
+failure, for staff), and the index `Order_followUpAt_idx` (the `order-follow-up` job reads only the
+few orders whose steps are due).
+
+- Online safety: MySQL 8 adds the four columns in place (`ALGORITHM=INSTANT`) and builds the index
+  online (`LOCK=NONE`); existing orders read NULL, NULL, 0 and NULL: nothing is due. No backfill:
+  an order confirmed by the previous release keeps `confirmedPaymentId` NULL, which nothing needs
+  (its transfers were made inline then).
+- After deploying: `clearwood-worker` must run; it sends what follows each new confirmation within
+  one interval (15 s).
+- Rollback: stop the worker, run `npm run job -- order-follow-up` once more so no order is left
+  due (or list `followUpAt IS NOT NULL` and retry their transfers from the admin), then drop the
+  index and the four columns. The previous release confirms inline again.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

@@ -335,43 +335,61 @@ export const refundService = {
       clientReference?: string;
     },
   ) {
-    return prisma.$transaction(
-      async (tx) => {
-        await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
+    return prisma.$transaction((tx) => this.recordAmountRefundIn(tx, orderId, input), {
+      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+    });
+  },
 
-        if (input.clientReference) {
-          const existing = await tx.refund.findUnique({
-            where: { clientReference: input.clientReference },
-          });
-          if (existing) return existing;
-        }
+  /**
+   * `recordAmountRefund` inside the caller's transaction (A-029: a confirmation that finds its
+   * order closed records the capture and asks for its refund in the transaction that captured it,
+   * so a crash can never leave the money with no refund asked for). Takes the order lock itself.
+   */
+  async recordAmountRefundIn(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    input: {
+      paymentId: string;
+      amountPaise: number;
+      reason: string;
+      note: string | null;
+      requestedByType: Actor['actorType'];
+      requestedById?: string | null;
+      clientReference?: string;
+    },
+  ) {
+    await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
 
-        const order = await tx.order.findUniqueOrThrow({
-          where: { id: orderId },
-          select: { orderNumber: true },
-        });
-        const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
-        const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
+    if (input.clientReference) {
+      const existing = await tx.refund.findUnique({
+        where: { clientReference: input.clientReference },
+      });
+      if (existing) return existing;
+    }
 
-        return tx.refund.create({
-          data: {
-            orderId,
-            paymentId: input.paymentId,
-            refundNumber,
-            amountPaise: input.amountPaise,
-            status: 'REQUESTED',
-            reason: input.reason,
-            reasonNote: input.note,
-            isFullRefund: true,
-            requestedByType: input.requestedByType,
-            requestedById: input.requestedById ?? null,
-            restockRequested: false,
-            clientReference: input.clientReference ?? refundNumber,
-          },
-        });
+    const order = await tx.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: { orderNumber: true },
+    });
+    const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
+    const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
+
+    return tx.refund.create({
+      data: {
+        orderId,
+        paymentId: input.paymentId,
+        refundNumber,
+        amountPaise: input.amountPaise,
+        status: 'REQUESTED',
+        reason: input.reason,
+        reasonNote: input.note,
+        isFullRefund: true,
+        requestedByType: input.requestedByType,
+        requestedById: input.requestedById ?? null,
+        restockRequested: false,
+        clientReference: input.clientReference ?? refundNumber,
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-    );
+    });
   },
 
   async approve(refundId: string, actor: Actor) {

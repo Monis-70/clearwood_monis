@@ -73,22 +73,13 @@ export const orderRepository = {
     return count === 1;
   },
 
-  /**
-   * A-016 — a captured payment's claim on its order: only an order still waiting for its money
-   * (PENDING_PAYMENT, payment PENDING) may take it. Every path that closes an unpaid order moves it
-   * out of that state first, under the same predicate, before it releases anything.
-   */
-  async claimCapture(orderId: string, data: Prisma.OrderUpdateManyMutationInput): Promise<boolean> {
-    const { count } = await prisma.order.updateMany({
-      where: { id: orderId, status: 'PENDING_PAYMENT', paymentStatus: 'PENDING' },
-      data: { ...data, version: { increment: 1 } },
-    });
-    return count === 1;
-  },
-
   /** A-016 — money captured for an order that did not take it: recorded, so the ledger sees it. */
-  recordClosedCapture(orderId: string, capturedPaise: number) {
-    return prisma.order.update({
+  recordClosedCapture(
+    orderId: string,
+    capturedPaise: number,
+    tx: Prisma.TransactionClient = prisma,
+  ) {
+    return tx.order.update({
       where: { id: orderId },
       data: {
         paidPaise: { increment: capturedPaise },
@@ -96,6 +87,65 @@ export const orderRepository = {
         version: { increment: 1 },
       },
     });
+  },
+
+  /**
+   * Takes the order's row lock for the rest of the caller's transaction. Taken first by every
+   * money transaction on an order (a confirmation, a refund request), so they queue on one lock in
+   * one order and never deadlock on each other's rows.
+   */
+  async lockForUpdate(orderId: string, tx: Prisma.TransactionClient): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
+  },
+
+  /** The order's payment state as the caller's transaction sees it (under its lock). */
+  paymentStateIn(tx: Prisma.TransactionClient, orderId: string) {
+    return tx.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: { status: true, paymentStatus: true, orderNumber: true },
+    });
+  },
+
+  /** A-029 - the orders whose follow-up steps are due, the longest waiting first. */
+  followUpsDue(now: Date, limit: number) {
+    return prisma.order.findMany({
+      where: { followUpAt: { lte: now } },
+      orderBy: [{ followUpAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+      select: { id: true },
+    });
+  },
+
+  /**
+   * A-029 - takes an order's follow-up steps for one runner, in one predicated write: only while
+   * they are due, moving `followUpAt` to the end of the runner's lease. Returns the lease (the
+   * token `completeFollowUp` and `failFollowUp` are predicated on), or null when they are not due
+   * or another runner holds them.
+   */
+  async claimFollowUp(orderId: string, now: Date, leaseUntil: Date): Promise<Date | null> {
+    const { count } = await prisma.order.updateMany({
+      where: { id: orderId, followUpAt: { lte: now } },
+      data: { followUpAt: leaseUntil, followUpAttempts: { increment: 1 } },
+    });
+    return count === 1 ? leaseUntil : null;
+  },
+
+  /** A-029 - every step ran: nothing is due any more. False when the lease was lost meanwhile. */
+  async completeFollowUp(orderId: string, lease: Date): Promise<boolean> {
+    const { count } = await prisma.order.updateMany({
+      where: { id: orderId, followUpAt: lease },
+      data: { followUpAt: null, followUpError: null },
+    });
+    return count === 1;
+  },
+
+  /** A-029 - a step failed: due again at `nextAt`, with the reason for staff. */
+  async failFollowUp(orderId: string, lease: Date, nextAt: Date, error: string): Promise<boolean> {
+    const { count } = await prisma.order.updateMany({
+      where: { id: orderId, followUpAt: lease },
+      data: { followUpAt: nextAt, followUpError: error.slice(0, 1_000) },
+    });
+    return count === 1;
   },
 
   recordHistory(

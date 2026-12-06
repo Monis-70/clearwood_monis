@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import type { CheckoutUnavailableCode, OrderChannel, PaymentProvider } from '@shared/enums';
 import type { AddressCreateInput } from '@shared/schemas/cart';
 import type { CheckoutInitInput, CheckoutPatchInput, PlaceOrderInput } from '@shared/schemas/order';
@@ -69,6 +69,12 @@ type SessionRow = Awaited<ReturnType<typeof checkoutSessionRepository.findById>>
 
 /** Who confirmed a payment: the browser's verify, a webhook, or the reconciliation sweep. */
 export type ConfirmationSource = 'VERIFY' | 'WEBHOOK' | 'RECONCILIATION';
+
+/**
+ * What one confirmation did (A-029): CONFIRMED the order; asked for the payment back because the
+ * order did not take it (REFUND_REQUESTED, A-016); or nothing, because it was done already.
+ */
+export type ConfirmationOutcome = 'CONFIRMED' | 'REFUND_REQUESTED' | 'UNCHANGED';
 
 /** A placement claim older than this belonged to a request that died; another may take over. */
 const PLACEMENT_LEASE_MS = 120_000;
@@ -602,7 +608,7 @@ export const checkoutService = {
 
     const alreadyConfirmed = order.paymentStatus === 'CAPTURED';
 
-    const confirmed = await this.confirmPayment({
+    const { order: confirmed } = await this.confirmPayment({
       orderId: order.id,
       paymentId: paymentRow.id,
       providerPaymentId: input.providerPaymentId,
@@ -620,8 +626,21 @@ export const checkoutService = {
   },
 
   /**
-   * The one place an order becomes CONFIRMED. Called by the verify route AND by the webhook, and
-   * safe to call any number of times: the compare-and-set on the payment decides who does the work.
+   * The one place a payment confirms an order. Called by verify, by the webhook and by
+   * reconciliation, any number of times (L3).
+   *
+   * A-029 - ONE TRANSACTION holds the payment's compare-and-set and the order's: the order's row
+   * lock, then the payment into CAPTURED, then the order into CONFIRMED with its money and its
+   * history row - or, when the order no longer waits for this money (A-016), the capture recorded
+   * on it and its refund asked for. A crash leaves all of that or none of it. A payment an earlier
+   * call captured, which stopped before the order moved, still confirms the order; otherwise a
+   * repeat changes nothing.
+   *
+   * What follows - the holds becoming the sale, the Route transfers, the confirmation email - is
+   * made due in the same transaction (`followUpAt`) and run by the worker (`orderFollowUp.service`)
+   * as steps keyed on the order's state, each safe to run again. Here only the holds become the
+   * sale, so a shopper waiting on verify sees their order complete; the worker's own callers (the
+   * webhook, reconciliation) then run every step at once.
    */
   async confirmPayment(input: {
     orderId: string;
@@ -633,104 +652,117 @@ export const checkoutService = {
     capturedPaise?: number;
     feePaise?: number | null;
     source: ConfirmationSource;
-  }): Promise<OrderWithDetail> {
-    const order = await orderRepository.findById(input.orderId);
-    if (!order) throw AppError.notFound('Order not found', { orderId: input.orderId });
+  }): Promise<{ order: OrderWithDetail; outcome: ConfirmationOutcome }> {
+    const before = await orderRepository.findById(input.orderId);
+    if (!before) throw AppError.notFound('Order not found', { orderId: input.orderId });
 
-    const won = await paymentRepository.markCaptured(input.paymentId, {
-      providerPaymentId: input.providerPaymentId,
-      ...(input.signature ? { providerSignature: input.signature } : {}),
-      ...(input.method ? { method: input.method } : {}),
-      ...(input.methodDetail ? { methodDetail: input.methodDetail } : {}),
-      capturedPaise: input.capturedPaise ?? order.grandTotalPaise,
-      ...(input.feePaise !== undefined && input.feePaise !== null
-        ? { feePaise: input.feePaise }
-        : {}),
-    });
+    const capturedPaise = input.capturedPaise ?? before.grandTotalPaise;
+    const via = input.source.toLowerCase();
 
-    if (!won) {
-      // Somebody already captured this payment — the other side of the L3 race. Not an error.
+    const outcome = await prisma.$transaction(
+      async (tx): Promise<ConfirmationOutcome> => {
+        await orderRepository.lockForUpdate(before.id, tx);
+
+        const won = await paymentRepository.markCaptured(
+          input.paymentId,
+          {
+            providerPaymentId: input.providerPaymentId,
+            ...(input.signature ? { providerSignature: input.signature } : {}),
+            ...(input.method ? { method: input.method } : {}),
+            ...(input.methodDetail ? { methodDetail: input.methodDetail } : {}),
+            capturedPaise,
+            ...(input.feePaise !== undefined && input.feePaise !== null
+              ? { feePaise: input.feePaise }
+              : {}),
+          },
+          tx,
+        );
+        // Lost: an earlier call captured it. Carried on only if that call stopped before the
+        // order took the money - the next write matches nothing otherwise.
+        if (!won && (await paymentRepository.statusOf(input.paymentId, tx)) !== 'CAPTURED') {
+          return 'UNCHANGED';
+        }
+
+        const confirmed = await orderStateMachine.confirmCaptureIn(
+          tx,
+          before.id,
+          {
+            paymentStatus: 'CAPTURED',
+            paidPaise: capturedPaise,
+            duePaise: Math.max(before.grandTotalPaise - capturedPaise, 0),
+            confirmedAt: new Date(),
+            expiresAt: null,
+            paymentCheckAt: null,
+            confirmedPaymentId: input.paymentId,
+            followUpAt: new Date(),
+            followUpAttempts: 0,
+            followUpError: null,
+          },
+          `payment captured via ${via}`,
+        );
+        if (confirmed) return 'CONFIRMED';
+
+        // A-016 - the order closed first, or another payment paid it. Only the call that captured
+        // this payment records it on the order and asks for it back, so a repeat never adds it
+        // twice; the refund is keyed on the payment besides.
+        if (!won) return 'UNCHANGED';
+        await this.recordClosedCaptureIn(tx, before.id, input.paymentId, capturedPaise, via);
+        return 'REFUND_REQUESTED';
+      },
+      // Reads under the lock see what the previous holder committed.
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+
+    const order = (await orderRepository.findById(before.id))!;
+
+    if (outcome === 'CONFIRMED') {
+      orderStateMachine.emitConfirmed(order);
+      // DB-only, and run again by the follow-up steps should it fail here.
+      await this.commitHolds(order);
+    } else if (outcome === 'REFUND_REQUESTED') {
+      logger.error(
+        { orderId: order.id, paymentId: input.paymentId, status: order.status },
+        'payment captured for an order that did not take it; refund requested',
+      );
+    } else {
       logger.debug(
         { orderId: order.id, source: input.source },
         'payment was already captured; confirmation is a no-op',
       );
-      return (await orderRepository.findById(order.id))!;
     }
 
-    const capturedPaise = input.capturedPaise ?? order.grandTotalPaise;
-
-    // A-016 — the ORDER decides, under the predicate every path that closes an unpaid order uses:
-    // only an order still waiting for this money is confirmed. One a cancel, expiry, abandon or
-    // failure closed first has given its holds back; reviving it would sell stock and a coupon slot
-    // it no longer holds, and one already paid would be paid twice.
-    const claimed = await orderRepository.claimCapture(order.id, {
-      paymentStatus: 'CAPTURED',
-      paidPaise: capturedPaise,
-      duePaise: Math.max(order.grandTotalPaise - capturedPaise, 0),
-      confirmedAt: new Date(),
-      expiresAt: null,
-    });
-
-    if (!claimed) {
-      return this.refundClosedCapture(order.id, input.paymentId, capturedPaise, input.source);
-    }
-
-    const reloaded = (await orderRepository.findById(order.id))!;
-
-    await this.commitHolds(reloaded);
-
-    const confirmed = await orderStateMachine.transition(reloaded, 'CONFIRMED', {
-      note: `payment captured via ${input.source.toLowerCase()}`,
-      actorType: 'SYSTEM',
-    });
-
-    // Transfers come last: a payout failure must never unwind a successful capture (L4).
-    await splitService
-      .createTransfers(order.id, input.paymentId, input.providerPaymentId)
-      .catch((error: unknown) =>
-        logger.error({ err: error, orderId: order.id }, 'split transfers failed after capture'),
-      );
-
-    await notificationService.dispatch('ORDER_CONFIRMED', { orderId: confirmed.id });
-
-    return confirmed;
+    return { order, outcome };
   },
 
   /**
    * A-016 — money captured for an order that did not take it (closed first, or paid already by
-   * another attempt). It is recorded on the order, so `paid_equals_captured` and
-   * `closed_order_holds_no_money` see it, and a full refund is requested at once; the order keeps
-   * its status and the refund waits on `/admin/payments/attention` until it is executed.
+   * another attempt), inside the capture's transaction. It is recorded on the order, so
+   * `paid_equals_captured` and `closed_order_holds_no_money` see it, and a full refund is
+   * requested at once; the order keeps its status and the refund waits on
+   * `/admin/payments/attention` until it is executed.
    */
-  async refundClosedCapture(
+  async recordClosedCaptureIn(
+    tx: Prisma.TransactionClient,
     orderId: string,
     paymentId: string,
     capturedPaise: number,
-    source: ConfirmationSource,
-  ): Promise<OrderWithDetail> {
-    const before = (await orderRepository.findById(orderId))!;
-    const alreadyPaid = before.paymentStatus === 'CAPTURED';
+    via: string,
+  ): Promise<void> {
+    const order = await orderRepository.paymentStateIn(tx, orderId);
+    const alreadyPaid = order.paymentStatus === 'CAPTURED';
 
-    await orderRepository.recordClosedCapture(orderId, capturedPaise);
-    const refund = await refundService.recordAmountRefund(orderId, {
+    await orderRepository.recordClosedCapture(orderId, capturedPaise, tx);
+    await refundService.recordAmountRefundIn(tx, orderId, {
       paymentId,
       amountPaise: capturedPaise,
       reason: alreadyPaid ? 'DUPLICATE_PAYMENT' : 'ORDER_CANCELLED',
       note: alreadyPaid
-        ? `A second payment captured via ${source.toLowerCase()} for an order already paid`
-        : `Captured via ${source.toLowerCase()} after the order was ${before.status}`,
+        ? `A second payment captured via ${via} for an order already paid`
+        : `Captured via ${via} after the order was ${order.status}`,
       requestedByType: 'SYSTEM',
-      clientReference: `${before.orderNumber}/${paymentId}/REFUND`,
+      clientReference: `${order.orderNumber}/${paymentId}/REFUND`,
     });
-
-    logger.error(
-      { orderId, paymentId, status: before.status, refundNumber: refund.refundNumber },
-      'payment captured for an order that did not take it; refund requested',
-    );
-
-    return (await orderRepository.findById(orderId))!;
   },
-
   /* -------------------------------------------------------------- COD */
 
   async confirmCod(order: OrderWithDetail, owner: CheckoutOwner): Promise<PlaceOrderResultDto> {
@@ -864,7 +896,7 @@ export const checkoutService = {
   /**
    * A-016 — closes an unpaid order. The status moves FIRST, and only while the payment is still
    * PENDING; only the caller that moved it releases the holds. A capture that claimed the order
-   * first keeps them, and money that arrives after the close is refunded (`refundClosedCapture`),
+   * first keeps them, and money that arrives after the close is refunded (`recordClosedCaptureIn`),
    * never used to revive an order without its holds. `null` when it was no longer this caller's.
    */
   async closeUnpaid(

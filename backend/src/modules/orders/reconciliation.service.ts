@@ -25,7 +25,8 @@ import { paymentAdminService } from '../payments/paymentAdmin.service';
 import { refundStatusFromProvider } from '../payments/paymentStates';
 import { splitService } from '../payments/split/split.service';
 
-import { checkoutService } from './checkout.service';
+import { checkoutService, type ConfirmationOutcome } from './checkout.service';
+import { runFollowUpNow } from './orderFollowUp.service';
 import { COMMITTED_STATUSES, isTerminal } from './orderStateMachine';
 
 /**
@@ -42,7 +43,8 @@ import { COMMITTED_STATUSES, isTerminal } from './orderStateMachine';
  * MANUAL mode, keep it while a payment may still be captured, and release it only when none can.
  * Expiring a paid order because our webhook was slow would be the worst possible outcome.
  *
- * Runs on demand from `/admin/orders/reconcile` today; Prompt 17 schedules it.
+ * Runs every 5 minutes in the clearwood-worker (`payment-reconciliation`, A-028), and on demand
+ * from `/admin/orders/reconcile` under the same lease.
  */
 
 type OrderOutcome = 'CONFIRMED' | 'EXPIRED' | 'WAITING' | 'UNREACHABLE' | 'UNCHANGED';
@@ -213,11 +215,14 @@ export const reconciliationService = {
 
     switch (decision.action) {
       case 'CONFIRM': {
+        // A-029 - counted only when this run confirmed it; a second captured payment is refunded.
+        let confirmed = false;
         for (const payment of decision.captured) {
-          await this.confirmWith(order, providerOrderId, payment);
+          if ((await this.confirmWith(order, providerOrderId, payment)) === 'CONFIRMED') {
+            confirmed = true;
+          }
         }
-        const after = await orderRepository.findById(order.id);
-        return after?.status === 'CONFIRMED' ? 'CONFIRMED' : 'UNCHANGED';
+        return confirmed ? 'CONFIRMED' : 'UNCHANGED';
       }
       case 'CAPTURE':
         return this.captureAndConfirm(order, providerOrderId, decision.payment, context);
@@ -236,14 +241,17 @@ export const reconciliationService = {
     }
   },
 
-  /** Confirms with a captured Razorpay payment; confirmPayment refunds a second one (A-016). */
+  /**
+   * Confirms with a captured Razorpay payment; confirmPayment refunds a second one (A-016). This
+   * runs in the worker, so what follows a confirmation runs now (A-029).
+   */
   async confirmWith(
     order: OrderWithDetail,
     providerOrderId: string,
     payment: ProviderPayment,
-  ): Promise<void> {
+  ): Promise<ConfirmationOutcome> {
     const row = await paymentRepository.attemptFor(attemptOf(order.id, providerOrderId, payment));
-    await checkoutService.confirmPayment({
+    const { outcome } = await checkoutService.confirmPayment({
       orderId: order.id,
       paymentId: row.id,
       providerPaymentId: payment.providerPaymentId,
@@ -254,6 +262,8 @@ export const reconciliationService = {
       feePaise: payment.feePaise,
       source: 'RECONCILIATION',
     });
+    if (outcome === 'CONFIRMED') await runFollowUpNow(order.id);
+    return outcome;
   },
 
   /**
@@ -287,8 +297,9 @@ export const reconciliationService = {
       await this.recheckLater(order.id, null, context);
       return 'WAITING';
     }
-    await this.confirmWith(order, providerOrderId, captured);
-    return 'CONFIRMED';
+    return (await this.confirmWith(order, providerOrderId, captured)) === 'CONFIRMED'
+      ? 'CONFIRMED'
+      : 'UNCHANGED';
   },
 
   async expire(order: OrderWithDetail, note: string): Promise<OrderOutcome> {

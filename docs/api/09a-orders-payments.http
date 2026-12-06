@@ -197,7 +197,9 @@ Content-Type: application/json
 { "id": "evt_unsigned", "event": "payment.captured", "payload": {} }
 
 ### 15. The browser's optimistic path, for comparison. Idempotent: if the webhook already
-### confirmed the order this answers happily with `alreadyConfirmed: true`.
+### confirmed the order this answers happily with `alreadyConfirmed: true`. What follows the
+### confirmation - the Route transfers and the confirmation email - comes from the clearwood-worker
+### within ~15 s (A-029); without a worker, `npm run job -- order-follow-up` in backend/.
 POST {{api}}/checkout/verify
 Content-Type: application/json
 

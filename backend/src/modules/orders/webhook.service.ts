@@ -26,6 +26,7 @@ import { splitService } from '../payments/split/split.service';
 import { AppError } from '../../utils/AppError';
 
 import { checkoutService } from './checkout.service';
+import { runFollowUpNow } from './orderFollowUp.service';
 import { orderStateMachine } from './orderStateMachine';
 
 /**
@@ -601,19 +602,10 @@ export const webhookService = {
       return { handled: false, entityType: 'Order', entityId: attempt.orderId };
     }
 
-    // A replay of a capture this attempt already recorded changes nothing. Keyed on the ATTEMPT,
-    // not the order: a second payment captured for an order another one already paid must still
-    // reach confirmPayment, which refunds it (A-016).
-    if (attempt.status === 'CAPTURED') {
-      return {
-        handled: true,
-        entityType: 'Order',
-        entityId: order.id,
-        message: 'already captured — no change',
-      };
-    }
-
-    await checkoutService.confirmPayment({
+    // A-029 - always asked, even for an attempt already CAPTURED: a confirmation that stopped
+    // after capturing it and before the order moved is finished here; otherwise it changes nothing
+    // (and a second payment for an order another one paid is refunded, A-016).
+    const { outcome } = await checkoutService.confirmPayment({
       orderId: order.id,
       paymentId: attempt.id,
       providerPaymentId,
@@ -624,7 +616,18 @@ export const webhookService = {
       source: 'WEBHOOK',
     });
 
-    return { handled: true, entityType: 'Order', entityId: order.id };
+    // This runs in the worker, so what follows the confirmation runs now rather than next run.
+    if (outcome === 'CONFIRMED') await runFollowUpNow(order.id);
+
+    return {
+      handled: true,
+      entityType: 'Order',
+      entityId: order.id,
+      ...(outcome === 'UNCHANGED' ? { message: 'already captured — no change' } : {}),
+      ...(outcome === 'REFUND_REQUESTED'
+        ? { message: 'the order did not take this payment — its refund is requested' }
+        : {}),
+    };
   },
 
   async onPaymentAuthorized(entity: Record<string, unknown>) {

@@ -1206,14 +1206,28 @@ capture and every path that closes an unpaid order (cancel, abandon, `payment.fa
 sweep, reconciliation). Each of those moves the status FIRST, with `expect: { paymentStatus:
 'PENDING' }` on the compare-and-set, and only the caller that moved it releases the holds
 (`checkoutService.closeUnpaid`). A captured payment claims the order with the same predicate
-(`orderRepository.claimCapture`: `status = 'PENDING_PAYMENT' AND paymentStatus = 'PENDING'`). The
-loser of that race never gets the other's state: a capture that loses is money for a closed order
-(or a second payment for a paid one), so `refundClosedCapture` records it on the order and requests
-a full refund at once (reference `{orderNumber}/{paymentId}/REFUND`) instead of confirming an order
-whose stock and coupon slot went back. The ledger check `closed_order_holds_no_money` fails until it
-is executed, and the refund waits on the attention queue. The webhook's replay guard is keyed on the
-PAYMENT row, so a second payment still reaches this path; a refund of a duplicate payment leaves
-the order's status alone, and a fully refunded closed order's `paymentStatus` reads REFUNDED.
+(`orderStateMachine.confirmCaptureIn`: `status = 'PENDING_PAYMENT' AND paymentStatus = 'PENDING'`).
+The loser of that race never gets the other's state: a capture that loses is money for a closed
+order (or a second payment for a paid one), so `recordClosedCaptureIn` records it on the order and
+requests a full refund at once (reference `{orderNumber}/{paymentId}/REFUND`) instead of confirming
+an order whose stock and coupon slot went back. The ledger check `closed_order_holds_no_money` fails
+until it is executed, and the refund waits on the attention queue. A refund of a duplicate payment
+leaves the order's status alone, and a fully refunded closed order's `paymentStatus` reads REFUNDED.
+
+**A confirmation is one transaction; what follows it is the worker's (AUDIT A-029).**
+`checkoutService.confirmPayment` takes the order's row lock, then in the same transaction moves the
+payment into CAPTURED (its compare-and-set) and the order into CONFIRMED with `paidPaise`, the
+history row and `confirmedPaymentId` - or, when the order no longer waits (A-016), records the
+capture on it and asks for the refund. A crash leaves all of it or none. A repeat whose payment an
+earlier call captured still confirms an order that has not moved (the state a pre-A-029 crash left
+behind) and otherwise changes nothing, so the webhook asks it every time. What follows a
+confirmation - the holds becoming the sale, the Route transfers of `confirmedPaymentId`, the
+confirmation email once - is made due in the same transaction (`Order.followUpAt`) and run by the
+clearwood-worker (`orderFollowUp.service`, job `order-follow-up`): steps keyed on the order's state,
+each safe to run again, on a lease, retried after 1, 4, 16 … minutes with the reason in
+`followUpError`. Verify (a shopper is waiting) only turns the holds into the sale before it answers;
+the webhook and reconciliation, already in the worker, run every step at once. Every other status
+change writes its history row in the transaction of the status (`orderStateMachine.transition`).
 
 ### Redaction rules
 
@@ -2107,29 +2121,29 @@ guard proves it fires against a fixture written to temp and deleted.
 Every site that inspects the row count of a predicated write, and whether a zero there can ONLY
 mean the business rule refused:
 
-| Site                                                  | Predicate                                                                     | On zero rows                                                                        | Zero means only "refused"?                                             |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `coupon.redemption.service.reserve`                   | `usedCount < usageLimit` (field reference)                                    | COUPON_EXHAUSTED                                                                    | yes                                                                    |
-| `refundReservation.reserveOrder`                      | `paidPaise >= refundedPaise + refundReservedPaise + amount`                   | REFUND_EXCEEDS_PAID                                                                 | yes                                                                    |
-| `refundReservation.reserveTransfer`                   | `amountPaise >= reversedPaise + reversalReservedPaise + amount`               | REVERSAL_EXCEEDS_TRANSFER                                                           | yes                                                                    |
-| `refundReservation.confirm*` / `release*`             | `reserved >= amount`                                                          | returns false                                                                       | yes                                                                    |
-| `refundRepository.claimForExecution`                  | `executionLockedAt IS NULL`                                                   | REFUND_ALREADY_EXECUTING (a registered contention code)                             | yes - and it says so honestly                                          |
-| `inventory.service.adjust` / `reserve` / `release`    | none - an explicit `SELECT ... FOR UPDATE` instead                            | the floor throws INSUFFICIENT_STOCK under the lock                                  | yes                                                                    |
-| `repositories/versioned.updateVersioned`              | `version = <the caller's>`                                                    | STALE_RESOURCE                                                                      | yes - the caller ASSERTED the version, so a miss is a true answer      |
-| `stockReservationRepository.settle`                   | `status = 'RESERVED'`                                                         | returns false                                                                       | yes - idempotent by design                                             |
-| `documentSequenceRepository.next`                     | `lastNumber = <read>`                                                         | RETRIES; throws a plain Error only after 250                                        | n/a - never reported as a refusal                                      |
-| `orderSequenceRepository.next`                        | `lastNumber = <read>`                                                         | RETRIES; throws a plain Error only after 250                                        | n/a - never reported as a refusal                                      |
-| `refreshTokenRepository.claim`                        | `usedAt IS NULL AND revokedAt IS NULL`                                        | re-read: used means TOKEN_REUSE (family revoked), revoked means TOKEN_INVALID       | no - deliberately: strict rotation treats a concurrent use as a replay |
-| `returnRepository.claimCompletion` (A-017)            | `status = 'INSPECTED'`, or `'COMPLETING'` older than the lease                | RETURN_ALREADY_COMPLETING                                                           | yes - somebody else holds the completion                               |
-| `inventory.service.restockReturnItem` (A-017)         | `qtyRestocked < qtyReceived` (field reference), under `SELECT ... FOR UPDATE` | returns null: nothing left to restock                                               | yes                                                                    |
-| `orderRepository.claimCapture` (A-016)                | `status = 'PENDING_PAYMENT' AND paymentStatus = 'PENDING'`                    | the order was closed or paid first: refund the capture                              | yes - a close or another payment won                                   |
-| `orderStateMachine.transition` with `expect` (A-016)  | current status plus `paymentStatus = 'PENDING'`                               | ORDER_CHANGED; `closeUnpaid` releases nothing                                       | yes - a capture claimed the order first                                |
-| `otpChallengeRepository.claimAttempt` (A-002)         | not consumed, not expired, `attempts < maxAttempts` (field reference)         | the guess is not compared: OTP_ATTEMPTS_EXCEEDED or the challenge is gone           | yes                                                                    |
-| `otpChallengeRepository.consume` (A-002)              | `consumedAt IS NULL`                                                          | OTP_INVALID: the right code sent twice signs in once                                | yes                                                                    |
-| `checkoutSessionRepository.claimForPlacement` (A-003) | no order, and ACTIVE (or PLACING past the lease)                              | waits for the placement in flight, then its order or CHECKOUT_PLACEMENT_IN_PROGRESS | yes - another submit holds the session                                 |
-| `checkoutSessionRepository.linkOrder` (A-003)         | `orderId IS NULL`                                                             | the late duplicate order is cancelled and its holds released                        | yes                                                                    |
-| `couponRedemptionService.confirm` / `release` (A-005) | `status = 'RESERVED'`; release moves `usedCount` only when it matched         | confirm: REDEMPTION_RELEASED if released; release: a no-op                          | yes                                                                    |
-| `inventory.service.consume` (A-010)                   | `status = 'RESERVED'`, under `SELECT ... FOR UPDATE`                          | returns null: already consumed or released                                          | yes                                                                    |
+| Site                                                  | Predicate                                                                                | On zero rows                                                                        | Zero means only "refused"?                                             |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `coupon.redemption.service.reserve`                   | `usedCount < usageLimit` (field reference)                                               | COUPON_EXHAUSTED                                                                    | yes                                                                    |
+| `refundReservation.reserveOrder`                      | `paidPaise >= refundedPaise + refundReservedPaise + amount`                              | REFUND_EXCEEDS_PAID                                                                 | yes                                                                    |
+| `refundReservation.reserveTransfer`                   | `amountPaise >= reversedPaise + reversalReservedPaise + amount`                          | REVERSAL_EXCEEDS_TRANSFER                                                           | yes                                                                    |
+| `refundReservation.confirm*` / `release*`             | `reserved >= amount`                                                                     | returns false                                                                       | yes                                                                    |
+| `refundRepository.claimForExecution`                  | `executionLockedAt IS NULL`                                                              | REFUND_ALREADY_EXECUTING (a registered contention code)                             | yes - and it says so honestly                                          |
+| `inventory.service.adjust` / `reserve` / `release`    | none - an explicit `SELECT ... FOR UPDATE` instead                                       | the floor throws INSUFFICIENT_STOCK under the lock                                  | yes                                                                    |
+| `repositories/versioned.updateVersioned`              | `version = <the caller's>`                                                               | STALE_RESOURCE                                                                      | yes - the caller ASSERTED the version, so a miss is a true answer      |
+| `stockReservationRepository.settle`                   | `status = 'RESERVED'`                                                                    | returns false                                                                       | yes - idempotent by design                                             |
+| `documentSequenceRepository.next`                     | `lastNumber = <read>`                                                                    | RETRIES; throws a plain Error only after 250                                        | n/a - never reported as a refusal                                      |
+| `orderSequenceRepository.next`                        | `lastNumber = <read>`                                                                    | RETRIES; throws a plain Error only after 250                                        | n/a - never reported as a refusal                                      |
+| `refreshTokenRepository.claim`                        | `usedAt IS NULL AND revokedAt IS NULL`                                                   | re-read: used means TOKEN_REUSE (family revoked), revoked means TOKEN_INVALID       | no - deliberately: strict rotation treats a concurrent use as a replay |
+| `returnRepository.claimCompletion` (A-017)            | `status = 'INSPECTED'`, or `'COMPLETING'` older than the lease                           | RETURN_ALREADY_COMPLETING                                                           | yes - somebody else holds the completion                               |
+| `inventory.service.restockReturnItem` (A-017)         | `qtyRestocked < qtyReceived` (field reference), under `SELECT ... FOR UPDATE`            | returns null: nothing left to restock                                               | yes                                                                    |
+| `orderStateMachine.confirmCaptureIn` (A-016, A-029)   | `status = 'PENDING_PAYMENT' AND paymentStatus = 'PENDING'`, in the payment's transaction | the order was closed or paid first: record the capture and refund it                | yes - a close or another payment won                                   |
+| `orderStateMachine.transition` with `expect` (A-016)  | current status plus `paymentStatus = 'PENDING'`                                          | ORDER_CHANGED; `closeUnpaid` releases nothing                                       | yes - a capture claimed the order first                                |
+| `otpChallengeRepository.claimAttempt` (A-002)         | not consumed, not expired, `attempts < maxAttempts` (field reference)                    | the guess is not compared: OTP_ATTEMPTS_EXCEEDED or the challenge is gone           | yes                                                                    |
+| `otpChallengeRepository.consume` (A-002)              | `consumedAt IS NULL`                                                                     | OTP_INVALID: the right code sent twice signs in once                                | yes                                                                    |
+| `checkoutSessionRepository.claimForPlacement` (A-003) | no order, and ACTIVE (or PLACING past the lease)                                         | waits for the placement in flight, then its order or CHECKOUT_PLACEMENT_IN_PROGRESS | yes - another submit holds the session                                 |
+| `checkoutSessionRepository.linkOrder` (A-003)         | `orderId IS NULL`                                                                        | the late duplicate order is cancelled and its holds released                        | yes                                                                    |
+| `couponRedemptionService.confirm` / `release` (A-005) | `status = 'RESERVED'`; release moves `usedCount` only when it matched                    | confirm: REDEMPTION_RELEASED if released; release: a no-op                          | yes                                                                    |
+| `inventory.service.consume` (A-010)                   | `status = 'RESERVED'`, under `SELECT ... FOR UPDATE`                                     | returns null: already consumed or released                                          | yes                                                                    |
 
 `tests/predicated-writes.test.ts` enforces the shape mechanically: no `updateMany` may pin a
 mutable column to a value the caller read earlier, outside the two sequence allocators which retry

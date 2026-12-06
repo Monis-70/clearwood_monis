@@ -22,6 +22,7 @@ import { checkoutSessionRepository, orderRepository } from '../src/repositories/
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { expectLedgerOk } from './helpers/ledger';
 import { setStockForProduct } from './helpers/stock';
+import { processFollowUps } from './helpers/followUps';
 import { processWebhooks } from './helpers/webhooks';
 
 /**
@@ -228,7 +229,10 @@ async function placeOrder(
 
 async function payFor(order: PlacedOrder): Promise<request.Response> {
   const completed = mock.simulateCheckout(order.providerOrderId!);
-  return order.shopper.post('/checkout/verify', completed);
+  const verified = await order.shopper.post('/checkout/verify', completed);
+  // The worker's next run: the transfers and the confirmation email follow the confirmation.
+  await processFollowUps();
+  return verified;
 }
 
 let guestSequence = 0;

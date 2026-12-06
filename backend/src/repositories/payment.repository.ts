@@ -132,8 +132,12 @@ export const paymentRepository = {
    * hold under a webhook and a verify call arriving at the same moment: the second one matches
    * zero rows and is told the work is already done.
    */
-  async markCaptured(id: string, data: Prisma.PaymentUpdateManyMutationInput): Promise<boolean> {
-    const { count } = await prisma.payment.updateMany({
+  async markCaptured(
+    id: string,
+    data: Prisma.PaymentUpdateManyMutationInput,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const { count } = await tx.payment.updateMany({
       // A-014 - a payment Razorpay reported failed may be captured after all (late authorisation).
       where: { id, status: { in: [...PAYMENT_PREDECESSORS.CAPTURED] } },
       data: { ...data, status: 'CAPTURED', capturedAt: new Date(), version: { increment: 1 } },
@@ -141,9 +145,23 @@ export const paymentRepository = {
     return count === 1;
   },
 
+  async statusOf(id: string, tx: Prisma.TransactionClient = prisma): Promise<string | null> {
+    const row = await tx.payment.findUnique({ where: { id }, select: { status: true } });
+    return row?.status ?? null;
+  },
+
+  /**
+   * Captured payments with no Route legs. A-029 - an order whose follow-up steps are still due is
+   * not one yet: the worker makes its transfers.
+   */
   capturedWithoutTransfers() {
     return prisma.payment.findMany({
-      where: { status: 'CAPTURED', isTransferable: true, transfers: { none: {} } },
+      where: {
+        status: 'CAPTURED',
+        isTransferable: true,
+        transfers: { none: {} },
+        order: { followUpAt: null },
+      },
       select: { id: true, orderId: true, capturedPaise: true },
     });
   },

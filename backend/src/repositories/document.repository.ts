@@ -128,6 +128,11 @@ export const notificationRepository = {
     return prisma.notificationLog.create({ data });
   },
 
+  /** A-029 - whether an order's event was ever dispatched (sent, failed or skipped). */
+  async hasLogFor(event: string, orderId: string): Promise<boolean> {
+    return (await prisma.notificationLog.count({ where: { event, orderId } })) > 0;
+  },
+
   markSent(id: string) {
     return prisma.notificationLog.update({
       where: { id },

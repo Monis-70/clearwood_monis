@@ -6,6 +6,8 @@ import { payment as paymentDriver } from '../../src/container';
 import type { MockPaymentDriver } from '../../src/drivers/payment';
 import { orderRepository } from '../../src/repositories/order.repository';
 
+import { processFollowUps } from './followUps';
+
 /** Cart to captured payment, the way a real shopper gets there. Shared by the refund test files. */
 
 const app = createApp();
@@ -184,6 +186,8 @@ export async function placeAndPayOrder(
   if (verified.status !== 200) {
     throw new Error(`checkout/verify failed: ${verified.status} ${JSON.stringify(verified.body)}`);
   }
+  // The worker's next run: the transfers and the confirmation email follow the confirmation.
+  await processFollowUps();
 
   const order = await orderRepository.findByNumber(placed.orderNumber);
   if (!order) throw new Error('order not found after payment');

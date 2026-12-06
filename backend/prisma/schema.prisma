@@ -1773,6 +1773,17 @@ model Order {
   /// payment (one authorised, or a failed one inside its capture window); null: at `expiresAt`.
   paymentCheckAt DateTime?
 
+  /// A-029 - the payment whose capture confirmed the order, written in the confirmation's own
+  /// transaction: the one its Route transfers are made from. NULL for COD and for orders
+  /// confirmed before Phase 3.
+  confirmedPaymentId String?   @db.VarChar(64)
+  /// A-029 - the confirmation's follow-up steps (holds, transfers, the confirmation email) are
+  /// due from this time; set with the confirmation, cleared once every step has run. While a
+  /// runner holds them it is the end of its lease; after a failure, the next attempt.
+  followUpAt         DateTime?
+  followUpAttempts   Int       @default(0)
+  followUpError      String?   @db.VarChar(1000)
+
   estimatedDeliveryMinDays Int?
   estimatedDeliveryMaxDays Int?
 
@@ -1797,6 +1808,8 @@ model Order {
   @@index([paymentStatus])
   @@index([orderNumber])
   @@index([status, expiresAt])
+  /// A-029 - the `order-follow-up` job's queue: the few orders whose follow-up steps are due.
+  @@index([followUpAt])
   /// A-005: "first order" and "once per customer" find a guest's earlier orders by their contact.
   @@index([guestEmail])
   @@index([guestPhone])
