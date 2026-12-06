@@ -3733,3 +3733,16 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   every refresh token revoked, sign-in refused) with one CRITICAL audit row, and unblocking lets
   them sign in; a closed account is 409 `CUSTOMER_CLOSED`. The three API tests fail on `657f09d`
   (the routes do not exist).
+
+### Phase 2 Part C - closed
+
+- **CLOSED**: BC-26 to BC-38 and AG-1's API, one commit each (`bc5b092` to `fc5f5e2`), each with
+  a test that failed without it; AUDIT §8 has the Part C rows. BC-31 is the phase's only
+  tightening (a guest checkout needs an email or a mobile number).
+- **FOUND**: A-178 (the admin's session list and logout-all count, Phase 7) and A-179 (closure does
+  not reach enquiries, and logs outlive their retention until A-114's purge; Phase 5). AUDIT now
+  holds 179 findings (118 P2).
+- **MIGRATIONS** (Part C): `20261206110000_checkout_session_order_number` (§4j) and
+  `20261206120000_customer_admin_directory` (§4k).
+- **HANDOFFS**: the storefront's open asks are down to the product decisions, BC-15 and BC-39; the
+  admin's AG-1 API is done and its screen is the admin's final prompt.
