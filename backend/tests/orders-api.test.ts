@@ -12,6 +12,7 @@ import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderNumberService } from '../src/modules/orders/orderNumber.service';
 import { orderService } from '../src/modules/orders/order.service';
+import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
@@ -1855,6 +1856,125 @@ describe('cancellation', () => {
         data: { status: 'CONFIRMED', fulfillmentStatus: 'UNFULFILLED' },
       });
     }
+  });
+});
+
+/* ------------------------ A-030: the status endpoint never ends an order */
+
+describe('the admin status endpoint leaves cancel, refund and expiry to their own routes (A-030)', () => {
+  const statusOf = (id: string) =>
+    prisma.order.findUniqueOrThrow({
+      where: { id },
+      select: { status: true, paymentStatus: true, refundedPaise: true },
+    });
+
+  const setStatus = (orderId: string, status: string) =>
+    as(orderManager).post(`${API}/admin/orders/${orderId}/status`).send({ status });
+
+  it('refuses CANCELLED on a confirmed order and points at the cancel route', async () => {
+    const order = await placeOrder({ slug: 'mahseer-counter-stool', provider: 'COD' });
+
+    const refused = await setStatus(order.orderId, 'CANCELLED');
+
+    expect(refused.status).toBe(422);
+    expect(refused.body.error.code).toBe('STATUS_REQUIRES_ACTION');
+    expect(refused.body.error.message).toBe(
+      'Use Cancel order instead: it puts the stock back and starts any refund.',
+    );
+    expect(refused.body.error.details).toEqual({
+      from: 'CONFIRMED',
+      to: 'CANCELLED',
+      action: 'CANCEL',
+      use: `POST /api/v1/admin/orders/${order.orderId}/cancel`,
+      allowed: ['PROCESSING', 'READY_TO_SHIP'],
+    });
+    expect((await statusOf(order.orderId)).status).toBe('CONFIRMED');
+    expect(
+      await prisma.stockReservation.findMany({
+        where: { orderId: order.orderId },
+        select: { status: true },
+      }),
+    ).toEqual([{ status: 'CONSUMED' }]);
+  });
+
+  it('refuses REFUNDED and PARTIALLY_REFUNDED on a paid order and points at the refunds route', async () => {
+    const order = await placeOrder({ slug: 'mahseer-counter-stool' });
+    await payFor(order);
+
+    for (const status of ['REFUNDED', 'PARTIALLY_REFUNDED']) {
+      const refused = await setStatus(order.orderId, status);
+
+      expect(refused.status).toBe(422);
+      expect(refused.body.error.code).toBe('STATUS_REQUIRES_ACTION');
+      expect(refused.body.error.message).toBe(
+        'Refunds are made from the order’s refunds, not by changing its status.',
+      );
+      expect(refused.body.error.details).toMatchObject({
+        from: 'CONFIRMED',
+        to: status,
+        action: 'REFUND',
+        use: `POST /api/v1/admin/orders/${encodeURIComponent(order.orderNumber)}/refunds`,
+      });
+    }
+
+    expect(await statusOf(order.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+      refundedPaise: 0,
+    });
+    expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(0);
+  });
+
+  it('refuses EXPIRED, PAYMENT_FAILED and CANCELLED on an unpaid order, which keeps its hold', async () => {
+    const order = await placeOrder({ slug: 'mahseer-counter-stool' });
+
+    for (const status of ['EXPIRED', 'PAYMENT_FAILED', 'CANCELLED']) {
+      const refused = await setStatus(order.orderId, status);
+
+      expect(refused.status).toBe(422);
+      expect(refused.body.error.details).toEqual({
+        from: 'PENDING_PAYMENT',
+        to: status,
+        action: 'CANCEL',
+        use: `POST /api/v1/admin/orders/${order.orderId}/cancel`,
+        allowed: ['CONFIRMED'],
+      });
+    }
+
+    expect((await statusOf(order.orderId)).status).toBe('PENDING_PAYMENT');
+    expect(
+      await prisma.stockReservation.findMany({
+        where: { orderId: order.orderId },
+        select: { status: true },
+      }),
+    ).toEqual([{ status: 'RESERVED' }]);
+  });
+
+  it('still moves an order along its fulfilment edges, and lists only those when one is refused', async () => {
+    const order = await placeOrder({ slug: 'mahseer-counter-stool', provider: 'COD' });
+
+    const illegal = await setStatus(order.orderId, 'DELIVERED');
+    expect(illegal.status).toBe(409);
+    expect(illegal.body.error.code).toBe('INVALID_ORDER_TRANSITION');
+    expect(illegal.body.error.details.allowed).toEqual(['PROCESSING', 'READY_TO_SHIP']);
+
+    const moved = await setStatus(order.orderId, 'PROCESSING');
+    expect(moved.status).toBe(200);
+    expect(moved.body.data.status).toBe('PROCESSING');
+  });
+
+  it('never marks an order refunded before its money went back', async () => {
+    const order = await placeOrder({ slug: 'mahseer-counter-stool' });
+    await payFor(order);
+    const row = (await orderRepository.findById(order.orderId))!;
+
+    await expect(orderStateMachine.transition(row, 'REFUNDED')).rejects.toMatchObject({
+      code: 'INVALID_ORDER_TRANSITION',
+    });
+    await expect(orderStateMachine.transition(row, 'PARTIALLY_REFUNDED')).rejects.toMatchObject({
+      code: 'INVALID_ORDER_TRANSITION',
+    });
+    expect((await statusOf(order.orderId)).status).toBe('CONFIRMED');
   });
 });
 

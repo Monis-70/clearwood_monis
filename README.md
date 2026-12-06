@@ -877,6 +877,19 @@ with the rest through `.\local-stack\stack.ps1 backend-test --coverage` from `ad
 
 ---
 
+## Production program Phase 3 (Razorpay behind its flag, the money ledger, the worker) — verification
+
+Phase 3 makes online payment production-complete behind `RAZORPAY_ENABLED=false`, records COD money,
+corrects the GST documents and moves scheduled work into `clearwood-worker` (`docs/AUDIT.md` §8 lists
+the commits; each contract change is in `docs/CONTRACT_CHANGES.md`, each cross-repo ask in
+`docs/BC_REGISTER.md`).
+
+| Do this                                                                                                                                                     | You should see                                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/admin/orders/{id}/status { "status": "CANCELLED" }` on a confirmed order (also `EXPIRED`, `PAYMENT_FAILED`, `REFUNDED`, `PARTIALLY_REFUNDED`) | `422 STATUS_REQUIRES_ACTION` with `details.action` (`CANCEL` or `REFUND`) and `details.use` naming the cancel or refunds route; the order is unchanged (A-030) |
+
+---
+
 ## Repository layout
 
 ```

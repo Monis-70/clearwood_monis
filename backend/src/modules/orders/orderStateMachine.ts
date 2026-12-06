@@ -43,6 +43,24 @@ export const ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
 /** Statuses after which stock and coupon holds must no longer exist (L5). */
 export const RELEASING_STATUSES: OrderStatus[] = ['PAYMENT_FAILED', 'CANCELLED', 'EXPIRED'];
 
+/**
+ * A-030 — statuses the admin's generic status change may not set. Each ends an order or says its
+ * money went back, so it is reached only through the path that also moves the stock and the
+ * money: cancel (which is also how staff close an unpaid order now) or a refund.
+ */
+export const ACTION_ONLY_STATUSES: Partial<Record<OrderStatus, 'CANCEL' | 'REFUND'>> = {
+  CANCELLED: 'CANCEL',
+  EXPIRED: 'CANCEL',
+  PAYMENT_FAILED: 'CANCEL',
+  REFUNDED: 'REFUND',
+  PARTIALLY_REFUNDED: 'REFUND',
+};
+
+/** Where `POST /admin/orders/{id}/status` may move an order from `from` (A-030). */
+export function adminSettableFrom(from: OrderStatus): OrderStatus[] {
+  return (ORDER_TRANSITIONS[from] ?? []).filter((to) => !ACTION_ONLY_STATUSES[to]);
+}
+
 /** Statuses that mean the order is real and must never be swept. */
 export const COMMITTED_STATUSES: OrderStatus[] = [
   'CONFIRMED',
@@ -106,8 +124,17 @@ const GUARDS: Partial<
 
     return `an order can only be confirmed once payment is captured (payment is ${paymentStatus})`;
   },
-  REFUNDED: (order) =>
-    order.paidPaise > 0 ? null : 'an order with nothing paid cannot be refunded',
+  // A-030 — a refunded status follows the money, whoever asks for it.
+  REFUNDED: (order) => {
+    if (order.paidPaise <= 0) return 'an order with nothing paid cannot be refunded';
+    return order.refundedPaise >= order.paidPaise
+      ? null
+      : `an order is refunded only once its money went back (${order.refundedPaise} of ${order.paidPaise} paise)`;
+  },
+  PARTIALLY_REFUNDED: (order) =>
+    order.refundedPaise > 0
+      ? null
+      : 'an order is partly refunded only once some of its money went back',
 };
 
 export const orderStateMachine = {

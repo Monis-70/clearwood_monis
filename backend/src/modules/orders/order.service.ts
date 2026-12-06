@@ -15,6 +15,7 @@ import type {
 } from '@shared/enums';
 import type {
   AdminOrderListQuery,
+  AdminOrderStatusInput,
   MyOrderListQuery,
   OrderCancelInput,
 } from '@shared/schemas/order';
@@ -34,6 +35,7 @@ import type {
   StockReservationDto,
 } from '@shared/types/order';
 import type { PriceBreakdown, PriceComponent } from '@shared/types/pricing';
+import { API_PREFIX } from '@shared/constants';
 
 import { prisma } from '../../config/prisma';
 import {
@@ -56,7 +58,13 @@ import { jsonColumn } from '../../utils/jsonColumn';
 import { CANCELLABLE_STATUSES, DISPATCHED_FULFILMENT, cancelDecision } from './cancelRule';
 import { checkoutService } from './checkout.service';
 import { ledgerIntegrityService } from './ledgerIntegrity.service';
-import { orderStateMachine } from './orderStateMachine';
+import { ACTION_ONLY_STATUSES, adminSettableFrom, orderStateMachine } from './orderStateMachine';
+
+/** A-030 — the sentence a refused status change shows; `details.use` names the route. */
+const STATUS_ACTION_MESSAGES = {
+  CANCEL: 'Use Cancel order instead: it puts the stock back and starts any refund.',
+  REFUND: 'Refunds are made from the order’s refunds, not by changing its status.',
+} as const;
 
 /**
  * The read side.
@@ -404,6 +412,61 @@ export const orderService = {
   },
 
   /* ------------------------------------------------------------ admin */
+
+  /**
+   * A-030 — the admin's "change status" moves an order along its fulfilment edges only.
+   *
+   * Cancelling, expiring or failing an order, and saying its money went back, each have their own
+   * path that also releases or returns the stock and moves the money; set here they would only
+   * have changed a word. Those answer 422 STATUS_REQUIRES_ACTION naming the route to use, and a
+   * refused step lists only what this endpoint can set.
+   */
+  async setStatusForAdmin(
+    id: string,
+    input: AdminOrderStatusInput,
+    actor: { actorId: string | null; actorName: string | null },
+  ): Promise<{ order: OrderDto; from: OrderStatus }> {
+    const order = await orderRepository.findById(id);
+    if (!order) throw AppError.notFound('Order not found', { id });
+
+    const from = order.status as OrderStatus;
+    const to = input.status as OrderStatus;
+    const allowed = adminSettableFrom(from);
+    const action = ACTION_ONLY_STATUSES[to];
+
+    if (action) {
+      throw new AppError(422, 'STATUS_REQUIRES_ACTION', STATUS_ACTION_MESSAGES[action], {
+        from,
+        to,
+        action,
+        use:
+          action === 'REFUND'
+            ? `POST ${API_PREFIX}/admin/orders/${encodeURIComponent(order.orderNumber)}/refunds`
+            : `POST ${API_PREFIX}/admin/orders/${order.id}/cancel`,
+        allowed,
+      });
+    }
+
+    try {
+      const updated = await orderStateMachine.transition(order, to, {
+        note: input.note ?? null,
+        actorType: 'ADMIN',
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        isCustomerVisible: input.isCustomerVisible,
+      });
+      return { order: this.toDto(updated), from };
+    } catch (error) {
+      // The state machine lists every legal next step; this endpoint offers only its own.
+      if (error instanceof AppError && error.code === 'INVALID_ORDER_TRANSITION') {
+        throw new AppError(409, error.code, error.message, {
+          ...(error.details as Record<string, unknown>),
+          allowed,
+        });
+      }
+      throw error;
+    }
+  },
 
   async listForAdmin(query: AdminOrderListQuery) {
     const page = await orderRepository.listForAdmin(query);

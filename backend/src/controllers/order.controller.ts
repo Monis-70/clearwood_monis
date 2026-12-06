@@ -22,7 +22,6 @@ import type {
   VerifyPaymentInput,
   WebhookListQuery,
 } from '@shared/schemas/order';
-import type { OrderStatus } from '@shared/enums';
 
 import { auditService } from '../modules/auth/audit.service';
 import { cartIdentity } from '../modules/cart/cartIdentity';
@@ -30,7 +29,6 @@ import { cartService } from '../modules/cart/cart.service';
 import { checkoutService, type CheckoutOwner } from '../modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../modules/orders/ledgerIntegrity.service';
 import { orderService } from '../modules/orders/order.service';
-import { orderStateMachine } from '../modules/orders/orderStateMachine';
 import { reconciliationService } from '../modules/orders/reconciliation.service';
 import { webhookService } from '../modules/orders/webhook.service';
 import { paymentAdminService } from '../modules/payments/paymentAdmin.service';
@@ -179,25 +177,19 @@ export const adminOrderController = {
     const { id } = req.params as unknown as IdParam;
     const body = req.body as AdminOrderStatusInput;
 
-    const order = await orderRepository.findById(id);
-    if (!order) throw AppError.notFound('Order not found', { id });
-
-    const updated = await orderStateMachine.transition(order, body.status as OrderStatus, {
-      note: body.note ?? null,
-      actorType: 'ADMIN',
+    const { order, from } = await orderService.setStatusForAdmin(id, body, {
       actorId: req.auth?.principalId ?? null,
       actorName: req.auth?.email ?? null,
-      isCustomerVisible: body.isCustomerVisible,
     });
 
     await auditService.recordFromRequest(req, {
       action: 'UPDATE',
       entity: 'Order',
       entityId: id,
-      meta: { from: order.status, to: body.status },
+      meta: { from, to: body.status },
     });
 
-    ok(res, orderService.toDto(updated));
+    ok(res, order);
   },
 
   async cancel(req: Request, res: Response): Promise<void> {

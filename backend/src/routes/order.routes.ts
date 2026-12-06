@@ -384,15 +384,22 @@ registry.registerPath({
   method: 'post',
   path: `${ADMIN_PREFIX}/orders/{id}/status`,
   tags: ['Orders'],
-  summary: 'Admin: a guarded status transition',
+  summary: 'Admin: a guarded status transition along the fulfilment edges',
+  description:
+    'Cancelling, expiring, failing or refunding an order has its own route, which also moves the ' +
+    'stock and the money (A-030). Asking for CANCELLED, EXPIRED, PAYMENT_FAILED, REFUNDED or ' +
+    'PARTIALLY_REFUNDED answers 422 STATUS_REQUIRES_ACTION with details { from, to, action: ' +
+    "CANCEL | REFUND, use: 'POST <route>', allowed }. A refused step answers 409 " +
+    'INVALID_ORDER_TRANSITION whose details.allowed lists only what this endpoint can set.',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: adminOrderStatusSchema } } },
   },
   responses: {
     200: jsonContent(successBodySchema(orderSchema), 'Order'),
-    409: jsonContent(errorBodySchema, 'INVALID_ORDER_TRANSITION'),
+    409: jsonContent(errorBodySchema, 'INVALID_ORDER_TRANSITION, ORDER_CHANGED'),
     ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'VALIDATION_ERROR, STATUS_REQUIRES_ACTION'),
   },
 });
 

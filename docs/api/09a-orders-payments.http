@@ -322,10 +322,28 @@ Content-Type: application/json
 }
 
 ### 34.
+# @name codPlaced
 POST {{api}}/checkout/{{codCheckout.response.body.data.id}}/place
 Content-Type: application/json
 
 { "paymentProvider": "COD" }
+
+### 34b. The generic status change never ends an order (A-030). Asking it for CANCELLED (or
+### EXPIRED, PAYMENT_FAILED, REFUNDED, PARTIALLY_REFUNDED) answers 422 STATUS_REQUIRES_ACTION:
+### details.action is CANCEL or REFUND, details.use names the route that also moves the stock and
+### the money, and details.allowed lists what this endpoint can set (here PROCESSING, READY_TO_SHIP).
+POST {{api}}/admin/orders/{{codPlaced.response.body.data.orderId}}/status
+Content-Type: application/json
+
+{ "status": "CANCELLED" }
+
+### 34c. The route it names. The COD order's unit goes back on sale (A-039): stock +1, one
+### CANCELLATION ledger row naming the order, its reservation RETURNED. A second cancel answers
+### 409 ORDER_NOT_CANCELLABLE and moves nothing.
+POST {{api}}/admin/orders/{{codPlaced.response.body.data.orderId}}/cancel
+Content-Type: application/json
+
+{ "reason": "CUSTOMER_REQUEST" }
 
 ### ------------------------------------------------- customer orders
 
