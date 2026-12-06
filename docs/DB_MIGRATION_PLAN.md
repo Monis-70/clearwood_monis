@@ -270,6 +270,22 @@ an index); without these two indexes each of those lookups scans the Order table
   `` DROP INDEX Order_guestEmail_idx ON `Order` `` and
   `` DROP INDEX Order_guestPhone_idx ON `Order` `` undo it.
 
+## 4h. `20261206090000_category_listing_count` (production program Phase 2, AUDIT A-104, BC-12)
+
+Additive only: `Category.listingCountCache INT NULL` - the distinct live products a category's own
+listing shows (itself and its live descendants), written by the count refresh beside
+`productCountCache` and exposed as `listingCount` on tree nodes and landing children.
+
+- Online safety: MySQL 8 adds a nullable column at the end of the table in place
+  (`ALGORITHM=INSTANT`); reads and writes continue during `prisma migrate deploy`. No backfill
+  runs in the migration.
+- After deploying, nothing has to be run by hand: NULL means "not counted yet", and the first
+  listing reconcile pass (within `LISTING_RECONCILE_INTERVAL_SECONDS`, or the next
+  `npm run listing:reconcile` where the timer is off) counts every category. Until then the API
+  answers `listingCount` with the category's `productCountCache`.
+- Rollback: the previous build ignores the column; `ALTER TABLE Category DROP COLUMN
+listingCountCache` undoes it.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

@@ -3147,3 +3147,32 @@ differed from what 02B assumed.
   carry exactly SMALL, MEDIUM and LARGE; a landing child tile gains LARGE; a navigation icon keeps
   THUMB and SMALL; the tree stays at two statements with icons set; the BC-3 surface table expects
   `treeTile` on the tree and detail-child surfaces.
+
+### BC-12 - category counts that include sub-categories
+
+- **WHY**: `productCountCache` counts products linked directly to a category
+  (`productRepository.countByCategory`), so a parent showed 0 or too few in the storefront's menu
+  and cards while its listing (which includes descendants) had many products - live `sofas` read 0
+  against 18 listed (AUDIT A-104).
+- **ENDPOINTS**: `GET /catalog/categories/tree` and `GET /catalog/categories/{slug}` (every
+  `CategoryNode`), `GET /catalog/categories/{slug}/landing` (`children[]`).
+- **RESPONSE CHANGE**: `listingCount: number` beside `productCountCache` (unchanged): the distinct
+  products the category's own listing shows with no filter - itself and its live descendants, the
+  listing's visibility, publication and out-of-stock rules - so it equals that listing's
+  `totalCount` by construction. It is stored in `Category.listingCountCache` (migration 4h) by the
+  existing count refresh (`categoryService.recomputeProductCounts`: the seed, the listing
+  reconciler, the per-process recount after catalog writes), never computed per request: one
+  grouped statement (`listingRepository.countByScope`, the listing's own `where`) for every plain
+  category, one summary per rule category (reused when it is the productCountCache filter). The
+  reconciler also counts on a quiet pass when any category was never counted, so a deploy shows
+  real numbers within a minute (until then `listingCount` falls back to `productCountCache`).
+- **Where 02B differed from the code**: 02B asked for the count "in the same refresh as
+  `productCountCache`" - that refresh runs only after a catalog write, a schedule boundary or the
+  UTC day change, so the quiet-pass trigger above was added for the deploy transition.
+- **BACKWARD COMPATIBILITY**: additive (a new field on `CategoryNode` and landing children; the
+  shared type and the response schema gain it). A re-pin for both clients.
+- **TESTS**: `category-listing-count.test.ts` - a product in two sibling categories counts once for
+  the parent; draft, hidden, scheduled and search-only products and a child under an inactive
+  parent are left out; `listingCount` equals the listing `totalCount` for four categories; landing
+  children agree; the tree stays one cold statement; a category never counted is filled by the
+  next quiet reconcile pass. `query-budgets.test.ts` holds every ceiling.

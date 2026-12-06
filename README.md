@@ -816,6 +816,29 @@ The tests written for that gate: `auth-account`, `auth-account-production`, `ide
 
 ---
 
+## Production program Phase 2 (storefront contract, contract hygiene) — verification
+
+Phase 2 delivers the storefront's 02B asks, contract hygiene and the checkout and account asks
+(`docs/AUDIT.md` §8 lists the commits; the system design they build toward is
+`docs/SYSTEM_DESIGN.md`; each contract change is in `docs/CONTRACT_CHANGES.md`). New migration:
+`20261206090000_category_listing_count` (DB_MIGRATION_PLAN §4h) - apply it before starting the API.
+
+```powershell
+cd backend
+npm run db:deploy
+npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache-headers.test.ts tests/storefront-media-contract.test.ts tests/category-listing-count.test.ts tests/query-budgets.test.ts
+```
+
+| Do this                                                                                                                        | You should see                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/navigation/MAIN`                                                                                                  | every CATEGORY item's `url` is `/{slug}`, the path of its entry in `/sitemap-categories.xml` (BC-4)                                            |
+| Hide a product, schedule another, deactivate a parent category, then `GET /sitemap-products.xml` and `/sitemap-categories.xml` | none of them listed; `GET /sitemap-products-99.xml` and `-0.xml` answer 404 and create no cache entry (BC-6)                                   |
+| `GET /api/v1/catalog/products` anonymously, then with the customer cookies                                                     | `Cache-Control: public, max-age=60, …`, then `private, max-age=60`; `GET /api/v1/content/home` without `device` says `Vary: User-Agent` (BC-7) |
+| Set a 1200 × 1500 image as a category icon, `GET /api/v1/catalog/categories/tree`                                              | the node's `iconMedia.sources` are SMALL, MEDIUM and LARGE; `/navigation/MAIN` icons stay THUMB and SMALL (BC-11)                              |
+| `GET /api/v1/catalog/categories/tree` and `GET /api/v1/catalog/products?categorySlug=sofas&limit=1`                            | `sofas.listingCount` equals the listing's `totalCount` (sub-categories included); `productCountCache` is unchanged (BC-12)                     |
+
+---
+
 ## Repository layout
 
 ```

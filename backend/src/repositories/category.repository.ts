@@ -105,8 +105,21 @@ export const categoryRepository = {
     return prisma.category.update({ where: { id }, data: { path, depth } });
   },
 
-  updateProductCount(id: string, productCountCache: number): Promise<Category> {
-    return prisma.category.update({ where: { id }, data: { productCountCache } });
+  /** Both refreshed counts at once (BC-12): what a category links directly, and what it lists. */
+  updateCounts(
+    id: string,
+    counts: { productCountCache: number; listingCountCache: number },
+  ): Promise<Category> {
+    return prisma.category.update({ where: { id }, data: counts });
+  },
+
+  /** Any category whose listing count was never computed (a fresh column, a seed-made row). */
+  async hasUncountedListing(): Promise<boolean> {
+    const row = await prisma.category.findFirst({
+      where: { listingCountCache: null, ...notDeleted },
+      select: { id: true },
+    });
+    return row !== null;
   },
 
   /** A category's own product links in curated order (the storefront's CURATED sort). */

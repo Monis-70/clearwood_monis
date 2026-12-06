@@ -242,6 +242,10 @@ model Category {
   seoDescription      String?   @db.Text
   seoKeywords         String?   @db.Text
   productCountCache   Int       @default(0)
+  /// BC-12: the distinct live products this category's own listing shows (itself and its live
+  /// descendants), written by the count refresh with productCountCache. NULL = not counted yet;
+  /// the next listing reconcile pass fills it.
+  listingCountCache   Int?
   deleteStrategyNote  String?   @db.VarChar(1000)
   version             Int       @default(0)
   createdAt           DateTime  @default(now())

@@ -4,6 +4,7 @@ import os from 'node:os';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { catalogScheduleRepository } from '../../repositories/catalogSchedule.repository';
+import { categoryRepository } from '../../repositories/category.repository';
 import { listingIndexRepository } from '../../repositories/listingIndex.repository';
 import { maintenanceTaskRepository } from '../../repositories/maintenanceTask.repository';
 import {
@@ -315,7 +316,14 @@ export const listingReconciler = {
       collectionsChanged: 0,
       countsUpdated: 0,
     };
-    if (!crossed && !written && utcDay(from) === utcDay(to)) return outcome;
+    if (!crossed && !written && utcDay(from) === utcDay(to)) {
+      // BC-12: a listing count never computed (the column is new, a row was seeded) is counted
+      // now rather than at the next write or midnight. One small read, on quiet passes only.
+      if (await categoryRepository.hasUncountedListing()) {
+        outcome.countsUpdated = await categoryService.recomputeProductCounts(to);
+      }
+      return outcome;
+    }
 
     // Rules read product facts, links and the clock: re-evaluated quietly, announced on change.
     for (const collection of await storefrontRepository.findAutomaticCollectionIds()) {

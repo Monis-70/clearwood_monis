@@ -305,6 +305,7 @@ export const storefrontFacade = {
       kind: child.kind,
       leadFormKey: child.leadFormKey,
       productCount: child.productCountCache,
+      listingCount: child.listingCount,
       iconMediaId: child.iconMediaId,
       iconMedia: images.get(child.iconMediaId, categoryTile),
     }));

@@ -105,6 +105,12 @@ export interface CategoryNode {
   iconMediaId: string | null;
   iconMedia: PublicImageDto | null;
   productCountCache: number;
+  /**
+   * BC-12: the distinct live products this category's listing shows - itself and its live
+   * descendants - equal to that listing's `totalCount`. Computed in the count refresh, never per
+   * request. `productCountCache` still counts direct links only.
+   */
+  listingCount: number;
   children: CategoryNode[];
 }
 

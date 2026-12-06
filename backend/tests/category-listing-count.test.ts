@@ -1,0 +1,199 @@
+import { randomUUID } from 'node:crypto';
+
+import type { Category } from '@prisma/client';
+import request from 'supertest';
+import { beforeAll, describe, expect, it } from 'vitest';
+
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
+import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
+import { categoryService } from '../src/services/category.service';
+import { mark } from '../src/utils/uniqueMark';
+
+import { countQueries } from './helpers/queryCounter';
+
+/**
+ * BC-12 (AUDIT A-104) - `listingCount` on tree nodes and landing children: the distinct live
+ * products a category's own listing shows (itself and its live descendants, the listing's own
+ * visibility and stock rules), computed in the count refresh, never per request.
+ *
+ * Tree under test (all live unless noted):
+ *
+ *   R ─┬─ A ── A1
+ *      ├─ B
+ *      └─ C (inactive)
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const tag = randomUUID().slice(0, 6);
+const DAY = 86_400_000;
+
+type Row = Category;
+async function category(name: string, parent?: Row): Promise<Row> {
+  const slug = `lc-${name}-${tag}`;
+  return prisma.category.create({
+    data: {
+      name: `LC ${name}`,
+      slug,
+      parentId: parent?.id ?? null,
+      path: parent ? `${parent.path}/${slug}` : slug,
+      depth: parent ? parent.depth + 1 : 0,
+    },
+  });
+}
+
+async function product(
+  key: string,
+  categoryIds: string[],
+  state: { status?: string; visibility?: string; publishedAt?: Date } = {},
+): Promise<string> {
+  const created = await prisma.product.create({
+    data: {
+      sku: `LC-${key}-${tag}`,
+      slug: `lc-${key}-${tag}`,
+      name: `Listing count ${key}`,
+      status: state.status ?? 'ACTIVE',
+      visibility: state.visibility ?? 'PUBLIC',
+      basePricePaise: 10_000_00,
+      publishedAt: state.publishedAt ?? new Date(Date.now() - DAY),
+      categories: {
+        create: categoryIds.map((categoryId, index) => ({
+          categoryId,
+          isPrimary: index === 0,
+          primaryMark: mark(index === 0),
+        })),
+      },
+      variants: {
+        create: {
+          sku: `LC-${key}-${tag}-0`,
+          isDefault: true,
+          defaultMark: mark(true),
+          stockQty: 3,
+        },
+      },
+    },
+  });
+  return created.id;
+}
+
+let R: Row;
+let A: Row;
+let A1: Row;
+let B: Row;
+let C: Row;
+
+interface Node {
+  id: string;
+  listingCount: number;
+  children: Node[];
+}
+
+function find(nodes: Node[], id: string): Node | undefined {
+  for (const node of nodes) {
+    if (node.id === id) return node;
+    const inner = find(node.children, id);
+    if (inner) return inner;
+  }
+  return undefined;
+}
+
+async function tree(): Promise<Node[]> {
+  const response = await request(app).get(`${API}/catalog/categories/tree`);
+  expect(response.status).toBe(200);
+  return response.body.data as Node[];
+}
+
+async function listingTotal(slug: string): Promise<number> {
+  const response = await request(app).get(`${API}/catalog/products?categorySlug=${slug}&limit=1`);
+  expect(response.status, response.text.slice(0, 200)).toBe(200);
+  return response.body.data.totalCount as number;
+}
+
+beforeAll(async () => {
+  R = await category('root');
+  A = await category('a', R);
+  A1 = await category('a1', A);
+  B = await category('b', R);
+  C = await category('c', R);
+  await prisma.category.update({ where: { id: C.id }, data: { isActive: false } });
+
+  await product('twin', [A.id, B.id]); // two siblings: once for R
+  await product('deep', [A1.id]); // a grandchild counts for A and R
+  await product('catalog-only', [B.id], { visibility: 'CATALOG_ONLY' }); // browsable
+  await product('search-only', [A.id], { visibility: 'SEARCH_ONLY' }); // not in listings
+  await product('draft', [A.id], { status: 'DRAFT' });
+  await product('hidden', [B.id], { visibility: 'HIDDEN' });
+  await product('scheduled', [B.id], { publishedAt: new Date(Date.now() + 7 * DAY) });
+  await product('under-inactive', [C.id]); // its category is not live
+
+  await categoryService.recomputeProductCounts();
+  await catalogCacheService.invalidateStorefront();
+  await catalogCacheService.invalidateCategoryCounts();
+}, 120_000);
+
+describe('listingCount on tree nodes', () => {
+  it('counts distinct live products in the subtree: a product in two siblings counts once', async () => {
+    const nodes = await tree();
+
+    expect(find(nodes, R.id)?.listingCount).toBe(3); // twin, deep, catalog-only
+    expect(find(nodes, A.id)?.listingCount).toBe(2); // twin, deep
+    expect(find(nodes, A1.id)?.listingCount).toBe(1); // deep
+    expect(find(nodes, B.id)?.listingCount).toBe(2); // twin, catalog-only
+  });
+
+  it('leaves out draft, hidden, scheduled and search-only products and an inactive child', async () => {
+    const nodes = await tree();
+
+    // productCountCache stays what it was: products linked directly, nothing below.
+    expect(find(nodes, R.id)).toMatchObject({ listingCount: 3 });
+    expect(find(nodes, C.id)).toBeUndefined();
+  });
+
+  it('equals the listing totalCount for the same category', async () => {
+    const nodes = await tree();
+
+    for (const row of [R, A, A1, B]) {
+      expect(find(nodes, row.id)?.listingCount, row.slug).toBe(await listingTotal(row.slug));
+    }
+  });
+});
+
+describe('listingCount on landing children', () => {
+  it('matches the tree and the listing', async () => {
+    const response = await request(app).get(`${API}/catalog/categories/${R.slug}/landing`);
+    expect(response.status).toBe(200);
+
+    const children = response.body.data.children as { id: string; listingCount: number }[];
+    expect(children.find((child) => child.id === A.id)?.listingCount).toBe(2);
+    expect(children.find((child) => child.id === B.id)?.listingCount).toBe(2);
+    expect(children.some((child) => child.id === C.id)).toBe(false);
+  });
+});
+
+describe('computed in the refresh, never per request', () => {
+  it('reads no extra statement: the tree is still one cold statement without icons', async () => {
+    await catalogCacheService.invalidateCategoryCounts();
+    const { count } = await countQueries(() => tree());
+
+    expect(count).toBe(1);
+  });
+
+  it('a count never computed is filled by the next reconcile pass, even when nothing else moved', async () => {
+    await listingReconciler.runOnce(`lc-${tag}-first`);
+    const before = await prisma.category.findUniqueOrThrow({ where: { id: B.id } });
+
+    // As after the migration: the column exists but was never counted. The original updatedAt
+    // is kept so the pass cannot mistake this for a catalog write.
+    await prisma.category.updateMany({
+      where: { id: B.id },
+      data: { listingCountCache: null, updatedAt: before.updatedAt },
+    });
+
+    await listingReconciler.runOnce(`lc-${tag}-second`);
+
+    const after = await prisma.category.findUniqueOrThrow({ where: { id: B.id } });
+    expect(after.listingCountCache).toBe(2);
+  });
+});

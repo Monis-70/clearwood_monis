@@ -7,9 +7,10 @@ import type { CategoryBreadcrumbDto, CategoryDetail, CategoryNode } from '@share
 
 import { cache } from '../container';
 import { publicImageService, type PublicImages } from '../modules/media/publicImage.service';
-import { loadMerchandising } from '../modules/storefront/merchandising';
+import { merchandisingAt } from '../modules/storefront/merchandising';
+import { settingsService } from '../modules/storefront/storefrontSettings.service';
 import { categoryRepository } from '../repositories/category.repository';
-import { listingRepository } from '../repositories/listing.repository';
+import { listingRepository, type ListingFilter } from '../repositories/listing.repository';
 import { productRepository } from '../repositories/product.repository';
 import { AppError } from '../utils/AppError';
 
@@ -66,6 +67,8 @@ function toNode(row: Category, images: PublicImages): CategoryNode {
     iconMediaId: row.iconMediaId,
     iconMedia: images.get(row.iconMediaId, PUBLIC_IMAGE_RENDITIONS.treeTile),
     productCountCache: row.productCountCache,
+    // Until the first refresh after the column arrived, the direct count stands in (BC-12).
+    listingCount: row.listingCountCache ?? row.productCountCache,
     children: [],
   };
 }
@@ -187,53 +190,93 @@ export const categoryService = {
    * counts towards every category it is linked to, including its "All X" parent; a rule category
    * (New Arrivals, Special Collection, Make Your Own) also counts the parent's products with its
    * fact, judged by the listing SQL itself. The seed and the listing reconciler call this.
+   *
+   * In the same pass, `listingCountCache` (BC-12): the distinct products the category's own
+   * listing shows with no filter - itself and its live descendants, the listing's visibility,
+   * schedule and out-of-stock rules - so it equals that listing's `totalCount` by construction.
+   * One grouped statement for every plain category, one summary per rule category (reused when
+   * it is the same filter as its productCountCache). Never per request.
    */
   async recomputeProductCounts(now = new Date()): Promise<number> {
-    const [counts, categories, merchandising] = await Promise.all([
+    const [counts, categories, settings] = await Promise.all([
       productRepository.countByCategory(),
       categoryRepository.findAllForTree({ includeInactive: true }),
-      loadMerchandising(now),
+      settingsService.read(),
     ]);
+    const merchandising = merchandisingAt(settings, now);
 
     const totals = new Map(counts.map((row) => [row.categoryId, row.total]));
     const live = liveCategoryIds(categories);
+    const liveSubtree = (path: string): string[] =>
+      categories
+        .filter((row) => live.has(row.id) && (row.path === path || row.path.startsWith(`${path}/`)))
+        .map((row) => row.id);
+
+    const listingBase: ListingFilter = {
+      now,
+      newArrivalSince: merchandising.newArrivalSince,
+      visibilities: BROWSE_VISIBILITIES,
+      categoryIds: [],
+      collectionId: null,
+      brandIds: [],
+      attributeValues: [],
+      inStockOnly: false,
+      hideOutOfStock: !settings.showOutOfStock,
+      onSale: false,
+    };
+    const listing = new Map<string, number>();
 
     for (const category of categories) {
       if (!isRuleCategoryKind(category.kind) || !live.has(category.id)) continue;
 
       const parentPath = category.path.split('/').slice(0, -1).join('/');
-      const parentCategoryIds = parentPath
-        ? categories
-            .filter(
-              (row) =>
-                live.has(row.id) &&
-                (row.path === parentPath || row.path.startsWith(`${parentPath}/`)),
-            )
-            .map((row) => row.id)
-        : null;
+      const parentCategoryIds = parentPath ? liveSubtree(parentPath) : null;
+      const categoryRule = { kind: category.kind, parentCategoryIds };
 
       const summary = await listingRepository.summary({
-        now,
-        newArrivalSince: merchandising.newArrivalSince,
-        visibilities: BROWSE_VISIBILITIES,
+        ...listingBase,
         categoryIds: [category.id],
-        categoryRule: { kind: category.kind, parentCategoryIds },
-        collectionId: null,
-        brandIds: [],
-        attributeValues: [],
-        inStockOnly: false,
+        categoryRule,
         hideOutOfStock: false,
-        onSale: false,
       });
       totals.set(category.id, summary.total);
+
+      // The listing's own filter: the live subtree and the out-of-stock policy.
+      const subtree = liveSubtree(category.path);
+      const sameFilter = subtree.length === 1 && settings.showOutOfStock;
+      listing.set(
+        category.id,
+        sameFilter
+          ? summary.total
+          : (
+              await listingRepository.summary({
+                ...listingBase,
+                categoryIds: subtree,
+                categoryRule,
+              })
+            ).total,
+      );
     }
+
+    const plain = categories.filter((row) => live.has(row.id) && !isRuleCategoryKind(row.kind));
+    const grouped = await listingRepository.countByScope(
+      listingBase,
+      plain.map((row) => ({ scopeId: row.id, categoryIds: liveSubtree(row.path) })),
+    );
+    for (const row of plain) listing.set(row.id, grouped.get(row.id) ?? 0);
 
     let updated = 0;
 
     for (const category of categories) {
-      const total = totals.get(category.id) ?? 0;
-      if (total !== category.productCountCache) {
-        await categoryRepository.updateProductCount(category.id, total);
+      const next = {
+        productCountCache: totals.get(category.id) ?? 0,
+        listingCountCache: listing.get(category.id) ?? 0,
+      };
+      if (
+        next.productCountCache !== category.productCountCache ||
+        next.listingCountCache !== category.listingCountCache
+      ) {
+        await categoryRepository.updateCounts(category.id, next);
         updated += 1;
       }
     }

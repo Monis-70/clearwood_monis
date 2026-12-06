@@ -163,6 +163,7 @@ const categoryNodeBaseSchema = z.object({
   iconMediaId: idSchema.nullable(),
   iconMedia: publicImageDtoSchema.nullable(),
   productCountCache: z.number().int(),
+  listingCount: z.number().int(),
 });
 
 /** The node without its `children` — OpenAPI generation cannot follow a `z.lazy` reference. */

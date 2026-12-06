@@ -83,6 +83,20 @@ GET {{host}}/sitemap-products.xml
 ###
 GET {{host}}/robots.txt
 
+### Phase 2 (PROJECT_CONTEXT §52, BC-6): only pages a shopper can open - no HIDDEN, scheduled,
+### draft or deleted product, no category under an inactive parent, no collection outside its
+### window. A page past the last one is 404 with an empty urlset and is never cached; so is page 0.
+GET {{host}}/sitemap-products-99.xml
+
+###
+GET {{host}}/sitemap-products-0.xml
+
+### (BC-7) Without `device` the answer was chosen by the User-Agent and says `Vary: User-Agent`;
+### with `device` (as above) it does not. Signed in (send the customer cookies), home, pages,
+### banners and the announcement answer `Cache-Control: private, max-age=300`; anonymous: public.
+GET {{api}}/content/home
+User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148
+
 ################################################################################
 # ADMIN — sign in first
 ################################################################################

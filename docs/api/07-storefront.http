@@ -88,6 +88,20 @@ GET {{api}}/navigation/MAIN
 ### option matrix's `values[].swatchImage` - one THUMB image per value, from one shared map.
 GET {{api}}/catalog/filters?categorySlug=sofas
 
+### 11c. (Phase 2, PROJECT_CONTEXT §52) BC-4: a CATEGORY menu item's `url` is `/{slug}`, the path of
+### its sitemap entry and canonical. BC-11: tree nodes and a category detail carry `iconMedia` with
+### SMALL, MEDIUM and LARGE, landing children too; menu icons keep THUMB and SMALL. BC-12: every
+### node and landing child has `listingCount`, the products its own listing shows with its
+### sub-categories - equal to `totalCount` of the listing below. BC-7: with the customer cookies the
+### catalog reads answer `Cache-Control: private, max-age=…`; anonymous answers stay public.
+GET {{api}}/navigation/MAIN
+
+###
+GET {{api}}/catalog/categories/tree
+
+###
+GET {{api}}/catalog/products?categorySlug=sofas&includeFacets=false&limit=1
+
 ### ------------------------------------------------------------- search
 
 ### 12. Search "couch" and get sofas back — the synonym is doing the work

@@ -344,6 +344,8 @@ export interface CategoryLandingDto {
     kind: CategoryKind;
     leadFormKey: string | null;
     productCount: number;
+    /** BC-12: the child listing's total, its live descendants included (CategoryNode). */
+    listingCount: number;
     iconMediaId: string | null;
     iconMedia: PublicImageDto | null;
   }[];

@@ -288,6 +288,35 @@ export const listingRepository = {
     };
   },
 
+  /**
+   * BC-12 - what each scope's listing would total, for many scopes in ONE statement: the distinct
+   * products linked to any of a scope's categories that pass `base` (the listing's own predicates;
+   * `base` carries no category scope of its own). A scope with no categories, or none of whose
+   * products pass, is absent from the result.
+   */
+  async countByScope(
+    base: ListingFilter,
+    scopes: { scopeId: string; categoryIds: string[] }[],
+  ): Promise<Map<string, number>> {
+    const pairs = scopes.flatMap((scope) =>
+      scope.categoryIds.map(
+        (categoryId) => sql`SELECT ${scope.scopeId} AS scopeId, ${categoryId} AS categoryId`,
+      ),
+    );
+    if (pairs.length === 0) return new Map();
+
+    const rows = await prisma.$queryRaw<{ scopeId: string; n: bigint }[]>`
+      SELECT s.scopeId AS scopeId, COUNT(DISTINCT p.id) AS n
+      FROM (${Prisma.join(pairs, ' UNION ALL ')}) s
+      JOIN ProductCategory sc ON sc.categoryId = s.categoryId
+      JOIN Product p ON p.id = sc.productId
+      LEFT JOIN ProductListingIndex li ON li.productId = p.id
+      WHERE ${where({ ...base, categoryIds: [], categoryRule: undefined })}
+      GROUP BY s.scopeId`;
+
+    return new Map(rows.map((row) => [row.scopeId, num(row.n)]));
+  },
+
   /** Products per attribute value, from specs and active variants alike, each product once. */
   async attributeValueCounts(
     filter: ListingFilter,
