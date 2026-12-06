@@ -279,12 +279,8 @@ export const webhookService = {
       paymentId: paymentRow.id,
       providerPaymentId,
       method: typeof entity.method === 'string' ? entity.method : null,
-      capturedPaise:
-        typeof entity.amount_captured === 'number'
-          ? entity.amount_captured
-          : typeof entity.amount === 'number'
-            ? entity.amount
-            : undefined,
+      // Razorpay captures the whole amount; there is no amount_captured field.
+      capturedPaise: typeof entity.amount === 'number' ? entity.amount : undefined,
       feePaise: typeof entity.fee === 'number' ? entity.fee : null,
       source: 'WEBHOOK',
     });

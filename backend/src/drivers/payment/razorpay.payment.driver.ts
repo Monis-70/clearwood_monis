@@ -124,7 +124,8 @@ export class RazorpayPaymentDriver implements PaymentDriver {
       supportsSplit: true,
       supportsInstantRefund: true,
       supportsOnHoldTransfers: true,
-      supportsPartialCapture: true,
+      // Razorpay's capture must equal the authorised amount.
+      supportsPartialCapture: false,
       supportsSettlementFetch: true,
       /**
        * Razorpay CAN reverse linked-account transfers via `reverse_all`, but we do not use it: we
@@ -297,7 +298,8 @@ export class RazorpayPaymentDriver implements PaymentDriver {
       providerOrderId: stringOrNull(raw.order_id),
       status: String(raw.status ?? 'created'),
       amountPaise: Number(raw.amount ?? 0),
-      capturedPaise: Number(raw.amount_captured ?? (raw.captured ? (raw.amount ?? 0) : 0)),
+      // Razorpay reports a capture as captured: true; it captures the whole amount or nothing.
+      capturedPaise: raw.captured === true ? Number(raw.amount ?? 0) : 0,
       currency: String(raw.currency ?? 'INR'),
       method: stringOrNull(raw.method),
       methodDetail: stringOrNull(raw.vpa) ?? stringOrNull(raw.bank) ?? stringOrNull(raw.wallet),

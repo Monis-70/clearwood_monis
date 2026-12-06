@@ -1,0 +1,78 @@
+{
+  "checked": "2026-12-06",
+  "source": "https://razorpay.com/docs/api/payments/route/fetch-transfers-payment.md",
+  "request": "GET /v1/payments/{id}/transfers",
+  "status": 200,
+  "body": {
+    "entity": "collection",
+    "count": 2,
+    "items": [
+      {
+        "id": "trf_JJD535tJtk6Yy0",
+        "entity": "transfer",
+        "status": "processed",
+        "source": "pay_JGmCgTEa9OTQcX",
+        "recipient": "acc_IROu8Nod6PXPtZ",
+        "amount": 100,
+        "currency": "INR",
+        "amount_reversed": 0,
+        "notes": {
+          "name": "Gaurav Kumar",
+          "roll_no": "IEC2011025"
+        },
+        "linked_account_notes": ["roll_no"],
+        "on_hold": true,
+        "on_hold_until": 1671222870,
+        "recipient_settlement_id": null,
+        "created_at": 1649933574,
+        "processed_at": 1649933579,
+        "error": {
+          "code": null,
+          "description": null,
+          "reason": null,
+          "field": null,
+          "step": null,
+          "id": "trf_JJD535tJtk6Yy0",
+          "source": null,
+          "metadata": null
+        },
+        "fees": 1,
+        "tax": 0,
+        "settlement_status": "on_hold"
+      },
+      {
+        "id": "trf_JJD536GI6wuz3m",
+        "entity": "transfer",
+        "status": "processed",
+        "source": "pay_JGmCgTEa9OTQcX",
+        "recipient": "acc_IRQWUleX4BqvYn",
+        "amount": 300,
+        "currency": "INR",
+        "amount_reversed": 0,
+        "notes": {
+          "name": "Saurav Kumar",
+          "roll_no": "IEC2011026"
+        },
+        "linked_account_notes": ["roll_no"],
+        "on_hold": false,
+        "on_hold_until": null,
+        "recipient_settlement_id": null,
+        "created_at": 1649933574,
+        "processed_at": 1649933579,
+        "error": {
+          "code": null,
+          "description": null,
+          "reason": null,
+          "field": null,
+          "step": null,
+          "id": "trf_JJD536GI6wuz3m",
+          "source": null,
+          "metadata": null
+        },
+        "fees": 1,
+        "tax": 0,
+        "settlement_status": "pending"
+      }
+    ]
+  }
+}

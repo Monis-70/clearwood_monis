@@ -1,0 +1,21 @@
+{
+  "checked": "2026-12-06",
+  "source": "https://razorpay.com/docs/api/orders/fetch-with-id.md",
+  "request": "GET /v1/orders/{id}",
+  "status": 200,
+  "note": "Status attempted: \"moves from created to attempted when a payment is first attempted\"; the documented statuses are created, attempted and paid.",
+  "body": {
+    "id": "order_DESxiijbl9xjDB",
+    "entity": "order",
+    "amount": 100,
+    "amount_paid": 0,
+    "amount_due": 100,
+    "currency": "INR",
+    "receipt": "rcptid #1",
+    "offer_id": null,
+    "status": "attempted",
+    "attempts": 1,
+    "notes": [],
+    "created_at": 1567675283
+  }
+}

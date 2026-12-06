@@ -1,0 +1,40 @@
+{
+  "checked": "2026-12-06",
+  "source": "https://razorpay.com/docs/api/payments/route/fetch-a-transfer.md",
+  "request": "GET /v1/transfers/{id}",
+  "status": 200,
+  "note": "The documented transfer with status reversed (amount_reversed equal to amount; partially_reversed below it). The statuses are created, pending, processed, failed, reversed and partially_reversed: https://razorpay.com/docs/api/payments/route/transfers-entity.md",
+  "body": {
+    "id": "trf_JJD535tJtk6Yy0",
+    "entity": "transfer",
+    "status": "reversed",
+    "source": "pay_JGmCgTEa9OTQcX",
+    "recipient": "acc_IROu8Nod6PXPtZ",
+    "amount": 100,
+    "currency": "INR",
+    "amount_reversed": 100,
+    "notes": {
+      "name": "Gaurav Kumar",
+      "roll_no": "IEC2011025"
+    },
+    "linked_account_notes": ["roll_no"],
+    "on_hold": true,
+    "on_hold_until": 1671222870,
+    "recipient_settlement_id": null,
+    "created_at": 1649933574,
+    "processed_at": 1649933579,
+    "error": {
+      "code": null,
+      "description": null,
+      "reason": null,
+      "field": null,
+      "step": null,
+      "id": "trf_JJD535tJtk6Yy0",
+      "source": null,
+      "metadata": null
+    },
+    "fees": 1,
+    "tax": 0,
+    "settlement_status": "on_hold"
+  }
+}

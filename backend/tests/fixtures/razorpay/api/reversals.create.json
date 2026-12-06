@@ -1,0 +1,20 @@
+{
+  "checked": "2026-12-06",
+  "source": "https://razorpay.com/docs/api/payments/route/reverse-a-transfer.md",
+  "request": "POST /v1/transfers/{id}/reversals",
+  "status": 200,
+  "note": "\"If a reversal ID is generated, the reversal was successful.\" Several reversals per transfer are allowed; the answer has no status.",
+  "body": {
+    "id": "rvrsl_EB0BWgGDAu7tOz",
+    "entity": "reversal",
+    "transfer_id": "trf_EAznuJ9cDLnF7Y",
+    "amount": 100,
+    "fee": 0,
+    "tax": 0,
+    "currency": "INR",
+    "notes": [],
+    "initiator_id": "CJoeHMNpi0nC7k",
+    "customer_refund_id": null,
+    "created_at": 1580456007
+  }
+}

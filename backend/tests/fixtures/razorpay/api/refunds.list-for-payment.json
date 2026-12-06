@@ -1,0 +1,31 @@
+{
+  "checked": "2026-12-06",
+  "source": "https://razorpay.com/docs/api/refunds/fetch-multiple-refund-payment.md",
+  "request": "GET /v1/payments/{id}/refunds",
+  "status": 200,
+  "body": {
+    "entity": "collection",
+    "count": 1,
+    "items": [
+      {
+        "id": "rfnd_FS8TWyPrCsa0OB",
+        "entity": "refund",
+        "amount": 50000,
+        "currency": "INR",
+        "payment_id": "pay_FPoJKWQQ8lK13n",
+        "notes": {
+          "clientReference": "CW-2026-27-000123-R01"
+        },
+        "receipt": null,
+        "acquirer_data": {
+          "arn": null
+        },
+        "created_at": 1597734071,
+        "batch_id": null,
+        "status": "processed",
+        "speed_processed": "normal",
+        "speed_requested": "optimum"
+      }
+    ]
+  }
+}

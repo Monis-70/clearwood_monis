@@ -1,0 +1,26 @@
+{
+  "checked": "2026-12-06",
+  "source": "https://razorpay.com/docs/api/refunds/fetch-with-id.md",
+  "request": "GET /v1/refunds/{id}",
+  "status": 200,
+  "note": "\"failed\": a normal refund of a payment older than 6 months, or an instant refund the bank rejected.",
+  "body": {
+    "id": "rfnd_FS8TWyPrCsa0OB",
+    "entity": "refund",
+    "amount": 50000,
+    "currency": "INR",
+    "payment_id": "pay_FPoJKWQQ8lK13n",
+    "notes": {
+      "comment": "Customer Notes for Webhooks."
+    },
+    "receipt": null,
+    "acquirer_data": {
+      "arn": null
+    },
+    "created_at": 1597734071,
+    "batch_id": null,
+    "status": "failed",
+    "speed_processed": "normal",
+    "speed_requested": "optimum"
+  }
+}

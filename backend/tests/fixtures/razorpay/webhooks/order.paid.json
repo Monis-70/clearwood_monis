@@ -1,0 +1,64 @@
+{
+  "checked": "2026-12-06",
+  "source": "https://razorpay.com/docs/webhooks/orders.md",
+  "event": "order.paid",
+  "headers": {
+    "x-razorpay-signature": "hex HMAC-SHA256 of the raw body with the webhook secret",
+    "x-razorpay-event-id": "unique per event; the body carries no event id"
+  },
+  "note": "Carries both the payment and the order.",
+  "body": {
+    "entity": "event",
+    "account_id": "acc_BFQ7uQEaa7j2z7",
+    "event": "order.paid",
+    "contains": ["payment", "order"],
+    "payload": {
+      "payment": {
+        "entity": {
+          "id": "pay_DESyzxuld02Zul",
+          "entity": "payment",
+          "amount": 100,
+          "currency": "INR",
+          "status": "captured",
+          "order_id": "order_DESxiijbl9xjDB",
+          "invoice_id": null,
+          "international": false,
+          "method": "upi",
+          "amount_refunded": 0,
+          "refund_status": null,
+          "captured": true,
+          "description": null,
+          "card_id": null,
+          "bank": null,
+          "wallet": null,
+          "vpa": "gaurav.kumar@upi",
+          "email": "gaurav.kumar@example.com",
+          "contact": "+919876543210",
+          "notes": [],
+          "fee": 2,
+          "tax": 0,
+          "error_code": null,
+          "error_description": null,
+          "created_at": 1567675356
+        }
+      },
+      "order": {
+        "entity": {
+          "id": "order_DESxiijbl9xjDB",
+          "entity": "order",
+          "amount": 100,
+          "amount_paid": 100,
+          "amount_due": 0,
+          "currency": "INR",
+          "receipt": "rcptid #1",
+          "offer_id": null,
+          "status": "paid",
+          "attempts": 1,
+          "notes": [],
+          "created_at": 1567675283
+        }
+      }
+    },
+    "created_at": 1567675356
+  }
+}

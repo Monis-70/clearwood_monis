@@ -19,6 +19,11 @@ import type {
   ProviderTransferRequest,
 } from './payment.driver';
 import { ProviderCallError } from './payment.driver';
+import {
+  razorpayShapes,
+  type RazorpayOrderStatus,
+  type RazorpayPaymentStatus,
+} from './razorpay.shapes';
 
 /**
  * A complete offline payment provider.
@@ -49,7 +54,6 @@ export type MockScenario =
   | 'timeout'
   | 'signature-mismatch'
   | 'transfer-failure'
-  | 'partial-capture'
   /** The provider considers the refund and rejects it. TERMINAL: retrying changes nothing. */
   | 'refund-failure'
   /** The refund call never lands. RETRYABLE: nothing happened at the provider. */
@@ -146,7 +150,7 @@ export class MockPaymentDriver implements PaymentDriver {
       supportsSplit: true,
       supportsInstantRefund: true,
       supportsOnHoldTransfers: true,
-      supportsPartialCapture: true,
+      supportsPartialCapture: false,
       supportsSettlementFetch: true,
       // Flipped by `setReversesTransfersWithRefund` so both H5 shapes are testable.
       reversesTransfersWithRefund: this.providerReverses,
@@ -188,13 +192,24 @@ export class MockPaymentDriver implements PaymentDriver {
     };
     this.orders.set(providerOrderId, record);
 
-    return { ...record, raw: { ...record, entity: 'order' } };
+    return { ...record, raw: this.orderEntity(record) };
   }
 
   async fetchOrder(providerOrderId: string): Promise<ProviderOrder> {
     const record = this.orders.get(providerOrderId);
     if (!record) throw AppError.notFound('No such provider order', { providerOrderId });
-    return { ...record, raw: { ...record, entity: 'order' } };
+    return { ...record, raw: this.orderEntity(record) };
+  }
+
+  /** M7 - the order the way Razorpay reports it (`razorpay.shapes`). */
+  private orderEntity(record: MockOrderRecord): Record<string, unknown> {
+    return razorpayShapes.order({
+      id: record.providerOrderId,
+      amount: record.amountPaise,
+      receipt: record.receipt,
+      status: record.status as RazorpayOrderStatus,
+      notes: record.notes,
+    });
   }
 
   /* ----------------------------------------------------------- payments */
@@ -272,8 +287,8 @@ export class MockPaymentDriver implements PaymentDriver {
       throw new AppError(402, 'PAYMENT_FAILED', 'The payment was declined');
     }
 
-    record.capturedPaise =
-      record.scenario === 'partial-capture' ? Math.floor(amountPaise / 2) : amountPaise;
+    // Razorpay captures exactly the authorised amount; there is no partial capture.
+    record.capturedPaise = amountPaise;
     record.status = 'captured';
 
     return { ...this.toProviderPayment(record), currency };
@@ -298,7 +313,7 @@ export class MockPaymentDriver implements PaymentDriver {
       errorSource: failed ? 'customer' : null,
       errorStep: failed ? 'payment_authentication' : null,
       errorReason: failed ? 'payment_failed' : null,
-      raw: { entity: 'payment', ...record },
+      raw: this.paymentEntity(record.providerPaymentId),
     };
   }
 
@@ -317,11 +332,13 @@ export class MockPaymentDriver implements PaymentDriver {
       // fails, because a partial failure is the case worth being able to reproduce.
       const failed = this.scenario === 'transfer-failure' && index === 0;
 
+      const providerTransferId = stableId(
+        'trf_mock',
+        `${providerPaymentId}:${request.account}:${index}`,
+      );
+
       return {
-        providerTransferId: stableId(
-          'trf_mock',
-          `${providerPaymentId}:${request.account}:${index}`,
-        ),
+        providerTransferId,
         providerRecipientId: request.account,
         amountPaise: request.amountPaise,
         feePaise: 0,
@@ -331,7 +348,23 @@ export class MockPaymentDriver implements PaymentDriver {
         settlementStatus: failed ? null : 'pending',
         errorCode: failed ? 'SERVER_ERROR' : null,
         errorDescription: failed ? 'Transfer rejected by the mock simulator' : null,
-        raw: { entity: 'transfer', account: request.account, amount: request.amountPaise },
+        raw: razorpayShapes.transfer({
+          id: providerTransferId,
+          source: providerPaymentId,
+          recipient: request.account,
+          amount: request.amountPaise,
+          status: failed ? 'failed' : 'processed',
+          notes: request.notes ?? {},
+          onHold: request.onHold ?? false,
+          error: failed
+            ? {
+                code: 'SERVER_ERROR',
+                description: 'Transfer rejected by the mock simulator',
+                reason: 'server_error',
+              }
+            : null,
+          view: 'create',
+        }),
       };
     });
 
@@ -363,16 +396,26 @@ export class MockPaymentDriver implements PaymentDriver {
         throw new ProviderCallError('UNKNOWN', 'Simulated timeout during reversal');
       }
 
+      // Unique per call: a real provider never reuses a reversal id, and our schema enforces it.
+      const providerReversalId = stableId(
+        'rvrsl_mock',
+        `${providerTransferId}:${amountPaise}:${this.reversalNonce++}`,
+      );
+
       return {
-        // Unique per call: a real provider never reuses a reversal id, and our schema enforces it.
-        providerReversalId: stableId(
-          'rvrsl_mock',
-          `${providerTransferId}:${amountPaise}:${this.reversalNonce++}`,
-        ),
+        providerReversalId,
         providerTransferId,
         amountPaise,
         status: 'processed',
-        raw: { entity: 'reversal', paymentId, amount: amountPaise },
+        raw: {
+          ...razorpayShapes.reversal({
+            id: providerReversalId,
+            transferId: providerTransferId,
+            amount: amountPaise,
+          }),
+          // Not Razorpay's: which payment the mock filed the transfer under.
+          notes: { paymentId },
+        },
       };
     }
     throw AppError.notFound('No such transfer', { providerTransferId });
@@ -437,8 +480,9 @@ export class MockPaymentDriver implements PaymentDriver {
           }))
         : [];
 
+    const providerRefundId = stableId('rfnd_mock', `${providerPaymentId}:${record.refundedPaise}`);
     const refund: ProviderRefund = {
-      providerRefundId: stableId('rfnd_mock', `${providerPaymentId}:${record.refundedPaise}`),
+      providerRefundId,
       providerPaymentId,
       amountPaise: input.amountPaise,
       status: 'processed',
@@ -447,7 +491,16 @@ export class MockPaymentDriver implements PaymentDriver {
       errorDescription: null,
       clientReference: input.clientReference ?? null,
       reversals,
-      raw: { entity: 'refund', reverseAllTransfers: input.reverseAllTransfers ?? false },
+      raw: razorpayShapes.refund({
+        id: providerRefundId,
+        paymentId: providerPaymentId,
+        amount: input.amountPaise,
+        status: 'processed',
+        notes: {
+          ...(input.notes ?? {}),
+          ...(input.clientReference ? { clientReference: input.clientReference } : {}),
+        },
+      }),
     };
 
     this.refunds.set(refund.providerRefundId, refund);
@@ -482,17 +535,26 @@ export class MockPaymentDriver implements PaymentDriver {
 
     const amountPaise = captured.reduce((sum, entry) => sum + entry.capturedPaise, 0);
     const feePaise = Math.round(amountPaise * 0.02);
+    const providerSettlementId = stableId('setl_mock', `${from.toISOString()}:${to.toISOString()}`);
+    const taxPaise = Math.round(feePaise * 0.18);
 
     return [
       {
-        providerSettlementId: stableId('setl_mock', `${from.toISOString()}:${to.toISOString()}`),
+        providerSettlementId,
         amountPaise: amountPaise - feePaise,
         feePaise,
-        taxPaise: Math.round(feePaise * 0.18),
+        taxPaise,
         utr: 'MOCKUTR0000001',
         status: 'processed',
         settledAt: to.toISOString(),
-        raw: { entity: 'settlement', payments: captured.length },
+        raw: razorpayShapes.settlement({
+          id: providerSettlementId,
+          amount: amountPaise - feePaise,
+          fees: feePaise,
+          tax: taxPaise,
+          utr: 'MOCKUTR0000001',
+          createdAt: Math.floor(to.getTime() / 1000),
+        }),
       },
     ];
   }
@@ -565,20 +627,32 @@ export class MockPaymentDriver implements PaymentDriver {
     };
   }
 
-  /** Test-only: the payment record as the provider would report it, for webhook fixtures. */
+  /**
+   * Test-only: the payment as Razorpay reports it (M7: `razorpay.shapes`, the documented fields and
+   * nothing else - Razorpay has no `amount_captured`; a captured payment is `captured: true`).
+   */
   paymentEntity(providerPaymentId: string): Record<string, unknown> {
     const record = this.payments.get(providerPaymentId);
     if (!record) throw AppError.notFound('No such payment', { providerPaymentId });
 
-    return {
+    const failed = record.status === 'failed';
+    return razorpayShapes.payment({
       id: record.providerPaymentId,
-      entity: 'payment',
-      order_id: record.providerOrderId,
+      orderId: record.providerOrderId,
       amount: record.amountPaise,
-      amount_captured: record.capturedPaise,
-      currency: 'INR',
-      status: record.status,
-      method: record.method,
-    };
+      status: record.status as RazorpayPaymentStatus,
+      amountRefunded: record.refundedPaise,
+      fee: Math.round(record.capturedPaise * 0.02),
+      tax: Math.round(record.capturedPaise * 0.02 * 0.18),
+      error: failed
+        ? {
+            code: 'BAD_REQUEST_ERROR',
+            description: 'Payment failed in the mock simulator',
+            source: 'customer',
+            step: 'payment_authentication',
+            reason: 'payment_failed',
+          }
+        : null,
+    });
   }
 }

@@ -1,0 +1,17 @@
+{
+  "checked": "2026-12-06",
+  "source": "https://razorpay.com/docs/api/refunds/create-normal.md",
+  "request": "POST /v1/payments/{id}/refund",
+  "status": 409,
+  "note": "\"If a request is received while a prior request is still being processed, the system returns a 409 Conflict status code.\" The body is not documented; this is Razorpay's documented error envelope.",
+  "body": {
+    "error": {
+      "code": "BAD_REQUEST_ERROR",
+      "description": "A request with the same idempotency key is already being processed",
+      "source": "NA",
+      "step": "NA",
+      "reason": "NA",
+      "metadata": {}
+    }
+  }
+}
