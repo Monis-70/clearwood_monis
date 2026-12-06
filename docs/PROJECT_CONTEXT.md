@@ -3442,3 +3442,17 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   BC-20's selection test runs for the default, `MOBILE` and `ALL` answers.
 - **REGISTER**: `docs/BC_REGISTER.md` names the test that guards each of BC-19 to BC-25.
 - **BACKWARD COMPATIBILITY**: tests only.
+
+### Part D - the admin's backend gaps and this phase's findings, recorded (not fixed)
+
+- **RECORDED** in `docs/AUDIT.md` with evidence, impact, fix and test: A-170 (navigation,
+  product-relation and tier-price writes carry no version), A-171 (`GET /admin/pricing/settings`
+  omits `shippingTaxClassCode`), A-172 (cart clean-up has no dry run), A-175 (three permission codes
+  guard nothing) - Phase 8; A-173 (enquiry quote, history and order link) and A-174 (staff cannot
+  create an order) - waiting for a product decision; A-177 (every rendition stored twice, source
+  format and WebP) - Phase 6, found by the Phase 2 system design (A-176 was recorded and closed
+  in `8ad5b33`).
+- **LINKED**: the admin's C5 to A-128, C7 to A-152 and C10 to A-066 (an "Admin." line in each).
+  `docs/handoff/ADMIN.md` maps every risk in the admin's register to its backend id.
+- **AUDIT**: 177 findings (116 P2); the phase plan and index carry the new ids; §8 has the Phase 2
+  closure table (Part C adds its rows).

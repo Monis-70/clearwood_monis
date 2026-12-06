@@ -69,14 +69,14 @@ it. Findings that could not be proven are marked **SUSPECTED** and say what is u
 
 |                                                     | P0     | P1     | P2      | Total   |
 | --------------------------------------------------- | ------ | ------ | ------- | ------- |
-| Security and authentication                         | 3      | 7      | 15      | 25      |
-| Orders, checkout, payments, refunds, documents      | 13     | 15     | 11      | 39      |
+| Security and authentication                         | 3      | 7      | 16      | 26      |
+| Orders, checkout, payments, refunds, documents      | 13     | 15     | 12      | 40      |
 | Fulfilment, shipping, returns                       | 1      | 8      | 9       | 18      |
-| Cart, catalog, CMS                                  | 0      | 5      | 16      | 21      |
+| Cart, catalog, CMS                                  | 0      | 5      | 19      | 24      |
 | Data layer                                          | 1      | 0      | 18      | 19      |
-| Reliability, observability, operations              | 0      | 5      | 13      | 18      |
-| Architecture, API quality, contracts, documentation | 0      | 3      | 26      | 29      |
-| **Total**                                           | **18** | **43** | **108** | **169** |
+| Reliability, observability, operations              | 0      | 5      | 14      | 19      |
+| Architecture, API quality, contracts, documentation | 0      | 3      | 28      | 31      |
+| **Total**                                           | **18** | **43** | **116** | **177** |
 
 LIVE P0s (reachable today): A-001 to A-010. LATENT P0s (online payments, Route split): A-011 to A-018.
 Phase 1 closes the LIVE P0s plus A-016 and A-017. A-011 – A-015 and A-018 moved to the start of Phase 3
@@ -93,9 +93,12 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083; A-163, A-164 (found during Phase 1) |
 | 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091; A-166 (found during Phase 1)                                                                                                                                                                                                                       |
 | 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1)                                                                                                                |
-| 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135                                                                                                                                                                                                                         |
+| 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135; A-177 (found by the Phase 2 system design)                                                                                                                                                                             |
 | 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144, A-162 (found during Phase 1)                                                                                                                                                                                    |
-| 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158; A-169 (found during Phase 1)                                                                                                                                                         |
+| 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158; A-169 (found during Phase 1); A-170, A-171, A-172, A-175 (from the admin's risk register, recorded in Phase 2)                                                                       |
+
+A-173 and A-174 wait for a product decision by the lead (`docs/BC_REGISTER.md` status `DECISION`);
+they have no phase until then.
 
 ---
 
@@ -272,7 +275,14 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | [A-167](#a-167) | P1  | LIVE   | CART-scope discount rules and FREE_SHIPPING rule actions are accepted and never applied; every loaded rule is reported as applied                | 5     |
 | [A-168](#a-168) | P2  | LIVE   | Cart, checkout and wishlist loose ends: a billing-only edit drops the saved shipping address, stats count deleted lists, a hard-coded 6 h        | 5     |
 | [A-169](#a-169) | P2  | LIVE   | Recently viewed is never recorded through the API: its `record` handler has no route                                                             | 8     |
+| [A-170](#a-170) | P2  | LIVE   | Navigation, product-relation and tier-price admin writes carry no version: the last save silently wins                                           | 8     |
+| [A-171](#a-171) | P2  | LIVE   | `GET /admin/pricing/settings` does not return `shippingTaxClassCode`, which the PUT accepts                                                      | 8     |
+| [A-172](#a-172) | P2  | LIVE   | Cart clean-up has no dry run: it changes carts at once, with thresholds as low as an hour                                                        | 8     |
+| [A-173](#a-173) | P2  | LIVE   | Business enquiries have no quote, no history and no link to the order they become (product decision)                                             | —     |
+| [A-174](#a-174) | P2  | LIVE   | Staff cannot create an order: every order starts at the storefront checkout (product decision)                                                   | —     |
+| [A-175](#a-175) | P2  | LIVE   | Three permission codes guard nothing: customer, enquiry and audit exports have no endpoint                                                       | 8     |
 | [A-176](#a-176) | P2  | LIVE   | The cache's invalidation epoch never expires, and production Redis was set to evict rate-limit counters                                          | 2     |
+| [A-177](#a-177) | P2  | LIVE   | Every rendition is stored twice, in the source format and as WebP; only WebP is shown                                                            | 6     |
 
 ---
 
@@ -1037,6 +1047,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** Unbounded ContentView and Wishlist growth from anonymous traffic; inflatable banner CTR, FAQ helpfulness and product popularity; coupon-code guessing at 120/min/IP; polluted search analytics.
 - **Fix.** Touch only existing, live entities; per-IP limiters and server-side (IP, day) dedupe on beacons; drop `couponCode` from the quote or put it behind the coupon limiter and full validation; a read-only `GET /wishlists`; an admin search preview that skips the log.
 - **Test.** `POST /content/banners/<unknown>/impression` creates no row; two cookie-less `GET /wishlists` leave the count unchanged and set no cookie.
+- **Admin.** The admin's C10 (`admin_clearwood/docs/CURRENT_STATE.md` §5) has the same root, reads that write: its "Try a search" is logged as a customer search and checking an old address counts a visit; the admin says so beside both tools (recorded in Phase 2).
 
 ### A-067
 
@@ -1595,6 +1606,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** "Who changed this shipping rate, from what, from where" is unanswerable for many money-affecting writes.
 - **Fix.** Audit in services with a typed helper that requires `changes` for updates; write money and security audits in the write's transaction (or an outbox); filters and an index for request id and IP; count audit-write failures.
 - **Test.** A table-driven test over the route inventory: every admin write (except the seven read-only POSTs) leaves an audit row with its request id, with `changesJson` for updates.
+- **Admin.** Reported by the admin as C5 (`admin_clearwood/docs/CURRENT_STATE.md` §5): synonym changes, reindex, popularity recompute, delivery zone, rate and pincode operations and customer-group member changes leave no audit row (recorded in Phase 2).
 
 ### A-129
 
@@ -1811,6 +1823,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** A mistaken range (zone, COD, ETA for a whole band) can be neither seen nor removed.
 - **Fix.** List, update and delete for ranges; deterministic precedence (narrowest, then newest).
 - **Test.** POST a range, GET lists it, DELETE removes it and serviceability falls back.
+- **Admin.** Reported by the admin as C7 (`admin_clearwood/docs/CURRENT_STATE.md` §5): ranges can be created but not listed or deleted (recorded in Phase 2).
 
 ### A-153
 
@@ -1958,6 +1971,60 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Fix.** Mount `POST /api/v1/me/recently-viewed` (guest or customer, rate limited, product must be live) with OpenAPI and a `docs/api` entry, or record the view server-side when a product page is served; log the new endpoint in `docs/CONTRACT_CHANGES.md`.
 - **Test.** Viewing two products through the API lists them newest first in `GET /api/v1/me/recently-viewed`.
 
+### A-170
+
+**Navigation, product-relation and tier-price admin writes carry no version: the last save silently wins.** P2 · admin API, concurrency · LIVE · CONFIRMED · Phase 8 (from the admin's risk register, recorded in Phase 2)
+
+- **Evidence.** `PATCH /api/v1/admin/navigation/items/{id}` (`backend/src/routes/content.routes.ts:379-385`, `navigationItemUpdateSchema` at `shared/src/schemas/cms.ts:452`), `POST /api/v1/admin/navigation/{key}/reorder` (`content.routes.ts:411-417`, `cmsReorderSchema`), `PUT /api/v1/admin/catalog/products/{id}/relations` (`backend/src/routes/adminCatalog.routes.ts:1093-1099`, `productRelationsSchema` at `shared/src/schemas/catalogAdmin.ts:426`) and `PATCH /api/v1/admin/pricing/tier-prices/{id}` (`backend/src/routes/pricing.routes.ts:459-465`, `tierPriceUpdateSchema` at `shared/src/schemas/pricing.ts:256`) take no `version`, and `NavigationMenu`, `NavigationItem`, `ProductRelation` and `TierPrice` (`backend/prisma/schema.prisma:1068`, `:1079`, `:707`, `:892`) have no version column, while products, carts, wishlists and enquiries answer a stale write with 409 `STALE_RESOURCE` (`repositories/versioned.updateVersioned`). Reported by the admin as C4 (`admin_clearwood/docs/CURRENT_STATE.md` §5).
+- **Impact.** Two admins editing one menu, one product's related products or one tier price overwrite each other without a word; a reorder sent from a stale list can undo an item another admin just added or moved. Rare with few admins, but silent.
+- **Fix.** A `version` on the menu (item edits and reorders move it), on `TierPrice`, and for relations the product's own `version`; each write takes the caller's version through `updateVersioned` and answers 409 `STALE_RESOURCE`. An additive, online-safe migration (`version INT NOT NULL DEFAULT 0`) and a logged contract change (an optional field first, required after both clients send it).
+- **Test.** Two PATCHes of one tier price with the same version: the second answers 409 `STALE_RESOURCE` and the first value stays; the same for a navigation item, a menu reorder and a relations PUT.
+
+### A-171
+
+**`GET /admin/pricing/settings` does not return `shippingTaxClassCode`, which the PUT accepts.** P2 · admin API · LIVE · CONFIRMED · Phase 8 (from the admin's risk register, recorded in Phase 2)
+
+- **Evidence.** `shared/src/schemas/pricing.ts:493` — `pricingSettingsSchema.shippingTaxClassCode`, which `PUT /api/v1/admin/pricing/settings` stores as `pricing.shipping_tax_class_code` (`backend/src/modules/pricing/pricingAdmin.service.ts:722`); the GET answers `PricingSettings` (`shared/src/types/pricing.ts:120-130`), built by `backend/src/modules/pricing/pricingContext.loader.ts:93-110`, which resolves the class into `shippingTaxRateBp` and drops its code. Reported by the admin as C8.
+- **Impact.** The pricing settings form cannot show which tax class shipping uses, so a save either re-sends a guess or leaves the field out; the rate alone does not name the class.
+- **Fix.** Add `shippingTaxClassCode: string` to `PricingSettings` and return it (additive; a re-pin for both clients, logged in `docs/CONTRACT_CHANGES.md`).
+- **Test.** PUT `{ shippingTaxClassCode: "GST_12" }`, then GET answers `shippingTaxClassCode: "GST_12"` with `shippingTaxRateBp: 1200`.
+
+### A-172
+
+**Cart clean-up has no dry run: it changes carts at once, with thresholds as low as an hour.** P2 · admin API, cart · LIVE · CONFIRMED · Phase 8 (from the admin's risk register, recorded in Phase 2)
+
+- **Evidence.** `POST /api/v1/admin/carts/cleanup` (`backend/src/routes/cart.routes.ts:961-966`) validates `cartCleanupSchema` (`shared/src/schemas/cart.ts:208-212`: `abandonAfterHours` from 1, `expireGuestAfterDays` and `expireCustomerAfterDays` from 1, no `dryRun`) and runs `cartExpiryService.cleanup` (`backend/src/modules/cart/cartExpiry.service.ts:51-75`), which marks carts ABANDONED and EXPIRED in batches of 500 and answers only the counts. Nothing moves a cart back. Reported by the admin as C9 (accepted there behind an explicit acknowledgement).
+- **Impact.** One mistyped threshold changes thousands of carts before anyone sees a number; with A-051 (cleanup detaches every cart it marks from its owner) each of those shoppers comes back to an empty cart.
+- **Fix.** `dryRun: true` answers the counts (and a sample of cart ids) the same thresholds would change, without writing; the admin shows them before the real run. A-051 (Phase 5) remains the fix for the detach itself.
+- **Test.** A dry run answers the counts a real run with the same thresholds then reports, and no cart changes in between.
+
+### A-173
+
+**Business enquiries have no quote, no history and no link to the order they become.** P2 · leads · LIVE · CONFIRMED · PRODUCT DECISION (from the admin's risk register, recorded in Phase 2)
+
+- **Evidence.** `Enquiry` (`backend/prisma/schema.prisma:755-786`) holds a status, an assignee and one `adminNote`: no quote (amount, validity, lines), no history of notes or status changes, no `orderId`. The admin API is the list, the assignees, one read and `PATCH /api/v1/admin/enquiries/{id}` (`backend/src/routes/enquiry.routes.ts:169-198`), which overwrites the note. Reported by the admin as E1.
+- **Impact.** Bulk and made-to-order enquiries, the business the shop is built around, are handled outside the system: the quote lives in email, each note replaces the last, and nobody can tell which order an enquiry became.
+- **Fix (after the decision).** Decide the flow (a quote in the admin accepted on the storefront, or a record only); then an enquiry history (status changes, notes, assignments), a quote in paise (D5) and an `orderId` link set when the order is placed with the enquiry's reference.
+- **Test.** After the decision: two notes leave two history rows; an order placed from a quoted enquiry links back to it.
+
+### A-174
+
+**Staff cannot create an order: every order starts at the storefront checkout.** P2 · orders · LIVE · CONFIRMED · PRODUCT DECISION (from the admin's risk register, recorded in Phase 2)
+
+- **Evidence.** `backend/src/routes/order.routes.ts:689-850`: the admin order routes list, read, reconcile, change status, cancel and retry transfers; there is no `POST /api/v1/admin/orders`. Orders come only from `POST /api/v1/checkout/{sessionId}/place`. The admin records the flow as "customer orders on the storefront" (`CURRENT_STATE.md` §5, E1).
+- **Impact.** A phone, showroom or enquiry order must be keyed in by the customer, or by staff signed in as the customer; a quoted price cannot be honoured.
+- **Fix (after the decision).** Decide who may create orders and at which prices; then an assisted order that builds a checkout session for a customer or a guest contact, applies an approved quote as an audited price override, and places it through the same `place` path, so stock, coupons, tax and idempotency stay one code path.
+- **Test.** After the decision: an assisted order appears in the customer's account at the quoted price, holds stock exactly like a storefront order, and is audited.
+
+### A-175
+
+**Three permission codes guard nothing: customer, enquiry and audit exports have no endpoint.** P2 · RBAC · LIVE · CONFIRMED · Phase 8 (from the admin's risk register, recorded in Phase 2)
+
+- **Evidence.** `shared/src/enums.ts:1405`, `:1427`, `:1439` define `order.customer.export`, `lead.enquiry.export` and `system.audit.export` in `PERMISSION_CODES`; no route requires any of them (`order.customer.block`, `:1404`, gets its route with AG-1 in Phase 2). Reported by the admin as S2.
+- **Impact.** The role editor offers permissions that do nothing, so an admin who grants "export customers" believes it is controlled, and a future export would ship under a code roles already hold.
+- **Fix.** Build the three exports (paginated, audited, rate-limited, minimal personal data) or retire the codes from `PERMISSION_CODES` and every role by a data migration; then a test that every permission code is required by a route or listed as reserved.
+- **Test.** Over the route inventory: every `PERMISSION_CODES` entry is required by at least one route.
+
 ### A-176
 
 **The cache's invalidation epoch never expires, and production Redis was set to evict rate-limit counters.** P2 · cache, rate limits · LIVE · CONFIRMED · Phase 2 (found by the Phase 2 system design)
@@ -1966,6 +2033,15 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** Under an LRU policy a full Redis evicts rate-limit counters as readily as cache entries, so the credential limits (A-019) silently reset under memory pressure, and a key without a TTL leaves only by eviction. Giving the counter a TTL alone is not enough: an epoch that expired and was incremented again repeats a value a builder already read (ABA) and lets a stale value back in.
 - **Fix.** Each invalidation writes a fresh token with `EX 86400` instead of incrementing; production runs `noeviction` with `maxmemory 768mb` (`docs/SYSTEM_DESIGN.md` §5, `infra/README.md`); `npm run preflight` refuses any other policy when `NODE_ENV=production` and reports it elsewhere.
 - **Test.** `tests/redis-integration.test.ts` (A-176): every key family under a run prefix - cache entries, the epoch, a counter - has a TTL; a value built before an invalidation is refused although the epoch expired in between; the preflight fails `allkeys-lru` in production, reports it in development and passes `noeviction`.
+
+### A-177
+
+**Every rendition is stored twice, in the source format and as WebP; only WebP is shown.** P2 · media, disk · LIVE · CONFIRMED · Phase 6 (found by the Phase 2 system design)
+
+- **Evidence.** `backend/src/modules/media/image.processor.ts:188-194` (`formatsFor`) emits every preset in the source format as well as in the preset's formats (`WEBP` for every preset in `RENDITION_PRESETS`, `shared/src/constants.ts`): a photo gets 16 renditions for 8 labels (`docs/SYSTEM_DESIGN.md` §5 measured 1.52 MB of renditions for a detailed 3840 × 2400 JPEG at `MAX_IMAGE_DIMENSION=4000`). The storefront renders `<picture>` with AVIF and WebP first and uses a source-format rendition only as the `<img>` fallback (`frontend_clearwood/src/lib/media/resolve.ts:41`, `:146-161`), which a browser that supports WebP never downloads.
+- **Impact.** Half of the rendition files, and their encoding time on upload, serve a fallback almost no browser fetches; media is the one store that grows quickly (SYSTEM_DESIGN §5 plans S3 before 100 GB).
+- **Fix.** Emit the source format only for the presets a consumer without WebP needs (the Open Graph size and an email size) and WebP for the rest; measure the saving on the SYSTEM_DESIGN §5 photo; a one-off job (dry run first) removes the redundant files.
+- **Test.** A JPEG upload creates WebP for every preset and JPEG only for the kept presets; the storefront's fallback still resolves.
 
 ---
 
@@ -1992,6 +2068,28 @@ the top). Each failing-first run and its after-fix run are kept with the phase r
 | A-017 | `5d43088` | `refund-execution.test.ts` (second claim, parallel requests, failed retry), `returns.test.ts` (triple "Complete", resumed completion)                                                           | New return status `COMPLETING` in `shared`                                                                                                                                  |
 | A-016 | `c5550f2` | `orders-api.test.ts`: capture after a cancel, late capture after an abandon with a coupon, capture racing an abandon                                                                            | A-014 (Phase 3) stays open: a failed first attempt still fails the order, but its successful retry is now refunded in full instead of kept                                  |
 | A-161 | `2d4952d` | full-suite coverage runs failed in `catalog-hardening.test.ts` › the catalog clock: the collection window, then the new-arrival window; all five clock tests pass with 6 s margins              | Found by the Phase 1 coverage gate; test-only: `d267ad5` widened the collection window, `2d4952d` the other four tests                                                      |
+
+### Phase 2 — storefront gaps (02B) and contract hygiene (2026-12-06)
+
+The design every item follows is `docs/SYSTEM_DESIGN.md` (`09734a0`); each contract change is a row in
+`docs/CONTRACT_CHANGES.md`; each BC and AG id is in `docs/BC_REGISTER.md`.
+
+| Id            | Closed by                       | Test that failed without the fix                                                                                                                                                                                                                         | Notes                                                                                                                                                                                                      |
+| ------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A-104         | `24e83fa`, `5a78af0`, `f7cb1a9` | `catalog.test.ts`: the MAIN menu's category items link where the sitemap lists them (was `/c/sofas`); `storefront-media-contract.test.ts`: tree, detail and landing tiles carry MEDIUM and LARGE (4 failures); `category-listing-count.test.ts` (5 of 6) | BC-4, BC-11, BC-12. Migration `20261206090000_category_listing_count`. `2dd02ae` (test-only, found by the full suite): the BC-11 statement count now waits for listener work an earlier write left running |
+| A-103         | `0904305`                       | `sitemap-live.test.ts` (7 of 13): hidden, scheduled and inactive-parent entries were listed; a page past the last was 200 and cached                                                                                                                     | BC-6. Also fixed: `/sitemap-products-0.xml` answered 500 (a negative offset), found on the way                                                                                                             |
+| A-102         | `10c3e77`                       | `http-cache-headers.test.ts` (12 of 22): every signed-in read was `public`; no `Vary` when the device came from the User-Agent                                                                                                                           | BC-7                                                                                                                                                                                                       |
+| A-058         | `bf6e12c`                       | `rate-limit-bc5.test.ts` (6 of 13): no trusted-render skip, no per-shopper keys                                                                                                                                                                          | BC-5. Production: `INTERNAL_SSR_TOKEN` equals the storefront's `CLEARWOOD_INTERNAL_TOKEN`; nginx strips `X-CW-Internal`                                                                                    |
+| A-019         | `c3e6775`                       | `rate-limit-credentials.test.ts`: 36 of 37                                                                                                                                                                                                               | Strict credential bodies (a tightening, logged); change-password failures count toward the lock                                                                                                            |
+| BC-8          | `97a75cd`                       | `cms-hydration.test.ts`, `http-cache-headers.test.ts`: 8 cases (`device=ALL` was a 422; the announcement ignored the device)                                                                                                                             | No AUDIT id                                                                                                                                                                                                |
+| A-039         | `3fab82c`                       | `orders-api.test.ts`: four cancellation tests (a cancelled order's sold units come back once, in the cancel's transaction)                                                                                                                               | BC-9 and AG-2. Supersedes `db3b51f` (unpushed, `work/phase1-2`); A-030 (`075a02c`, same branch) stays open, Phase 5                                                                                        |
+| A-176         | `8ad5b33`                       | `redis-integration.test.ts` on a real Redis: the epoch had no TTL, the ABA case wrote a stale value, the preflight passed `allkeys-lru`                                                                                                                  | Found by the Phase 2 system design. Production Redis: `maxmemory 768mb`, `noeviction`                                                                                                                      |
+| A-153         | `ff8e180`                       | `storefront-api.test.ts`: a path no slug can match was 422                                                                                                                                                                                               | A loosening: now 200 `NOT_FOUND` with no statement run                                                                                                                                                     |
+| A-147         | `6cb0fc9`                       | `api.test.ts` read the return window as `"7"`; `settings-contract-migration.test.ts` had no migration                                                                                                                                                    | Migration `20261206100000_public_settings_contract` (data only)                                                                                                                                            |
+| A-059         | `a6fd326`                       | `catalog-hardening.test.ts`: after PUT A, B, C, D the collection listed A, B, C, D (C, A, B, D expected)                                                                                                                                                 | New `GET …/collections/{id}/products` in position order                                                                                                                                                    |
+| A-155         | `585c22d`                       | `api.test.ts`: the documented-path list, the exact debt count and the public-route guard (3 of 10)                                                                                                                                                       | The ratchet is closed: the debt is pinned at 139 (all admin routes but two infrastructure routes); the burn-down to 0 stays in Phase 8                                                                     |
+| A-157         | `95ee2bc`                       | `contract-registers.test.ts`: 5 of 6                                                                                                                                                                                                                     | The register and the living handoffs; the clients' re-pins and the handoff's final form stay in Phase 8                                                                                                    |
+| BC-19 – BC-25 | `b043fa4`                       | each fix reverted (or broken) on today's code turns its test red; the new BC-24 case covers every guarded cart write                                                                                                                                     | Tests only; nothing was red on today's code                                                                                                                                                                |
 
 ---
 

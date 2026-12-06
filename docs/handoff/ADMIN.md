@@ -132,6 +132,23 @@ The register is [`docs/BC_REGISTER.md`](../BC_REGISTER.md).
   so "The order stops, its stock is released" is now true; section 3's `3fab82c` row has the
   admin's words for the `RETURNED` reservation status.
 
+Your risk register (`docs/CURRENT_STATE.md` §5) in the backend's `docs/AUDIT.md`:
+
+| Admin risk                    | Backend id                           | Where it stands                                                                                                                      |
+| ----------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| F9 (no customer directory)    | AG-1                                 | the API in Phase 2's C13                                                                                                             |
+| F14-db (old category links)   | BC-22                                | done (`fc67b3e`): `npm run catalog:backfill-category-attributes --workspace backend` lists the missing links, `-- --apply` adds them |
+| S3 (OpenAPI debt)             | A-155                                | the debt is pinned at 139 (`585c22d`), all of it admin routes; the burn-down is Phase 8                                              |
+| S2 (permissions, no endpoint) | A-175 (`order.customer.block`: AG-1) | Phase 8                                                                                                                              |
+| C4 (unversioned writes)       | A-170                                | Phase 8                                                                                                                              |
+| C5 (writes not audited)       | A-128                                | Phase 7                                                                                                                              |
+| C7 (pincode ranges)           | A-152                                | Phase 8                                                                                                                              |
+| C8 (shipping tax class)       | A-171                                | Phase 8                                                                                                                              |
+| C9 (clean-up dry run)         | A-172                                | Phase 8; the detach itself is A-051 (Phase 5)                                                                                        |
+| C10 (reads that write)        | A-066                                | Phase 7                                                                                                                              |
+| E1 (enquiry quote, history)   | A-173                                | waits for a product decision                                                                                                         |
+| admin-created orders          | A-174                                | waits for a product decision                                                                                                         |
+
 ## 7. The local stack
 
 `local-stack/compose.yaml` starts Redis with `--maxmemory-policy allkeys-lru`. Production runs
