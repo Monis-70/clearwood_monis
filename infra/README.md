@@ -143,15 +143,21 @@ In `/etc/redis/redis.conf` (6380 is the port this project reserves for Redis):
 bind 127.0.0.1 -::1
 port 6380
 requirepass <openssl rand -base64 36>
-maxmemory 256mb
-maxmemory-policy allkeys-lru
+maxmemory 768mb
+maxmemory-policy noeviction
 save ""
 appendonly no
 ```
 
 It is a cache, so it is not persisted: a restart costs a cold cache and fresh rate-limit windows,
-nothing else. Every key the app writes has a TTL. Then `sudo systemctl restart redis-server` and, in
-`backend/.env`:
+nothing else. Every key the app writes has a TTL of at most a day (the cache invalidation epoch
+included, A-176), so memory is reclaimed by expiry. **Never an evicting policy:** the rate-limit
+counters live here too, and under `allkeys-lru` (what this guide said before Phase 2) or
+`volatile-lru` a full Redis silently evicts counters and every limit resets. Under `noeviction` a
+full Redis refuses writes instead: the cache serves from MySQL and the limiters count per worker,
+and both log it (sizing: `docs/SYSTEM_DESIGN.md` §5; alert at 80 % `used_memory`).
+`npm run preflight` with `NODE_ENV=production` fails on any other policy. Then
+`sudo systemctl restart redis-server` and, in `backend/.env`:
 
 ```
 CACHE_DRIVER=redis
@@ -266,7 +272,9 @@ npm run preflight
 One pass/fail line per check: Node version, every key present, no placeholder secrets, the database
 reachable, the schema present, every migration applied, and exactly the columns registered in
 `backend/src/db/caseSensitiveColumns.ts` collated `utf8mb4_bin` (any registered column that is not,
-or any binary column that is not registered, is named). It also reports which drivers are **stubs**.
+or any binary column that is not registered, is named). With `CACHE_DRIVER=redis` it also checks
+that Redis is reachable and never evicts (`maxmemory-policy noeviction`; a failure with
+`NODE_ENV=production`, A-176). It also reports which drivers are **stubs**.
 
 Every failure is named at once. Fix them all, then re-run.
 

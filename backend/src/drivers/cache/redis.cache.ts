@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import type { Redis } from 'ioredis';
 
 import { decode, encode } from './cache.codec';
@@ -15,6 +17,14 @@ export interface RedisCacheOptions {
 
 const SCAN_COUNT = 500;
 const REPLAY_INTERVAL_MS = 1_000;
+
+/**
+ * A-176 — every key expires, the epoch included: it outlives the last invalidation by a day. Each
+ * invalidation writes a NEW token rather than incrementing a counter, so an epoch that expired
+ * and came back can never repeat the value a builder read before it (no ABA). Once it has
+ * expired, builders read '0' and cache as normal.
+ */
+const EPOCH_TTL_SECONDS = 86_400;
 
 // Writes only if no invalidation happened since the epoch was read (atomically, in one step).
 const SET_IF_EPOCH = `
@@ -40,9 +50,10 @@ function commonPrefix(values: string[]): string {
  * The shared cache for every worker. Invalidation deletes keys in Redis itself, so an edit handled
  * by one worker is visible to all of them without any messaging between processes.
  *
- * Every invalidation also bumps a shared epoch BEFORE deleting, and `wrap` stores a value only if
- * the epoch it read before building is still current. A worker that read the database just before
- * another worker's write can therefore never put that stale value back after the invalidation.
+ * Every invalidation also replaces a shared epoch BEFORE deleting, and `wrap` stores a value only
+ * if the epoch it read before building is still current. A worker that read the database just
+ * before another worker's write can therefore never put that stale value back after the
+ * invalidation.
  */
 export class RedisCacheDriver implements CacheDriver {
   readonly name = 'redis' as const;
@@ -109,7 +120,7 @@ export class RedisCacheDriver implements CacheDriver {
     try {
       await this.redis
         .multi()
-        .incr(this.epochKey)
+        .set(this.epochKey, randomUUID(), 'EX', EPOCH_TTL_SECONDS)
         .unlink(this.options.keyPrefix + key)
         .exec();
     } catch (error) {
@@ -221,7 +232,7 @@ export class RedisCacheDriver implements CacheDriver {
   private async sweep(prefixes: string[]): Promise<void> {
     try {
       // Epoch first: a value built before this point must not be written after the delete.
-      await this.redis.incr(this.epochKey);
+      await this.redis.set(this.epochKey, randomUUID(), 'EX', EPOCH_TTL_SECONDS);
       await this.unlinkMatching(prefixes);
       for (const prefix of prefixes) this.unconfirmed.delete(prefix);
     } catch (error) {

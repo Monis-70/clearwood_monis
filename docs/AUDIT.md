@@ -89,7 +89,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0 — Audit                                            | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                                                                                                                                                                           |
 | 1 — P0 fixes                                         | A-001 – A-010, A-016, A-017; gate repairs A-160 and A-161 (found during Phase 1)                                                                                                                                                                                                 |
-| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-039 (P1, moved from Phase 5: BC-9 advertises the cancel, which until then kept a confirmed order's units off sale), A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests)                                                    |
+| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-039 (P1, moved from Phase 5: BC-9 advertises the cancel, which until then kept a confirmed order's units off sale), A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests); A-176 (found by the Phase 2 system design)        |
 | 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083; A-163, A-164 (found during Phase 1) |
 | 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091; A-166 (found during Phase 1)                                                                                                                                                                                                                       |
 | 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1)                                                                                                                |
@@ -272,6 +272,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | [A-167](#a-167) | P1  | LIVE   | CART-scope discount rules and FREE_SHIPPING rule actions are accepted and never applied; every loaded rule is reported as applied                | 5     |
 | [A-168](#a-168) | P2  | LIVE   | Cart, checkout and wishlist loose ends: a billing-only edit drops the saved shipping address, stats count deleted lists, a hard-coded 6 h        | 5     |
 | [A-169](#a-169) | P2  | LIVE   | Recently viewed is never recorded through the API: its `record` handler has no route                                                             | 8     |
+| [A-176](#a-176) | P2  | LIVE   | The cache's invalidation epoch never expires, and production Redis was set to evict rate-limit counters                                          | 2     |
 
 ---
 
@@ -1956,6 +1957,15 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** The storefront's "recently viewed" list is always empty; the feature, its merge and its cap are dead code that tests can reach only by calling the service.
 - **Fix.** Mount `POST /api/v1/me/recently-viewed` (guest or customer, rate limited, product must be live) with OpenAPI and a `docs/api` entry, or record the view server-side when a product page is served; log the new endpoint in `docs/CONTRACT_CHANGES.md`.
 - **Test.** Viewing two products through the API lists them newest first in `GET /api/v1/me/recently-viewed`.
+
+### A-176
+
+**The cache's invalidation epoch never expires, and production Redis was set to evict rate-limit counters.** P2 · cache, rate limits · LIVE · CONFIRMED · Phase 2 (found by the Phase 2 system design)
+
+- **Evidence.** `backend/src/drivers/cache/redis.cache.ts:112` and `:224` `INCR` the `{prefix}!epoch` key, which has no TTL; `infra/README.md` configured `maxmemory 256mb` with `maxmemory-policy allkeys-lru`, and nothing checked the policy. The rate-limit counters (`rateLimitStore.ts`) share that Redis.
+- **Impact.** Under an LRU policy a full Redis evicts rate-limit counters as readily as cache entries, so the credential limits (A-019) silently reset under memory pressure, and a key without a TTL leaves only by eviction. Giving the counter a TTL alone is not enough: an epoch that expired and was incremented again repeats a value a builder already read (ABA) and lets a stale value back in.
+- **Fix.** Each invalidation writes a fresh token with `EX 86400` instead of incrementing; production runs `noeviction` with `maxmemory 768mb` (`docs/SYSTEM_DESIGN.md` §5, `infra/README.md`); `npm run preflight` refuses any other policy when `NODE_ENV=production` and reports it elsewhere.
+- **Test.** `tests/redis-integration.test.ts` (A-176): every key family under a run prefix - cache entries, the epoch, a counter - has a TTL; a value built before an invalidation is refused although the epoch expired in between; the preflight fails `allkeys-lru` in production, reports it in development and passes `noeviction`.
 
 ---
 

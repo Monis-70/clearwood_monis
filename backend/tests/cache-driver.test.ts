@@ -280,6 +280,7 @@ class ScriptedRedis extends EventEmitter {
     const queued: (() => Promise<unknown>)[] = [];
     const chain = {
       incr: (key: string) => (queued.push(() => this.incr(key)), chain),
+      set: (key: string, value: string) => (queued.push(() => this.set(key, value)), chain),
       unlink: (...keys: string[]) => (queued.push(() => this.unlink(...keys)), chain),
       exec: async () => {
         const results: unknown[] = [];

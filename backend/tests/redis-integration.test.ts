@@ -351,4 +351,96 @@ describe.skipIf(!redisUrl)('Redis integration (real server)', () => {
       expect(await a.exists(`${prefix}seen`)).toBe(0);
     });
   });
+
+  describe('every key expires, and Redis never evicts (A-176)', () => {
+    it('leaves no key without a TTL, the invalidation epoch included', async () => {
+      const prefix = `${runPrefix}ttl:`;
+      const cache = cacheOn(a, prefix);
+      await cache.set('sf:pdp:a', { a: 1 }, 30);
+      await cache.wrap('cat:tree:all', 60, async () => ['tree']);
+      await cache.del('sf:pdp:a');
+      await cache.delByPrefix('cat:');
+      await cache.wrap('cat:tree:all', 60, async () => ['tree, again']);
+
+      const store = new RedisRateLimitStore(a, `${prefix}rl:auth:customer-login:`);
+      store.init({ windowMs: 60_000 } as Parameters<RedisRateLimitStore['init']>[0]);
+      await store.increment('198.51.100.9');
+
+      const keys = await keysUnder(a, prefix);
+      // G1: every family is there to be checked - cache entries, the epoch and a counter.
+      expect(keys).toEqual(
+        expect.arrayContaining([
+          `${prefix}!epoch`,
+          `${prefix}cat:tree:all`,
+          `${prefix}rl:auth:customer-login:198.51.100.9`,
+        ]),
+      );
+      const ttls = await Promise.all(keys.map(async (key) => [key, await a.pttl(key)] as const));
+      expect(ttls.filter(([, ttl]) => ttl <= 0)).toEqual([]);
+      expect(await a.pttl(`${prefix}!epoch`)).toBeLessThanOrEqual(86_400_000);
+    });
+
+    it('still refuses a value built before an invalidation, whatever became of the epoch', async () => {
+      const prefix = `${runPrefix}ttl-guard:`;
+      const cache = cacheOn(a, prefix);
+      await cache.delByPrefix('sf:');
+
+      // A builder reads the epoch, the epoch expires, an invalidation lands: no stale write. A
+      // counter would have come back as the same number (ABA) and let it through.
+      let started = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const building = cache.wrap('sf:pdp:x', 60, async () => {
+        started = true;
+        await gate;
+        return 'stale';
+      });
+      await vi.waitFor(() => expect(started).toBe(true));
+      await a.unlink(`${prefix}!epoch`);
+      await cache.delByPrefix('sf:');
+      release();
+
+      expect(await building).toBe('stale');
+      expect(await a.exists(`${prefix}sf:pdp:x`)).toBe(0);
+    });
+
+    function preflightWith(env: NodeJS.ProcessEnv): string {
+      try {
+        return execFileSync('npx', ['tsx', 'scripts/preflight.ts'], {
+          cwd: backendRoot,
+          env: { ...process.env, CACHE_DRIVER: 'redis', REDIS_URL: redisUrl, ...env },
+          encoding: 'utf8',
+          shell: true,
+        });
+      } catch (error) {
+        const failure = error as { stdout?: string; stderr?: string };
+        return `${failure.stdout ?? ''}${failure.stderr ?? ''}`;
+      }
+    }
+
+    const policyLine = (output: string) =>
+      output.split(/\r?\n/).find((line) => line.includes('redis never evicts'));
+
+    it('npm run preflight refuses an evicting policy in production and accepts noeviction', async () => {
+      const [, original = 'noeviction'] = (await a.config('GET', 'maxmemory-policy')) as string[];
+
+      try {
+        await a.config('SET', 'maxmemory-policy', 'allkeys-lru');
+        expect(policyLine(preflightWith({ NODE_ENV: 'production' }))).toMatch(
+          /^FAIL .*allkeys-lru; set maxmemory-policy noeviction/,
+        );
+        // Elsewhere it is reported, not refused, so a development stack still starts.
+        expect(policyLine(preflightWith({ NODE_ENV: 'development' }))).toMatch(
+          /^PASS .*allkeys-lru \(refused in production\)/,
+        );
+
+        await a.config('SET', 'maxmemory-policy', 'noeviction');
+        expect(policyLine(preflightWith({ NODE_ENV: 'production' }))).toMatch(
+          /^PASS .*maxmemory \d+ bytes/,
+        );
+      } finally {
+        await a.config('SET', 'maxmemory-policy', original);
+      }
+    }, 180_000);
+  });
 });

@@ -2396,8 +2396,10 @@ literal orderings name their tie-breaker. Paging over equal sort values never re
 
 ### Cache: no stale write after an invalidation
 
-Each driver keeps an invalidation epoch (memory: a counter; Redis: `{prefix}!epoch`, INCR before
-the sweep). `wrap()` reads the epoch before running the producer and stores the result only if
+Each driver keeps an invalidation epoch (memory: a counter; Redis: `{prefix}!epoch`, replaced
+before the sweep by a fresh token with a one-day TTL - A-176: every key expires, and a token cannot
+come back to a value a builder already read, as an expired counter could). `wrap()` reads the epoch
+before running the producer and stores the result only if
 the epoch is unchanged (Redis: Lua compare-and-set). A request that read the database before an
 admin write and its invalidation can return that value but never cache it. CMS pages, SEO sections
 and pincode lookups now go through `wrap()` too.

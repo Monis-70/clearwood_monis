@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import dotenv from 'dotenv';
+import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
 
 import { findPlaceholderSecrets, readExamplePlaceholders } from '../src/config/productionSecrets';
@@ -205,8 +206,82 @@ async function checkDatabase(): Promise<void> {
   }
 }
 
+/* ----------------------------------------------------------------- redis */
+
+/**
+ * A-176 — Redis holds the rate-limit counters as well as the cache, so it must never evict: under
+ * an LRU policy a full Redis drops counters and every limit silently resets. Every key the API
+ * writes expires instead (docs/SYSTEM_DESIGN.md §5). Production refuses any other policy; other
+ * environments are told what production would say.
+ */
+async function checkRedis(): Promise<void> {
+  if (process.env.CACHE_DRIVER !== 'redis') return;
+
+  const url = process.env.REDIS_URL;
+  if (!url) {
+    record('REDIS_URL is set (CACHE_DRIVER=redis)', false);
+    return;
+  }
+
+  let where: string;
+  try {
+    const parsed = new URL(url);
+    where = `${parsed.hostname}:${parsed.port || 6379}`;
+  } catch {
+    record('REDIS_URL parses', false);
+    return;
+  }
+
+  const client = new Redis(url, {
+    lazyConnect: true,
+    connectTimeout: 5_000,
+    maxRetriesPerRequest: 0,
+    enableOfflineQueue: false,
+    retryStrategy: () => null,
+  });
+  // A refused connection is reported below; it must not also crash the process.
+  client.on('error', () => undefined);
+
+  try {
+    await client.connect();
+    record(`redis at ${where} is reachable`, true);
+  } catch (error) {
+    record(
+      `redis at ${where} is reachable`,
+      false,
+      (error as { code?: string }).code ?? 'connection failed',
+    );
+    client.disconnect();
+    return;
+  }
+
+  const production = process.env.NODE_ENV === 'production';
+  const name = 'redis never evicts (maxmemory-policy noeviction)';
+  try {
+    const [, policy = ''] = (await client.config('GET', 'maxmemory-policy')) as string[];
+    const [, maxmemory = '0'] = (await client.config('GET', 'maxmemory')) as string[];
+    const ok = policy === 'noeviction';
+    record(
+      name,
+      ok || !production,
+      ok
+        ? `maxmemory ${maxmemory} bytes`
+        : `${policy}${production ? '' : ' (refused in production)'}; set maxmemory-policy noeviction`,
+    );
+  } catch (error) {
+    record(
+      name,
+      !production,
+      `could not read it (${(error as Error).message.split('\n')[0]}): allow CONFIG GET or check it by hand`,
+    );
+  } finally {
+    client.disconnect();
+  }
+}
+
 async function main(): Promise<void> {
   await checkDatabase();
+  await checkRedis();
 
   const width = Math.max(...checks.map((check) => check.name.length));
 
