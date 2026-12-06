@@ -396,7 +396,8 @@ cartRouter.get('/cart/summary', optionalAuth('CUSTOMER'), asyncHandler(cartContr
 cartRouter.post(
   '/cart/items',
   ...guestGuard,
-  authRateLimit('cart-write'),
+  // BC-5: one budget per shopper (customer, verified guest cart, else IP), not per carrier NAT.
+  authRateLimit('cart-write', { keyBy: 'principal' }),
   idempotency('cart-add-item'),
   validate({ body: cartAddItemSchema }),
   asyncHandler(cartController.addItem),

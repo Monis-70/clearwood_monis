@@ -101,6 +101,30 @@ of it on this machine, set `TRUST_PROXY=loopback` - otherwise every shopper shar
 therefore one rate-limit bucket. Never `true`: the app refuses to boot with it, because it lets any
 client choose its own IP.
 
+### Rate limits behind nginx and the storefront (BC-5)
+
+Production values (owner decision, docs/SYSTEM_DESIGN.md §4):
+
+| Setting                                             | Value                                                                                                               | Why                                                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TRUST_PROXY`                                       | `loopback`                                                                                                          | nginx on this machine is the only proxy; `req.ip` is then the client nginx saw, and limits count per shopper, not per nginx                                                                                                                                                                                                                                                         |
+| `INTERNAL_SSR_TOKEN`                                | 48 random characters (`openssl rand -base64 48`), the **same** value as the storefront's `CLEARWOOD_INTERNAL_TOKEN` | the storefront's server renders all come from 127.0.0.1; with the token AND a loopback socket they skip the global per-IP limit instead of sharing one bucket. Named limits (sign-in, OTP, cart, checkout, tracking) are never skipped                                                                                                                                              |
+| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS`           | `300` / `60000`                                                                                                     | the global budget per client IP (IPv6 per /64). With server renders exempt, one shopper's browser makes well under 30 API calls a minute (cart badge, wishlist, search suggestions, view beacons), so 300 lets about ten shoppers behind one carrier-NAT IPv4 address browse at once while capping a single client at 5 requests a second; nginx's `limit_req` stops floods earlier |
+| `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_MS` | `10` / `60000` (the defaults)                                                                                       | every named limiter: credential routes per IP + the account being tried (and per account alone for sign-in and OTP verify), shopping actions per shopper. No person types ten passwords a minute; ten cart adds a minute per shopper is generous                                                                                                                                    |
+
+nginx, on **every** public `location` that proxies to the API or the storefront:
+
+```nginx
+proxy_set_header X-CW-Internal "";          # never let a client present the SSR token
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Real-IP $remote_addr;
+```
+
+and `listen [::]:443 ssl;` beside `listen 443 ssl;` on the public vhost, so IPv6 shoppers arrive
+with their own address (the API keys IPv6 by /64). The storefront sends the header from its server
+only, over loopback (`http://127.0.0.1:7180`), never from the browser: its `CLEARWOOD_INTERNAL_TOKEN`
+is a server-only variable. Without `INTERNAL_SSR_TOKEN` the API counts every request as before.
+
 ---
 
 ## 2b. Redis

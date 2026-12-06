@@ -28,6 +28,12 @@ export const GUARDED_SECRETS = [
   'ADMIN_SEED_EMAIL',
 ] as const;
 
+/**
+ * Secrets that may be left unset, but are held to the same rules once set: BC-5's token lets a
+ * request past the global rate limit, so a shipped or short value would be a hole, not a default.
+ */
+export const OPTIONAL_GUARDED_SECRETS = ['INTERNAL_SSR_TOKEN'] as const;
+
 /** Short enough that swapping a placeholder for "abc" does not pass. */
 const MINIMUM_LENGTH: Record<string, number> = {
   ADMIN_SEED_EMAIL: 6,
@@ -76,6 +82,17 @@ export function findPlaceholderSecrets(
     }
 
     if (value.length < (MINIMUM_LENGTH[key] ?? DEFAULT_MINIMUM_LENGTH)) {
+      problems.push({ key, reason: 'too short to be a real secret' });
+    }
+  }
+
+  for (const key of OPTIONAL_GUARDED_SECRETS) {
+    const value = env[key];
+    if (value === undefined || value === '') continue;
+
+    if (placeholders.get(key) === value) {
+      problems.push({ key, reason: 'still the placeholder from .env.example' });
+    } else if (value.length < DEFAULT_MINIMUM_LENGTH) {
       problems.push({ key, reason: 'too short to be a real secret' });
     }
   }

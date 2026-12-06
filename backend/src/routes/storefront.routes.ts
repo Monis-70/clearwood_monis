@@ -635,7 +635,8 @@ storefrontRouter.get(
 storefrontRouter.post(
   '/catalog/products/:slug/view',
   optionalAuth('CUSTOMER'),
-  authRateLimit('product-view'),
+  // BC-5: one budget per shopper (customer, verified guest cart, else IP), not per carrier NAT.
+  authRateLimit('product-view', { keyBy: 'principal' }),
   validate({ params: slugParamSchema, body: viewBeaconSchema }),
   asyncHandler(storefrontController.recordView),
 );

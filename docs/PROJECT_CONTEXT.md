@@ -3176,3 +3176,30 @@ differed from what 02B assumed.
   parent are left out; `listingCount` equals the listing `totalCount` for four categories; landing
   children agree; the tree stays one cold statement; a category never counted is filled by the
   next quiet reconcile pass. `query-budgets.test.ts` holds every ceiling.
+
+### BC-5 - rate limits that work behind a server-rendered storefront and carrier NAT
+
+- **WHY**: every storefront server render and proxy check reaches the API from 127.0.0.1, so they
+  all shared one `RATE_LIMIT_MAX` bucket (the storefront's `x-cw-internal` header was ignored), and
+  shoppers behind one carrier NAT shared one cart-write and product-view budget (AUDIT A-058).
+- **ENDPOINTS**: every `/api` route (the global limiter); `POST /cart/items` (`cart-write`) and
+  `POST /catalog/products/{slug}/view` (`product-view`).
+- **RESPONSE CHANGE**: none in shape. New optional `INTERNAL_SSR_TOKEN` (32+ characters when set,
+  `[TUNE]` in `.env.example`, refused by the production guard when short or a shipped placeholder).
+  `apiRateLimiter` skips a request only when the token is configured, `x-cw-internal` equals it
+  (`timingSafeEqual`, equal lengths) AND the TCP peer is loopback (`127.0.0.1`, `::1`, or its
+  IPv4-mapped form) - the socket, never `req.ip`, so `X-Forwarded-For` cannot fake it
+  (`middleware/rateLimitKeys.isTrustedSsrRequest`). With the token unset nothing changes. The
+  named limiters are never skipped. `authRateLimit(bucket, { keyBy: 'principal' })` keys on the
+  customer id when signed in, else on a valid signed `cw_cart` session (verified by
+  `parseCartCookie`, digested so the id never sits in a key), else on the client IP; only
+  `cart-write` and `product-view` use it. Production values and the nginx lines: `infra/README.md`
+  ("Rate limits behind nginx and the storefront").
+- **BACKWARD COMPATIBILITY**: unchanged until the token is configured on both sides.
+- **TESTS**: `rate-limit-bc5.test.ts` - the skip holds only with the token on a loopback socket;
+  not from a non-loopback socket; not when `X-Forwarded-For` claims loopback; not with a wrong,
+  different-length or unconfigured token; a render with the token passes a limit of one while
+  others are counted; with the token unset the limiter counts exactly as before; a named limiter
+  is enforced token or not; two guest carts behind one IP get a budget each and each is still
+  limited; forged cart cookies share the IP's budget; a customer keys on the customer; the
+  production guard accepts an unset or real token and refuses a short or placeholder one.

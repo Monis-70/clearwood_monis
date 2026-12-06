@@ -1,8 +1,10 @@
-import rateLimit, { type RateLimitRequestHandler } from 'express-rate-limit';
+import type { RequestHandler } from 'express';
+import rateLimit from 'express-rate-limit';
 
 import { env, isTest } from '../config/env';
 import { AppError } from '../utils/AppError';
 
+import { principalKey } from './rateLimitKeys';
 import { rateLimitStore } from './rateLimitStore';
 
 /**
@@ -23,25 +25,60 @@ export function rateLimitKey(
   return `${bucket}:${req.ip ?? 'unknown'}:${String(identifier).toLowerCase().slice(0, 120)}`;
 }
 
-/** A tighter limiter for credential endpoints and public forms (see rateLimitKey). */
-export function authRateLimit(
+export interface AuthRateLimitOptions {
+  /**
+   * `ip+identifier` (the default): the credential rule above. `principal` (BC-5): the shopper -
+   * customer, verified guest cart, else IP - for shopping actions behind a carrier NAT.
+   */
+  keyBy?: 'ip+identifier' | 'principal';
+  /** `false`: a public form, keyed on the client alone. */
+  byIdentifier?: boolean;
+}
+
+/** What the environment decides; tests pass their own to exercise a limiter directly. */
+export interface RateLimitTuning {
+  limit: number;
+  windowMs: number;
+  /** The suite skips every limiter, so concurrency tests are not throttled. */
+  skip: () => boolean;
+}
+
+const defaultTuning = (): RateLimitTuning => ({
+  limit: env.AUTH_RATE_LIMIT_MAX,
+  windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+  skip: () => isTest,
+});
+
+/**
+ * A named limiter for credential endpoints, public forms and shopping actions (see rateLimitKey
+ * and `keyBy`). Never skipped for the trusted SSR token: only the global API limiter is (BC-5).
+ */
+export function createAuthRateLimit(
   bucket: string,
-  options: { byIdentifier?: boolean } = {},
-): RateLimitRequestHandler {
+  options: AuthRateLimitOptions = {},
+  tuning: RateLimitTuning = defaultTuning(),
+): RequestHandler {
   return rateLimit({
-    windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
-    limit: env.AUTH_RATE_LIMIT_MAX,
+    windowMs: tuning.windowMs,
+    limit: tuning.limit,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     store: rateLimitStore(`auth:${bucket}`),
-    skip: () => isTest,
-    keyGenerator: (req) => rateLimitKey(bucket, req, options.byIdentifier ?? true),
+    skip: tuning.skip,
+    keyGenerator: (req) =>
+      options.keyBy === 'principal'
+        ? `${bucket}:${principalKey(req)}`
+        : rateLimitKey(bucket, req, options.byIdentifier ?? true),
     handler: (_req, _res, next) => {
       next(
         AppError.tooManyRequests(
-          `Too many attempts — try again in ${Math.round(env.AUTH_RATE_LIMIT_WINDOW_MS / 1000)}s.`,
+          `Too many attempts — try again in ${Math.round(tuning.windowMs / 1000)}s.`,
         ),
       );
     },
   });
+}
+
+export function authRateLimit(bucket: string, options: AuthRateLimitOptions = {}): RequestHandler {
+  return createAuthRateLimit(bucket, options);
 }

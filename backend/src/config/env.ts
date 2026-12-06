@@ -383,6 +383,13 @@ const envSchema = z
       .optional(),
     STOREFRONT_REVALIDATE_SECRET: z.string().min(32).optional(),
 
+    /**
+     * BC-5: the shared secret the storefront's server sends as `x-cw-internal` on its renders
+     * (its CLEARWOOD_INTERNAL_TOKEN). With it, AND a loopback socket, a request skips the global
+     * per-IP limiter (never a named one). Unset: nothing is skipped. 32+ characters when set.
+     */
+    INTERNAL_SSR_TOKEN: z.string().min(32).optional(),
+
     WHATSAPP_NUMBER: z.string().min(1).default('919999999999'),
     SUPPORT_PHONE: z.string().min(1).default('+91 99999 99999'),
     SUPPORT_EMAIL: z.string().min(1).default('care@clearwood.local'),
