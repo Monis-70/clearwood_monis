@@ -3371,3 +3371,28 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `catalog-hardening.test.ts` - order C, A, B; a PUT of A, B, C, D leaves the storefront
   collection and the GET at C, A, B, D (it was A, B, C, D); the GET pages with `total` and
   `hasNext`; removing A keeps C, B, D in place; a repeated id is 422 and changes nothing.
+
+### A-155 - every public route is documented, and the debt count is exact
+
+- **WHY**: the OpenAPI ratchet asserted `count <= 176` while the debt was 172, so new debt could hide
+  in the slack and documenting a route never had to lower the recorded count; and 23 routes the
+  storefront calls (cart, wishlists, addresses, recently viewed, sign-out, email verification) had
+  no OpenAPI entry, so their contract was the code (AUDIT A-155 counted 19 at audit time).
+- **ENDPOINTS**: none added or changed. Documented: `DELETE /cart`, `DELETE /cart/coupon`,
+  `POST /cart/reorder`, `POST /cart/items/{lineId}/save-for-later|move-to-cart|move-to-wishlist`,
+  `POST /wishlists`, `PATCH|DELETE /wishlists/{id}`, `POST /wishlists/{id}/items`,
+  `PATCH|DELETE /wishlists/{id}/items/{itemId}`, `POST /wishlists/{id}/items/{itemId}/move-to-cart`,
+  `POST|DELETE /wishlists/{id}/share`, `DELETE /me/recently-viewed`, `POST /me/addresses`,
+  `GET|PATCH|DELETE /me/addresses/{id}`, `POST /me/addresses/{id}/default`, `POST /auth/logout`,
+  `POST /auth/email/send-verification`, with their `If-Match`/`version` conflicts (409
+  `CART_CONFLICT`, 409 `STALE_RESOURCE`) and their real error codes (a full address book is 422
+  `ADDRESS_LIMIT_REACHED`; deleting the default list is 422 `WISHLIST_DEFAULT`).
+- **RATCHET**: `api.test.ts` pins `openapiDebt.count` to exactly `DEBT_CEILING` (139), so
+  documenting a route lowers both in the same change, and asserts that nothing outside
+  `/api/v1/admin` is in the debt except `GET /openapi.json` and `GET /media-signed/*` (neither is
+  an API call). Every route Phase 2 adds or changes is documented. OpenAPI debt 162 → 139: 137
+  admin routes remain for the Phase 8 burn-down.
+- **BACKWARD COMPATIBILITY**: documentation only.
+- **TESTS**: `api.test.ts` - the documented-path list (252 paths), the exact count, and the
+  public-route guard; all three fail on the previous commit. `docs/api/08-cart.http` and
+  `03-auth.http` gained an example for each of the 13 routes that had none.

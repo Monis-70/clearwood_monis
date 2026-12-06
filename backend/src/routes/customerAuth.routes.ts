@@ -289,6 +289,35 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: 'post',
+  path: path('/email/send-verification'),
+  tags: ['Customer auth'],
+  summary: 'Email the signed-in customer a link to confirm their address',
+  description:
+    'Without an email on the profile: 422 VALIDATION_ERROR. An already-verified address answers ' +
+    '200 and sends nothing. Cookie callers send X-CSRF-Token.',
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ sent: z.literal(true) })), 'Sent'),
+    ...unauthorised,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/logout'),
+  tags: ['Customer auth'],
+  summary: 'Sign this device out',
+  description:
+    "Revokes this device's session (the refresh cookie's, else the access token's) and clears the " +
+    'cw_cus_* cookies; 200 whether or not a session was found. Cookie callers send X-CSRF-Token.',
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ loggedOut: z.literal(true) })), 'Signed out'),
+    ...commonErrorResponses,
+  },
+});
+
 export const customerAuthRouter: Router = Router();
 
 /*

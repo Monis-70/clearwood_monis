@@ -9,10 +9,13 @@ import { mountedRoutes, normalise, routeRegistrations } from './helpers/routes';
 const app = createApp();
 
 /**
- * The debt ceiling. Lowering this is how the backlog is burned down; raising it is a review
- * failure. Prompt 15/16 owns taking it to zero.
+ * The exact debt count (A-155). Documenting a route lowers it in the same change; adding a route
+ * to the debt is a review failure. Prompt 15/16 owns taking it to zero.
  */
-const DEBT_CEILING = 176;
+const DEBT_CEILING = 139;
+
+/** The only routes outside the admin API that may stay undocumented: neither is an API call. */
+const UNDOCUMENTED_INFRA_ROUTES = ['GET /media-signed/*', 'GET /openapi.json'];
 
 describe('GET /api/v1/version', () => {
   it('reports the active driver for every external dependency', async () => {
@@ -229,9 +232,11 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/webhooks/{id}/replay',
       '/api/v1/admin/wishlists/stats',
       '/api/v1/auth/change-password',
+      '/api/v1/auth/email/send-verification',
       '/api/v1/auth/email/verify',
       '/api/v1/auth/forgot-password',
       '/api/v1/auth/login',
+      '/api/v1/auth/logout',
       '/api/v1/auth/me',
       '/api/v1/auth/otp/request',
       '/api/v1/auth/otp/verify',
@@ -242,8 +247,12 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/cart/coupon',
       '/api/v1/cart/items',
       '/api/v1/cart/items/{lineId}',
+      '/api/v1/cart/items/{lineId}/move-to-cart',
+      '/api/v1/cart/items/{lineId}/move-to-wishlist',
+      '/api/v1/cart/items/{lineId}/save-for-later',
       '/api/v1/cart/merge',
       '/api/v1/cart/pincode',
+      '/api/v1/cart/reorder',
       '/api/v1/cart/summary',
       '/api/v1/cart/validate',
       '/api/v1/catalog/attributes',
@@ -288,6 +297,8 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/content/testimonials',
       '/api/v1/enquiries',
       '/api/v1/me/addresses',
+      '/api/v1/me/addresses/{id}',
+      '/api/v1/me/addresses/{id}/default',
       '/api/v1/me/orders',
       '/api/v1/me/orders/{orderNumber}',
       '/api/v1/me/orders/{orderNumber}/cancel',
@@ -312,6 +323,11 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/webhooks/razorpay',
       '/api/v1/wishlists',
       '/api/v1/wishlists/shared/{token}',
+      '/api/v1/wishlists/{id}',
+      '/api/v1/wishlists/{id}/items',
+      '/api/v1/wishlists/{id}/items/{itemId}',
+      '/api/v1/wishlists/{id}/items/{itemId}/move-to-cart',
+      '/api/v1/wishlists/{id}/share',
       '/health',
       '/ready',
       '/robots.txt',
@@ -359,10 +375,21 @@ describe('OpenAPI (R7)', () => {
     ).toEqual([]);
   });
 
-  it('never lets the documentation debt grow', () => {
-    // The recorded count is the ratchet. It may fall, never rise.
+  it('pins the documentation debt to its exact count', () => {
+    // Equality, not a ceiling (A-155): documenting a route must lower the recorded count with it.
     expect(openapiDebt.routes.length).toBe(openapiDebt.count);
-    expect(openapiDebt.count).toBeLessThanOrEqual(DEBT_CEILING);
+    expect(openapiDebt.count).toBe(DEBT_CEILING);
+  });
+
+  it('documents every route outside the admin API', () => {
+    // The storefront (and any other public caller) never depends on an undocumented route.
+    expect(
+      openapiDebt.routes.filter(
+        (route) =>
+          !route.split(' ')[1].startsWith('/api/v1/admin/') &&
+          !UNDOCUMENTED_INFRA_ROUTES.includes(route),
+      ),
+    ).toEqual([]);
   });
 
   it('records no debt for a route that is already documented', async () => {

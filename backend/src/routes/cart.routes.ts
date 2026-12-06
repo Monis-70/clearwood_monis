@@ -314,6 +314,337 @@ registry.registerPath({
   },
 });
 
+/* A-155 — every storefront route that had no contract (Phase 2). */
+
+const wishlistSchema = registry.register(
+  'Wishlist',
+  z
+    .object({
+      id: z.string(),
+      name: z.string(),
+      isDefault: z.boolean(),
+      isPublic: z.boolean(),
+      shareToken: z.string().nullable(),
+      itemCount: z.number().int(),
+      items: z.array(anyObject),
+      version: z.number().int(),
+    })
+    .passthrough(),
+);
+
+const addressSchema = registry.register(
+  'Address',
+  z
+    .object({
+      id: z.string(),
+      label: z.string().nullable(),
+      type: z.string(),
+      usage: z.string(),
+      fullName: z.string(),
+      phone: z.string(),
+      line1: z.string(),
+      city: z.string(),
+      stateCode: z.string(),
+      pincode: z.string(),
+      isDefaultShipping: z.boolean(),
+      isDefaultBilling: z.boolean(),
+      version: z.number().int(),
+    })
+    .passthrough(),
+);
+
+const lineMove = (
+  suffix: string,
+  summary: string,
+  body?: Parameters<typeof jsonContent>[0],
+): void => {
+  registry.registerPath({
+    method: 'post',
+    path: `${API_PREFIX}/cart/items/{lineId}/${suffix}`,
+    tags: ['Cart'],
+    summary,
+    request: {
+      params: lineParamSchema,
+      headers: ifMatchHeaders,
+      ...(body ? { body: jsonContent(body, 'Where to') } : {}),
+    },
+    responses: {
+      200: jsonContent(successBodySchema(cartSchema), 'Cart'),
+      ...staleCart,
+      ...notFoundResponse,
+      ...commonErrorResponses,
+    },
+  });
+};
+
+lineMove('save-for-later', 'Move a line to the "saved for later" list on the same cart');
+lineMove('move-to-cart', 'Move a saved-for-later line back into the cart');
+lineMove(
+  'move-to-wishlist',
+  'Move a line to a wishlist (the default list unless `wishlistId` is given)',
+  moveToWishlistSchema,
+);
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/cart/reorder`,
+  tags: ['Cart'],
+  summary: "Set the order of the cart's lines",
+  request: { headers: ifMatchHeaders, body: jsonContent(cartReorderSchema, 'Positions') },
+  responses: {
+    200: jsonContent(successBodySchema(cartSchema), 'Cart'),
+    ...staleCart,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${API_PREFIX}/cart`,
+  tags: ['Cart'],
+  summary: 'Empty the cart and drop its coupon',
+  request: { headers: ifMatchHeaders },
+  responses: {
+    200: jsonContent(successBodySchema(cartSchema), 'The emptied cart'),
+    ...staleCart,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${API_PREFIX}/cart/coupon`,
+  tags: ['Cart'],
+  summary: 'Remove the applied coupon',
+  request: { headers: ifMatchHeaders },
+  responses: {
+    200: jsonContent(successBodySchema(cartSchema), 'Cart'),
+    ...staleCart,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/wishlists`,
+  tags: ['Wishlist'],
+  summary: 'Create a named wishlist',
+  request: { body: jsonContent(wishlistCreateSchema, 'List') },
+  responses: {
+    201: jsonContent(successBodySchema(wishlistSchema), 'Wishlist'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${API_PREFIX}/wishlists/{id}`,
+  tags: ['Wishlist'],
+  summary: 'Rename a wishlist or make it public',
+  description: 'Send the `version` you read; a newer list answers 409 STALE_RESOURCE.',
+  request: { params: idParamSchema, body: jsonContent(wishlistUpdateSchema, 'Change') },
+  responses: {
+    200: jsonContent(successBodySchema(wishlistSchema), 'Wishlist'),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'STALE_RESOURCE'),
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${API_PREFIX}/wishlists/{id}`,
+  tags: ['Wishlist'],
+  summary: 'Delete a wishlist (never the default one: 422 WISHLIST_DEFAULT)',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ deleted: z.literal(true) })), 'Deleted'),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/wishlists/{id}/items`,
+  tags: ['Wishlist'],
+  summary: 'Add a product to a wishlist',
+  request: { params: idParamSchema, body: jsonContent(wishlistAddItemSchema, 'Item') },
+  responses: {
+    201: jsonContent(successBodySchema(wishlistSchema), 'Wishlist'),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${API_PREFIX}/wishlists/{id}/items/{itemId}`,
+  tags: ['Wishlist'],
+  summary: "Change an item's priority or note",
+  request: {
+    params: wishlistItemParamSchema,
+    body: jsonContent(wishlistUpdateItemSchema, 'Change'),
+  },
+  responses: {
+    200: jsonContent(successBodySchema(wishlistSchema), 'Wishlist'),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${API_PREFIX}/wishlists/{id}/items/{itemId}`,
+  tags: ['Wishlist'],
+  summary: 'Remove an item from a wishlist',
+  request: { params: wishlistItemParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(wishlistSchema), 'Wishlist'),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/wishlists/{id}/items/{itemId}/move-to-cart`,
+  tags: ['Wishlist'],
+  summary: 'Put a wishlist item in the cart (and take it off the list unless told not to)',
+  request: {
+    params: wishlistItemParamSchema,
+    body: jsonContent(wishlistMoveToCartSchema, 'Quantity'),
+  },
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.object({ wishlist: wishlistSchema, cart: cartSchema })),
+      'Both, as they are now',
+    ),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/wishlists/{id}/share`,
+  tags: ['Wishlist'],
+  summary: 'Share a wishlist: a token for `GET /wishlists/shared/{token}`',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ shareToken: z.string() })), 'Share token'),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${API_PREFIX}/wishlists/{id}/share`,
+  tags: ['Wishlist'],
+  summary: 'Stop sharing a wishlist (the old link answers 404)',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ revoked: z.literal(true) })), 'Revoked'),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${API_PREFIX}/me/addresses/{id}`,
+  tags: ['Address'],
+  summary: 'One address from the signed-in customer address book',
+  security: [{ customerCookie: [] }],
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(addressSchema), 'Address'),
+    ...unauthorised,
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/me/addresses`,
+  tags: ['Address'],
+  summary: 'Add an address',
+  description:
+    'Supports `Idempotency-Key` (A-003). Past the per-customer limit 422 ADDRESS_LIMIT_REACHED ' +
+    '(`details.max`).',
+  security: [{ customerCookie: [] }],
+  request: { body: jsonContent(addressCreateSchema, 'Address') },
+  responses: {
+    201: jsonContent(successBodySchema(addressSchema), 'Address'),
+    ...unauthorised,
+    ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'ADDRESS_LIMIT_REACHED, VALIDATION_ERROR'),
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${API_PREFIX}/me/addresses/{id}`,
+  tags: ['Address'],
+  summary: 'Change an address',
+  description: 'Send the `version` you read; a newer address answers 409 STALE_RESOURCE.',
+  security: [{ customerCookie: [] }],
+  request: { params: idParamSchema, body: jsonContent(addressUpdateSchema, 'Change') },
+  responses: {
+    200: jsonContent(successBodySchema(addressSchema), 'Address'),
+    ...unauthorised,
+    ...notFoundResponse,
+    ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'STALE_RESOURCE'),
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${API_PREFIX}/me/addresses/{id}`,
+  tags: ['Address'],
+  summary: 'Delete an address',
+  security: [{ customerCookie: [] }],
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ deleted: z.literal(true) })), 'Deleted'),
+    ...unauthorised,
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/me/addresses/{id}/default`,
+  tags: ['Address'],
+  summary: 'Make an address the default for shipping, billing or both',
+  security: [{ customerCookie: [] }],
+  request: { params: idParamSchema, query: addressDefaultQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(addressSchema), 'Address'),
+    ...unauthorised,
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${API_PREFIX}/me/recently-viewed`,
+  tags: ['Cart'],
+  summary: "Clear the caller's recently viewed list",
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.object({ cleared: z.number().int() })),
+      'How many entries were removed',
+    ),
+    ...commonErrorResponses,
+  },
+});
+
 registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/carts`,

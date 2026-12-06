@@ -140,6 +140,22 @@ Content-Type: application/json
 
 { "strategy": "SUM_QUANTITIES" }
 
+### 18a. Drag the lines into a new order; `position` is the slot each named line moves to.
+# @name merged
+GET {{api}}/cart
+
+###
+POST {{api}}/cart/reorder
+Content-Type: application/json
+
+{ "items": [{ "lineId": "{{merged.response.body.data.lines.0.id}}", "position": 1 }] }
+
+### 18b. Take the coupon off; the breakdown re-prices without it.
+DELETE {{api}}/cart/coupon
+
+### 18c. Empty the cart: every line goes and the coupon with them.
+DELETE {{api}}/cart
+
 ### ------------------------------------------------------- addresses
 
 ### 19. Pincode autofill + serviceability in one call — the form and the cart cannot disagree.
@@ -171,6 +187,16 @@ Content-Type: application/json
 
 @addressId = {{newAddress.response.body.data.id}}
 
+### 22a. Read it back.
+# @name oneAddress
+GET {{api}}/me/addresses/{{addressId}}
+
+### 22b. Edit it. `version` is the one last read; an older one answers 409 STALE_RESOURCE.
+PATCH {{api}}/me/addresses/{{addressId}}
+Content-Type: application/json
+
+{ "landmark": "Opposite the lake", "version": {{oneAddress.response.body.data.version}} }
+
 ### 23. Make it the default. Exactly one default per usage survives.
 POST {{api}}/me/addresses/{{addressId}}/default?usage=SHIPPING
 
@@ -184,6 +210,48 @@ DELETE {{api}}/me/addresses/{{addressId}}
 GET {{api}}/wishlists
 
 @listId = {{lists.response.body.data.0.id}}
+
+### 25a. A second, named list.
+# @name newList
+POST {{api}}/wishlists
+Content-Type: application/json
+
+{ "name": "Living room ideas", "isPublic": false }
+
+@newListId = {{newList.response.body.data.id}}
+
+### 25b. Put the velvet sofa on it (by productId or slug); priority and note are optional.
+# @name listed
+POST {{api}}/wishlists/{{newListId}}/items
+Content-Type: application/json
+
+{ "productId": "{{productId}}", "variantId": "{{beigeVelvet}}", "priority": "HIGH" }
+
+@itemId = {{listed.response.body.data.items.0.id}}
+
+### 25c. Change the item's priority, note or position.
+PATCH {{api}}/wishlists/{{newListId}}/items/{{itemId}}
+Content-Type: application/json
+
+{ "priority": "LOW", "note": "Check the colour in daylight" }
+
+### 25d. Rename the list. `version` is the one last read; an older one answers 409 STALE_RESOURCE.
+PATCH {{api}}/wishlists/{{newListId}}
+Content-Type: application/json
+
+{ "name": "Living room", "version": {{newList.response.body.data.version}} }
+
+### 25e. Copy the item into the cart and keep it listed; answers both the list and the cart.
+POST {{api}}/wishlists/{{newListId}}/items/{{itemId}}/move-to-cart
+Content-Type: application/json
+
+{ "qty": 1, "removeFromList": false }
+
+### 25f. Take the item off the list.
+DELETE {{api}}/wishlists/{{newListId}}/items/{{itemId}}
+
+### 25g. Delete the list. The default list answers 422 WISHLIST_DEFAULT.
+DELETE {{api}}/wishlists/{{newListId}}
 
 ### 26. Share it.
 # @name shared

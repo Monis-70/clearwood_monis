@@ -271,6 +271,11 @@ Content-Type: application/json
 
 { "marketingOptIn": true }
 
+### 26a. Email the demo customer (24) a link that confirms their address; MAIL_DRIVER=log prints it.
+### A profile without an email answers 422; an already-verified address answers 200, sends nothing.
+POST {{api}}/auth/email/send-verification
+Authorization: Bearer {{customerLogin.response.body.$.data.tokens.accessToken}}
+
 ### 27. A blocked customer cannot even request a code (403 ACCOUNT_DISABLED)
 POST {{api}}/auth/otp/request
 Content-Type: application/json
