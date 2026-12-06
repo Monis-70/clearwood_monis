@@ -16,6 +16,7 @@ import type {
   SplitMode,
   SplitScope,
   TransferStatus,
+  VerifyPaymentOutcome,
   WebhookStatus,
 } from '../enums';
 import type { PriceBreakdown, PriceComponent } from './pricing';
@@ -251,6 +252,13 @@ export interface VerifyPaymentResultDto {
   paymentStatus: PaymentStatus;
   /** True when the webhook got there first — the verify call is then a happy no-op (L3). */
   alreadyConfirmed: boolean;
+  /**
+   * A-031 - what to tell the shopper (docs/handoff/STOREFRONT.md has the words). CONFIRMED only
+   * when Razorpay says the payment is captured; PAYMENT_PENDING: ask again (verify is idempotent).
+   */
+  outcome: VerifyPaymentOutcome;
+  /** REFUND_REQUESTED: the amount being returned to the shopper, in paise; null otherwise. */
+  refundPaise: number | null;
 }
 
 /* ------------------------------------------------------------- payments */

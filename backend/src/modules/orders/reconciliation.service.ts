@@ -237,6 +237,11 @@ export const reconciliationService = {
         await this.recheckLater(order.id, decision.until, context);
         return 'WAITING';
       case 'EXPIRE':
+        // A-031 - an order verify asked about early is never given up before its hold lapses.
+        if (order.expiresAt && order.expiresAt > context.now) {
+          await orderRepository.schedulePaymentCheck(order.id, order.expiresAt);
+          return 'WAITING';
+        }
         return this.expire(order, EXPIRY_NOTES[decision.reason]);
     }
   },

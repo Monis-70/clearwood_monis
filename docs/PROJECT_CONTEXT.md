@@ -1075,19 +1075,31 @@ shipping zone cannot leave a stale delivery promise on an address form.
 
 ### The five laws
 
-| #      | Law                                    | How it is enforced                                                                                                                                    |
-| ------ | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1** | The client never sends an amount       | `placeOrderSchema` is `.strict()` — a body containing `amountPaise` is a 422, not a silent ignore. Every paise is recomputed server-side at placement |
-| **L2** | An order is immutable money            | The whole `PriceBreakdown` is frozen into `breakdownJson` plus per-line `componentsJson`; reads replay the snapshot and never re-quote                |
-| **L3** | The webhook is the source of truth     | The browser's verify call and the webhook funnel into one idempotent `confirmPayment`; every event is persisted before it is acted on                 |
-| **L4** | Money movement is double-entry         | Order → Payment → PaymentTransfer → Settlement, Refund → TransferReversal, with `ledgerIntegrity.verifyOrder()` asserting it balances                 |
-| **L5** | Nothing is held without a release path | Every `StockReservation` has an expiry and an owner; `releaseHolds()` is the single exit, driven by failure, abandonment, cancellation and the sweep  |
+| #      | Law                                    | How it is enforced                                                                                                                                                                                                       |
+| ------ | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **L1** | The client never sends an amount       | `placeOrderSchema` is `.strict()` — a body containing `amountPaise` is a 422, not a silent ignore. Every paise is recomputed server-side at placement                                                                    |
+| **L2** | An order is immutable money            | The whole `PriceBreakdown` is frozen into `breakdownJson` plus per-line `componentsJson`; reads replay the snapshot and never re-quote                                                                                   |
+| **L3** | The webhook is the source of truth     | The browser's verify call and the webhook funnel into one idempotent `confirmPayment`; every event is persisted before it is acted on. Verify confirms only a payment Razorpay reports captured, read back first (A-031) |
+| **L4** | Money movement is double-entry         | Order → Payment → PaymentTransfer → Settlement, Refund → TransferReversal, with `ledgerIntegrity.verifyOrder()` asserting it balances                                                                                    |
+| **L5** | Nothing is held without a release path | Every `StockReservation` has an expiry and an owner; `releaseHolds()` is the single exit, driven by failure, abandonment, cancellation and the sweep                                                                     |
 
 ### The order state machine
 
 `orderStateMachine.transition()` is the ONLY way an order's status changes. It validates the edge,
-runs the guard, writes `OrderStatusHistory`, emits an event and audits — so there is one place that
-decides what is legal and no way for a new caller to bypass it.
+runs the guard, writes `OrderStatusHistory` in the status's own transaction, emits an event and
+audits — so there is one place that decides what is legal and no way for a new caller to bypass it.
+The confirmation's move (`confirmCaptureIn`, A-029) runs inside the payment's transaction instead.
+
+**Verify reads the payment back (AUDIT A-031).** A valid checkout signature proves the shopper
+finished Razorpay's checkout, not that the money was captured. `POST /checkout/verify` reads the
+payment from Razorpay once (M6) and answers `outcome`: CONFIRMED only for a payment Razorpay reports
+captured; PAYMENT_PENDING for an authorised one (recorded AUTHORIZED, the order keeps its hold;
+Razorpay captures it in AUTOMATIC mode, the worker's reconciliation in MANUAL) or when Razorpay
+could not be asked (a 200, never a 5xx hiding a payment: the webhook or the worker settles it, and
+verify may be asked again); PAYMENT_FAILED for a failed attempt (the order stays payable, A-014);
+REFUND_REQUESTED with `refundPaise` when the money reached an order closed or paid first (A-016).
+Verify schedules the order's payment check for now, so reconciliation looks at it before its hold
+lapses — and never expires an order whose hold is still running.
 
 | From                                 | May become                                                             |
 | ------------------------------------ | ---------------------------------------------------------------------- |

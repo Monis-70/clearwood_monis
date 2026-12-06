@@ -236,16 +236,20 @@ export const orderRepository = {
   },
 
   /**
-   * Unpaid orders whose hold has lapsed and that are due a payment check - the reconciliation
-   * sweep's input (L5, A-015). One never checked comes first, then the longest-waiting check, so
+   * Unpaid orders due a payment check - the reconciliation sweep's input (L5, A-015): those whose
+   * hold lapsed (before `lapsedBefore`) and are not scheduled for later, and every order whose
+   * scheduled check is due (A-031: verify schedules one for an authorised or unanswered payment
+   * before the hold lapses). One never checked comes first, then the longest-waiting check, so
    * orders still waiting on Razorpay never crowd out the rest of a bounded batch.
    */
   findPaymentChecksDue(lapsedBefore: Date, now: Date, limit: number): Promise<OrderWithDetail[]> {
     return prisma.order.findMany({
       where: {
         status: 'PENDING_PAYMENT',
-        expiresAt: { lt: lapsedBefore },
-        OR: [{ paymentCheckAt: null }, { paymentCheckAt: { lte: now } }],
+        OR: [
+          { expiresAt: { lt: lapsedBefore }, paymentCheckAt: null },
+          { paymentCheckAt: { lte: now } },
+        ],
       },
       include: withDetail,
       orderBy: [{ paymentCheckAt: { sort: 'asc', nulls: 'first' } }, { expiresAt: 'asc' }],

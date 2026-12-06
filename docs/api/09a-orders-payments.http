@@ -197,7 +197,10 @@ Content-Type: application/json
 { "id": "evt_unsigned", "event": "payment.captured", "payload": {} }
 
 ### 15. The browser's optimistic path, for comparison. Idempotent: if the webhook already
-### confirmed the order this answers happily with `alreadyConfirmed: true`. What follows the
+### confirmed the order this answers happily with `alreadyConfirmed: true`. Verify reads the payment
+### back from Razorpay first (A-031): `outcome` is CONFIRMED only for a captured payment, else
+### PAYMENT_PENDING (ask again), PAYMENT_FAILED (the order stays payable) or REFUND_REQUESTED with
+### `refundPaise` (it reached an order closed or already paid). What follows the
 ### confirmation - the Route transfers and the confirmation email - comes from the clearwood-worker
 ### within ~15 s (A-029); without a worker, `npm run job -- order-follow-up` in backend/.
 POST {{api}}/checkout/verify

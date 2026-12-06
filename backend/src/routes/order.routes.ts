@@ -237,10 +237,13 @@ registry.registerPath({
   tags: ['Checkout'],
   summary: 'Verify a completed payment signature',
   description:
-    'The optimistic path. Constant-time HMAC verification; idempotent, so it is a happy no-op if ' +
-    'the webhook confirmed the order first. A payment captured for an order that was closed first ' +
-    '(cancelled, expired, abandoned or failed) never revives it: the answer carries that status with ' +
-    'paymentStatus CAPTURED, and a full refund is requested at once (A-016).',
+    'The optimistic path. Constant-time HMAC verification, then one bounded read of the payment ' +
+    'from Razorpay (A-031): the order is confirmed only when Razorpay says the payment is ' +
+    'captured. `outcome` says what to tell the shopper: CONFIRMED; PAYMENT_PENDING (authorised, ' +
+    'or Razorpay could not be asked — never a 5xx; the webhook or the worker settles it, and ' +
+    'verify may be called again, it is idempotent); PAYMENT_FAILED (this attempt failed, the ' +
+    'order stays payable); REFUND_REQUESTED with `refundPaise` (the money arrived for an order ' +
+    'that was closed or already paid, which it never revives: A-016).',
   request: { body: { content: { 'application/json': { schema: verifyPaymentSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Verification result'),

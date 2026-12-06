@@ -212,6 +212,22 @@ export type WebhookStatus = (typeof WEBHOOK_STATUSES)[number];
 export const WebhookStatus = enumFrom(WEBHOOK_STATUSES);
 export const isWebhookStatus = guard(WEBHOOK_STATUSES);
 
+/**
+ * A-031 - what `POST /checkout/verify` tells the shopper. CONFIRMED only when Razorpay says the
+ * payment is captured; PAYMENT_PENDING while it is authorised, unanswered or not yet known (the
+ * worker confirms it); PAYMENT_FAILED when Razorpay says this attempt failed (the order stays
+ * payable); REFUND_REQUESTED when the money arrived for an order that was closed or already paid
+ * (A-016). The words are in docs/handoff/STOREFRONT.md.
+ */
+export const VERIFY_PAYMENT_OUTCOMES = [
+  'CONFIRMED',
+  'PAYMENT_PENDING',
+  'PAYMENT_FAILED',
+  'REFUND_REQUESTED',
+] as const;
+export type VerifyPaymentOutcome = (typeof VERIFY_PAYMENT_OUTCOMES)[number];
+export const VerifyPaymentOutcome = enumFrom(VERIFY_PAYMENT_OUTCOMES);
+
 /** A hold on stock. Every RESERVED row has an expiry and an owner — see L5. */
 export const RESERVATION_STATUSES = [
   'RESERVED',

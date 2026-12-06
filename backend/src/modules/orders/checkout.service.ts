@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 
 import { Prisma } from '@prisma/client';
-import type { CheckoutUnavailableCode, OrderChannel, PaymentProvider } from '@shared/enums';
+import type {
+  CheckoutUnavailableCode,
+  OrderChannel,
+  OrderStatus,
+  PaymentProvider,
+  VerifyPaymentOutcome,
+} from '@shared/enums';
 import type { AddressCreateInput } from '@shared/schemas/cart';
 import type { CheckoutInitInput, CheckoutPatchInput, PlaceOrderInput } from '@shared/schemas/order';
 import type { CartIssueDto } from '@shared/types/cart';
@@ -18,6 +24,7 @@ import { codEnabled, env, onlinePaymentsEnabled } from '../../config/env';
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { payment as paymentDriver } from '../../container';
+import type { ProviderPayment } from '../../drivers/payment';
 import { cartService } from '../cart/cart.service';
 import { cartPricingService } from '../cart/cartPricing.service';
 import { cartValidationService } from '../cart/cartValidation.service';
@@ -36,12 +43,12 @@ import {
   stockReservationRepository,
   type OrderWithDetail,
 } from '../../repositories/order.repository';
-import { paymentRepository } from '../../repositories/payment.repository';
+import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 import { notificationService } from '../notifications/notification.service';
 
 import { orderNumberService } from './orderNumber.service';
-import { orderStateMachine, type TransitionContext } from './orderStateMachine';
+import { COMMITTED_STATUSES, orderStateMachine, type TransitionContext } from './orderStateMachine';
 
 /**
  * Checkout.
@@ -571,6 +578,13 @@ export const checkoutService = {
   /**
    * The browser's optimistic confirmation. Everything it does is also reachable from the webhook,
    * so this is a convenience, never the only path (L3).
+   *
+   * A-031 - a valid signature proves the shopper finished Razorpay's checkout, not that the money
+   * was captured. So verify reads the payment back - one bounded call (M6) - and confirms only a
+   * payment Razorpay reports captured. An authorised one is recorded AUTHORIZED and the order
+   * waits (A-015) for Razorpay to capture it (AUTOMATIC) or the worker to (MANUAL); the worker is
+   * asked to look now. A read that fails is never a 5xx hiding a payment: the shopper is told it
+   * is pending and may ask again, and the webhook or the worker settles it.
    */
   async verifyPayment(input: {
     providerOrderId: string;
@@ -607,24 +621,104 @@ export const checkoutService = {
     });
 
     const alreadyConfirmed = order.paymentStatus === 'CAPTURED';
-
-    const { order: confirmed } = await this.confirmPayment({
-      orderId: order.id,
-      paymentId: paymentRow.id,
-      providerPaymentId: input.providerPaymentId,
-      signature: input.signature,
-      source: 'VERIFY',
-    });
-
-    return {
-      orderId: confirmed.id,
-      orderNumber: confirmed.orderNumber,
-      status: confirmed.status as VerifyPaymentResultDto['status'],
-      paymentStatus: confirmed.paymentStatus as VerifyPaymentResultDto['paymentStatus'],
-      alreadyConfirmed,
+    const confirmWith = async (provider: ProviderPayment | null) => {
+      const { order: after, outcome } = await this.confirmPayment({
+        orderId: order.id,
+        paymentId: paymentRow.id,
+        providerPaymentId: input.providerPaymentId,
+        signature: input.signature,
+        ...(provider
+          ? {
+              method: provider.method,
+              methodDetail: provider.methodDetail,
+              // Razorpay captures the whole authorised amount or nothing.
+              capturedPaise: provider.amountPaise,
+              feePaise: provider.feePaise,
+            }
+          : {}),
+        source: 'VERIFY',
+      });
+      return this.verifyAnswer(after, paymentRow.id, outcome, alreadyConfirmed);
     };
+
+    // The webhook recorded the capture first: there is nothing to ask Razorpay.
+    if (paymentRow.status === 'CAPTURED') return confirmWith(null);
+
+    let provider: ProviderPayment;
+    try {
+      provider = await paymentDriver.fetchPayment(input.providerPaymentId);
+    } catch (error) {
+      logger.warn(
+        { err: error, orderId: order.id, providerPaymentId: input.providerPaymentId },
+        'verify could not read the payment from Razorpay; the webhook or the worker settles it',
+      );
+      await orderRepository.schedulePaymentCheck(order.id, new Date());
+      return this.verifyAnswer(order, paymentRow.id, 'PENDING', alreadyConfirmed);
+    }
+
+    switch (provider.status) {
+      case 'captured':
+      case 'refunded':
+        return confirmWith(provider);
+      case 'failed':
+        // A-014 - this attempt failed; the order stays payable with another.
+        await paymentRepository.advance(paymentRow.id, 'FAILED', {
+          failedAt: new Date(),
+          errorCode: provider.errorCode,
+          errorDescription: provider.errorDescription,
+          errorSource: provider.errorSource,
+          errorStep: provider.errorStep,
+          errorReason: provider.errorReason,
+        });
+        return this.verifyAnswer(order, paymentRow.id, 'FAILED', alreadyConfirmed);
+      default:
+        if (provider.status === 'authorized') {
+          await paymentRepository.advance(paymentRow.id, 'AUTHORIZED', {
+            authorizedAt: new Date(),
+            providerSignature: input.signature,
+            ...(provider.method ? { method: provider.method } : {}),
+          });
+        }
+        // AUTOMATIC: Razorpay captures it and its webhook confirms the order; MANUAL: the worker
+        // captures it. Either way reconciliation looks at it on its next run, not after the hold.
+        await orderRepository.schedulePaymentCheck(order.id, new Date());
+        return this.verifyAnswer(order, paymentRow.id, 'PENDING', alreadyConfirmed);
+    }
   },
 
+  /** A-031 - what verify answers, from what happened to this payment and the order as it is now. */
+  async verifyAnswer(
+    order: OrderWithDetail,
+    paymentId: string,
+    happened: ConfirmationOutcome | 'PENDING' | 'FAILED',
+    alreadyConfirmed: boolean,
+  ): Promise<VerifyPaymentResultDto> {
+    const refund = await refundRepository.findByClientReference(
+      `${order.orderNumber}/${paymentId}/REFUND`,
+    );
+    const paidByThis =
+      COMMITTED_STATUSES.includes(order.status as OrderStatus) &&
+      (order.confirmedPaymentId ?? paymentId) === paymentId;
+
+    const outcome: VerifyPaymentOutcome =
+      happened === 'FAILED'
+        ? 'PAYMENT_FAILED'
+        : happened === 'REFUND_REQUESTED' || (happened !== 'PENDING' && refund)
+          ? 'REFUND_REQUESTED'
+          : happened === 'CONFIRMED' || (happened === 'UNCHANGED' && paidByThis)
+            ? 'CONFIRMED'
+            : 'PAYMENT_PENDING';
+
+    return {
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      status: order.status as VerifyPaymentResultDto['status'],
+      paymentStatus: order.paymentStatus as VerifyPaymentResultDto['paymentStatus'],
+      alreadyConfirmed,
+      outcome,
+      refundPaise: outcome === 'REFUND_REQUESTED' ? (refund?.amountPaise ?? null) : null,
+    };
+  },
   /**
    * The one place a payment confirms an order. Called by verify, by the webhook and by
    * reconciliation, any number of times (L3).

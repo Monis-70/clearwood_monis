@@ -13,6 +13,7 @@ import { refundIdempotencyKey } from '../src/drivers/payment';
 import { razorpayShapes } from '../src/drivers/payment/razorpay.shapes';
 import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
+import { orderService } from '../src/modules/orders/order.service';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import { WEBHOOK_LEASE_MS, webhookService } from '../src/modules/orders/webhook.service';
 import {
@@ -1228,6 +1229,145 @@ describe('a webhook is stored and answered at once, then processed by the worker
     });
     const processed = await eventOf(answer);
     expect(processed).toMatchObject({ status: 'PROCESSED', relatedEntityType: 'Order' });
+  });
+});
+
+describe('verify confirms only what Razorpay says is captured (A-031)', () => {
+  const PAYMENT_READ = (providerPaymentId: string) =>
+    new RegExp(`/v1/payments/${providerPaymentId}$`);
+
+  function attemptOf(providerPaymentId: string) {
+    return prisma.payment.findFirstOrThrow({ where: { providerPaymentId } });
+  }
+
+  function heldUnits(orderId: string) {
+    return prisma.stockReservation.count({ where: { orderId, status: 'RESERVED' } });
+  }
+
+  it('leaves an authorised payment AUTHORIZED with the order waiting, and confirms once Razorpay captures it', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const completed = fake.pay(placed.providerOrderId, 'authorized');
+    fake.outbox.splice(0);
+
+    const answer = await placed.shopper.post('/checkout/verify', completed);
+
+    expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+    expect(answer.body.data).toMatchObject({
+      outcome: 'PAYMENT_PENDING',
+      status: 'PENDING_PAYMENT',
+      paymentStatus: 'PENDING',
+      refundPaise: null,
+    });
+    expect(fake.calls('GET', PAYMENT_READ(completed.providerPaymentId))).toHaveLength(1);
+    expect(await attemptOf(completed.providerPaymentId)).toMatchObject({ status: 'AUTHORIZED' });
+    expect(await heldUnits(placed.orderId)).toBe(1);
+
+    // Razorpay captures it (AUTOMATIC) and its webhook confirms the order.
+    fake.capturePayment(completed.providerPaymentId);
+    await fake.deliver(deliver);
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+
+    const again = await placed.shopper.post('/checkout/verify', completed);
+    expect(again.body.data).toMatchObject({ outcome: 'CONFIRMED', alreadyConfirmed: true });
+  });
+
+  it('in MANUAL capture mode, the worker captures what verify found authorised, without waiting for the hold', async () => {
+    await paymentAdminService.updateSettings({ captureMode: 'MANUAL' });
+    try {
+      const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+      const completed = fake.pay(placed.providerOrderId, 'authorized');
+      fake.outbox.splice(0);
+
+      const answer = await placed.shopper.post('/checkout/verify', completed);
+      expect(answer.body.data).toMatchObject({ outcome: 'PAYMENT_PENDING' });
+      const captures = fake.calls('POST', /\/capture$/).length;
+
+      // The hold has not lapsed; verify asked the worker to look now.
+      await reconciliationService.run();
+
+      expect(
+        fake
+          .calls('POST', /\/capture$/)
+          .slice(captures)
+          .map((call) => call.path),
+      ).toEqual([`/v1/payments/${completed.providerPaymentId}/capture`]);
+      expect(await orderStatus(placed.orderId)).toEqual({
+        status: 'CONFIRMED',
+        paymentStatus: 'CAPTURED',
+      });
+    } finally {
+      await paymentAdminService.updateSettings({ captureMode: 'AUTOMATIC' });
+    }
+  });
+
+  it('answers pending, never a 5xx, when Razorpay cannot be asked, and the webhook confirms it later', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const completed = fake.pay(placed.providerOrderId, 'captured');
+    const hooks = fake.outbox.splice(0);
+    fake.inject(
+      { method: 'GET', path: PAYMENT_READ(completed.providerPaymentId) },
+      { kind: 'status', status: 503 },
+    );
+
+    const answer = await placed.shopper.post('/checkout/verify', completed);
+
+    expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+    expect(answer.body.data).toMatchObject({
+      outcome: 'PAYMENT_PENDING',
+      status: 'PENDING_PAYMENT',
+    });
+    expect(await heldUnits(placed.orderId)).toBe(1);
+
+    fake.outbox.push(...hooks);
+    await fake.deliver(deliver);
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    const again = await placed.shopper.post('/checkout/verify', completed);
+    expect(again.body.data).toMatchObject({ outcome: 'CONFIRMED' });
+  });
+
+  it('tells the shopper a payment for an order closed first is being returned, and how much', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    // The shopper approves the payment only after the order was cancelled.
+    await orderService.cancelForCustomer(null, placed.orderNumber, { reason: 'CUSTOMER_REQUEST' });
+    const completed = fake.pay(placed.providerOrderId, 'captured');
+    fake.outbox.splice(0);
+
+    const answer = await placed.shopper.post('/checkout/verify', completed);
+
+    expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+    expect(answer.body.data).toMatchObject({
+      outcome: 'REFUND_REQUESTED',
+      refundPaise: placed.amountPaise,
+      status: 'CANCELLED',
+      paymentStatus: 'CAPTURED',
+    });
+    // Asked again, the same answer and no second refund.
+    const again = await placed.shopper.post('/checkout/verify', completed);
+    expect(again.body.data).toMatchObject({ outcome: 'REFUND_REQUESTED' });
+    expect(await prisma.refund.count({ where: { orderId: placed.orderId } })).toBe(1);
+  });
+
+  it('records a failed attempt and keeps the order payable', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    const completed = fake.pay(placed.providerOrderId, 'failed');
+    fake.outbox.splice(0);
+
+    const answer = await placed.shopper.post('/checkout/verify', completed);
+
+    expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+    expect(answer.body.data).toMatchObject({
+      outcome: 'PAYMENT_FAILED',
+      status: 'PENDING_PAYMENT',
+      paymentStatus: 'PENDING',
+    });
+    expect(await attemptOf(completed.providerPaymentId)).toMatchObject({ status: 'FAILED' });
+    expect(await heldUnits(placed.orderId)).toBe(1);
   });
 });
 
