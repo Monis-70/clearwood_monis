@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 
 import { prisma } from '../src/config/prisma';
+import { orderRepository } from '../src/repositories/order.repository';
+import { refundRepository } from '../src/repositories/payment.repository';
 import { refundIdempotencyKey } from '../src/drivers/payment';
 import { razorpayShapes } from '../src/drivers/payment/razorpay.shapes';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
@@ -899,5 +901,72 @@ describe('a payment never moves backwards (A-032)', () => {
       status: 'CONFIRMED',
       paymentStatus: 'CAPTURED',
     });
+  });
+});
+
+describe('a refund is verified, and booked, once however many runs overlap (A-034)', () => {
+  const REFUND_READS = /\/v1\/payments\/[^/]+\/refunds/;
+
+  /** A refund Razorpay holds as pending: executed, its capacity reserved, not booked. */
+  async function refundPendingAtRazorpay(paid: { orderNumber: string; itemId: string }) {
+    fake.refundStartsAs = 'pending';
+    try {
+      const refund = await approvedRefundOfOneUnit(paid);
+      await refundService.execute(refund.id);
+      return refund;
+    } finally {
+      fake.refundStartsAs = 'processed';
+    }
+  }
+
+  it('lets one of two overlapping verifications ask Razorpay and book the refund', async () => {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 2, pay: payAtRazorpay });
+    const lost = await approvedRefundOfOneUnit(paid);
+    fake.inject({ method: 'POST', path: /\/refund$/ }, { kind: 'lost-after-commit' });
+    await expect(refundService.execute(lost.id)).rejects.toMatchObject({
+      code: 'REFUND_PENDING_VERIFICATION',
+    });
+    const waiting = await refundPendingAtRazorpay(paid);
+    expect(await moneyOf(paid.orderId)).toEqual({
+      refundedPaise: 0,
+      refundReservedPaise: lost.amountPaise + waiting.amountPaise,
+    });
+    const reads = fake.calls('GET', REFUND_READS).length;
+
+    await Promise.all([
+      reconciliationService.verifyPendingRefunds(),
+      reconciliationService.verifyPendingRefunds(),
+    ]);
+
+    expect(fake.calls('GET', REFUND_READS)).toHaveLength(reads + 1);
+    expect(await moneyOf(paid.orderId)).toEqual({
+      refundedPaise: lost.amountPaise,
+      refundReservedPaise: waiting.amountPaise,
+    });
+    expect(await prisma.refund.findUniqueOrThrow({ where: { id: lost.id } })).toMatchObject({
+      status: 'PROCESSED',
+      executionLockedAt: null,
+    });
+    fake.outbox.splice(0);
+  });
+
+  it('books a processed refund once when two settle it at the same moment', async () => {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 2, pay: payAtRazorpay });
+    const first = await refundPendingAtRazorpay(paid);
+    const second = await refundPendingAtRazorpay(paid);
+
+    // Razorpay processed the first; two settlements of it race to book it.
+    expect(await refundRepository.advance(first.id, 'PROCESSED')).toBe(true);
+    const order = (await orderRepository.findById(paid.orderId))!;
+    await Promise.all([
+      refundService.applyToOrder(order, first.id),
+      refundService.applyToOrder(order, first.id),
+    ]);
+
+    expect(await moneyOf(paid.orderId)).toEqual({
+      refundedPaise: first.amountPaise,
+      refundReservedPaise: second.amountPaise,
+    });
+    fake.outbox.splice(0);
   });
 });

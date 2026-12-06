@@ -583,6 +583,34 @@ export const refundRepository = {
     });
   },
 
+  /**
+   * A-034 - a verification claims the refund before it asks Razorpay or writes anything: a
+   * compare-and-set on the lock as it was read, so of two runs that read the same refund only one
+   * verifies it. The settle paths clear the lock; `releaseVerification` clears it otherwise.
+   */
+  async claimForVerification(
+    refund: { id: string; status: string; executionLockedAt: Date | null },
+    at: Date,
+  ): Promise<boolean> {
+    const { count } = await prisma.refund.updateMany({
+      where: {
+        id: refund.id,
+        status: refund.status,
+        executionLockedAt: refund.executionLockedAt,
+      },
+      data: { executionLockedAt: at },
+    });
+    return count === 1;
+  },
+
+  /** Ends a verification's claim when it left the refund as it was. */
+  releaseVerification(id: string, claimedAt: Date) {
+    return prisma.refund.updateMany({
+      where: { id, executionLockedAt: claimedAt },
+      data: { executionLockedAt: null },
+    });
+  },
+
   /** H6 - refunds an operator has to look at, because no automated path can resolve them. */
   needsAttention(olderThan: Date) {
     return prisma.refund.findMany({

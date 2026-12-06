@@ -333,6 +333,10 @@ export const reconciliationService = {
       const payment = await paymentRepository.findById(refund.paymentId);
       if (!payment?.providerPaymentId) continue;
 
+      // A-034 - claimed first: of two runs that read this refund, only one asks and decides.
+      const claimedAt = new Date();
+      if (!(await refundRepository.claimForVerification(refund, claimedAt))) continue;
+
       try {
         const reference = refund.clientReference ?? refund.refundNumber;
         // The id when Razorpay gave us one; otherwise our reference, which rides in its notes.
@@ -389,6 +393,10 @@ export const reconciliationService = {
           { refundNumber: refund.refundNumber, err: error },
           'could not verify a pending refund — left for the next sweep',
         );
+      } finally {
+        // The claim goes back whatever happened; the settle paths cleared it already, and then
+        // this matches nothing.
+        await refundRepository.releaseVerification(refund.id, claimedAt);
       }
     }
 
