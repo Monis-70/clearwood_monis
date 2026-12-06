@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 
 import type { AuditAction, AuditSeverity, AuthRealm, PrincipalType } from '@shared/enums';
@@ -77,27 +78,49 @@ export function diff(
     : { before: changedBefore, after: changedAfter };
 }
 
+/** The stored row for an entry: defaults, severity and the JSON columns applied. */
+function toRow(entry: AuditEntry): Prisma.AuditLogUncheckedCreateInput {
+  return {
+    actorType: entry.actorType ?? 'SYSTEM',
+    actorId: entry.actorId ?? null,
+    actorName: entry.actorName ?? null,
+    actorEmail: entry.actorEmail ?? null,
+    realm: entry.realm ?? null,
+    action: entry.action,
+    entity: entry.entity,
+    entityId: entry.entityId ?? null,
+    severity: entry.severity ?? DEFAULT_SEVERITY[entry.action] ?? 'INFO',
+    requestId: entry.requestId ?? null,
+    meta: metaColumn.serialize(entry.meta ?? null),
+    changesJson: changesColumn.serialize(entry.changes ?? null),
+    ip: entry.ip ?? null,
+    userAgent: entry.userAgent ?? null,
+  };
+}
+
+/** Actor, realm, ip, user agent and traceId from the request; the entry's own values win. */
+function fromRequest(req: Request, entry: AuditEntry): AuditEntry {
+  const auth = req.auth;
+
+  return {
+    actorType: auth?.principalType ?? entry.actorType ?? 'SYSTEM',
+    actorId: auth?.principalId ?? entry.actorId ?? null,
+    actorName: auth?.displayName ?? entry.actorName ?? null,
+    actorEmail: auth?.email ?? entry.actorEmail ?? null,
+    realm: auth?.realm ?? entry.realm ?? null,
+    requestId: req.requestId ?? null,
+    ip: clientIp(req),
+    userAgent: req.get('user-agent') ?? null,
+    ...entry,
+  };
+}
+
 export const auditService = {
   diff,
 
   async record(entry: AuditEntry): Promise<void> {
     try {
-      await auditLogRepository.create({
-        actorType: entry.actorType ?? 'SYSTEM',
-        actorId: entry.actorId ?? null,
-        actorName: entry.actorName ?? null,
-        actorEmail: entry.actorEmail ?? null,
-        realm: entry.realm ?? null,
-        action: entry.action,
-        entity: entry.entity,
-        entityId: entry.entityId ?? null,
-        severity: entry.severity ?? DEFAULT_SEVERITY[entry.action] ?? 'INFO',
-        requestId: entry.requestId ?? null,
-        meta: metaColumn.serialize(entry.meta ?? null),
-        changesJson: changesColumn.serialize(entry.changes ?? null),
-        ip: entry.ip ?? null,
-        userAgent: entry.userAgent ?? null,
-      });
+      await auditLogRepository.create(toRow(entry));
     } catch (error) {
       logger.error(
         { err: error, entry: { action: entry.action, entity: entry.entity } },
@@ -108,19 +131,15 @@ export const auditService = {
 
   /** Fills actor, realm, ip, user agent and traceId from the request. */
   async recordFromRequest(req: Request, entry: AuditEntry): Promise<void> {
-    const auth = req.auth;
+    await this.record(fromRequest(req, entry));
+  },
 
-    await this.record({
-      actorType: auth?.principalType ?? entry.actorType ?? 'SYSTEM',
-      actorId: auth?.principalId ?? entry.actorId ?? null,
-      actorName: auth?.displayName ?? entry.actorName ?? null,
-      actorEmail: auth?.email ?? entry.actorEmail ?? null,
-      realm: auth?.realm ?? entry.realm ?? null,
-      requestId: req.requestId ?? null,
-      ip: clientIp(req),
-      userAgent: req.get('user-agent') ?? null,
-      ...entry,
-    });
+  /**
+   * The row `recordFromRequest` would write, for a write that must commit WITH its audit row in one
+   * transaction (BC-29); the caller's transaction stores it.
+   */
+  rowFromRequest(req: Request, entry: AuditEntry): Prisma.AuditLogUncheckedCreateInput {
+    return toRow(fromRequest(req, entry));
   },
 
   /**

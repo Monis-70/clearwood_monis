@@ -57,4 +57,126 @@ export const customerRepository = {
   count(): Promise<number> {
     return prisma.customer.count({ where: notDeleted });
   },
+
+  /**
+   * BC-29, in one transaction: every session revoked; outstanding reset and confirmation tokens and
+   * one-time codes gone; the customer row anonymised (email and phone free for a new account) and
+   * marked CLOSED; addresses, wishlists and recently viewed removed; carts and their checkout
+   * sessions unlinked and stripped of contact details, kept for the orders they became; the audit
+   * row written with it. Orders, their addresses and tax documents are never touched: they are
+   * statutory records (LEAD DECISION, PROJECT_CONTEXT §52).
+   *
+   * Every statement finds its rows through an index (a scan would lock rows that live checkouts
+   * need): checkout sessions through their carts, one-time codes through their destination.
+   */
+  async closeAccount(
+    customer: Pick<Customer, 'id' | 'email' | 'phone'>,
+    audit: (counts: ClosedAccountCounts) => Prisma.AuditLogUncheckedCreateInput,
+  ): Promise<ClosedAccountCounts> {
+    const now = new Date();
+    const id = customer.id;
+    const destinations = [customer.email, customer.phone].filter(
+      (value): value is string => value !== null,
+    );
+
+    return prisma.$transaction(async (tx) => {
+      const sessions = await tx.refreshToken.updateMany({
+        where: { principalType: 'CUSTOMER', principalId: id, revokedAt: null },
+        data: { revokedAt: now, revokedReason: 'ACCOUNT_CLOSED' },
+      });
+      await tx.verificationToken.deleteMany({
+        where: { principalType: 'CUSTOMER', principalId: id },
+      });
+      if (destinations.length > 0) {
+        await tx.otpChallenge.deleteMany({ where: { destination: { in: destinations } } });
+      }
+
+      await tx.customer.update({
+        where: { id },
+        data: {
+          email: null,
+          phone: null,
+          name: null,
+          passwordHash: null,
+          status: 'CLOSED',
+          emailVerifiedAt: null,
+          phoneVerifiedAt: null,
+          defaultAddressId: null,
+          marketingOptIn: false,
+          acceptsWhatsapp: false,
+          lastLoginAt: null,
+          failedLoginCount: 0,
+          lockedUntil: null,
+          avatarMediaId: null,
+          referralCode: null,
+          notesJson: null,
+          deletedAt: now,
+        },
+      });
+
+      const addresses = await tx.address.deleteMany({ where: { customerId: id } });
+      const wishlists = await tx.wishlist.deleteMany({ where: { customerId: id } });
+      const recentlyViewed = await tx.recentlyViewed.deleteMany({ where: { customerId: id } });
+
+      const cartIds = (
+        await tx.cart.findMany({ where: { customerId: id }, select: { id: true } })
+      ).map((cart) => cart.id);
+
+      let checkoutSessions = 0;
+      if (cartIds.length > 0) {
+        await tx.cartItem.updateMany({
+          where: { cartId: { in: cartIds }, note: { not: null } },
+          data: { note: null },
+        });
+        await tx.cart.updateMany({
+          where: { id: { in: cartIds }, status: 'ACTIVE' },
+          data: { status: 'ABANDONED' },
+        });
+        await tx.cart.updateMany({
+          where: { id: { in: cartIds } },
+          data: { customerId: null, activeOwnerKey: null, pincode: null, notesJson: null },
+        });
+
+        await tx.checkoutSession.updateMany({
+          where: { cartId: { in: cartIds }, customerId: id, status: 'ACTIVE' },
+          data: { status: 'EXPIRED' },
+        });
+        checkoutSessions = (
+          await tx.checkoutSession.updateMany({
+            where: { cartId: { in: cartIds }, customerId: id },
+            data: {
+              customerId: null,
+              contactEmail: null,
+              contactPhone: null,
+              addressesJson: null,
+              shippingAddressId: null,
+              billingAddressId: null,
+              customerNote: null,
+              giftMessage: null,
+            },
+          })
+        ).count;
+      }
+
+      const counts: ClosedAccountCounts = {
+        refreshTokensRevoked: sessions.count,
+        addressesRemoved: addresses.count,
+        wishlistsRemoved: wishlists.count,
+        recentlyViewedRemoved: recentlyViewed.count,
+        cartsUnlinked: cartIds.length,
+        checkoutSessionsUnlinked: checkoutSessions,
+      };
+      await tx.auditLog.create({ data: audit(counts) });
+      return counts;
+    });
+  },
 };
+
+export interface ClosedAccountCounts {
+  refreshTokensRevoked: number;
+  addressesRemoved: number;
+  wishlistsRemoved: number;
+  recentlyViewedRemoved: number;
+  cartsUnlinked: number;
+  checkoutSessionsUnlinked: number;
+}

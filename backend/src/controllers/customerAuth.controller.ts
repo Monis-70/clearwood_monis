@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 
 import type {
   ChangePasswordInput,
+  CloseAccountInput,
   CustomerLoginInput,
   CustomerProfileUpdateInput,
   CustomerRegisterInput,
@@ -120,5 +121,11 @@ export const customerAuthController = {
 
   async revokeOtherSessions(req: Request, res: Response): Promise<void> {
     ok(res, await customerAuthService.revokeOtherSessions(req));
+  },
+
+  /** BC-29 */
+  async closeAccount(req: Request, res: Response): Promise<void> {
+    await customerAuthService.closeAccount(req, res, req.body as CloseAccountInput);
+    ok(res, { closed: true });
   },
 };

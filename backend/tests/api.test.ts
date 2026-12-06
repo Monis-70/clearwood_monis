@@ -241,6 +241,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/auth/login',
       '/api/v1/auth/logout',
       '/api/v1/auth/me',
+      '/api/v1/auth/me/close',
       '/api/v1/auth/otp/request',
       '/api/v1/auth/otp/verify',
       '/api/v1/auth/refresh',

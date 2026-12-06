@@ -66,6 +66,7 @@ const LIMITED: Record<string, Expected> = {
   'POST /api/v1/auth/reset-password': { bucket: 'customer-reset', keyBy: 'ip+identifier' },
   'POST /api/v1/auth/email/verify': { bucket: 'customer-verify-email', keyBy: 'ip+identifier' },
   'POST /api/v1/auth/change-password': { bucket: 'customer-change-password', keyBy: 'principal' },
+  'POST /api/v1/auth/me/close': { bucket: 'customer-close-account', keyBy: 'principal' },
   'POST /api/v1/admin/auth/login': {
     bucket: 'admin-login',
     keyBy: 'ip+identifier',

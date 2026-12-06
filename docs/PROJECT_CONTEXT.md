@@ -3668,3 +3668,37 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   spaces, newest first, paged, `limit` over 100 is 422; production never resolves it on and
   check:production names it. `api.test.ts` - off by default: 404 and nothing recorded.
   `env-validation.test.ts` - production refuses the flag. All fail on `ffd202b`.
+
+### BC-29 - close my account
+
+- **LEAD DECISION (2026-12-06).** Erasure under India's Digital Personal Data Protection Act 2023
+  meets GST record retention (CGST Act s.36: at least 72 months after the annual return's due
+  date). A customer who closes their account is **anonymised, never hard-deleted**, and orders are
+  **never** hard-deleted: their personal data goes; orders, order addresses and tax documents stay
+  as statutory records, which the DPDP Act allows where a law requires retention (s.8(7)). See
+  `docs/SYSTEM_DESIGN.md` §9. What closure does not reach yet (enquiries, logs before A-114's purge)
+  is A-179.
+- **WHY**: shoppers could not close their own account, and every end-to-end run left an account
+  behind.
+- **ENDPOINT**: `POST /auth/me/close` (customer auth, CSRF, limited per account as a credential
+  path).
+- **RESPONSE CHANGE**: new route; `CLOSED` customer status and `ACCOUNT_CLOSE` OTP purpose (shared,
+  additive). The typed confirmation is `CLOSE MY ACCOUNT` (any case). Re-authentication: the
+  password (a wrong one counts toward the lock, as change-password does) or a fresh `ACCOUNT_CLOSE`
+  code to the account's own email or phone; such a code never signs in. One transaction
+  (`customerRepository.closeAccount`): refresh tokens revoked, reset tokens and codes deleted, the
+  row anonymised (email, phone, name, password, referral code, notes; `deletedAt` set, so every
+  token of the account is refused at once), addresses, wishlists and recently viewed deleted, carts
+  and their checkout sessions unlinked and stripped of contact details, and the audit row (no
+  contact details in it) written inside the same transaction. Every statement finds its rows
+  through an index (checkout sessions through their carts), so it locks nothing a live checkout
+  needs.
+- **BACKWARD COMPATIBILITY**: additive; clients that list statuses or OTP purposes see one new
+  value each.
+- **TESTS**: `auth-account.test.ts` - with a password: refused anonymously (401), without CSRF
+  (403), without the typed words (422) and with a wrong password (401); then the person is gone,
+  every session ends, the old sign-in fails, the order and its addresses are byte-for-byte as
+  before, one audit row without the email, and the email registers anew. A failed audit insert
+  rolls everything back. With a code: an account without a password cannot use one, the code never
+  signs in, another number is refused, and the number signs up anew afterwards. All fail on
+  `41903e2` (the route does not exist).

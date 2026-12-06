@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { API_PREFIX } from '@shared/constants';
 import {
   changePasswordSchema,
+  closeAccountSchema,
   customerForgotPasswordSchema,
   customerLoginSchema,
   customerProfileUpdateSchema,
@@ -420,6 +421,35 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: 'post',
+  path: path('/me/close'),
+  tags: ['Customer auth'],
+  summary: 'Close my account',
+  description:
+    'BC-29: needs `confirm` (`CLOSE MY ACCOUNT`, any case) and re-authentication - the ' +
+    '`password`, or a fresh one-time `code` requested with purpose `ACCOUNT_CLOSE` plus the ' +
+    '`destination` `POST /auth/otp/request` answered (the account\u2019s own email or phone; ' +
+    'codes are off in production while OTP_DRIVER=log: 404 CAPABILITY_OFF). A wrong password is ' +
+    '401 INVALID_CREDENTIALS and counts toward the sign-in lock; an account without a password ' +
+    'must use a code (422). In one transaction: every session is revoked; the name, email, phone ' +
+    'and password are erased and the account is CLOSED (the email and phone are free for a new ' +
+    'account); addresses, wishlists and recently viewed are removed; carts and checkout sessions ' +
+    'are unlinked and stripped of contact details; an audit row is written. Orders, their ' +
+    'addresses and tax documents are kept as statutory records (GST), anonymised by the account ' +
+    'they point to. The cookies are cleared and every token of the account stops working at ' +
+    'once. Limited per account (AUTH_RATE_LIMIT_MAX per window). Cookie callers send X-CSRF-Token.',
+  security: [{ customerBearer: [] }],
+  request: { body: jsonContent(closeAccountSchema, 'Confirmation and re-authentication') },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ closed: z.literal(true) })), 'Closed'),
+    400: jsonContent(errorBodySchema, 'OTP_INVALID'),
+    ...unauthorised,
+    ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'VALIDATION_ERROR (confirmation, destination, no password)'),
+  },
+});
+
 export const customerAuthRouter: Router = Router();
 
 /*
@@ -541,4 +571,15 @@ customerAuthRouter.delete(
   ...guard,
   validate({ params: idParamSchema }),
   asyncHandler(customerAuthController.revokeSession),
+);
+
+/* BC-29 - close my account. */
+
+customerAuthRouter.post(
+  '/auth/me/close',
+  ...guard,
+  // A credential path: a hijacked session must not be able to guess the password here either.
+  authRateLimit('customer-close-account', { keyBy: 'principal' }),
+  validate({ body: closeAccountSchema }),
+  asyncHandler(customerAuthController.closeAccount),
 );

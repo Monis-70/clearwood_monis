@@ -99,6 +99,53 @@ export const changePasswordSchema = z
   .strict();
 export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
 
+/** BC-29: what a customer types to confirm closing their account (any case, spaces trimmed). */
+export const ACCOUNT_CLOSE_CONFIRMATION = 'CLOSE MY ACCOUNT';
+
+/**
+ * BC-29: closing an account needs the typed confirmation and re-authentication - the password,
+ * or a fresh one-time code (purpose `ACCOUNT_CLOSE`) with the account's own email or phone it was
+ * sent to. Never both.
+ */
+export const closeAccountSchema = z
+  .object({
+    confirm: z
+      .string()
+      .trim()
+      .max(40)
+      .refine((value) => value.toUpperCase() === ACCOUNT_CLOSE_CONFIRMATION, {
+        message: `Type ${ACCOUNT_CLOSE_CONFIRMATION} to confirm`,
+      }),
+    password: z.string().min(1).max(PASSWORD_MAX_LENGTH).optional(),
+    destination: z.string().trim().min(3).max(200).optional(),
+    code: otpCodeSchema.optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.password === undefined && value.code === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['password'],
+        message: 'Give your password, or a one-time code',
+      });
+    }
+    if (value.password !== undefined && value.code !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['code'],
+        message: 'Give your password or a one-time code, not both',
+      });
+    }
+    if (value.code !== undefined && value.destination === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['destination'],
+        message: 'Say which email address or phone number the code was sent to',
+      });
+    }
+  });
+export type CloseAccountInput = z.infer<typeof closeAccountSchema>;
+
 export const forgotPasswordSchema = z.object({ email: emailSchema }).strict();
 export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
 

@@ -1294,7 +1294,14 @@ export type AdminUserStatus = (typeof ADMIN_USER_STATUSES)[number];
 export const AdminUserStatus = enumFrom(ADMIN_USER_STATUSES);
 export const isAdminUserStatus = guard(ADMIN_USER_STATUSES);
 
-export const CUSTOMER_STATUSES = ['ACTIVE', 'GUEST', 'BLOCKED', 'PENDING_VERIFICATION'] as const;
+/** CLOSED (BC-29): the customer closed the account; it is anonymised and can never sign in. */
+export const CUSTOMER_STATUSES = [
+  'ACTIVE',
+  'GUEST',
+  'BLOCKED',
+  'PENDING_VERIFICATION',
+  'CLOSED',
+] as const;
 export type CustomerStatus = (typeof CUSTOMER_STATUSES)[number];
 export const CustomerStatus = enumFrom(CUSTOMER_STATUSES);
 export const isCustomerStatus = guard(CUSTOMER_STATUSES);
@@ -1307,6 +1314,8 @@ export const OTP_PURPOSES = [
   'ORDER_CONFIRM',
   /** Proves a NEW email or phone number before `PATCH /auth/me` stores it; never signs in. */
   'CONTACT_CHANGE',
+  /** BC-29: proves it is the owner closing the account (`POST /auth/me/close`); never signs in. */
+  'ACCOUNT_CLOSE',
 ] as const;
 export type OtpPurpose = (typeof OTP_PURPOSES)[number];
 export const OtpPurpose = enumFrom(OTP_PURPOSES);

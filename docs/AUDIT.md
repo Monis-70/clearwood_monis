@@ -73,10 +73,10 @@ it. Findings that could not be proven are marked **SUSPECTED** and say what is u
 | Orders, checkout, payments, refunds, documents      | 13     | 15     | 12      | 40      |
 | Fulfilment, shipping, returns                       | 1      | 8      | 9       | 18      |
 | Cart, catalog, CMS                                  | 0      | 5      | 19      | 24      |
-| Data layer                                          | 1      | 0      | 18      | 19      |
+| Data layer                                          | 1      | 0      | 19      | 20      |
 | Reliability, observability, operations              | 0      | 5      | 14      | 19      |
 | Architecture, API quality, contracts, documentation | 0      | 3      | 28      | 31      |
-| **Total**                                           | **18** | **43** | **117** | **178** |
+| **Total**                                           | **18** | **43** | **118** | **179** |
 
 LIVE P0s (reachable today): A-001 to A-010. LATENT P0s (online payments, Route split): A-011 to A-018.
 Phase 1 closes the LIVE P0s plus A-016 and A-017. A-011 – A-015 and A-018 moved to the start of Phase 3
@@ -92,7 +92,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-039 (P1, moved from Phase 5: BC-9 advertises the cancel, which until then kept a confirmed order's units off sale), A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests); A-176 (found by the Phase 2 system design)        |
 | 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083; A-163, A-164 (found during Phase 1) |
 | 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091; A-166 (found during Phase 1)                                                                                                                                                                                                                       |
-| 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1)                                                                                                                |
+| 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1); A-179 (found during Phase 2)                                                                                  |
 | 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135; A-177 (found by the Phase 2 system design)                                                                                                                                                                             |
 | 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144, A-162 (found during Phase 1); A-178 (found during Phase 2)                                                                                                                                                      |
 | 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158; A-169 (found during Phase 1); A-170, A-171, A-172, A-175 (from the admin's risk register, recorded in Phase 2)                                                                       |
@@ -284,6 +284,7 @@ they have no phase until then.
 | [A-176](#a-176) | P2  | LIVE   | The cache's invalidation epoch never expires, and production Redis was set to evict rate-limit counters                                          | 2     |
 | [A-177](#a-177) | P2  | LIVE   | Every rendition is stored twice, in the source format and as WebP; only WebP is shown                                                            | 6     |
 | [A-178](#a-178) | P2  | LIVE   | The admin session list shows the latest renewal as the sign-in and never a last use; logout-all counts tokens                                    | 7     |
+| [A-179](#a-179) | P2  | LIVE   | Closing an account leaves the person's details in enquiries (no retention rule) and in logs nothing purges yet                                   | 5     |
 
 ---
 
@@ -2054,6 +2055,15 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** The admin's "where am I signed in" screen dates every renewed session from its latest renewal, never shows a last use, and logout-all reports more sessions ended than existed. Display only: no session survives that should not.
 - **Fix.** Read sessions the way the customer list does (BC-27, `refreshTokenRepository.listSessions`: the oldest token on record is the sign-in, the newest the latest renewal) and count distinct families on logout-all (`revokeOtherSessions` already does).
 - **Test.** Two admin sign-ins and one renewal: `GET /admin/auth/sessions` shows the renewed session's sign-in as `createdAt` and the renewal as `lastUsedAt`; logout-all answers `sessionsRevoked: 2`.
+
+### A-179
+
+**Closing an account leaves the person's details in their enquiries, which have no retention rule, and in logs nothing purges yet.** P2 · data lifecycle · LIVE · CONFIRMED · Phase 5 (found during Phase 2, BC-29)
+
+- **Evidence.** `backend/src/repositories/customer.repository.ts` `closeAccount` erases what BC-29 names: the customer row, addresses, wishlists, recently viewed, carts and their checkout sessions, sessions, reset tokens and one-time codes. It leaves `Enquiry` rows the customer sent (`name`, `email`, `phone`, `customerId`; `backend/prisma/schema.prisma:755`), for which `docs/SYSTEM_DESIGN.md` §9 sets no retention, and `LoginAttempt.identifier` (the email or phone), earlier `AuditLog.actorEmail` values, `NotificationLog` recipients and `SearchQueryLog` (`customerId`, `ip`, `rawQuery`; no index on `customerId`, `schema.prisma:1370`), whose §9 retention nothing enforces yet (A-114).
+- **Impact.** Under the DPDP Act 2023 a closed account's details should go once no purpose or law needs them: an enquiry's never go, and the logs outlive their retention because nothing purges them.
+- **Fix.** A retention rule for `Enquiry` (lead decision: anonymise a set time after its last change, or at account closure once it is closed); the A-114 purge enforces §9 for the logs; `SearchQueryLog` gets an index on `customerId` before any per-customer erasure touches it.
+- **Test.** An enquiry past the rule's window carries no name, email or phone; the purge removes login attempts older than 90 days.
 
 ---
 

@@ -378,6 +378,51 @@ Content-Type: application/json
 POST {{api}}/auth/logout
 Authorization: Bearer {{customerToken}}
 
+### 29a. BC-29 — closing an account. A fresh one first: sign up with a code to another number.
+# @name closerCode
+POST {{api}}/auth/otp/request
+Content-Type: application/json
+
+{ "phone": "919820000888", "purpose": "LOGIN" }
+
+###
+# @name closer
+POST {{api}}/auth/otp/verify
+Content-Type: application/json
+
+{
+  "destination": "919820000888",
+  "code": "{{closerCode.response.body.$.data.devCode}}",
+  "purpose": "LOGIN",
+  "name": "Leaving Shopper"
+}
+
+### 29b. An account without a password confirms with a code asked for ACCOUNT_CLOSE (such a code
+###      never signs anybody in). A password account sends { "confirm", "password" } instead.
+# @name closeCode
+POST {{api}}/auth/otp/request
+Content-Type: application/json
+
+{ "phone": "919820000888", "purpose": "ACCOUNT_CLOSE" }
+
+### 29c. Close it: the typed words (any case) plus the code and the `destination` 29b answered. In
+###      one transaction the sessions end, the name, email, phone and password are erased (status
+###      CLOSED; the number is free for a new account), addresses, wishlists and recently viewed go,
+###      carts and checkout sessions are unlinked; orders, order addresses and invoices stay.
+POST {{api}}/auth/me/close
+Authorization: Bearer {{closer.response.body.$.data.tokens.accessToken}}
+Content-Type: application/json
+
+{
+  "confirm": "CLOSE MY ACCOUNT",
+  "destination": "{{closeCode.response.body.$.data.destination}}",
+  "code": "{{closeCode.response.body.$.data.devCode}}"
+}
+
+### 29d. The closed account's token stops at once: 401.
+GET {{api}}/auth/me
+Authorization: Bearer {{closer.response.body.$.data.tokens.accessToken}}
+
 ### 30. The generated spec now carries every auth schema
 GET {{baseUrl}}/openapi.json
 Accept: application/json

@@ -11,7 +11,11 @@ import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { mailer } from '../src/container';
 import type { MailDriver, MailMessage } from '../src/drivers/mail/mail.driver';
+import { auditService } from '../src/modules/auth/audit.service';
 import { cartMergeService } from '../src/modules/cart/cartMerge.service';
+
+import { placeAndPayOrder } from './helpers/paidOrder';
+import { setStockForProduct } from './helpers/stock';
 
 /**
  * The storefront account after sign-in: signing out, refreshing a blocked account, changing and
@@ -374,6 +378,216 @@ describe('my sessions (BC-27)', () => {
     expect(own.status).toBe(200);
     expect(clearedCookies(own)).toEqual(expect.arrayContaining(AUTH_COOKIES));
     expectRefused(await refresh(owner), 'TOKEN_INVALID');
+  });
+});
+
+/* ---------------------------------------------------------- closing an account */
+
+describe('closing my account (BC-29)', () => {
+  const close = (session: Session, body: Record<string, unknown>) =>
+    asBrowser(session, '/auth/me/close').send(body);
+
+  it('erases the person, keeps the orders as they were, and frees the email', async () => {
+    const holder = await register();
+    const otherDevice = await signIn(holder.email);
+    const id = holder.customerId;
+
+    // What the account holds: an address, a wishlist, a recently viewed piece, a cart and an order.
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug: 'nilgiri-rocking-chair' },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    await prisma.address.create({
+      data: {
+        customerId: id,
+        fullName: 'Asha Rao',
+        phone: '919845012345',
+        line1: '12 Lavelle Road',
+        city: 'Bengaluru',
+        state: 'Karnataka',
+        stateCode: 'KA',
+        pincode: '560001',
+      },
+    });
+    await prisma.wishlist.create({ data: { customerId: id, name: 'Saved', isDefault: true } });
+    await prisma.recentlyViewed.create({ data: { customerId: id, productId: product.id } });
+    const carted = await asBrowser(holder, '/cart/items').send({
+      productId: product.id,
+      variantId: product.variants[0]?.id ?? null,
+      qty: 1,
+    });
+    expect(carted.status, JSON.stringify(carted.body)).toBe(201);
+    await setStockForProduct('nilgiri-rocking-chair', 50);
+    const order = await placeAndPayOrder({ qty: 1 });
+    await prisma.order.update({ where: { id: order.orderId }, data: { customerId: id } });
+    const orderBefore = await prisma.order.findUniqueOrThrow({ where: { id: order.orderId } });
+    const orderAddressesBefore = await prisma.orderAddress.findMany({
+      where: { orderId: order.orderId },
+    });
+    expect(orderAddressesBefore.length).toBeGreaterThan(0);
+
+    // Refused anonymously, without CSRF, without the typed words and with a wrong password.
+    const body = { confirm: 'CLOSE MY ACCOUNT', password: PASSWORD };
+    expect((await request(app).post(`${API}/auth/me/close`).send(body)).status).toBe(401);
+    expect(
+      (await request(app).post(`${API}/auth/me/close`).set('Cookie', holder.cookie).send(body))
+        .status,
+    ).toBe(403);
+    expect((await close(holder, { ...body, confirm: 'close it' })).status).toBe(422);
+    expectRefused(
+      await close(holder, { ...body, password: 'Wrong-Password-2026' }),
+      'INVALID_CREDENTIALS',
+    );
+    expect((await prisma.customer.findUniqueOrThrow({ where: { id } })).email).toBe(holder.email);
+
+    const closed = await close(holder, { ...body, confirm: ' close my account ' });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+    expect(closed.body.data).toEqual({ closed: true });
+    expect(clearedCookies(closed)).toEqual(expect.arrayContaining(AUTH_COOKIES));
+
+    // The person is gone ...
+    const row = await prisma.customer.findUniqueOrThrow({ where: { id } });
+    expect(row).toMatchObject({
+      email: null,
+      phone: null,
+      name: null,
+      passwordHash: null,
+      status: 'CLOSED',
+      referralCode: null,
+    });
+    expect(row.deletedAt).not.toBeNull();
+    expect(await prisma.address.count({ where: { customerId: id } })).toBe(0);
+    expect(await prisma.wishlist.count({ where: { customerId: id } })).toBe(0);
+    expect(await prisma.recentlyViewed.count({ where: { customerId: id } })).toBe(0);
+    expect(await prisma.cart.count({ where: { customerId: id } })).toBe(0);
+    expect(
+      await prisma.cart.findUniqueOrThrow({ where: { id: carted.body.data.id as string } }),
+    ).toMatchObject({ customerId: null, status: 'ABANDONED', activeOwnerKey: null });
+
+    // ... every session and token with it ...
+    expectRefused(await refresh(otherDevice), 'TOKEN_INVALID');
+    const me = await request(app)
+      .get(`${API}/auth/me`)
+      .set('Authorization', `Bearer ${holder.accessToken}`);
+    expect(me.status).toBe(401);
+    expectRefused(await login(holder.email, PASSWORD), 'INVALID_CREDENTIALS');
+
+    // ... while the statutory record stays exactly as it was.
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.orderId } })).toEqual(
+      orderBefore,
+    );
+    expect(await prisma.orderAddress.findMany({ where: { orderId: order.orderId } })).toEqual(
+      orderAddressesBefore,
+    );
+
+    // One audit row, written with the closure, carrying no contact detail.
+    const audit = await prisma.auditLog.findMany({
+      where: { entity: 'Customer', entityId: id, action: 'DELETE' },
+    });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ actorEmail: null, actorName: null, severity: 'CRITICAL' });
+    expect(audit[0]!.meta).toContain('"scope":"ACCOUNT_CLOSED"');
+    expect(audit[0]!.meta).toContain('"addressesRemoved":1');
+    expect(audit[0]!.meta).not.toContain(holder.email);
+
+    // The email is free for a new account.
+    const again = await request(app)
+      .post(`${API}/auth/register`)
+      .send({ name: 'New Holder', email: holder.email, password: PASSWORD });
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    expect(again.body.data.customer.id).not.toBe(id);
+  });
+
+  it('changes nothing when any part of it fails: the closure is one transaction', async () => {
+    const holder = await register();
+    const id = holder.customerId;
+    await prisma.address.create({
+      data: {
+        customerId: id,
+        fullName: 'Kept Intact',
+        phone: '919845054321',
+        line1: '3 MG Road',
+        city: 'Bengaluru',
+        state: 'Karnataka',
+        stateCode: 'KA',
+        pincode: '560001',
+      },
+    });
+
+    // The last statement of the transaction, the audit row, cannot be stored.
+    const unstorable = vi
+      .spyOn(auditService, 'rowFromRequest')
+      .mockReturnValueOnce({ action: 'DELETE' } as never);
+
+    const response = await close(holder, { confirm: 'CLOSE MY ACCOUNT', password: PASSWORD });
+    expect(unstorable).toHaveBeenCalledOnce();
+    // Refused (the stored-row error maps to a 4xx/5xx), and every earlier statement rolled back.
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(response.body.success).toBe(false);
+
+    expect(await prisma.customer.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      email: holder.email,
+      status: 'ACTIVE',
+      deletedAt: null,
+    });
+    expect(await prisma.address.count({ where: { customerId: id } })).toBe(1);
+    expect((await refresh(holder)).status).toBe(200);
+  });
+
+  it('closes an account without a password with a fresh code sent to its own number', async () => {
+    const phone = uniquePhone();
+    const issued = await request(app)
+      .post(`${API}/auth/otp/request`)
+      .send({ phone, purpose: 'LOGIN' });
+    const signedUp = await request(app).post(`${API}/auth/otp/verify`).send({
+      destination: phone,
+      code: issued.body.data.devCode,
+      purpose: 'LOGIN',
+      name: 'Code Only',
+    });
+    expect(signedUp.status, JSON.stringify(signedUp.body)).toBe(200);
+    const holder = sessionOf(signedUp, phone);
+
+    // There is no password to give.
+    expect(
+      (await close(holder, { confirm: 'CLOSE MY ACCOUNT', password: 'Anything-2026-x' })).status,
+    ).toBe(422);
+
+    const closing = await request(app)
+      .post(`${API}/auth/otp/request`)
+      .send({ phone, purpose: 'ACCOUNT_CLOSE' });
+    expect(closing.status, JSON.stringify(closing.body)).toBe(200);
+    const code = closing.body.data.devCode as string;
+    const destination = closing.body.data.destination as string;
+
+    // The code never signs anybody in, and it only closes the account it was sent to.
+    expectRefused(
+      await request(app)
+        .post(`${API}/auth/otp/verify`)
+        .send({ destination, code, purpose: 'ACCOUNT_CLOSE' }),
+      'VALIDATION_ERROR',
+    );
+    expect(
+      (await close(holder, { confirm: 'CLOSE MY ACCOUNT', destination: uniquePhone(), code }))
+        .status,
+    ).toBe(422);
+
+    const closed = await close(holder, { confirm: 'CLOSE MY ACCOUNT', destination, code });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+
+    // The number is free: the next code sign-in makes a new account.
+    const fresh = await request(app)
+      .post(`${API}/auth/otp/request`)
+      .send({ phone, purpose: 'LOGIN' });
+    expect(fresh.status, JSON.stringify(fresh.body)).toBe(200);
+    const reborn = await request(app).post(`${API}/auth/otp/verify`).send({
+      destination: phone,
+      code: fresh.body.data.devCode,
+      purpose: 'LOGIN',
+    });
+    expect(reborn.status, JSON.stringify(reborn.body)).toBe(200);
+    expect(reborn.body.data.isNewAccount).toBe(true);
+    expect(reborn.body.data.customer.id).not.toBe(holder.customerId);
   });
 });
 

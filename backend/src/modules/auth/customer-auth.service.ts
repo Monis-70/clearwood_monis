@@ -4,7 +4,7 @@ import type { Customer } from '@prisma/client';
 import type { Request, Response } from 'express';
 
 import type { AuthRealm, CustomerStatus, OtpPurpose, PrincipalType } from '@shared/enums';
-import type { CustomerSessionListQuery } from '@shared/schemas/auth';
+import type { CloseAccountInput, CustomerSessionListQuery } from '@shared/schemas/auth';
 import type {
   CustomerDto,
   OtpRequestResponse,
@@ -410,10 +410,13 @@ export const customerAuthService = {
       deviceLabel?: string;
     },
   ): Promise<SignedIn & { isNewAccount: boolean; claimed: boolean }> {
-    // A code that confirms a new contact detail proves the detail, not who may sign in with it.
-    if (input.purpose === 'CONTACT_CHANGE') {
+    // A code that confirms a new contact detail proves the detail, not who may sign in with it; a
+    // code that confirms closing the account (BC-29) signs nobody in either.
+    if (input.purpose === 'CONTACT_CHANGE' || input.purpose === 'ACCOUNT_CLOSE') {
       throw AppError.validation(
-        'This code confirms a new email or phone number; it cannot sign in',
+        input.purpose === 'CONTACT_CHANGE'
+          ? 'This code confirms a new email or phone number; it cannot sign in'
+          : 'This code confirms closing an account; it cannot sign in',
         {
           field: 'purpose',
         },
@@ -646,6 +649,63 @@ export const customerAuthService = {
     });
 
     return { sessionsRevoked };
+  },
+
+  /**
+   * BC-29: the signed-in customer closes their account. The typed confirmation is the schema's;
+   * here is the re-authentication - the password, or a fresh ACCOUNT_CLOSE code sent to the
+   * account's own email or phone while one-time codes are available - and then one transaction
+   * (`customerRepository.closeAccount`). LEAD DECISION (PROJECT_CONTEXT §52): India's DPDP Act
+   * 2023 erasure meets GST record retention, so the person is anonymised and orders are kept.
+   */
+  async closeAccount(req: Request, res: Response, input: CloseAccountInput): Promise<void> {
+    const auth = req.auth!;
+    const customer = await customerRepository.findById(auth.principalId);
+    if (!customer) throw AppError.notFound('Account not found');
+
+    let via: 'PASSWORD' | 'CODE';
+    if (input.password !== undefined) {
+      if (!customer.passwordHash) {
+        throw AppError.validation('This account has no password: confirm with a one-time code', {
+          field: 'password',
+        });
+      }
+      if (!(await passwordService.verify(customer.passwordHash, input.password))) {
+        await countWrongCurrentPassword(req, customer);
+        throw new AppError(401, 'INVALID_CREDENTIALS', 'That password is not right');
+      }
+      via = 'PASSWORD';
+    } else {
+      if (isProduction && env.OTP_DRIVER === 'log') {
+        throw new AppError(404, 'CAPABILITY_OFF', 'One-time codes are not available here');
+      }
+      const destination = input.destination!.trim().toLowerCase();
+      const own = [customer.email, customer.phone].filter(
+        (value): value is string => value !== null,
+      );
+      if (!own.some((value) => value.toLowerCase() === destination)) {
+        throw AppError.validation('Send the code to this account\u2019s own email or phone', {
+          field: 'destination',
+        });
+      }
+      await otpService.verify(destination, input.code!, 'ACCOUNT_CLOSE');
+      via = 'CODE';
+    }
+
+    await customerRepository.closeAccount(customer, (counts) =>
+      auditService.rowFromRequest(req, {
+        action: 'DELETE',
+        entity: 'Customer',
+        entityId: customer.id,
+        severity: 'CRITICAL',
+        // The closed account's contact details must not survive in its own audit row.
+        actorName: null,
+        actorEmail: null,
+        meta: { scope: 'ACCOUNT_CLOSED', via, ...counts },
+      }),
+    );
+
+    cookieService.clearAuthCookies(res, REALM);
   },
 
   async me(customerId: string): Promise<CustomerDto> {
