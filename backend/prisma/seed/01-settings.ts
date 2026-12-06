@@ -63,14 +63,9 @@ const settings: SeedSetting[] = [
     valueType: 'number',
     isPublic: true,
   },
-  {
-    // D5 — money is integer paise: 999900 paise = ₹9,999.
-    key: 'site.free_shipping_threshold',
-    value: '999900',
-    group: 'site',
-    valueType: 'number',
-    isPublic: true,
-  },
+  // `site.free_shipping_threshold` was retired (A-147): the engine reads
+  // `pricing.free_shipping_threshold_paise` (15-pricing-settings), and a second public figure
+  // contradicted it. Migration 20261206100000 removes it from existing installs.
   {
     key: 'site.usp_line',
     value: '100% in-house manufacturing. Zero outsourcing.',

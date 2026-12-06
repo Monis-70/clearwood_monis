@@ -286,6 +286,24 @@ listing shows (itself and its live descendants), written by the count refresh be
 - Rollback: the previous build ignores the column; `ALTER TABLE Category DROP COLUMN
 listingCountCache` undoes it.
 
+## 4i. `20261206100000_public_settings_contract` (production program Phase 2, AUDIT A-147)
+
+Data only, no schema change. The seed never rewrites an existing setting (A-008), so an install
+seeded before the fix is repaired by this migration: every `AppSetting.valueType` stored as
+`INT`/`INTEGER`, `BOOL`/`BOOLEAN`, `STRING` or `JSON` becomes `number`, `boolean`, `string` or `json`
+(the names `setting.service` decodes - the fulfilment seed had written `INT`, so
+`fulfilment.return_window_days` reached the storefront as `"7"`), and the retired public setting
+`site.free_shipping_threshold` is deleted (the pricing engine reads
+`pricing.free_shipping_threshold_paise`).
+
+- Online safety: a handful of single-row updates and one delete on `AppSetting` (tens of rows);
+  nothing waits on them.
+- After deploying, nothing has to be run by hand. The settings cache (60 s) serves the old answer
+  until it expires.
+- Idempotent: running it again changes nothing (`tests/settings-contract-migration.test.ts`).
+- Rollback: the previous build reads the canonical type names too, so nothing needs undoing; to
+  restore the retired key, insert it again with `valueType` `number` and `isPublic` true.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

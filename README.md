@@ -135,12 +135,13 @@ Expected output:
 {"success":true,"data":{"name":"ClearWood Furnitures","version":"0.1.0","env":"development",
   "drivers":{"db":"sqlite","cache":"memory","storage":"local","mail":"log","payment":"mock"}},"meta":null}
 
-// GET /api/v1/settings/public
+// GET /api/v1/settings/public (an excerpt)
 {"success":true,"data":{
-  "payment.split.enabled":false,
+  "fulfilment.return_window_days":7,
+  "payment.split.enabled":true,
+  "pricing.free_shipping_threshold_paise":5000000,
   "site.currency":"INR",
   "site.email":"care@clearwood.local",
-  "site.free_shipping_threshold":999900,
   "site.gst_percent":18,
   "site.name":"ClearWood Furnitures",
   "site.phone":"+91 99999 99999",
@@ -148,9 +149,11 @@ Expected output:
   "site.whatsapp":"919999999999"},"meta":null}
 ```
 
-Note that `site.gst_percent` is a **number** and `payment.split.enabled` is a **boolean** — the
-`valueType` column drives the decoding, which is how settings stay typed without a JSON column (D3).
-`site.free_shipping_threshold` is **999900 paise = ₹9,999** (D5: money is always integer paise).
+Note that `site.gst_percent` and `fulfilment.return_window_days` are **numbers** and
+`payment.split.enabled` is a **boolean** — the `valueType` column drives the decoding, which is how
+settings stay typed without a JSON column (D3). `pricing.free_shipping_threshold_paise` is
+**5000000 paise = ₹50,000**, the threshold the pricing engine applies (D5: money is always integer
+paise); the old `site.free_shipping_threshold` was retired (A-147).
 
 ### 3. The error envelope
 
@@ -820,13 +823,14 @@ The tests written for that gate: `auth-account`, `auth-account-production`, `ide
 
 Phase 2 delivers the storefront's 02B asks, contract hygiene and the checkout and account asks
 (`docs/AUDIT.md` §8 lists the commits; the system design they build toward is
-`docs/SYSTEM_DESIGN.md`; each contract change is in `docs/CONTRACT_CHANGES.md`). New migration:
-`20261206090000_category_listing_count` (DB_MIGRATION_PLAN §4h) - apply it before starting the API.
+`docs/SYSTEM_DESIGN.md`; each contract change is in `docs/CONTRACT_CHANGES.md`). New migrations,
+in order: `20261206090000_category_listing_count` (DB_MIGRATION_PLAN §4h) and
+`20261206100000_public_settings_contract` (§4i, data only) - apply them before starting the API.
 
 ```powershell
 cd backend
 npm run db:deploy
-npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache-headers.test.ts tests/storefront-media-contract.test.ts tests/category-listing-count.test.ts tests/query-budgets.test.ts tests/rate-limit-bc5.test.ts tests/rate-limit-credentials.test.ts tests/cms-hydration.test.ts tests/orders-api.test.ts
+npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache-headers.test.ts tests/storefront-media-contract.test.ts tests/category-listing-count.test.ts tests/query-budgets.test.ts tests/rate-limit-bc5.test.ts tests/rate-limit-credentials.test.ts tests/cms-hydration.test.ts tests/orders-api.test.ts tests/storefront-api.test.ts tests/api.test.ts tests/settings-contract-migration.test.ts
 ```
 
 | Do this                                                                                                                                                                                                                                                                      | You should see                                                                                                                                                                                                                                                                                                                       |
@@ -845,6 +849,7 @@ npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache
 | Place a COD order for an in-stock piece (it confirms at once), note the variant's stock, then `POST /api/v1/me/orders/{orderNumber}/cancel` (or `POST /api/v1/admin/orders/{id}/cancel`)                                                                                     | `GET` before says `cancellable: true`; after, the stock is back by the quantity, the inventory history has one CANCELLATION row for the order, the hold is `RETURNED`, the order says `cancellable: false, cancelBlockedReason: CANCELLED`; cancelling again is 409 with `details.reason: CANCELLED` and moves nothing (BC-9, A-039) |
 | With `CACHE_DRIVER=redis` against a Redis on `allkeys-lru`: `NODE_ENV=production npm run preflight`; then `redis-cli CONFIG SET maxmemory-policy noeviction` and again. Run `CLEARWOOD_TEST_REDIS_URL=redis://127.0.0.1:6381 npx vitest run tests/redis-integration.test.ts` | `FAIL redis never evicts … allkeys-lru; set maxmemory-policy noeviction`, then `PASS … maxmemory N bytes`; the Redis tests prove every key (the cache epoch included) has a TTL (A-176)                                                                                                                                              |
 | `GET /api/v1/catalog/resolve?path=/sof%C3%A1`                                                                                                                                                                                                                                | 200 `{ type: NOT_FOUND, statusCode: 404 }` (it was 422); `?path=/products/kabir-3-seater-fabric-sofa` still resolves the product (A-153)                                                                                                                                                                                             |
+| `GET /api/v1/settings/public` after `npm run db:deploy`                                                                                                                                                                                                                      | `fulfilment.return_window_days` is the number `7`; there is no `site.free_shipping_threshold`; `pricing.free_shipping_threshold_paise` is `5000000` (A-147)                                                                                                                                                                          |
 
 ---
 

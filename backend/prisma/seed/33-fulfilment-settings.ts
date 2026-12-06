@@ -1,16 +1,20 @@
+import type { SettingValueType } from '@shared/enums';
+
 import { log, prisma } from './context';
 
 /**
  * Fulfilment settings and the seller profile that documents will print from.
  *
  * Public settings are readable by the storefront (the returns window has to be, or the UI cannot
- * tell a customer the truth); everything about our own dispatch operation is private.
+ * tell a customer the truth); everything about our own dispatch operation is private. The value
+ * types are the ones `setting.service` decodes (A-147: these were 'INT' and 'STRING', so the
+ * returns window reached the storefront as a string).
  */
 
 interface Setting {
   key: string;
   value: string;
-  valueType: 'STRING' | 'INT' | 'BOOL';
+  valueType: SettingValueType;
   group: string;
   isPublic: boolean;
 }
@@ -19,56 +23,56 @@ const SETTINGS: Setting[] = [
   {
     key: 'fulfilment.return_window_days',
     value: '7',
-    valueType: 'INT',
+    valueType: 'number',
     group: 'fulfilment',
     isPublic: true,
   },
   {
     key: 'fulfilment.courier_strategy',
     value: 'LOWEST_COST',
-    valueType: 'STRING',
+    valueType: 'string',
     group: 'fulfilment',
     isPublic: false,
   },
   {
     key: 'fulfilment.auto_ndr_policy',
     value: 'REATTEMPT_TWICE',
-    valueType: 'STRING',
+    valueType: 'string',
     group: 'fulfilment',
     isPublic: false,
   },
   {
     key: 'fulfilment.tracking_poll_minutes',
     value: '60',
-    valueType: 'INT',
+    valueType: 'number',
     group: 'fulfilment',
     isPublic: false,
   },
   {
     key: 'seller.legal_name',
     value: 'ClearWood Furnitures Private Limited',
-    valueType: 'STRING',
+    valueType: 'string',
     group: 'seller',
     isPublic: false,
   },
   {
     key: 'seller.gstin',
     value: '27AABCC1234D1ZP',
-    valueType: 'STRING',
+    valueType: 'string',
     group: 'seller',
     isPublic: false,
   },
   {
     key: 'seller.state_code',
     value: 'MH',
-    valueType: 'STRING',
+    valueType: 'string',
     group: 'seller',
     isPublic: false,
   },
   {
     key: 'seller.address',
     value: 'Plot 14, Kalamboli Furniture Estate, Panvel, Navi Mumbai 410218',
-    valueType: 'STRING',
+    valueType: 'string',
     group: 'seller',
     isPublic: false,
   },

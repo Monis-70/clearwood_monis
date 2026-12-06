@@ -3329,3 +3329,23 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   handle. A request with no `path` is still 422.
 - **TESTS**: `storefront-api.test.ts` - an injection string, `/sofá`, a 301-character path, a path
   with spaces and an empty path each answer 200 NOT_FOUND with no statement run; no `path` is 422.
+
+### A-147 - public settings say what they mean, once
+
+- **WHY**: the fulfilment seed stored its settings as `INT` and `STRING`, names `setting.service`
+  does not decode, so `fulfilment.return_window_days` reached clients as the string `"7"`; and two
+  public free-shipping figures disagreed - `site.free_shipping_threshold` (₹9,999, read by nothing)
+  and `pricing.free_shipping_threshold_paise` (₹50,000, what the engine applies) (AUDIT A-147).
+- **ENDPOINTS**: `GET /settings/public`.
+- **RESPONSE CHANGE**: `fulfilment.return_window_days` is the number `7`; `site.free_shipping_threshold`
+  is gone (retired, not hidden). Data only: migration `20261206100000_public_settings_contract`
+  (DB_MIGRATION_PLAN §4i) renames the stored types to `number`/`boolean`/`string`/`json` and
+  deletes the retired key on existing installs - the seed is create-only (A-008) - and the seeds
+  now write the canonical names and no longer create the key. The README's example is corrected.
+- **BACKWARD COMPATIBILITY**: the storefront reads the return window as a number and the engine's
+  threshold already; nothing reads the retired key (its test fixture lists it only to prove it is
+  ignored), and the admin never shows it.
+- **TESTS**: `api.test.ts` - the return window is the number 7, the retired key is absent, the
+  engine's threshold is a number. `settings-contract-migration.test.ts` - on a database seeded the
+  old way the migration stores every type under a decoded name, deletes the retired key, leaves the
+  rest alone and changes nothing the second time.
