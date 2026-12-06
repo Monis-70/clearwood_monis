@@ -316,16 +316,19 @@ export const webhookService = {
     if (!attempt) {
       return { handled: false, entityType: 'Payment', entityId: providerPaymentId };
     }
-    if (attempt.status === 'CAPTURED') {
-      return { handled: true, entityType: 'Payment', entityId: attempt.id };
-    }
 
-    await paymentRepository.update(attempt.id, {
-      status: 'AUTHORIZED',
+    // A-032 - forward only, in one predicated write: Razorpay does not order its deliveries, and
+    // an authorisation arriving after the capture matches nothing and changes nothing.
+    const moved = await paymentRepository.advance(attempt.id, 'AUTHORIZED', {
       authorizedAt: new Date(),
     });
 
-    return { handled: true, entityType: 'Payment', entityId: attempt.id };
+    return {
+      handled: true,
+      entityType: 'Payment',
+      entityId: attempt.id,
+      ...(moved ? {} : { message: 'payment already past authorisation — no change' }),
+    };
   },
 
   /**

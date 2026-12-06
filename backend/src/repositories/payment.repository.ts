@@ -127,14 +127,6 @@ export const paymentRepository = {
     return tx.payment.create({ data });
   },
 
-  update(id: string, data: Prisma.PaymentUpdateInput) {
-    return prisma.payment.update({
-      where: { id },
-      data: { ...data, version: { increment: 1 } },
-      include: { transfers: true },
-    });
-  },
-
   /**
    * Compare-and-set into CAPTURED. This is what makes "at most one CAPTURED payment per order"
    * hold under a webhook and a verify call arriving at the same moment: the second one matches

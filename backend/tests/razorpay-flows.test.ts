@@ -8,6 +8,7 @@ import { refundIdempotencyKey } from '../src/drivers/payment';
 import { razorpayShapes } from '../src/drivers/payment/razorpay.shapes';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
+import { webhookService } from '../src/modules/orders/webhook.service';
 import {
   DEFAULT_CAPTURE_WINDOW_MINUTES,
   paymentAdminService,
@@ -850,5 +851,53 @@ describe('Route transfers and reversals move only as Razorpay says (A-018, A-163
     const owed = await reversalsOf(refund.id);
     expect(owed.map((row) => row.status)).toEqual(owed.map(() => 'CANCELLED'));
     await ledgerOf(paid.orderId);
+  });
+});
+
+describe('a payment never moves backwards (A-032)', () => {
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => (resolve = done));
+    return { promise, resolve };
+  }
+
+  it('keeps a payment CAPTURED when its authorisation is written after the capture', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    fake.outbox.splice(0);
+    const paid = fake.pay(placed.providerOrderId, 'captured');
+    const hooks = fake.outbox.splice(0);
+    const authorized = hooks.find((hook) => hook.event === 'payment.authorized')!;
+    const captured = hooks.find((hook) => hook.event === 'payment.captured')!;
+
+    // The authorisation is read first, then held until the capture has been recorded.
+    const read = deferred();
+    const release = deferred();
+    const attemptOf = webhookService.attemptOf.bind(webhookService);
+    const spy = vi.spyOn(webhookService, 'attemptOf').mockImplementationOnce(async (entity) => {
+      const row = await attemptOf(entity);
+      read.resolve();
+      await release.promise;
+      return row;
+    });
+
+    try {
+      const slow = deliver(authorized).then((answer) => answer);
+      await read.promise;
+      expect((await deliver(captured)).status).toBe(200);
+      release.resolve();
+      expect((await slow).status).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(
+      await prisma.payment.findFirstOrThrow({
+        where: { providerPaymentId: paid.providerPaymentId },
+      }),
+    ).toMatchObject({ status: 'CAPTURED' });
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
   });
 });
