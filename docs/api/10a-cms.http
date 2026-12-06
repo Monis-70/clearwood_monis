@@ -325,6 +325,33 @@ X-CSRF-Token: {{csrf}}
 
 { "payment.razorpay_key_secret": "nope" }
 
+### (BC-35, BC-38) Two optional settings, absent from GET /settings/public until set: the lead
+### form the checkout's assisted-order panel offers (while set, POST /enquiries accepts that
+### formKey), and a shop-wide delivery estimate in whole days, 1-365, min <= max.
+PUT {{admin}}/content/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "checkout.assisted_enquiry_form": "bulk-order", "shipping.typical_eta_days": { "min": 3, "max": 6 } }
+
+### Both are now in the public map, the estimate as a real object.
+GET {{api}}/settings/public
+
+### A wrong shape is 422 and writes nothing: max below min, a key that is not lowercase-dashed,
+### or an object for any other key.
+PUT {{admin}}/content/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "shipping.typical_eta_days": { "min": 7, "max": 3 } }
+
+### null clears either one: the row is removed, so the public map no longer carries the key.
+PUT {{admin}}/content/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "checkout.assisted_enquiry_form": null, "shipping.typical_eta_days": null }
+
 ### Menu items, banner buttons and announcement links may also call or email: tel:+91… (digits
 ### and hyphens) and mailto:name@example.com (no ?subject= / ?bcc=). Anything else is still 422.
 POST {{admin}}/navigation/TOP_BAR/items

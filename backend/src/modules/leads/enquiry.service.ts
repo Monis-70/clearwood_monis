@@ -1,6 +1,7 @@
 import type { Enquiry } from '@prisma/client';
 
 import type { EnquiryStatus } from '@shared/enums';
+import { ASSISTED_ENQUIRY_FORM_SETTING } from '@shared/schemas/cms';
 import type {
   EnquiryCreateInput,
   EnquiryListQuery,
@@ -16,6 +17,7 @@ import { logger } from '../../config/logger';
 import { enquiryRepository } from '../../repositories/enquiry.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { categoryService } from '../../services/category.service';
+import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 
@@ -25,8 +27,9 @@ import { jsonColumn } from '../../utils/jsonColumn';
  * builds its lead forms on: generic over `formKey`, never an order, no mail yet (SMTP is on hold).
  *
  * A form key is accepted only while some live surface offers it - an active LEAD_FORM navigation
- * item, a live category's `leadFormKey`, or an active LEAD_FORM_CTA block - so the endpoint
- * cannot become a free-text inbox for keys nobody published. Personal details are never logged.
+ * item, a live category's `leadFormKey`, an active LEAD_FORM_CTA block, or the checkout's
+ * assisted-order panel (`checkout.assisted_enquiry_form`, BC-35) - so the endpoint cannot become a
+ * free-text inbox for keys nobody published. Personal details are never logged.
  */
 
 type Details = Record<string, string | number | boolean>;
@@ -67,7 +70,9 @@ async function loadOrThrow(id: string): Promise<Enquiry> {
 export const enquiryService = {
   async submit(input: EnquiryCreateInput, origin: EnquiryOrigin): Promise<EnquiryReceiptDto> {
     const live = await categoryService.liveIds();
-    if (!(await enquiryRepository.isOfferedFormKey(input.formKey, live))) {
+    const offeredAtCheckout =
+      (await settingService.getValue(ASSISTED_ENQUIRY_FORM_SETTING)) === input.formKey;
+    if (!offeredAtCheckout && !(await enquiryRepository.isOfferedFormKey(input.formKey, live))) {
       throw AppError.validation('This form is not available', { formKey: input.formKey });
     }
 

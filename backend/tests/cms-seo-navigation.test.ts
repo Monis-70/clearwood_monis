@@ -393,6 +393,106 @@ describe('list settings', () => {
   });
 });
 
+/* ------------------------------- optional public settings (BC-35, BC-38) */
+
+describe('optional public settings (BC-35, BC-38)', () => {
+  const FORM = 'checkout.assisted_enquiry_form';
+  const ETA = 'shipping.typical_eta_days';
+
+  const putSettings = (body: Record<string, unknown>) =>
+    request(app)
+      .put(`${ADMIN_API}/content/settings`)
+      .set('Cookie', superAdmin.header)
+      .set('X-CSRF-Token', superAdmin.csrf)
+      .send(body);
+
+  const publicSettings = async () =>
+    (await request(app).get(`${API}/settings/public`)).body.data as Record<string, unknown>;
+
+  const rows = () => prisma.appSetting.count({ where: { key: { in: [FORM, ETA] } } });
+
+  const without = (settings: Record<string, unknown>) =>
+    Object.fromEntries(Object.entries(settings).filter(([key]) => key !== FORM && key !== ETA));
+
+  it('are absent until an admin sets them, served in their own shapes, and absent again on null', async () => {
+    const before = await publicSettings();
+    // G1: a populated map, so "absent" below means absent and not "nothing came back".
+    expect(Object.keys(before).length).toBeGreaterThan(10);
+    expect(before).not.toHaveProperty(FORM);
+    expect(before).not.toHaveProperty(ETA);
+
+    try {
+      const saved = await putSettings({ [FORM]: 'bulk-order', [ETA]: { min: 3, max: 6 } });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      // The admin screen reads them back too.
+      expect(saved.body.data[FORM]).toBe('bulk-order');
+      expect(saved.body.data[ETA]).toEqual({ min: 3, max: 6 });
+      expect(
+        (await request(app).get(`${ADMIN_API}/content/settings`).set('Cookie', superAdmin.header))
+          .body.data[ETA],
+      ).toEqual({ min: 3, max: 6 });
+
+      const after = await publicSettings();
+      expect(after[FORM]).toBe('bulk-order');
+      expect(after[ETA]).toEqual({ min: 3, max: 6 });
+      expect(without(after)).toEqual(without(before));
+
+      const cleared = await putSettings({ [FORM]: null, [ETA]: null });
+      expect(cleared.status, JSON.stringify(cleared.body)).toBe(200);
+      const again = await publicSettings();
+      expect(again).not.toHaveProperty(FORM);
+      expect(again).not.toHaveProperty(ETA);
+      expect(again).toEqual(before);
+      expect(await rows()).toBe(0);
+    } finally {
+      await putSettings({ [FORM]: null, [ETA]: null });
+    }
+  });
+
+  it('refuses a value of the wrong shape and writes nothing', async () => {
+    for (const body of [
+      { [ETA]: { min: 7, max: 3 } },
+      { [ETA]: { min: 0, max: 3 } },
+      { [ETA]: { min: 3 } },
+      { [ETA]: { min: 3, max: 6, note: 'fast' } },
+      { [ETA]: '3-6 days' },
+      { [FORM]: 'Bulk Order' },
+      { [FORM]: 42 },
+      { 'site.contact_phone': { min: 3, max: 6 } },
+    ]) {
+      const response = await putSettings(body);
+      expect(response.status, JSON.stringify(body)).toBe(422);
+    }
+    expect(await rows()).toBe(0);
+  });
+
+  it('makes the enquiry form it names available while it is set', async () => {
+    const formKey = `assisted-${Date.now()}`;
+    const enquiry = () =>
+      request(app)
+        .post(`${API}/enquiries`)
+        .send({ formKey, name: 'Bulk Buyer', phone: '9845012345', quantity: 12 });
+
+    // No surface offers this key yet.
+    expect((await enquiry()).status).toBe(422);
+
+    try {
+      expect((await putSettings({ [FORM]: formKey })).status).toBe(200);
+      const accepted = await enquiry();
+      expect(accepted.status, JSON.stringify(accepted.body)).toBe(201);
+      expect(
+        (await prisma.enquiry.findUniqueOrThrow({ where: { id: accepted.body.data.reference } }))
+          .formKey,
+      ).toBe(formKey);
+    } finally {
+      await putSettings({ [FORM]: null });
+    }
+
+    // Cleared: refused again at once.
+    expect((await enquiry()).status).toBe(422);
+  });
+});
+
 /* -------------------------------------------------------------------- SEO */
 
 describe('sitemap and robots', () => {

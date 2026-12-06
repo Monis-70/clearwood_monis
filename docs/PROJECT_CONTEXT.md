@@ -3584,3 +3584,23 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `fulfilment-api.test.ts` and `documents.test.ts` pin the response keys, the shared type
   (`satisfies Record<keyof T, true>`) and the `/openapi.json` schema to the same set. With the old
   shared types the tests and the producers do not compile (8 `tsc` errors).
+
+### BC-35 + BC-38 - the assisted-order enquiry form and a typical delivery estimate
+
+- **WHY**: the checkout's assisted-order panel had no way to name the bulk-order enquiry form, and
+  the product page and the cart could give no delivery estimate before a pincode (UX_AUDIT_12
+  finding 25). Both are values an admin sets (R8), not code.
+- **ENDPOINT**: `PUT`/`GET /admin/content/settings` (`system.setting.update`, CSRF, audited), read
+  through `GET /settings/public`; `POST /enquiries` accepts the assisted form's key.
+- **RESPONSE CHANGE**: `checkout.assisted_enquiry_form` (a lead form key) and
+  `shipping.typical_eta_days` (`{min, max}` whole days, 1-365, min <= max) are optional settings:
+  absent until set, and `null` removes the row so they are absent again (other content keys keep
+  storing `""`). Their shapes are checked per key in `contentSettingsSchema` (only the estimate takes
+  an object). The assisted form counts as a live surface for `POST /enquiries` through the cached
+  `settingService.getValue`, so a warm submit adds no query.
+- **BACKWARD COMPATIBILITY**: additive; no key changes for anyone who never sets them, and
+  `/settings/public` keeps no HTTP caching and its 60 s server cache, invalidated by every write.
+- **TESTS**: `cms-seo-navigation.test.ts` - absent, set (public and admin read-back), absent again
+  on `null` with the row gone and every other key unchanged; eight wrong shapes are 422 and write
+  nothing; the named form is accepted by `POST /enquiries` only while set. The set cases fail on
+  `29227b1`.

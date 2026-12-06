@@ -18,12 +18,19 @@ const publicSettingsSchema = registry.register(
   z.record(z.any()).openapi({
     description:
       'Flat key/value map of every AppSetting with isPublic=true. R8/R9 — the storefront reads its ' +
-      'phone number, GST percent, USP line and so on from here, never from hardcoded values.',
+      'phone number, GST percent, USP line and so on from here, never from hardcoded values. Two ' +
+      'keys are present only while an admin has set them (BC-35, BC-38): ' +
+      '`checkout.assisted_enquiry_form`, the lead form key the assisted-order panel offers, and ' +
+      '`shipping.typical_eta_days`, `{min, max}` whole days shown until a pincode gives the exact ' +
+      'estimate. No HTTP caching: the map is kept server-side for 60 s and every admin settings ' +
+      'write invalidates it at once.',
     example: {
       'site.name': 'ClearWood Furnitures',
       'site.currency': 'INR',
       'site.gst_percent': 18,
       'site.usp_line': '100% in-house manufacturing. Zero outsourcing.',
+      'checkout.assisted_enquiry_form': 'bulk-order',
+      'shipping.typical_eta_days': { min: 3, max: 6 },
     },
   }),
 );

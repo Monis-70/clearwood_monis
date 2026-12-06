@@ -64,6 +64,16 @@ export const settingService = {
     }, {});
   },
 
+  /** These settings, decoded; a key that is not set is absent. */
+  async getKeys(keys: readonly string[]): Promise<PublicSettings> {
+    const rows = await settingRepository.findByKeys(keys);
+
+    return rows.reduce<PublicSettings>((accumulator, row) => {
+      accumulator[row.key] = decode(row);
+      return accumulator;
+    }, {});
+  },
+
   /** Called by admin writes from Prompt 5 so the storefront picks changes up immediately (R9). */
   async invalidate(): Promise<void> {
     await cache.delByPrefix(CACHE_PREFIX);

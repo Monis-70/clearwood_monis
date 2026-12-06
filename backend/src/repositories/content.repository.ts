@@ -161,4 +161,9 @@ export const settingWriteRepository = {
   findByKeys(keys: string[]) {
     return prisma.appSetting.findMany({ where: { key: { in: keys } } });
   },
+
+  /** An optional setting (BC-35, BC-38) is absent while unset, so clearing it removes the row. */
+  remove(key: string) {
+    return prisma.appSetting.deleteMany({ where: { key } });
+  },
 };

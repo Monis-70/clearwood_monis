@@ -85,7 +85,8 @@ registry.registerPath({
   summary: 'Send an enquiry (contract work, custom furniture, interiors, bulk orders)',
   description:
     'Accepted only for a form key some live surface offers: an active LEAD_FORM navigation ' +
-    "item, a live category's leadFormKey or an active LEAD_FORM_CTA block. Needs an email or a " +
+    "item, a live category's leadFormKey, an active LEAD_FORM_CTA block or the checkout's " +
+    'assisted-order panel (`checkout.assisted_enquiry_form`, BC-35). Needs an email or a ' +
     'phone. Never an order: nothing is priced or reserved.',
   request: { body: jsonContent(enquiryCreateSchema, 'Enquiry') },
   responses: {

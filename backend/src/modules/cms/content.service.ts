@@ -1,13 +1,15 @@
 import { PUBLIC_IMAGE_RENDITIONS } from '@shared/constants';
-import type {
-  CmsReorderInput,
-  ContentSettingsInput,
-  NavigationItemCreateInput,
-  NavigationItemUpdateInput,
-  StoreCreateInput,
-  StoreUpdateInput,
-  TestimonialCreateInput,
-  TestimonialUpdateInput,
+import {
+  ASSISTED_ENQUIRY_FORM_SETTING,
+  TYPICAL_ETA_DAYS_SETTING,
+  type CmsReorderInput,
+  type ContentSettingsInput,
+  type NavigationItemCreateInput,
+  type NavigationItemUpdateInput,
+  type StoreCreateInput,
+  type StoreUpdateInput,
+  type TestimonialCreateInput,
+  type TestimonialUpdateInput,
 } from '@shared/schemas/cms';
 import type { PublicImageDto } from '@shared/types/storefront';
 
@@ -440,15 +442,27 @@ const WRITABLE_SETTINGS = new Set([
   'cms.whitelisted_iframe_hosts',
 ]);
 
+/**
+ * BC-35, BC-38: public settings that exist only while an admin has set them. Writing `null`
+ * removes the row, so `GET /settings/public` carries the key exactly when it is set; their value
+ * shapes are checked by `contentSettingsSchema`.
+ */
+const OPTIONAL_SETTINGS: ReadonlyMap<string, { valueType: 'string' | 'json'; group: string }> =
+  new Map([
+    [ASSISTED_ENQUIRY_FORM_SETTING, { valueType: 'string', group: 'checkout' }],
+    [TYPICAL_ETA_DAYS_SETTING, { valueType: 'json', group: 'shipping' }],
+  ]);
+
 export const siteSettingsService = {
   async get(): Promise<Record<string, unknown>> {
-    const [content, seo, cms] = await Promise.all([
+    const [content, seo, cms, optional] = await Promise.all([
       settingService.getGroup('content'),
       settingService.getGroup('seo'),
       settingService.getGroup('cms'),
+      settingService.getKeys([...OPTIONAL_SETTINGS.keys()]),
     ]);
 
-    return { ...content, ...seo, ...cms };
+    return { ...content, ...seo, ...cms, ...optional };
   },
 
   /**
@@ -456,12 +470,14 @@ export const siteSettingsService = {
    * screen change the payment or pricing configuration, which is emphatically not content.
    */
   async set(input: ContentSettingsInput): Promise<Record<string, unknown>> {
-    const rejected = Object.keys(input).filter((key) => !WRITABLE_SETTINGS.has(key));
+    const rejected = Object.keys(input).filter(
+      (key) => !WRITABLE_SETTINGS.has(key) && !OPTIONAL_SETTINGS.has(key),
+    );
 
     if (rejected.length > 0) {
       throw AppError.validation('These settings are not editable from the content screen', {
         rejected,
-        writable: [...WRITABLE_SETTINGS],
+        writable: [...WRITABLE_SETTINGS, ...OPTIONAL_SETTINGS.keys()],
       });
     }
 
@@ -470,6 +486,7 @@ export const siteSettingsService = {
 
     // Checked before anything is written: a refused request changes nothing.
     for (const [key, value] of Object.entries(input)) {
+      if (OPTIONAL_SETTINGS.has(key)) continue;
       const valueType = typeOf.get(key)?.valueType ?? null;
       if (Array.isArray(value) && valueType !== 'json') {
         throw AppError.validation(`"${key}" is not a list setting`, { key, valueType });
@@ -477,6 +494,23 @@ export const siteSettingsService = {
     }
 
     for (const [key, value] of Object.entries(input)) {
+      const optional = OPTIONAL_SETTINGS.get(key);
+      if (optional) {
+        if (value === null) {
+          await settingWriteRepository.remove(key);
+        } else {
+          const serialised = optional.valueType === 'json' ? JSON.stringify(value) : String(value);
+          await settingWriteRepository.upsert(
+            key,
+            serialised,
+            optional.valueType,
+            optional.group,
+            true,
+          );
+        }
+        continue;
+      }
+
       const current = typeOf.get(key);
       const valueType =
         current?.valueType ??

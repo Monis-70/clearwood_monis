@@ -19,6 +19,13 @@ export const settingRepository = {
     return prisma.appSetting.findMany({ where: { group }, orderBy: { key: 'asc' } });
   },
 
+  findByKeys(keys: readonly string[]): Promise<AppSetting[]> {
+    return prisma.appSetting.findMany({
+      where: { key: { in: [...keys] } },
+      orderBy: { key: 'asc' },
+    });
+  },
+
   count(): Promise<number> {
     return prisma.appSetting.count();
   },

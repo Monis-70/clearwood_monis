@@ -108,6 +108,13 @@ for (const entry of [
     method: 'put' as const,
     path: '/content/settings',
     summary: 'Admin: write the content settings',
+    description:
+      'Whitelisted keys only (anything else is 422). Two keys are optional and absent until set ' +
+      '(BC-35, BC-38): `checkout.assisted_enquiry_form` (a lead form key, lowercase words joined ' +
+      'by dashes; while set, enquiries under that key are accepted) and ' +
+      '`shipping.typical_eta_days` (`{min, max}` whole days, 1-365, min <= max). `null` removes ' +
+      'either, so GET /settings/public no longer carries it. Every write invalidates the settings ' +
+      'cache at once.',
     body: contentSettingsSchema,
   },
   {
@@ -121,6 +128,7 @@ for (const entry of [
     path: `${ADMIN_PREFIX}${entry.path}`,
     tags: ['Admin CMS'],
     summary: entry.summary,
+    ...('description' in entry && entry.description ? { description: entry.description } : {}),
     security: [{ adminBearer: [] }],
     request: {
       ...('body' in entry && entry.body ? { body: jsonContent(entry.body, 'Payload') } : {}),
