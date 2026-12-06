@@ -12,6 +12,7 @@ export * from './types/cart';
 export * from './types/order';
 export * from './types/fulfilment';
 export * from './types/enquiry';
+export * from './types/dev';
 export * from './schemas/common';
 export * from './schemas/catalog';
 export * from './schemas/auth';

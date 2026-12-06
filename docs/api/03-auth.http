@@ -221,6 +221,12 @@ Content-Type: application/json
 ###
 @otpCode = {{otpRequest.response.body.$.data.devCode}}
 
+### 19a. BC-28 — development only (API started with DEV_OUTBOX_ENABLED=true; never mounted in
+###      production, 404 otherwise): what the log drivers "sent", newest first. The same code is
+###      `code`; a reset, confirmation or invite mail's token is `token` (`?to=someone@example.com`).
+###      The number may be spelled any way: +91 98200 00777 finds 919820000777.
+GET {{api}}/dev/outbox?to=919820000777&limit=1
+
 ### 20. Verify it — signs in, or creates the account when the number is new
 # @name otpVerify
 POST {{api}}/auth/otp/verify

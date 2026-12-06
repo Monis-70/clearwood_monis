@@ -3646,3 +3646,25 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   their refreshes are 401 `TOKEN_INVALID`, this one still renews, and one audit row; ending one
   session, a stranger's (404), without CSRF (403) and this device's own (cookies cleared). All
   three fail on `1270f13` (the routes do not exist).
+
+### BC-28 - a development outbox for the log mail and OTP drivers
+
+- **WHY**: with mail and one-time codes on `log` locally, an end-to-end test could read a reset token
+  or a code only from the database or the API's logs, so reset and code sign-in were proved on the
+  storefront's fake API only.
+- **ENDPOINT**: `GET /dev/outbox?to=&page=&limit=` (development and test only, no auth).
+- **RESPONSE CHANGE**: new route and env key `DEV_OUTBOX_ENABLED` (default false, in `.env.example`
+  and `env.ts`). The log drivers record each message in a bounded in-memory list (the last 200)
+  only while the outbox is on; a token-bearing mail (customer reset and confirmation, admin reset
+  and invite) passes its token as `MailMessage.devToken`, as `OtpMessage.code` already did, so the
+  outbox never parses mail text. `Cache-Control: no-store`.
+- **SECURITY**: three locks. The route is mounted and documented only when `NODE_ENV` is not
+  production and the flag is true (`resolveDevOutbox`); production refuses to start with the flag
+  on (`env.ts`); `npm run check:production` (and the boot check in `productionSecrets.ts`) names it.
+- **BACKWARD COMPATIBILITY**: additive; off by default, so nothing changes for anyone who does not
+  switch it on.
+- **TESTS**: `dev-outbox.test.ts` (flag on for that file) - a forgot-password mail's token, found by
+  an upper-cased, padded address, resets the password; a code is found by the number with `+91` and
+  spaces, newest first, paged, `limit` over 100 is 422; production never resolves it on and
+  check:production names it. `api.test.ts` - off by default: 404 and nothing recorded.
+  `env-validation.test.ts` - production refuses the flag. All fail on `ffd202b`.

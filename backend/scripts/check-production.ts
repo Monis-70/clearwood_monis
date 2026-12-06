@@ -25,7 +25,7 @@ const problems = findPlaceholderSecrets(
 );
 
 if (problems.length === 0) {
-  console.log('OK - every production secret has a real value');
+  console.log('OK - every production secret has a real value and no development switch is on');
   process.exit(0);
 }
 

@@ -196,6 +196,7 @@ export const adminUserService = {
           '',
           token,
         ].join('\n'),
+        devToken: token,
       });
     }
 

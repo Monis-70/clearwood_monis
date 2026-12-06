@@ -261,6 +261,9 @@ const envSchema = z
     SMTP_PASS: z.string().min(1).optional(),
     MAIL_FROM: z.string().min(1).default('no-reply@clearwood.local'),
 
+    /** BC-28: the development outbox. Never mounted in production; production refuses `true`. */
+    DEV_OUTBOX_ENABLED: z.enum(['true', 'false']).default('false'),
+
     PAYMENT_DRIVER: z.enum(PAYMENT_DRIVERS).default('mock'),
     /**
      * Razorpay is ON HOLD. `PAYMENT_DRIVER=razorpay` alone is refused: activating the live driver
@@ -573,6 +576,16 @@ const envSchema = z
           message: 'must not use the development default in production',
         });
       }
+
+      // BC-28: the outbox would publish reset tokens and one-time codes. Also refused by
+      // productionSecrets (`npm run check:production`); this copy holds without that script.
+      if (value.DEV_OUTBOX_ENABLED === 'true') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['DEV_OUTBOX_ENABLED'],
+          message: 'must be false in production',
+        });
+      }
     }
   });
 
@@ -636,6 +649,15 @@ export function queryCountDebug(): boolean {
 
 /** The OTP code is echoed in the response so the flow is testable without an SMS provider. */
 export const otpDevCodeEnabled = env.NODE_ENV !== 'production';
+
+/**
+ * BC-28: whether `GET /api/v1/dev/outbox` exists. Never in production, whatever the flag says (and
+ * production refuses to start with the flag on).
+ */
+export function resolveDevOutbox(nodeEnv: string, flag: string): boolean {
+  return nodeEnv !== 'production' && flag === 'true';
+}
+export const devOutboxEnabled = resolveDevOutbox(env.NODE_ENV, env.DEV_OUTBOX_ENABLED);
 export const avifEnabled = env.ENABLE_AVIF === 'true';
 export const blurhashEnabled = env.GENERATE_BLURHASH === 'true';
 export const typoToleranceEnabled = env.SEARCH_TYPO_TOLERANCE === 'true';

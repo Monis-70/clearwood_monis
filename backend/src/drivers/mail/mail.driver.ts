@@ -10,6 +10,11 @@ export interface MailMessage {
   bcc?: string | string[];
   replyTo?: string;
   from?: string;
+  /**
+   * BC-28: the reset, confirmation or invite token this mail carries, for the development outbox
+   * only. Never delivered: only the log driver reads it, and only while the outbox is on.
+   */
+  devToken?: string;
 }
 
 export interface MailResult {

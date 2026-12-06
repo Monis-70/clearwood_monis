@@ -773,6 +773,7 @@ export const customerAuthService = {
       to: email,
       subject: 'Reset your ClearWood password',
       text: `Use this token to set a new password (valid for one hour):\n\n${token}`,
+      devToken: token,
     });
   },
 
@@ -839,6 +840,7 @@ export const customerAuthService = {
       to: customer.email,
       subject: 'Confirm your ClearWood email address',
       text: `Use this token to confirm your address (valid for 24 hours):\n\n${token}`,
+      devToken: token,
     });
   },
 

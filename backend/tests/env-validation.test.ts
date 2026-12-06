@@ -108,6 +108,7 @@ describe('the environment check at boot', () => {
       PAYMENT_DRIVER: 'razorpay',
       RAZORPAY_ENABLED: 'true',
       RAZORPAY_KEY_SECRET: 'dev_access_secret_change_me',
+      DEV_OUTBOX_ENABLED: 'true',
     });
 
     for (const line of [
@@ -121,6 +122,7 @@ describe('the environment check at boot', () => {
       'MEDIA_SIGNING_SECRET: must not use the development default in production',
       'CART_COOKIE_SECRET: must not use the development default in production',
       'RAZORPAY_KEY_SECRET: must not use the development default in production',
+      'DEV_OUTBOX_ENABLED: must be false in production',
     ]) {
       expect(report).toContain(line);
     }

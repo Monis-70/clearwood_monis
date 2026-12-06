@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { isProduction } from '../../config/env';
 import { logger } from '../../config/logger';
+import { devOutbox } from '../../modules/dev/devOutbox';
 import { maskRecipient } from '../../modules/notifications/maskRecipient';
 
 import type { MailDriver, MailMessage, MailResult } from './mail.driver';
@@ -38,6 +39,7 @@ export class LogMailDriver implements MailDriver {
         : 'mail sent (log driver — nothing left this machine)',
     );
 
+    devOutbox.recordMail(id, message);
     return { id, accepted, driver: this.name };
   }
 }

@@ -1,5 +1,7 @@
 import { Router } from 'express';
 
+import { devOutboxEnabled } from '../config/env';
+
 import { adminRouter } from './admin.routes';
 import { adminCatalogRouter } from './adminCatalog.routes';
 import { adminCartRouter, cartRouter } from './cart.routes';
@@ -7,6 +9,7 @@ import { catalogRouter } from './catalog.routes';
 import { adminCmsRouter, contentRouter } from './cms.routes';
 import { adminContentRouter, publicContentRouter } from './content.routes';
 import { customerAuthRouter } from './customerAuth.routes';
+import { devRouter } from './dev.routes';
 import { adminDocumentRouter, documentRouter } from './document.routes';
 import { adminEnquiryRouter, enquiryRouter } from './enquiry.routes';
 import { adminFaqRouter, faqRouter } from './faq.routes';
@@ -42,6 +45,8 @@ apiRouter.use(faqRouter);
 apiRouter.use(publicContentRouter);
 apiRouter.use(enquiryRouter);
 apiRouter.use(customerAuthRouter);
+// BC-28: development and test only - never in production, whatever DEV_OUTBOX_ENABLED says.
+if (devOutboxEnabled) apiRouter.use(devRouter);
 apiRouter.use('/admin', adminRouter);
 apiRouter.use('/admin', adminMediaRouter);
 apiRouter.use('/admin', adminCatalogRouter);

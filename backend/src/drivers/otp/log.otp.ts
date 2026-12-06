@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { isProduction } from '../../config/env';
 import { logger } from '../../config/logger';
+import { devOutbox } from '../../modules/dev/devOutbox';
 
 import type { OtpDriver, OtpMessage, OtpSendResult } from './otp.driver';
 
@@ -24,6 +25,7 @@ export class LogOtpDriver implements OtpDriver {
         : `OTP for ${message.destination}: ${message.code}`,
     );
 
+    devOutbox.recordOtp(id, message);
     return { id, channel: message.channel, driver: this.name };
   }
 }

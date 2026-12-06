@@ -1,8 +1,11 @@
+import { randomInt } from 'node:crypto';
+
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 
 import openapiDebt from '../../docs/openapi-debt.json';
 import { createApp } from '../src/app';
+import { devOutbox } from '../src/modules/dev/devOutbox';
 
 import { mountedRoutes, normalise, routeRegistrations } from './helpers/routes';
 
@@ -433,5 +436,19 @@ describe('route registrations', () => {
     const duplicates = registrations.filter((route) => seen.has(route) || !seen.add(route));
 
     expect(duplicates).toEqual([]);
+  });
+});
+
+describe('the development outbox (BC-28)', () => {
+  it('is not mounted, and keeps nothing, while DEV_OUTBOX_ENABLED is off', async () => {
+    // The suite's environment leaves it off, as production always does.
+    expect((await request(app).get('/api/v1/dev/outbox')).status).toBe(404);
+
+    const phone = `91${randomInt(6_000_000_000, 10_000_000_000)}`;
+    const issued = await request(app)
+      .post('/api/v1/auth/otp/request')
+      .send({ phone, purpose: 'LOGIN' });
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+    expect(devOutbox.list()).toEqual([]);
   });
 });

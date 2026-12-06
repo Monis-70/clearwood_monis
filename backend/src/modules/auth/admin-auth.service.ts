@@ -463,6 +463,7 @@ export const adminAuthService = {
         '',
         'If you did not ask for this, you can ignore this email.',
       ].join('\n'),
+      devToken: token,
     });
 
     void auditService.record({

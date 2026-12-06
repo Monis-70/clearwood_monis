@@ -34,6 +34,9 @@ export const GUARDED_SECRETS = [
  */
 export const OPTIONAL_GUARDED_SECRETS = ['INTERNAL_SSR_TOKEN'] as const;
 
+/** Development switches production must never run with (BC-28: the outbox publishes tokens). */
+export const DEVELOPMENT_ONLY_FLAGS = ['DEV_OUTBOX_ENABLED'] as const;
+
 /** Short enough that swapping a placeholder for "abc" does not pass. */
 const MINIMUM_LENGTH: Record<string, number> = {
   ADMIN_SEED_EMAIL: 6,
@@ -59,7 +62,11 @@ export function readExamplePlaceholders(exampleFile: string): Map<string, string
 
 export interface SecretProblem {
   key: string;
-  reason: 'still the placeholder from .env.example' | 'too short to be a real secret' | 'not set';
+  reason:
+    | 'still the placeholder from .env.example'
+    | 'too short to be a real secret'
+    | 'not set'
+    | 'must be false in production';
 }
 
 export function findPlaceholderSecrets(
@@ -97,6 +104,10 @@ export function findPlaceholderSecrets(
     }
   }
 
+  for (const key of DEVELOPMENT_ONLY_FLAGS) {
+    if (env[key] === 'true') problems.push({ key, reason: 'must be false in production' });
+  }
+
   return problems;
 }
 
@@ -104,7 +115,7 @@ export function describeSecretProblems(problems: SecretProblem[]): string {
   const lines = problems.map((problem) => `  - ${problem.key}: ${problem.reason}`);
 
   return (
-    'Refusing to start in production while these secrets are unsafe:\n' +
+    'Refusing to start in production while these secrets or settings are unsafe:\n' +
     `${lines.join('\n')}\n` +
     'Set a real value for each. The placeholders are the ones shipped in backend/.env.example.'
   );
