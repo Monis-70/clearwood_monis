@@ -4,6 +4,18 @@ import type { PrincipalType } from '@shared/enums';
 
 import { prisma } from '../config/prisma';
 
+const SESSION_ROW = {
+  id: true,
+  familyId: true,
+  ip: true,
+  userAgent: true,
+  deviceLabel: true,
+  createdAt: true,
+  expiresAt: true,
+} satisfies Prisma.RefreshTokenSelect;
+
+export type SessionRow = Prisma.RefreshTokenGetPayload<{ select: typeof SESSION_ROW }>;
+
 /** Shared by both realms — the discriminator is `principalType` (see modules/auth/realm.config). */
 export const refreshTokenRepository = {
   findByHash(tokenHash: string): Promise<RefreshToken | null> {
@@ -87,6 +99,60 @@ export const refreshTokenRepository = {
       where: { familyId },
       orderBy: [{ createdAt: 'asc' }],
     });
+  },
+
+  /**
+   * BC-27: a principal's sessions, one per family, newest renewal first. A family's oldest token on
+   * record is its sign-in, its newest the latest renewal (rotation marks a token used, never
+   * revoked, so every renewal of a live session is still here). Index (principalType, principalId).
+   */
+  async listSessions(
+    principalType: PrincipalType,
+    principalId: string,
+    includeExpired: boolean,
+  ): Promise<{ signIn: SessionRow; latest: SessionRow }[]> {
+    const rows = await prisma.refreshToken.findMany({
+      where: { principalType, principalId, revokedAt: null },
+      select: SESSION_ROW,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+
+    const sessions = new Map<string, { signIn: SessionRow; latest: SessionRow }>();
+    for (const row of rows) {
+      const known = sessions.get(row.familyId);
+      if (known) known.signIn = row;
+      else sessions.set(row.familyId, { signIn: row, latest: row });
+    }
+
+    const now = Date.now();
+    return [...sessions.values()].filter(
+      (session) => includeExpired || session.latest.expiresAt.getTime() > now,
+    );
+  },
+
+  /** BC-27: ends every session of the principal but one; answers how many sessions ended. */
+  async revokeOtherSessions(
+    principalType: PrincipalType,
+    principalId: string,
+    keepFamilyId: string,
+    reason: string,
+  ): Promise<number> {
+    const where = {
+      principalType,
+      principalId,
+      revokedAt: null,
+      familyId: { not: keepFamilyId },
+    };
+    const live = await prisma.refreshToken.findMany({
+      where: { ...where, expiresAt: { gt: new Date() } },
+      select: { familyId: true },
+      distinct: ['familyId'],
+    });
+    await prisma.refreshToken.updateMany({
+      where,
+      data: { revokedAt: new Date(), revokedReason: reason },
+    });
+    return live.length;
   },
 
   async deleteExpired(before = new Date()): Promise<number> {

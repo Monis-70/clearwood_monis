@@ -7,12 +7,14 @@ import {
   customerLoginSchema,
   customerProfileUpdateSchema,
   customerRegisterSchema,
+  customerSessionListQuerySchema,
   emailVerifySchema,
   otpRequestSchema,
   otpVerifySchema,
   refreshSchema,
   resetPasswordSchema,
 } from '@shared/schemas/auth';
+import { idParamSchema } from '@shared/schemas/common';
 
 import { customerAuthController } from '../controllers/customerAuth.controller';
 import { env, isProduction } from '../config/env';
@@ -337,6 +339,87 @@ registry.registerPath({
   },
 });
 
+/** BC-27: the shared `SessionDto`, as the customer's own list answers it. */
+const deviceSessionSchema = registry.register(
+  'CustomerDeviceSession',
+  z.object({
+    id: z.string().openapi({ description: 'The session (its refresh-token family)' }),
+    familyId: z.string(),
+    deviceLabel: z.string().nullable(),
+    ip: z.string().nullable().openapi({ description: 'From the latest renewal' }),
+    userAgent: z.string().nullable().openapi({ description: 'From the latest renewal' }),
+    createdAt: z.string().openapi({ description: 'The sign-in' }),
+    expiresAt: z.string().openapi({ description: 'When it ends unless it renews again' }),
+    lastUsedAt: z
+      .string()
+      .nullable()
+      .openapi({ description: 'The latest renewal; null until the session has renewed once' }),
+    isCurrent: z.boolean().openapi({ description: 'The session this request is signed in with' }),
+  }),
+);
+
+const ACCESS_TOKENS_OUTLIVE =
+  'Ending a session revokes its refresh token at once, so it can never renew; an access token ' +
+  'it already holds stays valid until it expires (CUSTOMER_ACCESS_TOKEN_TTL, 15 minutes by ' +
+  'default): AUDIT A-061, Phase 7.';
+
+registry.registerPath({
+  method: 'get',
+  path: path('/sessions'),
+  tags: ['Customer auth'],
+  summary: 'Where I am signed in',
+  description:
+    'BC-27: one entry per session (device); the one this request uses is `isCurrent`. Paginated ' +
+    '(R5), newest renewal first unless `sort=createdAt` (the sign-in); expired sessions only ' +
+    'with `includeExpired=true`. Personal: never cached.',
+  security: [{ customerBearer: [] }],
+  request: { query: customerSessionListQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(deviceSessionSchema)), 'Sessions (paginated)'),
+    ...unauthorised,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: path('/sessions/{id}'),
+  tags: ['Customer auth'],
+  summary: 'Sign one device out',
+  description:
+    'BC-27: somebody else\u2019s or an unknown session answers 404. Ending the session this ' +
+    'request uses also clears its cookies, like a sign-out. Audited (SESSION_REVOKED). Cookie ' +
+    `callers send X-CSRF-Token. ${ACCESS_TOKENS_OUTLIVE}`,
+  security: [{ customerBearer: [] }],
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ revoked: z.literal(true) })), 'Signed out'),
+    404: jsonContent(errorBodySchema, 'NOT_FOUND'),
+    ...unauthorised,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/sessions/revoke-others'),
+  tags: ['Customer auth'],
+  summary: 'Sign out everywhere else',
+  description:
+    'BC-27: ends every session except the one this request uses, which stays signed in, and ' +
+    'answers how many live sessions ended. Audited (SESSION_REVOKED). Cookie callers send ' +
+    `X-CSRF-Token. ${ACCESS_TOKENS_OUTLIVE}`,
+  security: [{ customerBearer: [] }],
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.object({ sessionsRevoked: z.number().int() })),
+      'Other sessions ended',
+    ),
+    ...unauthorised,
+    ...commonErrorResponses,
+  },
+});
+
 export const customerAuthRouter: Router = Router();
 
 /*
@@ -436,4 +519,26 @@ customerAuthRouter.post(
   '/auth/email/send-verification',
   ...guard,
   asyncHandler(customerAuthController.sendEmailVerification),
+);
+
+/* BC-27 - the customer's own sessions. */
+
+customerAuthRouter.get(
+  '/auth/sessions',
+  authenticate('CUSTOMER'),
+  validate({ query: customerSessionListQuerySchema }),
+  asyncHandler(customerAuthController.listSessions),
+);
+
+customerAuthRouter.post(
+  '/auth/sessions/revoke-others',
+  ...guard,
+  asyncHandler(customerAuthController.revokeOtherSessions),
+);
+
+customerAuthRouter.delete(
+  '/auth/sessions/:id',
+  ...guard,
+  validate({ params: idParamSchema }),
+  asyncHandler(customerAuthController.revokeSession),
 );

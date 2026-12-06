@@ -258,6 +258,27 @@ Content-Type: application/json
   "password": "CustomerDemo@2026"
 }
 
+###
+@demoToken = {{customerLogin.response.body.$.data.tokens.accessToken}}
+
+### 24a. BC-27 — where the demo customer is signed in: one entry per session (device), this one
+###      `isCurrent`; `createdAt` is the sign-in, `lastUsedAt` the latest renewal (null until one).
+###      Paginated (page, limit <= 100); newest renewal first, or ?sort=createdAt&order=asc.
+GET {{api}}/auth/sessions?limit=20
+Authorization: Bearer {{demoToken}}
+
+### 24b. Sign one device out by its id from 24a (pick one that is not `isCurrent`: ending this
+###      request's own session clears its cookies, like a sign-out). Somebody else's or an unknown
+###      id: 404. Its refresh token dies at once (401 TOKEN_INVALID); an access token it already
+###      holds works until it expires, 15 minutes by default (AUDIT A-061, Phase 7).
+@otherSessionId = paste-a-session-id-from-24a
+DELETE {{api}}/auth/sessions/{{otherSessionId}}
+Authorization: Bearer {{demoToken}}
+
+### 24c. Sign every OTHER device out; this one stays. Answers `{ "sessionsRevoked": n }`.
+POST {{api}}/auth/sessions/revoke-others
+Authorization: Bearer {{demoToken}}
+
 ### 25. Rotate the storefront session over its cookie
 POST {{api}}/auth/refresh
 Content-Type: application/json

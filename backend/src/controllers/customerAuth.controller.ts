@@ -5,15 +5,17 @@ import type {
   CustomerLoginInput,
   CustomerProfileUpdateInput,
   CustomerRegisterInput,
+  CustomerSessionListQuery,
   OtpRequestInput,
   OtpVerifyInput,
   RefreshInput,
   ResetPasswordInput,
 } from '@shared/schemas/auth';
+import type { IdParam } from '@shared/schemas/common';
 import type { CustomerSignInResponse } from '@shared/types/auth';
 
 import { customerAuthService } from '../modules/auth/customer-auth.service';
-import { ok } from '../utils/response';
+import { ok, paginated } from '../utils/response';
 
 /** BC-26: every sign-in answers the same shape, the cart-merge report included. */
 function signedIn(result: Awaited<ReturnType<typeof customerAuthService.login>>) {
@@ -98,5 +100,25 @@ export const customerAuthController = {
   async verifyEmail(req: Request, res: Response): Promise<void> {
     const customer = await customerAuthService.verifyEmail((req.body as { token: string }).token);
     ok(res, { customer });
+  },
+
+  /** BC-27 */
+  async listSessions(req: Request, res: Response): Promise<void> {
+    const query = req.query as unknown as CustomerSessionListQuery;
+    const { items, total } = await customerAuthService.listSessions(
+      req.auth!.principalId,
+      req.auth!.sessionId,
+      query,
+    );
+    paginated(res, items, { page: query.page, limit: query.limit, total });
+  },
+
+  async revokeSession(req: Request, res: Response): Promise<void> {
+    await customerAuthService.revokeSession(req, res, (req.params as unknown as IdParam).id);
+    ok(res, { revoked: true });
+  },
+
+  async revokeOtherSessions(req: Request, res: Response): Promise<void> {
+    ok(res, await customerAuthService.revokeOtherSessions(req));
   },
 };

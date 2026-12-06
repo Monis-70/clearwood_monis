@@ -4,7 +4,13 @@ import type { Customer } from '@prisma/client';
 import type { Request, Response } from 'express';
 
 import type { AuthRealm, CustomerStatus, OtpPurpose, PrincipalType } from '@shared/enums';
-import type { CustomerDto, OtpRequestResponse } from '@shared/types/auth';
+import type { CustomerSessionListQuery } from '@shared/schemas/auth';
+import type {
+  CustomerDto,
+  OtpRequestResponse,
+  SessionDto,
+  SessionsRevokedDto,
+} from '@shared/types/auth';
 import type { CartMergeReportDto } from '@shared/types/cart';
 
 import { env, isProduction } from '../../config/env';
@@ -13,6 +19,7 @@ import { mailer } from '../../container';
 import { customerRepository } from '../../repositories/customer.repository';
 import { loginAttemptRepository } from '../../repositories/loginAttempt.repository';
 import { verificationTokenRepository } from '../../repositories/otpChallenge.repository';
+import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { AppError } from '../../utils/AppError';
 
 import { auditService, clientIp } from './audit.service';
@@ -559,6 +566,86 @@ export const customerAuthService = {
         entityId: req.auth.principalId,
       });
     }
+  },
+
+  /**
+   * BC-27: where the customer is signed in, one entry per session, paginated (R5). Sorted by the
+   * latest renewal (a session that never renewed counts from its sign-in) or by the sign-in.
+   */
+  async listSessions(
+    customerId: string,
+    currentSessionId: string,
+    query: CustomerSessionListQuery,
+  ): Promise<{ items: SessionDto[]; total: number }> {
+    const sessions = await refreshTokenRepository.listSessions(
+      PRINCIPAL,
+      customerId,
+      query.includeExpired,
+    );
+
+    const at = (session: (typeof sessions)[number]) =>
+      (query.sort === 'createdAt' ? session.signIn : session.latest).createdAt.getTime();
+    const direction = query.order === 'asc' ? 1 : -1;
+    const sorted = [...sessions].sort((a, b) => direction * (at(a) - at(b)));
+    const page = sorted.slice((query.page - 1) * query.limit, query.page * query.limit);
+
+    return {
+      total: sessions.length,
+      items: page.map(({ signIn, latest }) => ({
+        id: latest.familyId,
+        familyId: latest.familyId,
+        deviceLabel: latest.deviceLabel,
+        ip: latest.ip,
+        userAgent: latest.userAgent,
+        createdAt: signIn.createdAt.toISOString(),
+        expiresAt: latest.expiresAt.toISOString(),
+        lastUsedAt: latest.id === signIn.id ? null : latest.createdAt.toISOString(),
+        isCurrent: latest.familyId === currentSessionId,
+      })),
+    };
+  },
+
+  /**
+   * BC-27: ends one of the customer's own sessions. Somebody else's (or an unknown) id answers 404,
+   * never 403. Ending this device's own session also clears its cookies, like a sign-out.
+   */
+  async revokeSession(req: Request, res: Response, familyId: string): Promise<void> {
+    const auth = req.auth!;
+    const root = await refreshTokenRepository.findFamilyRoot(familyId);
+
+    if (!root || root.principalId !== auth.principalId || root.principalType !== PRINCIPAL) {
+      throw AppError.notFound('Session not found');
+    }
+
+    await tokenService.revokeFamily(familyId, 'REVOKED_BY_USER');
+    if (familyId === auth.sessionId) cookieService.clearAuthCookies(res, REALM);
+
+    void auditService.recordFromRequest(req, {
+      action: 'SESSION_REVOKED',
+      entity: 'RefreshToken',
+      entityId: familyId,
+      meta: { scope: 'ONE' },
+    });
+  },
+
+  /** BC-27: signs every other device out; this one stays signed in. */
+  async revokeOtherSessions(req: Request): Promise<SessionsRevokedDto> {
+    const auth = req.auth!;
+    const sessionsRevoked = await refreshTokenRepository.revokeOtherSessions(
+      PRINCIPAL,
+      auth.principalId,
+      auth.sessionId,
+      'REVOKED_OTHERS',
+    );
+
+    void auditService.recordFromRequest(req, {
+      action: 'SESSION_REVOKED',
+      entity: 'Customer',
+      entityId: auth.principalId,
+      meta: { scope: 'OTHERS', sessionsRevoked },
+    });
+
+    return { sessionsRevoked };
   },
 
   async me(customerId: string): Promise<CustomerDto> {

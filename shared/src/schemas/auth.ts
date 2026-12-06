@@ -271,3 +271,13 @@ export const sessionListQuerySchema = z.object({
   includeExpired: booleanQuerySchema.default(false),
 });
 export type SessionListQuery = z.infer<typeof sessionListQuerySchema>;
+
+/**
+ * BC-27: the customer's own sessions, paginated (R5). Sorted by the latest renewal
+ * (`lastUsedAt`, a session that never renewed counts from its sign-in) unless `sort=createdAt`.
+ */
+export const customerSessionListQuerySchema = listQuerySchema.extend({
+  sort: z.enum(['lastUsedAt', 'createdAt']).optional(),
+  includeExpired: booleanQuerySchema.default(false),
+});
+export type CustomerSessionListQuery = z.infer<typeof customerSessionListQuerySchema>;

@@ -69,14 +69,14 @@ it. Findings that could not be proven are marked **SUSPECTED** and say what is u
 
 |                                                     | P0     | P1     | P2      | Total   |
 | --------------------------------------------------- | ------ | ------ | ------- | ------- |
-| Security and authentication                         | 3      | 7      | 16      | 26      |
+| Security and authentication                         | 3      | 7      | 17      | 27      |
 | Orders, checkout, payments, refunds, documents      | 13     | 15     | 12      | 40      |
 | Fulfilment, shipping, returns                       | 1      | 8      | 9       | 18      |
 | Cart, catalog, CMS                                  | 0      | 5      | 19      | 24      |
 | Data layer                                          | 1      | 0      | 18      | 19      |
 | Reliability, observability, operations              | 0      | 5      | 14      | 19      |
 | Architecture, API quality, contracts, documentation | 0      | 3      | 28      | 31      |
-| **Total**                                           | **18** | **43** | **116** | **177** |
+| **Total**                                           | **18** | **43** | **117** | **178** |
 
 LIVE P0s (reachable today): A-001 to A-010. LATENT P0s (online payments, Route split): A-011 to A-018.
 Phase 1 closes the LIVE P0s plus A-016 and A-017. A-011 – A-015 and A-018 moved to the start of Phase 3
@@ -94,7 +94,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091; A-166 (found during Phase 1)                                                                                                                                                                                                                       |
 | 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1)                                                                                                                |
 | 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135; A-177 (found by the Phase 2 system design)                                                                                                                                                                             |
-| 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144, A-162 (found during Phase 1)                                                                                                                                                                                    |
+| 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144, A-162 (found during Phase 1); A-178 (found during Phase 2)                                                                                                                                                      |
 | 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158; A-169 (found during Phase 1); A-170, A-171, A-172, A-175 (from the admin's risk register, recorded in Phase 2)                                                                       |
 
 A-173 and A-174 wait for a product decision by the lead (`docs/BC_REGISTER.md` status `DECISION`);
@@ -283,6 +283,7 @@ they have no phase until then.
 | [A-175](#a-175) | P2  | LIVE   | Three permission codes guard nothing: customer, enquiry and audit exports have no endpoint                                                       | 8     |
 | [A-176](#a-176) | P2  | LIVE   | The cache's invalidation epoch never expires, and production Redis was set to evict rate-limit counters                                          | 2     |
 | [A-177](#a-177) | P2  | LIVE   | Every rendition is stored twice, in the source format and as WebP; only WebP is shown                                                            | 6     |
+| [A-178](#a-178) | P2  | LIVE   | The admin session list shows the latest renewal as the sign-in and never a last use; logout-all counts tokens                                    | 7     |
 
 ---
 
@@ -2044,6 +2045,15 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** Half of the rendition files, and their encoding time on upload, serve a fallback almost no browser fetches; media is the one store that grows quickly (SYSTEM_DESIGN §5 plans S3 before 100 GB).
 - **Fix.** Emit the source format only for the presets a consumer without WebP needs (the Open Graph size and an email size) and WebP for the rest; measure the saving on the SYSTEM_DESIGN §5 photo; a one-off job (dry run first) removes the redundant files.
 - **Test.** A JPEG upload creates WebP for every preset and JPEG only for the kept presets; the storefront's fallback still resolves.
+
+### A-178
+
+**The admin session list shows the latest renewal as the sign-in and never a last use; logout-all counts tokens, not sessions.** P2 · sessions · LIVE · CONFIRMED · Phase 7 (found during Phase 2, BC-27)
+
+- **Evidence.** Rotation marks the presented token used and never revoked (`backend/src/repositories/refreshToken.repository.ts:39-44`), so a live session keeps one unrevoked row per renewal. `listFamilies` (`:74`) keeps each family's newest row, and `admin-auth.service.ts:550` and `:552` answer that row's `createdAt` as the session's `createdAt` and its `usedAt` - always null on the newest row - as `lastUsedAt`. `logoutAll` (`admin-auth.service.ts:352-358`) answers the `updateMany` row count as `sessionsRevoked` (`adminAuth.controller.ts:62`).
+- **Impact.** The admin's "where am I signed in" screen dates every renewed session from its latest renewal, never shows a last use, and logout-all reports more sessions ended than existed. Display only: no session survives that should not.
+- **Fix.** Read sessions the way the customer list does (BC-27, `refreshTokenRepository.listSessions`: the oldest token on record is the sign-in, the newest the latest renewal) and count distinct families on logout-all (`revokeOtherSessions` already does).
+- **Test.** Two admin sign-ins and one renewal: `GET /admin/auth/sessions` shows the renewed session's sign-in as `createdAt` and the renewal as `lastUsedAt`; logout-all answers `sessionsRevoked: 2`.
 
 ---
 

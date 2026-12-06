@@ -3621,3 +3621,28 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   shared type's exact keys and clear the cookie; a sign-in without the cookie answers `null`; a
   failed merge answers `null` and keeps the cookie; `/openapi.json` documents both schemas. Both
   fail on `2fb2c74`.
+
+### BC-27 - customer sessions: list them, end one, end the others
+
+- **WHY**: a customer could not see where they were signed in, nor sign out a lost phone without
+  changing the password.
+- **ENDPOINT**: `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others`
+  (customer auth; CSRF on the writes; audited SESSION_REVOKED).
+- **RESPONSE CHANGE**: new routes. The list is the shared `SessionDto`, paginated (R5), and reads a
+  session the way rotation stores it: rotation marks a token used, never revoked, so a family's
+  oldest token on record is the sign-in (`createdAt`) and its newest the latest renewal
+  (`lastUsedAt`, null until one). Revoke-others counts distinct live sessions, not token rows.
+  Ending this device's own session also clears its cookies. The admin list still shows the latest
+  renewal as `createdAt` and no `lastUsedAt`, and its logout-all counts token rows: recorded as
+  AUDIT A-178 (Phase 7), not fixed here.
+- **BACKWARD COMPATIBILITY**: new routes; `SessionDto` is unchanged (its docs now say what each
+  field means). An ended session cannot renew, but its access token stays valid until it expires
+  (15 minutes by default): A-061, Phase 7, stated in the DTO and the OpenAPI descriptions.
+- **NO LOAD**: one indexed read per list (`RefreshToken (principalType, principalId)`), selecting
+  seven columns; the rows are one customer's own tokens.
+- **TESTS**: `auth-account.test.ts` - two sign-ins list two sessions with the shared type's keys,
+  one `isCurrent`, `meta` and `limit=1` paging, sorting both ways; a renewal moves `lastUsedAt` and
+  not `createdAt`; revoke-others answers `sessionsRevoked: 2` with a renewed session among them,
+  their refreshes are 401 `TOKEN_INVALID`, this one still renews, and one audit row; ending one
+  session, a stranger's (404), without CSRF (403) and this device's own (cookies cleared). All
+  three fail on `1270f13` (the routes do not exist).

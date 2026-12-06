@@ -72,6 +72,18 @@ export interface CustomerMeDto {
   customer: CustomerDto;
 }
 
+/**
+ * One signed-in device: a refresh-token family (`id` = `familyId`). For the customer's own list
+ * (BC-27): `createdAt` is the sign-in, `lastUsedAt` the session's latest renewal (null until it has
+ * renewed once), `expiresAt` when it ends unless it renews again, and ip / userAgent / deviceLabel
+ * are from the latest renewal. The admin list still reports the latest renewal as `createdAt` and
+ * `lastUsedAt` as null (AUDIT A-178).
+ *
+ * Ending a session (`DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others`, logout)
+ * revokes its refresh token at once, so it can never renew; an access token it already holds stays
+ * valid until it expires (`CUSTOMER_ACCESS_TOKEN_TTL` / `ADMIN_ACCESS_TOKEN_TTL`, 15 minutes by
+ * default). That is AUDIT A-061, Phase 7.
+ */
 export interface SessionDto {
   id: string;
   familyId: string;
@@ -82,6 +94,11 @@ export interface SessionDto {
   expiresAt: string;
   lastUsedAt: string | null;
   isCurrent: boolean;
+}
+
+/** BC-27: `POST /auth/sessions/revoke-others` - how many other sessions were ended. */
+export interface SessionsRevokedDto {
+  sessionsRevoked: number;
 }
 
 export interface AuditLogDto {

@@ -3,6 +3,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
+import type { SessionDto } from '@shared/types/auth';
 import type { CartMergeReportDto } from '@shared/types/cart';
 
 import { createApp } from '../src/app';
@@ -248,6 +249,131 @@ describe('refreshing a blocked account (POST /auth/refresh)', () => {
     });
     expect(tokens.length).toBeGreaterThan(0);
     expect(tokens.every((token) => token.revokedAt !== null)).toBe(true);
+  });
+});
+
+/* -------------------------------------------------------------- my sessions */
+
+describe('my sessions (BC-27)', () => {
+  /** The session an access token belongs to: its `sid`, the refresh-token family. */
+  const familyOf = (session: Session): string =>
+    (
+      JSON.parse(Buffer.from(session.accessToken.split('.')[1]!, 'base64url').toString()) as {
+        sid: string;
+      }
+    ).sid;
+
+  const sessions = (session: Session, query = '') =>
+    request(app).get(`${API}/auth/sessions${query}`).set('Cookie', session.cookie);
+
+  const end = (session: Session, id: string) =>
+    request(app)
+      .delete(`${API}/auth/sessions/${id}`)
+      .set('Cookie', session.cookie)
+      .set('X-CSRF-Token', session.csrf);
+
+  it('lists where the customer is signed in, this one flagged, paginated and sorted', async () => {
+    // Every key the shared type declares: the compiler keeps this list equal to the type.
+    const declared = {
+      id: true,
+      familyId: true,
+      deviceLabel: true,
+      ip: true,
+      userAgent: true,
+      createdAt: true,
+      expiresAt: true,
+      lastUsedAt: true,
+      isCurrent: true,
+    } satisfies Record<keyof SessionDto, true>;
+
+    expect((await request(app).get(`${API}/auth/sessions`)).status).toBe(401);
+
+    const first = await register();
+    const second = await signIn(first.email);
+
+    const listed = await sessions(first);
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    const rows = listed.body.data as SessionDto[];
+    expect(rows.map((row) => row.id).sort()).toEqual([familyOf(first), familyOf(second)].sort());
+    for (const row of rows) expect(Object.keys(row).sort()).toEqual(Object.keys(declared).sort());
+    expect(rows.filter((row) => row.isCurrent).map((row) => row.id)).toEqual([familyOf(first)]);
+    expect(listed.body.meta).toMatchObject({ page: 1, total: 2, totalPages: 1, hasNext: false });
+
+    const paged = await sessions(first, '?limit=1');
+    expect(paged.body.data).toHaveLength(1);
+    expect(paged.body.meta).toMatchObject({ total: 2, totalPages: 2, hasNext: true });
+
+    // createdAt is the sign-in: a renewal moves lastUsedAt and leaves createdAt alone.
+    const before = rows.find((row) => row.id === familyOf(second))!;
+    expect(before.lastUsedAt).toBeNull();
+    expect((await refresh(second)).status).toBe(200);
+    const after = ((await sessions(first)).body.data as SessionDto[]).find(
+      (row) => row.id === familyOf(second),
+    )!;
+    expect(after.createdAt).toBe(before.createdAt);
+    expect(after.lastUsedAt).toEqual(expect.any(String));
+
+    // Newest renewal first by default; by sign-in, oldest first, on request.
+    expect(((await sessions(first)).body.data as SessionDto[])[0]!.id).toBe(familyOf(second));
+    const bySignIn = (await sessions(first, '?sort=createdAt&order=asc')).body.data as SessionDto[];
+    expect(bySignIn.map((row) => row.id)).toEqual([familyOf(first), familyOf(second)]);
+  });
+
+  it('signs every other device out, counting sessions, and keeps this one', async () => {
+    const kept = await register();
+    const phone = await signIn(kept.email);
+    const laptop = await signIn(kept.email);
+    // A renewed session has two live tokens: it still counts once.
+    const renewed = await refresh(laptop);
+    expect(renewed.status).toBe(200);
+
+    const ended = await asBrowser(kept, '/auth/sessions/revoke-others').send({});
+    expect(ended.status, JSON.stringify(ended.body)).toBe(200);
+    expect(ended.body.data).toEqual({ sessionsRevoked: 2 });
+
+    expectRefused(await refresh(phone), 'TOKEN_INVALID');
+    const laptopNow = { ...laptop, cookie: sessionOf(renewed, laptop.email).cookie };
+    expectRefused(await refresh(laptopNow), 'TOKEN_INVALID');
+
+    const left = (await sessions(kept)).body.data as SessionDto[];
+    expect(left.map((row) => [row.id, row.isCurrent])).toEqual([[familyOf(kept), true]]);
+    expect((await refresh(kept)).status).toBe(200);
+
+    await vi.waitFor(async () => {
+      const audit = await prisma.auditLog.findMany({
+        where: { action: 'SESSION_REVOKED', entityId: kept.customerId },
+      });
+      expect(audit.map((row) => row.meta)).toEqual([
+        expect.stringContaining('"sessionsRevoked":2'),
+      ]);
+    }, WAIT);
+  });
+
+  it('signs one device out; somebody else\u2019s session is 404, and ending this one clears it', async () => {
+    const owner = await register();
+    const other = await signIn(owner.email);
+    const stranger = await register();
+
+    const foreign = await end(owner, familyOf(stranger));
+    expectRefused(foreign, 'NOT_FOUND');
+    expect(foreign.status).toBe(404);
+    expect((await refresh(stranger)).status).toBe(200);
+
+    // A cookie caller must echo the CSRF token.
+    const forged = await request(app)
+      .delete(`${API}/auth/sessions/${familyOf(other)}`)
+      .set('Cookie', owner.cookie);
+    expect(forged.status).toBe(403);
+
+    const ended = await end(owner, familyOf(other));
+    expect(ended.status, JSON.stringify(ended.body)).toBe(200);
+    expect(ended.body.data).toEqual({ revoked: true });
+    expectRefused(await refresh(other), 'TOKEN_INVALID');
+
+    const own = await end(owner, familyOf(owner));
+    expect(own.status).toBe(200);
+    expect(clearedCookies(own)).toEqual(expect.arrayContaining(AUTH_COOKIES));
+    expectRefused(await refresh(owner), 'TOKEN_INVALID');
   });
 });
 
