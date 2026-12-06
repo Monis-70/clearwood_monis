@@ -23,6 +23,7 @@ import {
 } from '../payments/confirmationPolicy';
 import { paymentAdminService } from '../payments/paymentAdmin.service';
 import { refundStatusFromProvider } from '../payments/paymentStates';
+import { splitService } from '../payments/split/split.service';
 
 import { checkoutService } from './checkout.service';
 import { COMMITTED_STATUSES, isTerminal } from './orderStateMachine';
@@ -158,6 +159,11 @@ export const reconciliationService = {
 
     // H4 - the only thing allowed to resolve an unverified refund.
     await this.verifyPendingRefunds();
+
+    // A-018 - transfer legs not settled, and reversals with no answer, settled with Razorpay.
+    await splitService.reconcileTransfers({ now });
+    const { refundService } = await import('../payments/refund/refund.service');
+    await refundService.verifyPendingReversals(now);
 
     return report;
   },

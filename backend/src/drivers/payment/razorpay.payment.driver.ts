@@ -10,6 +10,8 @@ import {
   ProviderCallError,
   redactProviderPayload,
   REFUND_IDEMPOTENCY_KEY,
+  reversalFromEntity,
+  transferFromEntity,
   webhookEntity,
   webhookEventId,
 } from './payment.driver';
@@ -410,19 +412,7 @@ export class RazorpayPaymentDriver implements PaymentDriver {
   /* ---------------------------------------------------------- transfers */
 
   private toTransfer(raw: Record<string, unknown>): ProviderTransfer {
-    return {
-      providerTransferId: String(raw.id),
-      providerRecipientId: String(raw.recipient ?? ''),
-      amountPaise: Number(raw.amount ?? 0),
-      feePaise: intOrNull(raw.fees),
-      taxPaise: intOrNull(raw.tax),
-      status: String(raw.status ?? 'pending'),
-      onHold: raw.on_hold === true || raw.on_hold === 1,
-      settlementStatus: stringOrNull(raw.settlement_status),
-      errorCode: stringOrNull(asRecord(raw.error).code),
-      errorDescription: stringOrNull(asRecord(raw.error).description),
-      raw: redactProviderPayload(raw) as Record<string, unknown>,
-    };
+    return transferFromEntity(raw);
   }
 
   async createTransfers(
@@ -462,20 +452,24 @@ export class RazorpayPaymentDriver implements PaymentDriver {
   async reverseTransfer(
     providerTransferId: string,
     amountPaise: number,
+    notes: Record<string, string> = {},
   ): Promise<ProviderReversal> {
     const raw = await this.call(
       'POST',
       `/v1/transfers/${encodeURIComponent(providerTransferId)}/reversals`,
-      { amount: amountPaise },
+      { amount: amountPaise, notes },
     );
 
-    return {
-      providerReversalId: String(raw.id),
-      providerTransferId,
-      amountPaise: Number(raw.amount ?? amountPaise),
-      status: String(raw.status ?? 'processed'),
-      raw: redactProviderPayload(raw) as Record<string, unknown>,
-    };
+    return reversalFromEntity(raw, providerTransferId);
+  }
+
+  async fetchReversals(providerTransferId: string): Promise<ProviderReversal[]> {
+    const raw = await this.call(
+      'GET',
+      `/v1/transfers/${encodeURIComponent(providerTransferId)}/reversals`,
+    );
+    const items = Array.isArray(raw.items) ? raw.items : [];
+    return items.map((item) => reversalFromEntity(asRecord(item), providerTransferId));
   }
 
   /* ------------------------------------------------------------ refunds */

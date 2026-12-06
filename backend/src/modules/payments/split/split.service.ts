@@ -1,12 +1,18 @@
 import { createHash } from 'node:crypto';
 
 import type { Prisma, SplitRule as SplitRuleRow } from '@prisma/client';
-import type { SplitBasis, SplitMode, SplitScope } from '@shared/enums';
+import type { SplitBasis, SplitMode, SplitScope, TransferStatus } from '@shared/enums';
 import type { SplitAllocationDto, SplitPreviewDto } from '@shared/types/order';
 
 import { env, splitEnabled, splitOnHoldByDefault } from '../../../config/env';
 import { logger } from '../../../config/logger';
+import { prisma } from '../../../config/prisma';
 import { payment as paymentDriver } from '../../../container';
+import {
+  classifyProviderError,
+  redactedJson,
+  type ProviderTransfer,
+} from '../../../drivers/payment/payment.driver';
 import type { OrderWithDetail } from '../../../repositories/order.repository';
 import {
   paymentTransferRepository,
@@ -16,6 +22,7 @@ import {
   splitRuleRepository,
 } from '../../../repositories/payment.repository';
 import { AppError } from '../../../utils/AppError';
+import { transferStatusFromProvider } from '../paymentStates';
 
 import {
   computeSplit,
@@ -39,6 +46,31 @@ import {
  * a payout leg failed would be strictly worse for everyone. The transfer is marked FAILED, the
  * order stays CONFIRMED, and `/admin/orders/:id/retry-transfers` fixes it.
  */
+
+/**
+ * A transfer request older than this has had its answer: a transfer Razorpay had not made by then
+ * was never made, so reconciliation may read a leg sent with no answer back and settle it.
+ */
+const UNANSWERED_AFTER_MS = 10 * 60_000;
+
+/** What a leg's Razorpay transfer carries, so a read-back finds the transfer this leg made. */
+function transferNotes(
+  orderId: string,
+  leg: { splitAllocationId: string | null; attempt: number },
+): Record<string, string> {
+  return { orderId, allocationId: leg.splitAllocationId ?? '', attempt: String(leg.attempt) };
+}
+
+/** Whether a Razorpay transfer is the one this attempt of the leg made. */
+function madeBy(
+  leg: { splitAllocationId: string | null; attempt: number },
+  transfer: ProviderTransfer,
+): boolean {
+  return (
+    transfer.notes.allocationId === leg.splitAllocationId &&
+    Number(transfer.notes.attempt ?? '1') === leg.attempt
+  );
+}
 
 function toRuleInput(row: SplitRuleRow): SplitRuleInput {
   return {
@@ -206,11 +238,12 @@ export const splitService = {
   },
 
   /**
-   * Creates the provider transfers for a captured payment.
+   * The Route transfers of a captured payment (A-018, A-163).
    *
-   * Partial failure is expected and survivable: each transfer is recorded with whatever the
-   * provider said about it, and a failure is logged loudly rather than thrown, so one bad payout
-   * leg cannot unwind a good capture.
+   * The intent comes first: one PENDING leg per payable allocation is on record before Razorpay is
+   * asked, so a request that dies leaves its legs to be settled, never a payout nobody can see.
+   * A leg is then sent once, whoever runs this (`sendPending`), and moves only as Razorpay says.
+   * A transfer failure never unwinds the capture: the leg waits, FAILED, for an admin retry.
    */
   async createTransfers(
     orderId: string,
@@ -223,75 +256,81 @@ export const splitService = {
     await splitAllocationRepository.attachPayment(orderId, paymentId);
     const allocations = await splitAllocationRepository.forOrder(orderId);
 
+    // Providers reject zero-amount transfers, so only payable allocations become legs.
     const payable = allocations.filter((allocation) => allocation.amountPaise > 0);
     if (payable.length === 0) return { created: 0, failed: 0 };
 
-    const existing = await paymentTransferRepository.forPayment(paymentId);
-    if (existing.length > 0) {
-      // Already transferred — a replayed webhook must not pay a partner twice.
-      return { created: 0, failed: existing.filter((row) => row.status === 'FAILED').length };
-    }
+    await paymentTransferRepository.recordIntents(paymentId, payable);
+    return this.sendPending(orderId, paymentId, providerPaymentId);
+  },
 
-    let results;
+  /**
+   * Sends every leg of a payment that is on record and not sent yet: a new intent, or a FAILED leg
+   * claimed for a retry. M1 - each leg is claimed (`sentAt`) before the one request that carries
+   * it, so it is sent once whoever runs this, and a request with no answer leaves its legs claimed
+   * and unanswered for reconciliation to read back by their notes, never to send again.
+   */
+  async sendPending(
+    orderId: string,
+    paymentId: string,
+    providerPaymentId: string,
+  ): Promise<{ created: number; failed: number }> {
+    const legs = await paymentTransferRepository.unsent(paymentId);
+    if (legs.length === 0) return { created: 0, failed: 0 };
+
+    // A retry is reconciled with Razorpay first: a transfer an earlier attempt did make (its answer
+    // lost) is adopted, never paid a second time.
+    const retrying = legs.some((leg) => leg.status === 'RETRYING');
+    const atRazorpay = retrying ? await paymentDriver.fetchTransfers(providerPaymentId) : [];
+
+    const claimed: typeof legs = [];
+    const now = new Date();
+    for (const leg of legs) {
+      const made =
+        leg.status === 'RETRYING'
+          ? atRazorpay.find(
+              (transfer) =>
+                transfer.notes.allocationId === leg.splitAllocationId &&
+                transfer.status !== 'failed',
+            )
+          : undefined;
+      if (made) {
+        await this.recordProviderTransfer(leg, made);
+        continue;
+      }
+      if (await this.withdrawnByRefunds(leg)) continue;
+      if (await paymentTransferRepository.claimSend(leg.id, now)) claimed.push(leg);
+    }
+    if (claimed.length === 0) return { created: 0, failed: 0 };
+
+    let results: ProviderTransfer[];
     try {
       results = await paymentDriver.createTransfers(
         providerPaymentId,
-        payable.map((allocation) => ({
-          account: allocation.account.providerAccountId,
-          amountPaise: allocation.amountPaise,
+        claimed.map((leg) => ({
+          account: leg.providerRecipientId,
+          amountPaise: leg.amountPaise,
           currency: 'INR',
-          notes: { orderId, allocationId: allocation.id },
+          notes: transferNotes(orderId, leg),
           onHold: splitOnHoldByDefault,
         })),
       );
     } catch (error) {
-      logger.error({ err: error, orderId, paymentId }, 'split transfers could not be created');
-
-      // Record the intent as failed so the admin sees it and retry-transfers has something to fix.
-      for (const allocation of payable) {
-        await paymentTransferRepository.create({
-          paymentId,
-          splitAllocationId: allocation.id,
-          splitAccountId: allocation.splitAccountId,
-          providerRecipientId: allocation.account.providerAccountId,
-          amountPaise: allocation.amountPaise,
-          status: 'FAILED',
-          failedAt: new Date(),
-          errorCode: 'TRANSFER_REQUEST_FAILED',
-          errorDescription: error instanceof Error ? error.message : 'unknown error',
-        });
-      }
-      return { created: 0, failed: payable.length };
+      return this.sendFailed(orderId, claimed, error);
     }
 
+    const echoed = results.some((result) => result.notes.allocationId);
     let created = 0;
     let failed = 0;
-
-    for (const [index, allocation] of payable.entries()) {
-      const result = results[index];
+    for (const [index, leg] of claimed.entries()) {
+      // Matched by the notes it carries; by position only when Razorpay echoed none.
+      const result = echoed ? results.find((entry) => madeBy(leg, entry)) : results[index];
+      // No answer for this leg: it stays claimed and unanswered, and reconciliation reads it back.
       if (!result) continue;
 
-      const isFailed = result.status === 'failed';
-      if (isFailed) failed += 1;
+      const status = await this.recordProviderTransfer(leg, result);
+      if (status === 'FAILED') failed += 1;
       else created += 1;
-
-      await paymentTransferRepository.create({
-        paymentId,
-        splitAllocationId: allocation.id,
-        splitAccountId: allocation.splitAccountId,
-        providerTransferId: result.providerTransferId,
-        providerRecipientId: result.providerRecipientId || allocation.account.providerAccountId,
-        amountPaise: result.amountPaise,
-        feePaise: result.feePaise,
-        taxPaise: result.taxPaise,
-        status: isFailed ? 'FAILED' : 'PROCESSED',
-        onHold: result.onHold,
-        settlementStatus: result.settlementStatus,
-        processedAt: isFailed ? null : new Date(),
-        failedAt: isFailed ? new Date() : null,
-        errorCode: result.errorCode,
-        errorDescription: result.errorDescription,
-      });
     }
 
     if (failed > 0) {
@@ -300,11 +339,129 @@ export const splitService = {
         'some split transfers failed — the capture stands and needs an admin retry',
       );
     }
-
     return { created, failed };
   },
 
-  /** Retries only the FAILED legs. Successful transfers are never touched. */
+  /** What a failed transfer request means for the legs it carried (M1). */
+  async sendFailed(
+    orderId: string,
+    legs: { id: string }[],
+    error: unknown,
+  ): Promise<{ created: number; failed: number }> {
+    const outcome = classifyProviderError(error);
+    const message = error instanceof Error ? error.message : 'unknown error';
+
+    if (outcome === 'UNKNOWN') {
+      // Razorpay may have made them: never sent again; reconciliation reads them back by notes.
+      logger.error(
+        { err: error, orderId, legs: legs.length },
+        'split transfers sent with no answer — reconciliation reads them back',
+      );
+      return { created: 0, failed: 0 };
+    }
+
+    if (outcome === 'RETRYABLE') {
+      // Nothing reached Razorpay: the legs are intents again, and the next sweep sends them.
+      await paymentTransferRepository.unclaimSend(legs.map((leg) => leg.id));
+      logger.warn({ err: error, orderId }, 'split transfers could not be sent — left as intents');
+      return { created: 0, failed: 0 };
+    }
+
+    // Razorpay refused the request, so it made nothing; staff retry the legs.
+    for (const leg of legs) {
+      await paymentTransferRepository.advance(leg.id, 'FAILED', {
+        failedAt: new Date(),
+        errorCode: 'TRANSFER_REQUEST_REJECTED',
+        errorDescription: message.slice(0, 500),
+      });
+    }
+    logger.error({ err: error, orderId }, 'Razorpay refused the split transfers');
+    return { created: 0, failed: legs.length };
+  },
+
+  /**
+   * Records what Razorpay says about a leg (A-163): its transfer id, and its status through the one
+   * mapping, forward only - a late or repeated answer changes nothing. A leg Razorpay processed
+   * takes back the refund shares waiting on it (A-018). Returns the leg's status after.
+   */
+  async recordProviderTransfer(
+    leg: { id: string; status: string },
+    transfer: ProviderTransfer,
+  ): Promise<TransferStatus> {
+    // Razorpay's id is adopted whatever its status: it is how every later answer finds the leg.
+    await paymentTransferRepository.adoptProviderTransfer(leg.id, {
+      providerTransferId: transfer.providerTransferId,
+      ...(transfer.providerRecipientId
+        ? { providerRecipientId: transfer.providerRecipientId }
+        : {}),
+      ...(transfer.feePaise === null ? {} : { feePaise: transfer.feePaise }),
+      ...(transfer.taxPaise === null ? {} : { taxPaise: transfer.taxPaise }),
+      onHold: transfer.onHold,
+      settlementStatus: transfer.settlementStatus,
+      rawResponseJson: redactedJson(transfer.raw),
+    });
+
+    const status = transferStatusFromProvider(transfer.status);
+    const now = new Date();
+
+    if (status === 'PENDING') {
+      // A retry Razorpay accepted is pending like any other leg.
+      await paymentTransferRepository.advance(leg.id, 'PENDING');
+    } else if (status === 'FAILED') {
+      await paymentTransferRepository.advance(leg.id, 'FAILED', {
+        failedAt: now,
+        errorCode: transfer.errorCode ?? 'TRANSFER_FAILED',
+        errorDescription: transfer.errorDescription,
+      });
+    } else {
+      // processed, or reversed since: either way Razorpay processed it.
+      const processed = await paymentTransferRepository.advance(leg.id, 'PROCESSED', {
+        processedAt: now,
+      });
+      if (processed) {
+        const { refundService } = await import('../refund/refund.service');
+        await refundService.executeAwaitingReversals(leg.id);
+      }
+      if (status !== 'PROCESSED') await paymentTransferRepository.advance(leg.id, status);
+    }
+
+    const after = await paymentTransferRepository.findById(leg.id);
+    return (after?.status ?? leg.status) as TransferStatus;
+  },
+
+  /**
+   * A-018 - the transfer step reads the refunds again before it sends. A leg the processed refunds
+   * already took back in full is never sent: it is CANCELLED and their shares on it released (the
+   * partner was never paid, so there is nothing to take back). A leg they took in part is sent
+   * whole and its shares reversed once Razorpay processes it. True: not this caller's to send.
+   */
+  async withdrawnByRefunds(leg: { id: string; amountPaise: number }): Promise<boolean> {
+    const taken = await prisma.transferReversal.aggregate({
+      where: {
+        paymentTransferId: leg.id,
+        status: 'AWAITING_TRANSFER',
+        refund: { status: 'PROCESSED' },
+      },
+      _sum: { amountPaise: true },
+    });
+    if ((taken._sum.amountPaise ?? 0) < leg.amountPaise) return false;
+
+    // Another sender claimed it first; it is sent, and the shares wait on it.
+    if (!(await paymentTransferRepository.cancelUnsent(leg.id))) return true;
+
+    const { refundService } = await import('../refund/refund.service');
+    await refundService.cancelAwaitingReversals(
+      leg.id,
+      'Refunded before it was paid out, so the transfer was never sent.',
+    );
+    return true;
+  },
+
+  /**
+   * Retries the FAILED legs of an order (A-018). Each leg is claimed FAILED → RETRYING first, so
+   * of two admins pressing retry at once only one sends it, and the send reads Razorpay back
+   * before paying anything. `succeeded`: legs Razorpay has accepted (pending or processed).
+   */
   async retryTransfers(orderId: string): Promise<{ retried: number; succeeded: number }> {
     const transfers = await paymentTransferRepository.forOrder(orderId);
     const failed = transfers.filter((transfer) => transfer.status === 'FAILED');
@@ -318,38 +475,89 @@ export const splitService = {
       throw new AppError(422, 'NO_CAPTURED_PAYMENT', 'There is nothing captured to transfer from');
     }
 
-    let succeeded = 0;
-
+    const claimed: string[] = [];
     for (const transfer of failed) {
+      if (await paymentTransferRepository.claimRetry(transfer.id)) claimed.push(transfer.id);
+    }
+    if (claimed.length === 0) return { retried: 0, succeeded: 0 };
+
+    await this.sendPending(orderId, payment.id, payment.providerPaymentId);
+
+    const after = await paymentTransferRepository.forOrder(orderId);
+    const succeeded = after.filter(
+      (transfer) =>
+        claimed.includes(transfer.id) &&
+        transfer.providerTransferId !== null &&
+        (transfer.status === 'PENDING' || transfer.status === 'PROCESSED'),
+    ).length;
+
+    return { retried: claimed.length, succeeded };
+  },
+
+  /**
+   * The reconciliation sweep's transfer step (A-018). Sends legs on record and never sent; reads
+   * back, by their notes, legs sent with no answer once that answer is overdue (a leg Razorpay
+   * never made is FAILED, for an admin retry); and settles legs Razorpay holds as pending whose
+   * webhook may never come. One fetch per payment, bounded, one payment never stopping the rest.
+   */
+  async reconcileTransfers(
+    options: { limit?: number; now?: Date } = {},
+  ): Promise<{ checked: number; settled: number }> {
+    const now = options.now ?? new Date();
+    const legs = await paymentTransferRepository.unsettled(options.limit ?? 100);
+
+    const byPayment = new Map<string, typeof legs>();
+    for (const leg of legs)
+      byPayment.set(leg.paymentId, [...(byPayment.get(leg.paymentId) ?? []), leg]);
+
+    let settled = 0;
+    for (const [paymentId, group] of byPayment) {
+      const { orderId, providerPaymentId } = group[0]!.payment;
+      if (!providerPaymentId) continue;
+
       try {
-        const [result] = await paymentDriver.createTransfers(payment.providerPaymentId, [
-          {
-            account: transfer.providerRecipientId,
-            amountPaise: transfer.amountPaise,
-            currency: 'INR',
-            notes: { orderId, retryOf: transfer.id },
-          },
-        ]);
+        if (group.some((leg) => leg.sentAt === null)) {
+          await this.sendPending(orderId, paymentId, providerPaymentId);
+        }
 
-        if (!result || result.status === 'failed') continue;
+        const sent = group.filter(
+          (leg) =>
+            leg.sentAt !== null &&
+            (leg.providerTransferId !== null ||
+              now.getTime() - leg.sentAt.getTime() >= UNANSWERED_AFTER_MS),
+        );
+        if (sent.length > 0) {
+          const atRazorpay = await paymentDriver.fetchTransfers(providerPaymentId);
+          for (const leg of sent) {
+            const match = leg.providerTransferId
+              ? atRazorpay.find((entry) => entry.providerTransferId === leg.providerTransferId)
+              : atRazorpay.find((entry) => madeBy(leg, entry));
 
-        await paymentTransferRepository.update(transfer.id, {
-          providerTransferId: result.providerTransferId,
-          status: 'PROCESSED',
-          processedAt: new Date(),
-          settlementStatus: result.settlementStatus,
-          errorCode: null,
-          errorDescription: null,
-        });
-        succeeded += 1;
+            if (match) {
+              if ((await this.recordProviderTransfer(leg, match)) !== leg.status) settled += 1;
+            } else if (!leg.providerTransferId) {
+              const failed = await paymentTransferRepository.advance(leg.id, 'FAILED', {
+                failedAt: now,
+                errorCode: 'TRANSFER_NOT_CREATED',
+                errorDescription: 'Razorpay has no transfer for this leg. Retry it.',
+              });
+              if (failed) settled += 1;
+            }
+          }
+        }
+
+        await paymentTransferRepository.touch(group.map((leg) => leg.id));
       } catch (error) {
-        logger.warn({ err: error, transferId: transfer.id }, 'split transfer retry failed again');
+        // M8 - left exactly as it is for the next sweep.
+        logger.warn(
+          { err: error, paymentId },
+          'could not settle split transfers with Razorpay — left for the next run',
+        );
       }
     }
 
-    return { retried: failed.length, succeeded };
+    return { checked: legs.length, settled };
   },
-
   /** Guard used by the admin write paths so two REMAINDER rules can never both be active. */
   async assertSingleRemainder(mode: string, isActive: boolean, excludeId?: string): Promise<void> {
     if (mode !== 'REMAINDER' || !isActive) return;

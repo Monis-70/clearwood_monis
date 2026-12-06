@@ -1,10 +1,15 @@
 import type { Prisma } from '@prisma/client';
 
-import type { PaymentStatus, RefundStatus } from '@shared/enums';
+import type { PaymentStatus, RefundStatus, ReversalStatus, TransferStatus } from '@shared/enums';
 import type { SplitRuleListQuery, WebhookListQuery } from '@shared/schemas/order';
 
 import { prisma } from '../config/prisma';
-import { PAYMENT_PREDECESSORS, REFUND_PREDECESSORS } from '../modules/payments/paymentStates';
+import {
+  PAYMENT_PREDECESSORS,
+  REFUND_PREDECESSORS,
+  REVERSAL_PREDECESSORS,
+  TRANSFER_PREDECESSORS,
+} from '../modules/payments/paymentStates';
 
 function isUniqueViolation(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === 'P2002';
@@ -161,6 +166,24 @@ export const paymentTransferRepository = {
     return prisma.paymentTransfer.update({ where: { id }, data });
   },
 
+  findById(id: string) {
+    return prisma.paymentTransfer.findUnique({ where: { id } });
+  },
+
+  /** Razorpay's id and facts for a leg; never over another transfer's id. */
+  adoptProviderTransfer(id: string, data: Prisma.PaymentTransferUncheckedUpdateManyInput) {
+    return prisma.paymentTransfer.updateMany({
+      where: {
+        id,
+        OR: [
+          { providerTransferId: null },
+          { providerTransferId: data.providerTransferId as string },
+        ],
+      },
+      data,
+    });
+  },
+
   findByProviderTransferId(providerTransferId: string) {
     return prisma.paymentTransfer.findUnique({ where: { providerTransferId } });
   },
@@ -191,6 +214,134 @@ export const paymentTransferRepository = {
     return prisma.paymentTransfer.aggregate({
       where: { paymentId, status: { not: 'FAILED' } },
       _sum: { amountPaise: true },
+    });
+  },
+
+  /**
+   * A-018 - the intent, on record before Razorpay is asked: one PENDING leg per payable
+   * allocation, made once (the allocation is unique on the leg, so a re-run adds nothing).
+   */
+  recordIntents(
+    paymentId: string,
+    allocations: {
+      id: string;
+      splitAccountId: string;
+      amountPaise: number;
+      account: { providerAccountId: string };
+    }[],
+  ) {
+    return prisma.paymentTransfer.createMany({
+      data: allocations.map((allocation) => ({
+        paymentId,
+        splitAllocationId: allocation.id,
+        splitAccountId: allocation.splitAccountId,
+        providerRecipientId: allocation.account.providerAccountId,
+        amountPaise: allocation.amountPaise,
+        status: 'PENDING',
+      })),
+      skipDuplicates: true,
+    });
+  },
+
+  /** Legs on record and not sent yet: a new intent, or a retry claimed and not sent. */
+  unsent(paymentId: string) {
+    return prisma.paymentTransfer.findMany({
+      where: { paymentId, status: { in: ['PENDING', 'RETRYING'] }, sentAt: null },
+      include: { account: true },
+      orderBy: { createdAt: 'asc' },
+    });
+  },
+
+  /** The send claim: of two senders, only the one that sets `sentAt` sends the leg. */
+  async claimSend(id: string, at: Date): Promise<boolean> {
+    const { count } = await prisma.paymentTransfer.updateMany({
+      where: { id, status: { in: ['PENDING', 'RETRYING'] }, sentAt: null },
+      data: { sentAt: at },
+    });
+    return count === 1;
+  },
+
+  /** Nothing reached Razorpay (a refused connection): the legs are intents again. */
+  unclaimSend(ids: string[]) {
+    return prisma.paymentTransfer.updateMany({
+      where: { id: { in: ids }, providerTransferId: null, status: { in: ['PENDING', 'RETRYING'] } },
+      data: { sentAt: null },
+    });
+  },
+
+  /** A leg never sent, given up because refunds took back all it would pay. */
+  async cancelUnsent(id: string): Promise<boolean> {
+    const { count } = await prisma.paymentTransfer.updateMany({
+      where: { id, status: { in: [...TRANSFER_PREDECESSORS.CANCELLED] }, sentAt: null },
+      data: { status: 'CANCELLED' },
+    });
+    return count === 1;
+  },
+
+  /**
+   * The retry claim (A-018): FAILED → RETRYING, as a fresh intent of the next attempt. Of two
+   * admins pressing retry at once, only one wins the leg; the other sends nothing.
+   */
+  async claimRetry(id: string): Promise<boolean> {
+    const { count } = await prisma.paymentTransfer.updateMany({
+      where: { id, status: { in: [...TRANSFER_PREDECESSORS.RETRYING] } },
+      data: {
+        status: 'RETRYING',
+        attempt: { increment: 1 },
+        sentAt: null,
+        providerTransferId: null,
+        failedAt: null,
+        errorCode: null,
+        errorDescription: null,
+      },
+    });
+    return count === 1;
+  },
+
+  /** M2 - moves a leg to `to` only from a status TRANSFER_PREDECESSORS allows. */
+  async advance(
+    id: string,
+    to: TransferStatus,
+    data: Prisma.PaymentTransferUncheckedUpdateManyInput = {},
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const { count } = await tx.paymentTransfer.updateMany({
+      where: { id, status: { in: [...TRANSFER_PREDECESSORS[to]] } },
+      data: { ...data, status: to },
+    });
+    return count === 1;
+  },
+
+  /** A sent leg with no answer, by the notes it was sent with (a webhook names them). */
+  findUnanswered(splitAllocationId: string, attempt: number) {
+    return prisma.paymentTransfer.findFirst({
+      where: {
+        splitAllocationId,
+        attempt,
+        providerTransferId: null,
+        status: { in: ['PENDING', 'RETRYING'] },
+      },
+    });
+  },
+
+  /**
+   * Legs not settled yet, with their payment: the reconciliation sweep's input. Least recently
+   * looked at first, and bounded, so a leg Razorpay keeps pending never crowds out the rest.
+   */
+  unsettled(limit: number) {
+    return prisma.paymentTransfer.findMany({
+      where: { status: { in: ['PENDING', 'RETRYING'] } },
+      include: { payment: { select: { id: true, orderId: true, providerPaymentId: true } } },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+    });
+  },
+
+  /** Marks legs as looked at, so the next sweep starts with others. */
+  touch(ids: string[]) {
+    return prisma.paymentTransfer.updateMany({
+      where: { id: { in: ids } },
+      data: { updatedAt: new Date() },
     });
   },
 };
@@ -603,6 +754,20 @@ export const transferReversalRepository = {
 
   forTransfer(paymentTransferId: string) {
     return prisma.transferReversal.findMany({ where: { paymentTransferId } });
+  },
+
+  /** M2 - moves a reversal to `to` only from a status REVERSAL_PREDECESSORS allows. */
+  async advance(
+    id: string,
+    to: ReversalStatus,
+    data: Prisma.TransferReversalUncheckedUpdateManyInput = {},
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const { count } = await tx.transferReversal.updateMany({
+      where: { id, status: { in: [...REVERSAL_PREDECESSORS[to]] } },
+      data: { ...data, status: to },
+    });
+    return count === 1;
   },
 };
 

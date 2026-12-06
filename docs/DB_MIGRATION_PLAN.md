@@ -379,6 +379,25 @@ batch and crowd out the rest.
 - After deploying, nothing has to be run by hand.
 - Rollback: ``ALTER TABLE `Order` DROP COLUMN paymentCheckAt`` (the previous release never reads it).
 
+## 4n. `20261206160000_transfer_intents` (production program Phase 3, AUDIT A-018, A-163)
+
+Additive: `PaymentTransfer.attempt INT NOT NULL DEFAULT 1` (which send of a leg; the Razorpay
+transfer carries it in its notes, so a read-back finds the transfer that attempt made),
+`PaymentTransfer.sentAt DATETIME(3) NULL` (when the request carrying the leg was sent; NULL is an
+intent not sent yet) and `TransferReversal.attemptedAt DATETIME(3) NULL` (when a reversal was last
+sent; one with no answer is read back after it). One data statement: every transfer recorded
+before this release was recorded after its request was sent, so existing rows get
+`sentAt = createdAt`.
+
+- Online safety: MySQL 8 adds the three columns in place (`ALGORITHM=INSTANT`); the UPDATE touches
+  PaymentTransfer rows only (online payment has never been on, so outside development there are
+  none) and locks each row briefly.
+- No index: the sweep reads unsettled legs through the existing `PaymentTransfer_status_idx`.
+- After deploying, nothing has to be run by hand.
+- Rollback: drop the three columns (the previous release never reads them). Before rolling back,
+  move any leg this release left `PENDING` with no `providerTransferId` to `FAILED` by hand, so the
+  previous release's retry can send it; it has no other way to reach such a leg.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

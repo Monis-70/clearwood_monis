@@ -5,13 +5,17 @@ import { createApp } from '../src/app';
 
 import { prisma } from '../src/config/prisma';
 import { refundIdempotencyKey } from '../src/drivers/payment';
+import { razorpayShapes } from '../src/drivers/payment/razorpay.shapes';
+import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import {
   DEFAULT_CAPTURE_WINDOW_MINUTES,
   paymentAdminService,
 } from '../src/modules/payments/paymentAdmin.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
+import { splitService } from '../src/modules/payments/split/split.service';
 
+import { expectLedgerOk } from './helpers/ledger';
 import { placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
 import { FakeRazorpay, routeContainerTo, type FakeWebhook } from './helpers/razorpayFake';
 import { setStockForProduct } from './helpers/stock';
@@ -539,5 +543,312 @@ describe('reconciliation asks Razorpay for every payment on an order before givi
     });
     expect(await orderStatus(waiting.orderId)).toMatchObject({ status: 'PENDING_PAYMENT' });
     expect(askedAbout(waiting.providerOrderId)).toBe(1);
+  });
+});
+
+describe('Route transfers and reversals move only as Razorpay says (A-018, A-163)', () => {
+  const TRANSFER_POSTS = /\/v1\/payments\/[^/]+\/transfers$/;
+  const REVERSAL_POSTS = /\/v1\/transfers\/[^/]+\/reversals$/;
+
+  function legsOf(orderId: string) {
+    return prisma.paymentTransfer.findMany({
+      where: { payment: { orderId } },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  function reversalsOf(refundId: string) {
+    return prisma.transferReversal.findMany({ where: { refundId }, orderBy: { createdAt: 'asc' } });
+  }
+
+  async function ledgerOf(orderId: string) {
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(orderId), {
+      mustInclude: ['reversal_reservation_owned_'],
+    });
+  }
+
+  /** Paid at the fake, with its transfers processed there and the webhooks delivered. */
+  async function paidWithProcessedTransfers(qty = 2) {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty, pay: payAtRazorpay });
+    fake.outbox.splice(0);
+    fake.settleTransfers('processed');
+    await fake.deliver(deliver);
+    expect((await legsOf(paid.orderId)).map((leg) => leg.status)).toEqual(
+      expect.arrayContaining(['PROCESSED']),
+    );
+    return paid;
+  }
+
+  const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
+
+  it('keeps a transfer Razorpay answers pending, leaves the refund share waiting on it, and takes it back once processed', async () => {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 2, pay: payAtRazorpay });
+    fake.outbox.splice(0);
+
+    const legs = await legsOf(paid.orderId);
+    expect(legs.length).toBeGreaterThan(1);
+    for (const leg of legs) {
+      expect(leg).toMatchObject({ status: 'PENDING', providerTransferId: expect.any(String) });
+    }
+
+    const refund = await approvedRefundOfOneUnit(paid);
+    // Only this order's transfers: settling the fake settles every order's, and theirs too.
+    const reversalsSent = () =>
+      fake
+        .calls('POST', REVERSAL_POSTS)
+        .filter((call) => legs.some((leg) => call.path.includes(String(leg.providerTransferId))))
+        .length;
+    await refundService.execute(refund.id);
+
+    // Razorpay can only reverse a processed transfer: nothing is sent, the shares wait.
+    expect(reversalsSent()).toBe(0);
+    const owed = await reversalsOf(refund.id);
+    expect(owed.length).toBeGreaterThan(0);
+    expect(owed.map((row) => row.status)).toEqual(owed.map(() => 'AWAITING_TRANSFER'));
+    await ledgerOf(paid.orderId);
+
+    fake.settleTransfers('processed');
+    await fake.deliver(deliver);
+
+    const taken = await reversalsOf(refund.id);
+    expect(taken.map((row) => row.status)).toEqual(owed.map(() => 'PROCESSED'));
+    expect(reversalsSent()).toBe(owed.length);
+    const settled = await legsOf(paid.orderId);
+    expect(sum(settled.map((leg) => leg.reversedPaise))).toBe(
+      sum(owed.map((row) => row.amountPaise)),
+    );
+    expect(settled.map((leg) => leg.reversalReservedPaise)).toEqual(settled.map(() => 0));
+    await ledgerOf(paid.orderId);
+  });
+
+  it('leaves a leg FAILED when a redelivered transfer.processed arrives after transfer.failed', async () => {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 1, pay: payAtRazorpay });
+    fake.outbox.splice(0);
+
+    fake.settleTransfers('failed');
+    const failedHooks = [...fake.outbox];
+    await fake.deliver(deliver);
+    const legs = await legsOf(paid.orderId);
+    expect(legs.map((leg) => leg.status)).toEqual(legs.map(() => 'FAILED'));
+
+    const entity = (
+      JSON.parse(failedHooks[0]!.body.toString('utf8')) as {
+        payload: { transfer: { entity: Record<string, unknown> } };
+      }
+    ).payload.transfer.entity;
+    const late = fake.webhook('transfer.processed', {
+      transfer: { ...entity, status: 'processed' },
+    });
+    expect((await deliver(late)).status).toBe(200);
+
+    const leg = await prisma.paymentTransfer.findUniqueOrThrow({
+      where: { providerTransferId: String(entity.id) },
+    });
+    expect(leg.status).toBe('FAILED');
+  });
+
+  it('reads a transfer request whose answer was lost back by its notes, and never sends it again', async () => {
+    fake.inject({ method: 'POST', path: TRANSFER_POSTS }, { kind: 'lost-after-commit' });
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 1, pay: payAtRazorpay });
+    fake.outbox.splice(0);
+
+    const legs = await legsOf(paid.orderId);
+    for (const leg of legs) {
+      expect(leg).toMatchObject({ status: 'PENDING', providerTransferId: null });
+      expect(leg.sentAt).not.toBeNull();
+    }
+    const posts = fake.calls('POST', TRANSFER_POSTS).length;
+
+    // Razorpay processed them meanwhile, and their webhooks were lost; the answer is overdue.
+    fake.settleTransfers('processed');
+    fake.outbox.splice(0);
+    await prisma.paymentTransfer.updateMany({
+      where: { payment: { orderId: paid.orderId } },
+      data: { sentAt: new Date(Date.now() - 11 * 60_000) },
+    });
+    await reconciliationService.run();
+
+    const after = await legsOf(paid.orderId);
+    for (const leg of after) {
+      expect(leg).toMatchObject({ status: 'PROCESSED', providerTransferId: expect.any(String) });
+    }
+    expect(fake.calls('POST', TRANSFER_POSTS)).toHaveLength(posts);
+    await ledgerOf(paid.orderId);
+  });
+
+  it('sends each failed leg once however many retries run at the same time', async () => {
+    fake.inject(
+      { method: 'POST', path: TRANSFER_POSTS },
+      {
+        kind: 'status',
+        status: 400,
+        body: razorpayShapes.error({ description: 'The linked account is not activated' }),
+      },
+    );
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 1, pay: payAtRazorpay });
+    fake.outbox.splice(0);
+    const legs = await legsOf(paid.orderId);
+    for (const leg of legs) {
+      expect(leg).toMatchObject({ status: 'FAILED', errorCode: 'TRANSFER_REQUEST_REJECTED' });
+    }
+    const before = fake.calls('POST', TRANSFER_POSTS).length;
+
+    const results = await Promise.all([
+      splitService.retryTransfers(paid.orderId),
+      splitService.retryTransfers(paid.orderId),
+    ]);
+
+    const sent = fake
+      .calls('POST', TRANSFER_POSTS)
+      .slice(before)
+      .flatMap((call) => (call.body?.transfers as { notes: { allocationId: string } }[]) ?? [])
+      .map((transfer) => transfer.notes.allocationId);
+    expect([...sent].sort()).toEqual(legs.map((leg) => leg.splitAllocationId).sort());
+    expect(sum(results.map((result) => result.retried))).toBe(legs.length);
+    for (const leg of await legsOf(paid.orderId)) {
+      expect(leg).toMatchObject({ status: 'PENDING', attempt: 2 });
+    }
+  });
+
+  it('gives a reversal Razorpay refuses its reservation back, so a later refund still executes', async () => {
+    const paid = await paidWithProcessedTransfers();
+    const legs = await legsOf(paid.orderId);
+    const first = await approvedRefundOfOneUnit(paid);
+    fake.inject(
+      { method: 'POST', path: REVERSAL_POSTS },
+      {
+        kind: 'status',
+        status: 400,
+        body: razorpayShapes.error({ description: 'The linked account balance is too low' }),
+      },
+      legs.length,
+    );
+    await refundService.execute(first.id);
+
+    const refused = await reversalsOf(first.id);
+    expect(refused.map((row) => row.status)).toEqual(refused.map(() => 'FAILED'));
+    const held = await legsOf(paid.orderId);
+    expect(held.map((leg) => leg.reversalReservedPaise)).toEqual(held.map(() => 0));
+    await ledgerOf(paid.orderId);
+
+    const second = await approvedRefundOfOneUnit(paid);
+    expect(await refundService.execute(second.id)).toMatchObject({ status: 'PROCESSED' });
+    const taken = await reversalsOf(second.id);
+    expect(taken.map((row) => row.status)).toEqual(taken.map(() => 'PROCESSED'));
+    await ledgerOf(paid.orderId);
+  });
+
+  it('settles a reversal whose answer was lost by reading Razorpay back, never by sending it again', async () => {
+    const paid = await paidWithProcessedTransfers();
+    const legs = await legsOf(paid.orderId);
+    const refund = await approvedRefundOfOneUnit(paid);
+    fake.inject(
+      { method: 'POST', path: REVERSAL_POSTS },
+      { kind: 'lost-after-commit' },
+      legs.length,
+    );
+    await refundService.execute(refund.id);
+
+    const unanswered = await reversalsOf(refund.id);
+    expect(unanswered.map((row) => row.status)).toEqual(
+      unanswered.map(() => 'PENDING_VERIFICATION'),
+    );
+    await expect(refundService.retryReversal(unanswered[0]!.id)).rejects.toMatchObject({
+      code: 'REVERSAL_NOT_RETRYABLE',
+    });
+    const posts = fake.calls('POST', REVERSAL_POSTS).length;
+
+    await prisma.transferReversal.updateMany({
+      where: { refundId: refund.id },
+      data: { attemptedAt: new Date(Date.now() - 11 * 60_000) },
+    });
+    await reconciliationService.run();
+
+    const read = await reversalsOf(refund.id);
+    for (const row of read) {
+      expect(row).toMatchObject({ status: 'PROCESSED', providerReversalId: expect.any(String) });
+    }
+    expect(fake.calls('POST', REVERSAL_POSTS)).toHaveLength(posts);
+    await ledgerOf(paid.orderId);
+  });
+
+  it('a staff retry of a failed reversal reads Razorpay back first and records one it already made', async () => {
+    const paid = await paidWithProcessedTransfers();
+    const legs = await legsOf(paid.orderId);
+    const refund = await approvedRefundOfOneUnit(paid);
+    fake.inject(
+      { method: 'POST', path: REVERSAL_POSTS },
+      { kind: 'lost-after-commit' },
+      legs.length,
+    );
+    await refundService.execute(refund.id);
+    const [row] = await reversalsOf(refund.id);
+
+    // Recorded FAILED although Razorpay made it (its answer was lost), its capacity released.
+    await prisma.$transaction([
+      prisma.transferReversal.update({ where: { id: row!.id }, data: { status: 'FAILED' } }),
+      prisma.paymentTransfer.update({
+        where: { id: row!.paymentTransferId },
+        data: { reversalReservedPaise: { decrement: row!.amountPaise } },
+      }),
+    ]);
+    const posts = fake.calls('POST', REVERSAL_POSTS).length;
+    const reads = fake.calls('GET', REVERSAL_POSTS).length;
+
+    const retried = await refundService.retryReversal(row!.id);
+
+    expect(retried).toMatchObject({ status: 'PROCESSED', providerReversalId: expect.any(String) });
+    expect(fake.calls('GET', REVERSAL_POSTS).length).toBeGreaterThan(reads);
+    expect(fake.calls('POST', REVERSAL_POSTS)).toHaveLength(posts);
+  });
+
+  it('takes the partner shares back when a refund whose answer was lost is read back', async () => {
+    const paid = await paidWithProcessedTransfers();
+    const refund = await approvedRefundOfOneUnit(paid);
+    fake.inject({ method: 'POST', path: /\/refund$/ }, { kind: 'lost-after-commit' });
+    await expect(refundService.execute(refund.id)).rejects.toMatchObject({
+      code: 'REFUND_PENDING_VERIFICATION',
+    });
+    const planned = await reversalsOf(refund.id);
+    expect(planned.length).toBeGreaterThan(0);
+    expect(planned.map((row) => row.status)).toEqual(planned.map(() => 'PENDING'));
+
+    await reconciliationService.verifyPendingRefunds();
+
+    const taken = await reversalsOf(refund.id);
+    expect(taken.map((row) => row.status)).toEqual(planned.map(() => 'PROCESSED'));
+    await ledgerOf(paid.orderId);
+  });
+  it('never sends a leg the refunds took back in full before it went out', async () => {
+    // Nothing reaches Razorpay: the legs stay intents.
+    fake.inject({ method: 'POST', path: TRANSFER_POSTS }, { kind: 'reset-before-connect' }, 3);
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 1, pay: payAtRazorpay });
+    fake.outbox.splice(0);
+    const legs = await legsOf(paid.orderId);
+    for (const leg of legs) expect(leg).toMatchObject({ status: 'PENDING', sentAt: null });
+
+    const payment = await prisma.payment.findFirstOrThrow({
+      where: { orderId: paid.orderId, status: 'CAPTURED' },
+    });
+    const refund = await refundService.recordAmountRefund(paid.orderId, {
+      paymentId: payment.id,
+      amountPaise: paid.paidPaise,
+      reason: 'CUSTOMER_REQUEST',
+      note: null,
+      requestedByType: 'ADMIN',
+    });
+    await refundService.approve(refund.id, ADMIN);
+    await refundService.execute(refund.id);
+    const posts = fake.calls('POST', TRANSFER_POSTS).length;
+
+    await reconciliationService.run();
+
+    expect(fake.calls('POST', TRANSFER_POSTS)).toHaveLength(posts);
+    const after = await legsOf(paid.orderId);
+    expect(after.map((leg) => leg.status)).toEqual(after.map(() => 'CANCELLED'));
+    expect(after.map((leg) => leg.reversalReservedPaise)).toEqual(after.map(() => 0));
+    const owed = await reversalsOf(refund.id);
+    expect(owed.map((row) => row.status)).toEqual(owed.map(() => 'CANCELLED'));
+    await ledgerOf(paid.orderId);
   });
 });

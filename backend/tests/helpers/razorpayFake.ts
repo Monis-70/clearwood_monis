@@ -896,6 +896,7 @@ const DRIVER_METHODS = [
   'createTransfers',
   'fetchTransfers',
   'reverseTransfer',
+  'fetchReversals',
   'createRefund',
   'fetchRefund',
   'fetchRefundsForPayment',

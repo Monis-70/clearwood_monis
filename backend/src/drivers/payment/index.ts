@@ -23,8 +23,11 @@ export { redactProviderPayload, redactedJson, REDACTED } from './payment.driver'
 export { ProviderCallError, classifyProviderError } from './payment.driver';
 export {
   isPreConnectError,
+  notesOf,
   refundIdempotencyKey,
   REFUND_IDEMPOTENCY_KEY,
+  reversalFromEntity,
+  transferFromEntity,
   webhookEntity,
   webhookEntityKey,
   webhookEventId,

@@ -32,6 +32,7 @@ import { orderService } from '../modules/orders/order.service';
 import { reconciliationService } from '../modules/orders/reconciliation.service';
 import { webhookService } from '../modules/orders/webhook.service';
 import { paymentAdminService } from '../modules/payments/paymentAdmin.service';
+import { refundService } from '../modules/payments/refund/refund.service';
 import { splitService } from '../modules/payments/split/split.service';
 import { orderRepository } from '../repositories/order.repository';
 import { webhookEventRepository } from '../repositories/payment.repository';
@@ -236,6 +237,29 @@ export const adminOrderController = {
     });
 
     ok(res, result);
+  },
+
+  /** A-018 - staff retry a reversal Razorpay refused; Razorpay is read back first. */
+  async retryReversal(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as unknown as IdParam;
+    const reversal = await refundService.retryReversal(id);
+
+    await auditService.recordFromRequest(req, {
+      action: 'UPDATE',
+      entity: 'TransferReversal',
+      entityId: id,
+      meta: { status: reversal.status, amountPaise: reversal.amountPaise },
+    });
+
+    ok(res, {
+      id: reversal.id,
+      refundId: reversal.refundId,
+      paymentTransferId: reversal.paymentTransferId,
+      status: reversal.status,
+      amountPaise: reversal.amountPaise,
+      providerReversalId: reversal.providerReversalId,
+      error: reversal.errorDescription,
+    });
   },
 
   async ledgerCheck(req: Request, res: Response): Promise<void> {

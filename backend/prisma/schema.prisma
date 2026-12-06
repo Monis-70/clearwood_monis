@@ -2045,6 +2045,10 @@ model PaymentTransfer {
   taxPaise           Int?
 
   status                String    @default("PENDING") @db.VarChar(64)
+  /// A-018 - which send of this leg; its notes carry it, so a read-back finds the transfer it made.
+  attempt               Int       @default(1)
+  /// A-018 - when the request carrying this leg was sent; null: an intent not sent yet.
+  sentAt                DateTime?
   onHold                Boolean   @default(false)
   onHoldUntil           DateTime?
   reversedPaise         Int       @default(0)
@@ -2157,6 +2161,8 @@ model TransferReversal {
   amountPaise      Int
   status           String    @default("PENDING") @db.VarChar(64)
   processedAt      DateTime?
+  /// A-018 - when the reversal was last sent to Razorpay; an unanswered one is read back after it.
+  attemptedAt      DateTime?
   errorCode        String?   @db.VarChar(64)
   errorDescription String?   @db.Text
   rawResponseJson  String?   @db.LongText

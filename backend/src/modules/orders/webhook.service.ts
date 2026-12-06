@@ -13,9 +13,10 @@ import {
   settlementRepository,
   webhookEventRepository,
 } from '../../repositories/payment.repository';
-import { redactedJson, webhookEntity } from '../../drivers/payment';
+import { redactedJson, transferFromEntity, webhookEntity } from '../../drivers/payment';
 import { refundStatusFromProvider } from '../payments/paymentStates';
 import { refundService } from '../payments/refund/refund.service';
+import { splitService } from '../payments/split/split.service';
 import { AppError } from '../../utils/AppError';
 
 import { checkoutService } from './checkout.service';
@@ -414,23 +415,45 @@ export const webhookService = {
     };
   },
 
+  /**
+   * A-163 - a transfer moves only forward, through the one mapping `createTransfers` and
+   * reconciliation use: a redelivered `transfer.processed` cannot revive a FAILED leg, nor a late
+   * `transfer.failed` undo a PROCESSED one. A-018 - a leg whose send had no answer is found by the
+   * notes the transfer carries, and adopts it.
+   */
   async onTransfer(eventType: string, entity: Record<string, unknown>) {
-    const providerTransferId = String(entity.id ?? '');
-    const transfer = await paymentTransferRepository.findByProviderTransferId(providerTransferId);
+    const transfer = transferFromEntity(entity);
+    const attempt = Number(transfer.notes.attempt ?? '1');
+    const leg =
+      (await paymentTransferRepository.findByProviderTransferId(transfer.providerTransferId)) ??
+      (transfer.notes.allocationId
+        ? await paymentTransferRepository.findUnanswered(transfer.notes.allocationId, attempt)
+        : null);
 
-    if (!transfer) {
-      return { handled: false, entityType: 'PaymentTransfer', entityId: providerTransferId };
+    if (!leg) {
+      return {
+        handled: false,
+        entityType: 'PaymentTransfer',
+        entityId: transfer.providerTransferId,
+      };
     }
 
-    const failed = eventType === 'transfer.failed';
-    await paymentTransferRepository.update(transfer.id, {
-      status: failed ? 'FAILED' : 'PROCESSED',
-      ...(failed ? { failedAt: new Date() } : { processedAt: new Date() }),
-      settlementStatus:
-        typeof entity.settlement_status === 'string' ? entity.settlement_status : null,
-    });
+    // The event names what happened; the entity's own status is read only for anything else.
+    const status =
+      eventType === 'transfer.processed'
+        ? 'processed'
+        : eventType === 'transfer.failed'
+          ? 'failed'
+          : transfer.status;
+    const before = leg.status;
+    const after = await splitService.recordProviderTransfer(leg, { ...transfer, status });
 
-    return { handled: true, entityType: 'PaymentTransfer', entityId: transfer.id };
+    return {
+      handled: true,
+      entityType: 'PaymentTransfer',
+      entityId: leg.id,
+      ...(after === before ? { message: `transfer already ${before} — no change` } : {}),
+    };
   },
 
   async onSettlement(entity: Record<string, unknown>) {

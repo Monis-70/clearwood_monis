@@ -1,5 +1,6 @@
 import { Prisma, type Order, type OrderItem } from '@prisma/client';
 
+import type { TransferStatus } from '@shared/enums';
 import type { RefundRequestInput } from '@shared/schemas/fulfilment';
 
 import { logger } from '../../../config/logger';
@@ -7,9 +8,11 @@ import { prisma } from '../../../config/prisma';
 import { payment as paymentDriver } from '../../../container';
 import {
   classifyProviderError,
+  ProviderCallError,
   redactedJson,
   refundIdempotencyKey,
   type ProviderRefund,
+  type ProviderReversal,
 } from '../../../drivers/payment';
 import { orderRepository, type OrderWithDetail } from '../../../repositories/order.repository';
 import {
@@ -21,7 +24,7 @@ import {
 import { AppError } from '../../../utils/AppError';
 import { inventoryService } from '../../catalog-admin/inventory.service';
 import { orderStateMachine } from '../../orders/orderStateMachine';
-import { refundStatusFromProvider } from '../paymentStates';
+import { refundStatusFromProvider, SETTLED_TRANSFER_STATUSES } from '../paymentStates';
 
 import {
   calculateRefund,
@@ -68,6 +71,9 @@ interface Actor {
 
 /** Thrown inside the reversal transaction so a rejected guard rolls the increment back. */
 class TransferGuardRejection extends Error {}
+
+/** A reversal sent this long ago has had its answer; one Razorpay had not made by then never was. */
+const REVERSAL_ANSWER_MS = 10 * 60_000;
 
 export interface RefundPreview {
   computation: RefundComputation;
@@ -118,12 +124,31 @@ function toRefundContext(order: RefundableOrder): RefundOrderContext {
   };
 }
 
-/** The transfers that actually completed, in the shape the pure planner wants. */
-async function reversibleTransfers(orderId: string): Promise<ReversibleTransfer[]> {
+/**
+ * A-018 - the legs a refund takes a share back from: those Razorpay processed (reversed at once)
+ * and those still on their way or failed (the share waits on the leg as an obligation, executed if
+ * and when the partner is paid, so a retried leg cannot pay out a refunded share). A cancelled or
+ * fully reversed leg holds nothing.
+ */
+const SHAREABLE_TRANSFER_STATUSES = [
+  'PROCESSED',
+  'PARTIALLY_REVERSED',
+  'PENDING',
+  'RETRYING',
+  'FAILED',
+];
+
+interface ShareableTransfer extends ReversibleTransfer {
+  /** Razorpay processed it, so its share can be reversed now. */
+  settled: boolean;
+}
+
+/** The transfers a refund shares, in the shape the pure planner wants. */
+async function reversibleTransfers(orderId: string): Promise<ShareableTransfer[]> {
   const transfers = await paymentTransferRepository.forOrder(orderId);
 
   return transfers
-    .filter((transfer) => transfer.status === 'PROCESSED')
+    .filter((transfer) => SHAREABLE_TRANSFER_STATUSES.includes(transfer.status))
     .map((transfer) => ({
       transferId: transfer.id,
       providerTransferId: transfer.providerTransferId,
@@ -134,6 +159,9 @@ async function reversibleTransfers(orderId: string): Promise<ReversibleTransfer[
       isPrimary: transfer.account.isPrimary,
       amountPaise: transfer.amountPaise,
       reversedPaise: transfer.reversedPaise,
+      settled:
+        SETTLED_TRANSFER_STATUSES.includes(transfer.status as TransferStatus) &&
+        transfer.providerTransferId !== null,
     }));
 }
 
@@ -470,7 +498,12 @@ export const refundService = {
       reversalStrategy: providerReverses ? 'PROVIDER' : 'EXPLICIT',
     });
 
-    if (plan) await this.recordIntendedReversals(refundId, plan);
+    if (plan) {
+      const settled = new Set(
+        transfers.filter((transfer) => transfer.settled).map((transfer) => transfer.transferId),
+      );
+      await this.recordIntendedReversals(refundId, plan, settled);
+    }
 
     /**
      * H7 - CLAIM the capacity before the provider is touched.
@@ -494,7 +527,9 @@ export const refundService = {
         );
         await refundRepository.update(refundId, { capacityReserved: true });
       } catch (error) {
-        // Nothing was claimed and nothing was sent. Hand the lock back so it can be retried.
+        // Nothing was claimed and nothing was sent: the plan is void (a retry plans afresh), and
+        // the lock goes back so the refund can be retried.
+        await this.cancelPlannedReversals(refundId, 'The refund could not claim its capacity');
         await refundRepository.update(refundId, {
           status: 'APPROVED',
           executionLockedAt: null,
@@ -655,7 +690,7 @@ export const refundService = {
     if (!moved) return;
 
     const planned = await prisma.transferReversal.findMany({
-      where: { refundId, status: 'PENDING' },
+      where: { refundId, status: { in: ['PENDING', 'AWAITING_TRANSFER'] } },
     });
     const plannedReservations = planned
       .filter((row) => row.amountPaise > 0)
@@ -686,15 +721,20 @@ export const refundService = {
       await refundRepository.update(refundId, { capacityReserved: false });
     }
 
-    await prisma.transferReversal.updateMany({
-      where: { refundId, status: 'PENDING' },
-      data: { status: 'CANCELLED', errorDescription: 'The refund failed at Razorpay' },
-    });
+    await this.cancelPlannedReversals(refundId, 'The refund failed at Razorpay');
 
     logger.error(
       { refundNumber: before.refundNumber, wasBooked: before.capacityConfirmed },
       'refund failed at Razorpay',
     );
+  },
+
+  /** A-018 - the planned reversals of a refund that did not go through are void. */
+  async cancelPlannedReversals(refundId: string, reason: string): Promise<void> {
+    await prisma.transferReversal.updateMany({
+      where: { refundId, status: { in: ['PENDING', 'AWAITING_TRANSFER'] } },
+      data: { status: 'CANCELLED', errorDescription: reason },
+    });
   },
 
   /**
@@ -737,23 +777,76 @@ export const refundService = {
     });
   },
 
-  /** The reversals planned (and reserved) before the provider call, executed now. */
+  /**
+   * The reversals planned (and reserved) before the provider call, executed now: those on legs
+   * Razorpay processed, including obligations whose leg has been processed since (A-018). The
+   * rest wait on their legs (`executeAwaitingReversals`).
+   */
   async executePlannedReversals(refundId: string): Promise<void> {
-    const planned = await prisma.transferReversal.findMany({
-      where: { refundId, status: 'PENDING' },
-      include: { transfer: { select: { providerTransferId: true } } },
+    const awaiting = await prisma.transferReversal.findMany({
+      where: {
+        refundId,
+        status: 'AWAITING_TRANSFER',
+        transfer: {
+          status: { in: [...SETTLED_TRANSFER_STATUSES] },
+          providerTransferId: { not: null },
+        },
+      },
+      select: { id: true },
     });
-    if (planned.length === 0) return;
+    for (const row of awaiting) await transferReversalRepository.advance(row.id, 'PENDING');
 
-    await this.executeReversals(refundId, {
-      reversals: planned.map((row) => ({
-        transferId: row.paymentTransferId,
-        providerTransferId: row.transfer.providerTransferId,
-        amountPaise: row.amountPaise,
-      })),
-    });
+    await this.executeReversalRows(
+      await prisma.transferReversal.findMany({ where: { refundId, status: 'PENDING' } }),
+    );
   },
 
+  /**
+   * A-018 - a leg Razorpay has just processed: the shares of processed refunds waiting on it are
+   * taken back now. Shares of refunds still in flight wait for them (`executePlannedReversals`).
+   */
+  async executeAwaitingReversals(transferId: string): Promise<void> {
+    const due = await prisma.transferReversal.findMany({
+      where: {
+        paymentTransferId: transferId,
+        status: 'AWAITING_TRANSFER',
+        refund: { status: 'PROCESSED' },
+      },
+      select: { id: true },
+    });
+    const activated: string[] = [];
+    for (const row of due) {
+      if (await transferReversalRepository.advance(row.id, 'PENDING')) activated.push(row.id);
+    }
+    if (activated.length === 0) return;
+
+    await this.executeReversalRows(
+      await prisma.transferReversal.findMany({
+        where: { id: { in: activated }, status: 'PENDING' },
+      }),
+    );
+  },
+
+  /**
+   * A-018 - a leg that will never be paid out (cancelled before it was sent): the shares waiting
+   * on it are void, and their reservations on it go back.
+   */
+  async cancelAwaitingReversals(transferId: string, reason: string): Promise<void> {
+    const waiting = await prisma.transferReversal.findMany({
+      where: { paymentTransferId: transferId, status: 'AWAITING_TRANSFER' },
+    });
+    for (const row of waiting) {
+      await prisma.$transaction(async (tx) => {
+        const cancelled = await transferReversalRepository.advance(
+          row.id,
+          'CANCELLED',
+          { errorDescription: reason },
+          tx,
+        );
+        if (cancelled) await refundReservation.releaseTransfer(transferId, row.amountPaise, tx);
+      });
+    }
+  },
   /**
    * A-017 — run inside the capacity reservation, under the order lock, before the provider call:
    * the refund's lines must still fit what is left once every OTHER refund in flight is counted. A
@@ -866,8 +959,10 @@ export const refundService = {
       );
     }
 
-    // TERMINAL and RETRYABLE both mean nothing moved, so the capacity goes straight back.
+    // TERMINAL and RETRYABLE both mean nothing moved, so the capacity goes straight back, and the
+    // reversals planned for it are void (a retry plans afresh).
     await refundReservation.releaseAll(held.orderId, held.amountPaise, held.reservations);
+    await this.cancelPlannedReversals(refundId, 'The refund did not go through');
 
     await refundRepository.update(refundId, {
       status: 'FAILED',
@@ -892,23 +987,31 @@ export const refundService = {
     );
   },
 
-  /** H3 - the pre-call intent record, so a lost response still leaves evidence of what we meant. */
-  async recordIntendedReversals(refundId: string, plan: ReversalPlan): Promise<void> {
-    const existing = await prisma.transferReversal.count({ where: { refundId } });
+  /**
+   * H3 - the pre-call intent record, so a lost response still leaves evidence of what we meant.
+   * A-018 - a share on a leg Razorpay processed is PENDING (reversed once the refund is processed);
+   * one on a leg not processed yet is an AWAITING_TRANSFER obligation on that leg. A retry after a
+   * refund that did not go through plans afresh: only live rows count.
+   */
+  async recordIntendedReversals(
+    refundId: string,
+    plan: ReversalPlan,
+    settled: ReadonlySet<string>,
+  ): Promise<void> {
+    const existing = await prisma.transferReversal.count({
+      where: { refundId, status: { notIn: ['CANCELLED', 'FAILED'] } },
+    });
     if (existing > 0) return;
 
     for (const reversal of plan.reversals) {
-      if (!reversal.providerTransferId) continue;
-
       await transferReversalRepository.create({
         paymentTransferId: reversal.transferId,
         refundId,
         amountPaise: reversal.amountPaise,
-        status: 'PENDING',
+        status: settled.has(reversal.transferId) ? 'PENDING' : 'AWAITING_TRANSFER',
       });
     }
   },
-
   /** H5 - the provider reversed the transfers itself; we record what it did and reverse nothing. */
   async recordProviderReversals(
     refundId: string,
@@ -958,129 +1061,278 @@ export const refundService = {
   },
 
   /**
-   * Reverses each planned transfer.
+   * Reverses each PENDING reversal row on its leg (A-018).
    *
    * One partner failing must not roll back a refund the customer has already been given, so each
-   * reversal is recorded independently and a failure is left for the reconciliation sweep.
-   * An unreversed transfer is a debt we can chase; an un-refunded customer is a complaint.
+   * reversal is recorded independently. Every outcome settles the row's reservation on the leg:
+   * taken back - confirmed (any part the leg no longer holds released); nothing left to take, or
+   * refused by Razorpay - released (FAILED is offered to staff for a retry); no answer - held, and
+   * the reversal is read back by the id it carries in its notes, never sent blind again (M1).
    */
-  async executeReversals(
-    refundId: string,
-    plan: {
-      reversals: { transferId: string; providerTransferId: string | null; amountPaise: number }[];
-    },
+  async executeReversalRows(
+    rows: { id: string; paymentTransferId: string; amountPaise: number }[],
   ): Promise<void> {
-    for (const reversal of plan.reversals) {
-      if (!reversal.providerTransferId) continue;
+    for (const row of rows) {
+      const leg = await prisma.paymentTransfer.findUnique({ where: { id: row.paymentTransferId } });
+      if (!leg) continue;
+
+      // Only a leg Razorpay processed can be reversed; a share on any other waits for it.
+      if (
+        !leg.providerTransferId ||
+        !SETTLED_TRANSFER_STATUSES.includes(leg.status as TransferStatus)
+      ) {
+        continue;
+      }
 
       /**
        * The plan was made before the provider call, and a concurrent refund may have reversed some
        * of the same transfer since. So the amount is re-derived against CURRENT state rather than
        * trusted from the plan: a stale plan must not try to take money that is no longer there.
        */
-      const current = await prisma.paymentTransfer.findUnique({
-        where: { id: reversal.transferId },
-      });
-      if (!current) continue;
+      const amountPaise = Math.min(
+        row.amountPaise,
+        Math.max(leg.amountPaise - leg.reversedPaise, 0),
+      );
 
-      const available = Math.max(current.amountPaise - current.reversedPaise, 0);
-      const amountPaise = Math.min(reversal.amountPaise, available);
-
-      // The transfer is already fully reversed by an earlier refund; this one has nothing to take.
-      // The shortfall falls on the platform, which the planner already accounts for.
       if (amountPaise <= 0) {
-        await prisma.transferReversal.updateMany({
-          where: { refundId, paymentTransferId: reversal.transferId, status: 'PENDING' },
-          data: {
-            status: 'CANCELLED',
-            errorDescription: 'Nothing left to reverse on this transfer',
-          },
+        // Nothing left on this leg: the platform bears the share, and its reservation goes back.
+        await prisma.$transaction(async (tx) => {
+          const cancelled = await transferReversalRepository.advance(
+            row.id,
+            'CANCELLED',
+            { errorDescription: 'Nothing left to reverse on this transfer' },
+            tx,
+          );
+          if (cancelled) await refundReservation.releaseTransfer(leg.id, row.amountPaise, tx);
         });
         continue;
       }
 
-      // The intent row already exists from `recordIntendedReversals`; reuse it so a retry does not
-      // stack a second PENDING row against the same transfer.
-      const row =
-        (await prisma.transferReversal.findFirst({
-          where: { refundId, paymentTransferId: reversal.transferId, status: 'PENDING' },
-        })) ??
-        (await transferReversalRepository.create({
-          paymentTransferId: reversal.transferId,
-          refundId,
-          amountPaise,
-          status: 'PENDING',
-        }));
+      await prisma.transferReversal.update({
+        where: { id: row.id },
+        data: { attemptedAt: new Date() },
+      });
 
+      let result: ProviderReversal;
       try {
-        const result = await paymentDriver.reverseTransfer(
-          reversal.providerTransferId,
-          amountPaise,
-        );
-
-        /**
-         * Both writes or neither.
-         *
-         * H2's predicate is authoritative, and the row update can still fail (a provider that
-         * returns a duplicate reversal id, say). Doing them separately once left a transfer
-         * incremented with no PROCESSED row to account for it - the ledger caught it, which is
-         * the entire point of having the ledger.
-         */
-        await prisma.$transaction(async (tx) => {
-          // H7 - the reservation made before the provider call becomes settled money here.
-          const confirmed = await refundReservation.confirmTransfer(
-            reversal.transferId,
-            amountPaise,
-            tx,
-          );
-
-          if (!confirmed) {
-            const applied = await tx.paymentTransfer.updateMany({
-              where: {
-                id: reversal.transferId,
-                reversedPaise: { lte: current.amountPaise - amountPaise },
-              },
-              data: { reversedPaise: { increment: amountPaise } },
-            });
-
-            if (applied.count !== 1) {
-              throw new TransferGuardRejection('the transfer changed underneath us');
-            }
-          }
-
-          await tx.transferReversal.update({
-            where: { id: row.id },
-            data: {
-              providerReversalId: result.providerReversalId,
-              amountPaise,
-              status: 'PROCESSED',
-              processedAt: new Date(),
-              rawResponseJson: redactedJson(result.raw),
-            },
-          });
+        result = await paymentDriver.reverseTransfer(leg.providerTransferId, amountPaise, {
+          reversalId: row.id,
         });
       } catch (error) {
-        const outcome = classifyProviderError(error);
-        const message = error instanceof Error ? error.message : 'unknown error';
-
-        // H4 - the same three-way classification. An unconfirmed reversal must not be retried
-        // blindly, so it is parked for reconciliation rather than marked failed.
-        await prisma.transferReversal.update({
-          where: { id: row.id },
-          data: {
-            status: outcome === 'UNKNOWN' ? 'PENDING_VERIFICATION' : 'FAILED',
-            errorDescription: message.slice(0, 500),
-          },
-        });
-
-        logger.error(
-          { refundId, transferId: reversal.transferId, outcome, err: error },
-          'transfer reversal failed — refund stands, reversal left for reconciliation',
-        );
+        await this.reversalFailed(row, leg.id, error);
+        continue;
       }
+
+      await this.recordReversal(row, leg, result).catch(async (error: unknown) => {
+        // Razorpay took the money back but recording it failed: verification reads it back.
+        await transferReversalRepository.advance(row.id, 'PENDING_VERIFICATION', {
+          errorDescription: 'Reversed at Razorpay; recording it failed. It is read back.',
+        });
+        logger.error({ err: error, reversalId: row.id }, 'a reversal could not be recorded');
+      });
     }
   },
 
+  /** A reversal request that failed: settled by what the failure means (H4, A-018). */
+  async reversalFailed(
+    row: { id: string; amountPaise: number },
+    transferId: string,
+    error: unknown,
+  ): Promise<void> {
+    const outcome = classifyProviderError(error);
+    const message = (error instanceof Error ? error.message : 'unknown error').slice(0, 500);
+
+    if (outcome === 'UNKNOWN') {
+      // May have moved the money: the reservation stays until Razorpay is read back.
+      await transferReversalRepository.advance(row.id, 'PENDING_VERIFICATION', {
+        errorDescription: message,
+      });
+    } else {
+      // Nothing moved: the capacity goes back, so a later refund is not refused for it.
+      await prisma.$transaction(async (tx) => {
+        const failed = await transferReversalRepository.advance(
+          row.id,
+          'FAILED',
+          { errorDescription: message },
+          tx,
+        );
+        if (failed) await refundReservation.releaseTransfer(transferId, row.amountPaise, tx);
+      });
+    }
+
+    logger.error(
+      { reversalId: row.id, transferId, outcome, err: error },
+      'transfer reversal failed — refund stands, reversal left for reconciliation or a retry',
+    );
+  },
+
+  /**
+   * Records a reversal Razorpay made, in one transaction: the row PROCESSED (predicated, so it is
+   * recorded once), the leg's reservation confirmed as reversed money (the part of the planned
+   * amount it no longer held released), and the leg marked (partially) reversed.
+   */
+  async recordReversal(
+    row: { id: string; amountPaise: number },
+    leg: { id: string; amountPaise: number },
+    result: ProviderReversal,
+  ): Promise<void> {
+    const amountPaise = result.amountPaise;
+
+    await prisma.$transaction(async (tx) => {
+      const recorded = await transferReversalRepository.advance(
+        row.id,
+        'PROCESSED',
+        {
+          providerReversalId: result.providerReversalId,
+          amountPaise,
+          processedAt: new Date(),
+          errorDescription: null,
+          rawResponseJson: redactedJson(result.raw),
+        },
+        tx,
+      );
+      if (!recorded) return;
+
+      // H7 - the reservation made before the provider call becomes settled money here.
+      const confirmed = await refundReservation.confirmTransfer(leg.id, amountPaise, tx);
+      if (!confirmed) {
+        // H2 - predicated, so a reversal can never take more than the leg holds.
+        const applied = await tx.paymentTransfer.updateMany({
+          where: { id: leg.id, reversedPaise: { lte: leg.amountPaise - amountPaise } },
+          data: { reversedPaise: { increment: amountPaise } },
+        });
+        if (applied.count !== 1) throw new TransferGuardRejection('the transfer changed');
+      } else if (row.amountPaise > amountPaise) {
+        await refundReservation.releaseTransfer(leg.id, row.amountPaise - amountPaise, tx);
+      }
+
+      const after = await tx.paymentTransfer.findUniqueOrThrow({ where: { id: leg.id } });
+      await paymentTransferRepository.advance(
+        leg.id,
+        after.reversedPaise >= after.amountPaise ? 'REVERSED' : 'PARTIALLY_REVERSED',
+        {},
+        tx,
+      );
+    });
+  },
+
+  /**
+   * A-018 - staff retry a FAILED reversal. It is claimed back to PENDING with its amount reserved
+   * on the leg again (409 REVERSAL_EXCEEDS_TRANSFER if the leg no longer holds it), and Razorpay
+   * is read back first: a reversal it already made is recorded, never made a second time.
+   */
+  async retryReversal(reversalId: string) {
+    const row = await prisma.transferReversal.findUnique({
+      where: { id: reversalId },
+      include: { transfer: true },
+    });
+    if (!row) throw AppError.notFound('Reversal not found', { reversalId });
+
+    if (row.status !== 'FAILED') {
+      throw new AppError(
+        409,
+        'REVERSAL_NOT_RETRYABLE',
+        row.status === 'PENDING_VERIFICATION'
+          ? 'Razorpay never answered this reversal. Reconciliation checks it with Razorpay; it can’t be retried.'
+          : 'Only a failed reversal can be retried.',
+        { status: row.status },
+      );
+    }
+    const leg = row.transfer;
+    if (!leg.providerTransferId) {
+      throw new AppError(409, 'REVERSAL_NOT_RETRYABLE', 'The transfer was never made.');
+    }
+
+    await prisma.$transaction(async (tx) => {
+      const claimed = await transferReversalRepository.advance(
+        row.id,
+        'PENDING',
+        { errorDescription: null },
+        tx,
+      );
+      if (!claimed) {
+        throw new AppError(
+          409,
+          'REVERSAL_ALREADY_RETRYING',
+          'This reversal is already being retried.',
+        );
+      }
+      await refundReservation.reserveTransfer(leg.id, row.amountPaise, tx);
+    });
+
+    let made: ProviderReversal | undefined;
+    try {
+      made = (await paymentDriver.fetchReversals(leg.providerTransferId)).find(
+        (entry) => entry.notes.reversalId === row.id,
+      );
+    } catch (error) {
+      // Razorpay could not be read: nothing is sent blind, and the claim is handed back.
+      await this.reversalFailed(
+        row,
+        leg.id,
+        new ProviderCallError('RETRYABLE', 'Razorpay could not be reached'),
+      );
+      throw error;
+    }
+
+    if (made) await this.recordReversal(row, leg, made);
+    else await this.executeReversalRows([row]);
+
+    return prisma.transferReversal.findUniqueOrThrow({ where: { id: row.id } });
+  },
+
+  /**
+   * A-018 - reversals sent with no answer, read back by the id their notes carry once the answer
+   * is overdue: one Razorpay made is recorded; one it never made is FAILED and its reservation
+   * released, for staff to retry. Reconciliation runs this; nothing else may decide them.
+   */
+  async verifyPendingReversals(now = new Date()): Promise<{ checked: number; resolved: number }> {
+    const rows = await prisma.transferReversal.findMany({
+      where: {
+        status: 'PENDING_VERIFICATION',
+        OR: [
+          { attemptedAt: null },
+          { attemptedAt: { lt: new Date(now.getTime() - REVERSAL_ANSWER_MS) } },
+        ],
+      },
+      include: { transfer: true },
+      orderBy: { createdAt: 'asc' },
+      take: 100,
+    });
+
+    let resolved = 0;
+    for (const row of rows) {
+      const providerTransferId = row.transfer.providerTransferId;
+      if (!providerTransferId) continue;
+      try {
+        const made = (await paymentDriver.fetchReversals(providerTransferId)).find(
+          (entry) => entry.notes.reversalId === row.id,
+        );
+        if (made) {
+          await this.recordReversal(row, row.transfer, made);
+        } else {
+          await prisma.$transaction(async (tx) => {
+            const failed = await transferReversalRepository.advance(
+              row.id,
+              'FAILED',
+              { errorDescription: 'Razorpay has no such reversal. Retry it.' },
+              tx,
+            );
+            if (failed)
+              await refundReservation.releaseTransfer(row.transfer.id, row.amountPaise, tx);
+          });
+        }
+        resolved += 1;
+      } catch (error) {
+        // Still cannot ask: left exactly as it is.
+        logger.warn(
+          { err: error, reversalId: row.id },
+          'could not verify a reversal — left for the next run',
+        );
+      }
+    }
+    return { checked: rows.length, resolved };
+  },
   /**
    * Rolls the refund up onto the order and its lines, then moves the order status.
    *

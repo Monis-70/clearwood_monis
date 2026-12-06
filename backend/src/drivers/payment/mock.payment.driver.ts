@@ -112,11 +112,13 @@ export class MockPaymentDriver implements PaymentDriver {
 
   private scenario: MockScenario = 'success';
   private providerReverses = false;
+  private transfersPending = false;
   private permissiveRefunds = false;
   private reversalNonce = 0;
   private readonly orders = new Map<string, MockOrderRecord>();
   private readonly payments = new Map<string, MockPaymentRecord>();
   private readonly transfers = new Map<string, ProviderTransfer[]>();
+  private readonly reversals = new Map<string, ProviderReversal[]>();
   private readonly refunds = new Map<string, ProviderRefund>();
   private readonly refundKeys = new Map<string, { refundId: string; amountPaise: number }>();
 
@@ -128,10 +130,12 @@ export class MockPaymentDriver implements PaymentDriver {
   reset(): void {
     this.scenario = 'success';
     this.providerReverses = false;
+    this.transfersPending = false;
     this.permissiveRefunds = false;
     this.orders.clear();
     this.payments.clear();
     this.transfers.clear();
+    this.reversals.clear();
     this.refunds.clear();
     this.refundKeys.clear();
   }
@@ -168,6 +172,14 @@ export class MockPaymentDriver implements PaymentDriver {
   /** Test seam: simulate a provider that reverses linked-account transfers itself. */
   setReversesTransfersWithRefund(value: boolean): void {
     this.providerReverses = value;
+  }
+
+  /**
+   * Test seam (A-163): answer new transfers `pending`, as Razorpay does, instead of settling them
+   * at once. They then move only through `transfer.*` events or reconciliation.
+   */
+  setTransfersAnswerPending(value: boolean): void {
+    this.transfersPending = value;
   }
 
   /**
@@ -354,6 +366,8 @@ export class MockPaymentDriver implements PaymentDriver {
       // provider recovers behaves like a retry after the provider recovers. Only the FIRST leg
       // fails, because a partial failure is the case worth being able to reproduce.
       const failed = this.scenario === 'transfer-failure' && index === 0;
+      // The mock settles a transfer at once unless told to answer as Razorpay does (`pending`).
+      const status = failed ? 'failed' : this.transfersPending ? 'pending' : 'processed';
 
       const providerTransferId = stableId(
         'trf_mock',
@@ -366,17 +380,18 @@ export class MockPaymentDriver implements PaymentDriver {
         amountPaise: request.amountPaise,
         feePaise: 0,
         taxPaise: 0,
-        status: failed ? 'failed' : 'processed',
+        status,
         onHold: request.onHold ?? false,
         settlementStatus: failed ? null : 'pending',
         errorCode: failed ? 'SERVER_ERROR' : null,
         errorDescription: failed ? 'Transfer rejected by the mock simulator' : null,
+        notes: request.notes ?? {},
         raw: razorpayShapes.transfer({
           id: providerTransferId,
           source: providerPaymentId,
           recipient: request.account,
           amount: request.amountPaise,
-          status: failed ? 'failed' : 'processed',
+          status,
           notes: request.notes ?? {},
           onHold: request.onHold ?? false,
           error: failed
@@ -409,8 +424,9 @@ export class MockPaymentDriver implements PaymentDriver {
   async reverseTransfer(
     providerTransferId: string,
     amountPaise: number,
+    notes: Record<string, string> = {},
   ): Promise<ProviderReversal> {
-    for (const [paymentId, list] of this.transfers) {
+    for (const list of this.transfers.values()) {
       const transfer = list.find((entry) => entry.providerTransferId === providerTransferId);
       if (!transfer) continue;
 
@@ -425,23 +441,30 @@ export class MockPaymentDriver implements PaymentDriver {
         `${providerTransferId}:${amountPaise}:${this.reversalNonce++}`,
       );
 
-      return {
+      const reversal: ProviderReversal = {
         providerReversalId,
         providerTransferId,
         amountPaise,
         status: 'processed',
-        raw: {
-          ...razorpayShapes.reversal({
-            id: providerReversalId,
-            transferId: providerTransferId,
-            amount: amountPaise,
-          }),
-          // Not Razorpay's: which payment the mock filed the transfer under.
-          notes: { paymentId },
-        },
+        notes,
+        raw: razorpayShapes.reversal({
+          id: providerReversalId,
+          transferId: providerTransferId,
+          amount: amountPaise,
+          notes,
+        }),
       };
+      this.reversals.set(providerTransferId, [
+        ...(this.reversals.get(providerTransferId) ?? []),
+        reversal,
+      ]);
+      return reversal;
     }
     throw AppError.notFound('No such transfer', { providerTransferId });
+  }
+
+  async fetchReversals(providerTransferId: string): Promise<ProviderReversal[]> {
+    return this.reversals.get(providerTransferId) ?? [];
   }
 
   /* ------------------------------------------------------------ refunds */
@@ -506,6 +529,7 @@ export class MockPaymentDriver implements PaymentDriver {
               (transfer.amountPaise * input.amountPaise) / record.capturedPaise,
             ),
             status: 'processed',
+            notes: {},
             raw: { entity: 'reversal', auto: true },
           }))
         : [];

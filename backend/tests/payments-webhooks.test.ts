@@ -606,7 +606,11 @@ describe('refund, transfer and settlement events', () => {
   });
 
   it('tracks each Route transfer as the provider reports it, and surfaces a failed one', async () => {
-    const paid = await placeAndPayOrder({ qty: 1, slug: PAID_SLUG });
+    // Razorpay answers a new transfer pending (A-163); its events then settle each leg.
+    mock.setTransfersAnswerPending(true);
+    const paid = await placeAndPayOrder({ qty: 1, slug: PAID_SLUG }).finally(() =>
+      mock.setTransfersAnswerPending(false),
+    );
     const transfers = await prisma.paymentTransfer.findMany({
       where: { payment: { orderId: paid.orderId } },
       include: { account: true },
@@ -615,6 +619,7 @@ describe('refund, transfer and settlement events', () => {
     const partner = transfers.find((transfer) => transfer.account.key === 'PARTNER_A');
     expect(primary?.providerTransferId).toEqual(expect.any(String));
     expect(partner?.providerTransferId).toEqual(expect.any(String));
+    expect([primary?.status, partner?.status]).toEqual(['PENDING', 'PENDING']);
 
     const processed = await send('transfer.processed', {
       id: primary!.providerTransferId,
@@ -631,7 +636,7 @@ describe('refund, transfer and settlement events', () => {
       await prisma.paymentTransfer.findUniqueOrThrow({ where: { id: primary!.id } }),
     ).toMatchObject({ status: 'PROCESSED', settlementStatus: 'settled', failedAt: null });
 
-    // Accepted at creation, failed later: the leg must become visible and retryable.
+    // Accepted pending at creation, failed later: the leg must become visible and retryable.
     const failed = await send('transfer.failed', {
       id: partner!.providerTransferId,
       entity: 'transfer',

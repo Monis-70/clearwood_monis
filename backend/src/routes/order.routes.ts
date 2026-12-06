@@ -446,9 +446,33 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/orders/{id}/retry-transfers`,
   tags: ['Payments'],
   summary: 'Admin: retry only the failed payout legs',
+  description:
+    'Each FAILED leg is claimed (FAILED → RETRYING) before anything is sent, so two retries at once ' +
+    'send it once, and Razorpay is read back first: a transfer an earlier attempt did make is ' +
+    'adopted, never paid twice (A-018). `succeeded` counts legs Razorpay accepted (pending or ' +
+    'processed). Send an `Idempotency-Key` to make a repeated click replay the first answer.',
   request: { params: idParamSchema },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Retry result'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/reversals/{id}/retry`,
+  tags: ['Payments'],
+  summary: 'Admin: retry a reversal Razorpay refused',
+  description:
+    'Only a FAILED reversal (409 REVERSAL_NOT_RETRYABLE otherwise; one awaiting verification is ' +
+    'settled by reconciliation). Its amount is reserved on the transfer again (409 ' +
+    'REVERSAL_EXCEEDS_TRANSFER when the transfer no longer holds it), Razorpay is read back first ' +
+    'so a reversal it already made is recorded rather than made twice, and the answer is the ' +
+    'reversal: PROCESSED, FAILED again with Razorpay’s reason, or PENDING_VERIFICATION (A-018). ' +
+    'Send an `Idempotency-Key` to make a repeated click replay the first answer.',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(anyObject), 'The reversal'),
     ...commonErrorResponses,
   },
 });
@@ -798,8 +822,18 @@ adminOrderRouter.post(
   '/orders/:id/retry-transfers',
   ...adminGuard,
   requirePermission('payment.split.update'),
+  idempotency('transfer-retry'),
   validate({ params: idParamSchema }),
   asyncHandler(adminOrderController.retryTransfers),
+);
+
+adminOrderRouter.post(
+  '/reversals/:id/retry',
+  ...adminGuard,
+  requirePermission('payment.split.update'),
+  idempotency('reversal-retry'),
+  validate({ params: idParamSchema }),
+  asyncHandler(adminOrderController.retryReversal),
 );
 
 adminOrderRouter.get(

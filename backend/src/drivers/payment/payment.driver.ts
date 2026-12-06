@@ -164,6 +164,61 @@ export function webhookEventId(rawBody: Buffer, header: string | null | undefine
   return `sha256:${createHash('sha256').update(rawBody).digest('hex')}`;
 }
 
+/** Razorpay's `notes`: an object of strings, or `[]` when there are none. */
+export function notesOf(value: unknown): Record<string, string> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => typeof entry === 'string' || typeof entry === 'number')
+      .map(([key, entry]) => [key, String(entry)]),
+  );
+}
+
+const intOrNull = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+const textOrNull = (value: unknown): string | null =>
+  typeof value === 'string' && value.length > 0 ? value : null;
+
+/**
+ * A Razorpay transfer entity (an API answer or a `transfer.*` webhook's) as the code reads it: one
+ * reading, so the driver, the webhooks and reconciliation cannot drift apart (A-163).
+ */
+export function transferFromEntity(raw: Record<string, unknown>): ProviderTransfer {
+  const error = (raw.error ?? {}) as Record<string, unknown>;
+  return {
+    providerTransferId: String(raw.id),
+    providerRecipientId: String(raw.recipient ?? ''),
+    amountPaise: Number(raw.amount ?? 0),
+    feePaise: intOrNull(raw.fees),
+    taxPaise: intOrNull(raw.tax),
+    status: String(raw.status ?? 'pending'),
+    onHold: raw.on_hold === true || raw.on_hold === 1,
+    settlementStatus: textOrNull(raw.settlement_status),
+    errorCode: textOrNull(error.code),
+    errorDescription: textOrNull(error.description),
+    notes: notesOf(raw.notes),
+    raw: redactProviderPayload(raw) as Record<string, unknown>,
+  };
+}
+
+/**
+ * A Razorpay reversal entity. The documented answer carries no status: "if an id is generated, the
+ * reversal succeeded", so one with an id is `processed`.
+ */
+export function reversalFromEntity(
+  raw: Record<string, unknown>,
+  providerTransferId: string,
+): ProviderReversal {
+  return {
+    providerReversalId: String(raw.id),
+    providerTransferId: typeof raw.transfer_id === 'string' ? raw.transfer_id : providerTransferId,
+    amountPaise: Number(raw.amount ?? 0),
+    status: typeof raw.status === 'string' ? raw.status : 'processed',
+    notes: notesOf(raw.notes),
+    raw: redactProviderPayload(raw) as Record<string, unknown>,
+  };
+}
+
 export interface ProviderTransferRequest {
   /** The provider's linked-account id (`acc_...`), resolved from SplitAccount.providerAccountId. */
   account: string;
@@ -215,6 +270,8 @@ export interface ProviderTransfer {
   settlementStatus: string | null;
   errorCode: string | null;
   errorDescription: string | null;
+  /** Ours, echoed back: `allocationId` and `attempt` tie it to the leg that asked for it. */
+  notes: Record<string, string>;
   raw: Record<string, unknown>;
 }
 
@@ -223,6 +280,8 @@ export interface ProviderReversal {
   providerTransferId: string;
   amountPaise: number;
   status: string;
+  /** Ours, echoed back: `reversalId` ties it to the TransferReversal row that asked for it. */
+  notes: Record<string, string>;
   raw: Record<string, unknown>;
 }
 
@@ -322,7 +381,13 @@ export interface PaymentDriver {
     transfers: ProviderTransferRequest[],
   ): Promise<ProviderTransfer[]>;
   fetchTransfers(providerPaymentId: string): Promise<ProviderTransfer[]>;
-  reverseTransfer(providerTransferId: string, amountPaise: number): Promise<ProviderReversal>;
+  reverseTransfer(
+    providerTransferId: string,
+    amountPaise: number,
+    notes?: Record<string, string>,
+  ): Promise<ProviderReversal>;
+  /** A-018 - every reversal Razorpay made of a transfer, so an unanswered one is read back. */
+  fetchReversals(providerTransferId: string): Promise<ProviderReversal[]>;
 
   createRefund(providerPaymentId: string, input: CreateRefundInput): Promise<ProviderRefund>;
   fetchRefund(providerRefundId: string): Promise<ProviderRefund>;

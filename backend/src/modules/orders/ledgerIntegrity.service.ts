@@ -1,4 +1,4 @@
-import type { OrderStatus, ShipmentStatus } from '@shared/enums';
+import type { OrderStatus, ShipmentStatus, TransferStatus } from '@shared/enums';
 import type { LedgerCheckDto } from '@shared/types/order';
 
 import { env } from '../../config/env';
@@ -12,8 +12,12 @@ import {
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 import { COD_VOID_STATUSES, isDispatched } from '../fulfilment/shipmentStateMachine';
+import { RESERVED_REVERSAL_STATUSES } from '../payments/paymentStates';
 
 import { COMMITTED_STATUSES } from './orderStateMachine';
+
+/** Legs Razorpay paid out to the partner, whatever has been reversed since. */
+const PAID_OUT: readonly TransferStatus[] = ['PROCESSED', 'PARTIALLY_REVERSED', 'REVERSED'];
 
 /**
  * L4 — money movement is double-entry and replayable, so it must BALANCE.
@@ -235,6 +239,21 @@ export const ledgerIntegrityService = {
           'PaymentTransfer.reversedPaise must never exceed its amountPaise',
         ),
       );
+
+      /* 9b. A-018 - what a leg holds reserved belongs to reversals still pending on it: every
+             terminal reversal outcome confirmed or released its share. */
+      const pending = await prisma.transferReversal.aggregate({
+        where: { paymentTransferId: transfer.id, status: { in: [...RESERVED_REVERSAL_STATUSES] } },
+        _sum: { amountPaise: true },
+      });
+      checks.push(
+        check(
+          `reversal_reservation_owned_${transfer.id.slice(-6)}`,
+          pending._sum.amountPaise ?? 0,
+          transfer.reversalReservedPaise,
+          'PaymentTransfer.reversalReservedPaise must equal the reversals still pending on it',
+        ),
+      );
     }
 
     /* 10. A refund never reverses more than its own value.
@@ -246,7 +265,7 @@ export const ledgerIntegrityService = {
       include: { reversals: { where: { status: 'PROCESSED' } } },
     });
 
-    const hasTransfers = transfers.some((row) => row.status === 'PROCESSED');
+    const hasTransfers = transfers.some((row) => PAID_OUT.includes(row.status as TransferStatus));
 
     for (const refund of orderRefunds) {
       const reversedForRefund = refund.reversals.reduce((sum, row) => sum + row.amountPaise, 0);
@@ -275,7 +294,7 @@ export const ledgerIntegrityService = {
 
     /* 10b. Across the whole order, reversals never exceed what was transferred out. */
     const transferredOut = transfers
-      .filter((row) => row.status === 'PROCESSED')
+      .filter((row) => PAID_OUT.includes(row.status as TransferStatus))
       .reduce((sum, row) => sum + row.amountPaise, 0);
     const reversedTotal = transfers.reduce((sum, row) => sum + row.reversedPaise, 0);
 

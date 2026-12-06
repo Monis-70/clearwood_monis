@@ -352,6 +352,29 @@ describe("taking a partner's share back", () => {
         }),
       );
     }
+
+    // A-018 - staff retry it once Razorpay takes it; a repeated click replays the first answer.
+    vi.restoreAllMocks();
+    const first = reversals[0]!;
+    const key = `reversal-retry-${first.id}`;
+    const retried = dataOf<{ id: string; status: string; providerReversalId: string | null }>(
+      await as(superAdmin).post(`/reversals/${first.id}/retry`).set('Idempotency-Key', key),
+    );
+    expect(retried).toMatchObject({
+      id: first.id,
+      status: 'PROCESSED',
+      providerReversalId: expect.any(String),
+    });
+    const replay = await as(superAdmin)
+      .post(`/reversals/${first.id}/retry`)
+      .set('Idempotency-Key', key);
+    expect(replay.headers['idempotent-replay']).toBe('true');
+    expect((replay.body as { data: unknown }).data).toEqual(retried);
+    errorOf(
+      await as(superAdmin).post(`/reversals/${first.id}/retry`),
+      409,
+      'REVERSAL_NOT_RETRYABLE',
+    );
   });
 
   it("records the provider's own reversals on the rows an earlier attempt wrote, never beside them", async () => {

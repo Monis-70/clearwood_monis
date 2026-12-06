@@ -239,8 +239,20 @@ GET {{api}}/admin/payments/split-rules
 ### 22. And the accounts they pay.
 GET {{api}}/admin/payments/split-accounts
 
-### 23. Retry only the FAILED payout legs. A successful transfer is never touched.
+### 23. Retry only the FAILED payout legs. A successful transfer is never touched. Each leg is
+### claimed first (FAILED → RETRYING), so two clicks at once send it once, and Razorpay is read
+### back before anything is sent (A-018). `succeeded` counts legs Razorpay accepted; they are paid
+### out once Razorpay processes them. A fresh Idempotency-Key per click replays a repeated one.
 POST {{api}}/admin/orders/{{orderId}}/retry-transfers
+Idempotency-Key: transfer-retry-0001
+
+### 23a. Retry a reversal Razorpay refused (its id from `reversals[]` in
+### GET {{api}}/admin/payments/attention, `canRetry: true`). Razorpay is read back first, so a
+### reversal it already made is recorded, never made twice. 409 REVERSAL_NOT_RETRYABLE unless it
+### is FAILED (one awaiting verification is settled by reconciliation); 409
+### REVERSAL_EXCEEDS_TRANSFER when the transfer no longer holds the amount.
+POST {{api}}/admin/reversals/REPLACE_WITH_REVERSAL_ID/retry
+Idempotency-Key: reversal-retry-0001
 
 ### 24. Every stored provider event, with its status.
 GET {{api}}/admin/webhooks?limit=20

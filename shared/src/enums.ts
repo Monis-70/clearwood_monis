@@ -106,16 +106,41 @@ export type PaymentMethodType = (typeof PAYMENT_METHOD_TYPES)[number];
 export const PaymentMethodType = enumFrom(PAYMENT_METHOD_TYPES);
 export const isPaymentMethodType = guard(PAYMENT_METHOD_TYPES);
 
+/**
+ * A Route transfer leg (A-018, A-163). PENDING: on record and not yet paid out - an intent not yet
+ * sent (`sentAt` null), a request with no answer yet, or a transfer Razorpay holds as
+ * created/pending. RETRYING: a FAILED leg claimed for a retry. CANCELLED: never sent, because
+ * refunds took back everything it would have paid.
+ */
 export const TRANSFER_STATUSES = [
   'PENDING',
   'PROCESSED',
   'FAILED',
+  'RETRYING',
+  'CANCELLED',
   'REVERSED',
   'PARTIALLY_REVERSED',
 ] as const;
 export type TransferStatus = (typeof TRANSFER_STATUSES)[number];
 export const TransferStatus = enumFrom(TRANSFER_STATUSES);
 export const isTransferStatus = guard(TRANSFER_STATUSES);
+
+/**
+ * Taking a partner's share of a refund back (A-018). PENDING: planned on a leg Razorpay processed,
+ * its amount reserved on the leg. AWAITING_TRANSFER: an obligation on a leg not yet processed,
+ * executed when it is. PENDING_VERIFICATION: sent with no answer; settled by reading Razorpay back.
+ */
+export const REVERSAL_STATUSES = [
+  'PENDING',
+  'AWAITING_TRANSFER',
+  'PROCESSED',
+  'FAILED',
+  'PENDING_VERIFICATION',
+  'CANCELLED',
+] as const;
+export type ReversalStatus = (typeof REVERSAL_STATUSES)[number];
+export const ReversalStatus = enumFrom(REVERSAL_STATUSES);
+export const isReversalStatus = guard(REVERSAL_STATUSES);
 
 export const SETTLEMENT_STATUSES = ['PENDING', 'SETTLED', 'FAILED'] as const;
 export type SettlementStatus = (typeof SETTLEMENT_STATUSES)[number];
