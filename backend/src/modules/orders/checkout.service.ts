@@ -191,6 +191,16 @@ export const checkoutService = {
 
     const addresses = await this.resolveAddresses(input, owner);
 
+    // BC-31 (A-026): a guest order must be reachable, so a guest names an email or a mobile number.
+    if (!owner.customerId && !input.contact?.email && !input.contact?.phone) {
+      throw new AppError(
+        422,
+        'CONTACT_REQUIRED',
+        'Give an email address or a mobile number so we can reach you about this order',
+        { field: 'contact.email' },
+      );
+    }
+
     // The shipping pincode decides both the delivery promise and whether COD is on the table.
     const serviceability = await shippingService.serviceability(addresses.shipping.pincode);
     if (!serviceability.isServiceable) {

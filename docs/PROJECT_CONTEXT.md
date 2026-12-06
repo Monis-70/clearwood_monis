@@ -3520,3 +3520,20 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `checkout-session.test.ts` (null when available, `LIMIT` for four storage benches,
   `PINCODE` at 751001) and `checkout-method-codes.test.ts` (`DISABLED` and `ONLINE_UNAVAILABLE`
   with the two switches off for that file); three fail on `795eb82`.
+
+### BC-31 - a guest checkout must be reachable (the tightening of Phase 2)
+
+- **WHY**: init accepted a guest with no email and no phone, so a guest order could exist that
+  nobody could track or reach (AUDIT A-026; the storefront requires both, but the API is the only
+  real gate).
+- **ENDPOINT**: `POST /checkout/init` without a customer session.
+- **RESPONSE CHANGE**: neither `contact.email` nor `contact.phone` is 422 `CONTACT_REQUIRED`
+  (`details.field: "contact.email"`), checked after the addresses resolve (so a guest who names a
+  saved address still hears 401 `AUTH_REQUIRED` first) and before anything is written. A phone
+  must be an Indian mobile, which the contact rule already enforced (422 `VALIDATION_ERROR`).
+- **BACKWARD COMPATIBILITY**: a tightening, logged as such: a guest client that sent no contact
+  now gets a 422. A signed-in customer's init is unchanged. The rest of A-026 (verifying a guest's
+  contact, caps for guest COD) stays in Phase 3.
+- **TESTS**: `checkout-session.test.ts` - no contact and an empty contact are 422 and open nothing;
+  a landline is `VALIDATION_ERROR`; an email alone or a mobile alone opens the checkout (fails on
+  `7cc19f1`: 201). Every test file that opens a checkout passes unchanged (265 tests).

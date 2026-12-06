@@ -151,12 +151,17 @@ registry.registerPath({
   description:
     'Validates the cart with autoFix disabled and refuses on any BLOCKING issue, resolves and ' +
     'snapshots the addresses, checks serviceability, then quotes the cart and remembers the hash ' +
-    'of that quote. NO AMOUNT IS ACCEPTED — every paise is computed server-side.',
+    'of that quote. NO AMOUNT IS ACCEPTED — every paise is computed server-side. A guest (no ' +
+    'customer session) must give `contact.email` or `contact.phone` (an Indian mobile): neither ' +
+    'is 422 CONTACT_REQUIRED with `details.field` (BC-31).',
   request: { body: { content: { 'application/json': { schema: checkoutInitSchema } } } },
   responses: {
     201: jsonContent(successBodySchema(checkoutSessionSchema), 'Checkout session'),
     ...commonErrorResponses,
-    422: jsonContent(errorBodySchema, 'CART_NOT_CHECKOUT_READY or NOT_SERVICEABLE'),
+    422: jsonContent(
+      errorBodySchema,
+      'CART_NOT_CHECKOUT_READY, NOT_SERVICEABLE or CONTACT_REQUIRED (a guest with no contact)',
+    ),
   },
 });
 

@@ -55,6 +55,25 @@ Content-Type: application/json
 
 @sessionId = {{checkout.response.body.data.id}}
 
+### 4b. BC-31 — a guest checkout must be reachable: with neither `contact.email` nor `contact.phone`
+### it is 422 CONTACT_REQUIRED (`details.field`); a phone must be an Indian mobile (VALIDATION_ERROR
+### otherwise). A signed-in customer's init is unchanged.
+POST {{api}}/checkout/init
+Content-Type: application/json
+
+{
+  "shippingAddress": {
+    "fullName": "Guest Shopper",
+    "phone": "919810000099",
+    "line1": "9 Marine Drive",
+    "city": "Mumbai",
+    "state": "Maharashtra",
+    "stateCode": "MH",
+    "pincode": "400001"
+  },
+  "sameAsShipping": true
+}
+
 ### 5. Read it back. `priceChanged` is false while the quote still matches.
 ### BC-37: each of `methods[]` says why it is not offered as `unavailableCode` - DISABLED (cash on
 ### delivery switched off), PINCODE (not at this pincode), LIMIT (above COD_MAX_ORDER_PAISE) or

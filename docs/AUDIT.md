@@ -628,6 +628,7 @@ P1 · checkout (abuse) · LIVE · CONFIRMED · Phase 3
 - **Impact.** A script (fresh cookie, add item, init with an inline address, place COD) creates CONFIRMED orders of up to ₹50,000, taking ready stock off sale until staff cancel each one, at tens of orders per minute per IP; once SMTP exists it also mails ORDER_CONFIRMED to arbitrary addresses.
 - **Fix.** OTP-verify the contact phone before COD (at least for guests), cap open COD orders per phone, email, IP and device, hold stock as a timed reservation until staff confirm dispatch, add bot friction on place; read the COD switch and cap from settings (A-037).
 - **Test.** With limiters enabled, guest COD placements beyond the configured cap from one phone are refused (today 20 placements are 20 CONFIRMED orders and 20 stock decrements).
+- **Phase 2.** BC-31 closes the first part: a guest init without an email or a phone is 422 `CONTACT_REQUIRED` (Part C). Verifying a guest's contact and the guest COD caps stay in Phase 3.
 
 ### A-027
 

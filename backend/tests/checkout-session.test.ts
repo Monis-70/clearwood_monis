@@ -759,6 +759,36 @@ describe('opening a checkout', () => {
     expect(await prisma.checkoutSession.count({ where: { cartId } })).toBe(0);
   });
 
+  it('refuses a guest it could not reach: neither an email nor a mobile number (BC-31)', async () => {
+    const shopper = new Shopper();
+    const added = await shopper.post('/cart/items', { ...(await lineOf('chai-balcony-table')) });
+    const cartId = added.body.data.id as string;
+    const open = (contact?: object) =>
+      shopper.post('/checkout/init', {
+        ...(contact ? { contact } : {}),
+        shippingAddress: MUMBAI,
+        sameAsShipping: true,
+      });
+
+    for (const response of [await open(), await open({})]) {
+      expect(response.status).toBe(422);
+      expect(response.body.error).toMatchObject({
+        code: 'CONTACT_REQUIRED',
+        details: { field: 'contact.email' },
+      });
+    }
+    expect(await prisma.checkoutSession.count({ where: { cartId } })).toBe(0);
+
+    // A number that is not an Indian mobile is refused by the contact's own rule.
+    const landline = await open({ phone: '02222000000' });
+    expect(landline.status).toBe(422);
+    expect(landline.body.error.code).toBe('VALIDATION_ERROR');
+    expect(JSON.stringify(landline.body.error.details)).toContain('phone');
+
+    expect((await open({ email: newContact().email })).status).toBe(201);
+    expect((await open({ phone: newContact().phone })).status).toBe(201);
+  });
+
   it('refuses a shipping pincode the admin has marked as not delivered to', async () => {
     const zone = await prisma.shippingZone.findFirstOrThrow({ where: { code: 'REST_OF_INDIA' } });
     const marked = await as(superAdmin).post('/admin/pricing/shipping-pincodes').send({
