@@ -3396,3 +3396,28 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `api.test.ts` - the documented-path list (252 paths), the exact count, and the
   public-route guard; all three fail on the previous commit. `docs/api/08-cart.http` and
   `03-auth.http` gained an example for each of the 13 routes that had none.
+
+### A-157 - one register of cross-repo asks, and a living handoff per client
+
+- **WHY**: the asks lived in several places with colliding ids ("BC-11" named both the tile
+  renditions and the CMS DTO export; BC-26 to BC-29 existed only in a storefront prompt), the
+  audit kept a copy of its own, and neither client had one place listing what changed since its
+  pin (AUDIT A-157).
+- **REGISTER**: `docs/BC_REGISTER.md` - BC-1 to BC-39, AG-1 and AG-2, each with its ask, owner
+  repo, status (`DONE`, `OPEN`, `DECISION`), closing commit and phase. BC-39 is the CMS DTO export
+  (the storefront's D13 called it "BC-11"). AUDIT Appendix F points to it and keeps no table of its
+  own. The commit that closes an ask sets its row to `DONE` in the same change.
+- **HANDOFFS**: `docs/handoff/STOREFRONT.md` and `docs/handoff/ADMIN.md` - the pins (pushed
+  `41c3394` and `e37609f`; both clients' unpushed `main` re-pinned `dcd74fa`), the re-pin steps,
+  every contract change since the pin in the client's own words, the production configuration,
+  and for the admin the exact fix for `e2e-real/backend-alignment.spec.ts:69` (its local `befafb0`
+  makes it). The change tables are generated: `npm run docs:handoff` (`scripts/handoff.ts`) copies
+  every CONTRACT_CHANGES row newer than the handoff's `pinned-through` marker and splits its client
+  action by the `Storefront:`, `Admin:` and `Owner:` labels, so every new row addresses the clients
+  with those labels (stated at the top of CONTRACT_CHANGES).
+- **BACKWARD COMPATIBILITY**: documentation only.
+- **TESTS**: `contract-registers.test.ts` - the register's ids are exactly BC-1 to BC-39, AG-1,
+  AG-2 in order, each row has six cells, a known status and a closing commit exactly when `DONE`;
+  Appendix F points to the register and holds no BC table; each handoff's table equals the rows
+  generated from CONTRACT_CHANGES; the label split keeps every word. Five of the six fail on
+  `585c22d`.

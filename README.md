@@ -823,14 +823,15 @@ The tests written for that gate: `auth-account`, `auth-account-production`, `ide
 
 Phase 2 delivers the storefront's 02B asks, contract hygiene and the checkout and account asks
 (`docs/AUDIT.md` §8 lists the commits; the system design they build toward is
-`docs/SYSTEM_DESIGN.md`; each contract change is in `docs/CONTRACT_CHANGES.md`). New migrations,
+`docs/SYSTEM_DESIGN.md`; each contract change is in `docs/CONTRACT_CHANGES.md`, each cross-repo ask
+in `docs/BC_REGISTER.md`, and each client's re-pin in `docs/handoff/`). New migrations,
 in order: `20261206090000_category_listing_count` (DB_MIGRATION_PLAN §4h) and
 `20261206100000_public_settings_contract` (§4i, data only) - apply them before starting the API.
 
 ```powershell
 cd backend
 npm run db:deploy
-npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache-headers.test.ts tests/storefront-media-contract.test.ts tests/category-listing-count.test.ts tests/query-budgets.test.ts tests/rate-limit-bc5.test.ts tests/rate-limit-credentials.test.ts tests/cms-hydration.test.ts tests/orders-api.test.ts tests/storefront-api.test.ts tests/api.test.ts tests/settings-contract-migration.test.ts tests/catalog-hardening.test.ts
+npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache-headers.test.ts tests/storefront-media-contract.test.ts tests/category-listing-count.test.ts tests/query-budgets.test.ts tests/rate-limit-bc5.test.ts tests/rate-limit-credentials.test.ts tests/cms-hydration.test.ts tests/orders-api.test.ts tests/storefront-api.test.ts tests/api.test.ts tests/settings-contract-migration.test.ts tests/catalog-hardening.test.ts tests/contract-registers.test.ts
 ```
 
 | Do this                                                                                                                                                                                                                                                                      | You should see                                                                                                                                                                                                                                                                                                                       |
@@ -852,6 +853,7 @@ npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache
 | `GET /api/v1/settings/public` after `npm run db:deploy`                                                                                                                                                                                                                      | `fulfilment.return_window_days` is the number `7`; there is no `site.free_shipping_threshold`; `pricing.free_shipping_threshold_paise` is `5000000` (A-147)                                                                                                                                                                          |
 | On a MANUAL collection ordered C, A, B: `PUT /api/v1/admin/catalog/collections/{id}/products` with A, B, C, D, then `GET` the same path and `GET /api/v1/catalog/products?collectionSlug={slug}`                                                                             | both list C, A, B, D: the kept products hold their places and D is added at the end (A-059)                                                                                                                                                                                                                                          |
 | `GET /openapi.json` (or browse `/docs`)                                                                                                                                                                                                                                      | `/api/v1/cart/reorder`, `/api/v1/wishlists/{id}/items/{itemId}/move-to-cart`, `/api/v1/me/addresses/{id}`, `/api/v1/auth/logout` and the other routes the storefront calls are documented; `docs/openapi-debt.json` counts 139, all under `/api/v1/admin` except `/openapi.json` and `/media-signed/*` (A-155)                       |
+| `docs/BC_REGISTER.md`, then `npm run docs:handoff --workspace backend`                                                                                                                                                                                                       | one row per ask, BC-1 to BC-39, AG-1 and AG-2, each with owner repo, status, closing commit and phase; the command prints `unchanged` for both `docs/handoff/*.md` (after a new CONTRACT_CHANGES row it prints `updated` and the row appears in each client's words) (A-157)                                                         |
 
 ---
 
