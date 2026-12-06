@@ -113,16 +113,20 @@ describe('BC-20: testimonial and store selection', () => {
     created.pages.push(page.id);
   });
 
-  it('shows exactly the chosen testimonials and stores', async () => {
-    const response = await request(app).get(`${API}/content/pages/${selectionSlug}`);
-    expect(response.status, JSON.stringify(response.body)).toBe(200);
-    const [explicit, featured, locator] = response.body.data.blocks as {
-      data: Record<string, { quote?: string; isFeatured?: boolean; id?: string }[]>;
-    }[];
+  // Phase 2 added device=ALL (BC-8): every answer the storefront can ask for honours the selection.
+  it.each(['', '?device=MOBILE', '?device=ALL'])(
+    'shows exactly the chosen testimonials and stores%s',
+    async (query) => {
+      const response = await request(app).get(`${API}/content/pages/${selectionSlug}${query}`);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      const [explicit, featured, locator] = response.body.data.blocks as {
+        data: Record<string, { quote?: string; isFeatured?: boolean; id?: string }[]>;
+      }[];
 
-    expect(explicit!.data.testimonials!.map((row) => row.quote)).toEqual([quietQuote]);
-    expect(featured!.data.testimonials!.length).toBeGreaterThan(0);
-    expect(featured!.data.testimonials!.every((row) => row.isFeatured)).toBe(true);
-    expect(locator!.data.stores!.map((row) => row.id)).toEqual([chosenStoreId]);
-  });
+      expect(explicit!.data.testimonials!.map((row) => row.quote)).toEqual([quietQuote]);
+      expect(featured!.data.testimonials!.length).toBeGreaterThan(0);
+      expect(featured!.data.testimonials!.every((row) => row.isFeatured)).toBe(true);
+      expect(locator!.data.stores!.map((row) => row.id)).toEqual([chosenStoreId]);
+    },
+  );
 });

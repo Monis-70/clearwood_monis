@@ -3421,3 +3421,24 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   Appendix F points to the register and holds no BC table; each handoff's table equals the rows
   generated from CONTRACT_CHANGES; the label split keeps every word. Five of the six fail on
   `585c22d`.
+
+### BC-19 to BC-25 - regression tests, each proven by breaking its fix
+
+- **WHY**: the audit promised regression tests for the seven storefront asks closed before Phase 0
+  (`d75b0f7`, `2c9ff81`, `fc67b3e`, `b358026`, `bf82c0b`), and Phase 2 changed code next to them
+  (device=ALL rendering, the resolver's path rule, If-Match documented on every cart write).
+- **FINDING**: each fix commit already shipped a behaviour test, so each was checked the hard way:
+  break the fix on today's code and the test must go red. Reverting `d75b0f7` fails the BC-19
+  resolver tests and the BC-20 selection test; `2c9ff81` the THUMB suggestion test; `b358026` both
+  republish tests. BC-22's logic is `prisma/seed/backfill-category-attributes.ts` (a backfill that
+  never creates links fails its test). BC-24: ignoring `If-Match` fails 11 tests, freezing the
+  version on item changes fails 8. BC-25: a `droppedCoupon` that is never named fails its test.
+  Nothing was red on today's code, so no fix was needed.
+- **ADDED**: BC-24 had If-Match tests for two writes only: `cart-api.test.ts` now sends a stale
+  `If-Match` to every cart write the storefront may send it with (quantity, remove, save for later,
+  move to cart, move to wishlist, reorder, empty, pincode, apply and remove coupon): 409
+  `CART_CONFLICT` with `details.currentVersion` and the cart unchanged, then the current version
+  succeeds and moves it. Dropping `assertFresh` from `reorder` alone is caught only by this test.
+  BC-20's selection test runs for the default, `MOBILE` and `ALL` answers.
+- **REGISTER**: `docs/BC_REGISTER.md` names the test that guards each of BC-19 to BC-25.
+- **BACKWARD COMPATIBILITY**: tests only.

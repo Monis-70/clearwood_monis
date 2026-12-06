@@ -582,6 +582,95 @@ describe('cart version (BC-24)', () => {
     const withoutHeader = await guest.delete(`/cart/items/${lineId}`);
     expect(withoutHeader.status).toBe(200);
   });
+
+  /** Every cart write the storefront may send with If-Match (each is documented with the header). */
+  const guardedWrites: [
+    string,
+    (
+      lineId: string,
+      code: string,
+    ) => { method: 'patch' | 'post' | 'put' | 'delete'; url: string; body?: object },
+  ][] = [
+    [
+      'change a quantity',
+      (lineId) => ({ method: 'patch', url: `/cart/items/${lineId}`, body: { qty: 2 } }),
+    ],
+    ['remove a line', (lineId) => ({ method: 'delete', url: `/cart/items/${lineId}` })],
+    [
+      'save a line for later',
+      (lineId) => ({ method: 'post', url: `/cart/items/${lineId}/save-for-later` }),
+    ],
+    [
+      'move a line back to the cart',
+      (lineId) => ({ method: 'post', url: `/cart/items/${lineId}/move-to-cart` }),
+    ],
+    [
+      'move a line to the wishlist',
+      (lineId) => ({ method: 'post', url: `/cart/items/${lineId}/move-to-wishlist` }),
+    ],
+    [
+      'reorder the lines',
+      (lineId) => ({
+        method: 'post',
+        url: '/cart/reorder',
+        body: { items: [{ lineId, position: 1 }] },
+      }),
+    ],
+    ['empty the cart', () => ({ method: 'delete', url: '/cart' })],
+    [
+      'set the delivery pincode',
+      () => ({ method: 'put', url: '/cart/pincode', body: { pincode: '400001' } }),
+    ],
+    [
+      'apply a coupon',
+      (_lineId, code) => ({ method: 'post', url: '/cart/coupon', body: { code } }),
+    ],
+    ['remove the coupon', () => ({ method: 'delete', url: '/cart/coupon' })],
+  ];
+
+  it.each(guardedWrites)(
+    'refuses a stale If-Match and moves the version when fresh: %s',
+    async (name, write) => {
+      const index = guardedWrites.findIndex(([label]) => label === name);
+      const code = `BC24${Date.now().toString(36)}${index}`.toUpperCase();
+      await prisma.coupon.create({
+        data: { code, name: 'BC-24 version', type: 'FIXED', valuePaise: 10_000, isStackable: true },
+      });
+      const guest = new Guest();
+      const added = (
+        await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA })
+      ).body.data;
+      const lineId = added.lines[0].id as string;
+      if (name === 'remove the coupon') {
+        expect((await guest.post('/cart/coupon', { code })).body.data.coupon.applied).toBe(true);
+      }
+
+      const seen = (await guest.get('/cart')).body.data.version as number;
+      // Another tab changes the cart first.
+      const other = await guest.put('/cart/pincode', { pincode: '560001' });
+      expect(other.status).toBe(200);
+      const current = other.body.data.version as number;
+      expect(current).toBeGreaterThan(seen);
+
+      const { method, url, body } = write(lineId, code);
+      const send = (version: number) =>
+        request(app)
+          [method](`${API}${url}`)
+          .set('Cookie', guest.cookie)
+          .set('If-Match', String(version))
+          .send(body ?? {});
+
+      const stale = await send(seen);
+      expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+      expect(stale.body.error.code).toBe('CART_CONFLICT');
+      expect(stale.body.error.details.currentVersion).toBe(current);
+      expect((await guest.get('/cart')).body.data.version).toBe(current);
+
+      const fresh = await send(current);
+      expect(fresh.status, JSON.stringify(fresh.body)).toBe(200);
+      expect((await guest.get('/cart')).body.data.version).toBeGreaterThan(current);
+    },
+  );
 });
 
 /* ---------------------------------------------------------------------- merge */
