@@ -3505,3 +3505,18 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `checkout-session.test.ts` - the init note, the PATCHed note, and the note sent with
   place on the order and the session (fails on `bc5b092`: no field, and the order kept the
   PATCHed note).
+
+### BC-37 - a payment method says why it is not offered, as a code
+
+- **WHY**: `codAvailable` folded the pincode's COD flag and the store-wide switch together, and a
+  method's reason was English text, so the storefront could not tell "not at this address" from
+  "switched off" without parsing words; it said both as the address case (D59).
+- **ENDPOINTS**: every `CheckoutSessionDto` (init, GET, PATCH).
+- **RESPONSE CHANGE**: `methods[].unavailableCode` - `DISABLED` (COD switched off), `PINCODE` (not
+  offered at the delivery pincode), `LIMIT` (above `COD_MAX_ORDER_PAISE`), `ONLINE_UNAVAILABLE`
+  (online payment off); null when available. The values are `CHECKOUT_UNAVAILABLE_CODES` in
+  `shared/src/enums.ts` (D2). Reasons and `codAvailable` are unchanged.
+- **BACKWARD COMPATIBILITY**: additive.
+- **TESTS**: `checkout-session.test.ts` (null when available, `LIMIT` for four storage benches,
+  `PINCODE` at 751001) and `checkout-method-codes.test.ts` (`DISABLED` and `ONLINE_UNAVAILABLE`
+  with the two switches off for that file); three fail on `795eb82`.

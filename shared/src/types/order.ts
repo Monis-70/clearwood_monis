@@ -1,6 +1,7 @@
 import type {
   CancelBlockedReason,
   CheckoutStep,
+  CheckoutUnavailableCode,
   FulfillmentStatus,
   OrderChannel,
   OrderStatus,
@@ -191,6 +192,8 @@ export interface CheckoutPaymentMethodDto {
   label: string;
   isAvailable: boolean;
   unavailableReason: string | null;
+  /** BC-37: why the method is not offered, as a code; null when it is available. */
+  unavailableCode: CheckoutUnavailableCode | null;
 }
 
 export interface CheckoutSessionDto {

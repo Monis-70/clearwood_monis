@@ -78,6 +78,19 @@ export type PaymentProvider = (typeof PAYMENT_PROVIDERS)[number];
 export const PaymentProvider = enumFrom(PAYMENT_PROVIDERS);
 export const isPaymentProvider = guard(PAYMENT_PROVIDERS);
 
+/**
+ * BC-37: why a checkout payment method is not offered. DISABLED - cash on delivery is switched off
+ * for the shop; PINCODE - not offered at this delivery pincode; LIMIT - the order is above the cash
+ * on delivery limit; ONLINE_UNAVAILABLE - online payment is not available.
+ */
+export const CHECKOUT_UNAVAILABLE_CODES = [
+  'DISABLED',
+  'PINCODE',
+  'LIMIT',
+  'ONLINE_UNAVAILABLE',
+] as const;
+export type CheckoutUnavailableCode = (typeof CHECKOUT_UNAVAILABLE_CODES)[number];
+
 export const PAYMENT_METHOD_TYPES = [
   'CARD',
   'NETBANKING',

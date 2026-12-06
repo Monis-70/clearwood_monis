@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import type { Prisma } from '@prisma/client';
-import type { OrderChannel, PaymentProvider } from '@shared/enums';
+import type { CheckoutUnavailableCode, OrderChannel, PaymentProvider } from '@shared/enums';
 import type { AddressCreateInput } from '@shared/schemas/cart';
 import type { CheckoutInitInput, CheckoutPatchInput, PlaceOrderInput } from '@shared/schemas/order';
 import type { CartIssueDto } from '@shared/types/cart';
@@ -1052,12 +1052,13 @@ export const checkoutService = {
     amountPaise: number,
     codAvailable: boolean,
   ): Promise<CheckoutPaymentMethodDto[]> {
-    const codReason = !codEnabled
-      ? 'Cash on delivery is switched off'
+    // BC-37: the code says why, so a client never has to read the English reason.
+    const codRefusal: [CheckoutUnavailableCode, string] | null = !codEnabled
+      ? ['DISABLED', 'Cash on delivery is switched off']
       : !codAvailable
-        ? 'Not offered at this pincode'
+        ? ['PINCODE', 'Not offered at this pincode']
         : amountPaise > env.COD_MAX_ORDER_PAISE
-          ? 'This order is too large for cash on delivery'
+          ? ['LIMIT', 'This order is too large for cash on delivery']
           : null;
 
     return [
@@ -1066,12 +1067,14 @@ export const checkoutService = {
         label: 'Card, UPI, netbanking or wallet',
         isAvailable: onlinePaymentsEnabled,
         unavailableReason: onlinePaymentsEnabled ? null : 'Online payment is not available yet',
+        unavailableCode: onlinePaymentsEnabled ? null : 'ONLINE_UNAVAILABLE',
       },
       {
         provider: 'COD',
         label: 'Cash on delivery',
-        isAvailable: codReason === null,
-        unavailableReason: codReason,
+        isAvailable: codRefusal === null,
+        unavailableReason: codRefusal?.[1] ?? null,
+        unavailableCode: codRefusal?.[0] ?? null,
       },
     ];
   },

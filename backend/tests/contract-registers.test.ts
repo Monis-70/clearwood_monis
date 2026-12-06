@@ -58,6 +58,14 @@ describe('the BC register (A-157)', () => {
 });
 
 describe('the client handoffs (A-157)', () => {
+  it('reads six cells in every CONTRACT_CHANGES row: a pipe inside a cell is escaped', () => {
+    const rows = read('docs/CONTRACT_CHANGES.md')
+      .split(/\r?\n/)
+      .filter((line) => /^\|\s*\d{4}-\d{2}-\d{2}\s*\|/.test(line));
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.filter((line) => cellsOf(line).length !== 6)).toEqual([]);
+  });
+
   it.each(Object.entries(HANDOFF_FILES) as [HandoffClient, string][])(
     'the %s handoff lists every contract change since its pin, in its own words',
     (client, file) => {

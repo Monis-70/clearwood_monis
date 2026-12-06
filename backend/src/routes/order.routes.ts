@@ -1,7 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { CANCEL_BLOCKED_REASONS } from '@shared/enums';
+import { CANCEL_BLOCKED_REASONS, CHECKOUT_UNAVAILABLE_CODES } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
   adminOrderListQuerySchema,
@@ -93,7 +93,25 @@ const checkoutSessionSchema = registry.register(
       priceChanged: z
         .boolean()
         .describe('True when the live quote no longer matches the agreed one'),
-      methods: z.array(anyObject),
+      methods: z
+        .array(
+          z
+            .object({
+              provider: z.string(),
+              label: z.string(),
+              isAvailable: z.boolean(),
+              unavailableReason: z.string().nullable(),
+              unavailableCode: z
+                .enum(CHECKOUT_UNAVAILABLE_CODES)
+                .nullable()
+                .describe(
+                  'BC-37: DISABLED (COD switched off), PINCODE (not at this pincode), LIMIT (above ' +
+                    'the COD limit), ONLINE_UNAVAILABLE; null when available',
+                ),
+            })
+            .passthrough(),
+        )
+        .describe('Every payment method, with why it is not offered when it is not'),
       issues: z.array(anyObject),
       isCheckoutReady: z.boolean(),
       codAvailable: z.boolean(),

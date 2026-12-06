@@ -1,0 +1,76 @@
+import request from 'supertest';
+import { describe, expect, it, vi } from 'vitest';
+
+import { createApp } from '../src/app';
+import type * as envModule from '../src/config/env';
+import { prisma } from '../src/config/prisma';
+
+import { setStockForProduct } from './helpers/stock';
+
+/**
+ * BC-37 with the shop's switches off: cash on delivery switched off store-wide answers DISABLED
+ * (not PINCODE, which a shopper would read as "not at my address"), and online payment that is not
+ * available answers ONLINE_UNAVAILABLE. The two switches are forced off for this file alone.
+ */
+vi.mock('../src/config/env', async (importOriginal) => ({
+  ...(await importOriginal<typeof envModule>()),
+  codEnabled: false,
+  onlinePaymentsEnabled: false,
+}));
+
+const app = createApp();
+const API = '/api/v1';
+
+describe('checkout payment methods with the switches off (BC-37)', () => {
+  it('answers DISABLED for cash on delivery and ONLINE_UNAVAILABLE for online payment', async () => {
+    await setStockForProduct('mahseer-counter-stool', 10);
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug: 'mahseer-counter-stool' },
+      include: { variants: { where: { deletedAt: null }, orderBy: { sku: 'asc' }, take: 1 } },
+    });
+
+    const added = await request(app)
+      .post(`${API}/cart/items`)
+      .send({ productId: product.id, variantId: product.variants[0]!.id, qty: 1 });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    const cookie = (added.headers['set-cookie'] as unknown as string[])
+      .find((value) => value.startsWith('cw_cart='))!
+      .split(';')[0]!;
+
+    const init = await request(app)
+      .post(`${API}/checkout/init`)
+      .set('Cookie', cookie)
+      .send({
+        contact: { email: 'switches.off@example.com', phone: '919810000456' },
+        shippingAddress: {
+          fullName: 'Switches Off',
+          phone: '919810000456',
+          line1: '14 Marine Drive',
+          city: 'Mumbai',
+          state: 'Maharashtra',
+          stateCode: 'MH',
+          pincode: '400001',
+        },
+        sameAsShipping: true,
+      });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+
+    expect(init.body.data.codAvailable).toBe(false);
+    expect(init.body.data.methods).toEqual([
+      {
+        provider: 'RAZORPAY',
+        label: 'Card, UPI, netbanking or wallet',
+        isAvailable: false,
+        unavailableReason: 'Online payment is not available yet',
+        unavailableCode: 'ONLINE_UNAVAILABLE',
+      },
+      {
+        provider: 'COD',
+        label: 'Cash on delivery',
+        isAvailable: false,
+        unavailableReason: 'Cash on delivery is switched off',
+        unavailableCode: 'DISABLED',
+      },
+    ]);
+  });
+});

@@ -56,6 +56,9 @@ Content-Type: application/json
 @sessionId = {{checkout.response.body.data.id}}
 
 ### 5. Read it back. `priceChanged` is false while the quote still matches.
+### BC-37: each of `methods[]` says why it is not offered as `unavailableCode` - DISABLED (cash on
+### delivery switched off), PINCODE (not at this pincode), LIMIT (above COD_MAX_ORDER_PAISE) or
+### ONLINE_UNAVAILABLE - and null when it is.
 GET {{api}}/checkout/{{sessionId}}
 
 ### 5b. BC-36 — a note for the delivery team. The session shows it as `customerNote` (init and PATCH

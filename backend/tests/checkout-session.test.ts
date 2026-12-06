@@ -65,7 +65,12 @@ interface CheckoutBody {
   quotedTotalPaise: number;
   quoteHash: string;
   priceChanged: boolean;
-  methods: { provider: string; isAvailable: boolean; unavailableReason: string | null }[];
+  methods: {
+    provider: string;
+    isAvailable: boolean;
+    unavailableReason: string | null;
+    unavailableCode: string | null;
+  }[];
   issues: { code: string; severity: string; lineId: string | null }[];
   isCheckoutReady: boolean;
   codAvailable: boolean;
@@ -963,6 +968,7 @@ describe('placing an order', () => {
       label: 'Cash on delivery',
       isAvailable: false,
       unavailableReason: 'Not offered at this pincode',
+      unavailableCode: 'PINCODE',
     });
 
     const response = await place(shopper, session.id, 'COD');
@@ -975,6 +981,25 @@ describe('placing an order', () => {
       },
     });
     expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
+  });
+
+  it('says by code why a payment method is not offered, and null when it is (BC-37)', async () => {
+    const small = await readySession('mahseer-counter-stool');
+    expect(
+      small.session.methods.map((method) => [method.provider, method.unavailableCode]),
+    ).toEqual([
+      ['RAZORPAY', null],
+      ['COD', null],
+    ]);
+
+    // Four storage benches are above the COD_MAX_ORDER_PAISE default of ₹50,000.
+    const large = await readySession('konark-storage-bench', { qty: 4 });
+    expect(large.session.breakdown.grandTotalPaise).toBeGreaterThan(5_000_000);
+    expect(large.session.methods.find((method) => method.provider === 'COD')).toMatchObject({
+      isAvailable: false,
+      unavailableReason: 'This order is too large for cash on delivery',
+      unavailableCode: 'LIMIT',
+    });
   });
 
   it('refuses to verify a payment for a provider order nobody is waiting on', async () => {
