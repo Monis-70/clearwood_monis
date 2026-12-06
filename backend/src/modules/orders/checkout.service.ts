@@ -574,15 +574,23 @@ export const checkoutService = {
       throw new AppError(400, 'INVALID_PAYMENT_SIGNATURE', 'That payment could not be verified');
     }
 
-    const paymentRow = await paymentRepository.findByProviderOrderId(input.providerOrderId);
-    if (!paymentRow) {
+    const anchor = await paymentRepository.findByProviderOrderId(input.providerOrderId);
+    if (!anchor) {
       throw AppError.notFound('No payment is waiting for that provider order', {
         providerOrderId: input.providerOrderId,
       });
     }
 
-    const order = await orderRepository.findById(paymentRow.orderId);
-    if (!order) throw AppError.notFound('Order not found', { orderId: paymentRow.orderId });
+    const order = await orderRepository.findById(anchor.orderId);
+    if (!order) throw AppError.notFound('Order not found', { orderId: anchor.orderId });
+
+    // A-014 - the attempt the shopper just paid with, by its Razorpay payment id.
+    const paymentRow = await paymentRepository.attemptFor({
+      orderId: order.id,
+      providerOrderId: input.providerOrderId,
+      providerPaymentId: input.providerPaymentId,
+      amountPaise: order.grandTotalPaise,
+    });
 
     const alreadyConfirmed = order.paymentStatus === 'CAPTURED';
 

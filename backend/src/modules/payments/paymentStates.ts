@@ -1,4 +1,4 @@
-import type { RefundStatus } from '@shared/enums';
+import type { PaymentStatus, RefundStatus } from '@shared/enums';
 
 /**
  * M2 - money only moves forward.
@@ -8,6 +8,23 @@ import type { RefundStatus } from '@shared/enums';
  * arrives late or twice matches nothing and changes nothing - the caller sees the no-op - and a
  * terminal state is never left for a non-terminal one.
  */
+
+/**
+ * Payments, one row per Razorpay payment attempt (A-014). Razorpay can authorise, and capture, a
+ * payment it reported failed (late authorisation, a UPI retry in the app), so FAILED is no dead
+ * end; nothing ever moves a CAPTURED payment back (A-032). CANCELLED is an authorisation Razorpay
+ * ended without a capture (it refunds those itself).
+ */
+export const PAYMENT_PREDECESSORS: Record<PaymentStatus, readonly PaymentStatus[]> = {
+  PENDING: [],
+  AUTHORIZED: ['PENDING', 'FAILED'],
+  CAPTURED: ['PENDING', 'AUTHORIZED', 'FAILED'],
+  FAILED: ['PENDING'],
+  CANCELLED: ['PENDING', 'AUTHORIZED'],
+  REFUNDED: ['CAPTURED', 'PARTIALLY_REFUNDED'],
+  PARTIALLY_REFUNDED: ['CAPTURED'],
+  EXPIRED: ['PENDING'],
+};
 
 /**
  * Refunds (A-013). PROCESSED and FAILED are both final at Razorpay; the one move between them is

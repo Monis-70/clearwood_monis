@@ -236,18 +236,39 @@ export const webhookService = {
   /* ----------------------------------------------------------- handlers */
 
   /**
+   * A-014 - the row of the attempt an event is about, by its Razorpay payment id: the row that
+   * carries it, else one found or made for it on the order's Razorpay order. Null when the event
+   * cannot be tied to one of our orders.
+   */
+  async attemptOf(entity: Record<string, unknown>) {
+    const providerPaymentId = typeof entity.id === 'string' ? entity.id : '';
+    const providerOrderId = typeof entity.order_id === 'string' ? entity.order_id : '';
+    if (!providerPaymentId) return null;
+
+    const known = await paymentRepository.findByProviderPaymentId('RAZORPAY', providerPaymentId);
+    if (known) return known;
+    if (!providerOrderId) return null;
+
+    const anchor = await paymentRepository.findByProviderOrderId(providerOrderId);
+    if (!anchor) return null;
+
+    return paymentRepository.attemptFor({
+      orderId: anchor.orderId,
+      providerOrderId,
+      providerPaymentId,
+      amountPaise: typeof entity.amount === 'number' ? entity.amount : anchor.amountPaise,
+    });
+  },
+
+  /**
    * The important one. A capture arriving BEFORE the browser's verify call must confirm the order
    * entirely on its own — and a capture arriving after it must change nothing.
    */
   async onPaymentCaptured(entity: Record<string, unknown>) {
     const providerPaymentId = String(entity.id ?? '');
-    const providerOrderId = String(entity.order_id ?? '');
+    const attempt = await this.attemptOf(entity);
 
-    const paymentRow =
-      (await paymentRepository.findByProviderPaymentId('RAZORPAY', providerPaymentId)) ??
-      (providerOrderId ? await paymentRepository.findByProviderOrderId(providerOrderId) : null);
-
-    if (!paymentRow) {
+    if (!attempt) {
       return {
         handled: false,
         entityType: 'Payment',
@@ -256,15 +277,15 @@ export const webhookService = {
       };
     }
 
-    const order = await orderRepository.findById(paymentRow.orderId);
+    const order = await orderRepository.findById(attempt.orderId);
     if (!order) {
-      return { handled: false, entityType: 'Order', entityId: paymentRow.orderId };
+      return { handled: false, entityType: 'Order', entityId: attempt.orderId };
     }
 
-    // A replay of a capture this payment already recorded changes nothing. Keyed on the PAYMENT,
+    // A replay of a capture this attempt already recorded changes nothing. Keyed on the ATTEMPT,
     // not the order: a second payment captured for an order another one already paid must still
     // reach confirmPayment, which refunds it (A-016).
-    if (paymentRow.status === 'CAPTURED') {
+    if (attempt.status === 'CAPTURED') {
       return {
         handled: true,
         entityType: 'Order',
@@ -275,7 +296,7 @@ export const webhookService = {
 
     await checkoutService.confirmPayment({
       orderId: order.id,
-      paymentId: paymentRow.id,
+      paymentId: attempt.id,
       providerPaymentId,
       method: typeof entity.method === 'string' ? entity.method : null,
       // Razorpay captures the whole amount; there is no amount_captured field.
@@ -289,40 +310,46 @@ export const webhookService = {
 
   async onPaymentAuthorized(entity: Record<string, unknown>) {
     const providerPaymentId = String(entity.id ?? '');
-    const providerOrderId = String(entity.order_id ?? '');
+    const attempt = await this.attemptOf(entity);
 
-    const paymentRow = providerOrderId
-      ? await paymentRepository.findByProviderOrderId(providerOrderId)
-      : null;
-
-    if (!paymentRow) {
+    if (!attempt) {
       return { handled: false, entityType: 'Payment', entityId: providerPaymentId };
     }
-    if (paymentRow.status === 'CAPTURED') {
-      return { handled: true, entityType: 'Payment', entityId: paymentRow.id };
+    if (attempt.status === 'CAPTURED') {
+      return { handled: true, entityType: 'Payment', entityId: attempt.id };
     }
 
-    await paymentRepository.update(paymentRow.id, {
+    await paymentRepository.update(attempt.id, {
       status: 'AUTHORIZED',
-      providerPaymentId,
       authorizedAt: new Date(),
     });
 
-    return { handled: true, entityType: 'Payment', entityId: paymentRow.id };
+    return { handled: true, entityType: 'Payment', entityId: attempt.id };
   },
 
+  /**
+   * A-014 - one attempt failed, and only that attempt is marked. Razorpay lets the shopper pay the
+   * same order again (another method, or the same UPI payment completed later), so the order keeps
+   * its holds until it is paid, abandoned or expires.
+   */
   async onPaymentFailed(entity: Record<string, unknown>) {
-    const providerOrderId = String(entity.order_id ?? '');
-    const paymentRow = providerOrderId
-      ? await paymentRepository.findByProviderOrderId(providerOrderId)
-      : null;
+    const attempt = await this.attemptOf(entity);
+    if (!attempt) return { handled: false, entityType: 'Payment', entityId: null };
 
-    if (!paymentRow) return { handled: false, entityType: 'Payment', entityId: null };
+    const order = await orderRepository.findById(attempt.orderId);
+    if (!order) return { handled: false, entityType: 'Order', entityId: attempt.orderId };
 
-    const order = await orderRepository.findById(paymentRow.orderId);
-    if (!order) return { handled: false, entityType: 'Order', entityId: paymentRow.orderId };
+    const text = (key: string) =>
+      typeof entity[key] === 'string' ? (entity[key] as string) : null;
+    const moved = await paymentRepository.advance(attempt.id, 'FAILED', {
+      failedAt: new Date(),
+      errorCode: text('error_code'),
+      errorDescription: text('error_description'),
+      errorSource: text('error_source'),
+      errorStep: text('error_step'),
+      errorReason: text('error_reason'),
+    });
 
-    // Never unwind a confirmed order because a later attempt failed.
     if (order.paymentStatus === 'CAPTURED') {
       return {
         handled: true,
@@ -332,18 +359,15 @@ export const webhookService = {
       };
     }
 
-    await paymentRepository.update(paymentRow.id, {
-      status: 'FAILED',
-      failedAt: new Date(),
-      errorCode: typeof entity.error_code === 'string' ? entity.error_code : null,
-      errorDescription:
-        typeof entity.error_description === 'string' ? entity.error_description : null,
-    });
-
-    await checkoutService.failOrder(order, 'PAYMENT_FAILED_WEBHOOK');
-    return { handled: true, entityType: 'Order', entityId: order.id };
+    return {
+      handled: true,
+      entityType: 'Payment',
+      entityId: attempt.id,
+      message: moved
+        ? 'attempt failed — the order stays payable'
+        : 'attempt already settled — no change',
+    };
   },
-
   async onRefund(eventType: string, entity: Record<string, unknown>) {
     const providerRefundId = typeof entity.id === 'string' ? entity.id : '';
     const notes = (entity.notes ?? {}) as Record<string, unknown>;

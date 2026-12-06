@@ -274,3 +274,61 @@ describe('a refund is booked only when Razorpay says processed (A-013)', () => {
     expect(listed!.reason).toContain('put back');
   });
 });
+
+describe('a failed attempt fails only itself; the order stays payable (A-014)', () => {
+  function paymentsOf(orderId: string) {
+    return prisma.payment.findMany({
+      where: { orderId },
+      select: { providerPaymentId: true, status: true },
+      orderBy: { attemptNumber: 'asc' },
+    });
+  }
+
+  function holdsOf(orderId: string) {
+    return prisma.stockReservation.findMany({ where: { orderId }, select: { status: true } });
+  }
+
+  it('confirms the order when a second attempt is captured after the first failed', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    fake.outbox.splice(0);
+
+    const declined = fake.pay(placed.providerOrderId, 'failed');
+    const paid = fake.pay(placed.providerOrderId, 'captured');
+    const answers = await fake.deliver(deliver);
+    expect(answers.map((answer) => answer.status)).toEqual([200, 200, 200, 200]);
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(await paymentsOf(placed.orderId)).toEqual([
+      { providerPaymentId: declined.providerPaymentId, status: 'FAILED' },
+      { providerPaymentId: paid.providerPaymentId, status: 'CAPTURED' },
+    ]);
+    expect(await holdsOf(placed.orderId)).toEqual([{ status: 'CONSUMED' }]);
+  });
+
+  it('keeps the holds after a failure, and confirms when Razorpay captures that same payment late', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    fake.outbox.splice(0);
+
+    const attempt = fake.pay(placed.providerOrderId, 'failed');
+    await fake.deliver(deliver);
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'PENDING_PAYMENT',
+      paymentStatus: 'PENDING',
+    });
+    expect(await holdsOf(placed.orderId)).toEqual([{ status: 'RESERVED' }]);
+
+    fake.lateCapture(attempt.providerPaymentId);
+    await fake.deliver(deliver);
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(await paymentsOf(placed.orderId)).toEqual([
+      { providerPaymentId: attempt.providerPaymentId, status: 'CAPTURED' },
+    ]);
+  });
+});

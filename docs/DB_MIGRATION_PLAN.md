@@ -349,6 +349,21 @@ COLUMN version, DROP COLUMN statusReason, DROP COLUMN statusChangedAt`, `` DROP 
 Customer_name_idx ON `Customer` `` and `` DROP INDEX Customer_createdAt_idx ON `Customer` `` undo
   it.
 
+## 4l. `20261206140000_payment_attempts` (production program Phase 3, AUDIT A-014)
+
+Additive: one index, `Payment_providerOrderId_idx` on `Payment(providerOrderId)`. A Razorpay order
+can carry several payment attempts, and every attempt now has its own `Payment` row (found or made
+by `paymentRepository.attemptFor`, keyed by the existing unique `(provider, providerPaymentId)`);
+webhooks, verify and reconciliation find an order's attempts by the Razorpay order id, which had no
+index.
+
+- Online safety: MySQL 8 builds a secondary index in place (`ALGORITHM=INPLACE, LOCK=NONE`), so
+  checkout and webhooks keep writing payments during `prisma migrate deploy`.
+- Existing rows are untouched: an order's placement row stays its first attempt, and a later
+  attempt adds a row.
+- After deploying, nothing has to be run by hand.
+- Rollback: `DROP INDEX Payment_providerOrderId_idx ON Payment` (the code still works, scanning).
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

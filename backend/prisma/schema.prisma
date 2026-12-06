@@ -1943,6 +1943,8 @@ model Payment {
   @@unique([provider, providerPaymentId])
   @@index([orderId, attemptNumber])
   @@index([status])
+  /// A-014 - every attempt on a Razorpay order is found by the order's id at Razorpay.
+  @@index([providerOrderId])
 }
 
 /// A logical payout destination. The provider id lives in the DB so an admin can change it without

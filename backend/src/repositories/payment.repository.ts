@@ -1,10 +1,14 @@
 import type { Prisma } from '@prisma/client';
 
-import type { RefundStatus } from '@shared/enums';
+import type { PaymentStatus, RefundStatus } from '@shared/enums';
 import type { SplitRuleListQuery, WebhookListQuery } from '@shared/schemas/order';
 
 import { prisma } from '../config/prisma';
-import { REFUND_PREDECESSORS } from '../modules/payments/paymentStates';
+import { PAYMENT_PREDECESSORS, REFUND_PREDECESSORS } from '../modules/payments/paymentStates';
+
+function isUniqueViolation(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'P2002';
+}
 
 import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
@@ -50,6 +54,70 @@ export const paymentRepository = {
     return prisma.payment.count({ where: { orderId } });
   },
 
+  /**
+   * A-014 - the row of one Razorpay payment attempt, found or made in one predicated path: the
+   * row that already carries this payment id; else the placement's intent row, claimed for it
+   * while it has no payment id yet (`providerPaymentId IS NULL`, so of two attempts only one can
+   * take it); else a row of its own. Two events for one new attempt cannot make two rows: the
+   * loser of the `(provider, providerPaymentId)` unique key reads the winner's.
+   */
+  async attemptFor(input: {
+    orderId: string;
+    providerOrderId: string;
+    providerPaymentId: string;
+    amountPaise: number;
+  }) {
+    const find = () => this.findByProviderPaymentId('RAZORPAY', input.providerPaymentId);
+
+    const existing = await find();
+    if (existing) return existing;
+
+    const claimed = await prisma.payment.updateMany({
+      where: {
+        orderId: input.orderId,
+        provider: 'RAZORPAY',
+        providerOrderId: input.providerOrderId,
+        providerPaymentId: null,
+      },
+      data: { providerPaymentId: input.providerPaymentId, version: { increment: 1 } },
+    });
+    if (claimed.count === 1) return (await find())!;
+
+    try {
+      await prisma.payment.create({
+        data: {
+          orderId: input.orderId,
+          provider: 'RAZORPAY',
+          status: 'PENDING',
+          attemptNumber: (await this.countAttempts(input.orderId)) + 1,
+          amountPaise: input.amountPaise,
+          providerOrderId: input.providerOrderId,
+          providerPaymentId: input.providerPaymentId,
+        },
+      });
+    } catch (error) {
+      // Another event for this attempt made the row first; it is read below.
+      if (!isUniqueViolation(error)) throw error;
+    }
+    return (await find())!;
+  },
+
+  /**
+   * M2 - moves a payment to `to` only from a status `PAYMENT_PREDECESSORS` allows, in one
+   * predicated write. False: it was not in such a status, and nothing changed.
+   */
+  async advance(
+    id: string,
+    to: PaymentStatus,
+    data: Prisma.PaymentUpdateManyMutationInput = {},
+  ): Promise<boolean> {
+    const { count } = await prisma.payment.updateMany({
+      where: { id, status: { in: [...PAYMENT_PREDECESSORS[to]] } },
+      data: { ...data, status: to, version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
   create(data: Prisma.PaymentUncheckedCreateInput, tx: Prisma.TransactionClient = prisma) {
     return tx.payment.create({ data });
   },
@@ -69,7 +137,8 @@ export const paymentRepository = {
    */
   async markCaptured(id: string, data: Prisma.PaymentUpdateManyMutationInput): Promise<boolean> {
     const { count } = await prisma.payment.updateMany({
-      where: { id, status: { in: ['PENDING', 'AUTHORIZED'] } },
+      // A-014 - a payment Razorpay reported failed may be captured after all (late authorisation).
+      where: { id, status: { in: [...PAYMENT_PREDECESSORS.CAPTURED] } },
       data: { ...data, status: 'CAPTURED', capturedAt: new Date(), version: { increment: 1 } },
     });
     return count === 1;
