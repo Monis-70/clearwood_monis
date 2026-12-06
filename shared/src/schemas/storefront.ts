@@ -193,12 +193,17 @@ export const searchClickSchema = z
   });
 export type SearchClickInput = z.infer<typeof searchClickSchema>;
 
+/** The grammar of a path the resolver can match: slugs and slashes, within the length below. */
+export const RESOLVABLE_PATH_PATTERN = /^\/?[A-Za-z0-9/_-]*$/;
+export const RESOLVABLE_PATH_MAX_LENGTH = 300;
+
+/**
+ * A-153: any `path` is accepted. The resolver is a lookup, and a path outside the grammar above -
+ * a mistyped or scanner URL - is simply nothing there: 200 `type: NOT_FOUND`, never a 422 that a
+ * client would have to tell apart from an outage.
+ */
 export const resolvePathSchema = z.object({
-  path: z
-    .string()
-    .min(1)
-    .max(300)
-    .regex(/^\/?[A-Za-z0-9/_-]*$/, 'path may only contain slugs and slashes'),
+  path: z.string(),
 });
 export type ResolvePathInput = z.infer<typeof resolvePathSchema>;
 

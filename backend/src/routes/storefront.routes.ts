@@ -371,7 +371,9 @@ registry.registerPath({
   summary: 'What is at this path? Entity, 301 redirect or not found',
   description:
     'Serves the SlugRedirect rows Prompt 5 has been writing since the first rename. Chains are ' +
-    'already flattened on write, so a lookup is one hop.',
+    'already flattened on write, so a lookup is one hop. Any `path` is answered: one outside the ' +
+    'slug grammar (letters, digits, `-`, `_`, `/`; at most 300 characters) is `type: NOT_FOUND` ' +
+    'without a lookup, never a 422 (A-153).',
   request: { query: resolvePathSchema },
   responses: {
     200: jsonContent(successBodySchema(resolveSchema), 'Resolution'),

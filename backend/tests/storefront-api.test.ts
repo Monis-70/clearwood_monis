@@ -6,6 +6,8 @@ import { prisma, prismaEvents } from '../src/config/prisma';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
 
+import { countQueries } from './helpers/queryCounter';
+
 /**
  * Prompt 7 — listing, facets, the PDP, collections, redirects, popularity and caching.
  * Hermetic: anything mutated here is created or restored by the test, never left behind.
@@ -620,11 +622,31 @@ describe('slug resolution', () => {
     expect(response.body.data.statusCode).toBe(404);
   });
 
-  it('rejects a path with characters a slug can never contain', async () => {
-    const response = await request(app).get(
-      `${API}/catalog/resolve?path=${encodeURIComponent("/'; DROP TABLE Product; --")}`,
-    );
-    expect(response.status).toBe(422);
+  it('answers NOT_FOUND, without a lookup, for a path no slug can match (A-153)', async () => {
+    const paths = [
+      "/'; DROP TABLE Product; --",
+      '/sofá',
+      `/${'a'.repeat(301)}`,
+      '/products/kabir 3 seater',
+      '',
+    ];
+
+    for (const path of paths) {
+      const { result: response, count } = await countQueries(() =>
+        request(app).get(`${API}/catalog/resolve?path=${encodeURIComponent(path)}`),
+      );
+      expect(response.status, path).toBe(200);
+      expect(response.body.data, path).toMatchObject({
+        type: 'NOT_FOUND',
+        entity: null,
+        redirectTo: null,
+        statusCode: 404,
+      });
+      expect(count, `${path}: looked something up`).toBe(0);
+    }
+
+    // A request without a path at all is still the client's mistake.
+    expect((await request(app).get(`${API}/catalog/resolve`)).status).toBe(422);
   });
 });
 

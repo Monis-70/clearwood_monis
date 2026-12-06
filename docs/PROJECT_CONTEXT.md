@@ -3313,3 +3313,19 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   two-unit order: stock back once (+2), one row, one refund; eleven blocked status/fulfilment pairs
   report `cancellable: false` with the reason both cancel endpoints answer in their 409, and the
   three cancellable statuses report true.
+
+### A-153 - a malformed path is nothing there, not an error
+
+- **WHY**: `GET /catalog/resolve` validated `path` against the slug grammar and answered 422 to
+  anything else (`/sofá`, a scanner's URL), and the storefront treats every answer but a 404 from
+  it as an outage: a mistyped URL showed the retry page and cost two API calls (AUDIT A-153).
+- **ENDPOINTS**: `GET /catalog/resolve`.
+- **RESPONSE CHANGE**: any `path` is accepted (`resolvePathSchema.path` is now any string; it is
+  still required). A path outside the grammar - letters, digits, `-`, `_`, `/`
+  (`RESOLVABLE_PATH_PATTERN`), at most 300 characters (`RESOLVABLE_PATH_MAX_LENGTH`) - answers 200
+  `{ type: NOT_FOUND, entity: null, redirectTo: null, statusCode: 404 }` without touching the
+  database. Valid paths resolve exactly as before.
+- **BACKWARD COMPATIBILITY**: a loosening: what was a 422 is the NOT_FOUND both clients already
+  handle. A request with no `path` is still 422.
+- **TESTS**: `storefront-api.test.ts` - an injection string, `/sofá`, a 301-character path, a path
+  with spaces and an empty path each answer 200 NOT_FOUND with no statement run; no `path` is 422.

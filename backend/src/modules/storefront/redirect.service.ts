@@ -1,4 +1,5 @@
 import type { SearchEntityType } from '@shared/enums';
+import { RESOLVABLE_PATH_MAX_LENGTH, RESOLVABLE_PATH_PATTERN } from '@shared/schemas/storefront';
 import type { ResolveResultDto } from '@shared/types/storefront';
 
 import { logger } from '../../config/logger';
@@ -40,7 +41,11 @@ export const redirectService = {
     const normalised = path.startsWith('/') ? path : `/${path}`;
     const slug = lastSegment(normalised);
 
-    if (!slug) {
+    // A-153 — outside the path grammar nothing can match: a lookup that finds nothing, unasked.
+    const matchable =
+      path.length <= RESOLVABLE_PATH_MAX_LENGTH && RESOLVABLE_PATH_PATTERN.test(normalised);
+
+    if (!slug || !matchable) {
       return {
         type: 'NOT_FOUND',
         path: normalised,

@@ -222,6 +222,10 @@ GET {{api}}/catalog/resolve?path=/veda-armchair
 ### 28. Junk resolves cleanly to NOT_FOUND
 GET {{api}}/catalog/resolve?path=/no-such-thing
 
+### 28a. A-153 - so does a path no slug can match ("/sofá", a scanner's URL): 200 NOT_FOUND with
+### no lookup, never a 422 the storefront would show as an outage.
+GET {{api}}/catalog/resolve?path=/sof%C3%A1
+
 ### -------------------------------------------------------------- admin
 
 ### 29. Synonyms
