@@ -109,13 +109,14 @@ export function isPreConnectError(error: unknown): boolean {
 
 /**
  * Razorpay's refund idempotency key (`X-Refund-Idempotency`): at least 10 characters of letters,
- * digits, hyphens and underscores (Appendix I). Derived from the Refund row's id, so every attempt
- * at one refund sends the same key and no two refunds share one.
+ * digits, hyphens and underscores (Appendix I). Derived from the Refund row's id and the attempt
+ * that sends it, so every send of one attempt carries the same key and no two refunds - or two
+ * attempts of one refund, the first known to have created nothing - share one.
  */
 export const REFUND_IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{10,}$/;
 
-export function refundIdempotencyKey(refundId: string): string {
-  const key = `cw-refund-${refundId.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+export function refundIdempotencyKey(refundId: string, attempt: number): string {
+  const key = `cw-refund-${refundId.replace(/[^A-Za-z0-9_-]/g, '_')}-${attempt}`;
   if (!REFUND_IDEMPOTENCY_KEY.test(key)) {
     throw new Error(`cannot build a refund idempotency key from ${JSON.stringify(refundId)}`);
   }
@@ -124,6 +125,31 @@ export function refundIdempotencyKey(refundId: string): string {
 
 /** What an `x-razorpay-event-id` may look like; anything else is not trusted as an id. */
 const WEBHOOK_EVENT_ID = /^[A-Za-z0-9_.:-]{1,150}$/;
+
+export type WebhookEntityKey = 'payment' | 'refund' | 'transfer' | 'settlement';
+
+/**
+ * A-013 - which entity an event is about, by its family. A `refund.*` event carries the refund AND
+ * its payment, and an `order.paid` the payment and the order, so taking "the first entity present"
+ * read refund events as payments. The driver, the mock and replay all ask this.
+ */
+export function webhookEntityKey(eventType: string): WebhookEntityKey | null {
+  const family = eventType.split('.')[0];
+  if (family === 'refund' || family === 'transfer' || family === 'settlement') return family;
+  if (family === 'payment' || eventType === 'order.paid') return 'payment';
+  return null;
+}
+
+export function webhookEntity(
+  eventType: string,
+  body: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const key = webhookEntityKey(eventType);
+  if (!key) return null;
+  const container = (body.payload ?? {}) as Record<string, { entity?: unknown } | undefined>;
+  const entity = container[key]?.entity;
+  return entity !== null && typeof entity === 'object' ? (entity as Record<string, unknown>) : null;
+}
 
 /**
  * A-012 - the identity of a webhook delivery. Razorpay sends the event id in the

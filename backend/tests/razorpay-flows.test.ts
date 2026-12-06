@@ -6,6 +6,7 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { refundIdempotencyKey } from '../src/drivers/payment';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
+import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 
 import { placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
@@ -82,7 +83,7 @@ describe('a refund whose answer is lost is verified, never paid twice (A-011)', 
 
     const sent = fake.calls('POST', /\/refund$/).slice(before);
     expect(sent).toHaveLength(1);
-    expect(sent[0]!.headers['x-refund-idempotency']).toBe(refundIdempotencyKey(refund.id));
+    expect(sent[0]!.headers['x-refund-idempotency']).toBe(refundIdempotencyKey(refund.id, 1));
     expect(sent[0]!.headers['x-refund-idempotency']).toMatch(/^[A-Za-z0-9_-]{10,}$/);
     expect(await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } })).toMatchObject({
       status: 'PENDING_VERIFICATION',
@@ -176,5 +177,100 @@ describe('two captures in the same second are two events (A-012)', () => {
         },
       }),
     ).toBe(2);
+  });
+});
+
+describe('a refund is booked only when Razorpay says processed (A-013)', () => {
+  async function refundRow(id: string) {
+    return prisma.refund.findUniqueOrThrow({ where: { id }, include: { items: true } });
+  }
+
+  it('waits while Razorpay says pending, books it on refund.processed, and ignores a late refund.created', async () => {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 2, pay: payAtRazorpay });
+    const refund = await approvedRefundOfOneUnit(paid);
+    fake.outbox.splice(0);
+
+    fake.refundStartsAs = 'pending';
+    try {
+      await refundService.execute(refund.id);
+    } finally {
+      fake.refundStartsAs = 'processed';
+    }
+
+    // Razorpay holds it; nothing is booked and the capacity stays reserved.
+    const waiting = await refundRow(refund.id);
+    expect(waiting).toMatchObject({
+      status: 'PROCESSING',
+      capacityReserved: true,
+      capacityConfirmed: false,
+      executionLockedAt: null,
+    });
+    expect(waiting.providerRefundId).toEqual(expect.any(String));
+    expect(await moneyOf(paid.orderId)).toEqual({
+      refundedPaise: 0,
+      refundReservedPaise: refund.amountPaise,
+    });
+    const [created] = fake.outbox.splice(0);
+    expect(created!.event).toBe('refund.created');
+
+    // Razorpay finishes it: the event carries the refund AND its payment.
+    fake.settleRefund(waiting.providerRefundId!, 'processed');
+    const [processed] = fake.outbox.splice(0);
+    expect(JSON.parse(processed!.body.toString('utf8')).contains).toEqual(['refund', 'payment']);
+    expect((await deliver(processed!)).body.data).toMatchObject({
+      status: 'PROCESSED',
+      handled: true,
+    });
+
+    expect(await refundRow(refund.id)).toMatchObject({
+      status: 'PROCESSED',
+      capacityConfirmed: true,
+    });
+    expect(await moneyOf(paid.orderId)).toEqual({
+      refundedPaise: refund.amountPaise,
+      refundReservedPaise: 0,
+    });
+
+    // The earlier refund.created, delivered late, moves nothing back.
+    await deliver(created!);
+    expect(await refundRow(refund.id)).toMatchObject({
+      status: 'PROCESSED',
+      capacityConfirmed: true,
+    });
+  });
+
+  it('un-books a refund Razorpay reports failed after it was booked, and lists it for staff', async () => {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 2, pay: payAtRazorpay });
+    const refund = await approvedRefundOfOneUnit(paid);
+    await refundService.execute(refund.id);
+    const booked = await refundRow(refund.id);
+    expect(booked).toMatchObject({ status: 'PROCESSED', capacityConfirmed: true });
+    expect((await moneyOf(paid.orderId)).refundedPaise).toBe(refund.amountPaise);
+    fake.outbox.splice(0);
+
+    fake.settleRefund(booked.providerRefundId!, 'failed');
+    const [failed] = fake.outbox.splice(0);
+    expect(failed!.event).toBe('refund.failed');
+    expect((await deliver(failed!)).body.data).toMatchObject({
+      status: 'PROCESSED',
+      handled: true,
+    });
+
+    expect(await refundRow(refund.id)).toMatchObject({
+      status: 'FAILED',
+      capacityConfirmed: false,
+    });
+    expect(await moneyOf(paid.orderId)).toEqual({ refundedPaise: 0, refundReservedPaise: 0 });
+    expect(
+      await prisma.orderItem.findUniqueOrThrow({
+        where: { id: paid.itemId },
+        select: { refundedQty: true, refundedAmountPaise: true },
+      }),
+    ).toEqual({ refundedQty: 0, refundedAmountPaise: 0 });
+
+    const queue = await paymentAdminService.needsAttention();
+    const listed = queue.refunds.find((entry) => entry.id === refund.id);
+    expect(listed).toMatchObject({ status: 'FAILED', canRetry: true });
+    expect(listed!.reason).toContain('put back');
   });
 });

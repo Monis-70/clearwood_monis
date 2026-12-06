@@ -10,6 +10,7 @@ import {
   ProviderCallError,
   redactProviderPayload,
   REFUND_IDEMPOTENCY_KEY,
+  webhookEntity,
   webhookEventId,
 } from './payment.driver';
 import type {
@@ -542,17 +543,14 @@ export class RazorpayPaymentDriver implements PaymentDriver {
 
   parseWebhook(rawBody: Buffer, eventId?: string | null): ParsedWebhook {
     const payload = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
-    const container = asRecord(payload.payload);
-
-    const first = ['payment', 'refund', 'transfer', 'settlement', 'order']
-      .map((key) => asRecord(asRecord(container[key]).entity))
-      .find((entity) => Object.keys(entity).length > 0);
+    const eventType = String(payload.event ?? 'unknown');
 
     return {
       // A-012 - the header's id, else the body's hash; never `event:created_at`.
       providerEventId: webhookEventId(rawBody, eventId),
-      eventType: String(payload.event ?? 'unknown'),
-      entity: first ?? null,
+      eventType,
+      // A-013 - the entity of the event's family: a refund.* event is about its refund.
+      entity: webhookEntity(eventType, payload),
       payload: redactProviderPayload(payload) as Record<string, unknown>,
     };
   }

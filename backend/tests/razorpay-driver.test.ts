@@ -51,7 +51,7 @@ async function failureOf(promise: Promise<unknown>): Promise<ProviderCallError> 
 describe("a refund is sent once, with Razorpay's idempotency key (A-011)", () => {
   it('reports UNKNOWN, and sends nothing again, when Razorpay committed it and the answer was lost', async () => {
     const paid = await capturedPayment();
-    const key = refundIdempotencyKey('cm4refund0000000000000001');
+    const key = refundIdempotencyKey('cm4refund0000000000000001', 1);
     const before = fake.calls('POST', /\/refund$/).length;
 
     fake.inject({ method: 'POST', path: /\/refund$/ }, { kind: 'lost-after-commit' });
@@ -76,7 +76,7 @@ describe("a refund is sent once, with Razorpay's idempotency key (A-011)", () =>
 
   it('answers the original refund when the same key is sent again, and refuses a changed body', async () => {
     const paid = await capturedPayment();
-    const key = refundIdempotencyKey('cm4refund0000000000000002');
+    const key = refundIdempotencyKey('cm4refund0000000000000002', 1);
     const first = await driver.createRefund(paid.providerPaymentId, {
       amountPaise: 10_000,
       idempotencyKey: key,
@@ -100,7 +100,7 @@ describe("a refund is sent once, with Razorpay's idempotency key (A-011)", () =>
     const failure = await failureOf(
       driver.createRefund(paid.providerPaymentId, {
         amountPaise: 10_000,
-        idempotencyKey: refundIdempotencyKey('cm4refund0000000000000003'),
+        idempotencyKey: refundIdempotencyKey('cm4refund0000000000000003', 1),
       }),
     );
     expect(failure.outcome).toBe('UNKNOWN');
@@ -108,9 +108,11 @@ describe("a refund is sent once, with Razorpay's idempotency key (A-011)", () =>
   });
 
   it('builds a key Razorpay accepts from any refund id, and never sends an invalid one', async () => {
-    expect(refundIdempotencyKey('cm4a1b2c3d4e5f6g7h8i9j0k1')).toMatch(REFUND_IDEMPOTENCY_KEY);
-    expect(refundIdempotencyKey('CW/2026-27/000123/R01')).toBe('cw-refund-CW_2026-27_000123_R01');
-    expect(refundIdempotencyKey('x')).toMatch(REFUND_IDEMPOTENCY_KEY);
+    expect(refundIdempotencyKey('cm4a1b2c3d4e5f6g7h8i9j0k1', 1)).toMatch(REFUND_IDEMPOTENCY_KEY);
+    expect(refundIdempotencyKey('CW/2026-27/000123/R01', 1)).toBe(
+      'cw-refund-CW_2026-27_000123_R01-1',
+    );
+    expect(refundIdempotencyKey('x', 1)).toMatch(REFUND_IDEMPOTENCY_KEY);
 
     const paid = await capturedPayment();
     await expect(
@@ -158,7 +160,7 @@ describe('every other write is sent once too (A-011)', () => {
     const failure = await failureOf(
       driver.createRefund(paid.providerPaymentId, {
         amountPaise: 50_000,
-        idempotencyKey: refundIdempotencyKey('cm4refund0000000000000004'),
+        idempotencyKey: refundIdempotencyKey('cm4refund0000000000000004', 1),
       }),
     );
     expect(failure.outcome).toBe('TERMINAL');

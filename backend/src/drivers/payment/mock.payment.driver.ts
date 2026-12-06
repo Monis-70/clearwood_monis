@@ -18,7 +18,7 @@ import type {
   ProviderTransfer,
   ProviderTransferRequest,
 } from './payment.driver';
-import { ProviderCallError, webhookEventId } from './payment.driver';
+import { ProviderCallError, webhookEntity, webhookEventId } from './payment.driver';
 import {
   razorpayShapes,
   type RazorpayOrderStatus,
@@ -591,25 +591,13 @@ export class MockPaymentDriver implements PaymentDriver {
   parseWebhook(rawBody: Buffer, eventId?: string | null): ParsedWebhook {
     const payload = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
     const event = String(payload.event ?? 'unknown');
-    const container = (payload.payload ?? {}) as Record<
-      string,
-      Record<string, { entity?: unknown }>
-    >;
-
-    // Razorpay nests as payload.<thing>.entity; take the first one that is actually present.
-    const entity =
-      (container.payment?.entity as Record<string, unknown> | undefined) ??
-      (container.refund?.entity as Record<string, unknown> | undefined) ??
-      (container.transfer?.entity as Record<string, unknown> | undefined) ??
-      (container.settlement?.entity as Record<string, unknown> | undefined) ??
-      (container.order?.entity as Record<string, unknown> | undefined) ??
-      null;
 
     return {
       // A-012 - as Razorpay: the header's id, else the body's hash.
       providerEventId: webhookEventId(rawBody, eventId),
       eventType: event,
-      entity,
+      // A-013 - the entity of the event's family, exactly as the live driver chooses it.
+      entity: webhookEntity(event, payload),
       payload,
     };
   }

@@ -235,7 +235,15 @@ export const paymentAdminService = {
           : 'The provider never confirmed this refund. Verify it before doing anything else.';
       }
       if (refund.status === 'PROCESSING') {
-        return 'Execution has been locked longer than the timeout — the worker probably died.';
+        return refund.executionLockedAt
+          ? 'Execution has been locked longer than the timeout — the worker probably died.'
+          : 'Razorpay has held this refund as pending for longer than usual. It is booked only once Razorpay processes it; reconciliation keeps checking.';
+      }
+      if (refund.status === 'PROCESSED') {
+        return (
+          refund.errorDescription ??
+          'Razorpay processed this refund but it is not booked on the order yet. Check this order’s refunds.'
+        );
       }
       if (refund.status === 'REQUESTED' || refund.status === 'APPROVED') {
         return 'The order is closed but still holds this money. Approve and execute the refund.';

@@ -9,6 +9,7 @@ import {
   classifyProviderError,
   redactedJson,
   refundIdempotencyKey,
+  type ProviderRefund,
 } from '../../../drivers/payment';
 import { orderRepository, type OrderWithDetail } from '../../../repositories/order.repository';
 import {
@@ -20,6 +21,7 @@ import {
 import { AppError } from '../../../utils/AppError';
 import { inventoryService } from '../../catalog-admin/inventory.service';
 import { orderStateMachine } from '../../orders/orderStateMachine';
+import { refundStatusFromProvider } from '../paymentStates';
 
 import {
   calculateRefund,
@@ -518,9 +520,13 @@ export const refundService = {
           speed: options.speed ?? 'NORMAL',
           notes: { refundNumber: refund.refundNumber, orderNumber: order.orderNumber },
           clientReference,
-          // A-011 - Razorpay's own refund idempotency, one key per Refund row: an earlier
-          // attempt that did land is answered back, never paid twice.
-          idempotencyKey: refundIdempotencyKey(refund.id),
+          /*
+           * A-011 - Razorpay's own refund idempotency. One key per attempt that may create a
+           * refund: a new attempt is only ever claimed once the previous one is known to have
+           * created nothing (or a refund Razorpay failed), and resending a failed refund's key
+           * would only replay that failure.
+           */
+          idempotencyKey: refundIdempotencyKey(refund.id, refund.executionAttempt + 1),
           // Exactly one side reverses. See H5 above.
           reverseAllTransfers: providerReverses && wantsReversal,
         });
@@ -533,33 +539,37 @@ export const refundService = {
       }
     }
 
-    // --- past the commit point: the money has moved ---
+    // --- past the commit point: Razorpay holds the refund ---
 
+    /*
+     * A-013 - recorded with its provider id, and booked only once Razorpay says `processed`. A
+     * `pending` refund stays PROCESSING with its capacity reserved and its lock released; the
+     * refund.processed webhook or verification finishes it through the same `settleProcessed`.
+     */
     await refundRepository.update(refundId, {
       providerRefundId: provider.providerRefundId,
-      status: provider.status === 'processed' ? 'PROCESSED' : 'PROCESSING',
       speed: provider.speed,
-      processedAt: provider.status === 'processed' ? new Date() : null,
       executionLockedAt: null,
       rawResponseJson: redactedJson(provider.raw),
     });
 
-    // H5 - exactly one of these runs.
-    if (providerReverses) {
-      await this.recordProviderReversals(refundId, provider.reversals);
-    } else if (plan) {
-      await this.executeReversals(refundId, plan);
+    const outcome = refundStatusFromProvider(provider.status);
+    if (outcome === 'PROCESSED') {
+      await this.settleProcessed(refundId, {
+        actor,
+        // H5 - exactly one side reverses.
+        providerReversals: providerReverses ? provider.reversals : null,
+      });
+    } else if (outcome === 'FAILED') {
+      await this.settleFailed(refundId, 'Razorpay answered that this refund failed.');
     }
-
-    await this.applyToOrder(order, refundId);
-
-    if (refund.restockRequested) await this.restock(refundId, actor);
 
     logger.info(
       {
         refundNumber: refund.refundNumber,
         amountPaise: refund.amountPaise,
         providerRefundId: provider.providerRefundId,
+        providerStatus: provider.status,
         reversalStrategy: providerReverses ? 'PROVIDER' : 'EXPLICIT',
         adopted: adopted !== null,
       },
@@ -567,6 +577,181 @@ export const refundService = {
     );
 
     return refundRepository.findById(refundId);
+  },
+
+  /**
+   * A-013 - Razorpay says the refund is processed: the one way a refund is booked. Moves it to
+   * PROCESSED (predicated), then - each step idempotent - reverses the planned transfer shares,
+   * books it on the order (H2/H7: the reservation becomes refunded money), and restocks if asked.
+   * Called by execute, the refund webhooks and verification alike.
+   */
+  async settleProcessed(
+    refundId: string,
+    context: {
+      actor?: Actor;
+      providerReversals?: ProviderRefund['reversals'] | null;
+    } = {},
+  ): Promise<void> {
+    const before = await refundRepository.findById(refundId);
+    if (!before) return;
+
+    const moved = await refundRepository.advance(refundId, 'PROCESSED', {
+      processedAt: new Date(),
+      executionLockedAt: null,
+      failedAt: null,
+      errorDescription: null,
+    });
+    // Only the caller that moved it books it: a webhook racing `execute` must not reverse a
+    // partner's share, or book the money, a second time.
+    if (!moved) return;
+
+    // Booked FAILED earlier, so its capacity went back; Razorpay processed it after all.
+    if (!before.capacityReserved && !before.capacityConfirmed) {
+      try {
+        await refundReservation.reserveOrder(before.orderId, before.amountPaise);
+        await refundRepository.update(refundId, { capacityReserved: true });
+      } catch (error) {
+        // M4 - recorded as state: PROCESSED and unbooked is listed on the attention queue.
+        await refundRepository.update(refundId, {
+          errorDescription:
+            'Razorpay processed this refund after it was booked as failed, and the order has no room left to record it. Check this order’s refunds before refunding anything else.',
+        });
+        logger.error(
+          { err: error, refundNumber: before.refundNumber },
+          'a refund processed after it was booked failed does not fit the order',
+        );
+        return;
+      }
+    }
+
+    if (context.providerReversals) {
+      await this.recordProviderReversals(refundId, context.providerReversals);
+    } else {
+      await this.executePlannedReversals(refundId);
+    }
+
+    const order = await orderRepository.findById(before.orderId);
+    if (order) await this.applyToOrder(order, refundId);
+
+    if (before.restockRequested)
+      await this.restock(refundId, context.actor ?? { actorType: 'SYSTEM' });
+  },
+
+  /**
+   * A-013 - Razorpay says the refund failed: the customer has not been paid. Moves it to FAILED
+   * (predicated). Capacity still reserved goes back with its planned reversals; a refund already
+   * booked is un-booked by predicated decrements of the order and its lines. Either way the FAILED
+   * refund is on the attention queue with `reason`, for staff to pay the customer another way.
+   */
+  async settleFailed(refundId: string, reason: string): Promise<void> {
+    const before = await refundRepository.findById(refundId);
+    if (!before) return;
+
+    const moved = await refundRepository.advance(refundId, 'FAILED', {
+      failedAt: new Date(),
+      executionLockedAt: null,
+      errorDescription: reason.slice(0, 500),
+    });
+    if (!moved) return;
+
+    const planned = await prisma.transferReversal.findMany({
+      where: { refundId, status: 'PENDING' },
+    });
+    const plannedReservations = planned
+      .filter((row) => row.amountPaise > 0)
+      .map((row) => ({ transferId: row.paymentTransferId, amountPaise: row.amountPaise }));
+
+    if (before.capacityConfirmed) {
+      await this.unbook(before);
+      await prisma.$transaction(async (tx) => {
+        for (const reservation of plannedReservations) {
+          await refundReservation.releaseTransfer(
+            reservation.transferId,
+            reservation.amountPaise,
+            tx,
+          );
+        }
+      });
+      await refundRepository.update(refundId, {
+        capacityConfirmed: false,
+        capacityReserved: false,
+        errorDescription:
+          `${reason} It had been booked as refunded; the order's refunded amount was put back. Refund the customer another way, or retry this refund.`.slice(
+            0,
+            500,
+          ),
+      });
+    } else if (before.capacityReserved) {
+      await refundReservation.releaseAll(before.orderId, before.amountPaise, plannedReservations);
+      await refundRepository.update(refundId, { capacityReserved: false });
+    }
+
+    await prisma.transferReversal.updateMany({
+      where: { refundId, status: 'PENDING' },
+      data: { status: 'CANCELLED', errorDescription: 'The refund failed at Razorpay' },
+    });
+
+    logger.error(
+      { refundNumber: before.refundNumber, wasBooked: before.capacityConfirmed },
+      'refund failed at Razorpay',
+    );
+  },
+
+  /**
+   * A-013 - takes a booked refund off the order and its lines again, each by a predicated
+   * decrement, so it can never go below zero or touch another refund's share.
+   */
+  async unbook(refund: NonNullable<Awaited<ReturnType<typeof refundRepository.findById>>>) {
+    await prisma.$transaction(async (tx) => {
+      await tx.order.updateMany({
+        where: { id: refund.orderId, refundedPaise: { gte: refund.amountPaise } },
+        data: { refundedPaise: { decrement: refund.amountPaise }, version: { increment: 1 } },
+      });
+
+      for (const item of refund.items) {
+        await tx.orderItem.updateMany({
+          where: {
+            id: item.orderItemId,
+            refundedQty: { gte: item.qty },
+            refundedAmountPaise: { gte: item.amountPaise },
+          },
+          data: {
+            refundedQty: { decrement: item.qty },
+            refundedAmountPaise: { decrement: item.amountPaise },
+          },
+        });
+      }
+    });
+
+    const order = await orderRepository.findById(refund.orderId);
+    if (!order || order.paidPaise <= 0) return;
+
+    // The payment's state follows what is left booked; the order's status is left as it is.
+    await orderRepository.update(order.id, {
+      paymentStatus:
+        order.refundedPaise <= 0
+          ? 'CAPTURED'
+          : order.refundedPaise >= order.paidPaise
+            ? 'REFUNDED'
+            : 'PARTIALLY_REFUNDED',
+    });
+  },
+
+  /** The reversals planned (and reserved) before the provider call, executed now. */
+  async executePlannedReversals(refundId: string): Promise<void> {
+    const planned = await prisma.transferReversal.findMany({
+      where: { refundId, status: 'PENDING' },
+      include: { transfer: { select: { providerTransferId: true } } },
+    });
+    if (planned.length === 0) return;
+
+    await this.executeReversals(refundId, {
+      reversals: planned.map((row) => ({
+        transferId: row.paymentTransferId,
+        providerTransferId: row.transfer.providerTransferId,
+        amountPaise: row.amountPaise,
+      })),
+    });
   },
 
   /**
@@ -617,7 +802,10 @@ export const refundService = {
 
     try {
       const existing = await paymentDriver.fetchRefundsForPayment(providerPaymentId);
-      const match = existing.find((refund) => refund.clientReference === clientReference);
+      // A-013 - a refund Razorpay failed is not one to adopt: the customer was not paid by it.
+      const match = existing.find(
+        (refund) => refund.clientReference === clientReference && refund.status !== 'failed',
+      );
 
       if (match) {
         logger.warn(
@@ -776,7 +964,12 @@ export const refundService = {
    * reversal is recorded independently and a failure is left for the reconciliation sweep.
    * An unreversed transfer is a debt we can chase; an un-refunded customer is a complaint.
    */
-  async executeReversals(refundId: string, plan: ReversalPlan): Promise<void> {
+  async executeReversals(
+    refundId: string,
+    plan: {
+      reversals: { transferId: string; providerTransferId: string | null; amountPaise: number }[];
+    },
+  ): Promise<void> {
     for (const reversal of plan.reversals) {
       if (!reversal.providerTransferId) continue;
 
@@ -1047,37 +1240,5 @@ export const refundService = {
     }
 
     await refundRepository.update(refundId, { restockedAt: new Date() });
-  },
-
-  /**
-   * Applies a provider refund webhook.
-   *
-   * The webhook is the authority on whether a refund actually settled: `createRefund` can return
-   * `pending`, and only the provider knows when that becomes `processed`.
-   */
-  async applyProviderStatus(
-    providerRefundId: string,
-    status: string,
-    raw: Record<string, unknown>,
-  ): Promise<void> {
-    const refund = await refundRepository.findByProviderRefundId(providerRefundId);
-    if (!refund) return;
-
-    const mapped =
-      status === 'processed' ? 'PROCESSED' : status === 'failed' ? 'FAILED' : 'PROCESSING';
-
-    if (refund.status === mapped) return;
-
-    await refundRepository.update(refund.id, {
-      status: mapped,
-      ...(mapped === 'PROCESSED' ? { processedAt: new Date() } : {}),
-      ...(mapped === 'FAILED' ? { failedAt: new Date() } : {}),
-      rawResponseJson: redactedJson(raw),
-    });
-
-    logger.info(
-      { refundNumber: refund.refundNumber, status: mapped },
-      'refund status from webhook',
-    );
   },
 };

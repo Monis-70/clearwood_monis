@@ -1,8 +1,10 @@
 import type { Prisma } from '@prisma/client';
 
+import type { RefundStatus } from '@shared/enums';
 import type { SplitRuleListQuery, WebhookListQuery } from '@shared/schemas/order';
 
 import { prisma } from '../config/prisma';
+import { REFUND_PREDECESSORS } from '../modules/payments/paymentStates';
 
 import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
@@ -356,6 +358,13 @@ export const refundRepository = {
         OR: [
           { status: 'PENDING_VERIFICATION' },
           { status: 'PROCESSING', executionLockedAt: { lt: olderThan } },
+          // A-013 - Razorpay answered `pending`: no lock is held, and only Razorpay can finish it.
+          {
+            status: 'PROCESSING',
+            executionLockedAt: null,
+            providerRefundId: { not: null },
+            updatedAt: { lt: olderThan },
+          },
         ],
       },
       orderBy: { updatedAt: 'asc' },
@@ -369,6 +378,15 @@ export const refundRepository = {
         OR: [
           { status: 'PENDING_VERIFICATION' },
           { status: 'PROCESSING', executionLockedAt: { lt: olderThan } },
+          // A-013 - Razorpay has held this refund `pending` for longer than a lock lasts.
+          {
+            status: 'PROCESSING',
+            executionLockedAt: null,
+            providerRefundId: { not: null },
+            updatedAt: { lt: olderThan },
+          },
+          // A-013 - Razorpay processed it, and the order could not take it.
+          { status: 'PROCESSED', capacityConfirmed: false, updatedAt: { lt: olderThan } },
           { status: 'FAILED' },
           // A-016 - money a closed order still holds, waiting for somebody to send it back.
           {
@@ -385,6 +403,36 @@ export const refundRepository = {
 
   findByProviderRefundId(providerRefundId: string) {
     return prisma.refund.findUnique({ where: { providerRefundId } });
+  },
+
+  /** Our reference rides in the provider refund's notes; a lost answer is matched back by it. */
+  findByClientReference(clientReference: string) {
+    return prisma.refund.findUnique({ where: { clientReference } });
+  },
+
+  /** A refund learns its provider id once; a second id for one refund changes nothing. */
+  async adoptProviderId(id: string, providerRefundId: string): Promise<boolean> {
+    const { count } = await prisma.refund.updateMany({
+      where: { id, providerRefundId: null },
+      data: { providerRefundId, version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
+  /**
+   * M2 - moves a refund to `to` only from a status `REFUND_PREDECESSORS` allows, in one predicated
+   * write. False means it was not in such a status (a late or repeated event): nothing changed.
+   */
+  async advance(
+    id: string,
+    to: RefundStatus,
+    data: Prisma.RefundUpdateManyMutationInput = {},
+  ): Promise<boolean> {
+    const { count } = await prisma.refund.updateMany({
+      where: { id, status: { in: [...REFUND_PREDECESSORS[to]] } },
+      data: { ...data, status: to, version: { increment: 1 } },
+    });
+    return count === 1;
   },
 
   forOrder(orderId: string) {

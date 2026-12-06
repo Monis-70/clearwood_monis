@@ -2,7 +2,6 @@ import type { ReconciliationReportDto } from '@shared/types/order';
 
 import { logger } from '../../config/logger';
 import { env } from '../../config/env';
-import { prisma } from '../../config/prisma';
 import { payment as paymentDriver } from '../../container';
 import { orderRepository, stockReservationRepository } from '../../repositories/order.repository';
 import {
@@ -12,6 +11,7 @@ import {
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
 import { inventoryService } from '../catalog-admin/inventory.service';
+import { refundStatusFromProvider } from '../payments/paymentStates';
 
 import { checkoutService } from './checkout.service';
 import { COMMITTED_STATUSES, isTerminal } from './orderStateMachine';
@@ -148,6 +148,7 @@ export const reconciliationService = {
   async verifyPendingRefunds(): Promise<{ checked: number; resolved: number }> {
     const cutoff = new Date(Date.now() - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
     const candidates = await refundRepository.reclaimStaleLocks(cutoff);
+    const { refundService } = await import('../payments/refund/refund.service');
 
     let resolved = 0;
 
@@ -156,80 +157,54 @@ export const reconciliationService = {
       if (!payment?.providerPaymentId) continue;
 
       try {
-        const providerRefunds = await paymentDriver.fetchRefundsForPayment(
-          payment.providerPaymentId,
-        );
-
         const reference = refund.clientReference ?? refund.refundNumber;
-        const match =
-          providerRefunds.find((entry) => entry.clientReference === reference) ??
-          (refund.providerRefundId
-            ? providerRefunds.find((entry) => entry.providerRefundId === refund.providerRefundId)
-            : undefined);
+        // The id when Razorpay gave us one; otherwise our reference, which rides in its notes.
+        const match = refund.providerRefundId
+          ? await paymentDriver.fetchRefund(refund.providerRefundId)
+          : ((await paymentDriver.fetchRefundsForPayment(payment.providerPaymentId)).find(
+              (entry) => entry.clientReference === reference,
+            ) ?? null);
 
-        if (match) {
-          // It did happen. Adopt it and let the normal post-refund bookkeeping run.
-          await refundRepository.update(refund.id, {
-            providerRefundId: match.providerRefundId,
-            status: match.status === 'processed' ? 'PROCESSED' : 'PROCESSING',
-            processedAt: match.status === 'processed' ? new Date() : null,
-            executionLockedAt: null,
-            errorDescription: null,
-          });
-
-          const order = await orderRepository.findById(refund.orderId);
-          if (order && match.status === 'processed') {
-            const { refundService } = await import('../payments/refund/refund.service');
-            await refundService.applyToOrder(order, refund.id).catch((error: unknown) => {
-              logger.error(
-                { refundId: refund.id, err: error },
-                'could not apply a verified refund to its order',
-              );
-            });
-          }
-
-          logger.info(
-            { refundNumber: refund.refundNumber, providerRefundId: match.providerRefundId },
-            'reconciliation verified a pending refund as PROCESSED',
-          );
-        } else {
+        if (!match) {
           /**
            * H7 - the provider has no such refund, so nothing moved and the held capacity goes
-           * back. This is the ONLY place a held reservation may be released, because it is the
-           * only place that has asked the provider what actually happened.
+           * back. This is the ONLY place a held reservation may be released without the
+           * provider's answer, because it is the only place that has asked the provider.
            */
-          const reversals = await prisma.transferReversal.findMany({
-            where: { refundId: refund.id, status: { in: ['PENDING', 'PENDING_VERIFICATION'] } },
-          });
-
-          if (refund.capacityReserved) {
-            const { refundReservation } = await import('../payments/refund/refundReservation');
-
-            await refundReservation.releaseAll(
-              refund.orderId,
-              refund.amountPaise,
-              reversals.map((row) => ({
-                transferId: row.paymentTransferId,
-                amountPaise: row.amountPaise,
-              })),
-            );
-          }
-
-          await refundRepository.update(refund.id, {
-            status: 'FAILED',
-            failedAt: new Date(),
-            executionLockedAt: null,
-            capacityReserved: false,
-            errorDescription: 'Verified with the provider: no refund was created',
-          });
-
+          await refundService.settleFailed(
+            refund.id,
+            'Verified with the provider: no refund was created',
+          );
           logger.info(
             { refundNumber: refund.refundNumber },
             'reconciliation verified a pending refund as never created — capacity released',
           );
+          resolved += 1;
+          continue;
         }
 
-        resolved += 1;
+        if (!refund.providerRefundId) {
+          await refundRepository.adoptProviderId(refund.id, match.providerRefundId);
+        }
+
+        // A-013 - booked only when processed; a failed one is never adopted as paid.
+        const outcome = refundStatusFromProvider(match.status);
+        if (outcome === 'PROCESSED') {
+          await refundService.settleProcessed(refund.id);
+          resolved += 1;
+        } else if (outcome === 'FAILED') {
+          await refundService.settleFailed(refund.id, 'Verified with Razorpay: the refund failed.');
+          resolved += 1;
+        } else if (refund.status === 'PENDING_VERIFICATION') {
+          // Razorpay holds it and is still processing it: known to exist, it waits like any
+          // refund Razorpay answered `pending`, its capacity still held.
+          await refundRepository.advance(refund.id, 'PROCESSING', { executionLockedAt: null });
+        }
+
+        logger.info(
+          { refundNumber: refund.refundNumber, providerRefundId: match.providerRefundId, outcome },
+          'reconciliation verified a refund with the provider',
+        );
       } catch (error) {
         // Still cannot reach the provider: leave it exactly as it is. Guessing is the one thing
         // that must not happen here.

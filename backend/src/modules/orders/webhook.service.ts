@@ -13,7 +13,9 @@ import {
   settlementRepository,
   webhookEventRepository,
 } from '../../repositories/payment.repository';
-import { redactedJson } from '../../drivers/payment';
+import { redactedJson, webhookEntity } from '../../drivers/payment';
+import { refundStatusFromProvider } from '../payments/paymentStates';
+import { refundService } from '../payments/refund/refund.service';
 import { AppError } from '../../utils/AppError';
 
 import { checkoutService } from './checkout.service';
@@ -60,10 +62,6 @@ const HANDLED_EVENTS = new Set([
   'transfer.failed',
   'settlement.processed',
 ]);
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return (value ?? {}) as Record<string, unknown>;
-}
 
 export const webhookService = {
   /**
@@ -145,11 +143,8 @@ export const webhookService = {
     if (!event) throw AppError.notFound('No such webhook event', { eventId });
 
     const payload = JSON.parse(event.payloadJson) as Record<string, unknown>;
-    const container = asRecord(payload.payload);
-    const entity =
-      ['payment', 'refund', 'transfer', 'settlement', 'order']
-        .map((key) => asRecord(asRecord(container[key]).entity))
-        .find((candidate) => Object.keys(candidate).length > 0) ?? null;
+    // A-013 - the same entity the live delivery chose: by the event's family.
+    const entity = webhookEntity(event.eventType, payload);
 
     // Replay clears the terminal status so `claim` can take the lock again.
     await webhookEventRepository.update(eventId, { status: 'RECEIVED', processingLockedAt: null });
@@ -350,17 +345,15 @@ export const webhookService = {
   },
 
   async onRefund(eventType: string, entity: Record<string, unknown>) {
-    const providerRefundId = String(entity.id ?? '');
+    const providerRefundId = typeof entity.id === 'string' ? entity.id : '';
+    const notes = (entity.notes ?? {}) as Record<string, unknown>;
+    const clientReference =
+      typeof notes.clientReference === 'string' ? notes.clientReference : null;
 
-    // Refund EXECUTION is 9B; 9A records what the provider says so nothing is lost in the meantime.
-    const status =
-      eventType === 'refund.processed'
-        ? 'PROCESSED'
-        : eventType === 'refund.failed'
-          ? 'FAILED'
-          : 'PROCESSING';
-
-    const row = await refundRepository.findByProviderRefundId(providerRefundId);
+    // A refund whose POST answer was lost is found by the reference it carries in its notes.
+    const row =
+      (providerRefundId ? await refundRepository.findByProviderRefundId(providerRefundId) : null) ??
+      (clientReference ? await refundRepository.findByClientReference(clientReference) : null);
 
     if (!row) {
       return {
@@ -371,13 +364,30 @@ export const webhookService = {
       };
     }
 
-    await refundRepository.update(row.id, {
-      status,
-      ...(status === 'PROCESSED' ? { processedAt: new Date() } : {}),
-      ...(status === 'FAILED' ? { failedAt: new Date() } : {}),
-    });
+    if (!row.providerRefundId && providerRefundId) {
+      await refundRepository.adoptProviderId(row.id, providerRefundId);
+    }
 
-    return { handled: true, entityType: 'Refund', entityId: row.id };
+    // A-013 - forward only: the event names the final state, else the refund entity does
+    // (Razorpay's own refund.created can already say `processed`); `pending` changes nothing.
+    const outcome =
+      eventType === 'refund.processed'
+        ? 'PROCESSED'
+        : eventType === 'refund.failed'
+          ? 'FAILED'
+          : refundStatusFromProvider(entity.status);
+
+    if (outcome === 'PROCESSED') await refundService.settleProcessed(row.id);
+    if (outcome === 'FAILED') {
+      await refundService.settleFailed(row.id, 'Razorpay reports that this refund failed.');
+    }
+
+    return {
+      handled: true,
+      entityType: 'Refund',
+      entityId: row.id,
+      ...(outcome ? {} : { message: 'still pending at Razorpay — no change' }),
+    };
   },
 
   async onTransfer(eventType: string, entity: Record<string, unknown>) {
