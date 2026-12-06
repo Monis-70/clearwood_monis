@@ -51,6 +51,27 @@ function newReferralCode(): string {
   return `CW${randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
+/** A-019: as the admin realm - a wrong current password counts toward the sign-in lock. */
+async function countWrongCurrentPassword(req: Request, customer: Customer): Promise<void> {
+  const counted = await customerRepository.countFailedAttempt(customer.id);
+  const lockedOut = counted.failedLoginCount >= env.LOGIN_MAX_ATTEMPTS;
+  if (lockedOut) {
+    await customerRepository.lockUntil(
+      customer.id,
+      new Date(Date.now() + env.LOGIN_LOCK_MINUTES * 60_000),
+    );
+  }
+  const context = contextFromRequest(req);
+  await loginAttemptRepository.record({
+    realm: REALM,
+    identifier: (customer.email ?? customer.phone ?? customer.id).toLowerCase(),
+    success: false,
+    reason: lockedOut ? 'CHANGE_PASSWORD_LOCKED_OUT' : 'CHANGE_PASSWORD_BAD_CURRENT',
+    ip: context.ip,
+    userAgent: context.userAgent,
+  });
+}
+
 /** Refresh token -> httpOnly cookie only. It is never part of a response body. */
 async function establishSession(
   res: Response,
@@ -596,6 +617,7 @@ export const customerAuthService = {
 
     if (customer.passwordHash) {
       if (!(await passwordService.verify(customer.passwordHash, input.currentPassword))) {
+        await countWrongCurrentPassword(req, customer);
         throw new AppError(401, 'INVALID_CREDENTIALS', 'Your current password is incorrect');
       }
     }
@@ -607,6 +629,9 @@ export const customerAuthService = {
 
     await customerRepository.update(customer.id, {
       passwordHash: await passwordService.hash(input.newPassword),
+      // A password that was proven (or set for the first time) clears the failures, as a sign-in does.
+      failedLoginCount: 0,
+      lockedUntil: null,
     });
     await tokenService.revokeAllForPrincipal(
       PRINCIPAL,

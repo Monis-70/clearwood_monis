@@ -318,6 +318,30 @@ Content-Type: application/json
 
 { "destination": "919820000777", "code": "000000", "purpose": "LOGIN" }
 
+### 28b. A-019 — every credential body is strict: an unknown key (a decoy that used to pick the
+### limiter bucket) answers 422 VALIDATION_ERROR before any credential limiter counts it.
+POST {{api}}/auth/otp/verify
+Content-Type: application/json
+
+{ "destination": "919820000777", "code": "000000", "email": "decoy@example.com" }
+
+### 28c. A-019 — limiters key on the canonical identifier: "+91 98200 00777" is the same bucket as
+### "919820000777". Sign-in and OTP verification also count per identifier from ANY client, so the
+### 11th try in a window answers 429 RATE_LIMITED (AUTH_RATE_LIMIT_MAX=10) wherever it comes from.
+POST {{api}}/auth/otp/verify
+Content-Type: application/json
+
+{ "destination": "+91 98200 00777", "code": "000000", "purpose": "LOGIN" }
+
+### 28d. A-019 — change-password is limited per account, and a wrong current password counts toward
+### the sign-in lock: after the fifth (LOGIN_MAX_ATTEMPTS) the account is locked for
+### LOGIN_LOCK_MINUTES and every request answers 401 ACCOUNT_LOCKED. Uses the demo customer (24).
+POST {{api}}/auth/change-password
+Authorization: Bearer {{customerLogin.response.body.$.data.tokens.accessToken}}
+Content-Type: application/json
+
+{ "currentPassword": "Not-The-Password-1", "newPassword": "Sheesham-Mortise-2027" }
+
 ### 29. Sign out
 POST {{api}}/auth/logout
 Authorization: Bearer {{customerToken}}

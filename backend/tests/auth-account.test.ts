@@ -20,8 +20,8 @@ import { cartMergeService } from '../src/modules/cart/cartMerge.service';
  *  - A-063: the confirmation token is not bound to the address and forces `status: ACTIVE`;
  *  - A-149: refusing a reset or confirmation token answers 400 rather than R2's 422, and
  *    ACCOUNT_DISABLED has two statuses, so those refusals pin the code and a 4xx only;
- *  - A-062 (an OTP-only account sets a first password with no proof), A-019 (no throttle on
- *    change-password) and A-020 (lockout) are not exercised.
+ *  - A-062 (an OTP-only account sets a first password with no proof) and A-020 (lockout) are not
+ *    exercised; A-019's change-password limit is proven in `rate-limit-credentials.test.ts`.
  */
 
 const app = createApp();

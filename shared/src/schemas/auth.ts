@@ -78,35 +78,47 @@ export const roleCodeSchema = z
 
 /* ----------------------------------------------------------- admin realm */
 
-export const adminLoginSchema = z.object({
-  email: emailSchema,
-  password: z.string().min(1).max(PASSWORD_MAX_LENGTH),
-  deviceLabel: z.string().trim().max(80).optional(),
-});
+/**
+ * A-019 - every credential schema is `.strict()`: an unknown key is refused (422) rather than
+ * stripped, so a decoy field can never steer anything keyed on the body.
+ */
+export const adminLoginSchema = z
+  .object({
+    email: emailSchema,
+    password: z.string().min(1).max(PASSWORD_MAX_LENGTH),
+    deviceLabel: z.string().trim().max(80).optional(),
+  })
+  .strict();
 export type AdminLoginInput = z.infer<typeof adminLoginSchema>;
 
-export const changePasswordSchema = z.object({
-  currentPassword: z.string().min(1).max(PASSWORD_MAX_LENGTH),
-  newPassword: passwordSchema,
-});
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1).max(PASSWORD_MAX_LENGTH),
+    newPassword: passwordSchema,
+  })
+  .strict();
 export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
 
-export const forgotPasswordSchema = z.object({ email: emailSchema });
+export const forgotPasswordSchema = z.object({ email: emailSchema }).strict();
 export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
 
-export const resetPasswordSchema = z.object({
-  token: opaqueTokenSchema,
-  newPassword: passwordSchema,
-});
+export const resetPasswordSchema = z
+  .object({
+    token: opaqueTokenSchema,
+    newPassword: passwordSchema,
+  })
+  .strict();
 export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
 
 /**
  * Browsers must use the httpOnly refresh cookie. The optional body field exists only for REST
  * Client / automated tests and is rejected outright in production.
  */
-export const refreshSchema = z.object({
-  refreshToken: z.string().trim().min(20).max(200).optional(),
-});
+export const refreshSchema = z
+  .object({
+    refreshToken: z.string().trim().min(20).max(200).optional(),
+  })
+  .strict();
 export type RefreshInput = z.infer<typeof refreshSchema>;
 
 /* ------------------------------------------------ admin user + role admin */
@@ -189,6 +201,7 @@ export const customerRegisterSchema = z
     marketingOptIn: z.boolean().default(false),
     acceptsWhatsapp: z.boolean().default(true),
   })
+  .strict()
   .refine((value) => Boolean(value.email ?? value.phone), {
     message: 'an email address or a phone number is required',
     path: ['email'],
@@ -200,11 +213,13 @@ export const customerRegisterSchema = z
 export type CustomerRegisterInput = z.infer<typeof customerRegisterSchema>;
 
 /** Email or phone — the service resolves which. */
-export const customerLoginSchema = z.object({
-  identifier: z.string().trim().min(3).max(200),
-  password: z.string().min(1).max(PASSWORD_MAX_LENGTH),
-  deviceLabel: z.string().trim().max(80).optional(),
-});
+export const customerLoginSchema = z
+  .object({
+    identifier: z.string().trim().min(3).max(200),
+    password: z.string().min(1).max(PASSWORD_MAX_LENGTH),
+    deviceLabel: z.string().trim().max(80).optional(),
+  })
+  .strict();
 export type CustomerLoginInput = z.infer<typeof customerLoginSchema>;
 
 export const otpRequestSchema = z
@@ -214,19 +229,22 @@ export const otpRequestSchema = z
     purpose: otpPurposeSchema.default('LOGIN'),
     channel: otpChannelSchema.optional(),
   })
+  .strict()
   .refine((value) => Boolean(value.email ?? value.phone), {
     message: 'an email address or a phone number is required',
     path: ['phone'],
   });
 export type OtpRequestInput = z.infer<typeof otpRequestSchema>;
 
-export const otpVerifySchema = z.object({
-  destination: z.string().trim().min(3).max(200),
-  code: otpCodeSchema,
-  purpose: otpPurposeSchema.default('LOGIN'),
-  name: displayNameSchema.optional(),
-  deviceLabel: z.string().trim().max(80).optional(),
-});
+export const otpVerifySchema = z
+  .object({
+    destination: z.string().trim().min(3).max(200),
+    code: otpCodeSchema,
+    purpose: otpPurposeSchema.default('LOGIN'),
+    name: displayNameSchema.optional(),
+    deviceLabel: z.string().trim().max(80).optional(),
+  })
+  .strict();
 export type OtpVerifyInput = z.infer<typeof otpVerifySchema>;
 
 export const customerProfileUpdateSchema = z
@@ -244,10 +262,10 @@ export const customerProfileUpdateSchema = z
   .refine((value) => Object.keys(value).length > 0, 'nothing to update');
 export type CustomerProfileUpdateInput = z.infer<typeof customerProfileUpdateSchema>;
 
-export const customerForgotPasswordSchema = z.object({ email: emailSchema });
+export const customerForgotPasswordSchema = z.object({ email: emailSchema }).strict();
 
 export const emailVerifyRequestSchema = z.object({ email: emailSchema.optional() });
-export const emailVerifySchema = z.object({ token: opaqueTokenSchema });
+export const emailVerifySchema = z.object({ token: opaqueTokenSchema }).strict();
 
 export const sessionListQuerySchema = z.object({
   includeExpired: booleanQuerySchema.default(false),

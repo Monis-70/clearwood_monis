@@ -661,9 +661,10 @@ checkoutRouter.post(
 );
 
 // Hard rate-limited on purpose: this is the one endpoint that takes an order number from anybody.
+// A-019: per client alone - rotating the order number or the contact must not buy a fresh bucket.
 checkoutRouter.post(
   '/orders/track',
-  authRateLimit('order-track'),
+  authRateLimit('order-track', { keyBy: 'ip' }),
   validate({ body: orderTrackSchema }),
   asyncHandler(orderController.track),
 );

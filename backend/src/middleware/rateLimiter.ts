@@ -4,7 +4,7 @@ import rateLimit, { type RateLimitRequestHandler } from 'express-rate-limit';
 import { env, isTest } from '../config/env';
 import { AppError } from '../utils/AppError';
 
-import { isTrustedSsrRequest } from './rateLimitKeys';
+import { clientKey, isTrustedSsrRequest } from './rateLimitKeys';
 import { rateLimitStore } from './rateLimitStore';
 
 export interface ApiRateLimiterOptions {
@@ -29,6 +29,8 @@ export function createApiRateLimiter(options: ApiRateLimiterOptions): RateLimitR
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     store: rateLimitStore('api'),
+    // IPv6 clients by their /64, so rotating addresses inside one allocation buys nothing (A-019).
+    keyGenerator: (req: Request) => clientKey(req.ip),
     skip: (req: Request) =>
       (options.skipInTest && isTest) || isTrustedSsrRequest(req, options.internalToken),
     handler: (_req, _res, next) => {

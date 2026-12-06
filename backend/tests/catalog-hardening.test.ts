@@ -8,7 +8,7 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { cache } from '../src/container';
 import { catalogEvents } from '../src/events/catalogEvents';
-import { rateLimitKey } from '../src/middleware/authRateLimit';
+import { IDENTIFY, rateLimitKey } from '../src/middleware/authRateLimit';
 import { passwordService } from '../src/modules/auth/password.service';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
@@ -683,12 +683,12 @@ describe('the category contract', () => {
 
   it('keys the enquiry limiter on the client, so rotating the contact buys nothing', () => {
     const from = (email: string) => ({ ip: '203.0.113.9', body: { email } });
-    expect(rateLimitKey('enquiry', from('a@example.com'), false)).toBe(
-      rateLimitKey('enquiry', from('b@example.com'), false),
+    expect(rateLimitKey('enquiry', from('a@example.com'), { keyBy: 'ip' })).toBe(
+      rateLimitKey('enquiry', from('b@example.com'), { keyBy: 'ip' }),
     );
     // Credential endpoints still key on the identifier being attacked.
-    expect(rateLimitKey('login', from('a@example.com'))).not.toBe(
-      rateLimitKey('login', from('b@example.com')),
+    expect(rateLimitKey('login', from('a@example.com'), { identify: IDENTIFY.email })).not.toBe(
+      rateLimitKey('login', from('b@example.com'), { identify: IDENTIFY.email }),
     );
   });
 

@@ -32,6 +32,7 @@ import {
   requireCapability,
   validate,
 } from '../middleware';
+import { IDENTIFY } from '../middleware/authRateLimit';
 import { csrfProtection } from '../modules/auth/csrf.service';
 
 const guard = [authenticate('CUSTOMER'), csrfProtection('CUSTOMER')];
@@ -221,35 +222,108 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: 'post',
+  path: path('/change-password'),
+  tags: ['Customer auth'],
+  summary: 'Change the signed-in customer’s password',
+  description:
+    'Signs every other device out; this session keeps working. A-019: limited per account, and a ' +
+    'wrong current password (401 INVALID_CREDENTIALS) counts toward the sign-in lock - after ' +
+    '`LOGIN_MAX_ATTEMPTS` of them the account is locked for `LOGIN_LOCK_MINUTES` and every request ' +
+    'answers 401 ACCOUNT_LOCKED; the right password clears the count. Unknown body keys: 422.',
+  request: { body: { content: { 'application/json': { schema: changePasswordSchema } } } },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ changed: z.literal(true) })), 'Changed'),
+    ...unauthorised,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/forgot-password'),
+  tags: ['Customer auth'],
+  summary: 'Email a link to choose a new password',
+  description:
+    'Always 200 `{ sent: true }`, whether or not an account uses the address. A-019: limited per ' +
+    'client and address (trimmed, lower-cased); unknown body keys: 422.',
+  request: {
+    body: { content: { 'application/json': { schema: customerForgotPasswordSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ sent: z.literal(true) })), 'Accepted'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/reset-password'),
+  tags: ['Customer auth'],
+  summary: 'Choose a new password with the emailed token',
+  description:
+    'Clears any sign-in lock and signs every session out. An unknown, used or expired token: 400 ' +
+    'RESET_TOKEN_INVALID. A-019: limited per client and token; unknown body keys: 422.',
+  request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),
+    400: jsonContent(errorBodySchema, 'RESET_TOKEN_INVALID'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/email/verify'),
+  tags: ['Customer auth'],
+  summary: 'Confirm the email address with the emailed token',
+  description:
+    'An unknown, used or expired token: 400 VERIFY_TOKEN_INVALID. A-019: limited per client and ' +
+    'token; unknown body keys: 422.',
+  request: { body: { content: { 'application/json': { schema: emailVerifySchema } } } },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ customer: customerSchema })), 'Confirmed'),
+    400: jsonContent(errorBodySchema, 'VERIFY_TOKEN_INVALID'),
+    ...commonErrorResponses,
+  },
+});
+
 export const customerAuthRouter: Router = Router();
+
+/*
+ * A-019: a credential limiter keys on the canonical identifier the route acts on, so it runs AFTER
+ * validation (strict schemas: a decoy field is a 422, never a fresh bucket). Sign-in and OTP
+ * verification also count per identifier alone, whatever the client.
+ */
 
 customerAuthRouter.post(
   '/auth/register',
-  authRateLimit('customer-register'),
   validate({ body: customerRegisterSchema }),
+  authRateLimit('customer-register', { identify: IDENTIFY.contact }),
   asyncHandler(customerAuthController.register),
 );
 
 customerAuthRouter.post(
   '/auth/login',
-  authRateLimit('customer-login'),
   validate({ body: customerLoginSchema }),
+  authRateLimit('customer-login', { identify: IDENTIFY.identifier, identifierOnly: true }),
   asyncHandler(customerAuthController.login),
 );
 
 customerAuthRouter.post(
   '/auth/otp/request',
   oneTimeCodes,
-  authRateLimit('customer-otp'),
   validate({ body: otpRequestSchema }),
+  authRateLimit('customer-otp', { identify: IDENTIFY.contact }),
   asyncHandler(customerAuthController.requestOtp),
 );
 
 customerAuthRouter.post(
   '/auth/otp/verify',
   oneTimeCodes,
-  authRateLimit('customer-otp-verify'),
   validate({ body: otpVerifySchema }),
+  authRateLimit('customer-otp-verify', { identify: IDENTIFY.destination, identifierOnly: true }),
   asyncHandler(customerAuthController.verifyOtp),
 );
 
@@ -269,22 +343,22 @@ customerAuthRouter.post(
 
 customerAuthRouter.post(
   '/auth/forgot-password',
-  authRateLimit('customer-forgot'),
   validate({ body: customerForgotPasswordSchema }),
+  authRateLimit('customer-forgot', { identify: IDENTIFY.email }),
   asyncHandler(customerAuthController.forgotPassword),
 );
 
 customerAuthRouter.post(
   '/auth/reset-password',
-  authRateLimit('customer-reset'),
   validate({ body: resetPasswordSchema }),
+  authRateLimit('customer-reset', { identify: IDENTIFY.token }),
   asyncHandler(customerAuthController.resetPassword),
 );
 
 customerAuthRouter.post(
   '/auth/email/verify',
-  authRateLimit('customer-verify-email'),
   validate({ body: emailVerifySchema }),
+  authRateLimit('customer-verify-email', { identify: IDENTIFY.token }),
   asyncHandler(customerAuthController.verifyEmail),
 );
 
@@ -304,6 +378,8 @@ customerAuthRouter.patch(
 customerAuthRouter.post(
   '/auth/change-password',
   ...guard,
+  // A-019: a hijacked session must not be able to guess the current password.
+  authRateLimit('customer-change-password', { keyBy: 'principal' }),
   validate({ body: changePasswordSchema }),
   asyncHandler(customerAuthController.changePassword),
 );

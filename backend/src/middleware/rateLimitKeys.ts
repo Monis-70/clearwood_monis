@@ -71,12 +71,29 @@ export function digest(value: string): string {
 }
 
 /**
+ * A credential identifier the way the account stores it (A-019): trimmed; an email lower-cased; a
+ * phone number without spaces, brackets, dashes or a leading `+` (as `phoneSchema` stores it).
+ * Anything else - a reset token, say - is kept exactly, case and all. `null` when absent.
+ */
+export function canonicalIdentifier(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+  if (!value) return null;
+  if (value.includes('@')) return value.toLowerCase();
+
+  const phone = value.replace(/[\s()-]/g, '').replace(/^\+/, '');
+  return /^[0-9]{6,15}$/.test(phone) ? phone : value;
+}
+
+/**
  * BC-5 - the shopper behind a shopping action: the customer when signed in, else the guest cart
  * proven by a valid signed `cw_cart` cookie, else the client IP. Shoppers behind one carrier NAT
  * get a budget each; a forged or expired cookie is no identity at all and counts against the IP.
+ * A signed-in admin (change-password) is keyed on the admin.
  */
 export function principalKey(req: Pick<Request, 'auth' | 'cookies' | 'ip'>): string {
   if (req.auth?.realm === 'CUSTOMER') return `c:${req.auth.principalId}`;
+  if (req.auth?.realm === 'ADMIN') return `a:${req.auth.principalId}`;
 
   const sessionId = parseCartCookie(req.cookies?.[env.CART_COOKIE_NAME] as string | undefined);
   if (sessionId) return `s:${digest(sessionId)}`;

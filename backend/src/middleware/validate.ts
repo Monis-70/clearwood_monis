@@ -12,6 +12,9 @@ export interface ValidationSchemas {
 
 type Location = keyof ValidationSchemas;
 
+/** Read by `tests/rate-limit-credentials.test.ts`: what a handler validates, so order is provable. */
+export const VALIDATES = 'clearwoodValidates';
+
 /**
  * R2 — the factory every route uses. Parsed (and coerced/defaulted) values replace the raw input,
  * so controllers only ever see validated data. Anything invalid becomes a 422 listing every issue.
@@ -19,7 +22,7 @@ type Location = keyof ValidationSchemas;
 export function validate(schemas: ValidationSchemas): RequestHandler {
   const entries = Object.entries(schemas) as [Location, ZodTypeAny][];
 
-  return (req: Request, _res: Response, next: NextFunction): void => {
+  const handler = (req: Request, _res: Response, next: NextFunction): void => {
     const issues: (ZodIssue & { location: Location })[] = [];
 
     for (const [location, schema] of entries) {
@@ -55,4 +58,6 @@ export function validate(schemas: ValidationSchemas): RequestHandler {
 
     next();
   };
+
+  return Object.assign(handler, { [VALIDATES]: entries.map(([location]) => location) });
 }

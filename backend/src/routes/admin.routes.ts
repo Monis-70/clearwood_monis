@@ -39,6 +39,7 @@ import {
   requirePermission,
   validate,
 } from '../middleware';
+import { IDENTIFY } from '../middleware/authRateLimit';
 import { csrfProtection } from '../modules/auth/csrf.service';
 
 const ADMIN_PREFIX = `${API_PREFIX}/admin`;
@@ -205,6 +206,58 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: 'post',
+  path: path('/auth/change-password'),
+  tags: ['Admin auth'],
+  summary: 'Change the signed-in admin’s password',
+  description:
+    'Open while `mustChangePassword` is set, and clears it. Signs every other device out; this ' +
+    'session keeps working. The new password must differ from the current one and can never be ' +
+    'the published placeholder (422). A-019: limited per account, and a wrong current password ' +
+    '(401 INVALID_CREDENTIALS) counts toward the sign-in lock - after `LOGIN_MAX_ATTEMPTS` of them ' +
+    'the account is locked for `LOGIN_LOCK_MINUTES` and every request answers 401 ACCOUNT_LOCKED; ' +
+    'the right password clears the count. Unknown body keys: 422.',
+  request: { body: { content: { 'application/json': { schema: changePasswordSchema } } } },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ changed: z.literal(true) })), 'Changed'),
+    ...unauthorised,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/auth/forgot-password'),
+  tags: ['Admin auth'],
+  summary: 'Email a link to choose a new password',
+  description:
+    'Always 200 `{ sent: true }`, whether or not the address belongs to an admin. A-019: limited ' +
+    'per client and address (trimmed, lower-cased); unknown body keys: 422.',
+  request: { body: { content: { 'application/json': { schema: forgotPasswordSchema } } } },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ sent: z.literal(true) })), 'Accepted'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/auth/reset-password'),
+  tags: ['Admin auth'],
+  summary: 'Choose a new password with an emailed reset or invitation token',
+  description:
+    'Clears any sign-in lock and `mustChangePassword`, activates an invited account and signs ' +
+    'every session out. An unknown, used or expired token: 400 RESET_TOKEN_INVALID. A-019: ' +
+    'limited per client and token; unknown body keys: 422.',
+  request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),
+    400: jsonContent(errorBodySchema, 'RESET_TOKEN_INVALID'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
   method: 'get',
   path: path('/auth/sessions'),
   tags: ['Admin auth'],
@@ -318,10 +371,11 @@ export const adminRouter: Router = Router();
 
 /* ------------------------------------------------------------ public auth */
 
+// A-019: credential limiters key on the validated, canonical identifier (see customerAuth.routes).
 adminRouter.post(
   '/auth/login',
-  authRateLimit('admin-login'),
   validate({ body: adminLoginSchema }),
+  authRateLimit('admin-login', { identify: IDENTIFY.email, identifierOnly: true }),
   asyncHandler(adminAuthController.login),
 );
 
@@ -343,15 +397,15 @@ adminRouter.post(
 
 adminRouter.post(
   '/auth/forgot-password',
-  authRateLimit('admin-forgot'),
   validate({ body: forgotPasswordSchema }),
+  authRateLimit('admin-forgot', { identify: IDENTIFY.email }),
   asyncHandler(adminAuthController.forgotPassword),
 );
 
 adminRouter.post(
   '/auth/reset-password',
-  authRateLimit('admin-reset'),
   validate({ body: resetPasswordSchema }),
+  authRateLimit('admin-reset', { identify: IDENTIFY.token }),
   asyncHandler(adminAuthController.resetPassword),
 );
 
@@ -368,6 +422,8 @@ adminRouter.post(
 adminRouter.post(
   '/auth/change-password',
   ...selfServiceGuard,
+  // A-019: a hijacked session must not be able to guess the current password.
+  authRateLimit('admin-change-password', { keyBy: 'principal' }),
   validate({ body: changePasswordSchema }),
   asyncHandler(adminAuthController.changePassword),
 );

@@ -45,6 +45,15 @@ export const customerRepository = {
     });
   },
 
+  /** A-019: one more failure, leaving any lock alone; the caller locks on the counted total. */
+  countFailedAttempt(id: string): Promise<Customer> {
+    return prisma.customer.update({ where: { id }, data: { failedLoginCount: { increment: 1 } } });
+  },
+
+  lockUntil(id: string, lockedUntil: Date): Promise<Customer> {
+    return prisma.customer.update({ where: { id }, data: { lockedUntil } });
+  },
+
   count(): Promise<number> {
     return prisma.customer.count({ where: notDeleted });
   },

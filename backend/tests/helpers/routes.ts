@@ -9,7 +9,7 @@ import type { Express } from 'express';
  */
 
 interface Layer {
-  route?: { path: string; methods: Record<string, boolean> };
+  route?: { path: string; methods: Record<string, boolean>; stack?: { handle: unknown }[] };
   name?: string;
   regexp?: RegExp;
   handle?: { stack?: Layer[] };
@@ -37,13 +37,27 @@ export function mountedRoutes(app: Express): string[] {
 /** Every registration, duplicates kept: a second registration of one route is dead code. */
 export function routeRegistrations(app: Express): string[] {
   const found: string[] = [];
+  walkRoutes(app, (route) => found.push(route));
+  return found;
+}
 
+/** Each mounted route's own handlers, in the order Express runs them (first registration wins). */
+export function routeChains(app: Express): Map<string, unknown[]> {
+  const chains = new Map<string, unknown[]>();
+  walkRoutes(app, (route, handlers) => {
+    if (!chains.has(route)) chains.set(route, handlers);
+  });
+  return chains;
+}
+
+function walkRoutes(app: Express, visit: (route: string, handlers: unknown[]) => void): void {
   const walk = (stack: Layer[], prefix: string): void => {
     for (const layer of stack) {
       if (layer.route) {
+        const handlers = (layer.route.stack ?? []).map((step) => step.handle);
         for (const method of Object.keys(layer.route.methods)) {
           if (method === '_all') continue;
-          found.push(normalise(`${method.toUpperCase()} ${prefix}${layer.route.path}`));
+          visit(normalise(`${method.toUpperCase()} ${prefix}${layer.route.path}`), handlers);
         }
         continue;
       }
@@ -56,8 +70,6 @@ export function routeRegistrations(app: Express): string[] {
 
   const root = app as unknown as { _router?: { stack: Layer[] }; router?: { stack: Layer[] } };
   walk(root._router?.stack ?? root.router?.stack ?? [], '');
-
-  return found;
 }
 
 export function normalise(route: string): string {

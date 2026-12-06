@@ -96,6 +96,15 @@ export const adminUserRepository = {
     });
   },
 
+  /** A-019: one more failure, leaving any lock alone; the caller locks on the counted total. */
+  countFailedAttempt(id: string): Promise<AdminUser> {
+    return prisma.adminUser.update({ where: { id }, data: { failedLoginCount: { increment: 1 } } });
+  },
+
+  lockUntil(id: string, lockedUntil: Date): Promise<AdminUser> {
+    return prisma.adminUser.update({ where: { id }, data: { lockedUntil } });
+  },
+
   count(): Promise<number> {
     return prisma.adminUser.count({ where: notDeleted });
   },

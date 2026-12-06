@@ -160,7 +160,7 @@ enquiryRouter.post(
   optionalAuth('CUSTOMER'),
   csrfProtection('CUSTOMER'),
   // Per client, not per typed contact: rotating the email must not reset the allowance.
-  authRateLimit('enquiry', { byIdentifier: false }),
+  authRateLimit('enquiry', { keyBy: 'ip' }),
   validate({ body: enquiryCreateSchema }),
   asyncHandler(publicEnquiryController.submit),
 );

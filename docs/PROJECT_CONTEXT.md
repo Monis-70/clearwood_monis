@@ -3203,3 +3203,42 @@ differed from what 02B assumed.
   is enforced token or not; two guest carts behind one IP get a budget each and each is still
   limited; forged cart cookies share the IP's budget; a customer keys on the customer; the
   production guard accepts an unset or real token and refuses a short or placeholder one.
+
+### A-019 - credential limits an attacker cannot reset per request
+
+- **WHY**: the credential limiters keyed on the raw body before validation (`email ?? identifier ??
+phone ?? destination ?? token`, lower-cased only) and the schemas dropped unknown keys, so a decoy
+  field, padding or a new IPv6 address inside one /64 bought a fresh allowance on sign-in, OTP
+  verification (feeding A-002), reset and order tracking; change-password had no limit and no
+  failure count, so a hijacked session could guess the current password freely (AUDIT A-019).
+- **ENDPOINTS**: `POST /auth/{register,login,otp/request,otp/verify,refresh,forgot-password,
+reset-password,email/verify,change-password}`, `POST /admin/auth/{login,refresh,forgot-password,
+reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every route for the
+  IPv6 /64 rule (the global limiter too).
+- **RESPONSE CHANGE**: every credential schema is `.strict()`: an unknown key answers 422
+  `VALIDATION_ERROR` (this is the one tightening, A7 of Phase 2). An identifier-keyed limiter runs
+  after `validate()` and keys on `canonicalIdentifier` of the one field the route acts on
+  (`IDENTIFY.email|contact|identifier|destination|token`): trimmed, an email lower-cased, a phone
+  without spaces, brackets, dashes or `+`; digested, never in clear. Sign-in (both realms) and OTP
+  verification add a bucket per identifier alone (`identifierOnly`), so ten tries per account per
+  window whatever the client. Order tracking and enquiries key on the client only (`keyBy: 'ip'`).
+  IPv6 clients are one client per /64 (`clientKey`). Change-password is limited per signed-in
+  account (`keyBy: 'principal'`) and a wrong current password counts toward the sign-in lock
+  (atomic count, `LOGIN_MAX_ATTEMPTS`, then `LOGIN_LOCK_MINUTES`; a `LoginAttempt` row with reason
+  `CHANGE_PASSWORD_BAD_CURRENT` or `CHANGE_PASSWORD_LOCKED_OUT`); the right password clears the
+  count. A body that fails validation no longer uses up a credential allowance (the global limiter
+  still counts it). Every limiter and every `validate()` carries a marker (`RATE_LIMIT_META`,
+  `VALIDATES`) so a test can read how each mounted route is limited. The seven credential routes
+  that were still OpenAPI debt are documented now (`docs/openapi-debt.json` 171 → 164).
+- **BACKWARD COMPATIBILITY**: both clients send only the schema keys (storefront `forms.ts`, admin
+  sign-in and both password forms send `currentPassword` and `newPassword` only) and already word
+  429 and `ACCOUNT_LOCKED`. The lock rules themselves are A-020's (Phase 5).
+- **TESTS**: `rate-limit-credentials.test.ts` - each of the 16 limited routes has exactly one
+  limiter of the expected bucket and mode; every identifier-keyed limiter on every mounted route
+  sits after body validation; one key for every spelling of an email and of a phone number; a decoy
+  beside the field changes nothing; no identifier in clear; one IPv6 /64 is one client; a decoy
+  field is a 422 on nine credential routes; the 11th OTP verification for one destination from 11
+  clients in three spellings is a 429 while another destination passes; the 11th sign-in to one
+  account from 11 IPv6 clients is a 429; five wrong current passwords lock the account in both
+  realms (the right one then answers 401 `ACCOUNT_LOCKED`, and so does sign-in) with five recorded
+  attempts; two wrong then the right one clears the count.

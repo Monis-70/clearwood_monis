@@ -66,6 +66,34 @@ function newOpaqueToken(): string {
 }
 
 /**
+ * A-019: a wrong current password on change-password counts toward the sign-in lock, so a hijacked
+ * session guesses no faster than the sign-in form. The count is atomic and the lock is decided on
+ * the counted total, so parallel guesses cannot step over the threshold or lift a lock.
+ */
+async function countWrongCurrentPassword(
+  req: Request,
+  user: { id: string; email: string },
+): Promise<void> {
+  const counted = await adminUserRepository.countFailedAttempt(user.id);
+  const lockedOut = counted.failedLoginCount >= env.LOGIN_MAX_ATTEMPTS;
+  if (lockedOut) {
+    await adminUserRepository.lockUntil(
+      user.id,
+      new Date(Date.now() + env.LOGIN_LOCK_MINUTES * 60_000),
+    );
+  }
+  const context = contextFromRequest(req);
+  await loginAttemptRepository.record({
+    realm: REALM,
+    identifier: user.email,
+    success: false,
+    reason: lockedOut ? 'CHANGE_PASSWORD_LOCKED_OUT' : 'CHANGE_PASSWORD_BAD_CURRENT',
+    ip: context.ip,
+    userAgent: context.userAgent,
+  });
+}
+
+/**
  * The refresh token is written to an httpOnly cookie and NEVER returned in the response body.
  * Browser clients therefore have no way to read, store or leak it.
  */
@@ -363,6 +391,7 @@ export const adminAuthService = {
     if (!user) throw AppError.notFound('Account not found');
 
     if (!(await passwordService.verify(user.passwordHash, input.currentPassword))) {
+      await countWrongCurrentPassword(req, user);
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Your current password is incorrect');
     }
 
@@ -379,6 +408,9 @@ export const adminAuthService = {
       passwordHash: await passwordService.hash(input.newPassword),
       passwordChangedAt: new Date(),
       mustChangePassword: false,
+      // Proving the current password clears the failures, as a sign-in does.
+      failedLoginCount: 0,
+      lockedUntil: null,
     });
 
     // Every other device is signed out; the current session keeps working.
