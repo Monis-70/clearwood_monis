@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { RequestHandler } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
+import { SHIPMENT_STATUSES } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
   adminReturnListQuerySchema,
@@ -88,6 +89,38 @@ const shipmentSchema = registry.register(
       events: z.array(anyObject).describe('The tracking timeline, oldest first'),
     })
     .passthrough(),
+);
+
+/** BC-34: exactly the shared `ShipmentTrackingDto`, one per parcel. */
+const shipmentTrackingSchema = registry.register(
+  'ShipmentTracking',
+  z.object({
+    shipmentNumber: z.string().openapi({ example: 'CWS/2026-27/000001' }),
+    status: z.enum(SHIPMENT_STATUSES),
+    courierName: z.string().nullable(),
+    awbNumber: z.string().nullable(),
+    estimatedDeliveryAt: z.string().nullable(),
+    shippedAt: z.string().nullable(),
+    deliveredAt: z.string().nullable(),
+    items: z.array(
+      z.object({
+        qty: z.number().int(),
+        sku: z.string(),
+        productName: z.string(),
+        variantName: z.string().nullable(),
+      }),
+    ),
+    timeline: z
+      .array(
+        z.object({
+          status: z.enum(SHIPMENT_STATUSES).nullable(),
+          description: z.string(),
+          location: z.string().nullable(),
+          occurredAt: z.string(),
+        }),
+      )
+      .describe('The customer-visible events only, oldest first'),
+  }),
 );
 
 const returnSchema = registry.register(
@@ -515,11 +548,14 @@ registry.registerPath({
   path: `${API_PREFIX}/me/orders/{orderNumber}/shipments`,
   tags: ['My orders'],
   summary: 'The shipment timeline for one of my orders',
+  description:
+    'One entry per parcel, typed by the shared `ShipmentTrackingDto` (BC-34). `timeline` holds ' +
+    'only the events marked customer-visible; cost, COD float and internal notes never appear.',
   security: [{ customerBearer: [] }],
   request: orderNumberParam,
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Shipments'),
+    200: jsonContent(successBodySchema(z.array(shipmentTrackingSchema)), 'Shipments'),
   },
 });
 

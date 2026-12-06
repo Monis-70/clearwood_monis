@@ -7,6 +7,8 @@ import { S3Client } from '@aws-sdk/client-s3';
 import request from 'supertest';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { OrderDocumentDto } from '@shared/types/fulfilment';
+
 import { createApp } from '../src/app';
 import { env, type Env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
@@ -458,6 +460,48 @@ describe('the customer document surface', () => {
   it('refuses an anonymous invoice download', async () => {
     const response = await request(app).get(`${API}/me/orders/CW%2F2026-27%2F000001/invoice`);
     expect([401, 403]).toContain(response.status);
+  });
+
+  it('lists the documents of an order in the shape of the shared OrderDocumentDto (BC-34)', async () => {
+    // Every key the shared type declares: the compiler keeps this list equal to the type.
+    const declared = {
+      id: true,
+      type: true,
+      documentNumber: true,
+      totalPaise: true,
+      taxPaise: true,
+      sizeBytes: true,
+      checksum: true,
+      issuedAt: true,
+    } satisfies Record<keyof OrderDocumentDto, true>;
+
+    const { order, documentNumber } = await invoicedOrder(1);
+    const owner = await prisma.customer.findUniqueOrThrow({
+      where: { email: 'aarav.mehta@example.com' },
+    });
+    await prisma.order.update({ where: { id: order.orderId }, data: { customerId: owner.id } });
+    const login = await request(app)
+      .post(`${API}/auth/login`)
+      .send({ identifier: 'aarav.mehta@example.com', password: 'CustomerDemo@2026' });
+    const cookie = cookiesOf(login)
+      .map((entry) => entry.split(';')[0])
+      .join('; ');
+
+    const response = await request(app)
+      .get(`${API}/me/orders/${enc(order.orderNumber)}/documents`)
+      .set('Cookie', cookie);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const documents = response.body.data as OrderDocumentDto[];
+
+    expect(documents.map((row) => row.documentNumber)).toContain(documentNumber);
+    for (const row of documents)
+      expect(Object.keys(row).sort()).toEqual(Object.keys(declared).sort());
+
+    // ...and /docs documents the same shape.
+    const docs = await request(app).get('/openapi.json');
+    expect(Object.keys(docs.body.components.schemas.OrderDocument.properties).sort()).toEqual(
+      Object.keys(declared).sort(),
+    );
   });
 });
 

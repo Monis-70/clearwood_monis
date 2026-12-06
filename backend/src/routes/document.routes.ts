@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
+import { DOCUMENT_TYPES } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import { documentListQuerySchema } from '@shared/schemas/fulfilment';
 import { orderNumberParamSchema } from '@shared/schemas/order';
@@ -39,19 +40,19 @@ const adminGuard = [authenticate('ADMIN'), csrfProtection('ADMIN')];
 export const documentRouter: Router = Router();
 export const adminDocumentRouter: Router = Router();
 
+/** BC-34: exactly the shared `OrderDocumentDto`; every document route answers with it. */
 const documentSchema = registry.register(
   'OrderDocument',
-  z
-    .object({
-      type: z.string().openapi({ example: 'TAX_INVOICE' }),
-      documentNumber: z.string().nullable().openapi({ example: 'INV/2026-27/000001' }),
-      totalPaise: z.number().int(),
-      taxPaise: z.number().int(),
-      sizeBytes: z.number().int(),
-      checksum: z.string().describe('SHA-256 of the stored bytes, re-verified on every download'),
-      issuedAt: z.string(),
-    })
-    .passthrough(),
+  z.object({
+    id: z.string(),
+    type: z.enum(DOCUMENT_TYPES).openapi({ example: 'TAX_INVOICE' }),
+    documentNumber: z.string().nullable().openapi({ example: 'INV/2026-27/000001' }),
+    totalPaise: z.number().int(),
+    taxPaise: z.number().int(),
+    sizeBytes: z.number().int(),
+    checksum: z.string().describe('SHA-256 of the stored bytes, re-verified on every download'),
+    issuedAt: z.string(),
+  }),
 );
 
 const documentNumberParamSchema = z.object({

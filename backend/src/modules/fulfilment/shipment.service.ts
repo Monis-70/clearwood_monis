@@ -8,7 +8,7 @@ import type {
   ShipmentCancelInput,
   ShipmentCreateInput,
 } from '@shared/schemas/fulfilment';
-import type { CourierOptionDto } from '@shared/types/fulfilment';
+import type { CourierOptionDto, ShipmentTrackingDto } from '@shared/types/fulfilment';
 
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
@@ -204,15 +204,15 @@ export const shipmentService = {
   },
 
   /**
-   * The customer view.
+   * The customer view, typed as the shared `ShipmentTrackingDto` (BC-34).
    *
    * What it leaves out is the point: our cost, the COD float, internal notes, and any event an
    * admin marked not-customer-visible.
    */
-  toCustomerDto(shipment: ShipmentWithDetail) {
+  toCustomerDto(shipment: ShipmentWithDetail): ShipmentTrackingDto {
     return {
       shipmentNumber: shipment.shipmentNumber,
-      status: shipment.status,
+      status: shipment.status as ShipmentStatus,
       courierName: shipment.providerCourierName,
       awbNumber: shipment.awbNumber,
       estimatedDeliveryAt: shipment.estimatedDeliveryAt?.toISOString() ?? null,
@@ -227,7 +227,7 @@ export const shipmentService = {
       timeline: shipment.events
         .filter((event) => event.isCustomerVisible)
         .map((event) => ({
-          status: event.status,
+          status: event.status as ShipmentStatus | null,
           description: event.description,
           location: event.location,
           occurredAt: event.occurredAt.toISOString(),

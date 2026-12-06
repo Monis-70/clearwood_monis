@@ -226,7 +226,10 @@ export interface ShipmentDto {
   createdAt: string;
 }
 
-/** What a customer is allowed to see. No provider ids, no cost, no internal notes. */
+/**
+ * What a customer is allowed to see. No provider ids, no cost, no internal notes. BC-34: this is
+ * exactly what `GET /me/orders/{orderNumber}/shipments` answers (one per parcel).
+ */
 export interface ShipmentTrackingDto {
   shipmentNumber: string;
   status: ShipmentStatus;
@@ -235,8 +238,14 @@ export interface ShipmentTrackingDto {
   estimatedDeliveryAt: string | null;
   shippedAt: string | null;
   deliveredAt: string | null;
-  events: { description: string; location: string | null; occurredAt: string }[];
-  items: { sku: string; productName: string; qty: number }[];
+  items: { qty: number; sku: string; productName: string; variantName: string | null }[];
+  /** The customer-visible events, oldest first. */
+  timeline: {
+    status: ShipmentStatus | null;
+    description: string;
+    location: string | null;
+    occurredAt: string;
+  }[];
 }
 
 /* --------------------------------------------------------------------- NDR */
@@ -312,19 +321,20 @@ export interface ReturnRequestDto {
 
 /* --------------------------------------------------------------- documents */
 
+/**
+ * BC-34: exactly what `GET /me/orders/{orderNumber}/documents` answers, one per tax document. The
+ * file is fetched through the authenticated `GET /me/orders/{orderNumber}/invoice`, never a URL.
+ */
 export interface OrderDocumentDto {
   id: string;
-  orderId: string;
-  shipmentId: string | null;
   type: DocumentType;
   documentNumber: string | null;
+  totalPaise: number;
+  taxPaise: number;
+  sizeBytes: number;
   /** SHA-256 of the stored bytes: an invoice that changed is a detectable event. */
   checksum: string;
-  sizeBytes: number;
-  mimeType: string;
   issuedAt: string;
-  /** Short-lived and signed. Never a raw provider URL. */
-  downloadUrl: string | null;
 }
 
 /* ----------------------------------------------------------- notifications */

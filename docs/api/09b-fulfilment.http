@@ -93,3 +93,27 @@ Content-Type: application/json
 ### It is limited per client like order tracking: the 11th lookup in a minute (AUTH_RATE_LIMIT_MAX,
 ### any AWB) is 429 RATE_LIMITED with draft-7 `RateLimit` and `RateLimit-Policy` headers.
 GET {{api}}/track/shipments/DOCKET-A007-1
+
+### --------------------------------------------- the customer's own view (BC-34)
+### An order of the signed-in customer that has shipped and been invoiced. Paste its number.
+
+@email = aarav.mehta@example.com
+@password = CustomerDemo@2026
+@myOrderNumber = CW/2026-27/000001
+
+### 12. Sign in as that customer.
+POST {{api}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "{{email}}", "password": "{{password}}" }
+
+### 13. One entry per parcel, exactly the shared `ShipmentTrackingDto`: shipmentNumber, status,
+### courierName, awbNumber, estimatedDeliveryAt, shippedAt, deliveredAt, items[] (qty, sku,
+### productName, variantName) and timeline[] (status, description, location, occurredAt), oldest
+### first and only the events marked customer-visible. Somebody else's order answers 404.
+GET {{api}}/me/orders/{{myOrderNumber}}/shipments
+
+### 14. Its tax documents, exactly the shared `OrderDocumentDto`: id, type, documentNumber,
+### totalPaise, taxPaise, sizeBytes, checksum, issuedAt. There is no URL in it: the PDF is
+### GET /me/orders/{n}/invoice, behind the same sign-in.
+GET {{api}}/me/orders/{{myOrderNumber}}/documents

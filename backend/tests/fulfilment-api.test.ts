@@ -1,6 +1,8 @@
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
+import type { ShipmentTrackingDto } from '@shared/types/fulfilment';
+
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
@@ -399,6 +401,65 @@ describe('the customer surface', () => {
   it('404s an unknown AWB', async () => {
     const response = await request(app).get(`${API}/track/shipments/NOPE-123`);
     expect(response.status).toBe(404);
+  });
+
+  it('answers a customer their parcels in the shape of the shared ShipmentTrackingDto (BC-34)', async () => {
+    // Every key the shared types declare: the compiler keeps these lists equal to the types.
+    const parcel = {
+      shipmentNumber: true,
+      status: true,
+      courierName: true,
+      awbNumber: true,
+      estimatedDeliveryAt: true,
+      shippedAt: true,
+      deliveredAt: true,
+      items: true,
+      timeline: true,
+    } satisfies Record<keyof ShipmentTrackingDto, true>;
+    const item = {
+      qty: true,
+      sku: true,
+      productName: true,
+      variantName: true,
+    } satisfies Record<keyof ShipmentTrackingDto['items'][number], true>;
+    const event = {
+      status: true,
+      description: true,
+      location: true,
+      occurredAt: true,
+    } satisfies Record<keyof ShipmentTrackingDto['timeline'][number], true>;
+
+    const order = await shippableOrder(1);
+    await deliverFully(order);
+    const owner = await prisma.customer.findUniqueOrThrow({
+      where: { email: 'aarav.mehta@example.com' },
+    });
+    await prisma.order.update({ where: { id: order.orderId }, data: { customerId: owner.id } });
+    const login = await request(app)
+      .post(`${API}/auth/login`)
+      .send({ identifier: 'aarav.mehta@example.com', password: 'CustomerDemo@2026' });
+    const cookie = cookiesOf(login)
+      .map((entry) => entry.split(';')[0])
+      .join('; ');
+
+    const response = await request(app)
+      .get(`${API}/me/orders/${enc(order.orderNumber)}/shipments`)
+      .set('Cookie', cookie);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [shipment] = response.body.data as ShipmentTrackingDto[];
+
+    const keys = (value: object) => Object.keys(value).sort();
+    expect(keys(shipment!)).toEqual(keys(parcel));
+    expect(keys(shipment!.items[0]!)).toEqual(keys(item));
+    expect(shipment!.timeline.length).toBeGreaterThan(0);
+    for (const entry of shipment!.timeline) expect(keys(entry)).toEqual(keys(event));
+
+    // ...and /docs documents the same shape.
+    const docs = await request(app).get('/openapi.json');
+    const documented = docs.body.components.schemas.ShipmentTracking;
+    expect(keys(documented.properties)).toEqual(keys(parcel));
+    expect(keys(documented.properties.items.items.properties)).toEqual(keys(item));
+    expect(keys(documented.properties.timeline.items.properties)).toEqual(keys(event));
   });
 
   /**

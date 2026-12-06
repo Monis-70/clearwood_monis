@@ -1,6 +1,8 @@
 import type { Request, Response } from 'express';
 
+import type { DocumentType } from '@shared/enums';
 import type { DocumentListQuery } from '@shared/schemas/fulfilment';
+import type { OrderDocumentDto } from '@shared/types/fulfilment';
 
 import { auditService } from '../modules/auth/audit.service';
 import { invoiceService } from '../modules/documents/invoice.service';
@@ -10,6 +12,7 @@ import { created, ok } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
 
+/** BC-34: the shared `OrderDocumentDto`, exactly. */
 function toDto(document: {
   id: string;
   type: string;
@@ -19,10 +22,10 @@ function toDto(document: {
   sizeBytes: number;
   checksum: string;
   issuedAt: Date;
-}) {
+}): OrderDocumentDto {
   return {
     id: document.id,
-    type: document.type,
+    type: document.type as DocumentType,
     documentNumber: document.documentNumber,
     totalPaise: document.totalPaise,
     taxPaise: document.taxPaise,

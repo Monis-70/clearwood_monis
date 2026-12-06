@@ -3569,3 +3569,18 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `rate-limit-credentials.test.ts` - the route's chain carries the `shipment-track`
   limiter keyed on the client (fails on `8e8f0db`), and the limiter stops the 11th lookup from
   one client with draft-7 headers while another client is answered.
+
+### BC-34 - the customer shipments and documents types follow the responses
+
+- **WHY**: `ShipmentTrackingDto` declared `events` while `GET /me/orders/{n}/shipments` has always
+  answered `timeline`, and `OrderDocumentDto` declared a `downloadUrl`, `mimeType`, `orderId` and
+  `shipmentId` no route sends; the storefront kept hand-written boundary types (D62) instead.
+- **ENDPOINT**: `GET /me/orders/{orderNumber}/shipments`, `GET /me/orders/{orderNumber}/documents`
+  (the admin document routes share the document DTO).
+- **RESPONSE CHANGE**: none. The types were corrected to the responses, and the producers
+  (`shipmentService.toCustomerDto`, the document controller's `toDto`) now return the shared types,
+  so a drift is a compile error. OpenAPI registers `ShipmentTracking` and an exact `OrderDocument`.
+- **BACKWARD COMPATIBILITY**: no response changed; the removed type fields were never sent.
+- **TESTS**: `fulfilment-api.test.ts` and `documents.test.ts` pin the response keys, the shared type
+  (`satisfies Record<keyof T, true>`) and the `/openapi.json` schema to the same set. With the old
+  shared types the tests and the producers do not compile (8 `tsc` errors).
