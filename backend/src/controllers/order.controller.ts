@@ -160,8 +160,8 @@ export const webhookController = {
 
     const result = await webhookService.receive('RAZORPAY', rawBody, signature, eventId);
 
-    // Always 200 once the signature checks out: a processing failure is ours to retry, not the
-    // provider's to hammer.
+    // 200 once the event is stored (A-033): processing is the worker's, and its failures are ours
+    // to retry, not the provider's to hammer. Not stored is a 503, so Razorpay delivers it again.
     ok(res, result);
   },
 };

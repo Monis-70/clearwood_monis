@@ -1153,20 +1153,26 @@ HMAC is computed over the exact bytes the provider sent.
 
 1. **Verify, then parse.** An unsigned or wrongly-signed body is a 400 and is NOT persisted —
    storing it would hand an attacker a free write.
-2. **Persist, then act.** A `WebhookEvent` row is written first, so an event that crashes mid-flight
-   is still on record and replayable from the admin.
-3. **Once, and only once.** `@@unique([provider, providerEventId])` plus a compare-and-set
-   `processingLockedAt` lock: five simultaneous deliveries produce one state change and four
-   `DUPLICATE` rows.
+2. **Store, answer, then act (A-033).** The route writes the `WebhookEvent` row (RECEIVED) and only
+   then answers 200; it never processes and never calls Razorpay. An insert that fails, or does not
+   finish within `WEBHOOK_ACK_DEADLINE_MS`, is a **503 `WEBHOOK_NOT_STORED`**, so Razorpay delivers
+   the event again. The clearwood-worker's `webhook-processing` job (every 10 s) acts on it.
+3. **Once, and only once.** `@@unique([provider, providerEventId])` plus a **lease** on
+   `processingLockedAt` (taken when NULL or older than 5 minutes, by the worker, the re-driver and
+   an admin replay alike): five simultaneous deliveries store one event and four `DUPLICATE` rows,
+   and one state change follows. A redelivery of an event that never finished queues it again.
 4. **Out of order is fine.** A capture arriving before the verify call confirms the order on its
    own; a stale event for an order that has already moved on is IGNORED, not an error.
-5. **Always 200 for a validly signed event.** Razorpay retries anything non-2xx, and a bug in our
-   handler must not become a retry storm. A failure is surfaced as `status=FAILED` with an attempt
-   count and replayed deliberately — which is visible and controllable in a way a provider's retry
-   schedule is not.
+5. **Nothing is dropped.** A processing failure is `status=FAILED` with its reason, retried after
+   1, 4, 16, 64 … minutes up to `WEBHOOK_MAX_ATTEMPTS`, then kept for staff to replay; an event
+   whose processor died is taken over when its lease runs out. A delivery accepted more than
+   `WEBHOOK_REPLAY_WINDOW_MINUTES` after Razorpay created it is processed from the entity's current
+   state, read back from Razorpay — never discarded, never applied from the stale copy. Settlement
+   times are Razorpay's `created_at`.
 
 Handled: `payment.authorized`, `payment.captured`, `payment.failed`, `order.paid`,
-`refund.created/processed/failed`, `transfer.processed/failed`, `settlement.processed`.
+`refund.created/processed/failed`, `transfer.processed/failed`, `settlement.processed`. The
+worst-case delay of a confirmation only a webhook brings is in SYSTEM_DESIGN §1 (job table).
 
 ### The reservation lifecycle
 

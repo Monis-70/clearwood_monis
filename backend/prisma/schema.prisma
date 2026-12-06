@@ -2238,8 +2238,16 @@ model WebhookEvent {
   receivedAt         DateTime  @default(now())
   processedAt        DateTime?
   errorMessage       String?   @db.VarChar(1000)
-  /// Compare-and-set lock so concurrent deliveries of the same event serialise.
+  /// A-033 - the processing lease: taken when it is NULL or older than the lease, by the worker,
+  /// the re-driver and a replay alike, so one processor at a time and a dead one is taken over.
   processingLockedAt DateTime?
+  /// A-033 - a FAILED event is not tried again before this (backoff by attempts); NULL: due now.
+  nextAttemptAt      DateTime?
+  /// A-033 - when Razorpay created the event (its `created_at`), as it said.
+  providerCreatedAt  DateTime?
+  /// A-033 - accepted later than WEBHOOK_REPLAY_WINDOW_MINUTES after Razorpay created it: it is
+  /// processed from the entity's current state read back from Razorpay, never from this copy.
+  readBackFirst      Boolean   @default(false)
 
   @@unique([provider, providerEventId])
   @@index([status, receivedAt])

@@ -22,6 +22,7 @@ import {
   type PaidOrderFixture,
 } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
+import { processWebhooks } from './helpers/webhooks';
 
 /**
  * The reconciliation sweep (`POST /api/v1/admin/orders/reconcile`), the safety net that asks the
@@ -175,7 +176,9 @@ async function deliverEvent(
     .set('X-Razorpay-Signature', signature)
     .set('X-Razorpay-Event-Id', hook.eventId)
     .send(hook.body.toString('utf8'));
-  return dataOf<{ status: string }>(response);
+  const ack = dataOf<{ status: string; eventId: string }>(response);
+  // A-033 - the route stores it; the worker's next run processes it.
+  return (await processWebhooks()).get(ack.eventId) ?? ack;
 }
 
 /** Cart to an unpaid RAZORPAY order, holding one unit; nothing is paid yet. */

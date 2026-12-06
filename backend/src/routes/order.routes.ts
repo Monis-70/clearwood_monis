@@ -346,12 +346,16 @@ registry.registerPath({
   tags: ['Payments'],
   summary: 'Razorpay webhook (signature-authenticated, raw body)',
   description:
-    'The source of truth. The HMAC is verified over the raw body BEFORE parsing; the event is ' +
-    'persisted before it is acted on; a duplicate event id is recorded and ignored. The event ' +
-    'id is the `x-razorpay-event-id` header (Razorpay puts none in the body), else the SHA-256 ' +
-    'of the raw body (A-012). A validly signed event always answers 200 — processing failures ' +
-    'are surfaced as status FAILED and replayed from the admin rather than by making the ' +
-    'provider retry.',
+    'The source of truth. The HMAC is verified over the raw body BEFORE parsing (a bad signature ' +
+    'is 400 and nothing is stored). The event is stored and answered at once — status RECEIVED ' +
+    '(IGNORED for an event type the shop does not handle) — and the clearwood-worker processes ' +
+    'it (A-033); this route never calls Razorpay. A delivery of an event already stored is ' +
+    'recorded as DUPLICATE and changes nothing, except that an event that never finished is ' +
+    'queued again. The event id is the `x-razorpay-event-id` header (Razorpay puts none in the ' +
+    'body), else the SHA-256 of the raw body (A-012). 503 WEBHOOK_NOT_STORED when the event ' +
+    'could not be stored within WEBHOOK_ACK_DEADLINE_MS, so Razorpay delivers it again. A ' +
+    'delivery accepted more than WEBHOOK_REPLAY_WINDOW_MINUTES after Razorpay created it is ' +
+    "processed from the entity's current state, read back from Razorpay first.",
   request: {
     headers: z.object({
       'x-razorpay-signature': z.string().describe('HMAC-SHA256 of the raw body, hex'),
@@ -362,8 +366,9 @@ registry.registerPath({
     }),
   },
   responses: {
-    200: jsonContent(successBodySchema(anyObject), 'Accepted'),
-    400: jsonContent(errorBodySchema, 'INVALID_WEBHOOK_SIGNATURE'),
+    200: jsonContent(successBodySchema(anyObject), 'Stored (RECEIVED, IGNORED or DUPLICATE)'),
+    400: jsonContent(errorBodySchema, 'INVALID_WEBHOOK_SIGNATURE or INVALID_WEBHOOK_PAYLOAD'),
+    503: jsonContent(errorBodySchema, 'WEBHOOK_NOT_STORED: deliver it again'),
   },
 });
 
@@ -670,10 +675,17 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/webhooks/{id}/replay`,
   tags: ['Payments'],
   summary: 'Admin: re-process a stored event',
-  description: 'Idempotent by construction — replaying a processed event changes nothing.',
+  description:
+    'Idempotent by construction — replaying a processed event changes nothing. Runs under the ' +
+    'same lease as the worker (A-033): 409 WEBHOOK_BUSY while the event is being processed (the ' +
+    'worker or another replay), 422 WEBHOOK_IS_DUPLICATE for a row that only records a repeated ' +
+    'delivery (replay the original), 422 WEBHOOK_NOT_RAZORPAY for a courier event. A replayed ' +
+    'event that fails is FAILED with its reason and its next attempt.',
   request: { params: idParamSchema },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Replay result'),
+    404: jsonContent(errorBodySchema, 'NOT_FOUND'),
+    409: jsonContent(errorBodySchema, 'WEBHOOK_BUSY'),
     ...commonErrorResponses,
   },
 });

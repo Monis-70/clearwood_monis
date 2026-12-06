@@ -413,6 +413,26 @@ did) and `failCount INT NOT NULL DEFAULT 0`.
   worker would create a missing row itself.
 - Rollback: drop the four columns (the previous release never reads them); stop the worker first.
 
+## 4p. `20261206180000_webhook_redrive` (production program Phase 3, AUDIT A-033)
+
+Additive, on `WebhookEvent`: `nextAttemptAt DATETIME(3) NULL` (a FAILED event is not re-driven
+before it: 1, 4, 16, 64 … minutes after each attempt, at most 6 hours; NULL means due now, or no
+attempt left), `providerCreatedAt DATETIME(3) NULL` (Razorpay's own `created_at` for the event)
+and `readBackFirst BOOLEAN NOT NULL DEFAULT false` (decided once, on acceptance: the delivery came
+more than `WEBHOOK_REPLAY_WINDOW_MINUTES` after Razorpay created it, so it is processed from the
+entity's current state read back from Razorpay). The re-driver's query is served by the existing
+`(status, receivedAt)` index: the statuses it reads (RECEIVED, FAILED, PROCESSING) are a small
+slice of the table.
+
+- Online safety: MySQL 8 adds the three columns in place (`ALGORITHM=INSTANT`); existing rows read
+  NULL, NULL and false — what an event accepted by the previous release means.
+- After deploying: `clearwood-worker` must run (the `webhook-processing` job processes what the
+  route stores). Events the previous release left RECEIVED, FAILED or PROCESSING are picked up by
+  the re-driver within one interval; nothing has to be run by hand.
+- Rollback: stop the worker, then drop the three columns. The previous release processes inline
+  again and ignores events this one left RECEIVED: replay them from the admin (or deliver them
+  again from the Razorpay Dashboard) before rolling back.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

@@ -3,6 +3,7 @@ import type { ReconciliationReportDto } from '@shared/types/order';
 import { env } from '../config/env';
 import { checkoutService } from '../modules/orders/checkout.service';
 import { reconciliationService } from '../modules/orders/reconciliation.service';
+import { webhookService, type WebhookRun } from '../modules/orders/webhook.service';
 import { refundService } from '../modules/payments/refund/refund.service';
 import { listingReconciler } from '../modules/storefront/listingReconciler.service';
 
@@ -76,6 +77,29 @@ export const checkoutSessionExpiryJob: JobDefinition<{ expired: number }> = {
   }),
 };
 
+/**
+ * A-033 - the stored Razorpay events: new ones, FAILED ones whose next attempt is due, and ones
+ * whose processor stopped; each on its own lease. The interval bounds how long a confirmation only
+ * a webhook brings can wait (webhook.service.ts, "worst-case delay").
+ */
+export const webhookProcessingJob: JobDefinition<Omit<WebhookRun, 'results'>> = {
+  code: JOB_CODES.webhookProcessing,
+  description:
+    'Processes stored Razorpay events: new ones, failed ones due a retry, and ones whose processor stopped.',
+  intervalSeconds: 10,
+  jitterSeconds: 5,
+  leaseSeconds: 300,
+  timeoutSeconds: 240,
+  batchSize: 50,
+  run: async (context) => {
+    const { results: _results, ...counts } = await webhookService.processDue({
+      limit: context.batchSize,
+      keepAlive: context.keepAlive,
+    });
+    return counts;
+  },
+};
+
 /** The listing index and the clock-driven catalog facts (PROJECT_CONTEXT §45, §47). */
 export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
   code: JOB_CODES.listingReconcile,
@@ -93,6 +117,7 @@ export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
 /** Every job the runner offers; a listing interval of 0 switches that one off. */
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
+    webhookProcessingJob as JobDefinition<unknown, never>,
     paymentReconciliationJob as JobDefinition<unknown, never>,
     refundVerificationJob as JobDefinition<unknown, never>,
     checkoutSessionExpiryJob as JobDefinition<unknown, never>,

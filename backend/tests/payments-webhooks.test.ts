@@ -12,6 +12,7 @@ import { checkoutService } from '../src/modules/orders/checkout.service';
 
 import { Shopper, placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
+import { processWebhooks } from './helpers/webhooks';
 
 /**
  * The Razorpay webhook as the provider and the admin console use it.
@@ -30,7 +31,9 @@ import { setStockForProduct } from './helpers/stock';
  *    order.
  *  - A-029: the injected processing failure happens before the payment is captured, never after.
  *  - A-032: a late `payment.authorized` is only delivered after the capture has completed.
- *  - A-033: no FAILED event is redelivered, and a settlement's `settledAt` is not asserted.
+ *
+ * Deliveries are stored and answered; the worker's step (`processWebhooks`) processes them
+ * (A-033, whose lease, re-drive and late-delivery cases are in razorpay-flows.test.ts).
  */
 
 const app = createApp();
@@ -181,9 +184,12 @@ async function send(
   entity: Record<string, unknown>,
 ): Promise<{ eventId: string; result: WebhookResult }> {
   const hook = eventFor(eventType, entity);
-  const result = dataOf<WebhookResult>(await deliver(hook.body, hook.signature, hook.eventId));
-  expect(result.eventId).toEqual(expect.any(String));
-  return { eventId: result.eventId!, result };
+  const ack = dataOf<WebhookResult>(await deliver(hook.body, hook.signature, hook.eventId));
+  expect(ack.eventId).toEqual(expect.any(String));
+  // A-033 - the route stores and answers; the worker's next run processes it. An event type the
+  // shop does not handle is finished on arrival, so its answer is its outcome.
+  const result = (await processWebhooks()).get(ack.eventId!) ?? ack;
+  return { eventId: ack.eventId!, result };
 }
 
 function storedEvent(id: string) {
@@ -300,12 +306,18 @@ describe('a webhook delivery is authenticated, parsed and stored once', () => {
     const hook = eventFor('payment.captured', mock.paymentEntity(providerPaymentId));
 
     const first = dataOf<WebhookResult>(await deliver(hook.body, hook.signature));
-    expect(first).toMatchObject({ status: 'PROCESSED', handled: true });
+    expect(first).toMatchObject({ status: 'RECEIVED', handled: false });
+    expect((await processWebhooks()).get(first.eventId!)).toMatchObject({
+      status: 'PROCESSED',
+      handled: true,
+    });
     const history = await prisma.orderStatusHistory.count({ where: { orderId: order.orderId } });
 
     // Razorpay retries anything it is unsure we received: the very same bytes, later.
     const second = dataOf<WebhookResult>(await deliver(hook.body, hook.signature));
     expect(second).toMatchObject({ status: 'DUPLICATE', handled: false, eventId: first.eventId });
+    expect(second.message).toBeUndefined();
+    expect((await processWebhooks()).get(first.eventId!)).toBeUndefined();
 
     expect(await prisma.orderStatusHistory.count({ where: { orderId: order.orderId } })).toBe(
       history,
@@ -657,8 +669,10 @@ describe('refund, transfer and settlement events', () => {
     expect(unknown.result).toMatchObject({ status: 'IGNORED', handled: false });
   });
 
-  it('records a settlement once and fills in its UTR when the provider reports it again', async () => {
+  it('records a settlement once, at the time Razorpay settled it, and fills in its UTR when reported again', async () => {
     const providerSettlementId = `setl_${TAG}`;
+    // Razorpay's settlement time: never the moment the event happened to be processed (A-033).
+    const settledAt = Math.floor(Date.UTC(2026, 11, 5, 9, 30) / 1_000);
     const entity = {
       id: providerSettlementId,
       entity: 'settlement',
@@ -666,6 +680,7 @@ describe('refund, transfer and settlement events', () => {
       fees: 11_800,
       tax: 1_800,
       status: 'processed',
+      created_at: settledAt,
     };
 
     const first = await send('settlement.processed', entity);
@@ -679,6 +694,7 @@ describe('refund, transfer and settlement events', () => {
       taxPaise: 1_800,
       utr: null,
       status: 'SETTLED',
+      settledAt: new Date(settledAt * 1_000),
     });
     expect(await storedEvent(first.eventId)).toMatchObject({
       relatedEntityType: 'Settlement',

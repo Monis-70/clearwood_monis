@@ -163,8 +163,9 @@ GET {{api}}/admin/orders/{{orderId}}/split-preview
 ### verification below runs the production code path. Paste the ids from the mock simulator —
 ### in tests `mock.simulateCheckout()` produces them; here, use the webhook route instead.
 
-### 12. THE WEBHOOK IS THE SOURCE OF TRUTH. Deliver a signed payment.captured and the order
-### confirms entirely on its own, with no verify call at all.
+### 12. THE WEBHOOK IS THE SOURCE OF TRUTH. Deliver a signed payment.captured: the route stores it
+### and answers `RECEIVED` at once (A-033); the clearwood-worker confirms the order within ~15 s,
+### with no verify call at all. No worker running? `npm run job -- webhook-processing` in backend/.
 ### (Signature = HMAC-SHA256 of the raw body with the mock webhook secret. Generate it with:
 ###   node -e "const{createHmac}=require('crypto');const b=process.argv[1];console.log(createHmac('sha256','mock_webhook_secret_for_tests_only').update(b).digest('hex'))" '<body>')
 POST {{api}}/webhooks/razorpay
@@ -177,7 +178,8 @@ X-Razorpay-Signature: PASTE_THE_HMAC_HERE
   "payload": { "payment": { "entity": { "id": "pay_demo_0001", "order_id": "{{providerOrderId}}", "amount": 0, "status": "captured", "method": "upi" } } }
 }
 
-### 13. Deliver the SAME event again. It is recorded as DUPLICATE and changes nothing.
+### 13. Deliver the SAME event again. It is recorded as DUPLICATE and changes nothing (had it not
+### finished yet, the answer says it is queued again).
 POST {{api}}/webhooks/razorpay
 Content-Type: application/json
 X-Razorpay-Signature: PASTE_THE_HMAC_HERE
@@ -254,10 +256,16 @@ Idempotency-Key: transfer-retry-0001
 POST {{api}}/admin/reversals/REPLACE_WITH_REVERSAL_ID/retry
 Idempotency-Key: reversal-retry-0001
 
-### 24. Every stored provider event, with its status.
+### 24. Every stored provider event, with its status. `?status=FAILED` lists the events that ran
+### out of attempts (`attempts`, `errorMessage`; `nextAttemptAt` while a retry is still coming);
+### `readBackFirst: true` marks a delivery that arrived late and was applied from Razorpay's
+### current state (A-033).
 GET {{api}}/admin/webhooks?limit=20
 
-### 25. Replay one from the admin. Idempotent by construction.
+### 25. Replay one from the admin. Idempotent by construction, and on the same lease as the worker
+### (A-033): 409 WEBHOOK_BUSY while it is being processed; 422 WEBHOOK_IS_DUPLICATE for a row that
+### only records a repeated delivery (replay the original); 422 WEBHOOK_NOT_RAZORPAY for a courier
+### event.
 POST {{api}}/admin/webhooks/REPLACE_WITH_EVENT_ID/replay
 
 ### 26. Payment settings. `captureWindowMinutes` (12 to 7200, default 4320) is how long after a

@@ -13,7 +13,13 @@ import {
   settlementRepository,
   webhookEventRepository,
 } from '../../repositories/payment.repository';
-import { redactedJson, transferFromEntity, webhookEntity } from '../../drivers/payment';
+import {
+  redactedJson,
+  transferFromEntity,
+  webhookEntity,
+  webhookEntityKey,
+  type ParsedWebhook,
+} from '../../drivers/payment';
 import { refundStatusFromProvider } from '../payments/paymentStates';
 import { refundService } from '../payments/refund/refund.service';
 import { splitService } from '../payments/split/split.service';
@@ -29,19 +35,34 @@ import { orderStateMachine } from './orderStateMachine';
  * does is also reachable from here, so an order confirms correctly even if the shopper closes the
  * tab the moment they pay.
  *
- * FOUR RULES:
+ * FIVE RULES:
  *
  *  1. **Verify before parsing.** The HMAC is computed over the RAW body. Anything else would mean
- *     trusting JSON we have not authenticated yet.
- *  2. **Persist before acting.** A `WebhookEvent` row is written first, so an event that crashes
- *     mid-processing is still on record and replayable.
+ *     trusting JSON we have not authenticated yet. A bad signature is 400 and nothing is stored.
+ *  2. **Store, answer, then act (A-033, M6).** The receiver stores the event (RECEIVED) and only
+ *     then answers 200; it never calls a provider and never processes. An insert that fails, or
+ *     does not finish within WEBHOOK_ACK_DEADLINE_MS, is answered 503 so Razorpay delivers the
+ *     event again. The clearwood-worker's `webhook-processing` job does the work.
  *  3. **Once, and only once.** `providerEventId` is unique, and a second delivery is recorded as
- *     DUPLICATE and answered 200. Processing takes a compare-and-set lock, so five simultaneous
- *     deliveries produce exactly one state change.
- *  4. **Always 200 for a validly signed event.** Razorpay retries anything non-2xx, and a bug in
- *     our handler must not turn into a retry storm. A processing failure is surfaced as
- *     `status=FAILED` with an attempt count and replayed deliberately from the admin, which is
- *     visible and controllable in a way a provider's retry schedule is not.
+ *     DUPLICATE and changes nothing - unless the stored event never finished, which the delivery
+ *     makes due again. Processing takes a lease (`processingLockedAt` NULL or older than
+ *     WEBHOOK_LEASE_MS) in one predicated write - the worker, the re-driver and a replay alike - so
+ *     one processor at a time, and the event of a processor that died is taken over.
+ *  4. **Nothing is dropped.** The re-driver takes events never processed, FAILED ones below
+ *     WEBHOOK_MAX_ATTEMPTS once their backoff is over (1, 4, 16, 64 ... minutes, at most 6 hours),
+ *     and ones whose processor stopped. An event accepted is always finished, whatever its age; one
+ *     that runs out of attempts stays FAILED, with its reason, for staff to replay.
+ *  5. **Late means read back.** A delivery accepted more than WEBHOOK_REPLAY_WINDOW_MINUTES after
+ *     Razorpay created it (its `created_at`) is stored like any other and processed from the
+ *     entity's current state read from Razorpay, never from the stored copy - so an old or replayed
+ *     body can only ever apply what Razorpay says now. The window is judged once, on acceptance.
+ *
+ * WORST-CASE DELAY of a confirmation only a webhook brings (the shopper closed the tab before the
+ * verify call): the job's interval plus its jitter, 15 seconds, while the worker is up; plus the
+ * lease, 5 minutes, if the worker died holding the event; the backoff if processing fails. Apart
+ * from webhooks, the reconciliation job asks Razorpay about every unpaid order past its hold every
+ * 5 minutes, so a captured payment is confirmed within its hold plus about 5.5 minutes even if
+ * every webhook is lost.
  */
 
 export interface WebhookResult {
@@ -50,6 +71,21 @@ export interface WebhookResult {
   handled: boolean;
   message?: string;
 }
+
+/** A-033 - one run of the worker's webhook step. */
+export interface WebhookRun {
+  checked: number;
+  processed: number;
+  ignored: number;
+  failed: number;
+  /** Taken meanwhile by another processor (a replay, say); it finishes them. */
+  busy: number;
+  /** Stopped part-way on every attempt it had: now FAILED and listed for staff. */
+  abandoned: number;
+  results: WebhookResult[];
+}
+
+const PROVIDER = 'RAZORPAY';
 
 const HANDLED_EVENTS = new Set([
   'payment.authorized',
@@ -64,9 +100,49 @@ const HANDLED_EVENTS = new Set([
   'settlement.processed',
 ]);
 
+/** Where the worker takes an event from; a replay may also run a finished one again. */
+const DUE_STATUSES = ['RECEIVED', 'FAILED', 'PROCESSING'] as const;
+const REPLAYABLE_STATUSES = [...DUE_STATUSES, 'PROCESSED', 'IGNORED'] as const;
+
+/**
+ * A-033 - how long one processor may hold an event: longer than the provider calls one event can
+ * make (a read-back, a transfer, a late capture's refund), so a live processor is never overtaken.
+ */
+export const WEBHOOK_LEASE_MS = Math.max(5 * 60_000, 6 * env.PAYMENT_HTTP_TIMEOUT_MS);
+
+/** A-033 - the wait before a FAILED event is tried again: 1, 4, 16, 64 ... minutes, at most 6 h. */
+export function webhookRetryDelayMs(attempts: number): number {
+  return Math.min(60_000 * 4 ** Math.max(0, attempts - 1), 6 * 60 * 60_000);
+}
+
+/** Razorpay's `created_at` (seconds) as a date; null when the body carries none. */
+function providerTime(value: unknown): Date | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? new Date(value * 1_000)
+    : null;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'P2002';
+}
+
+class StoreDeadlineError extends Error {}
+
+/** What a Razorpay payment's current status means, as the event that would have said it. */
+const PAYMENT_EVENT_BY_STATUS: Record<string, string> = {
+  authorized: 'payment.authorized',
+  captured: 'payment.captured',
+  // Refunded after its capture: the capture stands, and the refund has events of its own.
+  refunded: 'payment.captured',
+  failed: 'payment.failed',
+};
+
+const LATE_NOTE = "delivered late: Razorpay's current state applied";
+
 export const webhookService = {
   /**
-   * Entry point for `POST /webhooks/razorpay`.
+   * Entry point for `POST /webhooks/razorpay`: authenticates, stores and answers. Nothing here
+   * acts on the event (rule 2).
    *
    * @param rawBody the untouched request body — this route uses `express.raw`, not the JSON parser.
    */
@@ -83,7 +159,7 @@ export const webhookService = {
       throw new AppError(400, 'INVALID_WEBHOOK_SIGNATURE', 'Signature verification failed');
     }
 
-    let parsed;
+    let parsed: ParsedWebhook;
     try {
       // A-012 - the event id is Razorpay's `x-razorpay-event-id`, else the hash of the raw body.
       parsed = paymentDriver.parseWebhook(rawBody, eventId);
@@ -92,108 +168,282 @@ export const webhookService = {
       throw new AppError(400, 'INVALID_WEBHOOK_PAYLOAD', 'The webhook body could not be read');
     }
 
+    const stored = this.store(provider, parsed, new Date());
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new StoreDeadlineError()), env.WEBHOOK_ACK_DEADLINE_MS);
+    });
+
+    try {
+      return await Promise.race([stored, deadline]);
+    } catch (error) {
+      const late = error instanceof StoreDeadlineError;
+      if (late) {
+        // The insert carries on: a row it writes is found by Razorpay's redelivery (DUPLICATE)
+        // and processed by the worker, so nothing is lost or done twice either way.
+        stored.then(
+          () => logger.warn({ eventType: parsed.eventType }, 'webhook stored after its deadline'),
+          (lateError: unknown) =>
+            logger.error({ err: lateError, eventType: parsed.eventType }, 'webhook not stored'),
+        );
+      }
+      logger.error(
+        { err: late ? undefined : error, provider, eventType: parsed.eventType },
+        late ? 'webhook not stored within its deadline' : 'webhook could not be stored',
+      );
+      // A-033 - a 5xx makes Razorpay deliver it again; a 200 here would lose the event.
+      throw new AppError(
+        503,
+        'WEBHOOK_NOT_STORED',
+        'The event could not be stored. Deliver it again.',
+        { eventType: parsed.eventType },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+
+  /** Stores a delivery: a new event, or the record of a repeated one (rule 3). */
+  async store(provider: string, parsed: ParsedWebhook, receivedAt: Date): Promise<WebhookResult> {
     const existing = await webhookEventRepository.findByProviderEventId(
       provider,
       parsed.providerEventId,
     );
+    if (existing) return this.recordRedelivery(provider, parsed, existing);
 
-    if (existing) {
-      // A duplicate is normal - providers retry. It is recorded, not acted on. The suffix is
-      // random, so two redeliveries in one millisecond are two rows (A-012), and a failed insert
-      // is not swallowed: the delivery is answered 5xx and Razorpay sends it again.
-      await webhookEventRepository.create({
-        provider,
-        providerEventId: `${parsed.providerEventId}:dup:${randomUUID()}`,
-        eventType: parsed.eventType,
-        signatureValid: true,
-        status: 'DUPLICATE',
-        payloadJson: redactedJson(parsed.payload),
-        relatedEntityType: existing.relatedEntityType,
-        relatedEntityId: existing.relatedEntityId,
-      });
+    const handled = HANDLED_EVENTS.has(parsed.eventType);
+    const providerCreatedAt = providerTime(parsed.payload.created_at);
+    // Rule 5 - judged once, now, on acceptance; re-drives and replays never judge it again.
+    const readBackFirst =
+      handled &&
+      providerCreatedAt !== null &&
+      receivedAt.getTime() - providerCreatedAt.getTime() >
+        env.WEBHOOK_REPLAY_WINDOW_MINUTES * 60_000;
 
-      return { status: 'DUPLICATE', eventId: existing.id, handled: false };
-    }
-
-    const event = await webhookEventRepository
-      .create({
+    try {
+      const event = await webhookEventRepository.create({
         provider,
         providerEventId: parsed.providerEventId,
         eventType: parsed.eventType,
         signatureValid: true,
-        status: 'RECEIVED',
+        // An event nobody handles is finished on arrival; there is nothing to process.
+        status: handled ? 'RECEIVED' : 'IGNORED',
+        errorMessage: handled ? null : `unhandled event ${parsed.eventType}`,
         payloadJson: redactedJson(parsed.payload),
-      })
-      .catch(async () => {
-        // Lost the insert race: somebody else persisted this exact event first.
-        const row = await webhookEventRepository.findByProviderEventId(
-          provider,
-          parsed.providerEventId,
-        );
-        return row;
+        receivedAt,
+        providerCreatedAt,
+        readBackFirst,
       });
 
-    if (!event) return { status: 'DUPLICATE', eventId: null, handled: false };
-
-    return this.process(event.id, parsed.eventType, parsed.entity);
+      return handled
+        ? { status: 'RECEIVED', eventId: event.id, handled: false }
+        : { status: 'IGNORED', eventId: event.id, handled: false, message: 'event not handled' };
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      // A simultaneous delivery of the same event stored it first: this one is its repeat.
+      const winner = await webhookEventRepository.findByProviderEventId(
+        provider,
+        parsed.providerEventId,
+      );
+      if (!winner) throw error;
+      return this.recordRedelivery(provider, parsed, winner);
+    }
   },
 
-  /** Replays a stored event. Used by the admin route and by the tests. */
+  /**
+   * A repeated delivery is recorded, never acted on twice. The suffix is random, so two in one
+   * millisecond are two rows (A-012), and a failed insert is not swallowed: the delivery is
+   * answered 5xx and Razorpay sends it again. A-033 - an event that never finished is processed:
+   * a FAILED one is due again at once, whatever its attempts; a RECEIVED one is queued already,
+   * and a PROCESSING one is taken over once its processor's lease runs out.
+   */
+  async recordRedelivery(
+    provider: string,
+    parsed: ParsedWebhook,
+    existing: {
+      id: string;
+      status: string;
+      relatedEntityType: string | null;
+      relatedEntityId: string | null;
+    },
+  ): Promise<WebhookResult> {
+    await webhookEventRepository.create({
+      provider,
+      providerEventId: `${parsed.providerEventId}:dup:${randomUUID()}`,
+      eventType: parsed.eventType,
+      signatureValid: true,
+      status: 'DUPLICATE',
+      payloadJson: redactedJson(parsed.payload),
+      relatedEntityType: existing.relatedEntityType,
+      relatedEntityId: existing.relatedEntityId,
+    });
+
+    const finished = existing.status === 'PROCESSED' || existing.status === 'IGNORED';
+    if (existing.status === 'FAILED') await webhookEventRepository.rearm(existing.id);
+
+    return {
+      status: 'DUPLICATE',
+      eventId: existing.id,
+      handled: false,
+      ...(finished ? {} : { message: 'not finished yet: queued for processing' }),
+    };
+  },
+
+  /**
+   * The worker's webhook step (the `webhook-processing` job): every stored Razorpay event that is
+   * due, oldest first, each on its own lease and isolated from the others (rule 4).
+   */
+  async processDue(
+    options: { limit: number; keepAlive?: () => Promise<void>; now?: Date } = { limit: 50 },
+  ): Promise<WebhookRun> {
+    const now = options.now ?? new Date();
+    const run: WebhookRun = {
+      checked: 0,
+      processed: 0,
+      ignored: 0,
+      failed: 0,
+      busy: 0,
+      abandoned: 0,
+      results: [],
+    };
+
+    run.abandoned = await webhookEventRepository.failAbandoned({
+      provider: PROVIDER,
+      now,
+      leaseMs: WEBHOOK_LEASE_MS,
+      maxAttempts: env.WEBHOOK_MAX_ATTEMPTS,
+      errorMessage: `processing stopped before it finished on all ${env.WEBHOOK_MAX_ATTEMPTS} attempts; replay it once the cause is fixed`,
+    });
+
+    const due = await webhookEventRepository.due({
+      provider: PROVIDER,
+      now,
+      leaseMs: WEBHOOK_LEASE_MS,
+      maxAttempts: env.WEBHOOK_MAX_ATTEMPTS,
+      limit: options.limit,
+    });
+
+    for (const { id } of due) {
+      await options.keepAlive?.();
+      run.checked += 1;
+      try {
+        const result = await this.processStored(id, { now: new Date() });
+        run.results.push(result);
+        if (result.status === 'PROCESSED') run.processed += 1;
+        else if (result.status === 'IGNORED') run.ignored += 1;
+        else if (result.status === 'FAILED') run.failed += 1;
+        else run.busy += 1;
+      } catch (error) {
+        // M4 - isolated, counted and logged: only the lease's own writes throw here. The event
+        // is still due, or its lease runs out, so the next run takes it again.
+        run.failed += 1;
+        logger.error({ err: error, eventId: id }, 'webhook could not be processed');
+      }
+    }
+
+    return run;
+  },
+
+  /** Replays a stored event (the admin's button): under the same lease as the worker (rule 3). */
   async replay(eventId: string): Promise<WebhookResult> {
     const event = await webhookEventRepository.findById(eventId);
     if (!event) throw AppError.notFound('No such webhook event', { eventId });
 
-    const payload = JSON.parse(event.payloadJson) as Record<string, unknown>;
-    // A-013 - the same entity the live delivery chose: by the event's family.
-    const entity = webhookEntity(event.eventType, payload);
+    if (event.provider !== PROVIDER) {
+      throw new AppError(
+        422,
+        'WEBHOOK_NOT_RAZORPAY',
+        'This is not a Razorpay event. Replay it from the courier events instead.',
+        { eventId, provider: event.provider },
+      );
+    }
+    if (event.status === 'DUPLICATE') {
+      throw new AppError(
+        422,
+        'WEBHOOK_IS_DUPLICATE',
+        'This row only records a repeated delivery. Replay the original event instead.',
+        { eventId, providerEventId: event.providerEventId.split(':dup:')[0] ?? null },
+      );
+    }
 
-    // Replay clears the terminal status so `claim` can take the lock again.
-    await webhookEventRepository.update(eventId, { status: 'RECEIVED', processingLockedAt: null });
-
-    return this.process(eventId, event.eventType, entity);
+    const result = await this.processStored(eventId, { replay: true });
+    if (result.status === 'PROCESSING') {
+      throw new AppError(
+        409,
+        'WEBHOOK_BUSY',
+        'This event is being processed right now. Look again in a few minutes.',
+        { eventId },
+      );
+    }
+    return result;
   },
 
-  async process(
+  /**
+   * Processes one stored event on its lease. Answers PROCESSING without doing anything when
+   * another processor holds the lease; a failure is recorded on the row (FAILED, its reason and
+   * when it is tried again), never thrown.
+   */
+  async processStored(
     eventId: string,
-    eventType: string,
-    entity: Record<string, unknown> | null,
+    options: { replay?: boolean; now?: Date } = {},
   ): Promise<WebhookResult> {
-    if (!HANDLED_EVENTS.has(eventType)) {
-      await webhookEventRepository.release(eventId, 'IGNORED', `unhandled event ${eventType}`);
-      return { status: 'IGNORED', eventId, handled: false, message: 'event not handled' };
+    const lockedAt = await webhookEventRepository.claimLease(eventId, {
+      now: options.now ?? new Date(),
+      leaseMs: WEBHOOK_LEASE_MS,
+      statuses: options.replay ? REPLAYABLE_STATUSES : DUE_STATUSES,
+    });
+    if (!lockedAt) {
+      return { status: 'PROCESSING', eventId, handled: false, message: 'already being processed' };
     }
 
-    // Exactly one caller gets the lock; concurrent deliveries stop here.
-    const claimed = await webhookEventRepository.claim(eventId);
-    if (!claimed) {
-      return { status: 'DUPLICATE', eventId, handled: false, message: 'already being processed' };
-    }
+    // Read after the claim, so its attempt count includes this attempt.
+    const event = await webhookEventRepository.findById(eventId);
+    if (!event) throw AppError.notFound('No such webhook event', { eventId });
 
     try {
-      const outcome = await this.dispatch(eventType, entity ?? {});
+      const payload = JSON.parse(event.payloadJson) as Record<string, unknown>;
+      // A-013 - the entity of the event's family, exactly as the live delivery chose it.
+      const stored = {
+        eventType: event.eventType,
+        entity: webhookEntity(event.eventType, payload),
+      };
+      const current = event.readBackFirst
+        ? await this.readBack(stored.eventType, stored.entity ?? {})
+        : { eventType: stored.eventType, entity: stored.entity ?? {}, note: null, skip: null };
 
-      await webhookEventRepository.update(eventId, {
+      const outcome = current.skip
+        ? { handled: false, entityType: null, entityId: null, message: current.skip }
+        : await this.dispatch(current.eventType, current.entity);
+      const status = outcome.handled ? 'PROCESSED' : 'IGNORED';
+      const message = [current.note, outcome.message].filter(Boolean).join('; ') || undefined;
+
+      const kept = await webhookEventRepository.releaseLease(eventId, lockedAt, {
+        status,
+        // Why an event changed nothing is kept for staff; a processed one has no error.
+        errorMessage: outcome.handled ? null : (message ?? null),
         relatedEntityType: outcome.entityType,
         relatedEntityId: outcome.entityId,
       });
-      await webhookEventRepository.release(eventId, outcome.handled ? 'PROCESSED' : 'IGNORED');
+      if (!kept) logger.warn({ eventId }, 'webhook finished after its lease was taken over');
 
-      return {
-        status: outcome.handled ? 'PROCESSED' : 'IGNORED',
-        eventId,
-        handled: outcome.handled,
-        ...(outcome.message ? { message: outcome.message } : {}),
-      };
+      return { status, eventId, handled: outcome.handled, ...(message ? { message } : {}) };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'unknown error';
-      logger.error({ err: error, eventId, eventType }, 'webhook processing failed');
+      const exhausted = event.attempts >= env.WEBHOOK_MAX_ATTEMPTS;
+      logger.error(
+        { err: error, eventId, eventType: event.eventType, attempts: event.attempts },
+        'webhook processing failed',
+      );
 
-      const event = await webhookEventRepository.findById(eventId);
-      const exhausted = (event?.attempts ?? 0) >= env.WEBHOOK_MAX_ATTEMPTS;
+      await webhookEventRepository.releaseLease(eventId, lockedAt, {
+        status: 'FAILED',
+        errorMessage: message,
+        nextAttemptAt: exhausted
+          ? null
+          : new Date(Date.now() + webhookRetryDelayMs(event.attempts)),
+      });
 
-      await webhookEventRepository.release(eventId, 'FAILED', message);
-
-      // Still a 200 to the provider: see rule 4 above.
+      // Razorpay already has its 200 (rule 2): the worker tries again, then staff replay it.
       return {
         status: 'FAILED',
         eventId,
@@ -201,6 +451,67 @@ export const webhookService = {
         message: exhausted ? `${message} (retry limit reached)` : message,
       };
     }
+  },
+
+  /**
+   * Rule 5 - the entity as Razorpay holds it now, and the event that state amounts to: a late
+   * `payment.failed` for a payment captured since is processed as its capture. A settlement is
+   * final once processed, so its copy stands. One read, through the driver's timeout.
+   */
+  async readBack(
+    eventType: string,
+    entity: Record<string, unknown>,
+  ): Promise<{
+    eventType: string;
+    entity: Record<string, unknown>;
+    note: string | null;
+    skip: string | null;
+  }> {
+    const id = typeof entity.id === 'string' ? entity.id : null;
+    const family = webhookEntityKey(eventType);
+    if (!id || family === 'settlement' || family === null) {
+      return { eventType, entity, note: null, skip: null };
+    }
+
+    if (family === 'payment') {
+      const payment = await paymentDriver.fetchPayment(id);
+      const now = PAYMENT_EVENT_BY_STATUS[payment.status];
+      return now
+        ? { eventType: now, entity: payment.raw, note: LATE_NOTE, skip: null }
+        : {
+            eventType,
+            entity: payment.raw,
+            note: LATE_NOTE,
+            skip: `Razorpay reports this payment ${payment.status}: nothing to apply yet`,
+          };
+    }
+
+    if (family === 'refund') {
+      const refund = await paymentDriver.fetchRefund(id);
+      const now =
+        refund.status === 'processed'
+          ? 'refund.processed'
+          : refund.status === 'failed'
+            ? 'refund.failed'
+            : 'refund.created';
+      return { eventType: now, entity: refund.raw, note: LATE_NOTE, skip: null };
+    }
+
+    // A transfer is listed under the payment it was made from (its `source`).
+    const source = typeof entity.source === 'string' ? entity.source : null;
+    if (!source) return { eventType, entity, note: null, skip: null };
+    const transfer = (await paymentDriver.fetchTransfers(source)).find(
+      (candidate) => candidate.providerTransferId === id,
+    );
+    if (!transfer) {
+      throw new Error(`Razorpay does not list transfer ${id} under payment ${source}`);
+    }
+    return {
+      eventType: `transfer.${transfer.status}`,
+      entity: transfer.raw,
+      note: LATE_NOTE,
+      skip: null,
+    };
   },
 
   async dispatch(
@@ -230,7 +541,14 @@ export const webhookService = {
       case 'settlement.processed':
         return this.onSettlement(entity);
       default:
-        return { handled: false, entityType: null, entityId: null };
+        // A transfer read back from Razorpay (rule 5) can be in any of its states.
+        if (eventType.startsWith('transfer.')) return this.onTransfer(eventType, entity);
+        return {
+          handled: false,
+          entityType: null,
+          entityId: null,
+          message: `unhandled event ${eventType}`,
+        };
     }
   },
 
@@ -470,7 +788,9 @@ export const webhookService = {
       taxPaise: Number(entity.tax ?? 0),
       utr: typeof entity.utr === 'string' ? entity.utr : null,
       status: 'SETTLED',
-      settledAt: new Date(),
+      // A-033 - when Razorpay settled it, as it says; never when we happened to process the event.
+      // Unknown stays unknown (and a stored time is never overwritten with nothing).
+      settledAt: providerTime(entity.created_at) ?? undefined,
       rawResponseJson: redactedJson(entity),
     });
 

@@ -713,7 +713,8 @@ export const webhookEventRepository = {
 
   /**
    * Takes the processing lock. Only the caller that flips RECEIVED/FAILED -> PROCESSING gets to
-   * act; concurrent deliveries of the same event see zero rows and stop.
+   * act; concurrent deliveries of the same event see zero rows and stop. Courier events only;
+   * Razorpay's are processed under a lease (`claimLease`, A-033).
    */
   async claim(id: string): Promise<boolean> {
     const { count } = await prisma.webhookEvent.updateMany({
@@ -733,6 +734,144 @@ export const webhookEventRepository = {
         errorMessage: errorMessage ?? null,
       },
     });
+  },
+
+  /**
+   * A-033 - takes an event's processing lease, in one predicated write: from one of `statuses`,
+   * when nobody holds it or the holder's lease (`leaseMs`) has run out. Returns the lease's token
+   * (its start, which `releaseLease` is predicated on), or null when another processor holds it.
+   */
+  async claimLease(
+    id: string,
+    options: { now: Date; leaseMs: number; statuses: readonly string[] },
+  ): Promise<Date | null> {
+    const lockedAt = options.now;
+    const { count } = await prisma.webhookEvent.updateMany({
+      where: {
+        id,
+        status: { in: [...options.statuses] },
+        OR: [
+          { processingLockedAt: null },
+          { processingLockedAt: { lt: new Date(lockedAt.getTime() - options.leaseMs) } },
+        ],
+      },
+      data: {
+        status: 'PROCESSING',
+        processingLockedAt: lockedAt,
+        nextAttemptAt: null,
+        attempts: { increment: 1 },
+      },
+    });
+    return count === 1 ? lockedAt : null;
+  },
+
+  /**
+   * A-033 - ends a lease with the event's outcome. Predicated on the lease's token: a processor
+   * whose lease ran out and was taken over writes nothing (false), and the new holder's outcome
+   * stands.
+   */
+  async releaseLease(
+    id: string,
+    lockedAt: Date,
+    data: {
+      status: string;
+      errorMessage?: string | null;
+      nextAttemptAt?: Date | null;
+      relatedEntityType?: string | null;
+      relatedEntityId?: string | null;
+    },
+  ): Promise<boolean> {
+    const { count } = await prisma.webhookEvent.updateMany({
+      where: { id, status: 'PROCESSING', processingLockedAt: lockedAt },
+      data: {
+        status: data.status,
+        processingLockedAt: null,
+        processedAt: data.status === 'PROCESSED' ? new Date() : null,
+        errorMessage: data.errorMessage ? data.errorMessage.slice(0, 1_000) : null,
+        nextAttemptAt: data.nextAttemptAt ?? null,
+        ...(data.relatedEntityType === undefined
+          ? {}
+          : { relatedEntityType: data.relatedEntityType }),
+        ...(data.relatedEntityId === undefined ? {} : { relatedEntityId: data.relatedEntityId }),
+      },
+    });
+    return count === 1;
+  },
+
+  /**
+   * A-033 - the re-driver's batch, oldest first: events never processed, FAILED ones below the
+   * attempt limit whose next attempt is due, and PROCESSING ones whose processor stopped (lease
+   * run out) with attempts left.
+   */
+  due(options: {
+    provider: string;
+    now: Date;
+    leaseMs: number;
+    maxAttempts: number;
+    limit: number;
+  }) {
+    const staleBefore = new Date(options.now.getTime() - options.leaseMs);
+    return prisma.webhookEvent.findMany({
+      where: {
+        provider: options.provider,
+        OR: [
+          { status: 'RECEIVED' },
+          {
+            status: 'FAILED',
+            attempts: { lt: options.maxAttempts },
+            OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: options.now } }],
+          },
+          {
+            status: 'PROCESSING',
+            attempts: { lt: options.maxAttempts },
+            processingLockedAt: { lt: staleBefore },
+          },
+        ],
+      },
+      orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
+      take: options.limit,
+      select: { id: true },
+    });
+  },
+
+  /**
+   * A-033 - an event whose processing stopped part-way as many times as it may be tried becomes
+   * FAILED with the reason, so it is listed for staff instead of being taken over forever.
+   */
+  async failAbandoned(options: {
+    provider: string;
+    now: Date;
+    leaseMs: number;
+    maxAttempts: number;
+    errorMessage: string;
+  }): Promise<number> {
+    const { count } = await prisma.webhookEvent.updateMany({
+      where: {
+        provider: options.provider,
+        status: 'PROCESSING',
+        attempts: { gte: options.maxAttempts },
+        processingLockedAt: { lt: new Date(options.now.getTime() - options.leaseMs) },
+      },
+      data: {
+        status: 'FAILED',
+        processingLockedAt: null,
+        nextAttemptAt: null,
+        errorMessage: options.errorMessage.slice(0, 1_000),
+      },
+    });
+    return count;
+  },
+
+  /**
+   * A-033 - Razorpay delivered a FAILED event again: it is due at once, whatever its attempts.
+   * Predicated on FAILED, so it never disturbs an event being processed or already finished.
+   */
+  async rearm(id: string): Promise<boolean> {
+    const { count } = await prisma.webhookEvent.updateMany({
+      where: { id, status: 'FAILED' },
+      data: { status: 'RECEIVED', nextAttemptAt: null },
+    });
+    return count === 1;
   },
 
   async list(query: WebhookListQuery) {

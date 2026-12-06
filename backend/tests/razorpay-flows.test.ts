@@ -3,14 +3,18 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { webhookProcessingJob } from '../src/jobs/definitions';
+import { runJob } from '../src/jobs/jobRunner';
 import { orderRepository } from '../src/repositories/order.repository';
-import { refundRepository } from '../src/repositories/payment.repository';
+import { refundRepository, webhookEventRepository } from '../src/repositories/payment.repository';
 import { refundIdempotencyKey } from '../src/drivers/payment';
 import { razorpayShapes } from '../src/drivers/payment/razorpay.shapes';
+import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
-import { webhookService } from '../src/modules/orders/webhook.service';
+import { WEBHOOK_LEASE_MS, webhookService } from '../src/modules/orders/webhook.service';
 import {
   DEFAULT_CAPTURE_WINDOW_MINUTES,
   paymentAdminService,
@@ -22,6 +26,7 @@ import { expectLedgerOk } from './helpers/ledger';
 import { placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
 import { FakeRazorpay, routeContainerTo, type FakeWebhook } from './helpers/razorpayFake';
 import { setStockForProduct } from './helpers/stock';
+import { processWebhooks } from './helpers/webhooks';
 
 /**
  * Phase 3 - money through the live Razorpay driver.
@@ -123,12 +128,26 @@ describe('a refund whose answer is lost is verified, never paid twice (A-011)', 
   });
 });
 
-/** A delivery exactly as Razorpay makes it: the raw bytes, the signature and the event id. */
-function deliver(hook: FakeWebhook) {
+/** Only the delivery, exactly as Razorpay makes it: the route stores the event and answers. */
+function store(hook: FakeWebhook) {
   return request(app)
     .post('/api/v1/webhooks/razorpay')
     .set(hook.headers)
     .send(hook.body.toString('utf8'));
+}
+
+/** A delivery, then the clearwood-worker's next run, which processes it (A-033). */
+async function deliver(hook: FakeWebhook) {
+  const answer = await store(hook);
+  await processWebhooks();
+  return answer;
+}
+
+/** The stored event a delivery was answered about, as the worker left it. */
+function eventOf(answer: request.Response) {
+  return prisma.webhookEvent.findUniqueOrThrow({
+    where: { id: (answer.body as { data: { eventId: string } }).data.eventId },
+  });
 }
 
 function orderStatus(orderId: string) {
@@ -160,7 +179,8 @@ describe('two captures in the same second are two events (A-012)', () => {
     for (const hook of [hookFirst, hookSecond]) {
       const answer = await deliver(hook);
       expect(answer.status).toBe(200);
-      expect(answer.body.data.status).toBe('PROCESSED');
+      expect(answer.body.data.status).toBe('RECEIVED');
+      expect(await eventOf(answer)).toMatchObject({ status: 'PROCESSED' });
     }
     expect(await orderStatus(first.orderId)).toEqual({
       status: 'CONFIRMED',
@@ -227,9 +247,9 @@ describe('a refund is booked only when Razorpay says processed (A-013)', () => {
     fake.settleRefund(waiting.providerRefundId!, 'processed');
     const [processed] = fake.outbox.splice(0);
     expect(JSON.parse(processed!.body.toString('utf8')).contains).toEqual(['refund', 'payment']);
-    expect((await deliver(processed!)).body.data).toMatchObject({
+    expect(await eventOf(await deliver(processed!))).toMatchObject({
       status: 'PROCESSED',
-      handled: true,
+      relatedEntityType: 'Refund',
     });
 
     expect(await refundRow(refund.id)).toMatchObject({
@@ -261,9 +281,9 @@ describe('a refund is booked only when Razorpay says processed (A-013)', () => {
     fake.settleRefund(booked.providerRefundId!, 'failed');
     const [failed] = fake.outbox.splice(0);
     expect(failed!.event).toBe('refund.failed');
-    expect((await deliver(failed!)).body.data).toMatchObject({
+    expect(await eventOf(await deliver(failed!))).toMatchObject({
       status: 'PROCESSED',
-      handled: true,
+      relatedEntityType: 'Refund',
     });
 
     expect(await refundRow(refund.id)).toMatchObject({
@@ -883,11 +903,16 @@ describe('a payment never moves backwards (A-032)', () => {
     });
 
     try {
-      const slow = deliver(authorized).then((answer) => answer);
+      // Both are stored; the race is between two processors of them (the worker and a replay).
+      const authorizedEvent = (await store(authorized)).body.data.eventId as string;
+      const capturedEvent = (await store(captured)).body.data.eventId as string;
+      const slow = webhookService.processStored(authorizedEvent);
       await read.promise;
-      expect((await deliver(captured)).status).toBe(200);
+      expect(await webhookService.processStored(capturedEvent)).toMatchObject({
+        status: 'PROCESSED',
+      });
       release.resolve();
-      expect((await slow).status).toBe(200);
+      expect(await slow).toMatchObject({ status: 'PROCESSED' });
     } finally {
       spy.mockRestore();
     }
@@ -901,6 +926,308 @@ describe('a payment never moves backwards (A-032)', () => {
       status: 'CONFIRMED',
       paymentStatus: 'CAPTURED',
     });
+  });
+});
+
+describe('a webhook is stored and answered at once, then processed by the worker (A-033)', () => {
+  const TRANSFER_POSTS = /\/v1\/payments\/[^/]+\/transfers$/;
+
+  function eventRow(id: string) {
+    return prisma.webhookEvent.findUniqueOrThrow({ where: { id } });
+  }
+
+  /** A placed order paid at the fake; its capture webhook, held back from delivery. */
+  async function capturedAtRazorpay() {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    fake.outbox.splice(0);
+    const paid = fake.pay(placed.providerOrderId, 'captured');
+    const captured = fake.outbox.splice(0).find((hook) => hook.event === 'payment.captured')!;
+    return { placed, paid, captured };
+  }
+
+  /** The event stored as a processor left it, without any delivery of ours. */
+  function storedAs(hook: FakeWebhook, data: Record<string, unknown>) {
+    return prisma.webhookEvent.create({
+      data: {
+        provider: 'RAZORPAY',
+        providerEventId: hook.eventId,
+        eventType: hook.event,
+        signatureValid: true,
+        payloadJson: hook.body.toString('utf8'),
+        status: 'RECEIVED',
+        ...data,
+      },
+    });
+  }
+
+  it('answers a capture whose transfer call takes 6 s within 1 s, and the worker confirms the order and sends it', async () => {
+    const { placed, captured } = await capturedAtRazorpay();
+    fake.inject({ method: 'POST', path: TRANSFER_POSTS }, { kind: 'delay', ms: 6_000 });
+    const posts = fake.calls('POST', TRANSFER_POSTS).length;
+
+    const started = Date.now();
+    const answer = await store(captured);
+    const took = Date.now() - started;
+
+    expect(answer.status).toBe(200);
+    expect(answer.body.data).toMatchObject({ status: 'RECEIVED', handled: false });
+    expect(took).toBeLessThan(1_000);
+    // Stored and answered; nobody was called and nothing moved yet.
+    expect(fake.calls('POST', TRANSFER_POSTS)).toHaveLength(posts);
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'PENDING_PAYMENT',
+      paymentStatus: 'PENDING',
+    });
+
+    expect((await runJob(webhookProcessingJob, { force: true })).ran).toBe(true);
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(fake.calls('POST', TRANSFER_POSTS)).toHaveLength(posts + 1);
+    expect(await eventRow(answer.body.data.eventId)).toMatchObject({
+      status: 'PROCESSED',
+      attempts: 1,
+      processingLockedAt: null,
+    });
+  });
+
+  it('takes over an event whose processor stopped an hour ago, once Razorpay delivers it again', async () => {
+    const { placed, captured } = await capturedAtRazorpay();
+    // Stored, and its processor died mid-way an hour ago: PROCESSING, its lock never released.
+    const stuck = await storedAs(captured, {
+      status: 'PROCESSING',
+      attempts: 1,
+      processingLockedAt: new Date(Date.now() - 60 * 60_000),
+      receivedAt: new Date(Date.now() - 61 * 60_000),
+    });
+
+    const answer = await store(captured);
+    expect(answer.status).toBe(200);
+    expect(answer.body.data).toMatchObject({ status: 'DUPLICATE', eventId: stuck.id });
+
+    await runJob(webhookProcessingJob, { force: true });
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(await eventRow(stuck.id)).toMatchObject({
+      status: 'PROCESSED',
+      attempts: 2,
+      processingLockedAt: null,
+    });
+  });
+
+  it('answers 503 when the event cannot be stored, or not in time, and processes the delivery Razorpay sends again once', async () => {
+    const { placed, captured } = await capturedAtRazorpay();
+    const rows = () => prisma.webhookEvent.count({ where: { providerEventId: captured.eventId } });
+
+    // The insert fails: a 200 now would lose the event for good.
+    const failing = vi
+      .spyOn(webhookEventRepository, 'create')
+      .mockRejectedValueOnce(new Error('Connection lost'));
+    try {
+      const refused = await store(captured);
+      expect(refused.status).toBe(503);
+      expect(refused.body.error).toMatchObject({ code: 'WEBHOOK_NOT_STORED' });
+    } finally {
+      failing.mockRestore();
+    }
+    expect(await rows()).toBe(0);
+
+    // Razorpay delivers it again, and this time the insert outlasts the deadline.
+    const create = webhookEventRepository.create.bind(webhookEventRepository);
+    const slowInsert = async (data: Parameters<typeof create>[0]) => {
+      await new Promise((resolve) => setTimeout(resolve, env.WEBHOOK_ACK_DEADLINE_MS + 300));
+      return create(data);
+    };
+    const slow = vi
+      .spyOn(webhookEventRepository, 'create')
+      .mockImplementationOnce(slowInsert as unknown as typeof create);
+    try {
+      const late = await store(captured);
+      expect(late.status).toBe(503);
+      expect(late.body.error).toMatchObject({ code: 'WEBHOOK_NOT_STORED' });
+    } finally {
+      slow.mockRestore();
+    }
+    // The slow insert lands after all.
+    await vi.waitFor(async () => expect(await rows()).toBe(1), { timeout: 3_000 });
+
+    // The next delivery is a repeat of the stored event: answered 200, and it is processed once.
+    const again = await store(captured);
+    expect(again.status).toBe(200);
+    expect(again.body.data).toMatchObject({ status: 'DUPLICATE' });
+    await processWebhooks();
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(
+      await prisma.orderStatusHistory.count({
+        where: { orderId: placed.orderId, toStatus: 'CONFIRMED' },
+      }),
+    ).toBe(1);
+  });
+
+  it('retries a failed event after its backoff, and processes it again when Razorpay redelivers it past the attempt limit', async () => {
+    const { placed, captured } = await capturedAtRazorpay();
+    const confirm = vi
+      .spyOn(checkoutService, 'confirmPayment')
+      .mockRejectedValue(new Error('Deadlock found when trying to get lock'));
+    let id = '';
+    try {
+      id = (await store(captured)).body.data.eventId as string;
+      await processWebhooks();
+      const first = await eventRow(id);
+      expect(first).toMatchObject({
+        status: 'FAILED',
+        attempts: 1,
+        errorMessage: 'Deadlock found when trying to get lock',
+      });
+      // Not before its next attempt, a minute on.
+      expect(first.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now() + 50_000);
+      await processWebhooks();
+      expect((await eventRow(id)).attempts).toBe(1);
+
+      // Then once each time its next attempt is due, waiting longer each time, until the limit.
+      for (let attempt = 2; attempt <= env.WEBHOOK_MAX_ATTEMPTS; attempt += 1) {
+        await prisma.webhookEvent.update({
+          where: { id },
+          data: { nextAttemptAt: new Date(Date.now() - 1_000) },
+        });
+        await processWebhooks();
+        const row = await eventRow(id);
+        expect(row.attempts).toBe(attempt);
+        if (attempt === 2) {
+          expect(row.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now() + 3 * 60_000);
+        }
+      }
+      const exhausted = await eventRow(id);
+      expect(exhausted).toMatchObject({ status: 'FAILED', nextAttemptAt: null });
+      await processWebhooks();
+      expect((await eventRow(id)).attempts).toBe(env.WEBHOOK_MAX_ATTEMPTS);
+    } finally {
+      confirm.mockRestore();
+    }
+    expect(await orderStatus(placed.orderId)).toMatchObject({ status: 'PENDING_PAYMENT' });
+
+    // Razorpay delivers it again: an event that never finished is processed, whatever its count.
+    const again = await store(captured);
+    expect(again.body.data).toMatchObject({ status: 'DUPLICATE', eventId: id });
+    expect(again.body.data.message).toMatch(/queued/);
+    await processWebhooks();
+
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    expect(await eventRow(id)).toMatchObject({ status: 'PROCESSED', errorMessage: null });
+  });
+
+  it('gives up on an event whose processing stopped part-way on every attempt, and keeps it for staff', async () => {
+    const { placed, captured } = await capturedAtRazorpay();
+    const stuck = await storedAs(captured, {
+      status: 'PROCESSING',
+      attempts: env.WEBHOOK_MAX_ATTEMPTS,
+      processingLockedAt: new Date(Date.now() - WEBHOOK_LEASE_MS - 60_000),
+    });
+
+    await processWebhooks();
+
+    const row = await eventRow(stuck.id);
+    expect(row).toMatchObject({ status: 'FAILED', processingLockedAt: null, nextAttemptAt: null });
+    expect(row.errorMessage).toMatch(/stopped before it finished/);
+    expect(await orderStatus(placed.orderId)).toMatchObject({ status: 'PENDING_PAYMENT' });
+
+    // Staff replay it once the cause is fixed.
+    expect(await webhookService.replay(stuck.id)).toMatchObject({ status: 'PROCESSED' });
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+  });
+
+  it('lets a replay take an event only when no live processor holds it', async () => {
+    const { placed, captured } = await capturedAtRazorpay();
+    const eventId = (await store(captured)).body.data.eventId as string;
+    // A processor is working on it right now.
+    await prisma.webhookEvent.update({
+      where: { id: eventId },
+      data: { status: 'PROCESSING', processingLockedAt: new Date(), attempts: 1 },
+    });
+
+    await expect(webhookService.replay(eventId)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'WEBHOOK_BUSY',
+    });
+    expect(await orderStatus(placed.orderId)).toMatchObject({ status: 'PENDING_PAYMENT' });
+
+    // Its processor died: once the lease has run out, a replay takes it over.
+    await prisma.webhookEvent.update({
+      where: { id: eventId },
+      data: { processingLockedAt: new Date(Date.now() - WEBHOOK_LEASE_MS - 1_000) },
+    });
+    expect(await webhookService.replay(eventId)).toMatchObject({
+      status: 'PROCESSED',
+      handled: true,
+    });
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+
+    // A row that only records a repeated delivery is not an event to replay.
+    const duplicate = (await store(captured)).body.data.eventId as string;
+    const repeat = await prisma.webhookEvent.findFirstOrThrow({
+      where: { providerEventId: { startsWith: `${captured.eventId}:dup:` } },
+    });
+    expect(duplicate).toBe(eventId);
+    await expect(webhookService.replay(repeat.id)).rejects.toMatchObject({
+      code: 'WEBHOOK_IS_DUPLICATE',
+    });
+  });
+
+  it('processes a delivery accepted after the replay window from what Razorpay says now', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    fake.outbox.splice(0);
+    const attempt = fake.pay(placed.providerOrderId, 'failed');
+    const failedHook = fake.outbox.splice(0).find((hook) => hook.event === 'payment.failed')!;
+    // Razorpay captured that same payment later (a late UPI approval); those webhooks were lost.
+    fake.lateCapture(attempt.providerPaymentId);
+    fake.outbox.splice(0);
+
+    // The failure, created two hours ago, reaches us only now.
+    const createdAt = Math.floor(Date.now() / 1_000) - 2 * 60 * 60;
+    const entity = (
+      JSON.parse(failedHook.body.toString('utf8')) as {
+        payload: { payment: { entity: Record<string, unknown> } };
+      }
+    ).payload.payment.entity;
+    const late = fake.webhook('payment.failed', { payment: entity }, { createdAt });
+    const reads = () =>
+      fake.calls('GET', new RegExp(`/v1/payments/${attempt.providerPaymentId}$`)).length;
+    const before = reads();
+
+    const answer = await store(late);
+    expect(answer.body.data).toMatchObject({ status: 'RECEIVED' });
+    const stored = await eventOf(answer);
+    expect(stored.readBackFirst).toBe(true);
+    expect(stored.providerCreatedAt!.getTime()).toBe(createdAt * 1_000);
+
+    await processWebhooks();
+
+    // Razorpay was asked first, and what it says now was applied, not the stored failure.
+    expect(reads()).toBeGreaterThan(before);
+    expect(await orderStatus(placed.orderId)).toEqual({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+    });
+    const processed = await eventOf(answer);
+    expect(processed).toMatchObject({ status: 'PROCESSED', relatedEntityType: 'Order' });
   });
 });
 

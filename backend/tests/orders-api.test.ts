@@ -22,6 +22,7 @@ import { checkoutSessionRepository, orderRepository } from '../src/repositories/
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { expectLedgerOk } from './helpers/ledger';
 import { setStockForProduct } from './helpers/stock';
+import { processWebhooks } from './helpers/webhooks';
 
 /**
  * Prompt 9A — orders, the payment ledger, the Route split and the webhook contract.
@@ -712,7 +713,10 @@ describe('L3 — the webhook is the source of truth', () => {
     const delivered = await deliver(hook.body, hook.signature, hook.eventId);
 
     expect(delivered.status).toBe(200);
-    expect(delivered.body.data.status).toBe('PROCESSED');
+    // A-033 - stored and answered at once; the worker's next run confirms the order.
+    expect(delivered.body.data.status).toBe('RECEIVED');
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('PENDING_PAYMENT');
+    await processWebhooks();
 
     const confirmed = await orderRepository.findById(order.orderId);
     expect(confirmed!.status).toBe('CONFIRMED');
@@ -739,9 +743,10 @@ describe('L3 — the webhook is the source of truth', () => {
 
     responses.forEach((response) => expect(response.status).toBe(200));
 
-    const processed = responses.filter((r) => r.body.data.status === 'PROCESSED');
-    expect(processed).toHaveLength(1);
+    const stored = responses.filter((r) => r.body.data.status === 'RECEIVED');
+    expect(stored).toHaveLength(1);
     expect(responses.filter((r) => r.body.data.status === 'DUPLICATE')).toHaveLength(4);
+    await processWebhooks();
 
     const history = await prisma.orderStatusHistory.count({
       where: { orderId: order.orderId, toStatus: 'CONFIRMED' },
@@ -800,7 +805,8 @@ describe('L3 — the webhook is the source of truth', () => {
 
     const delivered = await deliver(stale.body, stale.signature, stale.eventId);
     expect(delivered.status).toBe(200);
-    expect(delivered.body.data.message).toContain('already paid');
+    const outcome = (await processWebhooks()).get(delivered.body.data.eventId as string);
+    expect(outcome?.message).toContain('already paid');
 
     const after = await orderRepository.findById(order.orderId);
     expect(after!.status).toBe('CONFIRMED');
@@ -816,6 +822,7 @@ describe('L3 — the webhook is the source of truth', () => {
       mock.paymentEntity(completed.providerPaymentId),
     );
     await deliver(hook.body, hook.signature, hook.eventId);
+    await processWebhooks();
 
     const stored = await prisma.webhookEvent.findFirstOrThrow({
       where: { providerEventId: hook.eventId },
@@ -1472,14 +1479,17 @@ describe('a held unit becomes a sale under one lock (A-010)', () => {
 /* ------------------------------------------------- closed orders keep no money */
 
 describe('money captured for a closed order goes back (A-016)', () => {
-  function deliverCapture(providerPaymentId: string) {
+  async function deliverCapture(providerPaymentId: string) {
     const hook = mock.buildWebhook('payment.captured', mock.paymentEntity(providerPaymentId));
-    return request(app)
+    const delivered = await request(app)
       .post(`${API}/webhooks/razorpay`)
       .set('Content-Type', 'application/json')
       .set('X-Razorpay-Signature', hook.signature)
       .set('X-Razorpay-Event-Id', hook.eventId)
       .send(hook.body.toString('utf8'));
+    // A-033 - the worker's next run processes what the route stored.
+    await processWebhooks();
+    return delivered;
   }
 
   const refundsOf = (orderId: string) => prisma.refund.findMany({ where: { orderId } });

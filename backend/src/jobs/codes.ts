@@ -7,6 +7,7 @@ export const JOB_CODES = {
   paymentReconciliation: 'payment-reconciliation',
   refundVerification: 'refund-verification',
   checkoutSessionExpiry: 'checkout-session-expiry',
+  webhookProcessing: 'webhook-processing',
   /** The listing reconciler leases this row itself ('listing-index'); the runner schedules it. */
   listingReconcile: 'listing-index',
 } as const;

@@ -310,6 +310,11 @@ const envSchema = z
     WEBHOOK_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
     WEBHOOK_REPLAY_WINDOW_MINUTES: z.coerce.number().int().min(1).max(1_440).default(10),
     /**
+     * A-033 - how long the webhook receiver waits for the event to be stored before it answers a
+     * retryable 503 instead; Razorpay gives up on a delivery after 5 seconds and sends it again.
+     */
+    WEBHOOK_ACK_DEADLINE_MS: z.coerce.number().int().min(200).max(4_000).default(2_000),
+    /**
      * How long a refund execution lock may be held before reconciliation is allowed to reclaim it.
      * Only reconciliation may act on it: a user-facing override would let somebody clear a lock on
      * a refund that is still genuinely in flight.
