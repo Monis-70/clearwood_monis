@@ -1,0 +1,32 @@
+import type { Request, Response } from 'express';
+
+import type { AdminCustomerListQuery, CustomerStatusChangeInput } from '@shared/schemas/auth';
+import type { IdParam } from '@shared/schemas/common';
+
+import { adminCustomerService } from '../modules/customers/adminCustomer.service';
+import { ok, paginated } from '../utils/response';
+
+/** AG-1. R1 - thin: parse, call the service, answer through the one envelope. */
+export const adminCustomerController = {
+  async list(req: Request, res: Response): Promise<void> {
+    const { items, ...page } = await adminCustomerService.list(
+      req.query as unknown as AdminCustomerListQuery,
+    );
+    paginated(res, items, page);
+  },
+
+  async get(req: Request, res: Response): Promise<void> {
+    ok(res, await adminCustomerService.get((req.params as unknown as IdParam).id));
+  },
+
+  async setStatus(req: Request, res: Response): Promise<void> {
+    ok(
+      res,
+      await adminCustomerService.setStatus(
+        req,
+        (req.params as unknown as IdParam).id,
+        req.body as CustomerStatusChangeInput,
+      ),
+    );
+  },
+};

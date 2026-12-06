@@ -72,6 +72,35 @@ export interface CustomerMeDto {
   customer: CustomerDto;
 }
 
+/** AG-1: one row of the admin's customer directory. A CLOSED account has no name or contact. */
+export interface AdminCustomerSummaryDto {
+  id: string;
+  name: string | null;
+  email: string | null;
+  phone: string | null;
+  status: CustomerStatus;
+  emailVerified: boolean;
+  phoneVerified: boolean;
+  lastLoginAt: string | null;
+  createdAt: string;
+}
+
+/**
+ * AG-1: one customer as the admin sees them. Their orders are `GET /admin/orders?customerId={id}`;
+ * `version` goes back with a status change.
+ */
+export interface AdminCustomerDto extends AdminCustomerSummaryDto {
+  marketingOptIn: boolean;
+  acceptsWhatsapp: boolean;
+  lockedUntil: string | null;
+  /** Why an admin last blocked or unblocked the account, and when. */
+  statusReason: string | null;
+  statusChangedAt: string | null;
+  /** When the customer closed the account (status CLOSED, BC-29). */
+  closedAt: string | null;
+  version: number;
+}
+
 /**
  * One signed-in device: a refresh-token family (`id` = `familyId`). For the customer's own list
  * (BC-27): `createdAt` is the sign-in, `lastUsedAt` the session's latest renewal (null until it has

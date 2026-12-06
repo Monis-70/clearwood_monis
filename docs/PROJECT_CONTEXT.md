@@ -3702,3 +3702,34 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   rolls everything back. With a code: an account without a password cannot use one, the code never
   signs in, another number is refused, and the number signs up anew afterwards. All fail on
   `41903e2` (the route does not exist).
+
+### AG-1 - customers in the admin (the backend half)
+
+- **WHY**: staff could not find, block or unblock a customer, so a block could only be made in the
+  database.
+- **ENDPOINT**: `GET /admin/customers`, `GET /admin/customers/{id}` (`order.customer.read`),
+  `POST /admin/customers/{id}/status` (`order.customer.block`, CSRF, audited, version-checked).
+- **RESPONSE CHANGE**: new routes, `AdminCustomerSummaryDto` and `AdminCustomerDto`, and migration
+  `20261206120000_customer_admin_directory` (`Customer.version`, `statusReason`,
+  `statusChangedAt`; indexes on `name` and `createdAt`; DB_MIGRATION_PLAN §4k). Search is a prefix
+  match on an index for every shape: an @ means the email's unique index, digits the phone's (with
+  and without 91, as phones are stored as typed), anything else the name or email (an index merge).
+  Newest first walks `Customer_createdAt_idx` backwards because the tiebreak runs in the same
+  direction (`id DESC`) - the shared `orderBy` helper's `id ASC` would force a filesort. Blocking
+  and its consequence are one transaction: the versioned update, then every refresh token revoked;
+  the auth guard already refuses a BLOCKED account on every call, so the block is immediate. A
+  CLOSED account cannot be changed (409 `CUSTOMER_CLOSED`). The detail leaves order counts out (no
+  per-request aggregates): the orders list already filters by `customerId`.
+- **BACKWARD COMPATIBILITY**: additive; `order.customer.block` now guards an endpoint (part of
+  A-175's list).
+- **NO LOAD**: one indexed range or a 20-row index walk per page, plus one count on the same index;
+  the EXPLAIN at shop size is in DB_MIGRATION_PLAN §4k and pinned by the test.
+- **TESTS**: `admin-customers.test.ts` - name, email (whole and partial, any case) and phone (with
+  `+91` and spaces, and without the country code) searches with the shared type's keys, paging,
+  filters, sorting, 422 for an unindexed sort, 401 and 403; EXPLAIN over 3,000 customers after
+  `ANALYZE TABLE` offers the index for every shape and walks `Customer_createdAt_idx` backwards;
+  block without CSRF (403), without the permission (403), without a reason (422) and with a stale
+  version (409), then the block ends the customer's sessions at once (401 `ACCOUNT_DISABLED`,
+  every refresh token revoked, sign-in refused) with one CRITICAL audit row, and unblocking lets
+  them sign in; a closed account is 409 `CUSTOMER_CLOSED`. The three API tests fail on `657f09d`
+  (the routes do not exist).

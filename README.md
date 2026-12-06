@@ -826,8 +826,9 @@ Phase 2 delivers the storefront's 02B asks, contract hygiene and the checkout an
 `docs/SYSTEM_DESIGN.md`; each contract change is in `docs/CONTRACT_CHANGES.md`, each cross-repo ask
 in `docs/BC_REGISTER.md`, and each client's re-pin in `docs/handoff/`). New migrations,
 in order: `20261206090000_category_listing_count` (DB_MIGRATION_PLAN §4h),
-`20261206100000_public_settings_contract` (§4i, data only) and
-`20261206110000_checkout_session_order_number` (§4j) - apply them before starting the API.
+`20261206100000_public_settings_contract` (§4i, data only),
+`20261206110000_checkout_session_order_number` (§4j) and
+`20261206120000_customer_admin_directory` (§4k) - apply them before starting the API.
 
 ```powershell
 cd backend
@@ -868,6 +869,7 @@ npx vitest run tests/catalog.test.ts tests/sitemap-live.test.ts tests/http-cache
 | Sign in twice as one customer, `GET /api/v1/auth/sessions` with the first session, then `POST /api/v1/auth/sessions/revoke-others` and a refresh with the second                                                                                                                 | two sessions, `isCurrent` on the first, `meta.total` 2; revoke-others answers `{"sessionsRevoked": 1}` and the second's refresh is 401 `TOKEN_INVALID`; `DELETE /api/v1/auth/sessions/{another customer's id}` is 404 (BC-27)                                                                                                        |
 | With `DEV_OUTBOX_ENABLED=true` (not production): `POST /api/v1/auth/forgot-password` for a customer, then `GET /api/v1/dev/outbox?to={email}&limit=1`; then without the flag; then `npm run check:production` with the flag on                                                   | `data[0].token` resets the password through `POST /api/v1/auth/reset-password`; without the flag the route is 404; check:production fails naming `DEV_OUTBOX_ENABLED` (BC-28)                                                                                                                                                        |
 | Signed in, `POST /api/v1/auth/me/close` with `{"confirm": "close my account", "password": "<password>"}` and the CSRF header; then sign in again, and register again with the same email                                                                                         | `{"closed": true}` and the cookies cleared; the customer row is `CLOSED` with no name, email or phone, its addresses, wishlists and recently viewed are gone, its orders unchanged; the old sign-in is 401 `INVALID_CREDENTIALS` and the same email registers a new account (BC-29)                                                  |
+| As an Order Manager, `GET /api/v1/admin/customers?q=aarav`, then `POST /api/v1/admin/customers/{id}/status` with `{"status": "BLOCKED", "reason": "...", "version": 0}` and the CSRF header                                                                                      | the customer is found by name, email or phone; after the block their `GET /api/v1/auth/me` is 401 `ACCOUNT_DISABLED` and every refresh token is revoked; a stale `version` is 409 `STALE_RESOURCE`; the audit log has the reason (AG-1)                                                                                              |
 
 The phase gate's 85 % of lines in every touched file (A-159) needed three more test files:
 `admin-content-walk`, `admin-catalog-walk` and `env-validation` (under `backend/tests/`); run them

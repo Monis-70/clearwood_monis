@@ -1,0 +1,354 @@
+import { randomInt, randomUUID } from 'node:crypto';
+
+import request from 'supertest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+
+import type { AdminCustomerDto, AdminCustomerSummaryDto } from '@shared/types/auth';
+
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { passwordService } from '../src/modules/auth/password.service';
+
+/**
+ * AG-1 - customers in the admin: find them (a prefix search on an index for every shape), view one,
+ * block and unblock (version-checked, CSRF-protected, audited; blocking ends every session at once).
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const ADMIN_API = `${API}/admin`;
+const TEST_PASSWORD = 'Rosewood-Teak-2026';
+const CUSTOMER_PASSWORD = 'Walnut-Dovetail-2026';
+const WAIT = { timeout: 10_000, interval: 25 };
+
+interface Session {
+  header: string;
+  csrf: string;
+}
+
+function cookiesOf(response: request.Response): string[] {
+  const raw = response.headers['set-cookie'];
+  return Array.isArray(raw) ? raw : raw ? [raw] : [];
+}
+
+async function admin(email: string, roleCode: string): Promise<Session> {
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
+  const user = await prisma.adminUser.upsert({
+    where: { email },
+    update: { status: 'ACTIVE', failedLoginCount: 0, lockedUntil: null, deletedAt: null },
+    create: {
+      email,
+      name: `Customers ${roleCode}`,
+      passwordHash: await passwordService.hash(TEST_PASSWORD),
+      status: 'ACTIVE',
+    },
+  });
+  await prisma.adminUserRole.upsert({
+    where: { adminUserId_roleId: { adminUserId: user.id, roleId: role.id } },
+    update: {},
+    create: { adminUserId: user.id, roleId: role.id },
+  });
+
+  const response = await request(app)
+    .post(`${ADMIN_API}/auth/login`)
+    .send({ email, password: TEST_PASSWORD });
+  expect(response.status, JSON.stringify(response.body)).toBe(200);
+  const jar = cookiesOf(response);
+  return {
+    header: jar.map((cookie) => cookie.split(';')[0]).join('; '),
+    csrf:
+      jar
+        .find((cookie) => cookie.startsWith('cw_adm_csrf='))
+        ?.split(';')[0]
+        ?.split('=')[1] ?? '',
+  };
+}
+
+const as = (session: Session) => ({
+  get: (path: string) => request(app).get(`${ADMIN_API}${path}`).set('Cookie', session.header),
+  post: (path: string, body: object, csrf = true) => {
+    const call = request(app).post(`${ADMIN_API}${path}`).set('Cookie', session.header);
+    return (csrf ? call.set('X-CSRF-Token', session.csrf) : call).send(body);
+  },
+});
+
+/** A unique prefix for this run, so searches find exactly the customers made here. */
+const tag = `Q${randomUUID().slice(0, 8)}`;
+
+async function customer(name: string) {
+  const email = `${name.toLowerCase()}.${tag.toLowerCase()}@example.com`;
+  const phone = `91${randomInt(6_000_000_000, 10_000_000_000)}`;
+  const response = await request(app)
+    .post(`${API}/auth/register`)
+    .send({ name: `${tag} ${name}`, email, phone, password: CUSTOMER_PASSWORD });
+  expect(response.status, JSON.stringify(response.body)).toBe(201);
+  return {
+    id: response.body.data.customer.id as string,
+    email,
+    phone,
+    accessToken: response.body.data.tokens.accessToken as string,
+    cookie: cookiesOf(response)
+      .map((cookie) => cookie.split(';')[0])
+      .join('; '),
+  };
+}
+
+let orderManager: Session;
+let catalogManager: Session;
+
+beforeAll(async () => {
+  orderManager = await admin('customers.orders@clearwood.local', 'ORDER_MANAGER');
+  catalogManager = await admin('customers.catalog@clearwood.local', 'CATALOG_MANAGER');
+});
+
+describe('the customer directory (AG-1)', () => {
+  it('finds customers by the start of their name, email or phone, paginated', async () => {
+    const declared = {
+      id: true,
+      name: true,
+      email: true,
+      phone: true,
+      status: true,
+      emailVerified: true,
+      phoneVerified: true,
+      lastLoginAt: true,
+      createdAt: true,
+    } satisfies Record<keyof AdminCustomerSummaryDto, true>;
+
+    const meera = await customer('Meera');
+    const kabir = await customer('Kabir');
+    const ids = (response: request.Response) =>
+      (response.body.data as AdminCustomerSummaryDto[]).map((row) => row.id);
+
+    // A name, in name order; every row has exactly the shared type's keys.
+    const byName = await as(orderManager).get(`/customers?q=${tag}`);
+    expect(byName.status, JSON.stringify(byName.body)).toBe(200);
+    expect(ids(byName)).toEqual([kabir.id, meera.id]);
+    expect(byName.body.meta).toMatchObject({ page: 1, total: 2, hasNext: false });
+    for (const row of byName.body.data as object[]) {
+      expect(Object.keys(row).sort()).toEqual(Object.keys(declared).sort());
+    }
+
+    // An email from its start, with or without the @ part.
+    expect(
+      ids(await as(orderManager).get(`/customers?q=${encodeURIComponent(meera.email)}`)),
+    ).toEqual([meera.id]);
+    expect(
+      ids(await as(orderManager).get(`/customers?q=${meera.email.slice(0, 14).toUpperCase()}`)),
+    ).toContain(meera.id);
+
+    // A phone as a person writes it, with or without the country code.
+    const spaced = `+91 ${kabir.phone.slice(2, 7)} ${kabir.phone.slice(7)}`;
+    expect(ids(await as(orderManager).get(`/customers?q=${encodeURIComponent(spaced)}`))).toEqual([
+      kabir.id,
+    ]);
+    expect(ids(await as(orderManager).get(`/customers?q=${kabir.phone.slice(2)}`))).toEqual([
+      kabir.id,
+    ]);
+
+    // Paged, filtered, sorted on request.
+    const first = await as(orderManager).get(`/customers?q=${tag}&limit=1`);
+    expect(ids(first)).toEqual([kabir.id]);
+    expect(first.body.meta).toMatchObject({ total: 2, totalPages: 2, hasNext: true });
+    expect(ids(await as(orderManager).get(`/customers?q=${tag}&status=BLOCKED`))).toEqual([]);
+    expect(ids(await as(orderManager).get(`/customers?q=${tag}&sort=name&order=desc`))).toEqual([
+      meera.id,
+      kabir.id,
+    ]);
+    expect((await as(orderManager).get('/customers?sort=lastLoginAt')).status).toBe(422);
+
+    // Newest first without a search.
+    const newest = (await as(orderManager).get('/customers?limit=2')).body
+      .data as AdminCustomerSummaryDto[];
+    expect(newest.map((row) => row.id)).toEqual([kabir.id, meera.id]);
+
+    expect((await request(app).get(`${ADMIN_API}/customers`)).status).toBe(401);
+    expect((await as(catalogManager).get('/customers')).status).toBe(403);
+  });
+
+  it('searches every shape through an index (EXPLAIN)', async () => {
+    /** EXPLAIN's columns; Prisma names them positionally (f4 type, f5 possible_keys, f6 key, f11 Extra). */
+    const explain = async (sql: string) => {
+      const [row] = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(`EXPLAIN ${sql}`);
+      const column = (name: string, position: string) =>
+        String(row?.[name] ?? row?.[position] ?? '');
+      // EXPLAIN answers BigInt columns (rows, id), which JSON.stringify refuses.
+      const shown = JSON.stringify(row, (_key, value: unknown) =>
+        typeof value === 'bigint' ? Number(value) : value,
+      );
+      return {
+        type: column('type', 'f4'),
+        possibleKeys: column('possible_keys', 'f5'),
+        key: column('key', 'f6'),
+        extra: column('Extra', 'f11'),
+        shown,
+      };
+    };
+    const offered = async (where: string, order: string, index: string) => {
+      const plan = await explain(
+        `SELECT * FROM \`Customer\` WHERE ${where} ORDER BY ${order} LIMIT 20`,
+      );
+      expect(plan.possibleKeys, `${where}: ${plan.shown}`).toContain(index);
+      expect(plan.type, `${where}: ${plan.shown}`).not.toBe('ALL');
+    };
+
+    // A directory the size of a real shop's, with fresh statistics, so the optimizer plans as it
+    // would in production rather than scanning a table of five rows.
+    await prisma.customer.createMany({
+      data: Array.from({ length: 3000 }, (_, index) => ({
+        name: `Bulk ${tag} ${index}`,
+        email: `bulk.${index}.${tag.toLowerCase()}@example.com`,
+        phone: `5${String(index).padStart(5, '0')}${String(randomInt(100_000, 999_999))}`,
+      })),
+    });
+    await prisma.$queryRawUnsafe('ANALYZE TABLE `Customer`');
+
+    await offered("`email` LIKE 'meera%'", '`email` ASC, `id` ASC', 'Customer_email_key');
+    await offered(
+      "(`phone` LIKE '98200%' OR `phone` LIKE '9198200%')",
+      '`phone` ASC, `id` ASC',
+      'Customer_phone_key',
+    );
+    await offered(
+      "(`name` LIKE 'Meera%' OR `email` LIKE 'meera%')",
+      '`name` ASC, `id` ASC',
+      'Customer_name_idx',
+    );
+
+    // Newest first walks the createdAt index backwards: no filesort, no scan.
+    const newest = await explain(
+      'SELECT * FROM `Customer` ORDER BY `createdAt` DESC, `id` DESC LIMIT 20',
+    );
+    expect(newest.key, newest.shown).toBe('Customer_createdAt_idx');
+    expect(newest.extra, newest.shown).toContain('Backward index scan');
+    expect(newest.extra).not.toContain('filesort');
+  });
+});
+
+describe('blocking and unblocking a customer (AG-1)', () => {
+  it('is version-checked, CSRF-protected and audited, and a block ends every session at once', async () => {
+    const declared = {
+      id: true,
+      name: true,
+      email: true,
+      phone: true,
+      status: true,
+      emailVerified: true,
+      phoneVerified: true,
+      lastLoginAt: true,
+      createdAt: true,
+      marketingOptIn: true,
+      acceptsWhatsapp: true,
+      lockedUntil: true,
+      statusReason: true,
+      statusChangedAt: true,
+      closedAt: true,
+      version: true,
+    } satisfies Record<keyof AdminCustomerDto, true>;
+
+    const target = await customer('Blocked');
+    const other = await request(app)
+      .post(`${API}/auth/login`)
+      .send({ identifier: target.email, password: CUSTOMER_PASSWORD });
+    expect(other.status).toBe(200);
+
+    const read = await as(orderManager).get(`/customers/${target.id}`);
+    expect(read.status, JSON.stringify(read.body)).toBe(200);
+    expect(Object.keys(read.body.data).sort()).toEqual(Object.keys(declared).sort());
+    expect(read.body.data).toMatchObject({ status: 'ACTIVE', version: 0, closedAt: null });
+
+    const block = { status: 'BLOCKED', reason: 'Chargeback under review', version: 0 };
+    expect(
+      (await as(orderManager).post(`/customers/${target.id}/status`, block, false)).status,
+    ).toBe(403);
+    expect((await as(catalogManager).post(`/customers/${target.id}/status`, block)).status).toBe(
+      403,
+    );
+    expect(
+      (await as(orderManager).post(`/customers/${target.id}/status`, { ...block, reason: '' }))
+        .status,
+    ).toBe(422);
+    const stale = await as(orderManager).post(`/customers/${target.id}/status`, {
+      ...block,
+      version: 7,
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error.code).toBe('STALE_RESOURCE');
+
+    const blocked = await as(orderManager).post(`/customers/${target.id}/status`, block);
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+    expect(blocked.body.data).toMatchObject({
+      status: 'BLOCKED',
+      statusReason: 'Chargeback under review',
+      version: 1,
+    });
+
+    // The customer's very next call, with a token issued before the block, is refused ...
+    const me = await request(app)
+      .get(`${API}/auth/me`)
+      .set('Authorization', `Bearer ${target.accessToken}`);
+    expect(me.status).toBe(401);
+    expect(me.body.error.code).toBe('ACCOUNT_DISABLED');
+    // ... no session can renew, and signing in says the account can't be used.
+    const tokens = await prisma.refreshToken.findMany({
+      where: { principalType: 'CUSTOMER', principalId: target.id },
+    });
+    expect(tokens.length).toBeGreaterThan(1);
+    expect(tokens.every((token) => token.revokedAt !== null)).toBe(true);
+    expect(
+      (await request(app).post(`${API}/auth/refresh`).set('Cookie', target.cookie).send({})).status,
+    ).toBe(401);
+    const signIn = await request(app)
+      .post(`${API}/auth/login`)
+      .send({ identifier: target.email, password: CUSTOMER_PASSWORD });
+    expect(signIn.body.error.code).toBe('ACCOUNT_DISABLED');
+
+    await vi.waitFor(async () => {
+      const audit = await prisma.auditLog.findMany({
+        where: { entity: 'Customer', entityId: target.id, action: 'UPDATE' },
+      });
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ severity: 'CRITICAL' });
+      expect(audit[0]!.meta).toContain('Chargeback under review');
+      expect(audit[0]!.changesJson).toContain('BLOCKED');
+    }, WAIT);
+
+    const unblocked = await as(orderManager).post(`/customers/${target.id}/status`, {
+      status: 'ACTIVE',
+      reason: 'Resolved with the bank',
+      version: 1,
+    });
+    expect(unblocked.status, JSON.stringify(unblocked.body)).toBe(200);
+    expect(unblocked.body.data).toMatchObject({ status: 'ACTIVE', version: 2 });
+    expect(
+      (
+        await request(app)
+          .post(`${API}/auth/login`)
+          .send({ identifier: target.email, password: CUSTOMER_PASSWORD })
+      ).status,
+    ).toBe(200);
+
+    expect((await as(orderManager).get('/customers/no-such-customer')).status).toBe(404);
+  });
+
+  it('leaves a closed account closed', async () => {
+    const closed = await customer('Closed');
+    await prisma.customer.update({
+      where: { id: closed.id },
+      data: { status: 'CLOSED', email: null, phone: null, name: null, deletedAt: new Date() },
+    });
+
+    const read = await as(orderManager).get(`/customers/${closed.id}`);
+    expect(read.status).toBe(200);
+    expect(read.body.data).toMatchObject({ status: 'CLOSED', name: null, email: null });
+    expect(read.body.data.closedAt).toEqual(expect.any(String));
+
+    const refused = await as(orderManager).post(`/customers/${closed.id}/status`, {
+      status: 'ACTIVE',
+      reason: 'Reopen it',
+      version: read.body.data.version as number,
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error.code).toBe('CUSTOMER_CLOSED');
+  });
+});

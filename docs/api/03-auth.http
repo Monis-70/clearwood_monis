@@ -202,6 +202,43 @@ Content-Type: application/json
 
 { "email": "{{adminEmail}}", "password": "wrong-password-here" }
 
+### 17a. AG-1 — the customer directory (order.customer.read). `q` matches from the start: an email
+###      (with an @), a phone (digits, with or without 91) or a name; paginated, newest first
+###      without `q`. Each shape uses an index (DB_MIGRATION_PLAN §4k).
+# @name directory
+GET {{api}}/admin/customers?q=aarav&limit=20
+Authorization: Bearer {{adminToken}}
+
+### 17b. One customer. Their orders are GET /admin/orders?customerId={id}; `version` goes back
+###      with a status change.
+# @name customerDetail
+GET {{api}}/admin/customers/{{directory.response.body.data.0.id}}
+Authorization: Bearer {{adminToken}}
+
+### 17c. Block (order.customer.block; audited). Every session ends with it, and the customer's next
+###      call is 401 ACCOUNT_DISABLED. A stale `version` is 409 STALE_RESOURCE.
+# @name blockedCustomer
+POST {{api}}/admin/customers/{{directory.response.body.data.0.id}}/status
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "status": "BLOCKED",
+  "reason": "Trying the block from REST Client",
+  "version": {{customerDetail.response.body.data.version}}
+}
+
+### 17d. Unblock with the version 17c answered: they can sign in again (step 24 needs it).
+POST {{api}}/admin/customers/{{directory.response.body.data.0.id}}/status
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "status": "ACTIVE",
+  "reason": "Done trying",
+  "version": {{blockedCustomer.response.body.data.version}}
+}
+
 ### 18. Sign out (Bearer is CSRF-exempt; the browser sends X-CSRF-Token instead)
 POST {{api}}/admin/auth/logout
 Authorization: Bearer {{adminToken}}

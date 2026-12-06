@@ -1,0 +1,117 @@
+import type { Customer, Prisma } from '@prisma/client';
+
+import type { AdminCustomerListQuery, CustomerStatusChangeInput } from '@shared/schemas/auth';
+
+import { prisma } from '../config/prisma';
+
+import { pageResult, skipTake, type PageResult } from './helpers';
+import { updateVersioned } from './versioned';
+
+/**
+ * AG-1 - the admin's customer directory. R1: the only place it talks to Prisma.
+ *
+ * Every search is a prefix match on an index - the email's and the phone's unique indexes,
+ * `Customer_name_idx` - and the unfiltered list walks `Customer_createdAt_idx` backwards, so no
+ * request scans the table (EXPLAIN in docs/DB_MIGRATION_PLAN.md section 4k).
+ */
+
+type SearchField = 'email' | 'phone' | 'name';
+
+/**
+ * What `q` is: an email when it holds an @, a phone when it is only digits, else a name or the
+ * start of an email. Each branch is a prefix match on an index (two ranges for the last).
+ */
+export function customerSearch(q: string | undefined): {
+  field: SearchField | null;
+  where: Prisma.CustomerWhereInput;
+} {
+  const value = q?.trim();
+  if (!value) return { field: null, where: {} };
+
+  if (value.includes('@')) {
+    return { field: 'email', where: { email: { startsWith: value.toLowerCase() } } };
+  }
+
+  const digits = value.replace(/[\s()+-]/g, '');
+  if (/^[0-9]{2,15}$/.test(digits)) {
+    // Stored as typed at sign-up, with or without the country code; ten digits or fewer may be a
+    // number without it (even one that itself starts with 91), so both readings are searched.
+    return {
+      field: 'phone',
+      where:
+        digits.length > 10 && digits.startsWith('91')
+          ? { phone: { startsWith: digits } }
+          : { OR: [{ phone: { startsWith: digits } }, { phone: { startsWith: `91${digits}` } }] },
+    };
+  }
+
+  return {
+    field: 'name',
+    where: {
+      OR: [{ name: { startsWith: value } }, { email: { startsWith: value.toLowerCase() } }],
+    },
+  };
+}
+
+/**
+ * The tiebreak runs in the sort's own direction, so `createdAt DESC, id DESC` is one backward walk
+ * of `Customer_createdAt_idx` (which ends in the primary key) instead of a filesort.
+ */
+function ordering(
+  query: AdminCustomerListQuery,
+  field: SearchField | null,
+): Prisma.CustomerOrderByWithRelationInput[] {
+  const [sort, direction] = query.sort
+    ? [query.sort, query.order]
+    : field
+      ? [field, 'asc' as const]
+      : ['createdAt' as const, 'desc' as const];
+  return [{ [sort]: direction }, { id: direction }];
+}
+
+export const adminCustomerRepository = {
+  async list(query: AdminCustomerListQuery): Promise<PageResult<Customer>> {
+    const search = customerSearch(query.q);
+    const where: Prisma.CustomerWhereInput = {
+      ...search.where,
+      ...(query.status ? { status: query.status } : {}),
+    };
+
+    const [items, total] = await Promise.all([
+      prisma.customer.findMany({
+        where,
+        orderBy: ordering(query, search.field),
+        ...skipTake(query),
+      }),
+      prisma.customer.count({ where }),
+    ]);
+
+    return pageResult(items, total, query);
+  },
+
+  /** Closed (soft-deleted) accounts included: the admin still sees whose orders they were. */
+  findById(id: string): Promise<Customer | null> {
+    return prisma.customer.findUnique({ where: { id } });
+  },
+
+  /**
+   * Version-checked, in one transaction with its consequence: blocking revokes every refresh
+   * token of the account. Answers how many were revoked.
+   */
+  setStatus(id: string, input: CustomerStatusChangeInput, now: Date): Promise<number> {
+    return prisma.$transaction(async (tx) => {
+      await updateVersioned(tx.customer, 'Customer', id, input.version, {
+        status: input.status,
+        statusReason: input.reason,
+        statusChangedAt: now,
+      });
+      if (input.status !== 'BLOCKED') return 0;
+
+      const revoked = await tx.refreshToken.updateMany({
+        where: { principalType: 'CUSTOMER', principalId: id, revokedAt: null },
+        data: { revokedAt: now, revokedReason: 'ACCOUNT_BLOCKED' },
+      });
+      return revoked.count;
+    });
+  },
+};

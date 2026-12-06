@@ -1228,6 +1228,11 @@ model Customer {
   avatarMediaId    String?   @db.VarChar(64)
   referralCode     String?   @unique @db.VarChar(191)
   notesJson        String?   @db.LongText
+  /// AG-1: why an admin last blocked or unblocked the account, and when.
+  statusReason     String?   @db.VarChar(500)
+  statusChangedAt  DateTime?
+  /// AG-1: optimistic lock for admin writes (409 STALE_RESOURCE on a stale version).
+  version          Int       @default(0)
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
   deletedAt        DateTime?
@@ -1237,6 +1242,9 @@ model Customer {
 
   @@index([status])
   @@index([defaultAddressId])
+  // AG-1: the admin directory searches names from the start and lists newest first.
+  @@index([name])
+  @@index([createdAt])
 }
 
 /// Rotation: every refresh issues a new token in the SAME family and marks the old one used.
@@ -2249,12 +2257,12 @@ model StockReservation {
 /// Holds a checkout in progress so "the price changed while you were on the payment page" is a
 /// detectable event rather than a silent overcharge.
 model CheckoutSession {
-  id         String  @id @default(cuid()) @db.VarChar(64)
-  cartId     String  @db.VarChar(64)
-  customerId String? @db.VarChar(64)
-  sessionId  String? @db.VarChar(64)
-  step       String  @default("CART") @db.VarChar(64)
-  orderId    String? @db.VarChar(64)
+  id          String  @id @default(cuid()) @db.VarChar(64)
+  cartId      String  @db.VarChar(64)
+  customerId  String? @db.VarChar(64)
+  sessionId   String? @db.VarChar(64)
+  step        String  @default("CART") @db.VarChar(64)
+  orderId     String? @db.VarChar(64)
   /// BC-30: the placed order's number, written with `orderId`, so a read needs no second statement.
   orderNumber String? @db.VarChar(191)
 

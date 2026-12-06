@@ -4,6 +4,7 @@ import { devOutboxEnabled } from '../config/env';
 
 import { adminRouter } from './admin.routes';
 import { adminCatalogRouter } from './adminCatalog.routes';
+import { adminCustomerRouter } from './adminCustomer.routes';
 import { adminCartRouter, cartRouter } from './cart.routes';
 import { catalogRouter } from './catalog.routes';
 import { adminCmsRouter, contentRouter } from './cms.routes';
@@ -62,3 +63,4 @@ apiRouter.use('/admin', adminCmsRouter);
 apiRouter.use('/admin', adminFaqRouter);
 apiRouter.use('/admin', adminContentRouter);
 apiRouter.use('/admin', adminEnquiryRouter);
+apiRouter.use('/admin', adminCustomerRouter);

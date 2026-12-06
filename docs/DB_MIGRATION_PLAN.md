@@ -318,6 +318,37 @@ linked from its order; an order number never changes, so the copy cannot go stal
 - Rollback: the previous build ignores the column (it never reads it);
   `ALTER TABLE CheckoutSession DROP COLUMN orderNumber` undoes it.
 
+## 4k. `20261206120000_customer_admin_directory` (production program Phase 2, AG-1)
+
+Additive: `Customer.version INT NOT NULL DEFAULT 0` (the optimistic lock the admin's block and
+unblock check), `Customer.statusReason VARCHAR(500) NULL` and `Customer.statusChangedAt DATETIME(3)
+NULL` (why and when an admin last changed the status), and two indexes, `Customer_name_idx` on
+`Customer(name)` and `Customer_createdAt_idx` on `Customer(createdAt)`, so the admin directory
+(`GET /admin/customers`) never scans the table.
+
+- Online safety: MySQL 8 adds the three columns in place (`ALGORITHM=INSTANT`; the default fills
+  `version` for every row without rewriting the table) and builds both indexes in place
+  (`ALGORITHM=INPLACE, LOCK=NONE`), so customers keep signing in and checking out during
+  `prisma migrate deploy`.
+- After deploying, nothing has to be run by hand.
+- The plans, from `tests/admin-customers.test.ts` (3,000 extra customers, `ANALYZE TABLE` first, so
+  the optimizer plans as it would at shop size), MySQL 8:
+
+  | Request                                     | type          | key                                     | rows | Extra                                    |
+  | ------------------------------------------- | ------------- | --------------------------------------- | ---- | ---------------------------------------- |
+  | `?q=meera@...` (email from its start)       | `range`       | `Customer_email_key`                    | 1    | Using index condition                    |
+  | `?q=98200...` (phone, with and without 91)  | `range`       | `Customer_phone_key`                    | 2    | Using index condition                    |
+  | `?q=Meera` (name or email from its start)   | `index_merge` | `Customer_name_idx, Customer_email_key` | 2    | sort_union; filesort of the matches only |
+  | no `q` (newest first, `createdAt, id` DESC) | `index`       | `Customer_createdAt_idx`                | 20   | Backward index scan                      |
+
+  The newest-first tiebreak runs in the sort's own direction (`id DESC`): the shared `orderBy`
+  helper's `id ASC` would mix directions and force a filesort over every customer.
+
+- Rollback: the previous build ignores the columns and the indexes; `ALTER TABLE Customer DROP
+COLUMN version, DROP COLUMN statusReason, DROP COLUMN statusChangedAt`, `` DROP INDEX
+Customer_name_idx ON `Customer` `` and `` DROP INDEX Customer_createdAt_idx ON `Customer` `` undo
+  it.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

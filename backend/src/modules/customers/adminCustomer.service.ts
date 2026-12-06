@@ -1,0 +1,93 @@
+import type { Customer } from '@prisma/client';
+import type { Request } from 'express';
+
+import type { CustomerStatus } from '@shared/enums';
+import type { AdminCustomerListQuery, CustomerStatusChangeInput } from '@shared/schemas/auth';
+import type { AdminCustomerDto, AdminCustomerSummaryDto } from '@shared/types/auth';
+
+import { adminCustomerRepository } from '../../repositories/adminCustomer.repository';
+import type { PageResult } from '../../repositories/helpers';
+import { AppError } from '../../utils/AppError';
+import { auditService } from '../auth/audit.service';
+
+/**
+ * AG-1 - customers in the admin: find, view, block and unblock.
+ *
+ * Blocking takes effect at once: the auth guard refuses a BLOCKED account on every call (401
+ * ACCOUNT_DISABLED) whatever token it holds, and the refresh tokens are revoked with the change.
+ */
+
+function toSummary(customer: Customer): AdminCustomerSummaryDto {
+  return {
+    id: customer.id,
+    name: customer.name,
+    email: customer.email,
+    phone: customer.phone,
+    status: customer.status as CustomerStatus,
+    emailVerified: customer.emailVerifiedAt !== null,
+    phoneVerified: customer.phoneVerifiedAt !== null,
+    lastLoginAt: customer.lastLoginAt?.toISOString() ?? null,
+    createdAt: customer.createdAt.toISOString(),
+  };
+}
+
+function toDto(customer: Customer): AdminCustomerDto {
+  return {
+    ...toSummary(customer),
+    marketingOptIn: customer.marketingOptIn,
+    acceptsWhatsapp: customer.acceptsWhatsapp,
+    lockedUntil: customer.lockedUntil?.toISOString() ?? null,
+    statusReason: customer.statusReason,
+    statusChangedAt: customer.statusChangedAt?.toISOString() ?? null,
+    closedAt: customer.status === 'CLOSED' ? (customer.deletedAt?.toISOString() ?? null) : null,
+    version: customer.version,
+  };
+}
+
+async function loadOrThrow(id: string): Promise<Customer> {
+  const customer = await adminCustomerRepository.findById(id);
+  if (!customer) throw AppError.notFound('Customer not found', { id });
+  return customer;
+}
+
+export const adminCustomerService = {
+  async list(query: AdminCustomerListQuery): Promise<PageResult<AdminCustomerSummaryDto>> {
+    const page = await adminCustomerRepository.list(query);
+    return { ...page, items: page.items.map(toSummary) };
+  },
+
+  async get(id: string): Promise<AdminCustomerDto> {
+    return toDto(await loadOrThrow(id));
+  },
+
+  async setStatus(
+    req: Request,
+    id: string,
+    input: CustomerStatusChangeInput,
+  ): Promise<AdminCustomerDto> {
+    const before = await loadOrThrow(id);
+    if (before.status === 'CLOSED') {
+      throw new AppError(
+        409,
+        'CUSTOMER_CLOSED',
+        'A closed account cannot be blocked or unblocked',
+        {
+          id,
+        },
+      );
+    }
+
+    const refreshTokensRevoked = await adminCustomerRepository.setStatus(id, input, new Date());
+
+    void auditService.recordFromRequest(req, {
+      action: 'UPDATE',
+      entity: 'Customer',
+      entityId: id,
+      severity: input.status === 'BLOCKED' ? 'CRITICAL' : 'NOTICE',
+      changes: auditService.diff({ status: before.status }, { status: input.status }),
+      meta: { reason: input.reason, refreshTokensRevoked },
+    });
+
+    return toDto(await loadOrThrow(id));
+  },
+};

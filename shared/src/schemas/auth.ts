@@ -146,6 +146,29 @@ export const closeAccountSchema = z
   });
 export type CloseAccountInput = z.infer<typeof closeAccountSchema>;
 
+/**
+ * AG-1: the admin's customer directory, paginated (R5). `q` is matched from the start: the email
+ * when it holds an @, the phone when it is digits (with or without 91), else the name or the
+ * email - each on an index. Results follow that field unless `sort` says otherwise; with no `q`,
+ * newest first.
+ */
+export const adminCustomerListQuerySchema = listQuerySchema.extend({
+  q: z.string().trim().min(2).max(120).optional(),
+  status: z.enum(CUSTOMER_STATUSES).optional(),
+  sort: z.enum(['createdAt', 'name', 'email', 'phone']).optional(),
+});
+export type AdminCustomerListQuery = z.infer<typeof adminCustomerListQuerySchema>;
+
+/** AG-1: block or unblock. `version` is the one last read; a stale one is 409 STALE_RESOURCE. */
+export const customerStatusChangeSchema = z
+  .object({
+    status: z.enum(['ACTIVE', 'BLOCKED']),
+    reason: z.string().trim().min(3).max(500),
+    version: z.number().int().min(0),
+  })
+  .strict();
+export type CustomerStatusChangeInput = z.infer<typeof customerStatusChangeSchema>;
+
 export const forgotPasswordSchema = z.object({ email: emailSchema }).strict();
 export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
 
