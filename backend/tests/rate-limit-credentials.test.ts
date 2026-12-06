@@ -79,6 +79,7 @@ const LIMITED: Record<string, Expected> = {
     keyBy: 'principal',
   },
   'POST /api/v1/orders/track': { bucket: 'order-track', keyBy: 'ip' },
+  'GET /api/v1/track/shipments/{awb}': { bucket: 'shipment-track', keyBy: 'ip' },
   'POST /api/v1/enquiries': { bucket: 'enquiry', keyBy: 'ip' },
 };
 
@@ -197,6 +198,40 @@ function limitedRoute(schema: ZodTypeAny, limiter: RequestHandler) {
 }
 
 const tenPerMinute = { limit: 10, windowMs: 60_000, skip: () => false };
+
+describe('the public AWB lookup (BC-32)', () => {
+  it('stops the 11th lookup from one client with draft-7 headers, and leaves another client alone', async () => {
+    const server = express();
+    server.set('trust proxy', true);
+    server.get(
+      '/track/shipments/:awb',
+      createAuthRateLimit(`shipment-track-${randomUUID()}`, { keyBy: 'ip' }, tenPerMinute),
+      (_req, res) => {
+        res.json({ ok: true });
+      },
+    );
+    server.use(errorHandler);
+
+    const statuses: number[] = [];
+    let last: request.Response | undefined;
+    for (let attempt = 1; attempt <= 11; attempt += 1) {
+      // A different AWB every time: guessing numbers must not buy a fresh allowance.
+      last = await request(server)
+        .get(`/track/shipments/AWB${1000 + attempt}`)
+        .set('X-Forwarded-For', '203.0.113.7');
+      statuses.push(last.status);
+    }
+    expect(statuses).toEqual([...Array<number>(10).fill(200), 429]);
+    expect(last!.body.error.code).toBe('RATE_LIMITED');
+    expect(last!.headers['ratelimit-policy']).toBe('10;w=60');
+    expect(last!.headers.ratelimit).toMatch(/limit=10, remaining=0/);
+
+    const other = await request(server)
+      .get('/track/shipments/AWB2000')
+      .set('X-Forwarded-For', '203.0.113.8');
+    expect(other.status).toBe(200);
+  });
+});
 
 describe('the identifier-only bucket', () => {
   it('stops the 11th OTP verification for one destination, from 11 clients and 11 spellings', async () => {

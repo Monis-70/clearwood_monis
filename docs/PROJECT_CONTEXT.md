@@ -3555,3 +3555,17 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
 - **TESTS**: `checkout-session.test.ts` - a cart holding an undelivered pincode opens a ready
   checkout to Mumbai and the cart's pincode follows; PATCH to the undelivered pincode is 422 and
   the session and cart keep Mumbai. Both fail on `0f61136`.
+
+### BC-32 - the public AWB page has a limiter of its own
+
+- **WHY**: `GET /track/shipments/{awb}` had no named limiter, so tracking numbers could be
+  enumerated at the global rate; the storefront would build no public AWB page until it had one.
+- **ENDPOINT**: `GET /track/shipments/{awb}` (public).
+- **RESPONSE CHANGE**: `authRateLimit('shipment-track', { keyBy: 'ip' })` in front of validation,
+  as on `/orders/track`, so every lookup counts, malformed or not: 429 `RATE_LIMITED` with
+  draft-7 headers past `AUTH_RATE_LIMIT_MAX` per window, per client (IPv6 by /64). Key cardinality
+  is bounded by clients; the Redis store holds it in production.
+- **BACKWARD COMPATIBILITY**: unchanged below the limit.
+- **TESTS**: `rate-limit-credentials.test.ts` - the route's chain carries the `shipment-track`
+  limiter keyed on the client (fails on `8e8f0db`), and the limiter stops the 11th lookup from
+  one client with draft-7 headers while another client is answered.

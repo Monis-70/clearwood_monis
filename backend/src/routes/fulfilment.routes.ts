@@ -36,6 +36,7 @@ import {
 } from '../controllers/fulfilment.controller';
 import {
   commonErrorResponses,
+  errorBodySchema,
   jsonContent,
   registry,
   successBodySchema,
@@ -48,6 +49,7 @@ import {
   requirePermission,
   validate,
 } from '../middleware';
+import { authRateLimit } from '../middleware/authRateLimit';
 import { csrfProtection } from '../modules/auth/csrf.service';
 import { customerReturnsEnabled } from '../config/env';
 import { AppError } from '../utils/AppError';
@@ -575,11 +577,15 @@ registry.registerPath({
   path: `${API_PREFIX}/track/shipments/{awb}`,
   tags: ['Storefront'],
   summary: 'Public tracking by AWB',
-  description: 'The timeline only \u2014 no address, no total, nothing that identifies the buyer.',
+  description:
+    'The timeline only \u2014 no address, no total, nothing that identifies the buyer. Limited ' +
+    'per client like order tracking (BC-32): past AUTH_RATE_LIMIT_MAX in a window, 429 ' +
+    'RATE_LIMITED with draft-7 `RateLimit` and `RateLimit-Policy` headers.',
   request: { params: z.object({ awb: z.string() }) },
   responses: {
     ...commonErrorResponses,
     200: jsonContent(successBodySchema(anyObject), 'Tracking timeline'),
+    429: jsonContent(errorBodySchema, 'RATE_LIMITED'),
   },
 });
 
@@ -832,6 +838,8 @@ fulfilmentRouter.post(
 
 fulfilmentRouter.get(
   '/track/shipments/:awb',
+  // BC-32: tracking numbers must not be enumerable at the global rate.
+  authRateLimit('shipment-track', { keyBy: 'ip' }),
   validate({ params: z.object({ awb: z.string().trim().min(3).max(60) }) }),
   asyncHandler(customerFulfilmentController.trackByAwb),
 );
