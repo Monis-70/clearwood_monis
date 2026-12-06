@@ -1,4 +1,6 @@
 import { prismaEvents } from '../../src/config/prisma';
+import { catalogEvents } from '../../src/events/catalogEvents';
+import { listingReconciler } from '../../src/modules/storefront/listingReconciler.service';
 
 /**
  * Counts the SQL statements one operation issues.
@@ -42,6 +44,16 @@ export async function countQueries<T>(
   operation: () => Promise<T>,
 ): Promise<{ result: T; count: number; statements: string[] }> {
   ensureListener();
+
+  /*
+   * Work an EARLIER step started in the background - catalog event listeners re-indexing after a
+   * write, a reconcile pass they requested - is not this operation's. Under load it is still
+   * running when the next count starts and its statements land in it (a 2-statement tree read
+   * counted 7 in a full run), so it finishes first.
+   */
+  await catalogEvents.settled();
+  await listingReconciler.idle();
+  await catalogEvents.settled();
 
   const collected: string[] = [];
   sink = collected;

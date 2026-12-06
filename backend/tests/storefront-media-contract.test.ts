@@ -1014,8 +1014,8 @@ describe('BC-11 category images are big enough to be tiles', () => {
 
   it('keeps the tree at two statements with icons set: the media read is the same one', async () => {
     await dropCaches();
-    const { count } = await countQueries(() => getData('/catalog/categories/tree'));
+    const { count, statements } = await countQueries(() => getData('/catalog/categories/tree'));
 
-    expect(count).toBe(2);
+    expect(count, statements.join('\n')).toBe(2);
   });
 });
