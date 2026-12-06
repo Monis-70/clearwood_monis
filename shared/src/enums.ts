@@ -175,10 +175,36 @@ export const WebhookStatus = enumFrom(WEBHOOK_STATUSES);
 export const isWebhookStatus = guard(WEBHOOK_STATUSES);
 
 /** A hold on stock. Every RESERVED row has an expiry and an owner — see L5. */
-export const RESERVATION_STATUSES = ['RESERVED', 'CONSUMED', 'RELEASED', 'EXPIRED'] as const;
+export const RESERVATION_STATUSES = [
+  'RESERVED',
+  'CONSUMED',
+  'RELEASED',
+  'EXPIRED',
+  /** A-039: a sold hold whose units went back on sale because its order was cancelled. */
+  'RETURNED',
+] as const;
 export type ReservationStatus = (typeof RESERVATION_STATUSES)[number];
 export const ReservationStatus = enumFrom(RESERVATION_STATUSES);
 export const isReservationStatus = guard(RESERVATION_STATUSES);
+
+/**
+ * BC-9: why an order cannot be cancelled online (`OrderDto.cancelBlockedReason`), from the one
+ * rule the cancel endpoint enforces. NOT_PLACED: a draft. PAYMENT_FAILED: it closes by itself.
+ * DISPATCHED: packed for the courier, or some of it already handed over. DELIVERED: delivered or
+ * being returned. REFUNDED, CANCELLED, EXPIRED: closed already.
+ */
+export const CANCEL_BLOCKED_REASONS = [
+  'NOT_PLACED',
+  'PAYMENT_FAILED',
+  'DISPATCHED',
+  'DELIVERED',
+  'REFUNDED',
+  'CANCELLED',
+  'EXPIRED',
+] as const;
+export type CancelBlockedReason = (typeof CANCEL_BLOCKED_REASONS)[number];
+export const CancelBlockedReason = enumFrom(CANCEL_BLOCKED_REASONS);
+export const isCancelBlockedReason = guard(CANCEL_BLOCKED_REASONS);
 
 export const CHECKOUT_STEPS = ['CART', 'ADDRESS', 'REVIEW', 'PAYMENT', 'COMPLETE'] as const;
 export type CheckoutStep = (typeof CHECKOUT_STEPS)[number];

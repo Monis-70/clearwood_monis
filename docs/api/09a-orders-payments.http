@@ -284,7 +284,8 @@ Content-Type: application/json
 ### 36.
 GET {{api}}/me/orders
 
-### 37.
+### 37. BC-9 - `cancellable` says whether step 39 would be accepted now, from the same rule, and
+### `cancelBlockedReason` why not (DISPATCHED, DELIVERED, PAYMENT_FAILED, CANCELLED, ...).
 GET {{api}}/me/orders/{{orderNumber}}
 
 ### 38.
@@ -293,10 +294,18 @@ GET {{api}}/me/orders/{{orderNumber}}/timeline
 ### 39. Cancel it. Holds are released and a Refund row is created in REQUESTED — executing that
 ### refund is Prompt 9B. The status moves before any hold is released (A-016): a payment captured
 ### after this cancel never revives the order; it is recorded and refunded in full at once.
+### A-039: a confirmed order's sold units go back on sale with the status, once: the hold becomes
+### RETURNED and the variant's inventory history gains one CANCELLATION row for this order.
 POST {{api}}/me/orders/{{orderNumber}}/cancel
 Content-Type: application/json
 
 { "reason": "CUSTOMER_REQUEST", "note": "changed my mind" }
+
+### 39a. Again: 409 ORDER_NOT_CANCELLABLE with `details.reason` CANCELLED; nothing moves.
+POST {{api}}/me/orders/{{orderNumber}}/cancel
+Content-Type: application/json
+
+{ "reason": "CUSTOMER_REQUEST" }
 
 ### ----------------------------------------------------- the sweep
 

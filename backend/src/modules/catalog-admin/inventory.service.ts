@@ -427,6 +427,85 @@ export const inventoryService = {
   },
 
   /**
+   * Puts a cancelled order's SOLD units back on sale (AUDIT A-039), inside the caller's
+   * transaction - the cancel's compare-and-set - so the status and the stock commit together or
+   * not at all, and only the cancel that won the status moves anything.
+   *
+   * Per CONSUMED hold, under its variant's row lock (variants in id order, so two cancels sharing
+   * variants cannot deadlock): CONSUMED → RETURNED through a predicated update, `stockQty` up by
+   * its quantity and one CANCELLATION ledger row naming the order. A hold settled already moves
+   * nothing. Returns what moved; the caller announces it after the commit (`announceStock`).
+   */
+  async returnSold(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    ref: { refType: string; refId: string; note?: string | null },
+    actor: Actor = { actorType: 'SYSTEM', actorId: null },
+  ): Promise<{ productId: string; variantId: string; qty: number }[]> {
+    const sold = await tx.stockReservation.findMany({
+      where: { orderId, status: 'CONSUMED' },
+      orderBy: [{ variantId: 'asc' }, { id: 'asc' }],
+    });
+
+    const moved: { productId: string; variantId: string; qty: number }[] = [];
+    for (const reservation of sold) {
+      const { variantId, qty } = reservation;
+      await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
+
+      const { count } = await tx.stockReservation.updateMany({
+        where: { id: reservation.id, status: 'CONSUMED' },
+        data: { status: 'RETURNED', releasedAt: new Date(), releaseReason: 'CANCELLED' },
+      });
+      if (count === 0) continue;
+
+      // Not `loadVariant`: a variant archived since the sale still takes its units back.
+      const current = await tx.productVariant.findUniqueOrThrow({
+        where: { id: variantId },
+        include: { product: { select: { isMadeToOrder: true } } },
+      });
+      const nextBalance = current.stockQty + qty;
+
+      await tx.productVariant.update({
+        where: { id: variantId },
+        data: {
+          stockQty: nextBalance,
+          stockStatus: stockStatusFor({
+            stockQty: nextBalance,
+            lowStockThreshold: current.lowStockThreshold,
+            allowBackorder: current.allowBackorder,
+            isMadeToOrder: current.product.isMadeToOrder,
+          }),
+        },
+      });
+
+      await tx.inventoryLedger.create({
+        data: {
+          variantId,
+          delta: qty,
+          balanceAfter: nextBalance,
+          reason: 'CANCELLATION',
+          refType: ref.refType,
+          refId: ref.refId,
+          note: ref.note ?? null,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+        },
+      });
+
+      moved.push({ productId: current.productId, variantId, qty });
+    }
+
+    return moved;
+  },
+
+  /** After the commit that moved them: the storefront drops what it cached about these variants. */
+  announceStock(moved: { productId: string; variantId: string }[]): void {
+    for (const { productId, variantId } of moved) {
+      catalogEvents.emit('inventory.changed', { productId, variantId });
+    }
+  },
+
+  /**
    * Puts a returned line back on sale exactly once (AUDIT A-017).
    *
    * The line's `qtyRestocked` moves to `qtyReceived` through a predicated update in the SAME

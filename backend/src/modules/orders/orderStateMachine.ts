@@ -3,6 +3,7 @@ import type { Prisma } from '@prisma/client';
 import type { OrderStatus, PaymentStatus } from '@shared/enums';
 
 import { logger } from '../../config/logger';
+import { prisma } from '../../config/prisma';
 import { catalogEvents } from '../../events/catalogEvents';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
@@ -80,6 +81,11 @@ export interface TransitionContext {
    * `paymentStatus: 'PENDING'`, so a capture that claimed it first keeps its holds.
    */
   expect?: Prisma.OrderWhereInput;
+  /**
+   * Work that must commit with the status change or not at all (A-039: a cancelled order's sold
+   * units). It runs in the compare-and-set's transaction, and only for the caller that wins it.
+   */
+  within?: (tx: Prisma.TransactionClient) => Promise<void>;
 }
 
 /**
@@ -143,12 +149,23 @@ export const orderStateMachine = {
       });
     }
 
-    const won = await orderRepository.transitionStatus(
-      order.id,
-      from,
-      { status: to, ...(context.data ?? {}) },
-      context.expect,
-    );
+    const write = (client: Prisma.TransactionClient) =>
+      orderRepository.transitionStatus(
+        order.id,
+        from,
+        { status: to, ...(context.data ?? {}) },
+        context.expect,
+        client,
+      );
+
+    const { within } = context;
+    const won = within
+      ? await prisma.$transaction(async (tx) => {
+          if (!(await write(tx))) return false;
+          await within(tx);
+          return true;
+        })
+      : await write(prisma);
 
     if (!won) {
       const current = await orderRepository.findById(order.id);

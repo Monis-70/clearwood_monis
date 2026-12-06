@@ -89,7 +89,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0 — Audit                                            | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                                                                                                                                                                           |
 | 1 — P0 fixes                                         | A-001 – A-010, A-016, A-017; gate repairs A-160 and A-161 (found during Phase 1)                                                                                                                                                                                                 |
-| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests)                                                                                                                                                                          |
+| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-039 (P1, moved from Phase 5: BC-9 advertises the cancel, which until then kept a confirmed order's units off sale), A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests)                                                    |
 | 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026, A-027, A-028 (reconciliation part), A-029, A-031 – A-034, A-036 – A-038, A-040, A-075, A-076, A-078, A-080, A-083; A-163, A-164 (found during Phase 1) |
 | 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091; A-166 (found during Phase 1)                                                                                                                                                                                                                       |
 | 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1)                                                                                                                |
@@ -141,7 +141,7 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 | [A-036](#a-036) | P1  | LATENT | Credit notes misstate GST                                                                                                                        | 3     |
 | [A-037](#a-037) | P1  | LIVE   | Admin payment settings (COD switch and cap, hold time, capture mode, split, cancellation window) are saved but never read                        | 3     |
 | [A-038](#a-038) | P1  | LIVE   | COD money is never recorded, so delivered COD orders show nothing paid and cannot be refunded                                                    | 3     |
-| [A-039](#a-039) | P1  | LIVE   | Cancelling a confirmed order never returns its stock                                                                                             | 5     |
+| [A-039](#a-039) | P1  | LIVE   | Cancelling a confirmed order never returns its stock                                                                                             | 2     |
 | [A-040](#a-040) | P1  | LIVE   | The ledger verifier and reconciliation cannot see most of the money failures above                                                               | 3     |
 | [A-041](#a-041) | P1  | LIVE   | Shipment and return status writes are read-then-write; the compare-and-set helpers are never called                                              | 4     |
 | [A-042](#a-042) | P1  | LIVE   | Two concurrent shipment creates ship the same units twice                                                                                        | 4     |
@@ -741,7 +741,7 @@ P1 · COD · LIVE · CONFIRMED · Phase 3
 ### A-039
 
 **Cancelling a confirmed order never returns its stock.**
-P1 · order state machine, stock · LIVE · CONFIRMED · Phase 5
+P1 · order state machine, stock · LIVE · CONFIRMED · Phase 2 (moved from Phase 5 on 2026-12-06: BC-9 advertises the cancel to shoppers, so it must stop draining stock first)
 
 - **Evidence.** `backend/src/modules/orders/order.service.ts:314` allows cancelling CONFIRMED and PROCESSING orders; `:324` releases holds, but the reservations were CONSUMED at confirmation (`checkout.service.ts:589`), so nothing is released; the cancellation refund has no items (`order.service.ts:347`), so the restock loop (`refund.service.ts:862`) iterates nothing although `restockRequested` defaults to true (`schema.prisma:2099`).
 - **Impact.** Every pre-dispatch cancellation of a confirmed COD order permanently removes its units from sale.

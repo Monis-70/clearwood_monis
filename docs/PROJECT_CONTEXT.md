@@ -3271,3 +3271,43 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   picks the bar of the device asked for whatever the User-Agent, unchanged without it, ignores other
   keys, refuses `ALL`. `http-cache-headers.test.ts` - `device=ALL` and the announcement's explicit
   device do not vary on User-Agent, and `device=ALL` has one ETag for an iPhone and a desktop.
+
+### BC-9 + A-039 - an order says whether it can be cancelled, and a cancel gives its units back
+
+- **WHY**: the storefront's cancel page (12B) needs to know before it offers the button whether the
+  cancel endpoint would accept the order, from the same rule, not a copied status list (02B BC-9);
+  and once shoppers can cancel, a cancelled confirmed order must not keep its units off sale: its
+  holds became a sale at confirmation, so releasing holds gave nothing back (AUDIT A-039, moved from
+  Phase 5 for this reason).
+- **ENDPOINTS**: every `OrderDto` (`GET /me/orders/{orderNumber}`, `POST …/cancel`, the admin order
+  reads and status change); `POST /me/orders/{orderNumber}/cancel`, `POST /admin/orders/{id}/cancel`.
+- **RESPONSE CHANGE**: `OrderDto.cancellable: boolean` and `OrderDto.cancelBlockedReason`
+  (`CANCEL_BLOCKED_REASONS`: NOT_PLACED, PAYMENT_FAILED, DISPATCHED, DELIVERED, REFUNDED, CANCELLED,
+  EXPIRED; null when cancellable), both from `modules/orders/cancelRule.cancelDecision`, the one
+  function the cancel endpoint also enforces. **Deviation from 02B:** 02B named the reason
+  `cancelReason`, which already exists (why an order WAS cancelled) and keeps that meaning. The rule
+  is the old status list (PENDING_PAYMENT, CONFIRMED, PROCESSING) plus nothing handed to a courier:
+  an order's status can lag its parcels (CONFIRMED and PROCESSING cannot jump to SHIPPED), so
+  `fulfillmentStatus` PARTIALLY_FULFILLED or FULFILLED blocks it as DISPATCHED, and the cancel's
+  compare-and-set re-checks that. The refusal is still 409 `ORDER_NOT_CANCELLABLE`, now with
+  `details.reason` (the same code) beside `status` and `cancellable` (the statuses). A cancel of a
+  confirmed order puts its sold units back inside the status change's own transaction
+  (`TransitionContext.within`): per CONSUMED hold, in variant id order under the variant's row
+  lock, CONSUMED → RETURNED (new `RESERVATION_STATUSES` value) by a predicated update, `stockQty` up
+  and one CANCELLATION ledger row naming the order and the actor (`inventoryService.returnSold`);
+  the storefront caches drop after the commit. Only the cancel that wins the compare-and-set moves
+  anything, so cancels racing return the units once. Paid orders still get their REQUESTED refund
+  exactly as before; the customer's and the admin's cancel are the same call.
+- **BACKWARD COMPATIBILITY**: additive fields and an additive status value; the refusal keeps its
+  code. A confirmed order whose units already left with a courier while its status lagged is now
+  refused (it used to be cancelled and refunded with the goods on the road).
+- **NOT HERE**: A-030 (the admin status endpoint can still set CANCELLED without returning or
+  refunding anything) stays in Phase 5; the unpushed `work/phase1-2` branch's A-039 commit
+  (`db3b51f`, the return after the status change with a repair sweep) is superseded by this one.
+- **TESTS**: `orders-api.test.ts` (cancellation) - a paid order cancelled by its customer: flag
+  true before, false/CANCELLED after, stock 4 → 5, one CANCELLATION row (+1, actor the customer),
+  the hold RETURNED, the full refund REQUESTED, a second cancel 409 with nothing moved; a COD order
+  cancelled by an admin: stock back, one row, the ledger check passes; four cancels racing on a
+  two-unit order: stock back once (+2), one row, one refund; eleven blocked status/fulfilment pairs
+  report `cancellable: false` with the reason both cancel endpoints answer in their 409, and the
+  three cancellable statuses report true.

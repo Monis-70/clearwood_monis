@@ -64,8 +64,9 @@ export const orderRepository = {
     fromStatus: string,
     data: Prisma.OrderUpdateManyMutationInput,
     expect: Prisma.OrderWhereInput = {},
+    tx: Prisma.TransactionClient = prisma,
   ): Promise<boolean> {
-    const { count } = await prisma.order.updateMany({
+    const { count } = await tx.order.updateMany({
       where: { ...expect, id, status: fromStatus },
       data: { ...data, version: { increment: 1 } },
     });

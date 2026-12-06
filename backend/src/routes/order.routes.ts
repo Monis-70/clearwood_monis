@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
+import { CANCEL_BLOCKED_REASONS } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
   adminOrderListQuerySchema,
@@ -104,6 +105,14 @@ const orderSchema = registry.register(
       grandTotalPaise: z.number().int(),
       breakdown: anyObject.describe('The frozen PriceBreakdown — replayed, never re-quoted'),
       items: z.array(anyObject),
+      cancelReason: z.string().nullable().describe('Why the order was cancelled, once it is'),
+      cancellable: z
+        .boolean()
+        .describe('BC-9: whether the cancel endpoint would accept this order now (a hint)'),
+      cancelBlockedReason: z
+        .enum(CANCEL_BLOCKED_REASONS)
+        .nullable()
+        .describe('BC-9: why not, when `cancellable` is false'),
     })
     .passthrough(),
 );
@@ -260,11 +269,14 @@ registry.registerPath({
   tags: ['Orders'],
   summary: 'Cancel an order and release its holds',
   description:
-    'Allowed only in PENDING_PAYMENT, CONFIRMED or PROCESSING. A paid order also gets a Refund ' +
-    'row in REQUESTED for what is still refundable; executing that refund is Prompt 9B. The status ' +
-    'moves before any hold is released: if a payment was captured for an unpaid order a moment ' +
-    'earlier, the cancel answers 409 ORDER_CHANGED and can be repeated on the now-confirmed order; ' +
-    'a payment captured after the cancel is refunded in full (A-016).',
+    'Allowed only in PENDING_PAYMENT, CONFIRMED or PROCESSING with nothing handed to a courier ' +
+    '(BC-9: the same rule as `OrderDto.cancellable`; otherwise 409 ORDER_NOT_CANCELLABLE with ' +
+    '`details.reason`, a `cancelBlockedReason`). A confirmed order\u2019s sold units go back on ' +
+    'sale with the status, once, with one CANCELLATION ledger row each (A-039). A paid order also ' +
+    'gets a Refund row in REQUESTED for what is still refundable; executing that refund is Prompt ' +
+    '9B. The status moves before any hold is released: if a payment was captured for an unpaid ' +
+    'order a moment earlier, the cancel answers 409 ORDER_CHANGED and can be repeated on the ' +
+    'now-confirmed order; a payment captured after the cancel is refunded in full (A-016).',
   request: {
     params: orderNumberParamSchema,
     body: { content: { 'application/json': { schema: orderCancelSchema } } },

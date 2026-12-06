@@ -1650,6 +1650,212 @@ describe('cancellation', () => {
     expect(again.status).toBe(409);
     expect(again.body.error.code).toBe('ORDER_NOT_CANCELLABLE');
   });
+
+  const variantOf = async (slug: string) =>
+    (
+      await prisma.product.findUniqueOrThrow({
+        where: { slug },
+        include: { variants: { where: { deletedAt: null }, take: 1 } },
+      })
+    ).variants[0]!.id;
+  const stockOf = async (variantId: string) =>
+    (await prisma.productVariant.findUniqueOrThrow({ where: { id: variantId } })).stockQty;
+  const returnsOf = (orderId: string) =>
+    prisma.inventoryLedger.findMany({ where: { refId: orderId, reason: 'CANCELLATION' } });
+
+  it('puts a paid order’s sold unit back on sale once when its customer cancels, and still refunds it (A-039)', async () => {
+    const slug = 'nilgiri-rocking-chair';
+    const variantId = await variantOf(slug);
+    await setStockForProduct(slug, 5);
+
+    try {
+      const session = await customer('order.cancel.a039@example.com');
+      const order = await placeOrder({ slug, contact: newGuest() });
+      expect((await payFor(order)).status).toBe(200);
+      await prisma.order.update({
+        where: { id: order.orderId },
+        data: { customerId: session.id, isGuest: false },
+      });
+      expect(await stockOf(variantId)).toBe(4);
+
+      const path = `${API}/me/orders/${encodeURIComponent(order.orderNumber)}`;
+      expect((await as(session).get(path)).body.data).toMatchObject({
+        status: 'CONFIRMED',
+        cancellable: true,
+        cancelBlockedReason: null,
+      });
+
+      const cancelled = await as(session)
+        .post(`${path}/cancel`)
+        .send({ reason: 'CUSTOMER_REQUEST' });
+      expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+      expect(cancelled.body.data).toMatchObject({
+        status: 'CANCELLED',
+        cancellable: false,
+        cancelBlockedReason: 'CANCELLED',
+      });
+
+      expect(await stockOf(variantId)).toBe(5);
+      expect(await returnsOf(order.orderId)).toEqual([
+        expect.objectContaining({
+          variantId,
+          delta: 1,
+          balanceAfter: 5,
+          refType: 'ORDER',
+          actorType: 'CUSTOMER',
+          actorId: session.id,
+        }),
+      ]);
+      expect(
+        await prisma.stockReservation.findMany({
+          where: { orderId: order.orderId },
+          select: { status: true },
+        }),
+      ).toEqual([{ status: 'RETURNED' }]);
+      // Phase 1's refund is still recorded, for the whole amount.
+      expect(
+        await prisma.refund.findMany({
+          where: { orderId: order.orderId },
+          select: { amountPaise: true, status: true },
+        }),
+      ).toEqual([{ amountPaise: order.amountPaise, status: 'REQUESTED' }]);
+
+      const again = await as(session).post(`${path}/cancel`).send({ reason: 'CUSTOMER_REQUEST' });
+      expect(again.status).toBe(409);
+      expect(again.body.error.details.reason).toBe('CANCELLED');
+      expect(await stockOf(variantId)).toBe(5);
+      expect(await returnsOf(order.orderId)).toHaveLength(1);
+    } finally {
+      await setStockForProduct(slug, 500);
+    }
+  });
+
+  it('puts a confirmed COD order’s unit back once when an admin cancels it (A-039)', async () => {
+    const slug = 'mahseer-counter-stool';
+    const variantId = await variantOf(slug);
+    await setStockForProduct(slug, 3);
+
+    try {
+      // Under the COD limit, so it is confirmed - and its unit sold - the moment it is placed.
+      const order = await placeOrder({ slug, provider: 'COD', contact: newGuest() });
+      expect((await orderRepository.findById(order.orderId))!.status).toBe('CONFIRMED');
+      expect(await stockOf(variantId)).toBe(2);
+
+      const cancelled = await as(superAdmin)
+        .post(`${API}/admin/orders/${order.orderId}/cancel`)
+        .send({ reason: 'OUT_OF_STOCK' });
+      expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+
+      expect(await stockOf(variantId)).toBe(3);
+      expect(await returnsOf(order.orderId)).toEqual([
+        expect.objectContaining({ variantId, delta: 1, balanceAfter: 3 }),
+      ]);
+      expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.orderId));
+    } finally {
+      await setStockForProduct(slug, 500);
+    }
+  });
+
+  it('returns the units once when cancels race, and records one refund (A-039)', async () => {
+    const slug = 'konark-storage-bench';
+    const variantId = await variantOf(slug);
+    await setStockForProduct(slug, 4);
+
+    try {
+      const order = await placeOrder({ slug, qty: 2, contact: newGuest() });
+      expect((await payFor(order)).status).toBe(200);
+      expect(await stockOf(variantId)).toBe(2);
+
+      const outcomes = await Promise.allSettled(
+        Array.from({ length: 4 }, () =>
+          orderService.cancelForCustomer(null, order.orderNumber, { reason: 'CUSTOMER_REQUEST' }),
+        ),
+      );
+      expect(outcomes.some((outcome) => outcome.status === 'fulfilled')).toBe(true);
+      for (const outcome of outcomes) {
+        if (outcome.status === 'rejected') {
+          expect(outcome.reason).toMatchObject({
+            code: expect.stringMatching(/^(ORDER_NOT_CANCELLABLE|ORDER_CHANGED)$/),
+          });
+        }
+      }
+
+      expect(await stockOf(variantId)).toBe(4);
+      expect(await returnsOf(order.orderId)).toEqual([expect.objectContaining({ delta: 2 })]);
+      expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(1);
+    } finally {
+      await setStockForProduct(slug, 500);
+    }
+  });
+
+  it('reports cancellable exactly when both cancel endpoints accept, with the same reason (BC-9)', async () => {
+    const session = await customer('order.cancel.bc9@example.com');
+    const order = await placeOrder({ slug: 'arjun-wingback-lounge-chair', contact: newGuest() });
+    expect((await payFor(order)).status).toBe(200);
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { customerId: session.id, isGuest: false },
+    });
+    const path = `${API}/me/orders/${encodeURIComponent(order.orderNumber)}`;
+
+    // [status, fulfilment, reason]: a parcel can leave while the status still lags behind it.
+    const blocked: [string, string, string][] = [
+      ['CONFIRMED', 'PARTIALLY_FULFILLED', 'DISPATCHED'],
+      ['PROCESSING', 'FULFILLED', 'DISPATCHED'],
+      ['READY_TO_SHIP', 'UNFULFILLED', 'DISPATCHED'],
+      ['SHIPPED', 'FULFILLED', 'DISPATCHED'],
+      ['OUT_FOR_DELIVERY', 'FULFILLED', 'DISPATCHED'],
+      ['DELIVERED', 'FULFILLED', 'DELIVERED'],
+      ['RETURN_REQUESTED', 'FULFILLED', 'DELIVERED'],
+      ['PARTIALLY_REFUNDED', 'FULFILLED', 'REFUNDED'],
+      ['PAYMENT_FAILED', 'UNFULFILLED', 'PAYMENT_FAILED'],
+      ['EXPIRED', 'UNFULFILLED', 'EXPIRED'],
+      ['CANCELLED', 'CANCELLED', 'CANCELLED'],
+    ];
+
+    try {
+      for (const [status, fulfillmentStatus, reason] of blocked) {
+        await prisma.order.update({
+          where: { id: order.orderId },
+          data: { status, fulfillmentStatus },
+        });
+
+        const read = await as(session).get(path);
+        expect(read.body.data, status).toMatchObject({
+          cancellable: false,
+          cancelBlockedReason: reason,
+        });
+
+        const mine = await as(session).post(`${path}/cancel`).send({ reason: 'CUSTOMER_REQUEST' });
+        const admins = await as(superAdmin)
+          .post(`${API}/admin/orders/${order.orderId}/cancel`)
+          .send({ reason: 'CUSTOMER_REQUEST' });
+        for (const refused of [mine, admins]) {
+          expect(refused.status, `${status}/${fulfillmentStatus}`).toBe(409);
+          expect(refused.body.error).toMatchObject({
+            code: 'ORDER_NOT_CANCELLABLE',
+            details: { reason, status },
+          });
+        }
+      }
+
+      for (const status of ['PENDING_PAYMENT', 'CONFIRMED', 'PROCESSING']) {
+        await prisma.order.update({
+          where: { id: order.orderId },
+          data: { status, fulfillmentStatus: 'UNFULFILLED' },
+        });
+        expect((await as(session).get(path)).body.data, status).toMatchObject({
+          cancellable: true,
+          cancelBlockedReason: null,
+        });
+      }
+    } finally {
+      await prisma.order.update({
+        where: { id: order.orderId },
+        data: { status: 'CONFIRMED', fulfillmentStatus: 'UNFULFILLED' },
+      });
+    }
+  });
 });
 
 /* --------------------------------------------------------- guest tracking */

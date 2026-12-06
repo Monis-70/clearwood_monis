@@ -1,4 +1,5 @@
 import type {
+  CancelBlockedReason,
   CheckoutStep,
   FulfillmentStatus,
   OrderChannel,
@@ -141,7 +142,15 @@ export interface OrderDto {
   placedAt: string | null;
   confirmedAt: string | null;
   cancelledAt: string | null;
+  /** Why the order WAS cancelled (a refund reason code), once it is. */
   cancelReason: string | null;
+  /**
+   * BC-9: whether `POST /me/orders/{orderNumber}/cancel` would accept this order now - the same
+   * rule the endpoint enforces. A hint: a change in between still answers 409.
+   */
+  cancellable: boolean;
+  /** BC-9: why not, when `cancellable` is false; null when it is true. */
+  cancelBlockedReason: CancelBlockedReason | null;
   expiresAt: string | null;
   createdAt: string;
   version: number;

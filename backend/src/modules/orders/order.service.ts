@@ -1,4 +1,5 @@
 import type {
+  CancelBlockedReason,
   FulfillmentStatus,
   OrderChannel,
   OrderStatus,
@@ -47,10 +48,12 @@ import {
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
+import { inventoryService } from '../catalog-admin/inventory.service';
 import { notificationService } from '../notifications/notification.service';
 import { refundService } from '../payments/refund/refund.service';
 import { jsonColumn } from '../../utils/jsonColumn';
 
+import { CANCELLABLE_STATUSES, DISPATCHED_FULFILMENT, cancelDecision } from './cancelRule';
 import { checkoutService } from './checkout.service';
 import { ledgerIntegrityService } from './ledgerIntegrity.service';
 import { orderStateMachine } from './orderStateMachine';
@@ -145,6 +148,24 @@ function toTimelineDto(row: OrderWithDetail['history'][number]): OrderTimelineEn
   };
 }
 
+/** BC-9 — what the cancel endpoint would say now, from the same rule it enforces. */
+function cancelFlags(
+  order: OrderWithDetail,
+): Pick<OrderDto, 'cancellable' | 'cancelBlockedReason'> {
+  const decision = cancelDecision(order);
+  return { cancellable: decision.cancellable, cancelBlockedReason: decision.reason };
+}
+
+const NOT_CANCELLABLE_MESSAGE: Record<CancelBlockedReason, string> = {
+  NOT_PLACED: 'This order was never placed',
+  PAYMENT_FAILED: 'This order is waiting for a new payment and closes by itself if none comes',
+  DISPATCHED: 'This order is already with the courier, or about to be',
+  DELIVERED: 'This order has been delivered; ask for a return instead',
+  REFUNDED: 'This order has been refunded',
+  CANCELLED: 'This order is already cancelled',
+  EXPIRED: 'This order expired without being paid',
+};
+
 export const orderService = {
   toDto(order: OrderWithDetail): OrderDto {
     const shipping = order.addresses.find((row) => row.type === 'SHIPPING');
@@ -190,6 +211,7 @@ export const orderService = {
       confirmedAt: order.confirmedAt?.toISOString() ?? null,
       cancelledAt: order.cancelledAt?.toISOString() ?? null,
       cancelReason: order.cancelReason,
+      ...cancelFlags(order),
       expiresAt: order.expiresAt?.toISOString() ?? null,
       createdAt: order.createdAt.toISOString(),
       version: order.version,
@@ -297,7 +319,7 @@ export const orderService = {
   },
 
   /**
-   * Customer cancellation.
+   * Customer cancellation; the admin cancel is the same call with no customer.
    *
    * 9A stops at the Refund ROW: the money is recorded as owed and the holds are released, but the
    * provider refund is executed in 9B. Creating the row now means nothing is lost in between.
@@ -312,26 +334,43 @@ export const orderService = {
       throw AppError.notFound('Order not found', { orderNumber });
     }
 
-    const cancellable: OrderStatus[] = ['PENDING_PAYMENT', 'CONFIRMED', 'PROCESSING'];
-    if (!cancellable.includes(order.status as OrderStatus)) {
-      throw new AppError(
-        409,
-        'ORDER_NOT_CANCELLABLE',
-        `An order that is ${order.status} can no longer be cancelled here`,
-        { status: order.status, cancellable },
-      );
+    // BC-9 — the same rule `OrderDto.cancellable` reports.
+    const decision = cancelDecision(order);
+    if (!decision.cancellable) {
+      throw new AppError(409, 'ORDER_NOT_CANCELLABLE', NOT_CANCELLABLE_MESSAGE[decision.reason], {
+        status: order.status,
+        reason: decision.reason,
+        cancellable: CANCELLABLE_STATUSES,
+      });
     }
+
+    const actor = { actorType: customerId ? 'CUSTOMER' : 'SYSTEM', actorId: customerId };
+    let returned: { productId: string; variantId: string }[] = [];
 
     // A-016 — the status first: a capture that already claimed an unpaid order keeps it (the
     // cancel answers 409 ORDER_CHANGED and may be retried on the now-confirmed order), and money
-    // that arrives after this cancel is refunded by `checkoutService.confirmPayment`.
+    // that arrives after this cancel is refunded by `checkoutService.confirmPayment`. Nothing may
+    // have left with a courier since the rule was asked, either.
     const cancelled = await orderStateMachine.transition(order, 'CANCELLED', {
       note: input.note ?? input.reason,
-      actorType: customerId ? 'CUSTOMER' : 'SYSTEM',
-      actorId: customerId,
+      ...actor,
       data: { cancelledAt: new Date(), cancelReason: input.reason },
-      ...(order.status === 'PENDING_PAYMENT' ? { expect: { paymentStatus: 'PENDING' } } : {}),
+      expect: {
+        fulfillmentStatus: { notIn: DISPATCHED_FULFILMENT },
+        ...(order.status === 'PENDING_PAYMENT' ? { paymentStatus: 'PENDING' } : {}),
+      },
+      // A-039 — a confirmed order's holds became a sale; its units go back on sale with the
+      // status, in the same transaction, so of two cancels racing only the winner returns them.
+      within: async (tx) => {
+        returned = await inventoryService.returnSold(
+          tx,
+          order.id,
+          { refType: 'ORDER', refId: order.id, note: `order ${order.orderNumber} cancelled` },
+          actor,
+        );
+      },
     });
+    inventoryService.announceStock(returned);
 
     await checkoutService.releaseHolds(cancelled, 'CANCELLED');
 
