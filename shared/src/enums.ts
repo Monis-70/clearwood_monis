@@ -88,8 +88,19 @@ export const CHECKOUT_UNAVAILABLE_CODES = [
   'PINCODE',
   'LIMIT',
   'ONLINE_UNAVAILABLE',
+  /**
+   * A-026 (D2): the buyer's phone, email, device or connection already has as many undelivered
+   * cash-on-delivery orders as the payment settings allow.
+   */
+  'OPEN_ORDER_LIMIT',
+  /** A-026 (D2): the payment settings ask a guest to confirm their mobile number by a code first. */
+  'CONTACT_UNVERIFIED',
 ] as const;
 export type CheckoutUnavailableCode = (typeof CHECKOUT_UNAVAILABLE_CODES)[number];
+
+/** A-026 (D2): whether a guest must confirm their mobile number by a one-time code before COD. */
+export const COD_GUEST_VERIFICATION_MODES = ['OFF', 'OTP'] as const;
+export type CodGuestVerificationMode = (typeof COD_GUEST_VERIFICATION_MODES)[number];
 
 export const PAYMENT_METHOD_TYPES = [
   'CARD',

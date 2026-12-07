@@ -80,6 +80,7 @@ interface CheckoutBody {
   issues: { code: string; severity: string; lineId: string | null }[];
   isCheckoutReady: boolean;
   codAvailable: boolean;
+  contactPhoneVerified: boolean;
   expiresAt: string;
 }
 
@@ -1672,6 +1673,252 @@ describe('the admin payment settings are in effect (A-037)', () => {
     expect(read.body.data).toMatchObject({
       autoConfirmCod: true,
       availability: { onlinePayments: true, split: true },
+    });
+  });
+});
+
+/* ------------------------------------------------- guest cash on delivery (A-026) */
+
+describe('guest cash on delivery is capped and can ask for a confirmed number (A-026)', () => {
+  type Settings = Record<string, unknown>;
+  let original: Settings;
+
+  const settings = (body: Settings) => as(superAdmin).put('/admin/payments/settings').send(body);
+
+  const methodOf = (session: CheckoutBody, provider: string) =>
+    session.methods.find((method) => method.provider === provider)!;
+
+  /** A guest - a fresh browser unless one is passed - with one item and an open checkout. */
+  async function codSession(
+    slug: string,
+    contact: { email?: string; phone?: string },
+    shopper = new Shopper(),
+  ): Promise<{ shopper: Shopper; session: CheckoutBody }> {
+    const added = await shopper.post('/cart/items', { ...(await lineOf(slug)), qty: 1 });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    const init = await shopper.post('/checkout/init', {
+      contact,
+      shippingAddress: MUMBAI,
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    return { shopper, session: init.body.data as CheckoutBody };
+  }
+
+  beforeAll(async () => {
+    const read = await as(superAdmin).get('/admin/payments/settings');
+    expect(read.status).toBe(200);
+    const writable: Settings = { ...(read.body.data as Settings) };
+    delete writable.availability;
+    delete writable.autoConfirmCod;
+    original = writable;
+  });
+
+  afterEach(async () => {
+    const restored = await settings(original);
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+  });
+
+  it('refuses a third undelivered COD order on one phone, and takes it once one is delivered', async () => {
+    const saved = await settings({
+      codMaxOpenPerPhone: 2,
+      codMaxOpenPerEmail: 50,
+      codMaxOpenPerDevice: 50,
+    });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    const phone = newContact().phone;
+
+    const placed: string[] = [];
+    for (const index of [1, 2]) {
+      const { shopper, session } = await codSession('goli-pouffe', {
+        phone,
+        email: `cap.${TAG}.${index}@example.com`,
+      });
+      const response = await place(shopper, session.id, 'COD');
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      placed.push(response.body.data.orderId as string);
+    }
+
+    const third = await codSession('goli-pouffe', { phone, email: `cap.${TAG}.3@example.com` });
+    expect(methodOf(third.session, 'COD')).toMatchObject({
+      isAvailable: false,
+      unavailableReason: 'Too many cash-on-delivery orders are waiting to be delivered',
+      unavailableCode: 'OPEN_ORDER_LIMIT',
+    });
+    // Paying online is still offered to the same buyer.
+    expect(methodOf(third.session, 'RAZORPAY')).toMatchObject({ isAvailable: true });
+
+    const refused = await place(third.shopper, third.session.id, 'COD');
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'COD_UNAVAILABLE',
+      details: { unavailableCode: 'OPEN_ORDER_LIMIT' },
+    });
+    expect(await prisma.order.count({ where: { cartId: third.session.cartId } })).toBe(0);
+
+    // Delivered, an order no longer counts: the third one is taken.
+    await prisma.order.update({ where: { id: placed[0]! }, data: { status: 'DELIVERED' } });
+    const accepted = await place(third.shopper, third.session.id, 'COD');
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(201);
+  });
+
+  it('lets exactly the cap through when placements for one phone race', async () => {
+    expect(
+      (await settings({ codMaxOpenPerPhone: 3, codMaxOpenPerEmail: 50, codMaxOpenPerDevice: 50 }))
+        .status,
+    ).toBe(200);
+    const phone = newContact().phone;
+    // One order first: every racing session is then quoted for a returning buyer (A-005), so a
+    // first-order price cannot change under them and only the cap can refuse them.
+    const earlier = await codSession('paas-sofa-side-table', {
+      phone,
+      email: `race.${TAG}.first@example.com`,
+    });
+    expect((await place(earlier.shopper, earlier.session.id, 'COD')).status).toBe(201);
+
+    const ready: { shopper: Shopper; session: CheckoutBody }[] = [];
+    for (let index = 0; index < 6; index += 1) {
+      ready.push(
+        await codSession('paas-sofa-side-table', {
+          phone,
+          email: `race.${TAG}.${index}@example.com`,
+        }),
+      );
+    }
+
+    const results = await Promise.all(
+      ready.map(({ shopper, session }) => place(shopper, session.id, 'COD')),
+    );
+
+    const outcomes = JSON.stringify(
+      results.map((response) => [response.status, response.body.error?.code ?? null]),
+    );
+    const accepted = results.filter((response) => response.status === 201);
+    const refused = results.filter((response) => response.status === 422);
+    expect(accepted.length, outcomes).toBe(2);
+    expect(refused.length, outcomes).toBe(4);
+    for (const response of refused) {
+      expect(response.body.error.details.unavailableCode).toBe('OPEN_ORDER_LIMIT');
+    }
+    expect(
+      await prisma.order.count({ where: { guestPhone: phone, status: { not: 'EXPIRED' } } }),
+    ).toBe(3);
+  });
+
+  it('counts one email whatever the phone, and one device whatever the contact', async () => {
+    expect(
+      (await settings({ codMaxOpenPerPhone: 50, codMaxOpenPerEmail: 1, codMaxOpenPerDevice: 50 }))
+        .status,
+    ).toBe(200);
+    const email = `one.mail.${TAG}@example.com`;
+    const first = await codSession('mahseer-counter-stool', { email, phone: newContact().phone });
+    expect((await place(first.shopper, first.session.id, 'COD')).status).toBe(201);
+    const second = await codSession('mahseer-counter-stool', { email, phone: newContact().phone });
+    expect(methodOf(second.session, 'COD').unavailableCode).toBe('OPEN_ORDER_LIMIT');
+
+    expect(
+      (await settings({ codMaxOpenPerPhone: 50, codMaxOpenPerEmail: 50, codMaxOpenPerDevice: 1 }))
+        .status,
+    ).toBe(200);
+    const device = new Shopper();
+    const mine = await codSession('mahseer-counter-stool', newContact(), device);
+    expect((await place(device, mine.session.id, 'COD')).status).toBe(201);
+    const again = await codSession('mahseer-counter-stool', newContact(), device);
+    expect(methodOf(again.session, 'COD').unavailableCode).toBe('OPEN_ORDER_LIMIT');
+    const refused = await place(device, again.session.id, 'COD');
+    expect(refused.body.error?.details).toMatchObject({ unavailableCode: 'OPEN_ORDER_LIMIT' });
+  });
+
+  it('asks a guest to confirm the mobile number by a code before paying on delivery', async () => {
+    expect((await settings({ codGuestVerification: 'OTP' })).status).toBe(200);
+    const contact = newContact();
+    const { shopper, session } = await codSession('taal-bar-stool', contact);
+
+    expect(session.contactPhoneVerified).toBe(false);
+    expect(methodOf(session, 'COD')).toMatchObject({
+      isAvailable: false,
+      unavailableReason: 'Confirm your mobile number with a code to pay on delivery',
+      unavailableCode: 'CONTACT_UNVERIFIED',
+    });
+    const refused = await place(shopper, session.id, 'COD');
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'COD_UNAVAILABLE',
+      message: 'Confirm your mobile number with the code we send you to pay on delivery.',
+      details: { unavailableCode: 'CONTACT_UNVERIFIED' },
+    });
+
+    const sent = await shopper.post(`/checkout/${session.id}/contact/code`);
+    expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+    expect(sent.body.data).toMatchObject({
+      channel: 'SMS',
+      destination: `${'*'.repeat(contact.phone.length - 4)}${contact.phone.slice(-4)}`,
+    });
+    const code = sent.body.data.devCode as string;
+    const wrong = await shopper.post(`/checkout/${session.id}/contact/verify`, {
+      code: code === '000000' ? '111111' : '000000',
+    });
+    expect(wrong.status, JSON.stringify(wrong.body)).toBe(400);
+    expect(wrong.body.error.code).toBe('OTP_INVALID');
+
+    const verified = await shopper.post(`/checkout/${session.id}/contact/verify`, { code });
+    expect(verified.status, JSON.stringify(verified.body)).toBe(200);
+    expect(verified.body.data.contactPhoneVerified).toBe(true);
+    expect(methodOf(verified.body.data as CheckoutBody, 'COD')).toMatchObject({
+      isAvailable: true,
+      unavailableCode: null,
+    });
+
+    // Another number is not the confirmed one.
+    const changed = await shopper.patch(`/checkout/${session.id}`, {
+      contact: { phone: newContact().phone },
+    });
+    expect(changed.body.data.contactPhoneVerified).toBe(false);
+    expect(methodOf(changed.body.data as CheckoutBody, 'COD').unavailableCode).toBe(
+      'CONTACT_UNVERIFIED',
+    );
+    const back = await shopper.patch(`/checkout/${session.id}`, {
+      contact: { phone: contact.phone },
+    });
+    expect(back.body.data.contactPhoneVerified).toBe(true);
+
+    const placed = await place(shopper, session.id, 'COD');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+  });
+
+  it('asks only a guest who pays on delivery, and says why a code is not sent', async () => {
+    const off = await codSession('chai-balcony-table', newContact());
+    const notNeeded = await off.shopper.post(`/checkout/${off.session.id}/contact/code`);
+    expect(notNeeded.status, JSON.stringify(notNeeded.body)).toBe(409);
+    expect(notNeeded.body.error.code).toBe('CONTACT_CODE_NOT_NEEDED');
+
+    expect((await settings({ codGuestVerification: 'OTP' })).status).toBe(200);
+    const emailOnly = await codSession('chai-balcony-table', {
+      email: `no.phone.${TAG}@example.com`,
+    });
+    expect(methodOf(emailOnly.session, 'COD')).toMatchObject({
+      unavailableCode: 'CONTACT_UNVERIFIED',
+      unavailableReason: 'Add your mobile number and confirm it with a code to pay on delivery',
+    });
+    const noPhone = await emailOnly.shopper.post(`/checkout/${emailOnly.session.id}/contact/code`);
+    expect(noPhone.status, JSON.stringify(noPhone.body)).toBe(422);
+    expect(noPhone.body.error).toMatchObject({
+      code: 'CONTACT_PHONE_REQUIRED',
+      details: { field: 'contact.phone' },
+    });
+
+    // Signed in, the account is the buyer: no code is asked.
+    const buyer = await customer('cod-signed-in');
+    await as(buyer)
+      .post('/cart/items')
+      .send({ ...(await lineOf('chai-balcony-table')), qty: 1 });
+    const init = await as(buyer)
+      .post('/checkout/init')
+      .send({ shippingAddress: MUMBAI, sameAsShipping: true });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    expect(methodOf(init.body.data as CheckoutBody, 'COD')).toMatchObject({
+      isAvailable: true,
+      unavailableCode: null,
     });
   });
 });

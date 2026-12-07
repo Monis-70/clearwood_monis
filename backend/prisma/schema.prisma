@@ -1759,6 +1759,9 @@ model Order {
   giftMessage  String? @db.VarChar(1000)
 
   ipAddress String? @db.VarChar(45)
+  /// A-026 (D2) - the guest's device: the session id of the signed cart cookie the order was
+  /// placed with (NULL when signed in), so cash-on-delivery orders can be capped per device.
+  deviceId  String? @db.VarChar(64)
   userAgent String? @db.VarChar(512)
   referrer  String? @db.VarChar(512)
   utmJson   String? @db.LongText
@@ -1813,6 +1816,9 @@ model Order {
   /// A-005: "first order" and "once per customer" find a guest's earlier orders by their contact.
   @@index([guestEmail])
   @@index([guestPhone])
+  /// A-026 (D2): undelivered COD orders per device, and placed per connection in a day.
+  @@index([deviceId])
+  @@index([ipAddress, placedAt])
 }
 
 model OrderItem {
@@ -2311,12 +2317,16 @@ model CheckoutSession {
   /// Inline addresses for guests, snapshotted onto the order at placement.
   addressesJson     String? @db.LongText
 
-  paymentProvider   String? @db.VarChar(64)
-  paymentMethodHint String? @db.VarChar(64)
-  contactEmail      String? @db.VarChar(191)
-  contactPhone      String? @db.VarChar(32)
-  customerNote      String? @db.VarChar(1000)
-  giftMessage       String? @db.VarChar(1000)
+  paymentProvider      String?   @db.VarChar(64)
+  paymentMethodHint    String?   @db.VarChar(64)
+  contactEmail         String?   @db.VarChar(191)
+  contactPhone         String?   @db.VarChar(32)
+  /// A-026 (D2) - the mobile number a one-time code confirmed for this session, and when. The
+  /// number is verified only while it equals `contactPhone`: changing the number un-verifies it.
+  contactVerifiedPhone String?   @db.VarChar(32)
+  contactVerifiedAt    DateTime?
+  customerNote         String?   @db.VarChar(1000)
+  giftMessage          String?   @db.VarChar(1000)
 
   quoteHash        String   @db.Char(64)
   quotedTotalPaise Int
@@ -2331,6 +2341,19 @@ model CheckoutSession {
 
   @@index([cartId])
   @@index([status, expiresAt])
+}
+
+/// A-026 (D2) - one row per thing a cash-on-delivery cap counts (a phone, an email, a device, a
+/// connection), named only by a SHA-256 of it. A COD placement locks the rows of its own keys in
+/// its transaction before it counts, so two placements for the same phone cannot both see room
+/// under the cap. Nothing else is stored; a row unused for long is safe to delete (A-114).
+model CodGuard {
+  id        String   @id @default(cuid()) @db.VarChar(64)
+  keyHash   String   @unique @db.Char(64)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([updatedAt])
 }
 
 // ---------------------------------------------------------------------------

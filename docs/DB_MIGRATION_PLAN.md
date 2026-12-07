@@ -469,6 +469,30 @@ where it acts (A-037), so after this release the admin's values, not the env, ar
 - Rollback: nothing to do for the row (the previous release never read it). The previous release
   reads the env again for COD and the hold.
 
+## 4s. `20261207110000_guest_cod_limits` (production program Phase 3, AUDIT A-026, lead decision D2)
+
+Additive: `Order.deviceId VARCHAR(64) NULL` (the guest's device - the session id of the signed cart
+cookie the order was placed with; NULL when signed in) with `Order_deviceId_idx`, the index
+`Order_ipAddress_placedAt_idx` (COD orders placed from one connection in 24 hours),
+`CheckoutSession.contactVerifiedPhone VARCHAR(32) NULL` and `contactVerifiedAt DATETIME(3) NULL`
+(the mobile number a one-time code confirmed for the session), and the table `CodGuard` (`keyHash
+CHAR(64)` unique: a SHA-256 of a phone, email, device or connection a COD cap counts; a COD
+placement locks the rows of its keys in its transaction before it counts, so racing placements for
+one phone are counted one after another). The seed adds five create-only payment settings:
+`payment.cod.max_open_per_phone` 2, `payment.cod.max_open_per_email` 2,
+`payment.cod.max_open_per_device` 3, `payment.cod.max_per_ip_per_day` 5 and
+`payment.cod.guest_verification` OFF.
+
+- Online safety: MySQL 8 adds the columns in place (`ALGORITHM=INSTANT`), builds both indexes online
+  (`LOCK=NONE`) and creates an empty table. Existing orders read `deviceId` NULL: they are counted
+  per phone, email and connection, not per device. No backfill.
+- After deploying: run the seed (it creates the five settings, create-only), then check them in
+  `GET /api/v1/admin/payments/settings`. Leave `codGuestVerification` OFF until a real OTP driver
+  delivers codes: the API refuses OTP while `OTP_DRIVER=log` in production.
+- Rollback: drop the table, the two indexes and the three columns; the previous release neither
+  caps nor verifies. `CodGuard` rows hold nothing but hashes; delete any not used for 30 days at
+  will (the purge is A-114, Phase 5).
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

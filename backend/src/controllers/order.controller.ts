@@ -4,6 +4,7 @@ import type { IdParam } from '@shared/schemas/common';
 import type {
   AdminOrderListQuery,
   AdminOrderStatusInput,
+  CheckoutContactVerifyInput,
   CheckoutInitInput,
   CheckoutPatchInput,
   MyOrderListQuery,
@@ -72,17 +73,47 @@ export const checkoutController = {
     const owner = ownerOf(req, res);
     const cart = await cartService.getOrCreate(cartIdentity.resolve(req));
 
-    created(res, await checkoutService.init(cart, req.body as CheckoutInitInput, owner));
+    created(
+      res,
+      await checkoutService.init(cart, req.body as CheckoutInitInput, owner, metaOf(req)),
+    );
   },
 
   async get(req: Request, res: Response): Promise<void> {
     const { sessionId } = req.params as { sessionId: string };
-    ok(res, await checkoutService.get(sessionId, ownerOf(req)));
+    ok(res, await checkoutService.get(sessionId, ownerOf(req), metaOf(req)));
   },
 
   async patch(req: Request, res: Response): Promise<void> {
     const { sessionId } = req.params as { sessionId: string };
-    ok(res, await checkoutService.patch(sessionId, req.body as CheckoutPatchInput, ownerOf(req)));
+    ok(
+      res,
+      await checkoutService.patch(
+        sessionId,
+        req.body as CheckoutPatchInput,
+        ownerOf(req),
+        metaOf(req),
+      ),
+    );
+  },
+
+  /** A-026 (D2): a one-time code to the session's mobile number, before paying on delivery. */
+  async requestContactCode(req: Request, res: Response): Promise<void> {
+    const { sessionId } = req.params as { sessionId: string };
+    ok(res, await checkoutService.requestContactCode(sessionId, ownerOf(req), metaOf(req)));
+  },
+
+  async verifyContact(req: Request, res: Response): Promise<void> {
+    const { sessionId } = req.params as { sessionId: string };
+    ok(
+      res,
+      await checkoutService.verifyContact(
+        sessionId,
+        req.body as CheckoutContactVerifyInput,
+        ownerOf(req),
+        metaOf(req),
+      ),
+    );
   },
 
   /** L1 — the body carries a provider and nothing that could influence the amount. */

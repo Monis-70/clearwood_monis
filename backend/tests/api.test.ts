@@ -290,6 +290,8 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/checkout/verify',
       '/api/v1/checkout/{sessionId}',
       '/api/v1/checkout/{sessionId}/abandon',
+      '/api/v1/checkout/{sessionId}/contact/code',
+      '/api/v1/checkout/{sessionId}/contact/verify',
       '/api/v1/checkout/{sessionId}/place',
       '/api/v1/content/announcement',
       '/api/v1/content/banners',

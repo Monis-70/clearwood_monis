@@ -9,9 +9,15 @@ import type {
   VerifyPaymentOutcome,
 } from '@shared/enums';
 import type { AddressCreateInput } from '@shared/schemas/cart';
-import type { CheckoutInitInput, CheckoutPatchInput, PlaceOrderInput } from '@shared/schemas/order';
+import type {
+  CheckoutContactVerifyInput,
+  CheckoutInitInput,
+  CheckoutPatchInput,
+  PlaceOrderInput,
+} from '@shared/schemas/order';
 import type { CartIssueDto } from '@shared/types/cart';
 import type {
+  CheckoutContactCodeDto,
   CheckoutPaymentMethodDto,
   CheckoutSessionDto,
   OrderAddressDto,
@@ -42,12 +48,15 @@ import {
   checkoutSessionRepository,
   orderRepository,
   stockReservationRepository,
+  type CodIdentityKeys,
   type OrderWithDetail,
 } from '../../repositories/order.repository';
 import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
+import { otpService } from '../auth/otp.service';
 import { notificationService } from '../notifications/notification.service';
 
+import { codLimits, isPhoneVerified, maskPhone, type CodCapKind } from './codLimits';
 import { orderNumberService } from './orderNumber.service';
 import { COMMITTED_STATUSES, orderStateMachine, type TransitionContext } from './orderStateMachine';
 
@@ -113,6 +122,30 @@ interface ResolvedAddresses {
   billing: OrderAddressDto;
   shippingAddressId: string | null;
   billingAddressId: string | null;
+}
+
+/**
+ * A-026 (D2) - what stands between this buyer and cash on delivery beyond the shop's switches: a
+ * cap they reached (a forecast while showing the session; place decides in its transaction) and,
+ * for a guest, a mobile number not yet confirmed by a code.
+ */
+interface CodGates {
+  capReached: CodCapKind | null;
+  needsCode: boolean;
+  phoneMissing: boolean;
+}
+
+const NO_GATES: CodGates = { capReached: null, needsCode: false, phoneMissing: false };
+
+/** The words a shopper reads when the open-order cap stops cash on delivery. */
+const OPEN_ORDER_LIMIT_MESSAGE =
+  'Cash on delivery isn’t available for this order: too many cash-on-delivery orders are ' +
+  'already waiting to be delivered. It opens again once an earlier order arrives.';
+
+function contactCodeMessage(phoneMissing: boolean): string {
+  return phoneMissing
+    ? 'Add your mobile number and confirm it with the code we send you to pay on delivery.'
+    : 'Confirm your mobile number with the code we send you to pay on delivery.';
 }
 
 /**
@@ -198,6 +231,7 @@ export const checkoutService = {
     cart: CartWithItems,
     input: CheckoutInitInput,
     owner: CheckoutOwner,
+    meta: RequestMeta = {},
   ): Promise<CheckoutSessionDto> {
     if (cartPricingService.activeItems(cart).length === 0) {
       throw new AppError(422, 'CART_EMPTY', 'There is nothing in your cart to check out');
@@ -273,18 +307,21 @@ export const checkoutService = {
       ? await checkoutSessionRepository.update(existing.id, payload)
       : await checkoutSessionRepository.create(payload);
 
-    const codBreakdown = await this.codQuote(cart, owner.customerId, contact, breakdown, settings);
-    return this.toDto(session, {
+    return this.present(session, owner, cart, {
       breakdown,
-      codBreakdown,
       issues: validation.issues,
       serviceability,
       settings,
+      ip: meta.ip ?? null,
     });
   },
 
   /** Re-quotes on every read, so "the price changed while you were away" is always detectable. */
-  async get(sessionId: string, owner: CheckoutOwner): Promise<CheckoutSessionDto> {
+  async get(
+    sessionId: string,
+    owner: CheckoutOwner,
+    meta: RequestMeta = {},
+  ): Promise<CheckoutSessionDto> {
     const session = await this.owned(sessionId, owner);
     const cart = await cartService.reload(session.cartId);
     const contact = sessionContactOf(owner, session);
@@ -304,13 +341,12 @@ export const checkoutService = {
       ? await shippingService.serviceability(addresses.shipping.pincode)
       : null;
 
-    const codBreakdown = await this.codQuote(cart, owner.customerId, contact, breakdown, settings);
-    return this.toDto(session, {
+    return this.present(session, owner, cart, {
       breakdown,
-      codBreakdown,
       issues: validation.issues,
       serviceability,
       settings,
+      ip: meta.ip ?? null,
     });
   },
 
@@ -318,6 +354,7 @@ export const checkoutService = {
     sessionId: string,
     input: CheckoutPatchInput,
     owner: CheckoutOwner,
+    meta: RequestMeta = {},
   ): Promise<CheckoutSessionDto> {
     const session = await this.owned(sessionId, owner);
     if (session.orderId) {
@@ -387,7 +424,7 @@ export const checkoutService = {
       quotedAt: new Date(),
     });
 
-    return this.get(sessionId, owner);
+    return this.get(sessionId, owner, meta);
   },
 
   /* ------------------------------------------------------------- place */
@@ -534,7 +571,30 @@ export const checkoutService = {
       provider === 'COD'
         ? await this.codQuote(cart, owner.customerId, contact, breakdown, settings)
         : breakdown;
-    await this.assertProviderAllowed(provider, priced.grandTotalPaise, cart, settings);
+    const codAvailable =
+      provider === 'COD' && cart.pincode
+        ? (await shippingService.serviceability(cart.pincode)).codAvailable
+        : true;
+    // A-026 (D2) - the buyer's caps and a guest's confirmed number. The cap is counted again in the
+    // placement's transaction, under the guard of each key: that count decides.
+    const cod =
+      provider === 'COD'
+        ? await this.codGates(
+            owner,
+            session,
+            settings,
+            meta.ip,
+            codAvailable,
+            priced.grandTotalPaise,
+          )
+        : { gates: NO_GATES, identity: null };
+    await this.assertProviderAllowed(
+      provider,
+      priced.grandTotalPaise,
+      codAvailable,
+      settings,
+      cod.gates,
+    );
 
     const addresses = this.addressesOf(session);
     if (!addresses.shipping) {
@@ -557,6 +617,7 @@ export const checkoutService = {
       provider,
       meta,
       settings,
+      codIdentity: cod.identity,
     });
 
     if (provider === 'COD') return this.confirmCod(order, owner);
@@ -900,17 +961,7 @@ export const checkoutService = {
   /* -------------------------------------------------------------- COD */
 
   async confirmCod(order: OrderWithDetail, owner: CheckoutOwner): Promise<PlaceOrderResultDto> {
-    await paymentRepository.create({
-      orderId: order.id,
-      provider: 'COD',
-      method: 'COD',
-      status: 'PENDING',
-      attemptNumber: 1,
-      amountPaise: order.grandTotalPaise,
-      // Cash never passes through the provider, so there is nothing to transfer.
-      isTransferable: false,
-    });
-
+    // Its PENDING COD payment row was written with the order, in the placement's transaction.
     await this.commitHolds(order);
 
     const confirmed = await orderStateMachine.transition(order, 'CONFIRMED', {
@@ -1088,6 +1139,90 @@ export const checkoutService = {
     return count;
   },
 
+  /* ------------------------------------- a guest's mobile number (A-026, D2) */
+
+  /**
+   * Sends a one-time code to the session's mobile number, when this checkout needs one before
+   * paying on delivery (methods[] COD says CONTACT_UNVERIFIED). The code is otp.service's: hashed,
+   * single-use, limited per number and per hour. Where no code can be delivered the route is off.
+   */
+  async requestContactCode(
+    sessionId: string,
+    owner: CheckoutOwner,
+    meta: RequestMeta = {},
+  ): Promise<CheckoutContactCodeDto> {
+    const session = await this.owned(sessionId, owner);
+    if (session.orderId) {
+      throw new AppError(409, 'CHECKOUT_ALREADY_PLACED', 'This checkout already created an order');
+    }
+
+    const settings = await paymentSettingsService.read();
+    if (!codLimits.needsCode(owner, session, settings)) {
+      throw new AppError(
+        409,
+        'CONTACT_CODE_NOT_NEEDED',
+        isPhoneVerified(session)
+          ? 'Your mobile number is already confirmed'
+          : 'This checkout does not need a code',
+        { contactPhoneVerified: isPhoneVerified(session) },
+      );
+    }
+    if (!session.contactPhone) {
+      throw new AppError(
+        422,
+        'CONTACT_PHONE_REQUIRED',
+        'Add your mobile number first, then ask for a code',
+        { field: 'contact.phone' },
+      );
+    }
+
+    const issued = await otpService.issue({
+      destination: session.contactPhone,
+      purpose: 'ORDER_CONFIRM',
+      channel: 'SMS',
+      ip: meta.ip ?? null,
+    });
+
+    return {
+      destination: maskPhone(session.contactPhone),
+      channel: 'SMS',
+      expiresInSeconds: issued.expiresInSeconds,
+      resendAfterSeconds: issued.resendAfterSeconds,
+      ...(issued.devCode ? { devCode: issued.devCode } : {}),
+    };
+  },
+
+  /** Checks the code; the session's number is then confirmed until it is changed. */
+  async verifyContact(
+    sessionId: string,
+    input: CheckoutContactVerifyInput,
+    owner: CheckoutOwner,
+    meta: RequestMeta = {},
+  ): Promise<CheckoutSessionDto> {
+    const session = await this.owned(sessionId, owner);
+    if (session.orderId) {
+      throw new AppError(409, 'CHECKOUT_ALREADY_PLACED', 'This checkout already created an order');
+    }
+    if (!session.contactPhone) {
+      throw new AppError(
+        422,
+        'CONTACT_PHONE_REQUIRED',
+        'Add your mobile number first, then ask for a code',
+        { field: 'contact.phone' },
+      );
+    }
+
+    await otpService.verify(session.contactPhone, input.code, 'ORDER_CONFIRM');
+    // The number the code went to. Changed meanwhile, the session's number differs from it and is
+    // simply not confirmed (isPhoneVerified compares the two).
+    await checkoutSessionRepository.update(session.id, {
+      contactVerifiedPhone: session.contactPhone,
+      contactVerifiedAt: new Date(),
+    });
+
+    return this.get(sessionId, owner, meta);
+  },
+
   /* ------------------------------------------------------------ helpers */
 
   async quote(
@@ -1232,6 +1367,7 @@ export const checkoutService = {
     amountPaise: number,
     codAvailable: boolean,
     settings: PaymentSettingsDto,
+    gates: CodGates = NO_GATES,
   ): [CheckoutUnavailableCode, string] | null {
     if (!settings.codEnabled || !settings.methodsEnabled.includes('COD')) {
       return ['DISABLED', 'Cash on delivery is switched off'];
@@ -1240,14 +1376,58 @@ export const checkoutService = {
     if (amountPaise > settings.codMaxOrderPaise) {
       return ['LIMIT', 'This order is too large for cash on delivery'];
     }
+    // A-026 (D2): a cap the buyer reached outranks the code - confirming a number cannot lift it.
+    if (gates.capReached) {
+      return ['OPEN_ORDER_LIMIT', 'Too many cash-on-delivery orders are waiting to be delivered'];
+    }
+    if (gates.needsCode) {
+      return [
+        'CONTACT_UNVERIFIED',
+        gates.phoneMissing
+          ? 'Add your mobile number and confirm it with a code to pay on delivery'
+          : 'Confirm your mobile number with a code to pay on delivery',
+      ];
+    }
     return null;
+  },
+
+  /**
+   * A-026 (D2) - the gates of a COD order for this buyer, asked only when the shop's switches
+   * would offer it. While showing a session the cap count is a forecast; place counts again in its
+   * transaction, under the guard of each key, and that count decides.
+   */
+  async codGates(
+    owner: CheckoutOwner,
+    session: NonNullable<SessionRow>,
+    settings: PaymentSettingsDto,
+    ip: string | null | undefined,
+    codAvailable: boolean,
+    amountPaise: number,
+  ): Promise<{ gates: CodGates; identity: CodIdentityKeys | null }> {
+    if (this.codRefusal(amountPaise, codAvailable, settings) !== null) {
+      return { gates: NO_GATES, identity: null };
+    }
+    const identity = await codLimits.identityOf(
+      owner,
+      { email: session.contactEmail, phone: session.contactPhone },
+      ip,
+    );
+    return {
+      identity,
+      gates: {
+        capReached: await codLimits.reached(identity, settings),
+        needsCode: codLimits.needsCode(owner, session, settings),
+        phoneMissing: !session.contactPhone,
+      },
+    };
   },
 
   async assertProviderAllowed(
     provider: PaymentProvider,
     amountPaise: number,
-    cart: CartWithItems,
+    codAvailable: boolean,
     settings: PaymentSettingsDto,
+    gates: CodGates = NO_GATES,
   ): Promise<void> {
     if (provider !== 'COD') {
       const refusal = this.onlineRefusal(settings);
@@ -1269,44 +1449,43 @@ export const checkoutService = {
       return;
     }
 
-    const codAvailable = cart.pincode
-      ? (await shippingService.serviceability(cart.pincode)).codAvailable
-      : true;
-    const refusal = this.codRefusal(amountPaise, codAvailable, settings);
-
-    if (refusal?.[0] === 'DISABLED') {
-      throw new AppError(422, 'COD_UNAVAILABLE', 'Cash on delivery is switched off', {
-        unavailableCode: refusal[0],
-      });
-    }
-    if (refusal?.[0] === 'PINCODE') {
-      throw new AppError(
-        422,
-        'COD_UNAVAILABLE',
-        'Cash on delivery is not offered at that pincode',
-        {
+    const refusal = this.codRefusal(amountPaise, codAvailable, settings, gates);
+    if (!refusal) return;
+    switch (refusal[0]) {
+      case 'DISABLED':
+        throw new AppError(422, 'COD_UNAVAILABLE', 'Cash on delivery is switched off', {
           unavailableCode: refusal[0],
-        },
-      );
-    }
-    if (refusal?.[0] === 'LIMIT') {
-      throw new AppError(
-        422,
-        'COD_LIMIT_EXCEEDED',
-        'This order is too large for cash on delivery',
-        {
-          maxPaise: settings.codMaxOrderPaise,
-          amountPaise,
-        },
-      );
+        });
+      case 'PINCODE':
+        throw new AppError(
+          422,
+          'COD_UNAVAILABLE',
+          'Cash on delivery is not offered at that pincode',
+          { unavailableCode: refusal[0] },
+        );
+      case 'LIMIT':
+        throw new AppError(
+          422,
+          'COD_LIMIT_EXCEEDED',
+          'This order is too large for cash on delivery',
+          { maxPaise: settings.codMaxOrderPaise, amountPaise },
+        );
+      case 'OPEN_ORDER_LIMIT':
+        throw new AppError(422, 'COD_UNAVAILABLE', OPEN_ORDER_LIMIT_MESSAGE, {
+          unavailableCode: refusal[0],
+        });
+      default:
+        throw new AppError(422, 'COD_UNAVAILABLE', contactCodeMessage(gates.phoneMissing), {
+          unavailableCode: refusal[0],
+        });
     }
   },
-
   methodsFor(view: {
     breakdown: PriceBreakdown;
     codBreakdown: PriceBreakdown;
     codAvailable: boolean;
     settings: PaymentSettingsDto;
+    gates: CodGates;
   }): CheckoutPaymentMethodDto[] {
     // BC-37: the code says why, so a client never has to read the English reason.
     const online = this.onlineRefusal(view.settings);
@@ -1314,6 +1493,7 @@ export const checkoutService = {
       view.codBreakdown.grandTotalPaise,
       view.codAvailable,
       view.settings,
+      view.gates,
     );
 
     return [
@@ -1338,6 +1518,37 @@ export const checkoutService = {
     ];
   },
 
+  /** The session as the shopper sees it: both quotes, the COD gates, every method's answer. */
+  async present(
+    session: NonNullable<SessionRow>,
+    owner: CheckoutOwner,
+    cart: CartWithItems,
+    view: {
+      breakdown: PriceBreakdown;
+      issues: CartIssueDto[];
+      serviceability: Awaited<ReturnType<typeof shippingService.serviceability>> | null;
+      settings: PaymentSettingsDto;
+      ip?: string | null;
+    },
+  ): Promise<CheckoutSessionDto> {
+    const codBreakdown = await this.codQuote(
+      cart,
+      owner.customerId,
+      sessionContactOf(owner, session),
+      view.breakdown,
+      view.settings,
+    );
+    const { gates } = await this.codGates(
+      owner,
+      session,
+      view.settings,
+      view.ip,
+      view.serviceability?.codAvailable ?? false,
+      codBreakdown.grandTotalPaise,
+    );
+    return this.toDto(session, { ...view, codBreakdown, gates });
+  },
+
   toDto(
     session: NonNullable<SessionRow>,
     view: {
@@ -1347,6 +1558,7 @@ export const checkoutService = {
       issues: CartIssueDto[];
       serviceability: Awaited<ReturnType<typeof shippingService.serviceability>> | null;
       settings: PaymentSettingsDto;
+      gates: CodGates;
     },
   ): CheckoutSessionDto {
     const { breakdown, issues, serviceability, settings } = view;
@@ -1374,12 +1586,14 @@ export const checkoutService = {
         codBreakdown: view.codBreakdown,
         codAvailable,
         settings,
+        gates: view.gates,
       }),
       issues,
       isCheckoutReady: issues.every((issue) => issue.severity !== 'BLOCKING'),
       etaMinDays: serviceability?.etaMinDays ?? null,
       etaMaxDays: serviceability?.etaMaxDays ?? null,
       codAvailable: codAvailable && settings.codEnabled && settings.methodsEnabled.includes('COD'),
+      contactPhoneVerified: isPhoneVerified(session),
       expiresAt: session.expiresAt.toISOString(),
       status: session.status,
       version: session.version,
@@ -1428,8 +1642,11 @@ export const checkoutService = {
     meta: RequestMeta;
     /** A-037 - the payment settings this placement was checked against. */
     settings: PaymentSettingsDto;
+    /** A-026 - a COD placement's buyer, whose caps the transaction checks under their guards. */
+    codIdentity?: CodIdentityKeys | null;
   }): Promise<OrderWithDetail> {
     const { cart, session, breakdown, addresses, owner, meta, settings } = args;
+    const codIdentity = args.provider === 'COD' ? (args.codIdentity ?? null) : null;
 
     const items = cartPricingService.activeItems(cart);
     const byLineId = new Map(breakdown.lines.map((line, index) => [items[index]!.id, line]));
@@ -1519,10 +1736,23 @@ export const checkoutService = {
       },
       breakdown.grandTotalPaise,
     );
+    if (codIdentity) await codLimits.prepare(codIdentity);
 
     const reserved: ReserveOutcome[] = [];
     const order = await prisma.$transaction(
       async (tx) => {
+        // A-026 (D2) - first, the buyer's guards: a placement for the same phone, email, device or
+        // connection waits here until this one commits, then counts this order too (M3).
+        if (codIdentity) {
+          const reached = await codLimits.reachedIn(tx, codIdentity, settings);
+          if (reached) {
+            logger.info({ sessionId: session.id, cap: reached }, 'COD refused: open-order cap');
+            throw new AppError(422, 'COD_UNAVAILABLE', OPEN_ORDER_LIMIT_MESSAGE, {
+              unavailableCode: 'OPEN_ORDER_LIMIT',
+            });
+          }
+        }
+
         const created = (await tx.order.create({
           data: {
             orderNumber,
@@ -1561,6 +1791,8 @@ export const checkoutService = {
             customerNote: session.customerNote,
             giftMessage: session.giftMessage,
             ipAddress: meta.ip ?? null,
+            // A-026 - the guest's device (the signed cart cookie), for the per-device COD cap.
+            deviceId: owner.customerId ? null : owner.sessionId,
             userAgent: meta.userAgent ?? null,
             referrer: meta.referrer ?? null,
             placedAt,
@@ -1601,6 +1833,24 @@ export const checkoutService = {
             history: { orderBy: { createdAt: 'asc' } },
           },
         })) as OrderWithDetail;
+
+        // A-026 - a COD order is a COD order from the moment it exists: its payment row commits
+        // with it, so the next placement's cap count sees it before this one is even confirmed.
+        if (args.provider === 'COD') {
+          await paymentRepository.create(
+            {
+              orderId: created.id,
+              provider: 'COD',
+              method: 'COD',
+              status: 'PENDING',
+              attemptNumber: 1,
+              amountPaise: created.grandTotalPaise,
+              // Cash never passes through the provider, so there is nothing to transfer.
+              isTransferable: false,
+            },
+            tx,
+          );
+        }
 
         reserved.push(...(await this.takeHolds(created, coupon?.id ?? null, owner, expiresAt, tx)));
         await splitService.persistPlan(splitPlan, created, tx);

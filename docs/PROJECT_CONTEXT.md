@@ -1292,6 +1292,26 @@ install its first values; `RAZORPAY_ENABLED` and `SPLIT_ENABLED` say what the se
 SETTING_NOT_AVAILABLE): COD confirms on place and no staff hold exists (D2). The env-only order
 number prefix is no longer copied into a row.
 
+**Guest cash on delivery is capped and can ask for a confirmed number (AUDIT A-026, lead decision
+D2).** Cash on delivery confirms an order and takes stock off sale with nobody's money behind it,
+so one buyer may hold only a few undelivered COD orders (PENDING_PAYMENT through
+OUT_FOR_DELIVERY) at once: per phone, per email, per device (the guest's signed cart cookie,
+stored on the order as `deviceId`) and, over 24 hours, per public address - the payment settings
+`codMaxOpenPerPhone` 2, `codMaxOpenPerEmail` 2, `codMaxOpenPerDevice` 3 and `codMaxPerIpPerDay` 5
+by default (`codLimits`). A guest is counted by the session's contact, a signed-in customer by the
+account's own phone and email; loopback and private addresses are never counted (behind a proxy
+that does not forward the client every shopper would share one). The session shows a forecast
+(methods[] COD `OPEN_ORDER_LIMIT`); place decides inside its transaction: the COD order's payment
+row is written with the order, and a placement first locks one `CodGuard` row per key (a SHA-256,
+never the phone or email) in key order, then counts - so racing placements for one phone are
+counted one after another and exactly the cap gets through. With `codGuestVerification` OTP, a
+guest confirms the session's mobile number by a one-time code first (`POST
+/checkout/{id}/contact/code`, then `.../contact/verify`; methods[] COD `CONTACT_UNVERIFIED` until
+then; changing the number un-confirms it). The API refuses OTP while no code can reach a shopper
+(`otpDeliverable`: production with the log driver), the routes are off there (404
+CAPABILITY_OFF), and the setting is not in effect if that changes later. COD still confirms on
+place; staff-confirmed COD holds are waived (D2) unless the owner revisits them.
+
 ### Redaction rules
 
 `redactProviderPayload()` in `drivers/payment/payment.driver.ts` is the single gate. Anything stored

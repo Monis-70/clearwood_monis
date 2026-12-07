@@ -4,12 +4,14 @@ import { API_PREFIX } from '@shared/constants';
 import {
   CANCEL_BLOCKED_REASONS,
   CHECKOUT_UNAVAILABLE_CODES,
+  COD_GUEST_VERIFICATION_MODES,
   PAYMENT_PROVIDERS,
 } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
   adminOrderListQuerySchema,
   adminOrderStatusSchema,
+  checkoutContactVerifySchema,
   checkoutInitSchema,
   checkoutPatchSchema,
   checkoutSessionParamSchema,
@@ -45,12 +47,14 @@ import {
   successBodySchema,
   z,
 } from '../docs/registry';
+import { otpDeliverable } from '../config/env';
 import {
   asyncHandler,
   authRateLimit,
   authenticate,
   idempotency,
   optionalAuth,
+  requireCapability,
   requirePermission,
   validate,
 } from '../middleware';
@@ -111,7 +115,10 @@ const checkoutSessionSchema = registry.register(
                 .describe(
                   'BC-37: DISABLED (switched off in the payment settings), PINCODE (not at this ' +
                     'pincode), LIMIT (above the COD limit), ONLINE_UNAVAILABLE (online payment is ' +
-                    'not enabled on this server); null when available',
+                    'not enabled on this server); A-026: OPEN_ORDER_LIMIT (the buyer already has ' +
+                    'as many undelivered COD orders as allowed), CONTACT_UNVERIFIED (a guest must ' +
+                    'confirm their mobile number first - POST .../contact/code, then ' +
+                    '.../contact/verify); null when available',
                 ),
               feePaise: z
                 .number()
@@ -134,6 +141,12 @@ const checkoutSessionSchema = registry.register(
       issues: z.array(anyObject),
       isCheckoutReady: z.boolean(),
       codAvailable: z.boolean(),
+      contactPhoneVerified: z
+        .boolean()
+        .describe(
+          'A-026: the session mobile number was confirmed by a one-time code (false again once ' +
+            'the number changes)',
+        ),
       expiresAt: z.string(),
     })
     .passthrough(),
@@ -256,7 +269,69 @@ registry.registerPath({
         'COUPON_EXHAUSTED, COUPON_NOT_ACTIVE, COUPON_NOT_ELIGIBLE',
     ),
     ...commonErrorResponses,
-    422: jsonContent(errorBodySchema, 'CART_NOT_CHECKOUT_READY, COD_LIMIT_EXCEEDED'),
+    422: jsonContent(
+      errorBodySchema,
+      'CART_NOT_CHECKOUT_READY, COD_LIMIT_EXCEEDED; COD_UNAVAILABLE with details.unavailableCode ' +
+        '(DISABLED, PINCODE, OPEN_ORDER_LIMIT - counted again inside the placement, so racing ' +
+        'placements cannot pass a cap - or CONTACT_UNVERIFIED); ONLINE_PAYMENT_UNAVAILABLE',
+    ),
+  },
+});
+
+const checkoutContactCodeSchema = registry.register(
+  'CheckoutContactCode',
+  z.object({
+    destination: z.string().describe('The session mobile number, masked to its last four digits'),
+    channel: z.literal('SMS'),
+    expiresInSeconds: z.number().int(),
+    resendAfterSeconds: z.number().int(),
+    devCode: z.string().optional().describe('Development and test only: the code itself'),
+  }),
+);
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/checkout/{sessionId}/contact/code`,
+  tags: ['Checkout'],
+  summary: "Send a one-time code to the session's mobile number (A-026)",
+  description:
+    'Only while methods[] COD answers CONTACT_UNVERIFIED: the payment settings ask a guest to ' +
+    'confirm their mobile number before paying on delivery. The code goes to the session ' +
+    '`contactPhone` (PATCH the session to change it - a changed number must be confirmed again). ' +
+    '409 CONTACT_CODE_NOT_NEEDED when this checkout needs no code (signed in, verification off, ' +
+    'or already confirmed); 422 CONTACT_PHONE_REQUIRED without a number; 429 OTP_RESEND_TOO_SOON ' +
+    '(details.resendAfterSeconds) or OTP_RATE_LIMITED. 404 CAPABILITY_OFF where no code can be ' +
+    'delivered (production with OTP_DRIVER=log).',
+  request: { params: checkoutSessionParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(checkoutContactCodeSchema), 'Where the code went'),
+    ...commonErrorResponses,
+    404: jsonContent(errorBodySchema, 'CAPABILITY_OFF, NOT_FOUND'),
+    409: jsonContent(errorBodySchema, 'CONTACT_CODE_NOT_NEEDED, CHECKOUT_ALREADY_PLACED'),
+    422: jsonContent(errorBodySchema, 'CONTACT_PHONE_REQUIRED'),
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/checkout/{sessionId}/contact/verify`,
+  tags: ['Checkout'],
+  summary: "Confirm the session's mobile number with its code (A-026)",
+  description:
+    'Answers the checkout session, `contactPhoneVerified` true and methods[] COD available (unless ' +
+    'another reason applies). 400 OTP_INVALID (details.attemptsRemaining), 429 ' +
+    'OTP_ATTEMPTS_EXCEEDED (ask for a new code). 404 CAPABILITY_OFF where no code can be delivered.',
+  request: {
+    params: checkoutSessionParamSchema,
+    body: { content: { 'application/json': { schema: checkoutContactVerifySchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(checkoutSessionSchema), 'Checkout session'),
+    ...commonErrorResponses,
+    400: jsonContent(errorBodySchema, 'OTP_INVALID'),
+    404: jsonContent(errorBodySchema, 'CAPABILITY_OFF, NOT_FOUND'),
+    409: jsonContent(errorBodySchema, 'CHECKOUT_ALREADY_PLACED'),
+    422: jsonContent(errorBodySchema, 'CONTACT_PHONE_REQUIRED'),
   },
 });
 
@@ -714,7 +789,37 @@ const paymentSettingsDtoSchema = registry.register(
           'Hours after placing in which a shopper may cancel a confirmed order; 0 = staff only',
         ),
       autoConfirmCod: z.boolean().describe('Always true: COD orders are confirmed when placed'),
+      codMaxOpenPerPhone: z
+        .number()
+        .int()
+        .describe('A-026: undelivered COD orders one phone number may have at once'),
+      codMaxOpenPerEmail: z
+        .number()
+        .int()
+        .describe('A-026: undelivered COD orders one email address may have at once'),
+      codMaxOpenPerDevice: z
+        .number()
+        .int()
+        .describe('A-026: undelivered COD orders one device (cart cookie) may have at once'),
+      codMaxPerIpPerDay: z
+        .number()
+        .int()
+        .describe(
+          'A-026: undelivered COD orders one public address may place in 24 hours (private ' +
+            'and loopback addresses are never counted)',
+        ),
+      codGuestVerification: z
+        .enum(COD_GUEST_VERIFICATION_MODES)
+        .describe(
+          'A-026: OTP - a guest confirms their mobile number by a code before paying on ' +
+            'delivery. Refused (422 SETTING_NOT_AVAILABLE) while availability.otpDelivery is false',
+        ),
       availability: z.object({
+        otpDelivery: z
+          .boolean()
+          .describe(
+            'False while a one-time code cannot reach a shopper (OTP_DRIVER=log in production)',
+          ),
         onlinePayments: z
           .boolean()
           .describe(
@@ -823,6 +928,27 @@ checkoutRouter.post(
   idempotency('checkout-place', { waitMs: 15_000 }),
   validate({ params: checkoutSessionParamSchema, body: placeOrderSchema }),
   asyncHandler(checkoutController.place),
+);
+
+// A-026 (D2): off where no code can be delivered, like every other one-time-code route (A-002).
+const oneTimeCodes = requireCapability(otpDeliverable, 'One-time codes');
+
+checkoutRouter.post(
+  '/checkout/:sessionId/contact/code',
+  ...guestGuard,
+  oneTimeCodes,
+  authRateLimit('checkout-contact-code'),
+  validate({ params: checkoutSessionParamSchema }),
+  asyncHandler(checkoutController.requestContactCode),
+);
+
+checkoutRouter.post(
+  '/checkout/:sessionId/contact/verify',
+  ...guestGuard,
+  oneTimeCodes,
+  authRateLimit('checkout-contact-verify'),
+  validate({ params: checkoutSessionParamSchema, body: checkoutContactVerifySchema }),
+  asyncHandler(checkoutController.verifyContact),
 );
 
 checkoutRouter.post(

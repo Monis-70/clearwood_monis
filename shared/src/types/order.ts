@@ -2,6 +2,7 @@ import type {
   CancelBlockedReason,
   CheckoutStep,
   CheckoutUnavailableCode,
+  CodGuestVerificationMode,
   FulfillmentStatus,
   OrderChannel,
   OrderStatus,
@@ -239,6 +240,12 @@ export interface CheckoutSessionDto {
   etaMinDays: number | null;
   etaMaxDays: number | null;
   codAvailable: boolean;
+  /**
+   * A-026: true once the session's mobile number was confirmed by a one-time code (it stops being
+   * true if the number is changed). Only asked of a guest paying on delivery, and only while the
+   * payment settings require it: methods[] COD says CONTACT_UNVERIFIED then.
+   */
+  contactPhoneVerified: boolean;
   expiresAt: string;
   status: string;
   version: number;
@@ -579,12 +586,41 @@ export interface PaymentSettingsDto {
   cancellationWindowHours: number;
   /** Always true: COD orders are confirmed when placed (no staff-confirmation hold is built). */
   autoConfirmCod: boolean;
+  /**
+   * A-026 (D2): how many undelivered cash-on-delivery orders one phone number, one email address
+   * and one device may have at once, and one connection may place in 24 hours. Above any of them
+   * COD is not offered (`OPEN_ORDER_LIMIT`). A connection that is not a public address (loopback,
+   * a private network) is never counted: behind a misconfigured proxy every shopper shares it.
+   */
+  codMaxOpenPerPhone: number;
+  codMaxOpenPerEmail: number;
+  codMaxOpenPerDevice: number;
+  codMaxPerIpPerDay: number;
+  /**
+   * A-026 (D2): OTP - a guest confirms their mobile number with a one-time code before paying on
+   * delivery (`CONTACT_UNVERIFIED` until they do). Refused while no code can reach a shopper
+   * (`availability.otpDelivery` false), and not in effect if that changes later.
+   */
+  codGuestVerification: CodGuestVerificationMode;
   availability: {
     /** False while Razorpay is not enabled on this server: RAZORPAY is then never offered. */
     onlinePayments: boolean;
     /** False while Route is not configured on this server: no order is split. */
     split: boolean;
+    /** False while a one-time code cannot reach a shopper (production with the log OTP driver). */
+    otpDelivery: boolean;
   };
+}
+
+/** `POST /api/v1/checkout/{sessionId}/contact/code` (A-026): where the code went. */
+export interface CheckoutContactCodeDto {
+  /** The session's mobile number, masked to its last four digits. */
+  destination: string;
+  channel: 'SMS';
+  expiresInSeconds: number;
+  resendAfterSeconds: number;
+  /** Development and test only: the code itself, so the flow runs without an SMS provider. */
+  devCode?: string;
 }
 
 /* ------------------------------------------------------------------ admin */

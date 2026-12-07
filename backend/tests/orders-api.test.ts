@@ -14,6 +14,7 @@ import { orderNumberService } from '../src/modules/orders/orderNumber.service';
 import { orderService } from '../src/modules/orders/order.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
+import { paymentSettingsService } from '../src/modules/payments/paymentSettings.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
@@ -273,6 +274,16 @@ beforeAll(async () => {
   catalogManager = await admin('orders.catalog@clearwood.local', 'CATALOG_MANAGER');
   orderManager = await admin('orders.order@clearwood.local', 'ORDER_MANAGER');
   mock.setScenario('success');
+
+  // Most tests here place as ONE guest (guest.order@example.com). The A-026 caps on undelivered
+  // cash-on-delivery orders are proven in checkout-session.test.ts; this file lifts them, so a
+  // test of something else never runs into them.
+  await paymentSettingsService.update({
+    codMaxOpenPerPhone: 100,
+    codMaxOpenPerEmail: 100,
+    codMaxOpenPerDevice: 100,
+    codMaxPerIpPerDay: 1000,
+  });
 
   // Through inventory.service, so the scaffolding exercises the same guarded writer production
   // uses and every variant with stock has a ledger entry explaining it.

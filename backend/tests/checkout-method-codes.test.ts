@@ -13,11 +13,13 @@ import { setStockForProduct } from './helpers/stock';
  * (not PINCODE, which a shopper would read as "not at my address"), and online payment that is not
  * available answers ONLINE_UNAVAILABLE. Online payment is forced off for this file alone (it is
  * the server's, an env flag); COD is switched off where the shop switches it, in the payment
- * settings (A-037).
+ * settings (A-037). One-time codes cannot be delivered here either (A-026): the guest code check
+ * cannot be switched on, and its routes are off.
  */
 vi.mock('../src/config/env', async (importOriginal) => ({
   ...(await importOriginal<typeof envModule>()),
   onlinePaymentsEnabled: false,
+  otpDeliverable: false,
 }));
 
 const app = createApp();
@@ -84,5 +86,26 @@ describe('checkout payment methods with the switches off (BC-37)', () => {
         grandTotalPaise: total,
       },
     ]);
+
+    // A-026: where no code can reach a shopper, the code routes are off...
+    const code = await request(app)
+      .post(`${API}/checkout/${init.body.data.id as string}/contact/code`)
+      .set('Cookie', cookie);
+    expect(code.status, JSON.stringify(code.body)).toBe(404);
+    expect(code.body.error.code).toBe('CAPABILITY_OFF');
+  });
+
+  it('refuses to make guests confirm a number no code can reach (A-026)', async () => {
+    await expect(
+      paymentSettingsService.update({ codGuestVerification: 'OTP' }),
+    ).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'SETTING_NOT_AVAILABLE',
+      details: { field: 'codGuestVerification' },
+    });
+    expect(await paymentSettingsService.read()).toMatchObject({
+      codGuestVerification: 'OFF',
+      availability: { otpDelivery: false },
+    });
   });
 });

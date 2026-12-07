@@ -19,6 +19,37 @@ export type OrderWithDetail = Prisma.OrderGetPayload<{ include: typeof withDetai
 /** The statuses an unpaid order is closed in (A-016): its holds went back. */
 const CLOSED_UNPAID = ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'] as const;
 
+/**
+ * A-026 (D2) - a cash-on-delivery order is "open" until it is delivered or closed: placed, being
+ * made, packed or on its way.
+ */
+const OPEN_COD_STATUSES = [
+  'PENDING_PAYMENT',
+  'CONFIRMED',
+  'PROCESSING',
+  'READY_TO_SHIP',
+  'SHIPPED',
+  'OUT_FOR_DELIVERY',
+] as const;
+
+/** What a guest COD cap counts by: each null when unknown (or, for `ip`, not a public address). */
+export interface CodIdentityKeys {
+  phone: string | null;
+  email: string | null;
+  deviceId: string | null;
+  ip: string | null;
+}
+
+export interface OpenCodCounts {
+  phone: number;
+  email: number;
+  device: number;
+  /** Placed from the connection since the cut-off, still open. */
+  ip: number;
+}
+
+type Db = Prisma.TransactionClient | typeof prisma;
+
 const ADMIN_SORTABLE = ['createdAt', 'placedAt', 'grandTotalPaise', 'orderNumber'] as const;
 
 export const orderRepository = {
@@ -36,6 +67,52 @@ export const orderRepository = {
       include: withDetail,
       orderBy: { createdAt: 'desc' },
     });
+  },
+
+  /**
+   * A-026 (D2) - the open cash-on-delivery orders sharing a phone number, an email address or a
+   * device, and those placed from a connection since `ipSince`. A guest order carries its contact;
+   * an order placed signed in carries the account, which owns the phone or email when it is the
+   * account's (both are unique). A COD order is one with a COD payment, written in its placement's
+   * transaction, so an order counts from the moment it exists.
+   */
+  async countOpenCod(
+    identity: CodIdentityKeys,
+    ipSince: Date,
+    db: Db = prisma,
+  ): Promise<OpenCodCounts> {
+    const open: Prisma.OrderWhereInput = {
+      status: { in: [...OPEN_COD_STATUSES] },
+      payments: { some: { provider: 'COD' } },
+    };
+    const count = (where: Prisma.OrderWhereInput) =>
+      db.order.count({ where: { AND: [open, where] } });
+    const accountOf = async (where: Prisma.CustomerWhereUniqueInput) =>
+      (await db.customer.findUnique({ where, select: { id: true } }))?.id ?? null;
+
+    const phoneAccount = identity.phone ? await accountOf({ phone: identity.phone }) : null;
+    const emailAccount = identity.email ? await accountOf({ email: identity.email }) : null;
+
+    return {
+      phone: identity.phone
+        ? await count({
+            OR: [
+              { guestPhone: identity.phone },
+              ...(phoneAccount ? [{ customerId: phoneAccount }] : []),
+            ],
+          })
+        : 0,
+      email: identity.email
+        ? await count({
+            OR: [
+              { guestEmail: identity.email },
+              ...(emailAccount ? [{ customerId: emailAccount }] : []),
+            ],
+          })
+        : 0,
+      device: identity.deviceId ? await count({ deviceId: identity.deviceId }) : 0,
+      ip: identity.ip ? await count({ ipAddress: identity.ip, placedAt: { gte: ipSince } }) : 0,
+    };
   },
 
   /**
@@ -629,5 +706,30 @@ export const checkoutSessionRepository = {
       where: { id: { in: stale.map((session) => session.id) }, status: 'ACTIVE' },
       data: { status: 'EXPIRED' },
     });
+  },
+};
+
+/**
+ * A-026 (D2) - the rows a cash-on-delivery placement locks, one per key its caps count by, so two
+ * placements for the same phone, email, device or connection count one after the other (M3).
+ */
+export const codGuardRepository = {
+  /** Every key has its row before a transaction locks it; a key that has one is left alone. */
+  async ensure(keyHashes: readonly string[]): Promise<void> {
+    if (keyHashes.length === 0) return;
+    await prisma.codGuard.createMany({
+      data: keyHashes.map((keyHash) => ({ keyHash })),
+      skipDuplicates: true,
+    });
+  },
+
+  /**
+   * Locks the keys' rows until `tx` ends, one point update each in key order, so placements that
+   * share keys always take them in the same order and never deadlock on one another.
+   */
+  async lockIn(tx: Prisma.TransactionClient, keyHashes: readonly string[]): Promise<void> {
+    for (const keyHash of [...keyHashes].sort()) {
+      await tx.codGuard.updateMany({ where: { keyHash }, data: { updatedAt: new Date() } });
+    }
   },
 };

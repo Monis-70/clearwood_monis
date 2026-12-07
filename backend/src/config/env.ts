@@ -683,6 +683,11 @@ export function queryCountDebug(): boolean {
 
 /** The OTP code is echoed in the response so the flow is testable without an SMS provider. */
 export const otpDevCodeEnabled = env.NODE_ENV !== 'production';
+/**
+ * A-002, A-026 - whether a one-time code can reach anybody: never in production with the log
+ * driver, which only writes the code to the server log.
+ */
+export const otpDeliverable = !(isProduction && env.OTP_DRIVER === 'log');
 
 /**
  * BC-28: whether `GET /api/v1/dev/outbox` exists. Never in production, whatever the flag says (and

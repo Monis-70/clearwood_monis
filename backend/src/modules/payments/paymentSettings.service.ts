@@ -2,11 +2,19 @@ import { PAYMENT_PROVIDERS, type PaymentProvider } from '@shared/enums';
 import type { PaymentSettingsInput } from '@shared/schemas/order';
 import type { PaymentSettingsDto } from '@shared/types/order';
 
-import { codEnabled, env, onlinePaymentsEnabled, splitEnabled } from '../../config/env';
+import {
+  codEnabled,
+  env,
+  onlinePaymentsEnabled,
+  otpDeliverable,
+  splitEnabled,
+} from '../../config/env';
 import { cache, payment as paymentDriver } from '../../container';
 import { settingRepository } from '../../repositories/setting.repository';
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
+
+import { DEFAULT_COD_CAPS } from './paymentDefaults';
 
 /**
  * A-037 - the admin's payment settings, read where they act: checkout (the methods, the COD switch,
@@ -66,6 +74,36 @@ const SETTING_KEYS = {
     group: 'order',
     isPublic: false,
   },
+  codMaxOpenPerPhone: {
+    key: 'payment.cod.max_open_per_phone',
+    type: 'number',
+    group: 'payment',
+    isPublic: false,
+  },
+  codMaxOpenPerEmail: {
+    key: 'payment.cod.max_open_per_email',
+    type: 'number',
+    group: 'payment',
+    isPublic: false,
+  },
+  codMaxOpenPerDevice: {
+    key: 'payment.cod.max_open_per_device',
+    type: 'number',
+    group: 'payment',
+    isPublic: false,
+  },
+  codMaxPerIpPerDay: {
+    key: 'payment.cod.max_per_ip_per_day',
+    type: 'number',
+    group: 'payment',
+    isPublic: false,
+  },
+  codGuestVerification: {
+    key: 'payment.cod.guest_verification',
+    type: 'string',
+    group: 'payment',
+    isPublic: false,
+  },
 } as const satisfies Record<keyof PaymentSettingsInput, SettingKey>;
 
 /**
@@ -76,6 +114,8 @@ const SETTING_KEYS = {
 export const DEFAULT_CAPTURE_WINDOW_MINUTES = 4320;
 
 export const DEFAULT_CANCELLATION_WINDOW_HOURS = 24;
+
+export { DEFAULT_COD_CAPS };
 
 const CACHE_KEY = 'settings:payment:v1';
 const TTL_SECONDS = 30;
@@ -132,9 +172,28 @@ async function load(): Promise<PaymentSettingsDto> {
     ),
     // COD orders are confirmed when placed (D2): no staff-confirmation hold exists to switch to.
     autoConfirmCod: true,
+    codMaxOpenPerPhone: Math.max(
+      1,
+      num(SETTING_KEYS.codMaxOpenPerPhone.key, DEFAULT_COD_CAPS.codMaxOpenPerPhone),
+    ),
+    codMaxOpenPerEmail: Math.max(
+      1,
+      num(SETTING_KEYS.codMaxOpenPerEmail.key, DEFAULT_COD_CAPS.codMaxOpenPerEmail),
+    ),
+    codMaxOpenPerDevice: Math.max(
+      1,
+      num(SETTING_KEYS.codMaxOpenPerDevice.key, DEFAULT_COD_CAPS.codMaxOpenPerDevice),
+    ),
+    codMaxPerIpPerDay: Math.max(
+      1,
+      num(SETTING_KEYS.codMaxPerIpPerDay.key, DEFAULT_COD_CAPS.codMaxPerIpPerDay),
+    ),
+    codGuestVerification:
+      byKey.get(SETTING_KEYS.codGuestVerification.key) === 'OTP' ? 'OTP' : 'OFF',
     availability: {
       onlinePayments: onlinePaymentsEnabled,
       split: splitEnabled && paymentDriver.capabilities().supportsSplit,
+      otpDelivery: otpDeliverable,
     },
   };
 }
@@ -157,6 +216,17 @@ export const paymentSettingsService = {
         'Holding cash-on-delivery orders for staff confirmation is not available: COD orders are ' +
           'confirmed when they are placed. Leave this on.',
         { field: 'autoConfirmCod' },
+      );
+    }
+    // D2 - a code that cannot reach the shopper would only lock guests out of cash on delivery.
+    if (input.codGuestVerification === 'OTP' && !otpDeliverable) {
+      throw new AppError(
+        422,
+        'SETTING_NOT_AVAILABLE',
+        "Confirming a guest's mobile number needs a working SMS provider: this server sends " +
+          'one-time codes only to its log (OTP_DRIVER=log), so no shopper would receive one. Set ' +
+          'up SMS first, then switch this on.',
+        { field: 'codGuestVerification' },
       );
     }
 

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import {
+  COD_GUEST_VERIFICATION_MODES,
   ORDER_STATUSES,
   PAYMENT_PROVIDERS,
   PAYMENT_STATUSES,
@@ -11,6 +12,7 @@ import {
   WEBHOOK_STATUSES,
 } from '../enums';
 
+import { otpCodeSchema } from './auth';
 import { addressCreateSchema, indianPhoneSchema } from './cart';
 import {
   basisPointsSchema,
@@ -119,6 +121,10 @@ export type VerifyPaymentInput = z.infer<typeof verifyPaymentSchema>;
 
 export const checkoutSessionParamSchema = z.object({ sessionId: idSchema });
 export type CheckoutSessionParam = z.infer<typeof checkoutSessionParamSchema>;
+
+/** A-026 (D2): the one-time code a guest was sent on the session's mobile number. */
+export const checkoutContactVerifySchema = z.object({ code: otpCodeSchema }).strict();
+export type CheckoutContactVerifyInput = z.infer<typeof checkoutContactVerifySchema>;
 
 /* ----------------------------------------------------------------- orders */
 
@@ -330,6 +336,13 @@ export const paymentSettingsSchema = z
     holdMinutes: z.number().int().min(1).max(1440).optional(),
     cancellationWindowHours: z.number().int().min(0).max(720).optional(),
     autoConfirmCod: z.boolean().optional(),
+    // A-026 (D2): undelivered COD orders allowed at once per phone, email and device, and per
+    // connection placed over the last 24 hours.
+    codMaxOpenPerPhone: z.number().int().min(1).max(100).optional(),
+    codMaxOpenPerEmail: z.number().int().min(1).max(100).optional(),
+    codMaxOpenPerDevice: z.number().int().min(1).max(100).optional(),
+    codMaxPerIpPerDay: z.number().int().min(1).max(1000).optional(),
+    codGuestVerification: z.enum(COD_GUEST_VERIFICATION_MODES).optional(),
   })
   .strict();
 export type PaymentSettingsInput = z.infer<typeof paymentSettingsSchema>;

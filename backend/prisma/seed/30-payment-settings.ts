@@ -1,4 +1,8 @@
 import { env } from '../../src/config/env';
+import {
+  DEFAULT_COD_CAPS,
+  DEFAULT_COD_GUEST_VERIFICATION,
+} from '../../src/modules/payments/paymentDefaults';
 
 import { log, prisma } from './context';
 
@@ -71,6 +75,43 @@ const SETTINGS: SeedSetting[] = [
     value: String(env.CHECKOUT_HOLD_MINUTES),
     group: 'payment',
     valueType: 'number',
+    isPublic: false,
+  },
+  // A-026 (D2): guest cash on delivery - undelivered COD orders allowed per phone, email, device
+  // and (per 24 hours) connection, and whether a guest confirms their mobile number by a code.
+  {
+    key: 'payment.cod.max_open_per_phone',
+    value: String(DEFAULT_COD_CAPS.codMaxOpenPerPhone),
+    group: 'payment',
+    valueType: 'number',
+    isPublic: false,
+  },
+  {
+    key: 'payment.cod.max_open_per_email',
+    value: String(DEFAULT_COD_CAPS.codMaxOpenPerEmail),
+    group: 'payment',
+    valueType: 'number',
+    isPublic: false,
+  },
+  {
+    key: 'payment.cod.max_open_per_device',
+    value: String(DEFAULT_COD_CAPS.codMaxOpenPerDevice),
+    group: 'payment',
+    valueType: 'number',
+    isPublic: false,
+  },
+  {
+    key: 'payment.cod.max_per_ip_per_day',
+    value: String(DEFAULT_COD_CAPS.codMaxPerIpPerDay),
+    group: 'payment',
+    valueType: 'number',
+    isPublic: false,
+  },
+  {
+    key: 'payment.cod.guest_verification',
+    value: DEFAULT_COD_GUEST_VERIFICATION,
+    group: 'payment',
+    valueType: 'string',
     isPublic: false,
   },
   {

@@ -321,6 +321,45 @@ Content-Type: application/json
 
 { "autoConfirmCod": false }
 
+### 26g. A-026 (D2) - guest cash on delivery. Undelivered COD orders allowed at once per phone,
+### email and device, and per public address in 24 hours (private and loopback addresses are never
+### counted). Above any of them methods[] COD answers OPEN_ORDER_LIMIT and place answers 422
+### COD_UNAVAILABLE (details.unavailableCode OPEN_ORDER_LIMIT) - counted again inside the
+### placement under a lock per key, so racing placements cannot pass a cap.
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{ "codMaxOpenPerPhone": 2, "codMaxOpenPerEmail": 2, "codMaxOpenPerDevice": 3, "codMaxPerIpPerDay": 5 }
+
+### 26h. A guest confirms their mobile number by a code before paying on delivery. Refused with
+### 422 SETTING_NOT_AVAILABLE while no code can reach a shopper (OTP_DRIVER=log in production:
+### `availability.otpDelivery` false); in development the code comes back as `devCode`.
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{ "codGuestVerification": "OTP" }
+
+### 26i. With it on, a guest session lists COD with unavailableCode CONTACT_UNVERIFIED. Ask for
+### the code on a session that has not placed yet (open one as in steps 1-4: this file's session
+### answers 409 CHECKOUT_ALREADY_PLACED by now). The code goes to the session's contactPhone; 409
+### CONTACT_CODE_NOT_NEEDED when signed in, switched off or already confirmed; 422
+### CONTACT_PHONE_REQUIRED without a number; 404 CAPABILITY_OFF where codes cannot be delivered.
+POST {{api}}/checkout/{{sessionId}}/contact/code
+
+### 26j. Send it back: the session answers contactPhoneVerified true and COD is offered. 400
+### OTP_INVALID (details.attemptsRemaining), 429 OTP_ATTEMPTS_EXCEEDED. Changing the number by
+### PATCH un-confirms it.
+POST {{api}}/checkout/{{sessionId}}/contact/verify
+Content-Type: application/json
+
+{ "code": "123456" }
+
+### 26k. Switch the check off again.
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{ "codGuestVerification": "OFF" }
+
 ### 26f. Put the defaults back (no fee, ₹50,000 limit, 20-minute hold, 24-hour window).
 PUT {{api}}/admin/payments/settings
 Content-Type: application/json
