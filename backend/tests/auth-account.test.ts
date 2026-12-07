@@ -86,6 +86,8 @@ async function register(email = uniqueEmail('account')): Promise<Session> {
     .post(`${API}/auth/register`)
     .send({ name: 'Account Holder', email, password: PASSWORD });
   expect(response.status, JSON.stringify(response.body)).toBe(201);
+  // BC-43 - an account made with a password says so.
+  expect(response.body.data.customer.hasPassword).toBe(true);
   return sessionOf(response, email);
 }
 
@@ -546,6 +548,8 @@ describe('closing my account (BC-29)', () => {
       name: 'Code Only',
     });
     expect(signedUp.status, JSON.stringify(signedUp.body)).toBe(200);
+    // BC-43 - the storefront offers "Set a password" and closes it by a code, not a password.
+    expect(signedUp.body.data.customer.hasPassword).toBe(false);
     const holder = sessionOf(signedUp, phone);
 
     // There is no password to give.

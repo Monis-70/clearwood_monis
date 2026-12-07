@@ -66,6 +66,11 @@ export interface CustomerDto {
   avatarMediaId: string | null;
   referralCode: string | null;
   createdAt: string;
+  /**
+   * BC-43 - whether the account has a password. False for an account made by a one-time code:
+   * offer "Set a password", and close the account by the way that works for it.
+   */
+  hasPassword: boolean;
 }
 
 export interface CustomerMeDto {

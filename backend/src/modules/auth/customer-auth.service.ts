@@ -56,6 +56,8 @@ export function toCustomerDto(customer: Customer): CustomerDto {
     avatarMediaId: customer.avatarMediaId,
     referralCode: customer.referralCode,
     createdAt: customer.createdAt.toISOString(),
+    // BC-43 - an account made by a one-time code has no password until the customer sets one.
+    hasPassword: customer.passwordHash !== null,
   };
 }
 
