@@ -6,6 +6,7 @@ import { payment as paymentDriver } from '../../container';
 import type { OrderCapturePolicy, ProviderPayment } from '../../drivers/payment/payment.driver';
 import { JobLeaseLostError, JobTimeoutError } from '../../jobs/jobRunner';
 import {
+  CANCELLATION_REFUND_SUFFIX,
   orderRepository,
   stockReservationRepository,
   type OrderWithDetail,
@@ -58,6 +59,9 @@ const CLOSED_RECHECK_MS = 6 * 60 * 60_000;
 
 /** A-027 - a DRAFT order older than a placement's lease belongs to a placement that died. */
 const STALE_DRAFT_MS = 120_000;
+
+/** How far back a cancelled order is looked at for a refund its cancel never asked for. */
+const CANCELLED_REFUND_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
 
 interface SweepContext {
   policy: OrderCapturePolicy;
@@ -178,6 +182,34 @@ export const reconciliationService = {
           logger.error(
             { err: error, orderId: order.id },
             'reconciliation could not ask about a closed order — asked again next run',
+          );
+        }
+      }
+    });
+
+    // The Phase 3 sweep - a cancel commits its status, then asks for its refund: one that died in
+    // between left a cancelled order holding money with nothing to send it back. Asked for here;
+    // the request is keyed on the order and takes only what is still held, so it is made once.
+    await step('cancellation refunds', async () => {
+      const since = new Date(now.getTime() - CANCELLED_REFUND_LOOKBACK_MS);
+      const { refundService } = await import('../payments/refund/refund.service');
+      for (const order of await orderRepository.cancelledWithoutRefund(since, limit)) {
+        await keepAlive();
+        try {
+          const captured = await paymentRepository.capturedFor(order.id);
+          if (!captured) continue;
+          const refund = await refundService.requestCancellationRefund(order.id, {
+            paymentId: captured.id,
+            reason: order.cancelReason ?? 'CUSTOMER_REQUEST',
+            note: 'Asked for by reconciliation: the cancel did not get to it.',
+            requestedByType: 'SYSTEM',
+            clientReference: `${order.orderNumber}${CANCELLATION_REFUND_SUFFIX}`,
+          });
+          if (refund) report.refundsRequested += 1;
+        } catch (error) {
+          logger.error(
+            { err: error, orderId: order.id },
+            'could not ask for a cancelled order’s refund — asked again next run',
           );
         }
       }

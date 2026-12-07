@@ -19,6 +19,9 @@ export type OrderWithDetail = Prisma.OrderGetPayload<{ include: typeof withDetai
 /** The statuses an unpaid order is closed in (A-016): its holds went back. */
 const CLOSED_UNPAID = ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'] as const;
 
+/** A cancelled order's refund is keyed on the order: `<orderNumber>/CANCEL/REFUND` (A-016). */
+export const CANCELLATION_REFUND_SUFFIX = '/CANCEL/REFUND';
+
 /**
  * A-026 (D2) - a cash-on-delivery order is "open" until it is delivered or closed: placed, being
  * made, packed or on its way.
@@ -429,6 +432,25 @@ export const orderRepository = {
       },
       include: withDetail,
       orderBy: [{ paymentCheckAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
+      take: limit,
+    });
+  },
+
+  /**
+   * The Phase 3 sweep - cancelled orders that still hold money with no cancellation refund asked
+   * for: a cancel commits its status first and asks for the refund after, so one that died in
+   * between is found here (cancelled since `cancelledAfter`), oldest first.
+   */
+  cancelledWithoutRefund(cancelledAfter: Date, limit: number) {
+    return prisma.order.findMany({
+      where: {
+        status: 'CANCELLED',
+        paidPaise: { gt: 0 },
+        cancelledAt: { gte: cancelledAfter },
+        refunds: { none: { clientReference: { endsWith: CANCELLATION_REFUND_SUFFIX } } },
+      },
+      select: { id: true, orderNumber: true, cancelReason: true },
+      orderBy: { cancelledAt: 'asc' },
       take: limit,
     });
   },

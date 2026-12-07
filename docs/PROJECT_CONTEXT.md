@@ -1391,7 +1391,11 @@ refund already restocked - and the cancel's compare-and-set says so too, so a re
 the rule was asked turns the cancel into 409 ORDER_CHANGED. A refund still on its way at a cancel
 restocks nothing: the cancel returned every sold unit, and marks the order's refunds still due to
 restock as restocked in its own transaction (`restockRequested` stays as staff asked), while
-`refundService.restock` claims `restockedAt` before it moves stock (the Phase 3 sweep).
+`refundService.restock` claims `restockedAt` before it moves stock (the Phase 3 sweep). A cancel
+commits its status first and asks for its refund after; one that died in between is found by
+reconciliation (`payment-reconciliation`, cancelled within 7 days, paid, no `…/CANCEL/REFUND`
+refund), which asks for it once - the request is keyed on the order and takes only what is still
+held (the sweep).
 
 **A checkout whose order can no longer be paid starts over (AUDIT A-080).** One order per
 checkout session still holds (A-003): a replayed placement answers the same order. It now also

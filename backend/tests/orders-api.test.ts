@@ -1942,6 +1942,39 @@ describe('cancellation', () => {
     }
   });
 
+  it('asks for a cancelled order’s refund when the cancel died before it did', async () => {
+    // The Phase 3 sweep: the status commits first, and nothing else would ever ask for the money.
+    const order = await placeOrder({ slug: 'konark-storage-bench', contact: newGuest() });
+    expect((await payFor(order)).status).toBe(200);
+
+    const died = vi
+      .spyOn(orderService, 'requestRefundFor')
+      .mockRejectedValueOnce(new Error('the process died here'));
+    await expect(
+      orderService.cancelForCustomer(null, order.orderNumber, { reason: 'CUSTOMER_REQUEST' }),
+    ).rejects.toThrow('the process died here');
+    died.mockRestore();
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('CANCELLED');
+    expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(0);
+
+    const report = await reconciliationService.run({ limit: 50 });
+    await reconciliationService.run({ limit: 50 });
+
+    expect(
+      await prisma.refund.findMany({
+        where: { orderId: order.orderId },
+        select: { amountPaise: true, status: true, clientReference: true },
+      }),
+    ).toEqual([
+      {
+        amountPaise: order.amountPaise,
+        status: 'REQUESTED',
+        clientReference: `${order.orderNumber}/CANCEL/REFUND`,
+      },
+    ]);
+    expect(report.refundsRequested).toBeGreaterThanOrEqual(1);
+  });
+
   it('reports cancellable exactly when both cancel endpoints accept, with the same reason (BC-9)', async () => {
     const session = await customer('order.cancel.bc9@example.com');
     const order = await placeOrder({ slug: 'arjun-wingback-lounge-chair', contact: newGuest() });

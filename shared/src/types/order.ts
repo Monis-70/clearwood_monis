@@ -491,7 +491,10 @@ export interface ReconciliationReportDto {
   orphanReservations: number;
   /** A-040 - closed orders (inside the capture window) asked about at Razorpay by this run. */
   closedChecked: number;
-  /** A-016 - refunds asked for because money reached an order closed first (this run). */
+  /**
+   * Refunds this run asked for: money that reached an order closed first (A-016), and a cancelled
+   * order's refund its cancel never got to ask for (the Phase 3 sweep).
+   */
   refundsRequested: number;
   /** A-040 - captured payments with no Route transfers whose follow-up steps were made due. */
   transfersRepaired: number;

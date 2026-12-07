@@ -40,6 +40,7 @@ import { API_PREFIX } from '@shared/constants';
 
 import { prisma } from '../../config/prisma';
 import {
+  CANCELLATION_REFUND_SUFFIX,
   orderRepository,
   stockReservationRepository,
   type OrderWithDetail,
@@ -450,7 +451,7 @@ export const orderService = {
       note: input.note ?? null,
       requestedByType: order.customerId ? 'CUSTOMER' : 'SYSTEM',
       requestedById: order.customerId,
-      clientReference: `${order.orderNumber}/CANCEL/REFUND`,
+      clientReference: `${order.orderNumber}${CANCELLATION_REFUND_SUFFIX}`,
     });
   },
 
