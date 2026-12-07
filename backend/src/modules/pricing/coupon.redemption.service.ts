@@ -69,106 +69,113 @@ export const couponRedemptionService = {
    * after the increment, under the coupon's row lock, so two placements by one buyer cannot both
    * pass; READ COMMITTED lets those reads see the redemption a previous lock holder committed.
    */
-  async reserve(input: ReserveInput): Promise<CouponRedemption> {
+  async reserve(input: ReserveInput, tx?: Prisma.TransactionClient): Promise<CouponRedemption> {
+    if (tx) return this.reserveIn(tx, input);
+    return prisma.$transaction((own) => this.reserveIn(own, input), {
+      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+    });
+  },
+
+  /**
+   * A-027 - the reservation inside the caller's transaction: checkout takes the slot with the order
+   * and its stock holds, so a placement that fails afterwards takes no slot. The caller's
+   * transaction must read committed rows (ReadCommitted), as the buyer-history checks rely on it.
+   */
+  async reserveIn(tx: Prisma.TransactionClient, input: ReserveInput): Promise<CouponRedemption> {
     const now = new Date();
 
-    return prisma.$transaction(
-      async (tx) => {
-        // A-004 — active and inside its window at the moment money is committed, not merely when
-        // the code was applied: a coupon switched off or expired since then takes no slot.
-        const { count } = await tx.coupon.updateMany({
-          where: {
-            id: input.couponId,
-            deletedAt: null,
-            isActive: true,
-            AND: [
-              { OR: [{ startsAt: null }, { startsAt: { lte: now } }] },
-              { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
-              {
-                OR: [{ usageLimit: null }, { usedCount: { lt: prisma.coupon.fields.usageLimit } }],
-              },
-            ],
+    // A-004 — active and inside its window at the moment money is committed, not merely when
+    // the code was applied: a coupon switched off or expired since then takes no slot.
+    const { count } = await tx.coupon.updateMany({
+      where: {
+        id: input.couponId,
+        deletedAt: null,
+        isActive: true,
+        AND: [
+          { OR: [{ startsAt: null }, { startsAt: { lte: now } }] },
+          { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
+          {
+            OR: [{ usageLimit: null }, { usedCount: { lt: prisma.coupon.fields.usageLimit } }],
           },
-          data: { usedCount: { increment: 1 } },
-        });
-
-        if (count === 0) {
-          // Only now is a read worth paying for: it separates "no such coupon", "not usable" and
-          // "full".
-          const coupon = await tx.coupon.findFirst({
-            where: { id: input.couponId, deletedAt: null },
-            select: { id: true, usageLimit: true, isActive: true, startsAt: true, endsAt: true },
-          });
-
-          if (!coupon) throw AppError.notFound('Coupon not found', { couponId: input.couponId });
-
-          const usable =
-            coupon.isActive &&
-            (!coupon.startsAt || coupon.startsAt <= now) &&
-            (!coupon.endsAt || coupon.endsAt >= now);
-          if (!usable) {
-            throw new AppError(409, 'COUPON_NOT_ACTIVE', 'This coupon can no longer be used', {
-              couponId: coupon.id,
-            });
-          }
-
-          throw new AppError(409, 'COUPON_EXHAUSTED', 'This coupon has been fully claimed', {
-            couponId: coupon.id,
-            usageLimit: coupon.usageLimit,
-          });
-        }
-
-        const terms = await tx.coupon.findUniqueOrThrow({
-          where: { id: input.couponId },
-          select: { perCustomerLimit: true, firstOrderOnly: true },
-        });
-        const limit = perBuyerLimit(terms);
-
-        if (limit !== null || terms.firstOrderOnly) {
-          const buyer = await buyerHistoryRepository.resolve(
-            input.customerId ?? null,
-            input.customerId ? null : (input.contact ?? null),
-            tx,
-          );
-
-          if (buyer) {
-            const used =
-              limit === null
-                ? 0
-                : await buyerHistoryRepository.countRedemptions(buyer, input.couponId, tx);
-            if (limit !== null && used >= limit) {
-              throw notEligible(
-                input.couponId,
-                'CUSTOMER_LIMIT_REACHED',
-                'You have already used this coupon',
-              );
-            }
-
-            if (
-              terms.firstOrderOnly &&
-              (await buyerHistoryRepository.hasPriorOrder(buyer, input.orderId ?? null, tx))
-            ) {
-              throw notEligible(
-                input.couponId,
-                'FIRST_ORDER_ONLY',
-                'This coupon is for first orders only',
-              );
-            }
-          }
-        }
-
-        return tx.couponRedemption.create({
-          data: {
-            couponId: input.couponId,
-            customerId: input.customerId ?? null,
-            orderId: input.orderId ?? null,
-            amountPaise: input.amountPaise,
-            status: 'RESERVED',
-          },
-        });
+        ],
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-    );
+      data: { usedCount: { increment: 1 } },
+    });
+
+    if (count === 0) {
+      // Only now is a read worth paying for: it separates "no such coupon", "not usable" and
+      // "full".
+      const coupon = await tx.coupon.findFirst({
+        where: { id: input.couponId, deletedAt: null },
+        select: { id: true, usageLimit: true, isActive: true, startsAt: true, endsAt: true },
+      });
+
+      if (!coupon) throw AppError.notFound('Coupon not found', { couponId: input.couponId });
+
+      const usable =
+        coupon.isActive &&
+        (!coupon.startsAt || coupon.startsAt <= now) &&
+        (!coupon.endsAt || coupon.endsAt >= now);
+      if (!usable) {
+        throw new AppError(409, 'COUPON_NOT_ACTIVE', 'This coupon can no longer be used', {
+          couponId: coupon.id,
+        });
+      }
+
+      throw new AppError(409, 'COUPON_EXHAUSTED', 'This coupon has been fully claimed', {
+        couponId: coupon.id,
+        usageLimit: coupon.usageLimit,
+      });
+    }
+
+    const terms = await tx.coupon.findUniqueOrThrow({
+      where: { id: input.couponId },
+      select: { perCustomerLimit: true, firstOrderOnly: true },
+    });
+    const limit = perBuyerLimit(terms);
+
+    if (limit !== null || terms.firstOrderOnly) {
+      const buyer = await buyerHistoryRepository.resolve(
+        input.customerId ?? null,
+        input.customerId ? null : (input.contact ?? null),
+        tx,
+      );
+
+      if (buyer) {
+        const used =
+          limit === null
+            ? 0
+            : await buyerHistoryRepository.countRedemptions(buyer, input.couponId, tx);
+        if (limit !== null && used >= limit) {
+          throw notEligible(
+            input.couponId,
+            'CUSTOMER_LIMIT_REACHED',
+            'You have already used this coupon',
+          );
+        }
+
+        if (
+          terms.firstOrderOnly &&
+          (await buyerHistoryRepository.hasPriorOrder(buyer, input.orderId ?? null, tx))
+        ) {
+          throw notEligible(
+            input.couponId,
+            'FIRST_ORDER_ONLY',
+            'This coupon is for first orders only',
+          );
+        }
+      }
+    }
+
+    return tx.couponRedemption.create({
+      data: {
+        couponId: input.couponId,
+        customerId: input.customerId ?? null,
+        orderId: input.orderId ?? null,
+        amountPaise: input.amountPaise,
+        status: 'RESERVED',
+      },
+    });
   },
 
   /** Idempotent: confirming an already-confirmed reservation changes nothing. */

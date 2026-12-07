@@ -260,6 +260,16 @@ export const orderRepository = {
     });
   },
 
+  /** A-027 - orders still DRAFT long after a placement would have finished: their placement died. */
+  staleDrafts(createdBefore: Date, limit: number): Promise<OrderWithDetail[]> {
+    return prisma.order.findMany({
+      where: { status: 'DRAFT', createdAt: { lt: createdBefore } },
+      include: withDetail,
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+    });
+  },
+
   /** A-015 - asks Razorpay about a still-unpaid order again at `at`; a no-op once it moved on. */
   async schedulePaymentCheck(orderId: string, at: Date): Promise<boolean> {
     const { count } = await prisma.order.updateMany({
@@ -476,13 +486,49 @@ export const stockReservationRepository = {
     return count === 1;
   },
 
-  countOrphans(): Promise<number> {
+  /**
+   * Holds kept by an order that holds nothing: a closed one, or a DRAFT whose placement died
+   * (created before `staleDraftBefore`; A-027).
+   */
+  countOrphans(staleDraftBefore: Date = new Date(Date.now() - 120_000)): Promise<number> {
     return prisma.stockReservation.count({
       where: {
         status: 'RESERVED',
-        order: { status: { in: ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED', 'REFUNDED'] } },
+        OR: [
+          { order: { status: { in: ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED', 'REFUNDED'] } } },
+          { order: { status: 'DRAFT', createdAt: { lt: staleDraftBefore } } },
+        ],
       },
     });
+  },
+
+  /**
+   * A-027 - variants whose `reservedQty` is not the sum of their RESERVED holds: a hold taken or
+   * given back without its row (or the reverse). Only variants holding something are read.
+   */
+  async reservedMismatches(): Promise<
+    { variantId: string; sku: string; reservedQty: number; heldQty: number }[]
+  > {
+    const held = await prisma.stockReservation.groupBy({
+      by: ['variantId'],
+      where: { status: 'RESERVED' },
+      _sum: { qty: true },
+    });
+    const heldBy = new Map(held.map((row) => [row.variantId, row._sum.qty ?? 0]));
+
+    const variants = await prisma.productVariant.findMany({
+      where: { OR: [{ reservedQty: { not: 0 } }, { id: { in: [...heldBy.keys()] } }] },
+      select: { id: true, sku: true, reservedQty: true },
+    });
+
+    return variants
+      .filter((variant) => variant.reservedQty !== (heldBy.get(variant.id) ?? 0))
+      .map((variant) => ({
+        variantId: variant.id,
+        sku: variant.sku,
+        reservedQty: variant.reservedQty,
+        heldQty: heldBy.get(variant.id) ?? 0,
+      }));
   },
 
   /** A-010 — holds an order in one of `statuses` still keeps: its stock never became a sale. */
@@ -549,8 +595,13 @@ export const checkoutSessionRepository = {
   },
 
   /** The first order linked wins; a second placement that outlived its claim gets false. */
-  async linkOrder(id: string, orderId: string, orderNumber: string): Promise<boolean> {
-    const { count } = await prisma.checkoutSession.updateMany({
+  async linkOrder(
+    id: string,
+    orderId: string,
+    orderNumber: string,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const { count } = await tx.checkoutSession.updateMany({
       where: { id, orderId: null },
       data: { orderId, orderNumber, step: 'PAYMENT', version: { increment: 1 } },
     });

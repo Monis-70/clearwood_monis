@@ -28,7 +28,7 @@ import type { ProviderPayment } from '../../drivers/payment';
 import { cartService } from '../cart/cart.service';
 import { cartPricingService } from '../cart/cartPricing.service';
 import { cartValidationService } from '../cart/cartValidation.service';
-import { inventoryService } from '../catalog-admin/inventory.service';
+import { inventoryService, type ReserveOutcome } from '../catalog-admin/inventory.service';
 import type { BuyerContact } from '../pricing/buyer';
 import { couponRedemptionService } from '../pricing/coupon.redemption.service';
 import { discountService } from '../pricing/discount.service';
@@ -87,6 +87,13 @@ export type ConfirmationOutcome = 'CONFIRMED' | 'REFUND_REQUESTED' | 'UNCHANGED'
 const PLACEMENT_LEASE_MS = 120_000;
 /** How long a concurrent submit waits for the placement in flight before answering 409. */
 const PLACEMENT_WAIT_MS = 15_000;
+/**
+ * A-027 - the placement's one transaction: how long it may wait for a pooled connection, and run.
+ * It holds one connection (A-083) and row locks on the cart's variants and the coupon, so other
+ * placements of the same stock queue behind it rather than fail.
+ */
+const PLACEMENT_TX_MAX_WAIT_MS = 10_000;
+const PLACEMENT_TX_TIMEOUT_MS = 15_000;
 
 export interface CheckoutOwner {
   customerId: string | null;
@@ -366,10 +373,14 @@ export const checkoutService = {
   /**
    * Creates the order.
    *
-   * Local state is written in ONE transaction: number, order, items, addresses, reservations and
-   * split allocations. The provider call happens AFTER it commits, because an external call inside
-   * a transaction holds a database lock for as long as the internet takes — and if that call fails
-   * we still want the order row to exist so its holds can be released deliberately.
+   * A-027 - local state is written in ONE transaction: the order with its items, addresses and
+   * history, its stock holds and their reservation rows, the coupon slot, the split allocations
+   * and the session's link to it. A failure anywhere leaves none of it. Two reads come before it
+   * opens: the order number (a failed placement leaves a gap in order numbers, never in invoice
+   * numbers) and the split, computed from rules and catalog facts so the transaction holds one
+   * connection (A-083). The provider call happens AFTER it commits, because an external call
+   * inside a transaction holds a database lock for as long as the internet takes - and if that
+   * call fails the order row still exists, so its holds are released deliberately.
    */
   async place(
     sessionId: string,
@@ -1387,167 +1398,184 @@ export const checkoutService = {
     );
 
     const expiresAt = new Date(Date.now() + env.CHECKOUT_HOLD_MINUTES * 60_000);
+    const placedAt = new Date();
 
-    const order = await prisma.$transaction(async (tx) => {
-      const created = await tx.order.create({
-        data: {
-          orderNumber,
-          customerId: owner.customerId,
-          cartId: cart.id,
-          isGuest: owner.customerId === null,
-          guestEmail: owner.customerId ? null : session.contactEmail,
-          guestPhone: owner.customerId ? null : session.contactPhone,
-          guestName: owner.customerId ? null : addresses.shipping.fullName,
-          status: 'DRAFT',
-          paymentStatus: 'PENDING',
-          fulfillmentStatus: 'UNFULFILLED',
-          channel: meta.channel ?? 'WEB',
-          currency: 'INR',
-          customerGroupCode: cart.customerGroupIdSnapshot,
-          placeOfSupply: breakdown.placeOfSupply.buyerStateCode,
-          sellerStateCode: breakdown.placeOfSupply.sellerStateCode,
-          subtotalPaise: breakdown.subtotalPaise,
-          discountPaise: breakdown.discountPaise,
-          shippingPaise: breakdown.shippingPaise,
-          taxPaise: breakdown.taxPaise,
-          cgstPaise: breakdown.taxSplit.cgstPaise,
-          sgstPaise: breakdown.taxSplit.sgstPaise,
-          igstPaise: breakdown.taxSplit.igstPaise,
-          roundingPaise: breakdown.roundingPaise,
-          grandTotalPaise: breakdown.grandTotalPaise,
-          totalSavingsPaise: breakdown.totalSavingsPaise,
-          duePaise: breakdown.grandTotalPaise,
-          couponCode: breakdown.appliedCouponCode ?? null,
-          appliedRuleIdsJson: JSON.stringify(breakdown.appliedRuleIds),
-          breakdownJson: JSON.stringify(breakdown),
-          pricingEngineVersion: String(breakdown.engineVersion),
-          pricingContextHash: breakdown.contextHash,
-          customerNote: session.customerNote,
-          giftMessage: session.giftMessage,
-          ipAddress: meta.ip ?? null,
-          userAgent: meta.userAgent ?? null,
-          referrer: meta.referrer ?? null,
-          placedAt: new Date(),
-          expiresAt,
-          estimatedDeliveryMinDays: serviceability.etaMinDays,
-          estimatedDeliveryMaxDays: serviceability.etaMaxDays,
-          items: { create: orderItems },
-          addresses: {
-            create: [
-              { ...addresses.shipping, sourceAddressId: session.shippingAddressId },
-              { ...addresses.billing, sourceAddressId: session.billingAddressId },
-            ],
-          },
-          history: {
-            create: {
-              toStatus: 'DRAFT',
-              note: 'order created',
-              actorType: owner.customerId ? 'CUSTOMER' : 'GUEST',
-              actorId: owner.customerId,
-              isCustomerVisible: false,
+    // A-083 - read before the transaction opens, so it holds one connection and only writes.
+    const splitPlan = await splitService.planForPlacement(
+      {
+        subtotalPaise: breakdown.subtotalPaise,
+        grandTotalPaise: breakdown.grandTotalPaise,
+        lines: items.map((item) => ({
+          productId: item.productId,
+          lineSubtotalPaise: byLineId.get(item.id)!.subtotalPaise,
+          lineTotalPaise: byLineId.get(item.id)!.totalPaise,
+        })),
+      },
+      breakdown.grandTotalPaise,
+    );
+
+    const reserved: ReserveOutcome[] = [];
+    const order = await prisma.$transaction(
+      async (tx) => {
+        const created = (await tx.order.create({
+          data: {
+            orderNumber,
+            customerId: owner.customerId,
+            cartId: cart.id,
+            isGuest: owner.customerId === null,
+            guestEmail: owner.customerId ? null : session.contactEmail,
+            guestPhone: owner.customerId ? null : session.contactPhone,
+            guestName: owner.customerId ? null : addresses.shipping.fullName,
+            // A-027 - born waiting for its payment: a DRAFT that a crash leaves behind holding
+            // stock can no longer exist, because the order and its holds commit together.
+            status: 'PENDING_PAYMENT',
+            paymentStatus: 'PENDING',
+            fulfillmentStatus: 'UNFULFILLED',
+            channel: meta.channel ?? 'WEB',
+            currency: 'INR',
+            customerGroupCode: cart.customerGroupIdSnapshot,
+            placeOfSupply: breakdown.placeOfSupply.buyerStateCode,
+            sellerStateCode: breakdown.placeOfSupply.sellerStateCode,
+            subtotalPaise: breakdown.subtotalPaise,
+            discountPaise: breakdown.discountPaise,
+            shippingPaise: breakdown.shippingPaise,
+            taxPaise: breakdown.taxPaise,
+            cgstPaise: breakdown.taxSplit.cgstPaise,
+            sgstPaise: breakdown.taxSplit.sgstPaise,
+            igstPaise: breakdown.taxSplit.igstPaise,
+            roundingPaise: breakdown.roundingPaise,
+            grandTotalPaise: breakdown.grandTotalPaise,
+            totalSavingsPaise: breakdown.totalSavingsPaise,
+            duePaise: breakdown.grandTotalPaise,
+            couponCode: breakdown.appliedCouponCode ?? null,
+            appliedRuleIdsJson: JSON.stringify(breakdown.appliedRuleIds),
+            breakdownJson: JSON.stringify(breakdown),
+            pricingEngineVersion: String(breakdown.engineVersion),
+            pricingContextHash: breakdown.contextHash,
+            customerNote: session.customerNote,
+            giftMessage: session.giftMessage,
+            ipAddress: meta.ip ?? null,
+            userAgent: meta.userAgent ?? null,
+            referrer: meta.referrer ?? null,
+            placedAt,
+            expiresAt,
+            estimatedDeliveryMinDays: serviceability.etaMinDays,
+            estimatedDeliveryMaxDays: serviceability.etaMaxDays,
+            items: { create: orderItems },
+            addresses: {
+              create: [
+                { ...addresses.shipping, sourceAddressId: session.shippingAddressId },
+                { ...addresses.billing, sourceAddressId: session.billingAddressId },
+              ],
+            },
+            history: {
+              create: [
+                {
+                  toStatus: 'DRAFT',
+                  note: 'order created',
+                  actorType: owner.customerId ? 'CUSTOMER' : 'GUEST',
+                  actorId: owner.customerId,
+                  isCustomerVisible: false,
+                  createdAt: placedAt,
+                },
+                {
+                  fromStatus: 'DRAFT',
+                  toStatus: 'PENDING_PAYMENT',
+                  note: 'awaiting payment',
+                  actorType: 'SYSTEM',
+                  isCustomerVisible: false,
+                  createdAt: new Date(placedAt.getTime() + 1),
+                },
+              ],
             },
           },
-        },
-        include: {
-          items: { orderBy: { position: 'asc' } },
-          addresses: true,
-          history: { orderBy: { createdAt: 'asc' } },
-        },
-      });
+          include: {
+            items: { orderBy: { position: 'asc' } },
+            addresses: true,
+            history: { orderBy: { createdAt: 'asc' } },
+          },
+        })) as OrderWithDetail;
 
-      return created as OrderWithDetail;
-    });
+        reserved.push(...(await this.takeHolds(created, coupon?.id ?? null, owner, expiresAt, tx)));
+        await splitService.persistPlan(splitPlan, created, tx);
 
-    // Holds are taken outside the create so `inventory.service` keeps owning every stock write.
-    await this.takeHolds(order, coupon?.id ?? null, owner, expiresAt);
+        // A-003 - only reachable when this placement outlived its claim and a retry placed first:
+        // the first order stands, and everything this one wrote rolls back with it.
+        if (!(await checkoutSessionRepository.linkOrder(session.id, created.id, orderNumber, tx))) {
+          throw new AppError(
+            409,
+            'CHECKOUT_PLACEMENT_IN_PROGRESS',
+            'Your order is still being placed. Check your orders in a moment before trying again.',
+            { sessionId: session.id },
+          );
+        }
+        return created;
+      },
+      {
+        // The coupon's buyer checks read what a previous lock holder committed.
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        maxWait: PLACEMENT_TX_MAX_WAIT_MS,
+        timeout: PLACEMENT_TX_TIMEOUT_MS,
+      },
+    );
+    inventoryService.announceReserved(reserved);
 
-    const transferable = order.grandTotalPaise;
-    await prisma.$transaction(async (tx) => {
-      await splitService.persistForOrder(order, transferable, tx);
-    });
-
-    if (!(await checkoutSessionRepository.linkOrder(session.id, order.id, order.orderNumber))) {
-      // Only reachable when this placement outlived its claim and a retry placed first: the first
-      // order linked stands, this one gives back everything it took (A-003).
-      await this.releaseHolds(order, 'DUPLICATE_PLACEMENT');
-      await orderStateMachine.transition(order, 'CANCELLED', {
-        note: 'a second placement for one checkout session; the first order stands',
-        actorType: 'SYSTEM',
-        isCustomerVisible: false,
-      });
-      throw new AppError(
-        409,
-        'CHECKOUT_PLACEMENT_IN_PROGRESS',
-        'Your order is still being placed. Check your orders in a moment before trying again.',
-        { sessionId: session.id },
-      );
-    }
-
-    const pending = await orderStateMachine.transition(order, 'PENDING_PAYMENT', {
-      note: 'awaiting payment',
-      actorType: 'SYSTEM',
-      isCustomerVisible: false,
-      data: { expiresAt },
-    });
+    logger.info({ orderId: order.id, orderNumber }, 'order placed, awaiting payment');
 
     // After the commit, and unable to fail the placement. See notification.service.
-    await notificationService.dispatch('ORDER_PLACED', { orderId: pending.id });
+    await notificationService.dispatch('ORDER_PLACED', { orderId: order.id });
 
-    return pending;
+    return order;
   },
 
   /**
-   * Reserves stock and the coupon slot. If any of it fails, everything taken so far is given back
-   * before the error propagates — a half-held order would strand somebody else's stock (L5).
+   * Reserves stock and the coupon slot, inside the placement's transaction (A-027): they commit
+   * with the order or not at all, so a failure here - stock gone, the coupon's last use taken -
+   * leaves nothing held and nothing to give back. Variants are locked in one order (by id), so
+   * two placements can never deadlock on each other's rows. Returns what to announce once the
+   * transaction has committed.
    */
   async takeHolds(
     order: OrderWithDetail,
     couponId: string | null,
     owner: CheckoutOwner,
     expiresAt: Date,
-  ): Promise<void> {
-    const reserved: { variantId: string; qty: number }[] = [];
+    tx: Prisma.TransactionClient,
+  ): Promise<ReserveOutcome[]> {
+    const lines = order.items
+      .filter((item): item is typeof item & { variantId: string } => item.variantId !== null)
+      .sort((left, right) => left.variantId.localeCompare(right.variantId));
 
-    try {
-      for (const item of order.items) {
-        if (!item.variantId) continue;
+    const outcomes: ReserveOutcome[] = [];
+    for (const item of lines) {
+      outcomes.push(await inventoryService.reserveIn(tx, item.variantId, item.qty));
+    }
 
-        await inventoryService.reserve(item.variantId, item.qty, { type: 'ORDER', id: order.id });
-        reserved.push({ variantId: item.variantId, qty: item.qty });
+    await stockReservationRepository.createMany(
+      lines.map((item) => ({
+        orderId: order.id,
+        orderItemId: item.id,
+        variantId: item.variantId,
+        qty: item.qty,
+        status: 'RESERVED',
+        expiresAt,
+      })),
+      tx,
+    );
 
-        await stockReservationRepository.createMany([
-          {
-            orderId: order.id,
-            orderItemId: item.id,
-            variantId: item.variantId,
-            qty: item.qty,
-            status: 'RESERVED',
-            expiresAt,
-          },
-        ]);
-      }
-
-      if (couponId) {
-        await couponRedemptionService.reserve({
+    if (couponId) {
+      await couponRedemptionService.reserve(
+        {
           couponId,
           customerId: owner.customerId,
           contact: owner.customerId ? null : { email: order.guestEmail, phone: order.guestPhone },
           orderId: order.id,
           amountPaise: order.discountPaise,
-        });
-      }
-    } catch (error) {
-      for (const hold of reserved) {
-        await inventoryService
-          .release(hold.variantId, hold.qty, { type: 'ORDER', id: order.id })
-          .catch(() => undefined);
-      }
-      await prisma.stockReservation.updateMany({
-        where: { orderId: order.id, status: 'RESERVED' },
-        data: { status: 'RELEASED', releasedAt: new Date(), releaseReason: 'HOLD_FAILED' },
-      });
-
-      throw error;
+        },
+        tx,
+      );
     }
+
+    return outcomes;
   },
 };

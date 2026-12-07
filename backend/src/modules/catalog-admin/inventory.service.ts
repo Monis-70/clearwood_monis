@@ -98,6 +98,15 @@ function toLedgerDto(row: {
   };
 }
 
+/** What one hold did, for the caller to announce once its transaction has committed. */
+export interface ReserveOutcome {
+  variantId: string;
+  nextReserved: number;
+  productId: string;
+  /** The hold took the last unit (or gave it back): the storefront's caches must hear of it. */
+  flipped: boolean;
+}
+
 async function loadVariant(id: string, client: Prisma.TransactionClient | typeof prisma = prisma) {
   const variant = await client.productVariant.findFirst({
     where: { id, deletedAt: null },
@@ -262,45 +271,63 @@ export const inventoryService = {
     qty: number,
     ref?: { type: string; id: string },
   ): Promise<number> {
-    if (qty <= 0) throw AppError.validation('Reservation quantity must be positive', { qty });
-
-    const outcome = await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
-
-      const current = await loadVariant(variantId, tx);
-      const nextReserved = current.reservedQty + qty;
-
-      if (nextReserved > current.stockQty && !current.allowBackorder) {
-        throw new AppError(
-          409,
-          'INSUFFICIENT_STOCK',
-          `Only ${Math.max(0, current.stockQty - current.reservedQty)} units are available`,
-          {
-            variantId,
-            stockQty: current.stockQty,
-            reservedQty: current.reservedQty,
-            requested: qty,
-          },
-        );
-      }
-
-      await tx.productVariant.update({
-        where: { id: variantId },
-        data: { reservedQty: nextReserved },
-      });
-
-      void ref;
-      return {
-        nextReserved,
-        productId: current.productId,
-        flipped: flips(current, nextReserved),
-      };
-    });
-
-    announceFlip(outcome.flipped, outcome.productId, variantId);
+    void ref;
+    const outcome = await prisma.$transaction((tx) => this.reserveIn(tx, variantId, qty));
+    this.announceReserved([outcome]);
     return outcome.nextReserved;
   },
 
+  /**
+   * A-027 - `reserve` inside the caller's transaction: checkout places an order, its holds and
+   * their reservation rows in one transaction, so they commit together or not at all and a
+   * failure leaves nothing held. The caller announces what changed (`announceReserved`) once its
+   * transaction has committed.
+   */
+  async reserveIn(
+    tx: Prisma.TransactionClient,
+    variantId: string,
+    qty: number,
+  ): Promise<ReserveOutcome> {
+    if (qty <= 0) throw AppError.validation('Reservation quantity must be positive', { qty });
+
+    await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
+
+    const current = await loadVariant(variantId, tx);
+    const nextReserved = current.reservedQty + qty;
+
+    if (nextReserved > current.stockQty && !current.allowBackorder) {
+      throw new AppError(
+        409,
+        'INSUFFICIENT_STOCK',
+        `Only ${Math.max(0, current.stockQty - current.reservedQty)} units are available`,
+        {
+          variantId,
+          stockQty: current.stockQty,
+          reservedQty: current.reservedQty,
+          requested: qty,
+        },
+      );
+    }
+
+    await tx.productVariant.update({
+      where: { id: variantId },
+      data: { reservedQty: nextReserved },
+    });
+
+    return {
+      variantId,
+      nextReserved,
+      productId: current.productId,
+      flipped: flips(current, nextReserved),
+    };
+  },
+
+  /** Tells the catalog what committed `reserveIn` calls changed (after commit, as adjust()). */
+  announceReserved(outcomes: ReserveOutcome[]): void {
+    for (const outcome of outcomes) {
+      announceFlip(outcome.flipped, outcome.productId, outcome.variantId);
+    }
+  },
   /**
    * Gives stock back. Idempotent: it releases at most the active reservation, so a duplicate
    * release (a retried webhook, a double-cancelled order) is a harmless no-op returning 0.

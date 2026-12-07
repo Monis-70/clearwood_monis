@@ -451,6 +451,10 @@ export interface ReconciliationReportDto {
   transfersRepaired: number;
   /** A-040 - steps of the run that failed; the rest still ran. Empty when all went well. */
   stepsFailed: string[];
+  /** A-027 - DRAFT orders whose placement died, expired with their holds given back. */
+  draftsExpired: number;
+  /** A-027 - variants whose `reservedQty` is not the sum of their RESERVED holds. */
+  reservedMismatches: { variantId: string; sku: string; reservedQty: number; heldQty: number }[];
 }
 
 /* -------------------------------------------------- the attention queue (BC-40) */

@@ -53,6 +53,15 @@ import {
  */
 const UNANSWERED_AFTER_MS = 10 * 60_000;
 
+/** A-083 - a planned allocation names its order line by position until the order exists. */
+const PLAN_LINE = 'line:';
+
+/** The split of an order about to be placed, computed before its transaction (A-083). */
+export interface SplitPlan {
+  transferablePaise: number;
+  allocations: ComputedAllocation[];
+}
+
 /** What a leg's Razorpay transfer carries, so a read-back finds the transfer this leg made. */
 function transferNotes(
   orderId: string,
@@ -187,39 +196,86 @@ export const splitService = {
   },
 
   /**
-   * Computes the split and persists it INSIDE the order transaction, so an order can never exist
-   * without its payout intent recorded alongside it.
+   * A-083 - the split of an order about to be placed, computed BEFORE its transaction opens: the
+   * rules, accounts and catalog facts are read here, through the pool, so the placement's
+   * transaction holds one connection and only inserts (`persistPlan`). A misconfiguration the
+   * engine refuses (no REMAINDER rule, no active primary account) therefore stops the placement
+   * before anything is held (A-027). Lines are keyed by their position until the order exists.
    */
-  async persistForOrder(
-    order: OrderWithDetail,
+  async planForPlacement(
+    order: {
+      subtotalPaise: number;
+      grandTotalPaise: number;
+      lines: { productId: string; lineSubtotalPaise: number; lineTotalPaise: number }[];
+    },
     transferablePaise: number,
-    tx: Prisma.TransactionClient,
-  ): Promise<ComputedAllocation[]> {
-    if (!splitEnabled) return [];
+  ): Promise<SplitPlan | null> {
+    if (!splitEnabled) return null;
 
     const [rules, accounts] = await Promise.all([this.rules(), this.accounts()]);
-    if (accounts.length === 0) return [];
+    if (accounts.length === 0) return null;
 
-    const context = await this.contextFor(order);
-    const computed = computeSplit(context, transferablePaise, rules, accounts);
+    const facts = await splitFactsRepository.forProducts(order.lines.map((line) => line.productId));
+    const factsByProduct = new Map(facts.map((entry) => [entry.productId, entry]));
+    const context: SplitOrderContext = {
+      orderId: 'placing',
+      subtotalPaise: order.subtotalPaise,
+      grandTotalPaise: order.grandTotalPaise,
+      lines: order.lines.map((line, position) => {
+        const fact = factsByProduct.get(line.productId);
+        return {
+          orderItemId: `${PLAN_LINE}${position}`,
+          productId: line.productId,
+          categoryIds: fact?.categoryIds ?? [],
+          collectionIds: fact?.collectionIds ?? [],
+          brandId: fact?.brandId ?? null,
+          lineSubtotalPaise: line.lineSubtotalPaise,
+          lineTotalPaise: line.lineTotalPaise,
+        };
+      }),
+    };
+
+    return {
+      transferablePaise,
+      allocations: computeSplit(context, transferablePaise, rules, accounts).allocations,
+    };
+  },
+
+  /**
+   * Writes a plan inside the placement's transaction (A-027), its lines mapped to the order's
+   * items by position: an order never exists without its payout intent beside it, and nothing is
+   * read here.
+   */
+  async persistPlan(
+    plan: SplitPlan | null,
+    order: { id: string; items: { id: string; position: number }[] },
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    if (!plan) return;
+
+    const itemAt = (key: string | null): string | null => {
+      if (key === null || !key.startsWith(PLAN_LINE)) return key;
+      const position = Number(key.slice(PLAN_LINE.length));
+      return order.items.find((item) => item.position === position)?.id ?? null;
+    };
 
     const computedAtHash = createHash('sha256')
       .update(
         JSON.stringify({
           orderId: order.id,
-          transferablePaise,
-          allocations: computed.allocations.map((entry) => [entry.accountKey, entry.amountPaise]),
+          transferablePaise: plan.transferablePaise,
+          allocations: plan.allocations.map((entry) => [entry.accountKey, entry.amountPaise]),
         }),
       )
       .digest('hex')
       .slice(0, 32);
 
-    const rows: Prisma.SplitAllocationUncheckedCreateInput[] = computed.allocations.map(
+    const rows: Prisma.SplitAllocationUncheckedCreateInput[] = plan.allocations.map(
       (allocation) => ({
         orderId: order.id,
         splitAccountId: allocation.accountId,
         splitRuleId: allocation.ruleId,
-        orderItemId: allocation.orderItemId,
+        orderItemId: itemAt(allocation.orderItemId),
         amountPaise: allocation.amountPaise,
         basisAmountPaise: allocation.basisAmountPaise,
         mode: allocation.mode,
@@ -233,10 +289,7 @@ export const splitService = {
     // Zero-value rows ARE persisted: the audit trail should show a rule that matched but paid out
     // nothing, and only the transfer step drops them (providers reject zero-amount transfers).
     await splitAllocationRepository.createMany(rows, tx);
-
-    return computed.allocations;
   },
-
   /**
    * The Route transfers of a captured payment (A-018, A-163).
    *

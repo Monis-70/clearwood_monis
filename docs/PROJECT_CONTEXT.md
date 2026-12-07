@@ -1191,11 +1191,27 @@ worst-case delay of a confirmation only a webhook brings is in SYSTEM_DESIGN §1
 **The cart never reserves stock. Checkout does.**
 
 ```
-place  → inventory.service.reserve()  + StockReservation RESERVED (expiresAt = now + CHECKOUT_HOLD_MINUTES)
+place  → inventory.service.reserveIn(tx) + StockReservation RESERVED (expiresAt = now + CHECKOUT_HOLD_MINUTES)
+         in the placement's ONE transaction with the order, its coupon slot and its split rows
 capture→ inventory.service.consume()  → CONSUMED + stockQty/reservedQty -qty + ORDER_FULFILLED row, one lock
 fail   → inventory.service.release() + RELEASED
 expire → inventory.service.release() + EXPIRED   (the sweep)
 ```
+
+**Placing an order is one transaction (AUDIT A-027, A-083).** The order (born PENDING_PAYMENT,
+its DRAFT → PENDING_PAYMENT history written with it), its items and addresses, every stock hold
+(`inventory.service.reserveIn`, variants locked in id order so two placements never deadlock) and
+its reservation row, the coupon slot (`couponRedemptionService.reserve(…, tx)`), the split
+allocations and the session's link to the order commit together or not at all: a failure anywhere
+leaves nothing held and nothing to release, and a placement that outlived its claim (A-003) rolls
+back whole. Two reads come before it opens: the order number (a failed placement leaves a gap in
+order numbers, never in invoice numbers) and the split, computed from rules, accounts and catalog
+facts (`splitService.planForPlacement`) so the transaction holds ONE connection and only inserts
+(`persistPlan`) — sixteen placements at once against `connection_limit=8` all succeed
+(`tests/placement-concurrency.test.ts`); before, they starved the pool. The transaction may wait
+10 s for a connection and run 15 s. Reconciliation expires any DRAFT order a pre-A-027 placement
+left behind (two minutes old), counts its holds as orphans, and reports every variant whose
+`reservedQty` is not the sum of its RESERVED holds (`reservedMismatches`).
 
 `inventory.service` remains the only thing that writes `stockQty` or `InventoryLedger`; the
 `StockReservation` row exists so the sweep knows exactly what to hand back. Settling is a

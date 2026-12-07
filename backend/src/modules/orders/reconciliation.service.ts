@@ -56,6 +56,9 @@ type OrderOutcome = 'CONFIRMED' | 'EXPIRED' | 'WAITING' | 'UNREACHABLE' | 'UNCHA
  */
 const CLOSED_RECHECK_MS = 6 * 60 * 60_000;
 
+/** A-027 - a DRAFT order older than a placement's lease belongs to a placement that died. */
+const STALE_DRAFT_MS = 120_000;
+
 interface SweepContext {
   policy: OrderCapturePolicy;
   now: Date;
@@ -113,6 +116,8 @@ export const reconciliationService = {
       refundsRequested: 0,
       transfersRepaired: 0,
       stepsFailed: [],
+      draftsExpired: 0,
+      reservedMismatches: [],
     };
 
     /**
@@ -208,7 +213,30 @@ export const reconciliationService = {
     });
 
     await step('orphan reservations', async () => {
-      report.orphanReservations = await stockReservationRepository.countOrphans();
+      report.orphanReservations = await stockReservationRepository.countOrphans(
+        new Date(now.getTime() - STALE_DRAFT_MS),
+      );
+    });
+
+    // A-027 - a DRAFT order is a placement in flight; one this old died before it finished (only
+    // possible before placement became one transaction). It expires and gives its holds back.
+    await step('stale drafts', async () => {
+      const before = new Date(now.getTime() - STALE_DRAFT_MS);
+      for (const draft of await orderRepository.staleDrafts(before, limit)) {
+        await keepAlive();
+        const closed = await checkoutService.closeUnpaid(draft, 'EXPIRED', {
+          note: 'reconciliation: a placement that never finished',
+          actorType: 'SYSTEM',
+          data: { paymentStatus: 'EXPIRED' },
+        });
+        if (!closed) continue;
+        await checkoutService.releaseHolds(closed, 'PLACEMENT_DIED');
+        report.draftsExpired += 1;
+      }
+    });
+
+    await step('reserved stock', async () => {
+      report.reservedMismatches = await stockReservationRepository.reservedMismatches();
     });
 
     // A-010 - a confirmed order whose hold never became a sale (its consume failed) is retried

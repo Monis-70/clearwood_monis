@@ -10,8 +10,10 @@ import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
+import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { checkoutSessionRepository } from '../src/repositories/order.repository';
+import { splitAllocationRepository } from '../src/repositories/payment.repository';
 import { AppError } from '../src/utils/AppError';
 
 import { setStockForProduct } from './helpers/stock';
@@ -1303,5 +1305,107 @@ describe('coupon redemptions', () => {
     expect(redemptions.map((row) => [row.orderId, row.status])).toStrictEqual([
       [earlyResponse.body.data.orderId, 'RESERVED'],
     ]);
+  });
+});
+
+describe('placing an order is one transaction (A-027)', () => {
+  const heldOn = (variantId: string) =>
+    prisma.stockReservation.count({ where: { variantId, status: 'RESERVED' } });
+
+  it('takes nothing when a write fails part-way: no order, no hold, no coupon slot', async () => {
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: `ATOMIC${TAG}`.toUpperCase(),
+        name: 'All or nothing',
+        type: 'FIXED',
+        valuePaise: 10_000,
+        usageLimit: 5,
+        isStackable: true,
+      },
+    });
+    const ready = await readySession('vani-dining-bench', { couponCode: coupon.code });
+    const before = await variantRow(ready.line.variantId);
+    const heldBefore = await heldOn(ready.line.variantId);
+
+    // The split's rows fail to write: after the order, its holds and its coupon slot were taken.
+    const failing = vi
+      .spyOn(splitAllocationRepository, 'createMany')
+      .mockRejectedValueOnce(new Error('Lock wait timeout exceeded; try restarting transaction'));
+    let refused: request.Response;
+    try {
+      refused = await place(ready.shopper, ready.session.id, 'RAZORPAY');
+    } finally {
+      failing.mockRestore();
+    }
+
+    expect(refused.status).toBeGreaterThanOrEqual(500);
+    expect((await variantRow(ready.line.variantId)).reservedQty).toBe(before.reservedQty);
+    expect(await heldOn(ready.line.variantId)).toBe(heldBefore);
+    expect((await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } })).usedCount).toBe(0);
+    expect(await prisma.order.count({ where: { couponCode: coupon.code } })).toBe(0);
+    expect((await checkoutSessionRepository.findById(ready.session.id))?.orderId).toBeNull();
+
+    // Nothing to clean up, so the shopper simply places it again.
+    const placed = await place(ready.shopper, ready.session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    expect((await variantRow(ready.line.variantId)).reservedQty).toBe(before.reservedQty + 1);
+    expect((await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } })).usedCount).toBe(1);
+  });
+
+  it('holds nothing when the split cannot be computed (no active primary account)', async () => {
+    const ready = await readySession('veda-armchair');
+    const before = await variantRow(ready.line.variantId);
+    const heldBefore = await heldOn(ready.line.variantId);
+    const primary = await prisma.splitAccount.findFirstOrThrow({ where: { isPrimary: true } });
+    await prisma.splitAccount.update({ where: { id: primary.id }, data: { isActive: false } });
+    let refused: request.Response;
+    try {
+      refused = await place(ready.shopper, ready.session.id, 'RAZORPAY');
+    } finally {
+      await prisma.splitAccount.update({ where: { id: primary.id }, data: { isActive: true } });
+    }
+
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    expect((await variantRow(ready.line.variantId)).reservedQty).toBe(before.reservedQty);
+    expect(await heldOn(ready.line.variantId)).toBe(heldBefore);
+    expect((await checkoutSessionRepository.findById(ready.session.id))?.orderId).toBeNull();
+  });
+
+  it('expires a placement that died as DRAFT, gives its holds back, and reports stock out of step', async () => {
+    const ready = await readySession('karya-office-chair');
+    const placed = await place(ready.shopper, ready.session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const orderId = placed.body.data.orderId as string;
+    const before = await variantRow(ready.line.variantId);
+    // What a placement that died part-way used to leave: a DRAFT order holding its units.
+    await prisma.order.update({
+      where: { id: orderId },
+      data: { status: 'DRAFT', createdAt: new Date(Date.now() - 10 * 60_000) },
+    });
+    // And a variant whose reserved count drifted from its holds.
+    const drifted = await variantRow((await lineOf('goli-pouffe')).variantId);
+    await prisma.productVariant.update({
+      where: { id: drifted.id },
+      data: { reservedQty: { increment: 3 } },
+    });
+
+    try {
+      const report = await reconciliationService.run();
+
+      expect(report.draftsExpired).toBeGreaterThanOrEqual(1);
+      expect(report.reservedMismatches).toContainEqual(
+        expect.objectContaining({ variantId: drifted.id, reservedQty: drifted.reservedQty + 3 }),
+      );
+    } finally {
+      await prisma.productVariant.update({
+        where: { id: drifted.id },
+        data: { reservedQty: { decrement: 3 } },
+      });
+    }
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({
+      status: 'EXPIRED',
+    });
+    expect(await prisma.stockReservation.count({ where: { orderId, status: 'RESERVED' } })).toBe(0);
+    expect((await variantRow(ready.line.variantId)).reservedQty).toBe(before.reservedQty - 1);
   });
 });

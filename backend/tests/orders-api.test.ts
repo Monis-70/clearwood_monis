@@ -17,7 +17,7 @@ import { reconciliationService } from '../src/modules/orders/reconciliation.serv
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
-import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
+import { orderRepository } from '../src/repositories/order.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { expectLedgerOk } from './helpers/ledger';
@@ -1100,23 +1100,24 @@ describe('one order per checkout session (A-003)', () => {
     const { shopper, sessionId, cartId, variantId } = await readySession();
     const before = await stockOf(variantId);
 
-    // The first placement stalls after creating its order and holds, before linking it.
-    let reachedLink!: () => void;
-    const atLink = new Promise<void>((resolve) => (reachedLink = resolve));
+    // The first placement stalls just before its transaction (A-027: inside it, it would hold the
+    // variant's row lock, and its 15 s timeout is far shorter than the claim).
+    let reachedPlan!: () => void;
+    const atPlan = new Promise<void>((resolve) => (reachedPlan = resolve));
     let resume!: () => void;
     const stalled = new Promise<void>((resolve) => (resume = resolve));
-    const link = checkoutSessionRepository.linkOrder.bind(checkoutSessionRepository);
+    const plan = splitService.planForPlacement.bind(splitService);
     const spy = vi
-      .spyOn(checkoutSessionRepository, 'linkOrder')
-      .mockImplementationOnce(async (id, orderId, orderNumber) => {
-        reachedLink();
+      .spyOn(splitService, 'planForPlacement')
+      .mockImplementationOnce(async (order, transferable) => {
+        reachedPlan();
         await stalled;
-        return link(id, orderId, orderNumber);
+        return plan(order, transferable);
       });
 
     try {
       const first = placeCod(shopper, sessionId);
-      await atLink;
+      await atPlan;
 
       // ...long enough for its claim to lapse, so a retry may take over.
       await prisma.checkoutSession.update({
@@ -1131,15 +1132,16 @@ describe('one order per checkout session (A-003)', () => {
       expect(late.status).toBe(409);
       expect(late.body.error.code).toBe('CHECKOUT_PLACEMENT_IN_PROGRESS');
 
+      // The late placement's transaction rolled back whole: its order never existed.
       const orders = await prisma.order.findMany({
         where: { cartId },
         select: { id: true, status: true },
       });
-      expect(orders.map((order) => order.status).sort()).toEqual(['CANCELLED', 'CONFIRMED']);
+      expect(orders.map((order) => order.status)).toEqual(['CONFIRMED']);
       const session = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: sessionId } });
       expect(session.orderId).toBe(second.body.data.orderId);
 
-      // The duplicate gave back its hold; only the order that stands moved stock.
+      // Only the order that stands moved stock; the other never held any.
       expect(await stockOf(variantId)).toEqual({
         stockQty: before.stockQty - 1,
         reservedQty: before.reservedQty,

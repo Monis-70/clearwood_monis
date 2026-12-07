@@ -201,6 +201,10 @@ humans       1 tunnel + 1 migrate + 1 seed     =  3
                                                  39  of 120 — keep workers × connection_limit ≤ 40
 ```
 
+A placement holds ONE connection for its one transaction (A-083: the split is computed before it
+opens): sixteen placements at once against `connection_limit=8` all succeed, queueing for the pool
+(up to 10 s) and for the shared variant's row lock (`tests/placement-concurrency.test.ts`).
+
 ### CPU: planned for 4 vCPU
 
 At this size CPU, not memory, is the ceiling: 4 API workers, 1 storefront, 1 worker, MySQL and Redis
