@@ -2,6 +2,7 @@ import type { MockPaymentDriver } from '../../src/drivers/payment';
 import { payment as paymentDriver } from '../../src/container';
 import { cartService } from '../../src/modules/cart/cart.service';
 import { checkoutService } from '../../src/modules/orders/checkout.service';
+import { runFollowUpNow } from '../../src/modules/orders/orderFollowUp.service';
 import { orderRepository } from '../../src/repositories/order.repository';
 
 import { epochMinus } from './epoch';
@@ -145,6 +146,9 @@ export async function seedDemoOrders(): Promise<void> {
       // The mock signs with a real HMAC, so this goes through the production verification path.
       const completed = mock.simulateCheckout(placed.providerOrderId!);
       await checkoutService.verifyPayment(completed);
+      // A-029 - what follows a confirmation (the Route transfers, the email) is the worker's
+      // `order-follow-up` step; the seed runs it at once, so its paid orders carry their transfers.
+      await runFollowUpNow(placed.orderId);
     }
 
     if (spec.outcome === 'FAILED') {
