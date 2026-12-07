@@ -9,6 +9,7 @@ import type { AuditLogDto } from '@shared/types/auth';
 import { logger } from '../../config/logger';
 import { auditLogRepository } from '../../repositories/auditLog.repository';
 import type { PageResult } from '../../repositories/helpers';
+import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 
 /**
@@ -132,6 +133,39 @@ export const auditService = {
   /** Fills actor, realm, ip, user agent and traceId from the request. */
   async recordFromRequest(req: Request, entry: AuditEntry): Promise<void> {
     await this.record(fromRequest(req, entry));
+  },
+
+  /**
+   * An admin money action that calls Razorpay, audited whatever its outcome (Phase 3): one that
+   * reached Razorpay and then failed, or ended unknown, may have moved money, so its row must say
+   * who tried and what came back. Success records `metaOf(result)`; a failure records
+   * `outcome: 'FAILED'` with the error's status and code, and is rethrown unchanged.
+   */
+  async attempt<T>(
+    req: Request,
+    entry: AuditEntry,
+    work: () => Promise<T>,
+    metaOf: (result: T) => Record<string, unknown>,
+  ): Promise<T> {
+    let result: T;
+    try {
+      result = await work();
+    } catch (error) {
+      await this.recordFromRequest(req, {
+        ...entry,
+        meta: {
+          ...entry.meta,
+          outcome: 'FAILED',
+          error:
+            error instanceof AppError
+              ? { status: error.statusCode, code: error.code }
+              : { status: 500, code: 'INTERNAL_SERVER_ERROR' },
+        },
+      });
+      throw error;
+    }
+    await this.recordFromRequest(req, { ...entry, meta: { ...entry.meta, ...metaOf(result) } });
+    return result;
   },
 
   /**

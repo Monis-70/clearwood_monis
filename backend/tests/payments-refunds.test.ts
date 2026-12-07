@@ -478,3 +478,80 @@ describe('the needs-attention queue', () => {
     expect(queue.total).toBeGreaterThanOrEqual(3);
   });
 });
+
+/* ---------------------------------------------------------- the audit trail */
+
+describe('an admin money action that reaches Razorpay is audited whatever its outcome', () => {
+  async function superAdminId(): Promise<string> {
+    const email = `payments.refunds.super_admin.${TAG}@clearwood.local`;
+    return (await prisma.adminUser.findUniqueOrThrow({ where: { email } })).id;
+  }
+
+  async function auditRows(entity: string, entityId: string) {
+    const rows = await prisma.auditLog.findMany({
+      where: { entity, entityId },
+      orderBy: { createdAt: 'asc' },
+    });
+    return rows.map((row) => ({
+      actorId: row.actorId,
+      severity: row.severity,
+      meta: row.meta ? (JSON.parse(row.meta) as Record<string, unknown>) : null,
+    }));
+  }
+
+  it('names who executed a refund Razorpay never answered, or refused', async () => {
+    const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    const unanswered = await requestAndApprove(paid, 1);
+    const refused = await requestAndApprove(paid, 1);
+
+    vi.spyOn(mock, 'createRefund')
+      .mockRejectedValueOnce(new ProviderCallError('UNKNOWN', 'socket hang up'))
+      .mockRejectedValueOnce(
+        new ProviderCallError('TERMINAL', 'Refund amount exceeds the refundable balance', {
+          status: 400,
+        }),
+      );
+    errorOf(await execute(unanswered.id), 502, 'REFUND_PENDING_VERIFICATION');
+    errorOf(await execute(refused.id), 502, 'REFUND_PROVIDER_FAILED');
+
+    const actorId = await superAdminId();
+    expect(await auditRows('Refund', unanswered.id)).toContainEqual({
+      actorId,
+      severity: 'CRITICAL',
+      meta: { outcome: 'FAILED', error: { status: 502, code: 'REFUND_PENDING_VERIFICATION' } },
+    });
+    expect(await auditRows('Refund', refused.id)).toContainEqual({
+      actorId,
+      severity: 'CRITICAL',
+      meta: { outcome: 'FAILED', error: { status: 502, code: 'REFUND_PROVIDER_FAILED' } },
+    });
+  });
+
+  it('names who retried a reversal when Razorpay could not be read back first', async () => {
+    const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    const refund = await requestAndApprove(paid, 1);
+    vi.spyOn(mock, 'reverseTransfer').mockRejectedValue(
+      new ProviderCallError('TERMINAL', 'The linked account balance is too low', { status: 400 }),
+    );
+    expect(dataOf<RefundRow>(await execute(refund.id)).status).toBe('PROCESSED');
+    vi.restoreAllMocks();
+
+    const failed = await prisma.transferReversal.findFirstOrThrow({
+      where: { refundId: refund.id, status: 'FAILED' },
+    });
+    vi.spyOn(mock, 'fetchReversals').mockRejectedValueOnce(
+      new ProviderCallError('RETRYABLE', 'Razorpay could not be reached'),
+    );
+    errorOf(
+      await as(superAdmin).post(`/reversals/${failed.id}/retry`),
+      502,
+      'PAYMENT_PROVIDER_UNAVAILABLE',
+    );
+
+    expect(await auditRows('TransferReversal', failed.id)).toContainEqual({
+      actorId: await superAdminId(),
+      severity: 'INFO',
+      meta: { outcome: 'FAILED', error: { status: 502, code: 'PAYMENT_PROVIDER_UNAVAILABLE' } },
+    });
+  });
+});

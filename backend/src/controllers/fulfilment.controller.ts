@@ -372,30 +372,35 @@ export const adminRefundController = {
     const { id } = req.params as { id: string };
     const body = req.body as RefundExecuteInput;
 
-    const refund = await refundService.execute(
-      id,
+    const refund = await auditService.attempt(
+      req,
       {
-        speed: body.speed,
-        ...(body.reverseTransfers === undefined ? {} : { reverseTransfers: body.reverseTransfers }),
-        ...(body.payout ? { payout: body.payout } : {}),
-      },
-      adminActor(req),
-    );
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Refund',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: {
-        status: refund?.status ?? null,
-        providerRefundId: refund?.providerRefundId ?? null,
+        action: 'UPDATE',
+        entity: 'Refund',
+        entityId: id,
+        severity: 'CRITICAL',
         // A-038 (D3): the offline payout of a cash-on-delivery refund, by its reference only.
-        ...(body.payout
+        meta: body.payout
           ? { payoutMethod: body.payout.method, payoutReference: body.payout.reference }
-          : {}),
+          : {},
       },
-    });
+      () =>
+        refundService.execute(
+          id,
+          {
+            speed: body.speed,
+            ...(body.reverseTransfers === undefined
+              ? {}
+              : { reverseTransfers: body.reverseTransfers }),
+            ...(body.payout ? { payout: body.payout } : {}),
+          },
+          adminActor(req),
+        ),
+      (executed) => ({
+        status: executed?.status ?? null,
+        providerRefundId: executed?.providerRefundId ?? null,
+      }),
+    );
 
     ok(res, refund);
   },

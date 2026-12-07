@@ -284,14 +284,12 @@ export const adminOrderController = {
 
   async retryTransfers(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const result = await splitService.retryTransfers(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'PaymentTransfer',
-      entityId: id,
-      meta: result,
-    });
+    const result = await auditService.attempt(
+      req,
+      { action: 'UPDATE', entity: 'PaymentTransfer', entityId: id },
+      () => splitService.retryTransfers(id),
+      (outcome) => outcome,
+    );
 
     ok(res, result);
   },
@@ -299,14 +297,12 @@ export const adminOrderController = {
   /** A-018 - staff retry a reversal Razorpay refused; Razorpay is read back first. */
   async retryReversal(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const reversal = await refundService.retryReversal(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'TransferReversal',
-      entityId: id,
-      meta: { status: reversal.status, amountPaise: reversal.amountPaise },
-    });
+    const reversal = await auditService.attempt(
+      req,
+      { action: 'UPDATE', entity: 'TransferReversal', entityId: id },
+      () => refundService.retryReversal(id),
+      (row) => ({ status: row.status, amountPaise: row.amountPaise }),
+    );
 
     ok(res, {
       id: reversal.id,

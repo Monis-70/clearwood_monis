@@ -396,7 +396,9 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
   to boot on a placeholder (`npm run check:production`, PROJECT_CONTEXT §41); the optional
   `INTERNAL_SSR_TOKEN` is checked the same way when set.
 - **Audit.** Every admin write records an `AuditLog` row with actor, IP and request id; 22 do not
-  yet (A-128, P7). Customer account closure and blocking are audited (Phase 2).
+  yet (A-128, P7). Customer account closure and blocking are audited (Phase 2). An admin money
+  action that calls Razorpay (refund execution, transfer and reversal retries) records its row
+  whatever the outcome, a failure with its status and code (A-188, Phase 3).
 - **Private documents** (invoices, credit notes) are written to a private root and served only
   through authenticated, owner-checked routes (A-009, Phase 1).
 - **Development-only surfaces** (`/api/v1/dev/outbox`) mount only when `NODE_ENV` is not
