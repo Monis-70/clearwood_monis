@@ -8,6 +8,7 @@ import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
 import { CATALOG_CACHE_PREFIXES } from '../src/modules/catalog-admin/catalogCache.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
+import { paymentSettingsService } from '../src/modules/payments/paymentSettings.service';
 import { pricingFacade } from '../src/modules/pricing/pricing.facade';
 import { shippingService } from '../src/modules/pricing/shipping.service';
 import { QUERY_BUDGETS, type QueryBudgetName } from '../src/perf/queryBudgets';
@@ -277,7 +278,9 @@ describe('query budgets', () => {
     };
 
     // The delivery zone is configuration: warm in steady state, like the settings in beforeAll.
+    // So are the payment settings checkout reads (A-037 caches them for 30 s).
     await shippingService.serviceability(address.pincode);
+    await paymentSettingsService.read();
     const oneLine = await init(1, 'budget.one@example.com');
     const fiveLines = await init(5, 'budget.five@example.com');
 

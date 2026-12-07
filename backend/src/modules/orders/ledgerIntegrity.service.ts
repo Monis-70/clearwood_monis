@@ -417,13 +417,23 @@ export const ledgerIntegrityService = {
     }
 
     /* 9. Each transfer's reversed total is what its PROCESSED reversals add up to, and no more
-          than the transfer itself ever held. */
+          than the transfer itself ever held. One grouped read covers every leg (M8): a query per
+          leg would grow with the split. */
+    const reversalTotals =
+      transfers.length === 0
+        ? []
+        : await prisma.transferReversal.groupBy({
+            by: ['paymentTransferId', 'status'],
+            where: { paymentTransferId: { in: transfers.map((transfer) => transfer.id) } },
+            _sum: { amountPaise: true },
+          });
+    const reversedOn = (transferId: string, statuses: readonly string[]): number =>
+      reversalTotals
+        .filter((row) => row.paymentTransferId === transferId && statuses.includes(row.status))
+        .reduce((sum, row) => sum + (row._sum.amountPaise ?? 0), 0);
+
     for (const transfer of transfers) {
-      const processed = await prisma.transferReversal.aggregate({
-        where: { paymentTransferId: transfer.id, status: 'PROCESSED' },
-        _sum: { amountPaise: true },
-      });
-      const reversedSum = processed._sum.amountPaise ?? 0;
+      const reversedSum = reversedOn(transfer.id, ['PROCESSED']);
 
       checks.push(
         check(
@@ -447,15 +457,11 @@ export const ledgerIntegrityService = {
 
       /* 9b. A-018 - what a leg holds reserved belongs to reversals still pending on it: every
              terminal reversal outcome confirmed or released its share. */
-      const pending = await prisma.transferReversal.aggregate({
-        where: { paymentTransferId: transfer.id, status: { in: [...RESERVED_REVERSAL_STATUSES] } },
-        _sum: { amountPaise: true },
-      });
       checks.push(
         check(
           'money',
           `reversal_reservation_owned_${transfer.id.slice(-6)}`,
-          pending._sum.amountPaise ?? 0,
+          reversedOn(transfer.id, RESERVED_REVERSAL_STATUSES),
           transfer.reversalReservedPaise,
           'PaymentTransfer.reversalReservedPaise must equal the reversals still pending on it',
         ),

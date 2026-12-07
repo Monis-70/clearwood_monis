@@ -116,7 +116,7 @@ export const QUERY_BUDGETS = {
   },
   CHECKOUT_INIT: {
     path: 'POST /checkout/init',
-    measured: 60,
+    measured: 63,
     ceiling: 90,
     scaleInvariant: true,
     note:
@@ -125,7 +125,9 @@ export const QUERY_BUDGETS = {
       'so zone-dependent work is genuinely done twice against different inputs rather than ' +
       'repeated. Constant at 1 and 5 cart lines. Performance pass: 80 -> 60 - the serviceability ' +
       'checks and both quotes used to resolve the delivery zone and its rates from MySQL each ' +
-      'time; zones and rates are now cached configuration (price:ship:).',
+      'time; zones and rates are now cached configuration (price:ship:). Phase 3: 60 -> 63 - the ' +
+      'guest COD caps count the open COD orders of the contact (A-026); the payment settings are ' +
+      'cached configuration too (A-037).',
   },
   SEARCH: {
     path: 'GET /search',
@@ -149,12 +151,15 @@ export const QUERY_BUDGETS = {
   },
   ADMIN_ORDER_DETAIL: {
     path: 'GET /admin/orders/:id',
-    measured: 42,
+    measured: 46,
     ceiling: 48,
     scaleInvariant: false,
     note:
       'One order with its items, addresses, payments, transfers, reversals, refunds, shipments ' +
-      'and audit trail. Each is a distinct relation, not a repeat of the same one.',
+      'and audit trail, and the ledger check it embeds, whose checks each read what they test. ' +
+      'Phase 3: 42 -> 46 - that check gained the money checks of A-036, A-038, A-040 and A-078 ' +
+      '(refunds, shipments, returns, documents); the reversal totals of every Route leg are one ' +
+      'grouped read, not two per leg.',
   },
   // Prompt 3 baseline. Counts are cold (page caches dropped) against the seeded catalog.
   CATEGORY_TREE: {
