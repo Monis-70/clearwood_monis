@@ -70,6 +70,63 @@ export const orderRepository = {
   },
 
   /**
+   * A-038 (D3) - the order's side of "COD collected": its money moves once, from nothing paid to
+   * the amount that was due, while its status is one cash is collected in. Status, stock and
+   * transfers are not touched. False when it matched nothing (paid already, or not delivered).
+   */
+  async recordCodCollection(
+    orderId: string,
+    amountPaise: number,
+    collectableStatuses: readonly string[],
+    tx: Prisma.TransactionClient,
+  ): Promise<boolean> {
+    const { count } = await tx.order.updateMany({
+      where: {
+        id: orderId,
+        paidPaise: 0,
+        paymentStatus: 'PENDING',
+        duePaise: amountPaise,
+        status: { in: [...collectableStatuses] },
+      },
+      data: {
+        paidPaise: amountPaise,
+        duePaise: 0,
+        paymentStatus: 'CAPTURED',
+        version: { increment: 1 },
+      },
+    });
+    return count === 1;
+  },
+
+  /**
+   * A-038 (D3) - delivered cash-on-delivery orders whose cash nobody recorded as collected, delivered
+   * before `deliveredBefore`: oldest first, a bounded batch (M8).
+   */
+  uncollectedCod(deliveredBefore: Date, statuses: readonly string[], limit = 100) {
+    return prisma.order.findMany({
+      where: {
+        status: { in: [...statuses] },
+        payments: { some: { provider: 'COD', status: 'PENDING' } },
+        history: { some: { toStatus: 'DELIVERED', createdAt: { lt: deliveredBefore } } },
+      },
+      select: {
+        id: true,
+        orderNumber: true,
+        status: true,
+        duePaise: true,
+        history: {
+          where: { toStatus: 'DELIVERED' },
+          orderBy: { createdAt: 'asc' },
+          take: 1,
+          select: { createdAt: true },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+    });
+  },
+
+  /**
    * A-026 (D2) - the open cash-on-delivery orders sharing a phone number, an email address or a
    * device, and those placed from a connection since `ipSince`. A guest order carries its contact;
    * an order placed signed in carries the account, which owns the phone or email when it is the

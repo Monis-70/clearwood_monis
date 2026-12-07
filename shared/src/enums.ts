@@ -102,6 +102,13 @@ export type CheckoutUnavailableCode = (typeof CHECKOUT_UNAVAILABLE_CODES)[number
 export const COD_GUEST_VERIFICATION_MODES = ['OFF', 'OTP'] as const;
 export type CodGuestVerificationMode = (typeof COD_GUEST_VERIFICATION_MODES)[number];
 
+/**
+ * A-038 (D3): how staff paid a cash-on-delivery refund outside the system. Only the payout's
+ * reference (the UTR) is recorded - never the customer's bank details.
+ */
+export const COD_PAYOUT_METHODS = ['BANK_TRANSFER', 'UPI'] as const;
+export type CodPayoutMethod = (typeof COD_PAYOUT_METHODS)[number];
+
 export const PAYMENT_METHOD_TYPES = [
   'CARD',
   'NETBANKING',
@@ -1524,6 +1531,8 @@ export const PERMISSION_CODES = [
   'payment.settings.update',
   'payment.split.read',
   'payment.split.update',
+  /** A-038 (D3): record the cash a courier or crew collected on a cash-on-delivery order. */
+  'payment.cod.collect',
   'cms.page.read',
   'cms.page.create',
   'cms.page.update',

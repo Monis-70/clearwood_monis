@@ -1960,6 +1960,11 @@ model Payment {
   /// REDACTED before storage — never a card number, never a secret.
   rawResponseJson String? @db.LongText
 
+  /// A-038 (D3) - on a cash-on-delivery payment: the admin who recorded the cash as collected and
+  /// the reference they gave (a run, receipt or deposit slip). `capturedAt` is when.
+  collectedById       String? @db.VarChar(64)
+  collectionReference String? @db.VarChar(64)
+
   version   Int      @default(0)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2148,6 +2153,12 @@ model Refund {
 
   restockRequested Boolean   @default(true)
   restockedAt      DateTime?
+
+  /// A-038 (D3) - a cash-on-delivery refund is paid by staff outside the system: how
+  /// (BANK_TRANSFER or UPI) and the payout's reference (the UTR). Never the customer's bank
+  /// details. NULL for refunds Razorpay makes.
+  payoutMethod    String? @db.VarChar(32)
+  payoutReference String? @db.VarChar(64)
 
   rawResponseJson String? @db.LongText
 

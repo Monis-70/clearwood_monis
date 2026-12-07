@@ -377,6 +377,7 @@ export const adminRefundController = {
       {
         speed: body.speed,
         ...(body.reverseTransfers === undefined ? {} : { reverseTransfers: body.reverseTransfers }),
+        ...(body.payout ? { payout: body.payout } : {}),
       },
       adminActor(req),
     );
@@ -386,7 +387,14 @@ export const adminRefundController = {
       entity: 'Refund',
       entityId: id,
       severity: 'CRITICAL',
-      meta: { status: refund?.status ?? null, providerRefundId: refund?.providerRefundId ?? null },
+      meta: {
+        status: refund?.status ?? null,
+        providerRefundId: refund?.providerRefundId ?? null,
+        // A-038 (D3): the offline payout of a cash-on-delivery refund, by its reference only.
+        ...(body.payout
+          ? { payoutMethod: body.payout.method, payoutReference: body.payout.reference }
+          : {}),
+      },
     });
 
     ok(res, refund);

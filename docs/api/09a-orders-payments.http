@@ -521,8 +521,36 @@ Content-Type: application/json
 ### 40a. Everything about money that needs a person (BC-40): `PaymentAttentionDto` in
 ### @shared/types/order. Every entry carries `kind`, its order (`orderId`, `orderNumber`; BC-41),
 ### `reason` (staff words) and `canRetry`: refunds, reversals, stock, transfers refused or never
-### answered, Razorpay events out of attempts, orders whose follow-up steps keep failing.
+### answered, Razorpay events out of attempts, orders whose follow-up steps keep failing, and (A-038)
+### `cod`: COD_UNCOLLECTED - cash-on-delivery orders delivered more than the settings'
+### `codCollectionAlertDays` (3) ago whose cash nobody recorded.
 GET {{api}}/admin/payments/attention
+
+### ------------------------------------ cash on delivery money (A-038, D3)
+
+### 40b. Record the cash a crew or courier collected on a delivered COD order (step 13's order
+### once it is out for delivery or delivered; use its id). Permission payment.cod.collect; the
+### Idempotency-Key header is REQUIRED (422 without one) and a retry with the same key replays the
+### answer. One transaction: the COD payment PENDING -> CAPTURED and the order's paidPaise = the
+### amount due (duePaise 0, paymentStatus CAPTURED); no status, stock or transfer moves. 409
+### NOT_A_COD_ORDER, COD_ALREADY_COLLECTED, COD_NOT_COLLECTABLE (not out for delivery yet); 422
+### COD_AMOUNT_MISMATCH when amountPaise is sent and is not the amount due.
+POST {{api}}/admin/orders/REPLACE_WITH_COD_ORDER_ID/cod-collected
+Content-Type: application/json
+Idempotency-Key: cod-collected-REPLACE_WITH_COD_ORDER_ID
+
+{ "reference": "RUN-0412" }
+
+### 40c. A COD refund is paid by staff outside the system (bank transfer or UPI): request and
+### approve it as any refund, then execute it with the payout's reference (the UTR). No provider is
+### called and no bank detail is stored; the refund is booked at once (PROCESSED). Without `payout`
+### a COD refund answers 422 PAYOUT_REFERENCE_REQUIRED; with it, an online refund answers 422
+### PAYOUT_NOT_EXPECTED.
+POST {{api}}/admin/refunds/REPLACE_WITH_REFUND_ID/execute
+Content-Type: application/json
+Idempotency-Key: cod-refund-REPLACE_WITH_REFUND_ID
+
+{ "payout": { "method": "UPI", "reference": "UTR412345678901" } }
 
 ### ------------------------------------- coupon terms follow the buyer (A-005)
 

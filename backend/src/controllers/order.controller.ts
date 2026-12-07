@@ -7,6 +7,7 @@ import type {
   CheckoutContactVerifyInput,
   CheckoutInitInput,
   CheckoutPatchInput,
+  CodCollectedInput,
   MyOrderListQuery,
   OrderCancelInput,
   OrderNumberParam,
@@ -34,6 +35,7 @@ import { ledgerIntegrityService } from '../modules/orders/ledgerIntegrity.servic
 import { orderService } from '../modules/orders/order.service';
 import { webhookService } from '../modules/orders/webhook.service';
 import { paymentAdminService } from '../modules/payments/paymentAdmin.service';
+import { codCollectionService } from '../modules/payments/codCollection.service';
 import { refundService } from '../modules/payments/refund/refund.service';
 import { splitService } from '../modules/payments/split/split.service';
 import { orderRepository } from '../repositories/order.repository';
@@ -244,6 +246,29 @@ export const adminOrderController = {
       entityId: id,
       severity: 'WARNING',
       meta: { action: 'CANCEL' },
+    });
+
+    ok(res, result);
+  },
+
+  /** A-038 (D3): the cash collected on delivery, recorded once - money only, audited. */
+  async codCollected(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as unknown as IdParam;
+    const result = await codCollectionService.collect(id, req.body as CodCollectedInput, {
+      actorId: req.auth?.principalId ?? null,
+    });
+
+    await auditService.recordFromRequest(req, {
+      action: 'UPDATE',
+      entity: 'Order',
+      entityId: id,
+      severity: 'CRITICAL',
+      meta: {
+        action: 'COD_COLLECTED',
+        paymentId: result.paymentId,
+        amountPaise: result.amountPaise,
+        reference: result.reference,
+      },
     });
 
     ok(res, result);

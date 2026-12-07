@@ -343,9 +343,25 @@ export const paymentSettingsSchema = z
     codMaxOpenPerDevice: z.number().int().min(1).max(100).optional(),
     codMaxPerIpPerDay: z.number().int().min(1).max(1000).optional(),
     codGuestVerification: z.enum(COD_GUEST_VERIFICATION_MODES).optional(),
+    // A-038 (D3): days after delivery before uncollected COD cash is on the attention queue.
+    codCollectionAlertDays: z.number().int().min(1).max(60).optional(),
   })
   .strict();
 export type PaymentSettingsInput = z.infer<typeof paymentSettingsSchema>;
+
+/**
+ * A-038 (D3): "COD collected". The amount is the order's amount due - sent, it must equal it (a
+ * second look at the cash, never a way to record a different sum). The reference is optional: a
+ * collection run, a receipt or deposit slip number.
+ */
+export const codCollectedSchema = z
+  .object({
+    amountPaise: paiseSchema.optional(),
+    reference: z.string().trim().min(1).max(64).optional(),
+    note: z.string().trim().max(500).optional(),
+  })
+  .strict();
+export type CodCollectedInput = z.infer<typeof codCollectedSchema>;
 
 export const reconcileSchema = z
   .object({

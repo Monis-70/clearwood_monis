@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import {
+  COD_PAYOUT_METHODS,
   COURIER_STRATEGIES,
   DOCUMENT_TYPES,
   NDR_ACTIONS,
@@ -279,6 +280,21 @@ export const refundExecuteSchema = z
     /** Reverse the Route transfers alongside the refund. Default matches the split policy. */
     reverseTransfers: z.boolean().optional(),
     speed: z.enum(['NORMAL', 'OPTIMUM']).default('NORMAL'),
+    /**
+     * A-038 (D3): a cash-on-delivery refund is paid by staff outside the system; this records how
+     * and the payout's reference (the UTR). Required for COD refunds, refused for online ones.
+     * The customer's bank details are never sent or stored.
+     */
+    payout: z
+      .object({
+        method: z.enum(COD_PAYOUT_METHODS),
+        reference: z
+          .string()
+          .trim()
+          .regex(/^[A-Za-z0-9-]{6,35}$/, 'a payout reference is 6 to 35 letters, digits or dashes'),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 export type RefundExecuteInput = z.infer<typeof refundExecuteSchema>;

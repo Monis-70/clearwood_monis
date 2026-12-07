@@ -103,7 +103,7 @@ describe('POST /api/v1/admin/auth/login', () => {
     expect(response.body.data.user.email).toBe(SEEDED_ADMIN.email);
     // The ordinary ADMIN role - never SUPER_ADMIN - and the reduced grant set that comes with it.
     expect(response.body.data.roles).toEqual(['ADMIN']);
-    expect(response.body.data.permissions).toHaveLength(79);
+    expect(response.body.data.permissions).toHaveLength(80);
     expect(response.body.data.permissions).not.toContain('system.role.update');
     expect(response.body.data.permissions).not.toContain('system.user.delete');
     expect(response.body.data.mustChangePassword).toBe(true);
@@ -298,7 +298,7 @@ describe('RBAC', () => {
     await createAdmin('rbac-super@clearwood.local', 'SUPER_ADMIN');
     const session = await loginAs('rbac-super@clearwood.local');
 
-    expect(session.response.body.data.permissions).toHaveLength(86);
+    expect(session.response.body.data.permissions).toHaveLength(87);
 
     const roles = await request(app)
       .get('/api/v1/admin/roles')
@@ -307,7 +307,7 @@ describe('RBAC', () => {
     expect(roles.status).toBe(200);
     expect(roles.body.data).toHaveLength(5);
     expect(roles.body.data.find((role: { code: string }) => role.code === 'ADMIN')).toMatchObject({
-      permissionCount: 79,
+      permissionCount: 80,
       isSystem: true,
     });
   });

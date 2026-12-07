@@ -183,6 +183,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/orders/reconcile',
       '/api/v1/admin/orders/{id}',
       '/api/v1/admin/orders/{id}/cancel',
+      '/api/v1/admin/orders/{id}/cod-collected',
       '/api/v1/admin/orders/{id}/ledger-check',
       '/api/v1/admin/orders/{id}/retry-transfers',
       '/api/v1/admin/orders/{id}/split-preview',

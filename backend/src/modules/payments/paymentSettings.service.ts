@@ -14,7 +14,7 @@ import { settingRepository } from '../../repositories/setting.repository';
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 
-import { DEFAULT_COD_CAPS } from './paymentDefaults';
+import { DEFAULT_COD_CAPS, DEFAULT_COD_COLLECTION_ALERT_DAYS } from './paymentDefaults';
 
 /**
  * A-037 - the admin's payment settings, read where they act: checkout (the methods, the COD switch,
@@ -104,6 +104,12 @@ const SETTING_KEYS = {
     group: 'payment',
     isPublic: false,
   },
+  codCollectionAlertDays: {
+    key: 'payment.cod.collection_alert_days',
+    type: 'number',
+    group: 'payment',
+    isPublic: false,
+  },
 } as const satisfies Record<keyof PaymentSettingsInput, SettingKey>;
 
 /**
@@ -190,6 +196,10 @@ async function load(): Promise<PaymentSettingsDto> {
     ),
     codGuestVerification:
       byKey.get(SETTING_KEYS.codGuestVerification.key) === 'OTP' ? 'OTP' : 'OFF',
+    codCollectionAlertDays: Math.max(
+      1,
+      num(SETTING_KEYS.codCollectionAlertDays.key, DEFAULT_COD_COLLECTION_ALERT_DAYS),
+    ),
     availability: {
       onlinePayments: onlinePaymentsEnabled,
       split: splitEnabled && paymentDriver.capabilities().supportsSplit,

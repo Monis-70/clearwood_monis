@@ -542,23 +542,28 @@ export const ledgerIntegrityService = {
       );
     }
 
-    /* 17b. A-007 — COD is collected once: the parcels still going to the customer carry exactly
-            what the order has due, not nothing and not twice. */
+    /* 17b. A-007 — COD is collected once: the parcels going to the customer carry exactly what
+            the order has due, not nothing and not twice. A-038 - cash recorded as collected is no
+            longer due, and the parcel that collected it still says so: the parcels carry what is
+            due plus what the COD payment has already taken. */
     if (payments.some((row) => row.provider === 'COD')) {
       const collecting = shipments.filter(
         (shipment) =>
           shipment.direction === 'FORWARD' &&
           !COD_VOID_STATUSES.includes(shipment.status as ShipmentStatus),
       );
+      const collected = payments
+        .filter((row) => row.provider === 'COD')
+        .reduce((sum, row) => sum + row.capturedPaise, 0);
 
       if (collecting.length > 0) {
         checks.push(
           check(
             'money',
             'cod_allocated_equals_due',
-            order.duePaise,
+            order.duePaise + collected,
             collecting.reduce((sum, shipment) => sum + shipment.codAmountPaise, 0),
-            'sum(Shipment.codAmountPaise) of live forward parcels must equal Order.duePaise',
+            'sum(Shipment.codAmountPaise) of live forward parcels must equal Order.duePaise plus the COD already collected',
           ),
         );
       }

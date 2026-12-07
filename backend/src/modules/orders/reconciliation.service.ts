@@ -489,6 +489,29 @@ export const reconciliationService = {
     for (const refund of candidates) {
       await options.keepAlive?.();
       const payment = await paymentRepository.findById(refund.paymentId);
+
+      // A-038 (D3) - a cash-on-delivery refund is paid by staff, never by a provider, and its claim
+      // recorded the payout: one a crash left PROCESSING is finished from that record.
+      if (payment?.provider === 'COD') {
+        const claimedAt = new Date();
+        if (!(await refundRepository.claimForVerification(refund, claimedAt))) continue;
+        try {
+          if (refund.payoutReference) {
+            await refundService.settleProcessed(refund.id);
+          } else {
+            await refundService.settleFailed(
+              refund.id,
+              'No payout was recorded for this cash-on-delivery refund: pay the customer, then ' +
+                'record the payout reference.',
+            );
+          }
+          resolved += 1;
+        } finally {
+          await refundRepository.releaseVerification(refund.id, claimedAt);
+        }
+        continue;
+      }
+
       if (!payment?.providerPaymentId) continue;
 
       // A-034 - claimed first: of two runs that read this refund, only one asks and decides.

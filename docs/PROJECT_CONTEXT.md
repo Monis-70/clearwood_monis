@@ -1312,6 +1312,22 @@ then; changing the number un-confirms it). The API refuses OTP while no code can
 CAPABILITY_OFF), and the setting is not in effect if that changes later. COD still confirms on
 place; staff-confirmed COD holds are waived (D2) unless the owner revisits them.
 
+**Cash on delivery money is recorded (AUDIT A-038, lead decision D3).** "COD collected" (`POST
+/admin/orders/{id}/cod-collected`, permission `payment.cod.collect`, an Idempotency-Key required,
+a CRITICAL audit row) records the cash a crew or courier took on an order out for delivery or
+delivered, once, in its own transaction (`codCollectionService`): the COD payment moves PENDING ->
+CAPTURED (`capturedPaise`, `collectedById`, `collectionReference`) and the order takes `paidPaise`
+= the amount due from 0, `duePaise` 0 and `paymentStatus` CAPTURED, each by a predicated write -
+never the online capture claim, so no status, stock, Route transfer, refund or
+capture-on-a-closed-order path moves. The COD payment row now commits with the order (A-026), and
+the parcel check counts what was collected (`cod_allocated_equals_due`: the parcels carry what is
+due plus what the COD payment took). Cash not recorded `codCollectionAlertDays` (3) after delivery
+is a COD_UNCOLLECTED entry on the attention queue. A COD refund is paid by staff outside the system
+(bank transfer or UPI): it is requested and approved as any refund, then executed with
+`payout {method, reference}` (the UTR), which the claim records before anything is booked
+(`refundService.executeOffline`; no provider call, no bank details); verification finishes one a
+crash left PROCESSING from that record. Courier remittance comes with Shiprocket (Phase 4).
+
 ### Redaction rules
 
 `redactProviderPayload()` in `drivers/payment/payment.driver.ts` is the single gate. Anything stored

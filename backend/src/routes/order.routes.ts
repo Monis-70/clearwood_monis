@@ -12,6 +12,7 @@ import {
   adminOrderListQuerySchema,
   adminOrderStatusSchema,
   checkoutContactVerifySchema,
+  codCollectedSchema,
   checkoutInitSchema,
   checkoutPatchSchema,
   checkoutSessionParamSchema,
@@ -541,6 +542,48 @@ registry.registerPath({
   },
 });
 
+const codCollectionSchema = registry.register(
+  'CodCollection',
+  z.object({
+    orderId: z.string(),
+    orderNumber: z.string(),
+    paymentId: z.string(),
+    amountPaise: z.number().int().describe('The amount that was due, now paid'),
+    collectedAt: z.string(),
+    collectedById: z.string().nullable(),
+    reference: z.string().nullable(),
+  }),
+);
+
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/orders/{id}/cod-collected`,
+  tags: ['Payments'],
+  summary: 'Admin: record the cash collected on a cash-on-delivery order (A-038)',
+  description:
+    'Permission `payment.cod.collect`; an `Idempotency-Key` header is required (422 without one; a ' +
+    'retry with the same key replays the answer). In ONE transaction the COD payment moves ' +
+    'PENDING -> CAPTURED and the order takes `paidPaise` = the amount due (from 0), `duePaise` 0 ' +
+    'and `paymentStatus` CAPTURED - each by a predicated write. Nothing else moves: no order ' +
+    'status, no stock, no Route transfer, no refund. `amountPaise`, when sent, must equal the ' +
+    'amount due (422 COD_AMOUNT_MISMATCH). 409 NOT_A_COD_ORDER, COD_ALREADY_COLLECTED (with ' +
+    '`details.collectedAt`), COD_NOT_COLLECTABLE (the order is not out for delivery or ' +
+    'delivered; `details.status`), COD_NOTHING_DUE, ORDER_CHANGED. Writes a CRITICAL audit row.',
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: codCollectedSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(codCollectionSchema), 'The cash recorded'),
+    ...commonErrorResponses,
+    409: jsonContent(
+      errorBodySchema,
+      'NOT_A_COD_ORDER, COD_ALREADY_COLLECTED, COD_NOT_COLLECTABLE, COD_NOTHING_DUE, ORDER_CHANGED',
+    ),
+    422: jsonContent(errorBodySchema, 'COD_AMOUNT_MISMATCH, VALIDATION_ERROR (no Idempotency-Key)'),
+  },
+});
+
 registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/orders/{id}/split-preview`,
@@ -1047,6 +1090,16 @@ adminOrderRouter.post(
   requirePermission('order.order.cancel'),
   validate({ params: idParamSchema, body: orderCancelSchema }),
   asyncHandler(adminOrderController.cancel),
+);
+
+// A-038 (D3): records money, so a key is required - a retried click is a replay, never a second record.
+adminOrderRouter.post(
+  '/orders/:id/cod-collected',
+  ...adminGuard,
+  requirePermission('payment.cod.collect'),
+  idempotency('cod-collected', { required: true }),
+  validate({ params: idParamSchema, body: codCollectedSchema }),
+  asyncHandler(adminOrderController.codCollected),
 );
 
 adminOrderRouter.get(

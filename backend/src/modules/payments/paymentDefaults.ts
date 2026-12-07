@@ -16,3 +16,9 @@ export const DEFAULT_COD_CAPS = {
 
 /** Off until a real OTP driver can reach shoppers; the API refuses OTP before that. */
 export const DEFAULT_COD_GUEST_VERIFICATION = 'OFF' as const;
+
+/**
+ * A-038 (D3) - days after delivery before a cash-on-delivery order whose cash nobody recorded as
+ * collected goes on the attention queue.
+ */
+export const DEFAULT_COD_COLLECTION_ALERT_DAYS = 3;

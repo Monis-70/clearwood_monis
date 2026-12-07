@@ -45,11 +45,22 @@ function hashPayload(req: Request): string {
 /**
  * `waitMs` is how long a twin waits for the first request's outcome before answering
  * IDEMPOTENCY_IN_PROGRESS; raise it for a handler that legitimately takes longer (placing an order).
+ * `required` refuses a request without a key (422): for an action that records money, where a
+ * retried click must never be a second record.
  */
-export function idempotency(scope: string, options: { waitMs?: number } = {}): RequestHandler {
+export function idempotency(
+  scope: string,
+  options: { waitMs?: number; required?: boolean } = {},
+): RequestHandler {
   return (req: Request, res: Response, next: NextFunction): void => {
     const key = req.get(HEADER);
     if (!key) {
+      if (options.required) {
+        next(
+          AppError.validation('This action needs an Idempotency-Key header', { header: HEADER }),
+        );
+        return;
+      }
       next();
       return;
     }

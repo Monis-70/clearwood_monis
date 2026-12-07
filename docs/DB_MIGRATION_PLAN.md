@@ -493,6 +493,25 @@ one phone are counted one after another). The seed adds five create-only payment
   caps nor verifies. `CodGuard` rows hold nothing but hashes; delete any not used for 30 days at
   will (the purge is A-114, Phase 5).
 
+## 4t. `20261207120000_cod_money` (production program Phase 3, AUDIT A-038, lead decision D3)
+
+Additive: `Payment.collectedById VARCHAR(64) NULL` and `Payment.collectionReference VARCHAR(64)
+NULL` (on a cash-on-delivery payment, the admin who recorded the cash as collected and the reference
+they gave; `capturedAt` is when), and `Refund.payoutMethod VARCHAR(32) NULL` and
+`Refund.payoutReference VARCHAR(64) NULL` (a cash-on-delivery refund paid by staff outside the
+system: BANK_TRANSFER or UPI, and the UTR - never the customer's bank details). The seed adds the
+create-only setting `payment.cod.collection_alert_days` 3 and the permission `payment.cod.collect`
+(granted to SUPER_ADMIN and ADMIN by their role patterns).
+
+- Online safety: MySQL 8 adds the four nullable columns in place (`ALGORITHM=INSTANT`); existing
+  rows read NULL. No backfill: COD orders delivered before this release keep `paidPaise` 0 until
+  staff record their cash (they are listed as COD_UNCOLLECTED once delivered more than three days).
+- After deploying: run the seed (the setting and the permission), then record the cash of COD
+  orders already delivered and collected (`POST /api/v1/admin/orders/{id}/cod-collected` with an
+  Idempotency-Key).
+- Rollback: drop the four columns. The previous release ignores recorded collections (their orders
+  keep `paidPaise`) and cannot record offline COD refunds.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

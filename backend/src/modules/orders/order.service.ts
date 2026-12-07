@@ -1,5 +1,6 @@
 import type {
   CancelBlockedReason,
+  CodPayoutMethod,
   FulfillmentStatus,
   OrderChannel,
   OrderStatus,
@@ -583,6 +584,8 @@ export const orderService = {
         failedAt: payment.failedAt?.toISOString() ?? null,
         errorCode: payment.errorCode,
         errorDescription: payment.errorDescription,
+        collectedById: payment.collectedById,
+        collectionReference: payment.collectionReference,
         createdAt: payment.createdAt.toISOString(),
       })),
       transfers: transfers.map((transfer): PaymentTransferDto => ({
@@ -644,6 +647,8 @@ export const orderService = {
         processedAt: refund.processedAt?.toISOString() ?? null,
         errorCode: refund.errorCode,
         errorDescription: refund.errorDescription,
+        payoutMethod: refund.payoutMethod as CodPayoutMethod | null,
+        payoutReference: refund.payoutReference,
         createdAt: refund.createdAt.toISOString(),
       })),
       timeline: order.history.map(toTimelineDto),

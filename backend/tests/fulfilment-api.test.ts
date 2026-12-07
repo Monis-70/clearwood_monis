@@ -697,3 +697,270 @@ describe('cash on delivery is collected once, whatever happens to the parcels (A
     expect(await collecting(order.id)).toEqual({ totalPaise: order.duePaise, carriers: 1 });
   });
 });
+
+/* ------------------------------------------- cash collected on delivery (A-038) */
+
+describe('the cash collected on delivery is recorded once, and a COD refund is paid by staff (A-038)', () => {
+  const LINE = 'mahseer-counter-stool';
+  const DAY_MS = 24 * 60 * 60_000;
+  let sequence = 0;
+
+  beforeAll(async () => {
+    await setStockForProduct(LINE, 100);
+  });
+
+  /** One line on cash on delivery, from a buyer nobody has seen (so no COD cap is near). */
+  async function placeCod() {
+    sequence += 1;
+    const phone = `9197${String(Date.now() % 1_000_000).padStart(6, '0')}${sequence % 10}${sequence % 7}`;
+    const shopper = new Shopper();
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug: LINE },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    const added = await shopper.post('/cart/items', {
+      productId: product.id,
+      variantId: product.variants[0]!.id,
+      qty: 1,
+    });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+
+    const init = await shopper.post('/checkout/init', {
+      contact: { email: `a038.${Date.now()}.${sequence}@example.com`, phone },
+      shippingAddress: {
+        fullName: 'Cash Buyer',
+        phone,
+        line1: '9 Marine Drive',
+        city: 'Mumbai',
+        state: 'Maharashtra',
+        stateCode: 'MH',
+        pincode: '400001',
+      },
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+
+    const placed = await shopper.post(`/checkout/${init.body.data.id}/place`, {
+      paymentProvider: 'COD',
+    });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    return (await orderRepository.findByNumber(placed.body.data.orderNumber as string))!;
+  }
+
+  /** ...delivered by our own truck: its cash now in the crew's hands. */
+  async function deliveredCod() {
+    const order = await placeCod();
+    await deliverFully({ orderNumber: order.orderNumber } as PaidOrderFixture);
+    return (await orderRepository.findById(order.id))!;
+  }
+
+  function collect(
+    session: Session,
+    orderId: string,
+    body: Record<string, unknown> = {},
+    key: string | null = `cod-${orderId}`,
+  ) {
+    const req = request(app)
+      .post(`${ADMIN_API}/orders/${orderId}/cod-collected`)
+      .set('Cookie', session.header)
+      .set('X-CSRF-Token', session.csrf);
+    return (key ? req.set('Idempotency-Key', key) : req).send(body);
+  }
+
+  const stockOf = (variantId: string) =>
+    prisma.productVariant.findUniqueOrThrow({
+      where: { id: variantId },
+      select: { stockQty: true, reservedQty: true },
+    });
+
+  it('records the cash once: the payment and the money move, nothing else does', async () => {
+    const order = await deliveredCod();
+    expect(order).toMatchObject({ status: 'DELIVERED', paidPaise: 0, paymentStatus: 'PENDING' });
+    const variantId = order.items[0]!.variantId!;
+    const before = {
+      stock: await stockOf(variantId),
+      transfers: await prisma.paymentTransfer.count({ where: { payment: { orderId: order.id } } }),
+      refunds: await prisma.refund.count({ where: { orderId: order.id } }),
+      history: await prisma.orderStatusHistory.count({ where: { orderId: order.id } }),
+    };
+
+    const keyless = await collect(superAdmin, order.id, {}, null);
+    expect(keyless.status, JSON.stringify(keyless.body)).toBe(422);
+
+    const collected = await collect(superAdmin, order.id, {
+      amountPaise: order.duePaise,
+      reference: 'RUN-0412',
+    });
+    expect(collected.status, JSON.stringify(collected.body)).toBe(200);
+    expect(collected.body.data).toMatchObject({
+      orderId: order.id,
+      amountPaise: order.grandTotalPaise,
+      reference: 'RUN-0412',
+    });
+
+    const after = (await orderRepository.findById(order.id))!;
+    expect(after).toMatchObject({
+      status: 'DELIVERED',
+      fulfillmentStatus: order.fulfillmentStatus,
+      paidPaise: order.grandTotalPaise,
+      duePaise: 0,
+      paymentStatus: 'CAPTURED',
+    });
+    const payment = await prisma.payment.findFirstOrThrow({
+      where: { orderId: order.id, provider: 'COD' },
+    });
+    expect(payment).toMatchObject({
+      status: 'CAPTURED',
+      capturedPaise: order.grandTotalPaise,
+      collectionReference: 'RUN-0412',
+    });
+    expect(payment.collectedById).toEqual(expect.any(String));
+
+    // Nothing but the money moved: no stock, no Route transfer, no refund, no status.
+    expect(await stockOf(variantId)).toEqual(before.stock);
+    expect(await prisma.paymentTransfer.count({ where: { payment: { orderId: order.id } } })).toBe(
+      before.transfers,
+    );
+    expect(await prisma.refund.count({ where: { orderId: order.id } })).toBe(before.refunds);
+    expect(await prisma.orderStatusHistory.count({ where: { orderId: order.id } })).toBe(
+      before.history,
+    );
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.id), {
+      mustInclude: [
+        'cod_allocated_equals_due',
+        'paid_equals_captured',
+        'payment_status_matches_order',
+      ],
+    });
+    expect(
+      await prisma.auditLog.count({
+        where: { entity: 'Order', entityId: order.id, meta: { contains: 'COD_COLLECTED' } },
+      }),
+    ).toBe(1);
+
+    // The same click again replays its answer; a new one is refused.
+    const replay = await collect(superAdmin, order.id, {
+      amountPaise: order.duePaise,
+      reference: 'RUN-0412',
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.headers['idempotent-replay']).toBe('true');
+    const again = await collect(
+      superAdmin,
+      order.id,
+      { reference: 'RUN-0413' },
+      `again-${order.id}`,
+    );
+    expect(again.status, JSON.stringify(again.body)).toBe(409);
+    expect(again.body.error.code).toBe('COD_ALREADY_COLLECTED');
+  });
+
+  it('refuses cash that is not due on delivery, another sum, and staff without the permission', async () => {
+    const undelivered = await placeCod();
+    const early = await collect(superAdmin, undelivered.id);
+    expect(early.status, JSON.stringify(early.body)).toBe(409);
+    expect(early.body.error).toMatchObject({
+      code: 'COD_NOT_COLLECTABLE',
+      details: { status: 'CONFIRMED' },
+    });
+
+    const online = await shippableOrder(1);
+    const notCod = await collect(superAdmin, online.orderId);
+    expect(notCod.status, JSON.stringify(notCod.body)).toBe(409);
+    expect(notCod.body.error.code).toBe('NOT_A_COD_ORDER');
+
+    const delivered = await deliveredCod();
+    const otherSum = await collect(superAdmin, delivered.id, {
+      amountPaise: delivered.duePaise - 100,
+    });
+    expect(otherSum.status, JSON.stringify(otherSum.body)).toBe(422);
+    expect(otherSum.body.error).toMatchObject({
+      code: 'COD_AMOUNT_MISMATCH',
+      details: { duePaise: delivered.duePaise },
+    });
+
+    const denied = await collect(readOnly, delivered.id);
+    expect(denied.status).toBe(403);
+    expect((await orderRepository.findById(delivered.id))!.paidPaise).toBe(0);
+  });
+
+  it('lists delivered COD cash nobody recorded after the days the settings allow', async () => {
+    const order = await deliveredCod();
+    // Delivered four days ago: past the default three.
+    await prisma.orderStatusHistory.updateMany({
+      where: { orderId: order.id, toStatus: 'DELIVERED' },
+      data: { createdAt: new Date(Date.now() - 4 * DAY_MS) },
+    });
+
+    const listed = await get(superAdmin, '/payments/attention');
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    expect(listed.body.data.cod).toContainEqual(
+      expect.objectContaining({
+        kind: 'COD_UNCOLLECTED',
+        orderId: order.id,
+        duePaise: order.duePaise,
+        daysSinceDelivery: 4,
+        canRetry: false,
+      }),
+    );
+
+    expect((await collect(superAdmin, order.id)).status).toBe(200);
+    const cleared = await get(superAdmin, '/payments/attention');
+    expect(
+      (cleared.body.data.cod as { orderId: string }[]).map((entry) => entry.orderId),
+    ).not.toContain(order.id);
+  });
+
+  it('refunds a COD order by recording the payout staff made, and calls no provider', async () => {
+    const order = await deliveredCod();
+    expect((await collect(superAdmin, order.id)).status).toBe(200);
+
+    const requested = await post(superAdmin, `/orders/${enc(order.orderNumber)}/refunds`, {
+      lines: [{ orderItemId: order.items[0]!.id, qty: 1 }],
+      reason: 'CUSTOMER_REQUEST',
+      restock: false,
+      reversalPolicy: 'PROPORTIONAL',
+    });
+    expect(requested.status, JSON.stringify(requested.body)).toBe(201);
+    const refundId = requested.body.data.id as string;
+    expect((await post(superAdmin, `/refunds/${refundId}/approve`, {})).status).toBe(200);
+
+    const unrecorded = await post(superAdmin, `/refunds/${refundId}/execute`, {});
+    expect(unrecorded.status, JSON.stringify(unrecorded.body)).toBe(422);
+    expect(unrecorded.body.error.code).toBe('PAYOUT_REFERENCE_REQUIRED');
+
+    const paid = await post(superAdmin, `/refunds/${refundId}/execute`, {
+      payout: { method: 'UPI', reference: 'UTR412345678901' },
+    });
+    expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+    expect(paid.body.data).toMatchObject({
+      status: 'PROCESSED',
+      providerRefundId: null,
+      payoutMethod: 'UPI',
+      payoutReference: 'UTR412345678901',
+    });
+    expect((await orderRepository.findById(order.id))!.refundedPaise).toBe(
+      paid.body.data.amountPaise as number,
+    );
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.id));
+  });
+
+  it('refuses a payout reference on a refund Razorpay makes', async () => {
+    const online = await shippableOrder(1);
+    const requested = await post(superAdmin, `/orders/${enc(online.orderNumber)}/refunds`, {
+      lines: [{ orderItemId: online.itemId, qty: 1 }],
+      reason: 'CUSTOMER_REQUEST',
+      restock: false,
+      reversalPolicy: 'PROPORTIONAL',
+    });
+    expect(requested.status, JSON.stringify(requested.body)).toBe(201);
+    const refundId = requested.body.data.id as string;
+    expect((await post(superAdmin, `/refunds/${refundId}/approve`, {})).status).toBe(200);
+
+    const refused = await post(superAdmin, `/refunds/${refundId}/execute`, {
+      payout: { method: 'BANK_TRANSFER', reference: 'NEFTREF0001' },
+    });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error.code).toBe('PAYOUT_NOT_EXPECTED');
+  });
+});

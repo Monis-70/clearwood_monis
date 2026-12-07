@@ -443,7 +443,12 @@ export const refundService = {
    */
   async execute(
     refundId: string,
-    options: { speed?: 'NORMAL' | 'OPTIMUM'; reverseTransfers?: boolean } = {},
+    options: {
+      speed?: 'NORMAL' | 'OPTIMUM';
+      reverseTransfers?: boolean;
+      /** A-038 (D3): how staff paid a cash-on-delivery refund, and its reference. */
+      payout?: { method: string; reference: string };
+    } = {},
     actor: Actor = { actorType: 'SYSTEM' },
   ) {
     const refund = await refundRepository.findById(refundId);
@@ -467,6 +472,19 @@ export const refundService = {
         409,
         'REFUND_NOT_EXECUTABLE',
         `A refund in ${refund.status} cannot be executed`,
+      );
+    }
+
+    // A-038 (D3) - cash on delivery never passed through Razorpay: staff pay it back themselves.
+    const paidWith = await paymentRepository.findById(refund.paymentId);
+    if (paidWith?.provider === 'COD') return this.executeOffline(refund, options.payout, actor);
+    if (options.payout) {
+      throw new AppError(
+        422,
+        'PAYOUT_NOT_EXPECTED',
+        'This order was paid online, so Razorpay refunds it: a payout reference is recorded only ' +
+          'for a cash-on-delivery refund.',
+        { field: 'payout' },
       );
     }
 
@@ -641,6 +659,70 @@ export const refundService = {
     );
 
     return refundRepository.findById(refundId);
+  },
+
+  /**
+   * A-038 (D3) - a cash-on-delivery refund. Staff pay the customer outside the system (a bank
+   * transfer or UPI) and record it here: how, and the payout's reference (the UTR). No provider is
+   * called and no bank detail is stored. The claim records the payout, so a refund a crash leaves
+   * PROCESSING is finished by verification from that record; then it is booked exactly as a
+   * processed provider refund is (`settleProcessed`): capacity, the order and its lines, restock.
+   */
+  async executeOffline(
+    refund: NonNullable<Awaited<ReturnType<typeof refundRepository.findById>>>,
+    payout: { method: string; reference: string } | undefined,
+    actor: Actor,
+  ) {
+    if (!payout) {
+      throw new AppError(
+        422,
+        'PAYOUT_REFERENCE_REQUIRED',
+        'A cash-on-delivery refund is paid outside the system: pay the customer by bank transfer ' +
+          'or UPI, then record how and the payment reference (the UTR).',
+        { field: 'payout' },
+      );
+    }
+
+    if (!(await refundRepository.claimOffline(refund.id, refund.status, payout))) {
+      const current = await refundRepository.findById(refund.id);
+      if (current?.status === 'PROCESSED') return current;
+      throw new AppError(409, 'REFUND_ALREADY_EXECUTING', 'This refund is already being executed', {
+        status: current?.status ?? 'UNKNOWN',
+      });
+    }
+
+    if (!refund.capacityReserved) {
+      try {
+        await refundReservation.reserve(refund.orderId, refund.amountPaise, [], (tx) =>
+          this.assertLinesStillFit(refund, tx),
+        );
+        await refundRepository.update(refund.id, { capacityReserved: true });
+      } catch (error) {
+        // M4 - recorded as state: FAILED keeps the payout staff reported, on the attention queue.
+        await refundRepository.advance(refund.id, 'FAILED', {
+          failedAt: new Date(),
+          executionLockedAt: null,
+          errorDescription:
+            `The payout ${payout.reference} was recorded but this order has no room left to book it: ${
+              error instanceof Error ? error.message : 'the refund does not fit'
+            }. Check this order's refunds before paying anything else.`.slice(0, 500),
+        });
+        throw error;
+      }
+    }
+
+    await this.settleProcessed(refund.id, { actor });
+
+    logger.info(
+      {
+        refundNumber: refund.refundNumber,
+        amountPaise: refund.amountPaise,
+        payoutMethod: payout.method,
+      },
+      'cash-on-delivery refund recorded as paid',
+    );
+
+    return refundRepository.findById(refund.id);
   },
 
   /**

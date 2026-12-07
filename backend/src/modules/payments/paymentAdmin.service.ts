@@ -10,6 +10,7 @@ import type {
   SplitScope,
   TransferStatus,
 } from '@shared/enums';
+import { formatINR } from '@shared/money';
 import type {
   PaymentSettingsInput,
   SplitAccountCreateInput,
@@ -38,6 +39,7 @@ import {
 import { AppError } from '../../utils/AppError';
 import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
 
+import { COD_COLLECTABLE_STATUSES } from './codCollection.service';
 import { paymentSettingsService } from './paymentSettings.service';
 import { splitService } from './split/split.service';
 
@@ -58,6 +60,8 @@ const TRANSFER_SILENCE_MS = 60 * 60_000;
 
 /** A-040 - follow-up steps failing this many times in a row are for a person (A-029). */
 const FOLLOW_UP_ATTENTION_ATTEMPTS = 3;
+
+const DAY_MS = 24 * 60 * 60_000;
 
 function toAccountDto(row: SplitAccount): SplitAccountDto {
   return {
@@ -221,17 +225,24 @@ export const paymentAdminService = {
   async needsAttention(): Promise<PaymentAttentionDto> {
     const now = Date.now();
     const cutoff = new Date(now - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
+    const { codCollectionAlertDays } = await paymentSettingsService.read();
 
-    const [refunds, reversals, unsold, unrecorded, legs, events, followUps] = await Promise.all([
-      refundRepository.needsAttention(cutoff),
-      transferReversalRepository.needsAttention(),
-      // A-010 — stock a confirmed order never took off, and consumptions with no ledger row.
-      stockReservationRepository.heldForOrdersIn(COMMITTED_STATUSES),
-      stockReservationRepository.consumedWithoutLedger(),
-      paymentTransferRepository.needsAttention(new Date(now - TRANSFER_SILENCE_MS)),
-      webhookEventRepository.exhausted('RAZORPAY', env.WEBHOOK_MAX_ATTEMPTS),
-      orderRepository.followUpsFailing(FOLLOW_UP_ATTENTION_ATTEMPTS),
-    ]);
+    const [refunds, reversals, unsold, unrecorded, legs, events, followUps, uncollected] =
+      await Promise.all([
+        refundRepository.needsAttention(cutoff),
+        transferReversalRepository.needsAttention(),
+        // A-010 — stock a confirmed order never took off, and consumptions with no ledger row.
+        stockReservationRepository.heldForOrdersIn(COMMITTED_STATUSES),
+        stockReservationRepository.consumedWithoutLedger(),
+        paymentTransferRepository.needsAttention(new Date(now - TRANSFER_SILENCE_MS)),
+        webhookEventRepository.exhausted('RAZORPAY', env.WEBHOOK_MAX_ATTEMPTS),
+        orderRepository.followUpsFailing(FOLLOW_UP_ATTENTION_ATTEMPTS),
+        // A-038 (D3) - cash a crew or courier should have handed in by now.
+        orderRepository.uncollectedCod(
+          new Date(now - codCollectionAlertDays * DAY_MS),
+          COD_COLLECTABLE_STATUSES,
+        ),
+      ]);
 
     const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {
       if (refund.status === 'PENDING_VERIFICATION') return 'REFUND_UNVERIFIED';
@@ -363,6 +374,21 @@ export const paymentAdminService = {
         reason: `What follows this order's confirmation (its stock, its Route transfers, the confirmation email) has failed ${order.followUpAttempts} times${order.followUpError ? `: ${order.followUpError}` : ''}. It keeps retrying on its own; fix the cause.`,
         canRetry: false,
       })),
+      cod: uncollected.map((order) => {
+        const deliveredAt = order.history[0]?.createdAt ?? new Date(now);
+        const days = Math.floor((now - deliveredAt.getTime()) / DAY_MS);
+        return {
+          kind: 'COD_UNCOLLECTED' as const,
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          status: order.status as OrderStatus,
+          duePaise: order.duePaise,
+          deliveredAt: deliveredAt.toISOString(),
+          daysSinceDelivery: days,
+          reason: `Delivered ${days} days ago, and the ${formatINR(order.duePaise)} collected on delivery is not recorded. Get the cash from the crew or courier, then record it with "COD collected".`,
+          canRetry: false,
+        };
+      }),
     };
 
     return {

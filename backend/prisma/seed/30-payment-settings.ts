@@ -1,6 +1,7 @@
 import { env } from '../../src/config/env';
 import {
   DEFAULT_COD_CAPS,
+  DEFAULT_COD_COLLECTION_ALERT_DAYS,
   DEFAULT_COD_GUEST_VERIFICATION,
 } from '../../src/modules/payments/paymentDefaults';
 
@@ -112,6 +113,14 @@ const SETTINGS: SeedSetting[] = [
     value: DEFAULT_COD_GUEST_VERIFICATION,
     group: 'payment',
     valueType: 'string',
+    isPublic: false,
+  },
+  // A-038 (D3): days after delivery before uncollected COD cash goes on the attention queue.
+  {
+    key: 'payment.cod.collection_alert_days',
+    value: String(DEFAULT_COD_COLLECTION_ALERT_DAYS),
+    group: 'payment',
+    valueType: 'number',
     isPublic: false,
   },
   {

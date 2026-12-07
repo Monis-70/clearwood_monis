@@ -150,6 +150,35 @@ export const paymentRepository = {
     return row?.status ?? null;
   },
 
+  /** A-038 - the cash-on-delivery payment of an order, if it was placed for cash on delivery. */
+  codPaymentFor(orderId: string, tx: Prisma.TransactionClient = prisma) {
+    return tx.payment.findFirst({
+      where: { orderId, provider: 'COD' },
+      orderBy: { attemptNumber: 'asc' },
+    });
+  },
+
+  /**
+   * A-038 (D3) - the cash collected on delivery, recorded once: a COD payment moves PENDING ->
+   * CAPTURED only from PENDING and only while it is COD, never through the online capture claim.
+   * False when it matched nothing (collected already, or not a COD payment).
+   */
+  async markCodCollected(
+    id: string,
+    data: {
+      capturedPaise: number;
+      collectedById: string | null;
+      collectionReference: string | null;
+    },
+    tx: Prisma.TransactionClient,
+  ): Promise<boolean> {
+    const { count } = await tx.payment.updateMany({
+      where: { id, provider: 'COD', status: 'PENDING' },
+      data: { ...data, status: 'CAPTURED', capturedAt: new Date(), version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
   /**
    * Captured payments with no Route legs. A-029 - an order whose follow-up steps are still due is
    * not one yet: the worker makes its transfers.
@@ -590,6 +619,30 @@ export const refundRepository = {
         status: 'PROCESSING',
         executionLockedAt: new Date(),
         executionAttempt: { increment: 1 },
+        version: { increment: 1 },
+      },
+    });
+    return count === 1;
+  },
+
+  /**
+   * A-038 (D3) - claims a cash-on-delivery refund for execution and records how staff paid it in
+   * the same predicated write, so a refund a crash leaves PROCESSING still says it was paid (and
+   * how), and verification can finish it from that record.
+   */
+  async claimOffline(
+    id: string,
+    fromStatus: string,
+    payout: { method: string; reference: string },
+  ): Promise<boolean> {
+    const { count } = await prisma.refund.updateMany({
+      where: { id, status: fromStatus, executionLockedAt: null, providerRefundId: null },
+      data: {
+        status: 'PROCESSING',
+        executionLockedAt: new Date(),
+        executionAttempt: { increment: 1 },
+        payoutMethod: payout.method,
+        payoutReference: payout.reference,
         version: { increment: 1 },
       },
     });

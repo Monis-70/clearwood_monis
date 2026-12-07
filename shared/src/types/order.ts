@@ -3,6 +3,7 @@ import type {
   CheckoutStep,
   CheckoutUnavailableCode,
   CodGuestVerificationMode,
+  CodPayoutMethod,
   FulfillmentStatus,
   OrderChannel,
   OrderStatus,
@@ -304,6 +305,12 @@ export interface PaymentDto {
   failedAt: string | null;
   errorCode: string | null;
   errorDescription: string | null;
+  /**
+   * A-038 (D3): on a cash-on-delivery payment, who recorded the cash as collected (an admin user
+   * id) and the reference they gave; `capturedAt` is when. Null for online payments.
+   */
+  collectedById: string | null;
+  collectionReference: string | null;
   createdAt: string;
 }
 
@@ -341,6 +348,12 @@ export interface RefundDto {
   processedAt: string | null;
   errorCode: string | null;
   errorDescription: string | null;
+  /**
+   * A-038 (D3): a cash-on-delivery refund is paid by staff outside the system - how, and the
+   * payout's reference (the UTR). Null for refunds Razorpay makes.
+   */
+  payoutMethod: CodPayoutMethod | null;
+  payoutReference: string | null;
   createdAt: string;
 }
 
@@ -545,6 +558,19 @@ export interface PaymentAttentionOrderDto extends PaymentAttentionEntryBase {
   error: string | null;
 }
 
+/**
+ * A-038 (D3): COD_UNCOLLECTED - a cash-on-delivery order delivered more than the settings'
+ * `codCollectionAlertDays` ago whose cash nobody has recorded as collected.
+ */
+export interface PaymentAttentionCodDto extends PaymentAttentionEntryBase {
+  status: OrderStatus;
+  /** What the crew or courier should have collected. */
+  duePaise: number;
+  /** When the order was delivered (the status history's DELIVERED). */
+  deliveredAt: string;
+  daysSinceDelivery: number;
+}
+
 /** `GET /api/v1/admin/payments/attention` (BC-40). */
 export interface PaymentAttentionDto {
   refunds: PaymentAttentionRefundDto[];
@@ -553,8 +579,24 @@ export interface PaymentAttentionDto {
   transfers: PaymentAttentionTransferDto[];
   webhooks: PaymentAttentionWebhookDto[];
   orders: PaymentAttentionOrderDto[];
+  /** A-038: delivered cash-on-delivery orders whose cash is not recorded. */
+  cod: PaymentAttentionCodDto[];
   /** Every entry above. */
   total: number;
+}
+
+/**
+ * `POST /api/v1/admin/orders/{id}/cod-collected` (A-038, D3): the cash recorded, once. Its
+ * transaction touches only the COD payment and the order's money - no status, stock or transfer.
+ */
+export interface CodCollectionDto {
+  orderId: string;
+  orderNumber: string;
+  paymentId: string;
+  amountPaise: number;
+  collectedAt: string;
+  collectedById: string | null;
+  reference: string | null;
 }
 
 /* ------------------------------------------------------- payment settings */
@@ -602,6 +644,11 @@ export interface PaymentSettingsDto {
    * (`availability.otpDelivery` false), and not in effect if that changes later.
    */
   codGuestVerification: CodGuestVerificationMode;
+  /**
+   * A-038 (D3): days after delivery before a COD order whose cash nobody recorded as collected is
+   * put on the attention queue (COD_UNCOLLECTED).
+   */
+  codCollectionAlertDays: number;
   availability: {
     /** False while Razorpay is not enabled on this server: RAZORPAY is then never offered. */
     onlinePayments: boolean;
