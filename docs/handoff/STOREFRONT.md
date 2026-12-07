@@ -122,7 +122,91 @@ change, with its endpoints and status codes, is in that row.
 
 <!-- contract-changes:end -->
 
-## 4. Production configuration the storefront needs
+## 4. Online payment and guest COD (Prompt 13)
+
+What backend Phase 3 built for Prompt 13. Razorpay stays **off** (`RAZORPAY_ENABLED=false`) until
+the owner goes live, so build every online screen against the contract below and test it with the
+mock: each answer here is proven against recorded Razorpay fixtures. Words are second person, name a
+next step, and never offer a method the session does not.
+
+**Methods (`CheckoutSessionDto.methods[]`).** Always two entries, `RAZORPAY` ("Card, UPI, netbanking
+or wallet") and `COD`. Offer one only when `isAvailable`; each carries `feePaise` and the
+`grandTotalPaise` that applies when paid that way (A-037: the COD fee is part of delivery and taxed
+with it). `RAZORPAY` is unavailable while Razorpay is off (`ONLINE_UNAVAILABLE`) or switched off in
+the payment settings (`DISABLED`); `place` refuses the same with 422 `ONLINE_PAYMENT_UNAVAILABLE`.
+
+| `unavailableCode` (method)      | Words                                                                                                                                                             |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ONLINE_UNAVAILABLE` (RAZORPAY) | "Online payment isn't available yet."                                                                                                                             |
+| `DISABLED`                      | "This payment method isn't offered right now."                                                                                                                    |
+| `PINCODE` (COD)                 | "Cash on delivery isn't available at this pincode."                                                                                                               |
+| `LIMIT` (COD)                   | "This order is above our cash-on-delivery limit."                                                                                                                 |
+| `OPEN_ORDER_LIMIT` (COD)        | "You already have cash-on-delivery orders on their way. You can pay on delivery again once they arrive." (add "or pay online" only while `RAZORPAY` is available) |
+| `CONTACT_UNVERIFIED` (COD)      | "Confirm your mobile number with a code to pay on delivery." and a "Send code" button                                                                             |
+
+**Guest COD: caps and a confirmed number (A-026).** The payment settings cap open (undelivered) COD
+orders per phone, per email, per device and per connection a day (seeded 2, 2, 3 and 5), and can ask
+a guest to confirm their mobile number first (`payment.cod.guest_verification`: OFF, the default,
+or OTP - which the API refuses to switch on in production while the OTP driver is `log`, so check
+`GET /api/v1/version` → `drivers.otp` before showing a code screen). The flow, only while COD says
+`CONTACT_UNVERIFIED`: `POST /api/v1/checkout/{sessionId}/contact/code` sends a code to the session's
+`contactPhone`; `POST …/contact/verify` `{ code }` answers the session with
+`contactPhoneVerified: true`. A changed number (PATCH) must be confirmed again.
+
+| Answer                                                   | Words                                                    |
+| -------------------------------------------------------- | -------------------------------------------------------- |
+| 200 (code)                                               | "We sent a code to your mobile number."                  |
+| 422 `CONTACT_PHONE_REQUIRED`                             | "Add your mobile number first."                          |
+| 429 `OTP_RESEND_TOO_SOON` (`details.resendAfterSeconds`) | "You can ask for a new code in {n} seconds."             |
+| 429 `OTP_RATE_LIMITED`                                   | "Too many codes asked for. Try again in a little while." |
+| 400 `OTP_INVALID` (`details.attemptsRemaining`)          | "That code isn't right. {n} tries left."                 |
+| 429 `OTP_ATTEMPTS_EXCEEDED`                              | "Too many wrong tries. Ask for a new code."              |
+| 409 `CONTACT_CODE_NOT_NEEDED`                            | refresh the session: no code is needed                   |
+| 404 `CAPABILITY_OFF`                                     | hide the code screen: codes cannot be sent here          |
+
+**Placing an online order.** `POST /api/v1/checkout/{sessionId}/place` `{ paymentProvider:
+"RAZORPAY", customerNote? }` with an `Idempotency-Key`. Open Razorpay Checkout from the answer
+(`PlaceOrderResultDto`) only while `requiresPayment` is true: `key: keyId`, `order_id:
+providerOrderId`, `amount: amountPaise`, `currency`, `prefill`. Never send or compute an amount
+(L1). A place replay answers the same order and the same `providerOrderId` while it can still be
+paid - reopen the widget for it; a session whose order failed, expired or was cancelled starts over,
+and its next place makes a new order (A-080).
+
+**Verify, and every answer.** The widget's success handler posts its three fields
+(`razorpay_order_id`, `razorpay_payment_id`, `razorpay_signature`) to `POST /api/v1/checkout/verify`.
+It is idempotent and never answers 5xx for a payment it could not read.
+
+| Answer                                      | Words and next step                                                                                                                                              |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `outcome: CONFIRMED`                        | the confirmation page                                                                                                                                            |
+| `outcome: PAYMENT_PENDING`                  | "We're confirming your payment - this usually takes a moment." Call verify again every few seconds for a minute, then show the order page: it confirms by itself |
+| `outcome: PAYMENT_FAILED`                   | "This payment didn't go through. Try again." - the order stays payable: reopen the widget for the same order                                                     |
+| `outcome: REFUND_REQUESTED` (`refundPaise`) | "Your payment arrived after this order had closed, so ₹{refundPaise} is being refunded to the way you paid. You don't need to do anything." (A-016; no date)     |
+| 400 `INVALID_PAYMENT_SIGNATURE`             | "We couldn't confirm this payment here. If it went through, your order confirms within a few minutes - check My orders."                                         |
+
+A shopper who pays and closes the tab is confirmed by Razorpay's webhook within about 15 seconds
+while the worker runs, and by reconciliation within 5 minutes of the hold ending otherwise.
+`POST /api/v1/checkout/{sessionId}/abandon` gives every hold back when the shopper leaves for good;
+a payment that arrives later is refunded, never revives the order (A-016).
+
+**Cancelling a paid order.** The cancel rule (BC-9, A-037's window) is unchanged; on a paid order the
+cancel also starts a refund of everything still refundable - the goods, the delivery and the rounding
+(A-036). `OrderDto.refund` says where the money is (null when nothing was asked back):
+
+| `refund.state` | Words                                                                                                        |
+| -------------- | ------------------------------------------------------------------------------------------------------------ |
+| `REQUESTED`    | "We've started your refund of ₹{pendingPaise}. It goes back to the way you paid."                            |
+| `PROCESSING`   | "Your refund of ₹{pendingPaise} is on its way to your bank. Banks usually take 5-7 working days to show it." |
+| `PROCESSED`    | "₹{refundedPaise} was refunded on {lastProcessedAt}."                                                        |
+| `ATTENTION`    | "Our team is sorting out your refund of ₹{pendingPaise} and will contact you." - never a date                |
+
+A cancel that answers 409 `ORDER_CHANGED` (a payment or a refund landed meanwhile): "This order
+just changed. Reload it and try again."
+
+**What stays frozen.** Shopper returns (`/me/orders/*/returns*`) wait for A-047 (Phase 5); a
+cash-on-delivery order gets no confirmation email yet (A-183).
+
+## 5. Production configuration the storefront needs
 
 The API and the storefront run on one machine behind nginx (`infra/README.md`). Every secret comes
 from the deployment's secret store and is never committed.
@@ -142,15 +226,18 @@ from the deployment's secret store and is never committed.
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS`                      | API                            | `300` / `60000`                                                                                          | the global budget per client IP, server renders exempt (BC-5)                                               |
 | `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_MS`            | API                            | `10` / `60000`                                                                                           | every named limit: sign-in and code checks per account from any client, shopping actions per shopper        |
 
-## 5. Open asks
+## 6. Open asks
 
-The register is [`docs/BC_REGISTER.md`](../BC_REGISTER.md). Phase 2 closed BC-26 to BC-38 (section 3
-has each change and its words; the closing commits are in the register). Open today: BC-14, BC-16,
-BC-17 and BC-18 wait for product decisions; BC-15 is Phase 7; BC-39 (D13's "BC-11": export the CMS
-and content DTOs) is Phase 8.
+The register is [`docs/BC_REGISTER.md`](../BC_REGISTER.md). Phase 2 closed BC-26 to BC-38; Phase 3
+closed BC-43 (your D75's "BC-40": `hasPassword` on `CustomerDto`, `66d7056`). Section 3 has each
+change and its words; the closing commits are in the register. Open today: BC-14, BC-16, BC-17 and
+BC-18 wait for product decisions; BC-15 is Phase 7; BC-39 (D13's "BC-11": export the CMS and
+content DTOs) and BC-44 (D76's "BC-41": free delivery said by the breakdown) are Phase 8. AG-3 (the
+admin's `stack.ps1` starts the API with the development outbox and the SSR token your real-stack
+proofs need) is the admin's next pass.
 
-## 6. Backend branches that are not `main`
+## 7. Backend branches that are not `main`
 
-`work/phase1-2` (another session, never pushed) holds `db3b51f` (A-039), which `3fab82c` on `main`
-supersedes, and `075a02c` (A-030: the admin's status change must never end an order), which is not
-on `main`; A-030 stays open (Phase 5). Never pin either.
+`work/phase1-2` and `phase2` (earlier sessions, never pushed) are left for the lead to delete:
+`075a02c` (A-030) was carried into Phase 3 and `db3b51f` is superseded by `3fab82c`. Never pin
+either.

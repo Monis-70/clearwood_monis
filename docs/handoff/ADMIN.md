@@ -125,7 +125,78 @@ change, with its endpoints and status codes, is in that row.
 
 <!-- contract-changes:end -->
 
-## 4. Production configuration the admin needs
+## 4. Money in Phase 3: what the admin can build now
+
+Backend Phase 3 made the money paths production-complete; Razorpay stays off
+(`RAZORPAY_ENABLED=false`) until the owner goes live. Section 3 has every change with its words;
+this is the map.
+
+**Status changes that need their own action (ADM-08, A-030).** `POST /api/v1/admin/orders/{id}/status`
+moves an order along its fulfilment edges only. CANCELLED, EXPIRED or PAYMENT_FAILED answer 422
+`STATUS_REQUIRES_ACTION` with `details.action: CANCEL` - "Use Cancel order instead: it puts the stock
+back and starts any refund." (open the Cancel order dialog); REFUNDED or PARTIALLY_REFUNDED answer it
+with `action: REFUND` - "Refunds are made from the order's refunds, not by changing its status." (link
+to the order's refunds). `details.allowed` lists what the dialog may offer.
+
+**Route readiness (ADM-09).** The routes that record or send money take an `Idempotency-Key` (a
+fresh one per click, reused only to repeat the same click): COD collected (required), refund
+request and execute, retry-transfers, reversal retry and the credit note.
+
+| Live now (cash on delivery)                                                                                                                                                                                                                                                                                                                              | Ready behind `RAZORPAY_ENABLED`                                                                                                                                                                                                                                                                              | Still blocked                                                                                                                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /admin/orders/{id}/cod-collected` (`payment.cod.collect`; key required): 409 `COD_NOT_COLLECTABLE` before the order is out for delivery, `COD_ALREADY_COLLECTED` once recorded, `NOT_A_COD_ORDER`, `COD_NOTHING_DUE`, `ORDER_CHANGED`; 422 `COD_AMOUNT_MISMATCH` when an `amountPaise` sent is not the amount due                                  | `POST /admin/refunds/{id}/execute` for an online order (`order.refund.approve`): 502 `REFUND_PROVIDER_FAILED` (nothing moved, retry) or `REFUND_PENDING_VERIFICATION` (do not retry: reconciliation settles it), 403 `REFUND_AWAITING_VERIFICATION`, 409 `REFUND_ALREADY_EXECUTING`, `REFUND_NOT_EXECUTABLE` | returns: no admin route raises a return while shopper returns are off (A-047), and a completed return leaves the order RETURN_REQUESTED (A-048) - both Phase 5 |
+| `POST /admin/orders/{orderNumber}/refunds` (`order.refund.create`), `/refunds/preview` (`order.refund.read`), `POST /admin/refunds/{id}/approve` and `/execute` with `payout { method, reference }` for a COD order (`order.refund.approve`): 422 `PAYOUT_REFERENCE_REQUIRED`, `PAYOUT_NOT_EXPECTED` on an online order                                  | `POST /admin/orders/{id}/retry-transfers` (`payment.split.update`; a fresh key per click): retries FAILED Route legs only, reading Razorpay back first                                                                                                                                                       |                                                                                                                                                                |
+| `GET`/`PUT /admin/payments/settings` (`payment.settings.read`/`update`): 422 `SETTING_NOT_AVAILABLE` (COD always confirms on place; OTP verification while no code can be sent)                                                                                                                                                                          | `POST /admin/reversals/{id}/retry` (`payment.split.update`): reads the transfer's reversals back before sending one                                                                                                                                                                                          |                                                                                                                                                                |
+| `GET /admin/payments/attention` (`order.refund.read`) and `POST /admin/orders/reconcile` (`order.order.update`): 409 `RECONCILIATION_RUNNING`                                                                                                                                                                                                            | `GET /admin/orders/{id}/split-preview` (`payment.split.read`)                                                                                                                                                                                                                                                |                                                                                                                                                                |
+| `POST /admin/orders/{id}/cancel` (`order.order.cancel`), `POST /admin/refunds/{id}/credit-note` (`order.refund.approve`), `GET /admin/orders/{id}/ledger-check` (`order.order.read`), `GET /admin/webhooks` and `POST /admin/webhooks/{id}/replay` (`order.order.read`/`update`), the split rules and accounts (`payment.split.*`, `payment.settings.*`) |                                                                                                                                                                                                                                                                                                              |                                                                                                                                                                |
+
+**The attention queue (ADM-10, BC-40 – BC-42).** `GET /admin/payments/attention` answers the shared
+`PaymentAttentionDto`, grouped by what each entry is about (`refunds`, `reversals`, `stock`,
+`transfers`, `webhooks`, `orders`, `cod`) with `total`. Every entry extends
+`PaymentAttentionEntryBase`: its `kind` (`PAYMENT_ATTENTION_KINDS`: REFUND_UNVERIFIED, REFUND_STUCK,
+REFUND_NOT_BOOKED, REFUND_FAILED, CAPTURE_ON_CLOSED_ORDER, REVERSAL_UNVERIFIED, REVERSAL_FAILED,
+TRANSFER_FAILED, TRANSFER_AMBIGUOUS, STOCK_NOT_TAKEN, STOCK_NOT_RECORDED, WEBHOOK_FAILED,
+FOLLOW_UP_FAILING, COD_UNCOLLECTED), the order's `orderId` and `orderNumber` (BC-41; null only for a
+Razorpay event no order was tied to), `reason` in staff words and `canRetry` (false: a sweep or a
+person settles it). "Run reconciliation" posts `/admin/orders/reconcile`
+and shows its `ReconciliationReportDto` (`refundsRequested` now also counts a cancelled order's
+refund its cancel never asked for; `orphanReservations` counts holds still left after the run gave
+back what it could - above zero needs a person). While the worker runs it the click answers 409
+`RECONCILIATION_RUNNING`: "Reconciliation is already running. Try again in a minute." Every
+money-check row (`GET /admin/orders/{id}/ledger-check`) says its `unit`, `money` or `count` (BC-42).
+
+**Payment settings now in effect (ADM-12, A-037).** Every field of `PaymentSettingsDto` is read:
+the COD switch, ceiling and fee, `methodsEnabled`, the capture mode and window, the hold, the
+shopper's cancellation window, the split switch, the COD caps and `codGuestVerification`
+(A-026), and `codCollectionAlertDays` (A-038). `autoConfirmCod` stays true. A save drops the cached
+settings at once.
+
+**COD collected and offline COD refunds (ADM-13, A-038).** "COD collected" records the cash the
+crew or courier brought (the amount due, who, when, an optional reference) on an order out for
+delivery, delivered or coming back; it changes no status and no stock. A COD order's refund is paid
+by staff outside the system (bank transfer or UPI): execute it with `payout { method, reference }`
+(the UTR) - the system keeps the reference, never the customer's bank details. Courier remittance
+comes with Shiprocket (Phase 4).
+
+**Split edits answer 409 (ADM-15, A-164).** Send the `version` the form loaded; of two edits from one
+version one lands and the other answers 409 `STALE_RESOURCE` `{ expected, actual }`: the existing
+conflict dialog.
+
+**Credit notes (ADM-50, A-036, A-075).** `POST /admin/refunds/{id}/credit-note` for a processed
+refund prints its goods, delivery and rounding as their own rows with CGST, SGST and IGST per head,
+exactly as booked. 422 `CREDIT_NOTE_NOT_ISSUABLE` with `details.reason: NO_PARTS` is a refund recorded
+as an amount only (a payment the order did not take, or a cancellation refund older than refund
+parts): show the API's message, which says to prepare that credit note by hand when one is due;
+without a `reason` the refund is not processed yet. 409 `CREDIT_NOTE_MISMATCH`: its parts no longer
+add up to its amount - check the refund before issuing one.
+
+**Refunds move `paymentStatus`; `status` follows the parcels (A-078).** Filter partial refunds by
+`paymentStatus` PARTIALLY_REFUNDED, not by `status`; mirror the backend's
+`SHIPPABLE_ORDER_STATUSES`, which now include DELIVERED and PARTIALLY_REFUNDED. A failed refund
+gives its units back to the shipping, so `fulfillmentStatus` can move from FULFILLED back to
+PARTIALLY_FULFILLED.
+
+## 5. Production configuration the admin needs
 
 The API and the admin run on one machine behind nginx (`infra/README.md`); the admin is a static
 build on its own origin. Every secret comes from the deployment's secret store and is never
@@ -142,7 +213,7 @@ committed.
 | `STOREFRONT_REVALIDATE_URL` / `STOREFRONT_REVALIDATE_SECRET` | API         | as in `docs/handoff/STOREFRONT.md`                 | an admin write shows on the storefront at once (BC-13)                                                                  |
 | Redis `maxmemory 768mb`, `maxmemory-policy noeviction`       | API's Redis | always (A-176)                                     | an evicted cache epoch would serve stale pages; `npm run preflight` refuses any other policy when `NODE_ENV=production` |
 
-## 5. The fix for `e2e-real/backend-alignment.spec.ts:69`
+## 6. The fix for `e2e-real/backend-alignment.spec.ts:69`
 
 The test "specifications: only resolved attributes, and a refused save is explained in place" was
 written against `e37609f`. Backend `524633b` keeps the specifications a product already holds
@@ -169,9 +240,12 @@ The admin's local `befafb0` (ADM-02) makes exactly this change, along with the b
 value is kept on save but blocks publishing; a new one is refused). It has not run against a real
 stack yet: `npm run e2e:real` proves it.
 
-## 6. Open asks
+## 7. Open asks
 
-The register is [`docs/BC_REGISTER.md`](../BC_REGISTER.md).
+The register is [`docs/BC_REGISTER.md`](../BC_REGISTER.md). Phase 3 closed BC-40, BC-41 and BC-42
+(`2eda63d`: the attention queue's shared type, its order ids and the money-check units; section 4).
+BC-45 (a customer's addresses, group membership, wishlists and status history, ADM-38's asks) is
+Phase 8.
 
 - **AG-1** (customers in the admin): the API is done (`fc5f5e2`): `GET /admin/customers`,
   `GET /admin/customers/{id}` and `POST /admin/customers/{id}/status`, which ends the customer's
@@ -180,6 +254,9 @@ The register is [`docs/BC_REGISTER.md`](../BC_REGISTER.md).
 - **AG-2** (the "Cancel order" dialog): closed by `3fab82c`. Cancelling returns the order's units,
   so "The order stops, its stock is released" is now true; section 3's `3fab82c` row has the
   admin's words for the `RETURNED` reservation status.
+- **AG-3** (the storefront's real-stack proofs): `local-stack/stack.ps1` starts the API with
+  `DEV_OUTBOX_ENABLED=true` and the `INTERNAL_SSR_TOKEN` from the storefront's `.env.local`, as it
+  already reads `CLEARWOOD_REVALIDATE_SECRET`.
 - **AG-4** (the local stack runs the jobs): since Phase 3 the API runs no timers (A-028); the
   scheduled jobs (payment reconciliation, refund verification, checkout-session expiry, the listing
   reconciler) run in `clearwood-worker`. Give `local-stack/stack.ps1` a `worker` command that runs
@@ -204,10 +281,10 @@ Your risk register (`docs/CURRENT_STATE.md` §5) in the backend's `docs/AUDIT.md
 | E1 (enquiry quote, history)   | A-173      | waits for a product decision                                                                                                         |
 | admin-created orders          | A-174      | waits for a product decision                                                                                                         |
 
-## 7. The local stack
+## 8. The local stack
 
 `local-stack/compose.yaml` starts Redis with `--maxmemory-policy allkeys-lru`. Production runs
-`noeviction` (A-176; section 4): switch the local stack to `noeviction` so local runs behave like
+`noeviction` (A-176; section 5): switch the local stack to `noeviction` so local runs behave like
 production. The backend's `npm run preflight` reports any other policy and refuses it only when
 `NODE_ENV=production`.
 
@@ -215,10 +292,8 @@ The scheduled jobs need a runner (AG-4): `npm run dev:worker --workspace backend
 `JOBS_IN_PROCESS=true` for the API. `npm run job --workspace backend -- <name> --force` runs one
 job once (the names are in the backend's `infra/README.md`).
 
-## 8. Backend branches that are not `main`
+## 9. Backend branches that are not `main`
 
-`work/phase1-2` (another session, never pushed) holds `db3b51f` (A-039), which `3fab82c` on `main`
-supersedes, and `075a02c` (A-030: the admin's status change must never end an order), which is not
-on `main`; A-030 stays open (Phase 5), so until then the order screen's status change can mark an
-order CANCELLED, REFUNDED or EXPIRED without moving money or releasing stock; cancel through
-`POST /admin/orders/{id}/cancel` instead. Never pin either commit.
+`work/phase1-2` and `phase2` (earlier sessions, never pushed) are left for the lead to delete:
+`075a02c` (A-030) was carried into Phase 3 - the order screen's status change can no longer end an
+order (section 4) - and `db3b51f` is superseded by `3fab82c`. Never pin either.
