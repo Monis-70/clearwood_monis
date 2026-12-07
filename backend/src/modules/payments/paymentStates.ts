@@ -51,6 +51,18 @@ export function refundStatusFromProvider(status: unknown): 'PROCESSED' | 'FAILED
 }
 
 /**
+ * A refund that still holds what it took: claiming it (A-017) until booked, then booked. FAILED,
+ * REJECTED and CANCELLED give their units, money and withdrawn shipping back (A-078).
+ */
+export const LIVE_REFUND_STATUSES: readonly RefundStatus[] = [
+  'REQUESTED',
+  'APPROVED',
+  'PROCESSING',
+  'PENDING_VERIFICATION',
+  'PROCESSED',
+];
+
+/**
  * Route transfer legs (A-018, A-163). A leg is PENDING from its intent until Razorpay settles it:
  * PROCESSED (the partner holds the money) or FAILED (nothing moved). A FAILED leg is retried only
  * through the RETRYING claim, and nothing moves a settled leg back: a late or redelivered

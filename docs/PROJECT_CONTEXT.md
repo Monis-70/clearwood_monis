@@ -1361,6 +1361,25 @@ The ledger adds `refund_tax_heads_match_<sku>`, `refund_shipping_matches_order`,
 `refund_rounding_matches_order`, `refunded_cgst|sgst|igst_within_invoice` and
 `refund_parts_sum_to_amount_<number>`.
 
+**A refund leaves the order to its parcels (AUDIT A-078).** A refund no longer changes the order's
+`status`. Booking one sets `paymentStatus` - PARTIALLY_REFUNDED, then REFUNDED once all the money
+is back; a duplicate payment's refund leaves the order CAPTURED. It is set inside the booking
+transaction (`syncPaymentStatusIn`), and un-booking resets it the same way. The order's status is
+then re-derived from its parcels (`shipmentService.syncOrderStatus`). The old way left a partly
+refunded order at PARTIALLY_REFUNDED, a status no parcel could move, so it never shipped,
+delivered or emailed. Instead, units a refund takes back before any parcel carries them are taken
+off the shipping: each refund item freezes `withdrawnQty` at request, under the order lock. That
+count holds while the refund is live (requested through processed), is given back when it fails or
+is rejected, and is re-checked before a FAILED refund is retried (409 once a parcel took those
+units). A return's refund withdraws nothing. What remains to ship, the fulfilment status and the
+ledger's shipping checks all subtract withdrawn units. A shipment re-checks its quantities under
+the order lock, so two drafts can no longer both take a unit. Shipments may also start from
+DELIVERED (a unit owed again) and from PARTIALLY_REFUNDED: orders from before this change keep
+their status, the state machine gives that status its fulfilment edges, and `npm run
+orders:refund-status` (dry run, then `-- --apply`) corrects only their `paymentStatus`. An order
+with money refunded stays uncancellable (reason REFUNDED): a cancel would put back on sale units a
+refund already restocked.
+
 ### Redaction rules
 
 `redactProviderPayload()` in `drivers/payment/payment.driver.ts` is the single gate. Anything stored

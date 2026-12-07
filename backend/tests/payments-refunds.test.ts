@@ -251,7 +251,7 @@ describe('a retry never pays the customer twice', () => {
     expect(await orderRow(paid.orderId)).toMatchObject({
       refundedPaise: refund.amountPaise,
       refundReservedPaise: 0,
-      status: 'PARTIALLY_REFUNDED',
+      paymentStatus: 'PARTIALLY_REFUNDED',
     });
   });
 
@@ -279,7 +279,7 @@ describe('a retry never pays the customer twice', () => {
     expect(executed.status).toBe('PROCESSED');
     expect(await orderRow(paid.orderId)).toMatchObject({
       refundedPaise: refund.amountPaise,
-      status: 'PARTIALLY_REFUNDED',
+      paymentStatus: 'PARTIALLY_REFUNDED',
     });
     expect(await providerRefundsFor(paid.orderId, refund.clientReference!)).toHaveLength(1);
   });
@@ -413,7 +413,7 @@ describe("taking a partner's share back", () => {
     }
     expect(await orderRow(paid.orderId)).toMatchObject({
       refundedPaise: paid.paidPaise,
-      status: 'REFUNDED',
+      paymentStatus: 'REFUNDED',
     });
   });
 });

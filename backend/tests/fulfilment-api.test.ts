@@ -17,6 +17,7 @@ import {
 } from '../src/repositories/shipment.repository';
 
 import { placeAndPayOrder, Shopper, type PaidOrderFixture } from './helpers/paidOrder';
+import { processFollowUps } from './helpers/followUps';
 import { expectLedgerOk } from './helpers/ledger';
 import { setStockForProduct } from './helpers/stock';
 
@@ -108,9 +109,13 @@ async function shippableOrder(qty = 3): Promise<PaidOrderFixture> {
   return placeAndPayOrder({ qty, slug: SLUG });
 }
 
-async function deliverFully(order: PaidOrderFixture): Promise<string> {
+async function deliverFully(
+  order: Pick<PaidOrderFixture, 'orderNumber'>,
+  items?: { orderItemId: string; qty: number }[],
+): Promise<string> {
   const created = await post(superAdmin, `/orders/${enc(order.orderNumber)}/shipments`, {
     manual: true,
+    ...(items ? { items } : {}),
   });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
 
@@ -621,6 +626,265 @@ describe('the fulfilment ledger checks', () => {
     expect(returns).toBeGreaterThan(0);
     expect(refunds).toBeGreaterThan(0);
     expect(reversals).toBeGreaterThan(0);
+  });
+});
+
+/* ------------------------------- a partly refunded order still ships and delivers (A-078) */
+
+describe('a refund leaves the order to its parcels (A-078)', () => {
+  const ADMIN = { actorType: 'ADMIN' as const };
+  const STOOL = 'mahseer-counter-stool';
+  const BENCH = 'konark-storage-bench';
+
+  beforeAll(async () => {
+    for (const slug of [STOOL, BENCH]) await setStockForProduct(slug, 100);
+  });
+
+  /** One stool and one bench, paid online and confirmed. */
+  async function twoLineOrder() {
+    const shopper = new Shopper();
+
+    for (const slug of [STOOL, BENCH]) {
+      const product = await prisma.product.findUniqueOrThrow({
+        where: { slug },
+        include: { variants: { where: { deletedAt: null }, take: 1 } },
+      });
+      const added = await shopper.post('/cart/items', {
+        productId: product.id,
+        variantId: product.variants[0]!.id,
+        qty: 1,
+      });
+      expect(added.status, JSON.stringify(added.body)).toBe(201);
+    }
+
+    const init = await shopper.post('/checkout/init', {
+      contact: { email: `a078.${Date.now()}@example.com`, phone: '919810000789' },
+      shippingAddress: {
+        fullName: 'Refund Buyer',
+        phone: '919810000789',
+        line1: '9 Marine Drive',
+        city: 'Mumbai',
+        state: 'Maharashtra',
+        stateCode: 'MH',
+        pincode: '400001',
+      },
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+
+    const placed = await shopper.post(`/checkout/${init.body.data.id}/place`, {
+      paymentProvider: 'RAZORPAY',
+    });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const verified = await shopper.post(
+      '/checkout/verify',
+      mock.simulateCheckout(placed.body.data.providerOrderId),
+    );
+    expect(verified.status, JSON.stringify(verified.body)).toBe(200);
+    await processFollowUps();
+
+    const order = (await orderRepository.findByNumber(placed.body.data.orderNumber))!;
+    const stoolProduct = await prisma.product.findUniqueOrThrow({ where: { slug: STOOL } });
+    const stool = order.items.find((item) => item.productId === stoolProduct.id)!;
+    const bench = order.items.find((item) => item.id !== stool.id)!;
+    expect(order.status).toBe('CONFIRMED');
+
+    return { orderId: order.id, orderNumber: order.orderNumber, stool, bench };
+  }
+
+  const approvedRefundOf = async (orderNumber: string, orderItemId: string) => {
+    const refund = await refundService.request(
+      orderNumber,
+      {
+        lines: [{ orderItemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: false,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+    await refundService.approve(refund.id, ADMIN);
+    return refund;
+  };
+
+  const stateOf = (orderId: string) =>
+    prisma.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: { status: true, paymentStatus: true, fulfillmentStatus: true },
+    });
+
+  const parcelLines = async (shipmentNumber: string) =>
+    (
+      await prisma.shipment.findUniqueOrThrow({
+        where: { shipmentNumber },
+        include: { items: true },
+      })
+    ).items.map((item) => item.orderItemId);
+
+  it('ships and delivers the rest of an order whose line was refunded before dispatch', async () => {
+    const order = await twoLineOrder();
+    const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
+    await refundService.execute(refund.id);
+
+    expect(refund.items[0]).toMatchObject({ orderItemId: order.stool.id, withdrawnQty: 1 });
+    expect(await stateOf(order.orderId)).toMatchObject({
+      status: 'CONFIRMED',
+      paymentStatus: 'PARTIALLY_REFUNDED',
+    });
+
+    // Money went back, so the rest is settled refund by refund, never by cancelling the whole.
+    const cancel = await post(superAdmin, `/orders/${order.orderId}/cancel`, {
+      reason: 'CUSTOMER_REQUEST',
+    });
+    expect(cancel.status, JSON.stringify(cancel.body)).toBe(409);
+    expect(cancel.body.error.details.reason).toBe('REFUNDED');
+
+    // "Everything still owed" is the bench alone: the refunded stool never ships.
+    const shipmentNumber = await deliverFully(order);
+    expect(await parcelLines(shipmentNumber)).toEqual([order.bench.id]);
+
+    expect(await stateOf(order.orderId)).toEqual({
+      status: 'DELIVERED',
+      paymentStatus: 'PARTIALLY_REFUNDED',
+      fulfillmentStatus: 'FULFILLED',
+    });
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.orderId), {
+      mustInclude: ['shipped_within_ordered_', 'fulfilled_matches_dispatched_'],
+    });
+  });
+
+  it('delivers the order when the last unit still owed is refunded instead of shipped', async () => {
+    const order = await twoLineOrder();
+    await deliverFully(order, [{ orderItemId: order.bench.id, qty: 1 }]);
+    expect((await stateOf(order.orderId)).status).not.toBe('DELIVERED');
+
+    const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
+    await refundService.execute(refund.id);
+
+    expect(await stateOf(order.orderId)).toEqual({
+      status: 'DELIVERED',
+      paymentStatus: 'PARTIALLY_REFUNDED',
+      fulfillmentStatus: 'FULFILLED',
+    });
+  });
+
+  it('takes nothing off the shipping for a return’s refund, whose units came back', async () => {
+    const order = await twoLineOrder();
+    const refund = await refundService.request(
+      order.orderNumber,
+      {
+        lines: [{ orderItemId: order.stool.id, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: false,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+      { clientReference: `${order.orderNumber}/RETURNED`, returnedGoods: true },
+    );
+
+    expect(refund.items[0]!.withdrawnQty).toBe(0);
+    const listed = await get(superAdmin, `/orders/${enc(order.orderNumber)}/shipments`);
+    expect(listed.body.data.remaining).toContainEqual(
+      expect.objectContaining({ orderItemId: order.stool.id, withdrawn: 0, remaining: 1 }),
+    );
+  });
+
+  it('gives a failed refund’s units back to the shipping, and refuses its retry once they shipped', async () => {
+    const order = await twoLineOrder();
+    const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
+
+    mock.setScenario('refund-failure');
+    try {
+      await expect(refundService.execute(refund.id)).rejects.toThrow();
+    } finally {
+      mock.setScenario('success');
+    }
+
+    // FAILED gave the stool back: it goes out with the bench.
+    const shipmentNumber = await deliverFully(order);
+    expect((await parcelLines(shipmentNumber)).sort()).toEqual(
+      [order.stool.id, order.bench.id].sort(),
+    );
+
+    // The customer now has the stool, so the retry must not also pay for it.
+    await expect(refundService.execute(refund.id)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'REFUND_LINE_EXCEEDED',
+    });
+    expect(await stateOf(order.orderId)).toMatchObject({
+      status: 'DELIVERED',
+      paymentStatus: 'CAPTURED',
+    });
+  });
+
+  it('puts each unit in one parcel when two parcels of everything are drafted at once', async () => {
+    const order = await twoLineOrder();
+
+    const drafted = await Promise.all(
+      [1, 2].map(() =>
+        post(superAdmin, `/orders/${enc(order.orderNumber)}/shipments`, { manual: true }),
+      ),
+    );
+
+    expect(drafted.map((response) => response.status).sort()).toEqual([201, 422]);
+    const parcelled = await prisma.shipmentItem.aggregate({
+      where: { shipment: { orderId: order.orderId, status: { not: 'CANCELLED' } } },
+      _sum: { qty: true },
+    });
+    expect(parcelled._sum.qty).toBe(2);
+  });
+
+  it('lets an order a refund left PARTIALLY_REFUNDED before Phase 3 ship and follow its parcels', async () => {
+    const order = await twoLineOrder();
+    const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
+    await refundService.execute(refund.id);
+    // Where refunds used to leave it: a status no parcel could move.
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { status: 'PARTIALLY_REFUNDED' },
+    });
+
+    const shipmentNumber = await deliverFully(order);
+
+    expect(await parcelLines(shipmentNumber)).toEqual([order.bench.id]);
+    expect((await stateOf(order.orderId)).status).toBe('DELIVERED');
+  });
+
+  it('corrects only the payment state of an order refunded before Phase 3, after a dry run', async () => {
+    const order = await twoLineOrder();
+    const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
+    await refundService.execute(refund.id);
+    // Refunded while out for delivery before A-078: the status could not move, so neither did
+    // the payment's state.
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { status: 'OUT_FOR_DELIVERY', paymentStatus: 'CAPTURED' },
+    });
+    const correction = {
+      orderNumber: order.orderNumber,
+      from: 'CAPTURED',
+      to: 'PARTIALLY_REFUNDED',
+    };
+
+    const dryRun = await refundService.correctPaymentStatuses({ apply: false });
+    expect(dryRun.corrections).toContainEqual(correction);
+    expect(await stateOf(order.orderId)).toMatchObject({
+      status: 'OUT_FOR_DELIVERY',
+      paymentStatus: 'CAPTURED',
+    });
+
+    const applied = await refundService.correctPaymentStatuses({ apply: true });
+    expect(applied.failures).toEqual([]);
+    expect(applied.corrections).toContainEqual(correction);
+    expect(await stateOf(order.orderId)).toMatchObject({
+      status: 'OUT_FOR_DELIVERY',
+      paymentStatus: 'PARTIALLY_REFUNDED',
+    });
+
+    const again = await refundService.correctPaymentStatuses({ apply: true });
+    expect(again.corrections.map((entry) => entry.orderNumber)).not.toContain(order.orderNumber);
   });
 });
 

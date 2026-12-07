@@ -545,6 +545,28 @@ rounding booked refunds gave back - each goes back once). All `INT NOT NULL DEFA
   prints credit notes from a fresh half split again (A-036); refunds recorded meanwhile keep their
   amounts.
 
+## 4v. `20261207140000_refund_withdrawn_units` (production program Phase 3, AUDIT A-078)
+
+Additive: `RefundItem.withdrawnQty INT NOT NULL DEFAULT 0` - how many of an item's units had not
+been put in a parcel when the refund was asked for. While the refund is live (requested through
+processed) they are taken off the line's shipping, so a refund no longer has to move the order's
+`status` to stop them shipping; a failed, rejected or cancelled refund gives them back. A return's
+refund withdraws none.
+
+- Online safety: MySQL 8 adds the column in place (`ALGORITHM=INSTANT`); the backfill is one
+  set-based UPDATE over refund items, safe with traffic.
+- Backfill: a live refund that is not a return's withdraws every unit of each line no live forward
+  parcel carries. Before this release such a refund moved its order to PARTIALLY_REFUNDED or
+  REFUNDED, which no parcel could leave, so those units never shipped; from this release the order
+  can ship again (the state machine gives PARTIALLY_REFUNDED its fulfilment edges) and they must
+  not. Lines a parcel carries keep 0.
+- After deploying: run `npm run orders:refund-status --workspace backend` (a dry run listing orders
+  whose `paymentStatus` disagrees with their booked refunds - a refund used to write it only when
+  it could also move the status), then the same with `-- --apply`. It never changes `status`;
+  existing orders keep the status they have.
+- Rollback: drop the column. The previous release moves the status on every refund again (A-078)
+  and ignores withdrawals; orders shipped meanwhile keep their parcels.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

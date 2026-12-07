@@ -614,8 +614,14 @@ export const ledgerIntegrityService = {
       ),
     );
 
+    // A-078 - units a live refund took off the shipping are owed to nobody.
+    const withdrawnByItem = await refundRepository.withdrawnByOrderItem(order.id);
+
     for (const item of order.items) {
-      const shippable = Math.max(item.qty - item.cancelledQty, 0);
+      const shippable = Math.max(
+        item.qty - item.cancelledQty - (withdrawnByItem.get(item.id) ?? 0),
+        0,
+      );
 
       /* 16. Never ship more than was ordered. */
       const shipped = liveShipments
@@ -629,7 +635,7 @@ export const ledgerIntegrityService = {
           `shipped_within_ordered_${item.sku}`,
           Math.min(shipped, shippable),
           shipped,
-          'sum(ShipmentItem.qty) must never exceed ordered minus cancelled',
+          'sum(ShipmentItem.qty) must never exceed ordered minus cancelled minus refunded before a parcel took them',
         ),
       );
 

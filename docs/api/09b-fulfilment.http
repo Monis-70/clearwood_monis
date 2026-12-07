@@ -87,6 +87,38 @@ Content-Type: application/json
   "reversalPolicy": "PROPORTIONAL"
 }
 
+### ------------------------------- a partly refunded order still ships and delivers (A-078)
+### For a paid, CONFIRMED order with two lines and no parcel yet. Paste its number and the line to
+### refund (approve and execute the refund as in 09a).
+
+@twoLineOrderNumber = CW/2026-27/000003
+@refundedLine = paste-an-order-item-id
+
+### 10a. Refund one line before dispatch. Its units are taken off the shipping (the refund item's
+### `withdrawnQty`); the order stays CONFIRMED and, once the refund is booked, its `paymentStatus`
+### is PARTIALLY_REFUNDED. Cancelling it now answers 409 ORDER_NOT_CANCELLABLE, reason REFUNDED.
+POST {{api}}/admin/orders/{{twoLineOrderNumber}}/refunds
+Content-Type: application/json
+
+{
+  "lines": [{ "orderItemId": "{{refundedLine}}", "qty": 1 }],
+  "reason": "CUSTOMER_REQUEST",
+  "includeShipping": false,
+  "restock": false,
+  "reversalPolicy": "PROPORTIONAL"
+}
+
+### 10b. What is still to ship: the refunded line shows `withdrawn` 1 and `remaining` 0.
+GET {{api}}/admin/orders/{{twoLineOrderNumber}}/shipments
+
+### 10c. Ship everything still owed: the parcel carries the other line alone. Given an AWB
+### (POST /admin/shipments/{n}/awb) and moved to DELIVERED (POST /admin/shipments/{n}/status), the
+### order is DELIVERED and FULFILLED, still PARTIALLY_REFUNDED in `paymentStatus`.
+POST {{api}}/admin/orders/{{twoLineOrderNumber}}/shipments
+Content-Type: application/json
+
+{ "manual": true }
+
 ### ------------------------------------------------- public tracking (BC-32)
 
 ### 11. Step 6's docket: anyone with an AWB sees the timeline - no address, no total, nothing that names the buyer.

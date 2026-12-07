@@ -414,7 +414,9 @@ registry.registerPath({
   description:
     'Allowed only in PENDING_PAYMENT, CONFIRMED or PROCESSING with nothing handed to a courier ' +
     '(BC-9: the same rule as `OrderDto.cancellable`; otherwise 409 ORDER_NOT_CANCELLABLE with ' +
-    '`details.reason`, a `cancelBlockedReason`). A confirmed order\u2019s sold units go back on ' +
+    '`details.reason`, a `cancelBlockedReason`), and while no money has gone back (A-078: ' +
+    '`paymentStatus` PARTIALLY_REFUNDED or REFUNDED is reason REFUNDED, as the refunded statuses ' +
+    'were). A confirmed order\u2019s sold units go back on ' +
     'sale with the status, once, with one CANCELLATION ledger row each (A-039). A paid order also ' +
     'gets a Refund row in REQUESTED for what is still refundable; executing that refund is Prompt ' +
     '9B. A-036: that refund is built by the refund calculator from the units, the delivery charge ' +

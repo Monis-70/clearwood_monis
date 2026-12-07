@@ -14,7 +14,7 @@ import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import type { CreateShipmentOrderInput, ProviderAddress } from '../../drivers/shipping';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
-import { paymentRepository } from '../../repositories/payment.repository';
+import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
 import {
   pickupLocationRepository,
   shipmentEventRepository,
@@ -70,13 +70,21 @@ interface Actor {
   actorName?: string | null;
 }
 
-/** Order statuses from which it is legitimate to create a forward shipment. */
+/**
+ * Order statuses from which it is legitimate to create a forward shipment. A-078 - refunds no
+ * longer move an order's status, so a PARTIALLY_REFUNDED order is one from before that, still owed
+ * its other units; a DELIVERED order owes a unit again only when the refund that took it off the
+ * shipping failed or was rejected. The quantities decide what may go: nothing left is
+ * SHIPMENT_EMPTY.
+ */
 const SHIPPABLE_ORDER_STATUSES = [
   'CONFIRMED',
   'PROCESSING',
   'READY_TO_SHIP',
   'SHIPPED',
   'OUT_FOR_DELIVERY',
+  'DELIVERED',
+  'PARTIALLY_REFUNDED',
 ];
 
 /**
@@ -274,15 +282,22 @@ export const shipmentService = {
    * What is still waiting to be shipped on this order.
    *
    * Derived every time rather than tracked in a column, because a counter that drifts is a counter
-   * that eventually lets a customer be sent two of something.
+   * that eventually lets a customer be sent two of something. A-078 - units a live refund took off
+   * the shipping (`withdrawn`) are not owed either. Pass the transaction to read it under the
+   * order lock.
    */
-  async remainingQuantities(order: OrderWithDetail) {
-    const shipped = await shipmentRepository.shippedQtyByOrderItem(order.id);
+  async remainingQuantities(
+    order: Pick<OrderWithDetail, 'id' | 'items'>,
+    tx: Prisma.TransactionClient = prisma,
+  ) {
+    const shipped = await shipmentRepository.shippedQtyByOrderItem(order.id, tx);
+    const withdrawn = await refundRepository.withdrawnByOrderItem(order.id, tx);
 
     return order.items.map((item) => {
       const already = shipped.get(item.id) ?? 0;
-      // Cancelled units were never going to move.
-      const shippable = Math.max(item.qty - item.cancelledQty, 0);
+      const taken = withdrawn.get(item.id) ?? 0;
+      // Cancelled units were never going to move, nor units refunded before a parcel took them.
+      const shippable = Math.max(item.qty - item.cancelledQty - taken, 0);
 
       return {
         orderItemId: item.id,
@@ -291,6 +306,7 @@ export const shipmentService = {
         variantName: item.variantName,
         ordered: item.qty,
         cancelled: item.cancelledQty,
+        withdrawn: taken,
         shipped: already,
         remaining: Math.max(shippable - already, 0),
         weightGrams: item.weightGrams ?? 0,
@@ -406,6 +422,23 @@ export const shipmentService = {
     const shipment = await prisma.$transaction(async (tx) => {
       // A-007 — the order lock first: two drafts at once cannot both decide they collect it all.
       await shipmentRepository.lockOrder(order.id, tx);
+
+      // The quantities again, under the lock: a parcel or a refund (A-078) that took these units
+      // since the check above wins, so two drafts or a draft and a refund never share a unit.
+      const locked = new Map(
+        (await this.remainingQuantities(order, tx)).map((entry) => [entry.orderItemId, entry]),
+      );
+      for (const { line, entry } of lines) {
+        const left = locked.get(line.orderItemId)?.remaining ?? 0;
+        if (line.qty > left) {
+          throw new AppError(
+            422,
+            'SHIPMENT_OVER_QUANTITY',
+            `Only ${left} of ${entry.sku} is left to ship`,
+            { orderItemId: line.orderItemId, requested: line.qty, remaining: left },
+          );
+        }
+      }
 
       const created = await shipmentRepository.create(
         {
@@ -965,9 +998,14 @@ export const shipmentService = {
     const shipments = await shipmentRepository.listForOrder(orderId);
 
     const fulfilledByItem = deriveFulfilledQuantities(shipments);
+    // A-078 - units a live refund took off the shipping were never going to be dispatched.
+    const withdrawn = await refundRepository.withdrawnByOrderItem(orderId);
 
     const shippableByItem = new Map(
-      order.items.map((item) => [item.id, Math.max(item.qty - item.cancelledQty, 0)]),
+      order.items.map((item) => [
+        item.id,
+        Math.max(item.qty - item.cancelledQty - (withdrawn.get(item.id) ?? 0), 0),
+      ]),
     );
 
     const fulfillmentStatus = deriveFulfillmentStatus(

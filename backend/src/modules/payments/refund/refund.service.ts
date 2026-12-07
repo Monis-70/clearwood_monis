@@ -21,10 +21,11 @@ import {
   refundRepository,
   transferReversalRepository,
 } from '../../../repositories/payment.repository';
+import { shipmentRepository } from '../../../repositories/shipment.repository';
 import { AppError } from '../../../utils/AppError';
 import { jsonColumn } from '../../../utils/jsonColumn';
 import { inventoryService } from '../../catalog-admin/inventory.service';
-import { orderStateMachine } from '../../orders/orderStateMachine';
+import { shipmentService } from '../../fulfilment/shipment.service';
 import { refundStatusFromProvider, SETTLED_TRANSFER_STATUSES } from '../paymentStates';
 
 import {
@@ -164,9 +165,9 @@ function toRefundContext(order: RefundableOrder): RefundOrderContext {
 /**
  * A-036 - the parts of a computed refund frozen on its row with the amount: each item's tax per
  * head, the shipping and its tax, the rounding. The credit note prints them; nothing re-derives
- * them later.
+ * them later. A-078 - and the units each item takes off the shipping.
  */
-function frozenParts(computation: RefundComputation) {
+function frozenParts(computation: RefundComputation, withdrawn: Map<string, number>) {
   return {
     amountPaise: computation.totalPaise,
     isFullRefund: computation.isFullRefund,
@@ -184,9 +185,102 @@ function frozenParts(computation: RefundComputation) {
         cgstPaise: line.cgstPaise,
         sgstPaise: line.sgstPaise,
         igstPaise: line.igstPaise,
+        withdrawnQty: withdrawn.get(line.orderItemId) ?? 0,
       })),
     },
   };
+}
+
+type ShippableLine = Pick<OrderItem, 'id' | 'qty' | 'cancelledQty'>;
+
+/**
+ * A-078 - per line, the units no live forward parcel carries and no other live refund has taken
+ * off the shipping: what a refund asked for now may withdraw. Read under the order lock, which
+ * every parcel and every refund of the order takes first.
+ */
+async function unparcelledUnits(
+  tx: Prisma.TransactionClient,
+  order: { id: string; items: ShippableLine[] },
+  exceptRefundId?: string,
+): Promise<Map<string, number>> {
+  const parcelled = await shipmentRepository.forwardParcelledByOrderItem(order.id, tx);
+  const withdrawn = await refundRepository.withdrawnByOrderItem(order.id, tx, exceptRefundId);
+
+  return new Map(
+    order.items.map((item) => [
+      item.id,
+      Math.max(
+        item.qty -
+          item.cancelledQty -
+          (parcelled.get(item.id) ?? 0) -
+          (withdrawn.get(item.id) ?? 0),
+        0,
+      ),
+    ]),
+  );
+}
+
+/**
+ * A-078 - the units each refunded line takes off the shipping: those not yet in a parcel come back
+ * first, up to the units refunded, so a refund before dispatch is never shipped and a refund of
+ * delivered goods withdraws nothing. A return's refund takes none: its units came back.
+ */
+async function withdrawalFor(
+  tx: Prisma.TransactionClient,
+  order: { id: string; items: ShippableLine[] },
+  lines: { orderItemId: string; qty: number }[],
+  returnedGoods: boolean,
+): Promise<Map<string, number>> {
+  if (returnedGoods || lines.length === 0) return new Map();
+  const free = await unparcelledUnits(tx, order);
+  return new Map(
+    lines.map((line) => [line.orderItemId, Math.min(line.qty, free.get(line.orderItemId) ?? 0)]),
+  );
+}
+
+/**
+ * A-078 - the refund state lives in `paymentStatus`, never in `status`: CAPTURED until money goes
+ * back, PARTIALLY_REFUNDED, then REFUNDED once all of it has. A refund of a duplicate payment
+ * leaves the order's own payment as it was (A-016). Runs inside the transaction that moved the
+ * order's refund counters, which holds its row, so the status always agrees with them.
+ */
+async function syncPaymentStatusIn(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  write = true,
+): Promise<{ from: string; to: string } | null> {
+  const order = await tx.order.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { paidPaise: true, refundedPaise: true, paymentStatus: true },
+  });
+  if (order.paidPaise <= 0) return null;
+
+  const duplicates = await tx.refund.aggregate({
+    where: {
+      orderId,
+      reason: 'DUPLICATE_PAYMENT',
+      status: 'PROCESSED',
+      capacityConfirmed: true,
+    },
+    _sum: { amountPaise: true },
+  });
+  const duplicatePaise = duplicates._sum.amountPaise ?? 0;
+  const refunded = order.refundedPaise - duplicatePaise;
+  const paid = order.paidPaise - duplicatePaise;
+  const expected =
+    refunded <= 0 ? 'CAPTURED' : refunded >= paid ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
+
+  if (expected === order.paymentStatus) return null;
+  // Only an order whose money was taken: a payment still pending, failed or expired keeps its word.
+  if (!['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(order.paymentStatus)) return null;
+
+  if (write) {
+    await tx.order.update({
+      where: { id: orderId },
+      data: { paymentStatus: expected, version: { increment: 1 } },
+    });
+  }
+  return { from: order.paymentStatus, to: expected };
 }
 
 /**
@@ -304,12 +398,16 @@ export const refundService = {
    * still in flight had already been paid, so two of them can never claim the same unit or the
    * same money. `clientReference` makes a request idempotent: a caller that names one (a return
    * names its own) gets the refund already recorded under it instead of a second.
+   *
+   * A-078 — units not yet in a parcel are taken off the shipping with the refund (`withdrawnQty`),
+   * so the order keeps its status and still ships the rest. `returnedGoods` (a return's refund)
+   * withdraws none: those units were shipped and came back.
    */
   async request(
     orderNumber: string,
     input: RefundRequestInput,
     actor: Actor,
-    options: { clientReference?: string } = {},
+    options: { clientReference?: string; returnedGoods?: boolean } = {},
   ) {
     const found = await orderRepository.findByNumber(orderNumber);
     if (!found) throw AppError.notFound('Order not found');
@@ -341,6 +439,12 @@ export const refundService = {
           await refundRepository.openClaims(order.id, tx),
         );
         const computation = computeRefund(context, input);
+        const withdrawn = await withdrawalFor(
+          tx,
+          order,
+          computation.lines,
+          options.returnedGoods ?? false,
+        );
 
         // Counted under the lock, so two requests can no longer draw the same number.
         const sequence = (await tx.refund.count({ where: { orderId: order.id } })) + 1;
@@ -352,7 +456,7 @@ export const refundService = {
             paymentId: captured.id,
             refundNumber,
             // Frozen here. Execution reads this and never recomputes.
-            ...frozenParts(computation),
+            ...frozenParts(computation, withdrawn),
             status: 'REQUESTED',
             reason: input.reason,
             reasonNote: input.note ?? null,
@@ -521,13 +625,15 @@ export const refundService = {
 
         const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
         const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
+        // Nothing of a cancelled order ships; its units are recorded as never shipped all the same.
+        const withdrawn = await withdrawalFor(tx, order, computation.lines, false);
 
         return tx.refund.create({
           data: {
             orderId,
             paymentId: input.paymentId,
             refundNumber,
-            ...frozenParts(computation),
+            ...frozenParts(computation, withdrawn),
             status: 'REQUESTED',
             reason: input.reason,
             reasonNote: input.note,
@@ -1048,6 +1154,10 @@ export const refundService = {
           });
           if (line.count !== 1) throw new UnbookRejection();
         }
+
+        // A-078 - the payment's state follows what is left booked, in the same transaction; the
+        // order's status is left as it is.
+        await syncPaymentStatusIn(tx, refund.orderId);
         return true;
       })
       .catch((error: unknown) => {
@@ -1062,20 +1172,73 @@ export const refundService = {
       );
       return false;
     }
-
-    const order = await orderRepository.findById(refund.orderId);
-    if (!order || order.paidPaise <= 0) return true;
-
-    // The payment's state follows what is left booked; the order's status is left as it is.
-    await orderRepository.update(order.id, {
-      paymentStatus:
-        order.refundedPaise <= 0
-          ? 'CAPTURED'
-          : order.refundedPaise >= order.paidPaise
-            ? 'REFUNDED'
-            : 'PARTIALLY_REFUNDED',
-    });
     return true;
+  },
+
+  /**
+   * A-078 - puts an order's `paymentStatus` in line with what its booked refunds gave back, under
+   * its row lock; never its `status`. What the refund-status correction script runs for orders
+   * booked before refunds stopped moving the status. Null when it already agreed.
+   */
+  async syncPaymentStatus(orderId: string): Promise<{ from: string; to: string } | null> {
+    return prisma.$transaction(async (tx) => {
+      await orderRepository.lockForUpdate(orderId, tx);
+      return syncPaymentStatusIn(tx, orderId);
+    });
+  },
+
+  /**
+   * A-078 - before Phase 3 a refund wrote the payment's state only when it could also move the
+   * order's status, so an order refunded while out for delivery, or after a return was asked for,
+   * still says CAPTURED. Lists every order whose `paymentStatus` disagrees with its booked refunds
+   * and, with `apply`, corrects each through `syncPaymentStatus` - never its `status`. Keyset pages
+   * of `batch` orders; one order that fails is reported and the rest still run.
+   */
+  async correctPaymentStatuses(options: { apply: boolean; batch?: number }): Promise<{
+    applied: boolean;
+    checked: number;
+    corrections: { orderNumber: string; from: string; to: string }[];
+    failures: { orderNumber: string; error: string }[];
+  }> {
+    const batch = options.batch ?? 200;
+    const corrections: { orderNumber: string; from: string; to: string }[] = [];
+    const failures: { orderNumber: string; error: string }[] = [];
+    let checked = 0;
+    let cursor: string | undefined;
+
+    for (;;) {
+      const orders = await prisma.order.findMany({
+        where: {
+          OR: [
+            { refundedPaise: { gt: 0 } },
+            { paymentStatus: { in: ['PARTIALLY_REFUNDED', 'REFUNDED'] } },
+          ],
+        },
+        select: { id: true, orderNumber: true },
+        orderBy: { id: 'asc' },
+        take: batch,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      });
+      if (orders.length === 0) break;
+
+      for (const order of orders) {
+        checked += 1;
+        try {
+          const change = options.apply
+            ? await this.syncPaymentStatus(order.id)
+            : await syncPaymentStatusIn(prisma, order.id, false);
+          if (change) corrections.push({ orderNumber: order.orderNumber, ...change });
+        } catch (error) {
+          failures.push({
+            orderNumber: order.orderNumber,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      cursor = orders[orders.length - 1]!.id;
+    }
+
+    return { applied: options.apply, checked, corrections, failures };
   },
 
   /**
@@ -1152,7 +1315,9 @@ export const refundService = {
    * A-017 — run inside the capacity reservation, under the order lock, before the provider call:
    * the refund's lines must still fit what is left once every OTHER refund in flight is counted. A
    * FAILED refund gave its claim back, so retrying one has to win it again here. A-036 - so must
-   * its tax per head, and the shipping and rounding, which go back once.
+   * its tax per head, and the shipping and rounding, which go back once. A-078 - and the units it
+   * takes off the shipping must still be off it: a parcel that took them while it was FAILED
+   * means the customer has those goods.
    */
   async assertLinesStillFit(
     refund: {
@@ -1168,6 +1333,7 @@ export const refundService = {
         cgstPaise: number;
         sgstPaise: number;
         igstPaise: number;
+        withdrawnQty: number;
       }[];
     },
     tx: Prisma.TransactionClient,
@@ -1204,6 +1370,21 @@ export const refundService = {
         'Another refund has already returned this order’s delivery charge or its rounding',
         { refundNumber: refund.refundNumber, shipping: shippingTaken, rounding: roundingTaken },
       );
+    }
+
+    if (refund.items.some((item) => item.withdrawnQty > 0)) {
+      const free = await unparcelledUnits(tx, order, refund.id);
+      const shipped = refund.items
+        .filter((item) => item.withdrawnQty > (free.get(item.orderItemId) ?? 0))
+        .map((item) => item.orderItemId);
+      if (shipped.length > 0) {
+        throw new AppError(
+          409,
+          'REFUND_LINE_EXCEEDED',
+          'Some of these units were put in a parcel after this refund was asked for. Reject it and refund what the customer has not received.',
+          { refundNumber: refund.refundNumber, orderItemIds: shipped },
+        );
+      }
     }
   },
 
@@ -1796,6 +1977,31 @@ export const refundService = {
             );
           }
         }
+
+        // A-078 - the refund state is the payment's; the order's status stays with its parcels.
+        // The timeline still says what went back, under the status the order keeps.
+        await syncPaymentStatusIn(tx, order.id);
+        const { status } = await tx.order.findUniqueOrThrow({
+          where: { id: order.id },
+          select: { status: true },
+        });
+        await orderRepository.recordHistory(
+          {
+            orderId: order.id,
+            fromStatus: status,
+            toStatus: status,
+            note: `${refund.refundNumber} — ${refund.amountPaise} paise refunded`,
+            actorType: 'SYSTEM',
+            actorId: null,
+            actorName: null,
+            isCustomerVisible: true,
+            metaJson: JSON.stringify({
+              refundNumber: refund.refundNumber,
+              amountPaise: refund.amountPaise,
+            }),
+          },
+          tx,
+        );
         return true;
       })
       .catch(async (error: unknown) => {
@@ -1805,31 +2011,17 @@ export const refundService = {
         throw error;
       });
 
-    if (!booked) return;
-
-    const fresh = await orderRepository.findById(order.id);
-    if (!fresh) return;
-
-    // A duplicate payment going back changes nothing about the order the first one paid for.
-    if (refund.reason === 'DUPLICATE_PAYMENT') return;
-
-    const fullyRefunded = fresh.refundedPaise >= fresh.paidPaise;
-    const target = fullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
-
-    if (!orderStateMachine.canTransition(fresh.status as never, target as never)) {
-      // A closed order keeps its status, but its payment no longer reads as captured (A-016).
-      if (fullyRefunded && fresh.paymentStatus !== 'REFUNDED') {
-        await orderRepository.update(order.id, { paymentStatus: 'REFUNDED' });
-      }
-      return;
+    if (booked) {
+      logger.info(
+        { refundNumber: refund.refundNumber, orderId: order.id, amountPaise: refund.amountPaise },
+        'refund booked on its order',
+      );
     }
 
-    await orderStateMachine.transition(fresh, target as never, {
-      note: `${refund.refundNumber} — ${refund.amountPaise} paise refunded`,
-      actorType: 'SYSTEM',
-      isCustomerVisible: true,
-      data: { paymentStatus: fullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED' },
-    });
+    // A-078 - the order's status follows its parcels: the units this refund took off the shipping
+    // may have been all that was still owed. Derived and idempotent, so a caller that finds the
+    // refund already booked (a retry, a replayed event) re-derives it too.
+    await shipmentService.syncOrderStatus(order.id, { actorType: 'SYSTEM' });
   },
 
   /**

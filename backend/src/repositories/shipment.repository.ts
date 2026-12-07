@@ -132,10 +132,30 @@ export const shipmentRepository = {
    * This is the entire defence against over-shipping: cancelled shipments are excluded, so their
    * quantities return to the pool, and everything else counts against the ordered quantity.
    */
-  async shippedQtyByOrderItem(orderId: string): Promise<Map<string, number>> {
-    const rows = await prisma.shipmentItem.groupBy({
+  async shippedQtyByOrderItem(
+    orderId: string,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<Map<string, number>> {
+    const rows = await tx.shipmentItem.groupBy({
       by: ['orderItemId'],
       where: { shipment: { orderId, status: { not: 'CANCELLED' } } },
+      _sum: { qty: true },
+    });
+
+    return new Map(rows.map((row) => [row.orderItemId, row._sum.qty ?? 0]));
+  },
+
+  /**
+   * A-078 - the units of each line a live FORWARD parcel carries: what a refund can no longer take
+   * off the shipping. Return parcels are goods coming back, never units on their way out.
+   */
+  async forwardParcelledByOrderItem(
+    orderId: string,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<Map<string, number>> {
+    const rows = await tx.shipmentItem.groupBy({
+      by: ['orderItemId'],
+      where: { shipment: { orderId, direction: 'FORWARD', status: { not: 'CANCELLED' } } },
       _sum: { qty: true },
     });
 

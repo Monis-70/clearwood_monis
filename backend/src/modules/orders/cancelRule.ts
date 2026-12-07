@@ -66,6 +66,8 @@ export function cancelDecision(
   order: {
     status: string;
     fulfillmentStatus: string;
+    /** A-078 - refunds now live here rather than in `status`. */
+    paymentStatus?: string;
     placedAt?: Date | null;
     createdAt?: Date;
   },
@@ -77,6 +79,13 @@ export function cancelDecision(
 
   if (DISPATCHED_FULFILMENT.includes(order.fulfillmentStatus as FulfillmentStatus)) {
     return { cancellable: false, reason: 'DISPATCHED' };
+  }
+
+  // A-078 - money already went back on this order: it is settled refund by refund, as it was when
+  // a refund moved the status to PARTIALLY_REFUNDED. A cancel would put every sold unit back on
+  // sale, including units a refund already restocked.
+  if (order.paymentStatus === 'PARTIALLY_REFUNDED' || order.paymentStatus === 'REFUNDED') {
+    return { cancellable: false, reason: 'REFUNDED' };
   }
 
   if (window && WINDOWED.includes(order.status as OrderStatus)) {

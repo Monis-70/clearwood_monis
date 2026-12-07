@@ -5,6 +5,7 @@ import type { SplitRuleListQuery, WebhookListQuery } from '@shared/schemas/order
 
 import { prisma } from '../config/prisma';
 import {
+  LIVE_REFUND_STATUSES,
   PAYMENT_PREDECESSORS,
   REFUND_PREDECESSORS,
   REVERSAL_PREDECESSORS,
@@ -566,6 +567,30 @@ export const refundRepository = {
   },
 
   /**
+   * A-078 - the units of each line that live refunds (requested through processed) took off the
+   * shipping before a parcel carried them. A failed or rejected refund withdraws nothing.
+   */
+  async withdrawnByOrderItem(
+    orderId: string,
+    tx: Prisma.TransactionClient = prisma,
+    exceptRefundId?: string,
+  ): Promise<Map<string, number>> {
+    const rows = await tx.refundItem.groupBy({
+      by: ['orderItemId'],
+      where: {
+        refund: {
+          orderId,
+          status: { in: [...LIVE_REFUND_STATUSES] },
+          ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}),
+        },
+      },
+      _sum: { withdrawnQty: true },
+    });
+
+    return new Map(rows.map((row) => [row.orderItemId, row._sum.withdrawnQty ?? 0]));
+  },
+
+  /**
    * A-017 — refunds that still claim money and order lines: requested, approved, executing or
    * unverified, and not yet applied to the order. An applied refund is already counted in
    * `OrderItem.refundedQty`; a failed, rejected or cancelled one claims nothing. A-036/A-075 -
@@ -576,9 +601,7 @@ export const refundRepository = {
       where: {
         orderId,
         ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}),
-        status: {
-          in: ['REQUESTED', 'APPROVED', 'PROCESSING', 'PENDING_VERIFICATION', 'PROCESSED'],
-        },
+        status: { in: [...LIVE_REFUND_STATUSES] },
         capacityConfirmed: false,
       },
       select: {

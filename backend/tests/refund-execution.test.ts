@@ -212,10 +212,11 @@ describe('refund execution', () => {
 
     const after = await orderRepository.findById(order.orderId);
     expect(after!.refundedPaise).toBe(frozen);
-    expect(after!.status).toBe('PARTIALLY_REFUNDED');
+    // A-078 - the refund state is the payment's; the order keeps the status its parcels give it.
+    expect(after).toMatchObject({ status: 'CONFIRMED', paymentStatus: 'PARTIALLY_REFUNDED' });
   });
 
-  it('a full refund closes the order out', async () => {
+  it('a full refund closes the payment out, and the order keeps its status (A-078)', async () => {
     const order = await placeAndPay();
 
     const refund = await refundService.request(
@@ -235,8 +236,7 @@ describe('refund execution', () => {
 
     const after = await orderRepository.findById(order.orderId);
     expect(after!.refundedPaise).toBe(after!.paidPaise);
-    expect(after!.status).toBe('REFUNDED');
-    expect(after!.paymentStatus).toBe('REFUNDED');
+    expect(after).toMatchObject({ status: 'CONFIRMED', paymentStatus: 'REFUNDED' });
   });
 
   it('executing twice refunds once', async () => {

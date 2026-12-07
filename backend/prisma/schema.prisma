@@ -2196,16 +2196,20 @@ model Refund {
 }
 
 model RefundItem {
-  id          String @id @default(cuid()) @db.VarChar(64)
-  refundId    String @db.VarChar(64)
-  orderItemId String @db.VarChar(64)
-  qty         Int
-  amountPaise Int
-  taxPaise    Int    @default(0)
+  id           String @id @default(cuid()) @db.VarChar(64)
+  refundId     String @db.VarChar(64)
+  orderItemId  String @db.VarChar(64)
+  qty          Int
+  amountPaise  Int
+  taxPaise     Int    @default(0)
   /// A-036 - `taxPaise` per head, frozen at request time: what the credit note prints.
-  cgstPaise   Int    @default(0)
-  sgstPaise   Int    @default(0)
-  igstPaise   Int    @default(0)
+  cgstPaise    Int    @default(0)
+  sgstPaise    Int    @default(0)
+  igstPaise    Int    @default(0)
+  /// A-078 - how many of these units had not been put in a parcel when the refund was asked for:
+  /// they are taken off the line's shipping while the refund is live (requested through
+  /// processed). A return's refund withdraws none - its units came back.
+  withdrawnQty Int    @default(0)
 
   refund    Refund    @relation(fields: [refundId], references: [id], onDelete: Cascade)
   orderItem OrderItem @relation(fields: [orderItemId], references: [id])

@@ -478,7 +478,7 @@ describe('refunds nobody could confirm are resolved against the provider', () =>
     expect(await orderRow(paid.orderId)).toMatchObject({
       refundedPaise: refund.amountPaise,
       refundReservedPaise: 0,
-      status: 'PARTIALLY_REFUNDED',
+      status: 'CONFIRMED',
       paymentStatus: 'PARTIALLY_REFUNDED',
     });
     expect(await prisma.orderItem.findUniqueOrThrow({ where: { id: paid.itemId } })).toMatchObject({

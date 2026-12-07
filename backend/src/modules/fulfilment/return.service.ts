@@ -523,8 +523,9 @@ export const returnService = {
             reversalPolicy: 'PROPORTIONAL',
           },
           actor,
-          // One refund per return, whoever gets here: a resumed completion finds this one.
-          { clientReference: `${returnNumber}/REFUND` },
+          // One refund per return, whoever gets here: a resumed completion finds this one. Its
+          // units came back from the customer, so none is taken off the shipping (A-078).
+          { clientReference: `${returnNumber}/REFUND`, returnedGoods: true },
         );
 
         refundId = refund.id;

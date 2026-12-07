@@ -186,6 +186,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/orders/{orderNumber}/shipments`,
   tags: ['Admin fulfilment'],
   summary: 'Admin: an order\u2019s shipments and what is still unshipped',
+  description:
+    'Each `remaining[]` entry says, per line, what was ordered, `cancelled`, `withdrawn` (A-078: ' +
+    'units a live refund took off the shipping before a parcel carried them), `shipped` and ' +
+    '`remaining` (what may still go in a parcel).',
   security: [{ adminBearer: [] }],
   request: orderNumberParam,
   responses: {
@@ -201,7 +205,11 @@ registry.registerPath({
   summary: 'Admin: draft a shipment for an order',
   description:
     'Omitting `items` ships everything still unfulfilled. Over-shipping is REFUSED, not clamped: ' +
-    'the remaining quantity is re-derived from the existing shipments on every call. On a COD ' +
+    'the remaining quantity is re-derived from the existing shipments on every call, and again ' +
+    'under the order lock, so of two drafts at once only one takes a unit (422 ' +
+    'SHIPMENT_OVER_QUANTITY). Units a live refund took off the shipping are not remaining (A-078). ' +
+    'An order may ship from CONFIRMED through DELIVERED (a unit owed again after its refund ' +
+    'failed) and from PARTIALLY_REFUNDED (an order a refund stopped before Phase 3). On a COD ' +
     'order, `codAmountPaise` is decided under the order lock: the parcels still going to the ' +
     'customer collect exactly what is due, on one parcel (A-007).',
   security: [{ adminBearer: [] }],
@@ -499,7 +507,9 @@ registry.registerPath({
     'tax charged on the line\u2019s share of the delivery goes back with the delivery charge, and ' +
     'the delivery and the rounding go back once each, claimed like the units. `lines` may be ' +
     'empty only once every unit has gone back, to return the delivery charge (with its tax) and ' +
-    'the rounding left.',
+    'the rounding left. A-078: a refund no longer changes the order\u2019s `status` - its ' +
+    '`paymentStatus` becomes PARTIALLY_REFUNDED or REFUNDED when it is booked - and units not ' +
+    'yet in a parcel are taken off the shipping with it (each item\u2019s `withdrawnQty`).',
   security: [{ adminBearer: [] }],
   request: {
     ...orderNumberParam,
@@ -537,7 +547,8 @@ registry.registerPath({
     'and can only be resolved by reconciliation \u2014 never retried from here. The refund\u2019s lines ' +
     'are checked again inside that reservation: a retried FAILED refund whose units another refund ' +
     'has taken since answers 409 REFUND_LINE_EXCEEDED and calls nobody (A-017); so does one whose ' +
-    'tax, delivery charge or rounding another refund has taken since (A-036).',
+    'tax, delivery charge or rounding another refund has taken since (A-036), and one whose units ' +
+    'a parcel took while it was FAILED (A-078: the customer has those goods).',
   security: [{ adminBearer: [] }],
   request: {
     params: idParamSchema,
