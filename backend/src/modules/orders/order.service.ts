@@ -404,10 +404,15 @@ export const orderService = {
       data: { cancelledAt: new Date(), cancelReason: input.reason },
       expect: {
         fulfillmentStatus: { notIn: DISPATCHED_FULFILMENT },
-        ...(order.status === 'PENDING_PAYMENT' ? { paymentStatus: 'PENDING' } : {}),
+        // A refund booked since the rule was asked has settled this order refund by refund.
+        paymentStatus:
+          order.status === 'PENDING_PAYMENT'
+            ? 'PENDING'
+            : { notIn: ['PARTIALLY_REFUNDED', 'REFUNDED'] },
       },
       // A-039 — a confirmed order's holds became a sale; its units go back on sale with the
-      // status, in the same transaction, so of two cancels racing only the winner returns them.
+      // status, in the same transaction, so of two cancels racing only the winner returns them -
+      // and no refund of it still to restock puts them back again (the Phase 3 sweep).
       within: async (tx) => {
         returned = await inventoryService.returnSold(
           tx,
@@ -415,6 +420,7 @@ export const orderService = {
           { refType: 'ORDER', refId: order.id, note: `order ${order.orderNumber} cancelled` },
           actor,
         );
+        await refundRepository.markRestockedByCancel(order.id, tx);
       },
     });
     inventoryService.announceStock(returned);

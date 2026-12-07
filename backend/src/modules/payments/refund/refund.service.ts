@@ -2074,6 +2074,9 @@ export const refundService = {
     const order = await orderRepository.findById(refund.orderId);
     if (!order) return;
 
+    // Claimed first (M3): a cancel that already put these units back, or another caller, took it.
+    if (!(await refundRepository.claimRestock(refundId))) return;
+
     const variantByItem = new Map(order.items.map((item) => [item.id, item.variantId]));
 
     for (const item of refund.items) {
@@ -2101,7 +2104,5 @@ export const refundService = {
         );
       }
     }
-
-    await refundRepository.update(refundId, { restockedAt: new Date() });
   },
 };

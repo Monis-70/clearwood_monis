@@ -1904,6 +1904,44 @@ describe('cancellation', () => {
     }
   });
 
+  it('puts a unit back once when a refund that restocks it is still on its way at the cancel', async () => {
+    // The Phase 3 sweep: the cancel returned every sold unit, and the refund restocked its own again.
+    const slug = 'konark-storage-bench';
+    const variantId = await variantOf(slug);
+    await setStockForProduct(slug, 4);
+
+    try {
+      const order = await placeOrder({ slug, qty: 2, contact: newGuest() });
+      expect((await payFor(order)).status).toBe(200);
+      expect(await stockOf(variantId)).toBe(2);
+
+      const item = await prisma.orderItem.findFirstOrThrow({ where: { orderId: order.orderId } });
+      const refund = await refundService.request(
+        order.orderNumber,
+        {
+          lines: [{ orderItemId: item.id, qty: 1 }],
+          reason: 'CUSTOMER_REQUEST',
+          restock: true,
+          reversalPolicy: 'PROPORTIONAL',
+        },
+        { actorType: 'ADMIN' },
+      );
+      await refundService.approve(refund.id, { actorType: 'ADMIN' });
+
+      await orderService.cancelForCustomer(null, order.orderNumber, { reason: 'CUSTOMER_REQUEST' });
+      expect(await stockOf(variantId)).toBe(4);
+
+      await refundService.execute(refund.id);
+      expect(await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } })).toMatchObject({
+        status: 'PROCESSED',
+        restockRequested: true,
+      });
+      expect(await stockOf(variantId)).toBe(4);
+    } finally {
+      await setStockForProduct(slug, 500);
+    }
+  });
+
   it('reports cancellable exactly when both cancel endpoints accept, with the same reason (BC-9)', async () => {
     const session = await customer('order.cancel.bc9@example.com');
     const order = await placeOrder({ slug: 'arjun-wingback-lounge-chair', contact: newGuest() });

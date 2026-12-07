@@ -859,6 +859,29 @@ export const refundRepository = {
     return prisma.refund.findMany({ where: { orderId }, orderBy: { createdAt: 'asc' } });
   },
 
+  /**
+   * The Phase 3 sweep - a cancel puts every sold unit back on sale itself (A-039), so the order's
+   * refunds still due to restock are marked restocked in the cancel's transaction: their units are
+   * already back, and none may put them back a second time. Their `restockRequested` stays as
+   * staff asked.
+   */
+  async markRestockedByCancel(orderId: string, tx: Prisma.TransactionClient): Promise<number> {
+    const { count } = await tx.refund.updateMany({
+      where: { orderId, restockRequested: true, restockedAt: null },
+      data: { restockedAt: new Date(), version: { increment: 1 } },
+    });
+    return count;
+  },
+
+  /** Claims a refund's restock: true for the one caller that may put its units back. */
+  async claimRestock(id: string): Promise<boolean> {
+    const { count } = await prisma.refund.updateMany({
+      where: { id, restockRequested: true, restockedAt: null },
+      data: { restockedAt: new Date(), version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
   countForOrder(orderId: string) {
     return prisma.refund.count({ where: { orderId } });
   },

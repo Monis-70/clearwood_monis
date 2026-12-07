@@ -1384,7 +1384,11 @@ DELIVERED (a unit owed again) and from PARTIALLY_REFUNDED: orders from before th
 their status, the state machine gives that status its fulfilment edges, and `npm run
 orders:refund-status` (dry run, then `-- --apply`) corrects only their `paymentStatus`. An order
 with money refunded stays uncancellable (reason REFUNDED): a cancel would put back on sale units a
-refund already restocked.
+refund already restocked - and the cancel's compare-and-set says so too, so a refund booked after
+the rule was asked turns the cancel into 409 ORDER_CHANGED. A refund still on its way at a cancel
+restocks nothing: the cancel returned every sold unit, and marks the order's refunds still due to
+restock as restocked in its own transaction (`restockRequested` stays as staff asked), while
+`refundService.restock` claims `restockedAt` before it moves stock (the Phase 3 sweep).
 
 **A checkout whose order can no longer be paid starts over (AUDIT A-080).** One order per
 checkout session still holds (A-003): a replayed placement answers the same order. It now also
@@ -2317,6 +2321,8 @@ mean the business rule refused:
 | `refundRepository.advance` (approve, the provider-failure paths; the sweep) | the refund's status is one REFUND_PREDECESSORS allows                                    | approve: 409 REFUND_NOT_APPROVABLE unless already APPROVED; otherwise a no-op       | yes - another writer moved it first                                    |
 | `refundRepository.releaseExecution` (the sweep)                             | still PROCESSING under this claim's mark, no provider refund                             | false (logged): reconciliation took the claim over                                  | yes                                                                    |
 | `transferReversalRepository.adoptProviderReversal` (the sweep)              | the planned row is CANCELLED or FAILED with no reversal of ours                          | false: a live planned row stays for the reversal job (logged)                       | yes                                                                    |
+| `refundRepository.claimRestock` (the sweep)                                 | `restockRequested AND restockedAt IS NULL`                                               | restocks nothing: a cancel already put the units back, or another caller did        | yes                                                                    |
+| `refundRepository.markRestockedByCancel` (the sweep)                        | the order's refunds still due to restock, in the cancel's transaction                    | nothing to mark                                                                     | yes                                                                    |
 
 `tests/predicated-writes.test.ts` enforces the shape mechanically: no `updateMany` may pin a
 mutable column to a value the caller read earlier, outside the two sequence allocators which retry
