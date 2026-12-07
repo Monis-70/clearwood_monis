@@ -490,6 +490,11 @@ one phone are counted one after another). The seed adds five create-only payment
 - Online safety: MySQL 8 adds the columns in place (`ALGORITHM=INSTANT`), builds both indexes online
   (`LOCK=NONE`) and creates an empty table. Existing orders read `deviceId` NULL: they are counted
   per phone, email and connection, not per device. No backfill.
+- Collation: `Order.deviceId` (a guest session id, like `Cart.sessionId`) and `CodGuard.keyHash` (a
+  digest) are created `utf8mb4_bin`, so they compare bytes; both are in
+  `src/db/caseSensitiveColumns.ts`, which `tests/collation.test.ts` and `npm run preflight` check
+  against the live database. Prisma cannot express a column collation, so `schema.prisma` is silent
+  about it.
 - After deploying: run the seed (it creates the five settings, create-only), then check them in
   `GET /api/v1/admin/payments/settings`. Leave `codGuestVerification` OFF until a real OTP driver
   delivers codes: the API refuses OTP while `OTP_DRIVER=log` in production.

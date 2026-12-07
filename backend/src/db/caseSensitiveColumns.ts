@@ -42,6 +42,7 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
   { table: 'Order', column: 'pricingContextHash', why: 'pricing context digest' },
   { table: 'CheckoutSession', column: 'quoteHash', why: 'quote digest' },
   { table: 'SplitAllocation', column: 'computedAtHash', why: 'split determinism digest' },
+  { table: 'CodGuard', column: 'keyHash', why: 'digest of a key a COD cap counts, unique' },
 
   // --- credentials and signatures ---
   { table: 'AdminUser', column: 'passwordHash', why: 'argon2 hash' },
@@ -81,6 +82,11 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
   { table: 'Wishlist', column: 'sessionId', why: 'guest session identity' },
   { table: 'RecentlyViewed', column: 'sessionId', why: 'guest session identity' },
   { table: 'SearchQueryLog', column: 'sessionId', why: 'guest session identity' },
+  {
+    table: 'Order',
+    column: 'deviceId',
+    why: 'guest session identity the COD device cap counts by',
+  },
   { table: 'Wishlist', column: 'shareToken', why: 'public share token, unique' },
   {
     table: 'OrderDocument',

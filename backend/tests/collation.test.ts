@@ -49,6 +49,8 @@ function opaqueCandidates(): string[] {
     'utr',
     'pickupTokenNumber',
     'sessionId',
+    // A guest's session id under another name (A-026): the same opaque value as `sessionId`.
+    'deviceId',
     'requestId',
   ]);
   const PROVIDER = /^provider[A-Z]/;
