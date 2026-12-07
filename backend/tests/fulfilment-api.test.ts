@@ -257,6 +257,29 @@ describe('shipping an order over HTTP', () => {
     expect(response.body.data.remaining[0].remaining).toBe(2);
   });
 
+  it('counts only parcels going out: a unit coming back leaves the unit never sent still owed', async () => {
+    // The Phase 3 sweep. Return parcels arrive with reverse pickups (Phase 4); the row stands in.
+    const order = await shippableOrder(2);
+    const shipmentNumber = await deliverFully(order, [{ orderItemId: order.itemId, qty: 1 }]);
+    const line = await prisma.orderItem.findUniqueOrThrow({ where: { id: order.itemId } });
+    await prisma.shipment.create({
+      data: {
+        shipmentNumber: `${shipmentNumber}-RET`,
+        orderId: order.orderId,
+        direction: 'REVERSE',
+        status: 'IN_TRANSIT',
+        items: {
+          create: [{ orderItemId: line.id, qty: 1, sku: line.sku, productName: line.productName }],
+        },
+      },
+    });
+
+    const response = await get(superAdmin, `/orders/${enc(order.orderNumber)}/shipments`);
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.remaining[0]).toMatchObject({ shipped: 1, remaining: 1 });
+  });
+
   it('refuses an illegal status jump', async () => {
     const order = await shippableOrder(1);
     const created = await post(superAdmin, `/orders/${enc(order.orderNumber)}/shipments`, {

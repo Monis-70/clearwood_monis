@@ -290,7 +290,7 @@ export const shipmentService = {
     order: Pick<OrderWithDetail, 'id' | 'items'>,
     tx: Prisma.TransactionClient = prisma,
   ) {
-    const shipped = await shipmentRepository.shippedQtyByOrderItem(order.id, tx);
+    const shipped = await shipmentRepository.forwardParcelledByOrderItem(order.id, tx);
     const withdrawn = await refundRepository.withdrawnByOrderItem(order.id, tx);
 
     return order.items.map((item) => {
