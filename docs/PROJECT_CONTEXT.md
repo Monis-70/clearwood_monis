@@ -1380,6 +1380,8 @@ is rejected, and is re-checked before a FAILED refund is retried (409 once a par
 units). A return's refund withdraws nothing. What remains to ship, the fulfilment status and the
 ledger's shipping checks all subtract withdrawn units, and count only parcels going out: a return
 parcel never counts as shipped (the Phase 3 sweep), or the unit never sent would be owed no more. A shipment re-checks its quantities under
+A refund that fails gives its withdrawn units back at once: every path to FAILED derives the
+order's fulfilment again, so an order fulfilled without them reads PARTIALLY_FULFILLED (the sweep). A shipment re-checks its quantities under
 the order lock, so two drafts can no longer both take a unit. Shipments may also start from
 DELIVERED (a unit owed again) and from PARTIALLY_REFUNDED: orders from before this change keep
 their status, the state machine gives that status its fulfilment edges, and `npm run

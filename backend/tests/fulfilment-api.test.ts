@@ -842,6 +842,27 @@ describe('a refund leaves the order to its parcels (A-078)', () => {
     });
   });
 
+  it('owes a unit again when its refund fails after the order was fulfilled without it', async () => {
+    // The Phase 3 sweep: the fulfilment kept saying FULFILLED until the next parcel changed.
+    const order = await twoLineOrder();
+    await deliverFully(order, [{ orderItemId: order.bench.id, qty: 1 }]);
+    const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
+    await refundService.execute(refund.id);
+    expect((await stateOf(order.orderId)).fulfillmentStatus).toBe('FULFILLED');
+
+    // Razorpay reports the processed refund failed after all (A-013).
+    await refundService.settleFailed(refund.id, 'Razorpay answered that this refund failed.');
+
+    expect(await stateOf(order.orderId)).toMatchObject({
+      paymentStatus: 'CAPTURED',
+      fulfillmentStatus: 'PARTIALLY_FULFILLED',
+    });
+    const listed = await get(superAdmin, `/orders/${enc(order.orderNumber)}/shipments`);
+    expect(listed.body.data.remaining).toContainEqual(
+      expect.objectContaining({ orderItemId: order.stool.id, withdrawn: 0, remaining: 1 }),
+    );
+  });
+
   it('puts each unit in one parcel when two parcels of everything are drafted at once', async () => {
     const order = await twoLineOrder();
 

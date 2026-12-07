@@ -288,6 +288,20 @@ async function syncPaymentStatusIn(
 }
 
 /**
+ * A-078 - a refund that failed is no longer live, so the units it took off the shipping are owed
+ * again: the order's fulfilment is derived anew, and an order fulfilled without them says it is
+ * not (the Phase 3 sweep). Derived state only - a failure here is logged and never hides the
+ * refund's own (M4: the order's next parcel change derives it again).
+ */
+async function releaseWithdrawal(orderId: string): Promise<void> {
+  await shipmentService
+    .syncOrderStatus(orderId, { actorType: 'SYSTEM' })
+    .catch((error: unknown) =>
+      logger.warn({ err: error, orderId }, 'fulfilment not derived again after a failed refund'),
+    );
+}
+
+/**
  * The refund the request describes, or the calculator's refusal as a 422 the caller can act on
  * (R4): a refusal is an answer, never a 500. Preview and request share it.
  */
@@ -777,6 +791,7 @@ export const refundService = {
         executionLockedAt: null,
         errorDescription: 'The original payment cannot be located.',
       });
+      await releaseWithdrawal(refund.orderId);
       throw new AppError(422, 'REFUND_NOT_POSSIBLE', 'The original payment cannot be located');
     }
 
@@ -976,6 +991,7 @@ export const refundService = {
               error instanceof Error ? error.message : 'the refund does not fit'
             }. Check this order's refunds before paying anything else.`.slice(0, 500),
         });
+        await releaseWithdrawal(refund.orderId);
         throw error;
       }
     }
@@ -1114,6 +1130,7 @@ export const refundService = {
     }
 
     await this.cancelPlannedReversals(refundId, 'The refund failed at Razorpay');
+    await releaseWithdrawal(before.orderId);
 
     logger.error(
       { refundNumber: before.refundNumber, wasBooked: before.capacityConfirmed },
@@ -1497,6 +1514,7 @@ export const refundService = {
       capacityReserved: false,
       errorDescription: message.slice(0, 500),
     });
+    await releaseWithdrawal(held.orderId);
 
     logger.error(
       { refundNumber, outcome, err: error },
