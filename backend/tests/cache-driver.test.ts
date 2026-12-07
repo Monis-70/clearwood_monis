@@ -3,6 +3,9 @@ import { EventEmitter } from 'node:events';
 import type { Redis } from 'ioredis';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
+import { env } from '../src/config/env';
+import { logger } from '../src/config/logger';
+import { createCache } from '../src/drivers/cache';
 import { decode, encode } from '../src/drivers/cache/cache.codec';
 import {
   MAX_TTL_SECONDS,
@@ -143,6 +146,21 @@ describe('MemoryCacheDriver', () => {
       }),
     ).rejects.toThrow('database down');
     expect(await cache.get('broken')).toBeNull();
+  });
+});
+
+describe('createCache', () => {
+  it('warns that a memory cache in production is one per PM2 worker, and says nothing otherwise', () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+    const production = createCache({ ...env, CACHE_DRIVER: 'memory', NODE_ENV: 'production' });
+    expect(production).toBeInstanceOf(MemoryCacheDriver);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('CACHE_DRIVER=memory in production'));
+
+    warn.mockClear();
+    createCache({ ...env, CACHE_DRIVER: 'memory', NODE_ENV: 'development' });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });
 

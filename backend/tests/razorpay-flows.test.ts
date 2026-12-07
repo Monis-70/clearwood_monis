@@ -1437,7 +1437,8 @@ describe('the ledger, reconciliation and the attention queue see every money fai
     expect(await failingChecks(healthy.orderId)).toEqual(
       expect.arrayContaining([`refund_lines_match_${sku}`, `refund_amounts_match_${sku}`]),
     );
-  });
+    // Four orders, two paid through the fake Razorpay: well past 30 s when the whole suite runs.
+  }, 90_000);
 
   it('finds money Razorpay captured for an order it had closed, and asks for it back once', async () => {
     const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
@@ -1617,7 +1618,7 @@ describe('the ledger, reconciliation and the attention queue see every money fai
       expect(entry.reason.length).toBeGreaterThan(0);
       if (entry.kind !== 'WEBHOOK_FAILED') expect(entry.orderId).toEqual(expect.any(String));
     }
-  });
+  }, 90_000);
 });
 
 describe('a confirmation is one transaction, and what follows it runs in the worker (A-029)', () => {
