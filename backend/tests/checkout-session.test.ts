@@ -10,9 +10,10 @@ import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
+import { orderService } from '../src/modules/orders/order.service';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
-import { checkoutSessionRepository } from '../src/repositories/order.repository';
+import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
 import { splitAllocationRepository } from '../src/repositories/payment.repository';
 import { AppError } from '../src/utils/AppError';
 
@@ -1049,8 +1050,9 @@ describe('placing an order', () => {
       error: { code: 'PAYMENT_PROVIDER_TIMEOUT' },
     });
 
-    // The order was created before the provider was called; the failure closed it. (Whether the
-    // session should keep pointing at it is AUDIT A-080, so the order is found by its cart.)
+    // The order was created before the provider was called; the failure closed it. The session
+    // lets go of a closed order when it is next used (A-080, below), so the order is found by its
+    // cart.
     const order = await prisma.order.findFirstOrThrow({ where: { cartId: session.cartId } });
     expect(order).toMatchObject({ status: 'PAYMENT_FAILED', paymentStatus: 'FAILED' });
 
@@ -1133,6 +1135,86 @@ describe('placing an order', () => {
     expect(await prisma.payment.count({ where: { providerOrderId: stray.providerOrderId } })).toBe(
       0,
     );
+  });
+});
+
+/* ------------------------- a checkout whose order can no longer be paid starts over (A-080) */
+
+describe('a checkout whose order can no longer be paid starts over (A-080)', () => {
+  /** A placement the payment provider cannot open: the order it created is PAYMENT_FAILED. */
+  async function failedPlacement(slug: string) {
+    const ready = await readySession(slug);
+    mock.setScenario('timeout');
+    expect((await place(ready.shopper, ready.session.id, 'RAZORPAY')).status).toBe(504);
+    mock.setScenario('success');
+
+    const failed = await prisma.order.findFirstOrThrow({
+      where: { cartId: ready.session.cartId },
+    });
+    expect(failed.status).toBe('PAYMENT_FAILED');
+    return { ...ready, failed };
+  }
+
+  it('opens the same cart again and places a new, payable order, which a replay repeats', async () => {
+    const { shopper, session, failed } = await failedPlacement('veda-armchair');
+
+    const opened = await shopper.post('/checkout/init', {
+      contact: newContact(),
+      shippingAddress: MUMBAI,
+      sameAsShipping: true,
+    });
+    expect(opened.status, JSON.stringify(opened.body)).toBe(201);
+    expect(opened.body.data).toMatchObject({ id: session.id, orderId: null, orderNumber: null });
+
+    const placed = await place(shopper, session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    expect(placed.body.data.orderId).not.toBe(failed.id);
+    expect(placed.body.data).toMatchObject({
+      provider: 'RAZORPAY',
+      providerOrderId: expect.any(String),
+      requiresPayment: true,
+      prefill: { name: MUMBAI.fullName, contact: MUMBAI.phone },
+    });
+
+    // The same order on its provider order, with the shopper's details, as the first answer said.
+    const replayed = await place(shopper, session.id, 'RAZORPAY');
+    expect(replayed.body.data).toEqual(placed.body.data);
+  });
+
+  it('amends and places again straight after the failure', async () => {
+    const { shopper, session, failed } = await failedPlacement('pathshala-study-chair');
+
+    const amended = await shopper.patch(`/checkout/${session.id}`, { customerNote: 'Second try' });
+    expect(amended.status, JSON.stringify(amended.body)).toBe(200);
+
+    const placed = await place(shopper, session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    expect(placed.body.data.orderId).not.toBe(failed.id);
+    expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(2);
+  });
+
+  it('never asks for payment on an order that closed, and places anew after it', async () => {
+    const { shopper, session } = await readySession('goli-pouffe');
+    const placed = await place(shopper, session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+
+    // Staff cancel the unpaid order while its checkout is still linked to it.
+    await orderService.cancelForCustomer(null, placed.body.data.orderNumber, {
+      reason: 'CUSTOMER_REQUEST',
+    });
+
+    // What a placement still waiting on it is told: there is nothing to pay.
+    const closed = await orderRepository.findById(placed.body.data.orderId);
+    expect(await checkoutService.toPlaceResult(closed!, null)).toMatchObject({
+      status: 'CANCELLED',
+      requiresPayment: false,
+    });
+
+    // The shopper's next placement is a new order.
+    const again = await place(shopper, session.id, 'RAZORPAY');
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    expect(again.body.data.orderId).not.toBe(placed.body.data.orderId);
+    expect(again.body.data.requiresPayment).toBe(true);
   });
 });
 

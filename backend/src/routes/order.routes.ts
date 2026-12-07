@@ -196,7 +196,9 @@ registry.registerPath({
     'snapshots the addresses, checks serviceability, then quotes the cart and remembers the hash ' +
     'of that quote. NO AMOUNT IS ACCEPTED — every paise is computed server-side. A guest (no ' +
     'customer session) must give `contact.email` or `contact.phone` (an Indian mobile): neither ' +
-    'is 422 CONTACT_REQUIRED with `details.field` (BC-31).',
+    'is 422 CONTACT_REQUIRED with `details.field` (BC-31). The cart\u2019s open session is reused; ' +
+    'if its order failed, expired or was cancelled, the session lets go of it (`orderId` and ' +
+    '`orderNumber` null) so the shopper can place again (A-080).',
   request: { body: { content: { 'application/json': { schema: checkoutInitSchema } } } },
   responses: {
     201: jsonContent(successBodySchema(checkoutSessionSchema), 'Checkout session'),
@@ -251,7 +253,11 @@ registry.registerPath({
     'snapshots, its stock reservations and its split allocations are written in one transaction. ' +
     'One order per session, whatever the race: the session is claimed (status PLACING) before ' +
     'anything is created, and a concurrent or repeated submit answers with the same order, its ' +
-    'real provider and providerOrderId. 409 CHECKOUT_PLACEMENT_IN_PROGRESS means another submit ' +
+    'real provider and providerOrderId, and the same `prefill`; `requiresPayment` is true only ' +
+    'while that order can still be paid on that provider order (A-080). A session whose order ' +
+    'failed, expired or was cancelled lets go of it, so the next place (or init, PATCH, or the ' +
+    'contact-code routes) works on a new order rather than answering with the closed one. ' +
+    '409 CHECKOUT_PLACEMENT_IN_PROGRESS means another submit ' +
     'is still placing it - read the session or the orders, do not place again. With an ' +
     'Idempotency-Key, a twin replays the first answer or gets 409 IDEMPOTENCY_IN_PROGRESS. The ' +
     'applied coupon is reserved under its row lock: 409 COUPON_EXHAUSTED when it is full, ' +

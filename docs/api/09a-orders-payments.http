@@ -140,6 +140,9 @@ Idempotency-Key: demo-place-0001
 ### created, so a double click, a retry or a second tab answers 201 with this order, its provider
 ### and providerOrderId. A submit that arrives while another is still placing waits for it; after
 ### 15 s it answers 409 CHECKOUT_PLACEMENT_IN_PROGRESS rather than placing a second order.
+### A-080: the replay carries the same `prefill`, and `requiresPayment` stays true only while the
+### order can still be paid on that providerOrderId. Had the order failed at the provider, expired
+### or been cancelled, the session would let go of it and this place would create a new order.
 POST {{api}}/checkout/{{sessionId}}/place
 Content-Type: application/json
 

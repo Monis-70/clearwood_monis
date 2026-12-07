@@ -265,7 +265,11 @@ export interface PlaceOrderResultDto {
   currency: 'INR';
   keyId: string | null;
   prefill: { name: string | null; email: string | null; contact: string | null };
-  /** COD confirms immediately; everything else waits for the provider. */
+  /**
+   * True while the order can still be paid on `providerOrderId`: online and waiting for its
+   * payment. False for cash on delivery, once paid or authorised, and (A-080) for an order that
+   * failed, expired or was cancelled - its checkout then places a new order.
+   */
   requiresPayment: boolean;
 }
 

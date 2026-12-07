@@ -750,6 +750,19 @@ export const checkoutSessionRepository = {
     });
   },
 
+  /**
+   * A-080 - unpins an ACTIVE session from an order that can no longer be paid (failed, expired or
+   * cancelled), so the shopper can place again from the same cart. Predicated on that order: a
+   * placement that has linked a new one since is left alone.
+   */
+  async releaseClosedOrder(id: string, orderId: string): Promise<boolean> {
+    const { count } = await prisma.checkoutSession.updateMany({
+      where: { id, orderId, status: 'ACTIVE' },
+      data: { orderId: null, orderNumber: null, step: 'REVIEW', version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
   /** Sessions past their expiry end, oldest first and a bounded batch at a time (M8). */
   async expireStale(now: Date, limit = 1_000) {
     const stale = await prisma.checkoutSession.findMany({

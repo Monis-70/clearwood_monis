@@ -95,6 +95,11 @@ export type ConfirmationOutcome = 'CONFIRMED' | 'REFUND_REQUESTED' | 'UNCHANGED'
 
 /** A placement claim older than this belonged to a request that died; another may take over. */
 const PLACEMENT_LEASE_MS = 120_000;
+/**
+ * A-080 - orders a checkout can no longer take payment for. A session pinned to one lets go of it,
+ * so the shopper places a new order rather than being answered with a dead one.
+ */
+const CLOSED_FOR_PAYMENT: readonly string[] = ['PAYMENT_FAILED', 'EXPIRED', 'CANCELLED'];
 /** How long a concurrent submit waits for the placement in flight before answering 409. */
 const PLACEMENT_WAIT_MS = 15_000;
 /**
@@ -278,7 +283,10 @@ export const checkoutService = {
     const breakdown = await this.quote(cart, owner.customerId, contact);
     const settings = await paymentSettingsService.read();
 
-    const existing = await checkoutSessionRepository.findActiveForCart(cart.id);
+    // A-080 - a session whose order failed, expired or was cancelled starts over.
+    const existing = await this.releaseClosedOrder(
+      await checkoutSessionRepository.findActiveForCart(cart.id),
+    );
     const payload = {
       cartId: cart.id,
       customerId: owner.customerId,
@@ -356,7 +364,7 @@ export const checkoutService = {
     owner: CheckoutOwner,
     meta: RequestMeta = {},
   ): Promise<CheckoutSessionDto> {
-    const session = await this.owned(sessionId, owner);
+    const session = await this.releaseClosedOrder(await this.owned(sessionId, owner));
     if (session.orderId) {
       throw new AppError(409, 'CHECKOUT_ALREADY_PLACED', 'This checkout already created an order');
     }
@@ -463,12 +471,12 @@ export const checkoutService = {
     meta: RequestMeta,
     attempt: number,
   ): Promise<PlaceOrderResultDto> {
-    const session = await this.owned(sessionId, owner);
+    const session = await this.releaseClosedOrder(await this.owned(sessionId, owner));
 
     if (session.orderId) {
       // Idempotent by nature: the same session must never create two orders.
       const existing = await orderRepository.findById(session.orderId);
-      if (existing) return this.toPlaceResult(existing, owner);
+      if (existing) return this.toPlaceResult(existing, session.contactEmail);
     }
 
     const claimed = await checkoutSessionRepository.claimForPlacement(
@@ -515,7 +523,7 @@ export const checkoutService = {
 
       if (session.orderId) {
         const order = await orderRepository.findById(session.orderId);
-        if (order) return this.toPlaceResult(order, owner);
+        if (order) return this.toPlaceResult(order, session.contactEmail);
       }
 
       if (attempt < 2) return this.placeAttempt(sessionId, input, owner, meta, attempt + 1);
@@ -1151,7 +1159,7 @@ export const checkoutService = {
     owner: CheckoutOwner,
     meta: RequestMeta = {},
   ): Promise<CheckoutContactCodeDto> {
-    const session = await this.owned(sessionId, owner);
+    const session = await this.releaseClosedOrder(await this.owned(sessionId, owner));
     if (session.orderId) {
       throw new AppError(409, 'CHECKOUT_ALREADY_PLACED', 'This checkout already created an order');
     }
@@ -1199,7 +1207,7 @@ export const checkoutService = {
     owner: CheckoutOwner,
     meta: RequestMeta = {},
   ): Promise<CheckoutSessionDto> {
-    const session = await this.owned(sessionId, owner);
+    const session = await this.releaseClosedOrder(await this.owned(sessionId, owner));
     if (session.orderId) {
       throw new AppError(409, 'CHECKOUT_ALREADY_PLACED', 'This checkout already created an order');
     }
@@ -1599,13 +1607,24 @@ export const checkoutService = {
       version: session.version,
     };
   },
-  async toPlaceResult(order: OrderWithDetail, _owner: CheckoutOwner): Promise<PlaceOrderResultDto> {
+  async toPlaceResult(
+    order: OrderWithDetail,
+    contactEmail: string | null,
+  ): Promise<PlaceOrderResultDto> {
     // The answer a second caller gets must describe the same order the first one got: the
-    // provider it was placed with and its provider order, not an assumption (A-003, A-080).
+    // provider it was placed with, its provider order and who pays it (A-003, A-080).
     const payments = await paymentRepository.forOrder(order.id);
     const payment = payments[payments.length - 1];
     const provider = (payment?.provider ?? 'RAZORPAY') as PaymentProvider;
     const online = provider !== 'COD';
+    const shipping = order.addresses.find((address) => address.type === 'SHIPPING');
+    // A-080 - payment is asked for only while the order can still take it on that provider order:
+    // not once it is paid or authorised, nor after it failed, expired or was cancelled.
+    const payable =
+      online &&
+      order.status === 'PENDING_PAYMENT' &&
+      order.paymentStatus === 'PENDING' &&
+      Boolean(payment?.providerOrderId);
 
     return {
       orderId: order.id,
@@ -1617,9 +1636,35 @@ export const checkoutService = {
       amountPaise: order.grandTotalPaise,
       currency: 'INR',
       keyId: online ? (env.RAZORPAY_KEY_ID ?? 'rzp_test_mock0000000000') : null,
-      prefill: { name: null, email: null, contact: null },
-      requiresPayment: online && order.paymentStatus !== 'CAPTURED',
+      prefill: {
+        name: shipping?.fullName ?? null,
+        email: contactEmail,
+        contact: shipping?.phone ?? null,
+      },
+      requiresPayment: payable,
     };
+  },
+
+  /**
+   * A-080 - a session pinned to an order that failed, expired or was cancelled lets go of it, so
+   * the shopper can place again from the same cart; an order still payable, or paid, stays linked
+   * and a place replays it.
+   */
+  async releaseClosedOrder<T extends { id: string; orderId: string | null } | null>(
+    session: T,
+  ): Promise<T> {
+    if (!session?.orderId) return session;
+
+    const order = await orderRepository.paymentStateIn(prisma, session.orderId);
+    if (!CLOSED_FOR_PAYMENT.includes(order.status)) return session;
+
+    if (await checkoutSessionRepository.releaseClosedOrder(session.id, session.orderId)) {
+      logger.info(
+        { sessionId: session.id, orderNumber: order.orderNumber, status: order.status },
+        'checkout session let go of an order that can no longer be paid',
+      );
+    }
+    return (await checkoutSessionRepository.findById(session.id)) as T;
   },
 
   async completeSessionFor(order: OrderWithDetail, _owner: CheckoutOwner): Promise<void> {

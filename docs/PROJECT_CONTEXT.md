@@ -1380,6 +1380,16 @@ orders:refund-status` (dry run, then `-- --apply`) corrects only their `paymentS
 with money refunded stays uncancellable (reason REFUNDED): a cancel would put back on sale units a
 refund already restocked.
 
+**A checkout whose order can no longer be paid starts over (AUDIT A-080).** One order per
+checkout session still holds (A-003): a replayed placement answers the same order. It now also
+answers its provider, latest `providerOrderId` and `prefill`, exactly as the first answer did
+(`checkoutService.toPlaceResult`). `requiresPayment` is true only while that order can still be
+paid on that provider order: PENDING_PAYMENT, and not paid or authorised. Once an order has failed
+at the provider, expired or been cancelled, its session lets go of it the next time it is used
+(`releaseClosedOrder`, predicated on that order). Init on the same cart, PATCH, the contact-code
+routes and place then work towards a new order, instead of answering with the dead one or refusing
+with CHECKOUT_ALREADY_PLACED.
+
 ### Redaction rules
 
 `redactProviderPayload()` in `drivers/payment/payment.driver.ts` is the single gate. Anything stored
