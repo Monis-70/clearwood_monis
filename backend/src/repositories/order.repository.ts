@@ -625,23 +625,6 @@ export const stockReservationRepository = {
     return prisma.stockReservation.findMany({ where: { orderId, status: 'RESERVED' } });
   },
 
-  /** Compare-and-set on status, so releasing twice is a no-op rather than a double release. */
-  async settle(
-    id: string,
-    to: 'CONSUMED' | 'RELEASED' | 'EXPIRED',
-    extra: Prisma.StockReservationUpdateManyMutationInput = {},
-  ): Promise<boolean> {
-    const { count } = await prisma.stockReservation.updateMany({
-      where: { id, status: 'RESERVED' },
-      data: {
-        status: to,
-        ...(to === 'CONSUMED' ? { consumedAt: new Date() } : { releasedAt: new Date() }),
-        ...extra,
-      },
-    });
-    return count === 1;
-  },
-
   /**
    * Holds kept by an order that holds nothing: a closed one, or a DRAFT whose placement died
    * (created before `staleDraftBefore`; A-027).

@@ -1039,20 +1039,14 @@ export const checkoutService = {
     const reservations = await stockReservationRepository.active(order.id);
 
     for (const reservation of reservations) {
-      const settled = await stockReservationRepository.settle(
-        reservation.id,
-        reason === 'EXPIRED' ? 'EXPIRED' : 'RELEASED',
-        { releaseReason: reason },
-      );
-      // A reservation that was already settled must not release the same units a second time.
-      if (!settled) continue;
-
+      // Settled and given back in one transaction (the Phase 3 sweep): a release that fails
+      // leaves the hold RESERVED on this closed order, and reconciliation gives it back.
       await inventoryService
-        .release(reservation.variantId, reservation.qty, { type: 'ORDER', id: order.id })
+        .releaseHold(reservation, reason === 'EXPIRED' ? 'EXPIRED' : 'RELEASED', reason)
         .catch((error: unknown) =>
           logger.error(
             { err: error, orderId: order.id, variantId: reservation.variantId },
-            'could not release a stock reservation',
+            'could not give a stock reservation back; reconciliation releases it',
           ),
         );
     }

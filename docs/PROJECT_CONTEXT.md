@@ -1227,7 +1227,12 @@ piece, two confirmed orders. A consume that fails now rolls back completely and 
 RESERVED on a confirmed order. That state is never silent: `ledgerIntegrity.verifyOrder` fails
 `committed_order_consumed_its_stock` (and `consumed_reservations_have_ledger_rows` for a CONSUMED
 hold without its ledger row), `GET /api/v1/admin/payments/attention` lists both under `stock`, and
-the reconciliation sweep retries the consume for every non-terminal confirmed order.
+the reconciliation sweep retries the consume for every non-terminal confirmed order. A hold goes
+back the same way (`releaseHold`, the Phase 3 sweep): settled and `reservedQty` lowered in one
+transaction, where `releaseHolds` used to settle it, then give the units back in a second
+transaction and log a failure - a RELEASED hold whose units stayed held, unsellable. A release that
+fails now leaves the hold RESERVED on its closed order, and reconciliation gives back every hold a
+closed order still keeps before it counts the orphans (`orphanReservations`: those still left).
 
 **A payment never revives a closed order (AUDIT A-016).** The order row arbitrates between a
 capture and every path that closes an unpaid order (cancel, abandon, `payment.failed`, the expiry

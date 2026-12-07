@@ -245,6 +245,20 @@ export const reconciliationService = {
     });
 
     await step('orphan reservations', async () => {
+      // The Phase 3 sweep - a hold a closed order still keeps (its release failed, or the process
+      // died between the close and the release) is given back here, not only counted.
+      const closed = ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED', 'REFUNDED'];
+      for (const hold of await stockReservationRepository.heldForOrdersIn(closed, limit)) {
+        await keepAlive();
+        await inventoryService
+          .releaseHold(hold, 'RELEASED', 'RECONCILED_ORPHAN')
+          .catch((error: unknown) =>
+            logger.error(
+              { err: error, reservationId: hold.id, variantId: hold.variantId },
+              'an orphan hold could not be given back; it is counted, and tried again next run',
+            ),
+          );
+      }
       report.orphanReservations = await stockReservationRepository.countOrphans(
         new Date(now.getTime() - STALE_DRAFT_MS),
       );

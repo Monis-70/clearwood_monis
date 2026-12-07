@@ -364,6 +364,50 @@ export const inventoryService = {
   },
 
   /**
+   * Gives a reservation's held units back (L5), the way `consume` sells them (A-010): the hold is
+   * settled and `reservedQty` comes down in ONE transaction under the variant's row lock. It used
+   * to settle the hold, then give the units back in a second transaction and swallow a failure -
+   * a RELEASED hold whose units stayed held, unsellable for good. A failure now leaves both as
+   * they were: the hold RESERVED on its closed order, which reconciliation releases (the Phase 3
+   * sweep). Null when the hold is no longer RESERVED, so releasing twice moves nothing.
+   */
+  async releaseHold(
+    reservation: { id: string; variantId: string; qty: number },
+    outcome: 'RELEASED' | 'EXPIRED',
+    releaseReason: string,
+  ): Promise<number | null> {
+    const { variantId } = reservation;
+
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
+
+      const { count } = await tx.stockReservation.updateMany({
+        where: { id: reservation.id, status: 'RESERVED' },
+        data: { status: outcome, releasedAt: new Date(), releaseReason },
+      });
+      if (count === 0) return null;
+
+      const current = await loadVariant(variantId, tx);
+      const releasable = Math.min(reservation.qty, current.reservedQty);
+      if (releasable > 0) {
+        await tx.productVariant.update({
+          where: { id: variantId },
+          data: { reservedQty: current.reservedQty - releasable },
+        });
+      }
+      return {
+        releasable,
+        productId: current.productId,
+        flipped: flips(current, current.reservedQty - releasable),
+      };
+    });
+
+    if (!result) return null;
+    announceFlip(result.flipped, result.productId, variantId);
+    return result.releasable;
+  },
+
+  /**
    * Turns an order's held units into a sale (AUDIT A-010).
    *
    * ONE transaction under the variant's row lock: the reservation is settled, `stockQty` and

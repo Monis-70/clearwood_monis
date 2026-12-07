@@ -528,6 +528,31 @@ describe('L5 — every hold has a release path', () => {
     expect(twice.reservedQty).toBe(once.reservedQty);
   });
 
+  it('gives back a hold a closed order still keeps, instead of only counting it', async () => {
+    // The Phase 3 sweep: a release that failed, or a process that died between the close and the
+    // release, left the units held for good; reconciliation only counted the orphan.
+    const slug = 'mahseer-counter-stool';
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    const variantId = product.variants[0]!.id;
+    const reservedQty = async () =>
+      (await prisma.productVariant.findUniqueOrThrow({ where: { id: variantId } })).reservedQty;
+    const before = await reservedQty();
+
+    const order = await placeOrder({ slug, contact: newGuest() });
+    expect(await reservedQty()).toBe(before + 1);
+    await prisma.order.update({ where: { id: order.orderId }, data: { status: 'CANCELLED' } });
+
+    await reconciliationService.run({ limit: 50 });
+
+    expect(
+      await prisma.stockReservation.findFirst({ where: { orderId: order.orderId } }),
+    ).toMatchObject({ status: 'RELEASED', releaseReason: 'RECONCILED_ORPHAN' });
+    expect(await reservedQty()).toBe(before);
+  });
+
   it('expires a stale PENDING_PAYMENT order Razorpay holds no payment for, and never touches a CONFIRMED one', async () => {
     const stale = await placeOrder({ slug: 'coorg-outdoor-lounger' });
     const safe = await placeOrder({ slug: 'sahyadri-6-seater-dining-set' });
@@ -1068,11 +1093,13 @@ describe('cash on delivery', () => {
     expect(row).toMatchObject({ status: 'CONFIRMED', followUpError: 'database blip' });
     expect(row!.followUpAt).not.toBeNull();
     expect(await item.stock()).toEqual({ ...before, reservedQty: before.reservedQty + 1 });
+    const sold = { ...before, stockQty: before.stockQty - 1 };
 
+    // Due now, rather than after the backoff: the worker's next run.
     await prisma.order.update({ where: { id: order.orderId }, data: { followUpAt: new Date() } });
     await processFollowUps();
 
-    expect(await item.stock()).toEqual({ ...before, stockQty: before.stockQty - 1 });
+    expect(await item.stock()).toEqual(sold);
     expect((await orderRepository.findById(order.orderId))!.followUpAt).toBeNull();
   });
 

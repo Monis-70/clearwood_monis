@@ -488,6 +488,10 @@ export interface ReconciliationReportDto {
   unreachable: number;
   capturedWithoutTransfers: string[];
   allocationMismatches: string[];
+  /**
+   * Holds closed orders still keep after this run gave back every one it could (the Phase 3
+   * sweep): more than zero needs a person.
+   */
   orphanReservations: number;
   /** A-040 - closed orders (inside the capture window) asked about at Razorpay by this run. */
   closedChecked: number;
