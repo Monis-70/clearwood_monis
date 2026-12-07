@@ -18,10 +18,14 @@ import type {
   SplitRuleListQuery,
   SplitRuleUpdateInput,
 } from '@shared/schemas/order';
-import type { PaymentAttentionDto, SplitAccountDto, SplitRuleDto } from '@shared/types/order';
+import type {
+  PaymentAttentionDto,
+  PaymentSettingsDto,
+  SplitAccountDto,
+  SplitRuleDto,
+} from '@shared/types/order';
 
-import { codEnabled, env, splitEnabled } from '../../config/env';
-import { prisma } from '../../config/prisma';
+import { env } from '../../config/env';
 import { orderRepository, stockReservationRepository } from '../../repositories/order.repository';
 import {
   paymentTransferRepository,
@@ -34,6 +38,7 @@ import {
 import { AppError } from '../../utils/AppError';
 import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
 
+import { paymentSettingsService } from './paymentSettings.service';
 import { splitService } from './split/split.service';
 
 /**
@@ -44,42 +49,9 @@ import { splitService } from './split/split.service';
  * recipient that actually exists, and a value that matches the mode.
  */
 
-export interface PaymentSettings {
-  splitEnabled: boolean;
-  codEnabled: boolean;
-  codMaxOrderPaise: number;
-  codFeePaise: number;
-  methodsEnabled: string[];
-  captureMode: 'AUTOMATIC' | 'MANUAL';
-  /**
-   * A-015 - how long after a payment is created it can still be captured; sent with every
-   * Razorpay order, and the time an unpaid order whose payment failed keeps its holds.
-   */
-  captureWindowMinutes: number;
-  holdMinutes: number;
-  cancellationWindowHours: number;
-  autoConfirmCod: boolean;
-}
-
-const SETTING_KEYS = {
-  splitEnabled: { key: 'payment.split.enabled', type: 'boolean' as const },
-  codEnabled: { key: 'payment.cod.enabled', type: 'boolean' as const },
-  codMaxOrderPaise: { key: 'payment.cod.max_order_paise', type: 'number' as const },
-  codFeePaise: { key: 'payment.cod.fee_paise', type: 'number' as const },
-  methodsEnabled: { key: 'payment.methods_enabled', type: 'json' as const },
-  captureMode: { key: 'payment.capture_mode', type: 'string' as const },
-  captureWindowMinutes: { key: 'payment.capture_window_minutes', type: 'number' as const },
-  holdMinutes: { key: 'payment.hold_minutes', type: 'number' as const },
-  cancellationWindowHours: { key: 'order.cancellation_window_hours', type: 'number' as const },
-  autoConfirmCod: { key: 'order.auto_confirm_cod', type: 'boolean' as const },
-};
-
-/**
- * Razorpay's own default (capture-settings): payments authorised within 3 days are captured, and
- * a late authorisation can arrive up to then. Lower it (Razorpay allows 12 minutes at least) to
- * free held stock sooner; Razorpay then refunds a later authorisation instead of capturing it.
- */
-export const DEFAULT_CAPTURE_WINDOW_MINUTES = 4320;
+/** A-037 - the settings live in paymentSettings.service, where checkout reads them too. */
+export type PaymentSettings = PaymentSettingsDto;
+export { DEFAULT_CAPTURE_WINDOW_MINUTES } from './paymentSettings.service';
 
 /** A-040 - a Route transfer sent this long ago with no answer and no report is for a person. */
 const TRANSFER_SILENCE_MS = 60 * 60_000;
@@ -398,67 +370,12 @@ export const paymentAdminService = {
       total: Object.values(queue).reduce((sum, entries) => sum + entries.length, 0),
     };
   },
-  async readSettings(): Promise<PaymentSettings> {
-    const rows = await prisma.appSetting.findMany({
-      where: { key: { in: Object.values(SETTING_KEYS).map((entry) => entry.key) } },
-    });
-    const byKey = new Map(rows.map((row) => [row.key, row.value]));
-
-    const bool = (key: string, fallback: boolean): boolean =>
-      byKey.has(key) ? byKey.get(key) === 'true' : fallback;
-    const num = (key: string, fallback: number): number =>
-      byKey.has(key) ? Number(byKey.get(key)) : fallback;
-
-    let methods: string[] = ['RAZORPAY', 'COD'];
-    const rawMethods = byKey.get(SETTING_KEYS.methodsEnabled.key);
-    if (rawMethods) {
-      try {
-        methods = JSON.parse(rawMethods) as string[];
-      } catch {
-        // A corrupt setting must not take checkout down; the default stands.
-      }
-    }
-
-    return {
-      splitEnabled: bool(SETTING_KEYS.splitEnabled.key, splitEnabled),
-      codEnabled: bool(SETTING_KEYS.codEnabled.key, codEnabled),
-      codMaxOrderPaise: num(SETTING_KEYS.codMaxOrderPaise.key, env.COD_MAX_ORDER_PAISE),
-      codFeePaise: num(SETTING_KEYS.codFeePaise.key, env.COD_FEE_PAISE),
-      methodsEnabled: methods,
-      captureMode:
-        (byKey.get(SETTING_KEYS.captureMode.key) as 'AUTOMATIC' | 'MANUAL') ?? 'AUTOMATIC',
-      captureWindowMinutes: num(
-        SETTING_KEYS.captureWindowMinutes.key,
-        DEFAULT_CAPTURE_WINDOW_MINUTES,
-      ),
-      holdMinutes: num(SETTING_KEYS.holdMinutes.key, env.CHECKOUT_HOLD_MINUTES),
-      cancellationWindowHours: num(SETTING_KEYS.cancellationWindowHours.key, 24),
-      autoConfirmCod: bool(SETTING_KEYS.autoConfirmCod.key, true),
-    };
+  /** A-037 - what checkout, the split engine and cancellation read. */
+  readSettings(): Promise<PaymentSettings> {
+    return paymentSettingsService.read();
   },
 
-  async updateSettings(input: PaymentSettingsInput): Promise<PaymentSettings> {
-    for (const [field, value] of Object.entries(input)) {
-      if (value === undefined) continue;
-
-      const mapping = SETTING_KEYS[field as keyof typeof SETTING_KEYS];
-      if (!mapping) continue;
-
-      const serialised = mapping.type === 'json' ? JSON.stringify(value) : String(value);
-
-      await prisma.appSetting.upsert({
-        where: { key: mapping.key },
-        update: { value: serialised },
-        create: {
-          key: mapping.key,
-          value: serialised,
-          group: 'payment',
-          valueType: mapping.type,
-          isPublic: mapping.key === 'payment.cod.enabled',
-        },
-      });
-    }
-
-    return this.readSettings();
+  updateSettings(input: PaymentSettingsInput): Promise<PaymentSettings> {
+    return paymentSettingsService.update(input);
   },
 };

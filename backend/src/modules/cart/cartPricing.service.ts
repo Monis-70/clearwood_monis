@@ -42,6 +42,7 @@ export const cartPricingService = {
       customerId?: string | null;
       includeCoupon?: boolean;
       contact?: BuyerContact | null;
+      codFeePaise?: number;
     } = {},
   ): QuoteInput {
     const items = this.activeItems(cart);
@@ -60,6 +61,7 @@ export const cartPricingService = {
       channel: 'WEB',
       customerId: options.customerId ?? cart.customerId,
       ...(options.contact ? { buyerContact: options.contact } : {}),
+      ...(options.codFeePaise ? { codFeePaise: options.codFeePaise } : {}),
     };
   },
 
@@ -77,6 +79,8 @@ export const cartPricingService = {
       persist?: boolean;
       /** A guest's checkout contact (A-005); only checkout knows it. */
       contact?: BuyerContact | null;
+      /** A cash-on-delivery order's fee (A-037); only checkout passes it. */
+      codFeePaise?: number;
     } = {},
   ): Promise<QuoteOutcome> {
     const items = this.activeItems(cart);

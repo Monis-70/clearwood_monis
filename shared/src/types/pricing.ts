@@ -74,6 +74,11 @@ export interface PriceBreakdown {
   roundingPaise: number;
   grandTotalPaise: number;
   totalSavingsPaise: number;
+  /**
+   * A-037: the cash on delivery fee in `shippingPaise`, present only when one was charged (a COD
+   * order while the payment settings set a fee). Its component is `COD_FEE`, kind SHIPPING.
+   */
+  codFeePaise?: number;
   appliedCouponCode?: string;
   appliedRuleIds: string[];
   placeOfSupply: PlaceOfSupply;
@@ -111,6 +116,12 @@ export interface PriceRequest {
   pincode?: string;
   channel?: PricingChannel;
   shippingMethod?: ShippingMethod;
+  /**
+   * A-037: the payment settings' cash on delivery fee, passed by checkout only for a COD order. An
+   * incidental charge of the supply, so it is charged with delivery: it joins `shippingPaise`,
+   * escapes free-shipping thresholds and coupons, and is taxed exactly like shipping.
+   */
+  codFeePaise?: number;
   /** Engine is pure: the caller always supplies "now". */
   now: string;
 }

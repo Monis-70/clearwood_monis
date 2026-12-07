@@ -288,6 +288,50 @@ Content-Type: application/json
 
 { "captureWindowMinutes": 60 }
 
+### 26b. A-037 - every payment setting is in effect, read where it acts (never the env): switch
+### cash on delivery off and the next GET /checkout/{id} lists COD with unavailableCode DISABLED,
+### and placing with COD answers 422 COD_UNAVAILABLE. `availability` says what this server can
+### do whatever is chosen (online payments, the Route split).
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{ "codEnabled": false }
+
+### 26c. A COD fee, a COD limit and a hold: methods[] COD shows `feePaise` 4900 and its own
+### `grandTotalPaise` (the fee joins shippingPaise, taxed like it); COD above ₹40,000 is LIMIT
+### (422 COD_LIMIT_EXCEEDED at place); a session and an unpaid order now hold stock for 15 minutes.
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{ "codEnabled": true, "codFeePaise": 4900, "codMaxOrderPaise": 4000000, "holdMinutes": 15 }
+
+### 26d. Shoppers may cancel a confirmed order for 6 hours after placing it: GET /me/orders/{n}
+### answers `cancellableUntil`; later it is `cancellable: false` with WINDOW_CLOSED and the
+### shopper's cancel is 409 ORDER_NOT_CANCELLABLE (staff may still cancel). 0 = staff only.
+### `splitEnabled: false` stops splitting orders placed from now on.
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{ "cancellationWindowHours": 6, "splitEnabled": true }
+
+### 26e. Refused: COD orders are confirmed when placed; no staff-confirmation hold exists.
+### 422 SETTING_NOT_AVAILABLE with details.field autoConfirmCod.
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{ "autoConfirmCod": false }
+
+### 26f. Put the defaults back (no fee, ₹50,000 limit, 20-minute hold, 24-hour window).
+PUT {{api}}/admin/payments/settings
+Content-Type: application/json
+
+{
+  "codFeePaise": 0,
+  "codMaxOrderPaise": 5000000,
+  "holdMinutes": 20,
+  "cancellationWindowHours": 24
+}
+
 ### ----------------------------------------------- a failed payment
 
 ### 27. Build a second cart.

@@ -8,6 +8,7 @@ import {
 } from '../../repositories/document.repository';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
+import { jsonColumn } from '../../utils/jsonColumn';
 import { notificationService } from '../notifications/notification.service';
 import { financialYearKey } from '../orders/orderNumber.service';
 
@@ -36,6 +37,18 @@ import {
  *
  * CGST/SGST vs IGST is decided by the place of supply on the order, not by re-deciding it here.
  */
+
+/**
+ * A-037 - a COD order's fee is charged with delivery (inside `shippingPaise`); the frozen breakdown
+ * says how much of it was the fee, so the invoice names it. An unreadable breakdown only costs the
+ * wording (logged by jsonColumn): the amount printed is `shippingPaise` either way.
+ */
+const breakdownColumn = jsonColumn<{ codFeePaise?: number }>(undefined, 'Order.breakdownJson');
+
+function shippingLabelOf(order: { breakdownJson: string }): string {
+  const codFeePaise = breakdownColumn.parse(order.breakdownJson, {}).codFeePaise ?? 0;
+  return codFeePaise > 0 ? 'Shipping and cash on delivery fee' : 'Shipping';
+}
 
 const PREFIX: Record<string, string> = {
   TAX_INVOICE: 'invoice',
@@ -281,6 +294,7 @@ export const invoiceService = {
       subtotalPaise: order.subtotalPaise,
       discountPaise: order.discountPaise,
       shippingPaise: order.shippingPaise,
+      shippingLabel: shippingLabelOf(order),
       cgstPaise: order.cgstPaise,
       sgstPaise: order.sgstPaise,
       igstPaise: order.igstPaise,

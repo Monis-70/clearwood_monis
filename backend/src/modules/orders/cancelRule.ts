@@ -39,16 +39,58 @@ export const DISPATCHED_FULFILMENT: FulfillmentStatus[] = ['PARTIALLY_FULFILLED'
 export type CancelDecision =
   { cancellable: true; reason: null } | { cancellable: false; reason: CancelBlockedReason };
 
-export function cancelDecision(order: {
-  status: string;
-  fulfillmentStatus: string;
-}): CancelDecision {
+/**
+ * A-037 - the shopper's own cancellation window (the payment settings' hours). Staff are never
+ * bound by it, so the admin's cancel and the admin's view of an order pass none.
+ */
+export interface CancelWindow {
+  hours: number;
+  now: Date;
+}
+
+/** The window applies once an order is confirmed: before that nothing is paid or being made. */
+const WINDOWED: readonly OrderStatus[] = ['CONFIRMED', 'PROCESSING'];
+
+/** Until when a shopper may cancel; null when the window does not apply or is zero hours. */
+export function cancelDeadline(
+  order: { status: string; placedAt: Date | null; createdAt: Date },
+  window: CancelWindow | undefined,
+): Date | null {
+  if (!window || window.hours <= 0) return null;
+  if (!WINDOWED.includes(order.status as OrderStatus)) return null;
+  const from = order.placedAt ?? order.createdAt;
+  return new Date(from.getTime() + window.hours * 3_600_000);
+}
+
+export function cancelDecision(
+  order: {
+    status: string;
+    fulfillmentStatus: string;
+    placedAt?: Date | null;
+    createdAt?: Date;
+  },
+  window?: CancelWindow,
+): CancelDecision {
   const blocked = BLOCKED[order.status as OrderStatus];
   // A status this code does not know is never cancellable; say the safest thing about it.
   if (blocked !== null) return { cancellable: false, reason: blocked ?? 'DISPATCHED' };
 
   if (DISPATCHED_FULFILMENT.includes(order.fulfillmentStatus as FulfillmentStatus)) {
     return { cancellable: false, reason: 'DISPATCHED' };
+  }
+
+  if (window && WINDOWED.includes(order.status as OrderStatus)) {
+    const deadline = cancelDeadline(
+      {
+        status: order.status,
+        placedAt: order.placedAt ?? null,
+        createdAt: order.createdAt ?? window.now,
+      },
+      window,
+    );
+    if (!deadline || window.now.getTime() > deadline.getTime()) {
+      return { cancellable: false, reason: 'WINDOW_CLOSED' };
+    }
   }
   return { cancellable: true, reason: null };
 }

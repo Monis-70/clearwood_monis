@@ -294,6 +294,8 @@ export const CANCEL_BLOCKED_REASONS = [
   'REFUNDED',
   'CANCELLED',
   'EXPIRED',
+  /** A-037: past the payment settings' cancellation window - the shopper asks staff instead. */
+  'WINDOW_CLOSED',
 ] as const;
 export type CancelBlockedReason = (typeof CANCEL_BLOCKED_REASONS)[number];
 export const CancelBlockedReason = enumFrom(CANCEL_BLOCKED_REASONS);
@@ -1027,6 +1029,8 @@ export const PRICE_SOURCE_TYPES = [
   'SHIPPING_RATE',
   'TAX_CLASS',
   'ROUNDING',
+  /** A-037: a charge for the way the order is paid (the cash on delivery fee). */
+  'PAYMENT_METHOD',
 ] as const;
 export type PriceSourceType = (typeof PRICE_SOURCE_TYPES)[number];
 export const PriceSourceType = enumFrom(PRICE_SOURCE_TYPES);

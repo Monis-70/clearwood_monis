@@ -453,6 +453,22 @@ few orders whose steps are due).
   due (or list `followUpAt IS NOT NULL` and retry their transfers from the admin), then drop the
   index and the four columns. The previous release confirms inline again.
 
+## 4r. `20261207090000_drop_env_only_settings` (production program Phase 3, AUDIT A-037)
+
+Data only, no schema change: deletes the `AppSetting` row `order.number_prefix`. The order number
+prefix is env-only (`ORDER_NUMBER_PREFIX`: every order number is validated against it, so it can
+never change at runtime); the seed used to copy it into a row nothing read and an admin could take
+for a setting. The seed no longer writes it. Every payment setting that stays a row is now read
+where it acts (A-037), so after this release the admin's values, not the env, are in effect.
+
+- Online safety: one row deleted by its unique key; nothing else is locked.
+- After deploying: open `GET /api/v1/admin/payments/settings` once and confirm the values - COD
+  switch, limit and fee, methods, hold, cancellation window, split - are the ones the shop wants:
+  they now decide checkout. The env keys `COD_ENABLED`, `COD_MAX_ORDER_PAISE`, `COD_FEE_PAISE` and
+  `CHECKOUT_HOLD_MINUTES` only seed a new install.
+- Rollback: nothing to do for the row (the previous release never read it). The previous release
+  reads the env again for COD and the hold.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

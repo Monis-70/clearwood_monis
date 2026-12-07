@@ -1,28 +1,35 @@
 import request from 'supertest';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import type * as envModule from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { paymentSettingsService } from '../src/modules/payments/paymentSettings.service';
 
 import { setStockForProduct } from './helpers/stock';
 
 /**
  * BC-37 with the shop's switches off: cash on delivery switched off store-wide answers DISABLED
  * (not PINCODE, which a shopper would read as "not at my address"), and online payment that is not
- * available answers ONLINE_UNAVAILABLE. The two switches are forced off for this file alone.
+ * available answers ONLINE_UNAVAILABLE. Online payment is forced off for this file alone (it is
+ * the server's, an env flag); COD is switched off where the shop switches it, in the payment
+ * settings (A-037).
  */
 vi.mock('../src/config/env', async (importOriginal) => ({
   ...(await importOriginal<typeof envModule>()),
-  codEnabled: false,
   onlinePaymentsEnabled: false,
 }));
 
 const app = createApp();
 const API = '/api/v1';
 
+afterAll(async () => {
+  await paymentSettingsService.update({ codEnabled: true });
+});
+
 describe('checkout payment methods with the switches off (BC-37)', () => {
   it('answers DISABLED for cash on delivery and ONLINE_UNAVAILABLE for online payment', async () => {
+    await paymentSettingsService.update({ codEnabled: false });
     await setStockForProduct('mahseer-counter-stool', 10);
     const product = await prisma.product.findUniqueOrThrow({
       where: { slug: 'mahseer-counter-stool' },
@@ -56,6 +63,7 @@ describe('checkout payment methods with the switches off (BC-37)', () => {
     expect(init.status, JSON.stringify(init.body)).toBe(201);
 
     expect(init.body.data.codAvailable).toBe(false);
+    const total = init.body.data.breakdown.grandTotalPaise as number;
     expect(init.body.data.methods).toEqual([
       {
         provider: 'RAZORPAY',
@@ -63,6 +71,8 @@ describe('checkout payment methods with the switches off (BC-37)', () => {
         isAvailable: false,
         unavailableReason: 'Online payment is not available yet',
         unavailableCode: 'ONLINE_UNAVAILABLE',
+        feePaise: 0,
+        grandTotalPaise: total,
       },
       {
         provider: 'COD',
@@ -70,6 +80,8 @@ describe('checkout payment methods with the switches off (BC-37)', () => {
         isAvailable: false,
         unavailableReason: 'Cash on delivery is switched off',
         unavailableCode: 'DISABLED',
+        feePaise: 0,
+        grandTotalPaise: total,
       },
     ]);
   });

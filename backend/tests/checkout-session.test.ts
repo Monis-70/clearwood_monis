@@ -46,6 +46,8 @@ interface Session {
 
 interface Breakdown {
   grandTotalPaise: number;
+  shippingPaise: number;
+  taxPaise: number;
   appliedCouponCode?: string;
   placeOfSupply: { buyerStateCode: string; isIntraState: boolean };
   taxSplit: { cgstPaise: number; sgstPaise: number; igstPaise: number };
@@ -72,10 +74,13 @@ interface CheckoutBody {
     isAvailable: boolean;
     unavailableReason: string | null;
     unavailableCode: string | null;
+    feePaise: number;
+    grandTotalPaise: number;
   }[];
   issues: { code: string; severity: string; lineId: string | null }[];
   isCheckoutReady: boolean;
   codAvailable: boolean;
+  expiresAt: string;
 }
 
 function cookiesOf(response: request.Response): string[] {
@@ -151,6 +156,7 @@ function as(session: Session) {
     get: (url: string) => request(app).get(`${API}${url}`).set('Cookie', session.header),
     post: (url: string) => withCsrf(request(app).post(`${API}${url}`)),
     patch: (url: string) => withCsrf(request(app).patch(`${API}${url}`)),
+    put: (url: string) => withCsrf(request(app).put(`${API}${url}`)),
   };
 }
 
@@ -1066,6 +1072,9 @@ describe('placing an order', () => {
       isAvailable: false,
       unavailableReason: 'Not offered at this pincode',
       unavailableCode: 'PINCODE',
+      // A-037: no COD fee is set, so paying on delivery costs what the breakdown says.
+      feePaise: 0,
+      grandTotalPaise: session.breakdown.grandTotalPaise,
     });
 
     const response = await place(shopper, session.id, 'COD');
@@ -1089,7 +1098,7 @@ describe('placing an order', () => {
       ['COD', null],
     ]);
 
-    // Four storage benches are above the COD_MAX_ORDER_PAISE default of ₹50,000.
+    // Four storage benches are above the seeded COD limit of ₹50,000 (A-037: the admin's setting).
     const large = await readySession('konark-storage-bench', { qty: 4 });
     expect(large.session.breakdown.grandTotalPaise).toBeGreaterThan(5_000_000);
     expect(large.session.methods.find((method) => method.provider === 'COD')).toMatchObject({
@@ -1407,5 +1416,262 @@ describe('placing an order is one transaction (A-027)', () => {
     });
     expect(await prisma.stockReservation.count({ where: { orderId, status: 'RESERVED' } })).toBe(0);
     expect((await variantRow(ready.line.variantId)).reservedQty).toBe(before.reservedQty - 1);
+  });
+});
+
+/* ---------------------------------------------------- payment settings (A-037) */
+
+describe('the admin payment settings are in effect (A-037)', () => {
+  type Settings = Record<string, unknown>;
+  let original: Settings;
+
+  const settings = (body: Settings) => as(superAdmin).put('/admin/payments/settings').send(body);
+
+  const methodOf = (session: CheckoutBody, provider: string) =>
+    session.methods.find((method) => method.provider === provider)!;
+
+  beforeAll(async () => {
+    const read = await as(superAdmin).get('/admin/payments/settings');
+    expect(read.status).toBe(200);
+    const writable: Settings = { ...(read.body.data as Settings) };
+    delete writable.availability;
+    delete writable.autoConfirmCod;
+    original = writable;
+  });
+
+  afterEach(async () => {
+    const restored = await settings(original);
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+  });
+
+  it('switching COD off stops it at once: methods[] says DISABLED and a COD placement is 422', async () => {
+    const { shopper, session } = await readySession('goli-pouffe');
+    expect(methodOf(session, 'COD')).toMatchObject({ isAvailable: true, unavailableCode: null });
+    // The map the storefront reads, read (and cached) before the change.
+    const publicBefore = await request(app)
+      .get(`${API}/settings/public`)
+      .query({ group: 'payment' });
+    expect(publicBefore.body.data['payment.cod.enabled']).toBe(true);
+
+    const saved = await settings({ codEnabled: false });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect(saved.body.data.codEnabled).toBe(false);
+
+    const read = (await shopper.get(`/checkout/${session.id}`)).body.data as CheckoutBody;
+    expect(methodOf(read, 'COD')).toMatchObject({
+      isAvailable: false,
+      unavailableReason: 'Cash on delivery is switched off',
+      unavailableCode: 'DISABLED',
+    });
+    expect(read.codAvailable).toBe(false);
+
+    const placed = await place(shopper, session.id, 'COD');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(422);
+    expect(placed.body.error.code).toBe('COD_UNAVAILABLE');
+    expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
+
+    const publicAfter = await request(app)
+      .get(`${API}/settings/public`)
+      .query({ group: 'payment' });
+    expect(publicAfter.body.data['payment.cod.enabled']).toBe(false);
+  });
+
+  it('takes the COD limit and the list of methods from the settings', async () => {
+    const { shopper, session } = await readySession('taal-bar-stool');
+    const total = session.breakdown.grandTotalPaise;
+
+    expect((await settings({ codMaxOrderPaise: total - 100 })).status).toBe(200);
+    const limited = (await shopper.get(`/checkout/${session.id}`)).body.data as CheckoutBody;
+    expect(methodOf(limited, 'COD')).toMatchObject({
+      isAvailable: false,
+      unavailableCode: 'LIMIT',
+    });
+    const tooLarge = await place(shopper, session.id, 'COD');
+    expect(tooLarge.status, JSON.stringify(tooLarge.body)).toBe(422);
+    expect(tooLarge.body.error).toMatchObject({
+      code: 'COD_LIMIT_EXCEEDED',
+      details: { maxPaise: total - 100, amountPaise: total },
+    });
+
+    expect((await settings({ codMaxOrderPaise: total, methodsEnabled: ['COD'] })).status).toBe(200);
+    const codOnly = (await shopper.get(`/checkout/${session.id}`)).body.data as CheckoutBody;
+    expect(methodOf(codOnly, 'RAZORPAY')).toMatchObject({
+      isAvailable: false,
+      unavailableReason: 'Online payment is switched off',
+      unavailableCode: 'DISABLED',
+    });
+    expect(methodOf(codOnly, 'COD')).toMatchObject({ isAvailable: true, unavailableCode: null });
+    const online = await place(shopper, session.id, 'RAZORPAY');
+    expect(online.status, JSON.stringify(online.body)).toBe(422);
+    expect(online.body.error.code).toBe('ONLINE_PAYMENT_UNAVAILABLE');
+    expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
+
+    // At exactly the limit, cash on delivery is offered and places.
+    const placed = await place(shopper, session.id, 'COD');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+  });
+
+  it("holds stock for the admin's hold minutes, in the session and on the unpaid order", async () => {
+    expect((await settings({ holdMinutes: 7 })).status).toBe(200);
+    const before = Date.now();
+    const { shopper, session } = await readySession('chai-balcony-table');
+    const after = Date.now();
+    expect(Date.parse(session.expiresAt)).toBeGreaterThanOrEqual(before + 7 * 60_000);
+    expect(Date.parse(session.expiresAt)).toBeLessThanOrEqual(after + 7 * 60_000);
+
+    const placed = await place(shopper, session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id: placed.body.data.orderId as string },
+    });
+    expect(order.expiresAt!.getTime() - order.placedAt!.getTime()).toBe(7 * 60_000);
+  });
+
+  it('charges the COD fee with delivery on COD orders only, taxed like delivery', async () => {
+    expect((await settings({ codFeePaise: 4_900 })).status).toBe(200);
+    const { shopper, session } = await readySession('bindu-side-table');
+    const base = session.breakdown;
+
+    expect(methodOf(session, 'RAZORPAY')).toMatchObject({
+      feePaise: 0,
+      grandTotalPaise: base.grandTotalPaise,
+    });
+    const cod = methodOf(session, 'COD');
+    expect(cod.feePaise).toBe(4_900);
+
+    const placed = await place(shopper, session.id, 'COD');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    expect(placed.body.data.amountPaise).toBe(cod.grandTotalPaise);
+
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id: placed.body.data.orderId as string },
+      include: { items: true },
+    });
+    expect(order.grandTotalPaise).toBe(cod.grandTotalPaise);
+    expect(order.shippingPaise).toBe(base.shippingPaise + 4_900);
+    // An incidental charge takes the goods' tax: the line's rate on the fee, to the paisa.
+    const rateBp = order.items[0]!.taxRateBp;
+    expect(
+      Math.abs(order.taxPaise - base.taxPaise - (4_900 * rateBp) / 10_000),
+    ).toBeLessThanOrEqual(1);
+    const frozen = JSON.parse(order.breakdownJson) as {
+      codFeePaise?: number;
+      components: { code: string; kind: string; amountPaise: number }[];
+    };
+    expect(frozen.codFeePaise).toBe(4_900);
+    expect(frozen.components).toContainEqual(
+      expect.objectContaining({ code: 'COD_FEE', kind: 'SHIPPING', amountPaise: 4_900 }),
+    );
+  });
+
+  it('answers a COD fee changed mid-checkout with PRICE_CHANGED, never a total nobody saw', async () => {
+    const { shopper, session } = await readySession('mahseer-counter-stool');
+    expect((await settings({ codFeePaise: 2_500 })).status).toBe(200);
+
+    const placed = await place(shopper, session.id, 'COD');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(409);
+    expect(placed.body.error.code).toBe('PRICE_CHANGED');
+    expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
+
+    const read = (await shopper.get(`/checkout/${session.id}`)).body.data as CheckoutBody;
+    expect(read.priceChanged).toBe(true);
+    expect(methodOf(read, 'COD').feePaise).toBe(2_500);
+  });
+
+  it('splits only the orders placed while the split switch is on', async () => {
+    const on = await readySession('nilgiri-rocking-chair');
+    const split = await place(on.shopper, on.session.id, 'RAZORPAY');
+    expect(split.status, JSON.stringify(split.body)).toBe(201);
+    expect(
+      await splitAllocationRepository.forOrder(split.body.data.orderId as string),
+    ).not.toHaveLength(0);
+
+    expect((await settings({ splitEnabled: false })).status).toBe(200);
+    const off = await readySession('pathshala-study-chair');
+    const unsplit = await place(off.shopper, off.session.id, 'RAZORPAY');
+    expect(unsplit.status, JSON.stringify(unsplit.body)).toBe(201);
+    expect(await splitAllocationRepository.forOrder(unsplit.body.data.orderId as string)).toEqual(
+      [],
+    );
+  });
+
+  it('lets a shopper cancel a confirmed order only inside the window; staff may at any time', async () => {
+    expect((await settings({ cancellationWindowHours: 2 })).status).toBe(200);
+    const buyer = await customer('window');
+    await as(buyer)
+      .post('/cart/items')
+      .send({ ...(await lineOf('atithi-visitor-chair')), qty: 1 });
+    const init = await as(buyer)
+      .post('/checkout/init')
+      .send({ shippingAddress: MUMBAI, sameAsShipping: true });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    const placed = await as(buyer)
+      .post(`/checkout/${init.body.data.id}/place`)
+      .send({ paymentProvider: 'COD' });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const number = encodeURIComponent(placed.body.data.orderNumber as string);
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id: placed.body.data.orderId as string },
+    });
+    expect(order.status).toBe('CONFIRMED');
+
+    const open = (await as(buyer).get(`/me/orders/${number}`)).body.data;
+    expect(open).toMatchObject({ cancellable: true, cancelBlockedReason: null });
+    expect(Date.parse(open.cancellableUntil as string)).toBe(
+      order.placedAt!.getTime() + 2 * 3_600_000,
+    );
+
+    // Placed three hours ago: past a two-hour window.
+    await prisma.order.update({
+      where: { id: order.id },
+      data: { placedAt: new Date(Date.now() - 3 * 3_600_000) },
+    });
+    const closed = (await as(buyer).get(`/me/orders/${number}`)).body.data;
+    expect(closed).toMatchObject({
+      cancellable: false,
+      cancelBlockedReason: 'WINDOW_CLOSED',
+      cancellableUntil: null,
+    });
+    const refused = await as(buyer).post(`/me/orders/${number}/cancel`).send({});
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error).toMatchObject({
+      code: 'ORDER_NOT_CANCELLABLE',
+      message:
+        'Orders can be cancelled online within 2 hours of being placed, and this one is past ' +
+        'that. Contact us and we will help.',
+      details: { reason: 'WINDOW_CLOSED' },
+    });
+
+    // Zero hours: a shopper never cancels a confirmed order online.
+    expect((await settings({ cancellationWindowHours: 0 })).status).toBe(200);
+    const never = await as(buyer).post(`/me/orders/${number}/cancel`).send({});
+    expect(never.status).toBe(409);
+    expect(never.body.error.message).toBe(
+      'Orders cannot be cancelled online. Contact us and we will help.',
+    );
+
+    // Staff are never held to it.
+    const staff = await as(superAdmin)
+      .post(`/admin/orders/${order.id}/cancel`)
+      .send({ reason: 'CUSTOMER_REQUEST' });
+    expect(staff.status, JSON.stringify(staff.body)).toBe(200);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status).toBe(
+      'CANCELLED',
+    );
+  });
+
+  it('refuses to switch on a COD confirmation hold that does not exist', async () => {
+    const refused = await settings({ autoConfirmCod: false });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'SETTING_NOT_AVAILABLE',
+      details: { field: 'autoConfirmCod' },
+    });
+
+    const read = await as(superAdmin).get('/admin/payments/settings');
+    expect(read.body.data).toMatchObject({
+      autoConfirmCod: true,
+      availability: { onlinePayments: true, split: true },
+    });
   });
 });

@@ -1,7 +1,11 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { CANCEL_BLOCKED_REASONS, CHECKOUT_UNAVAILABLE_CODES } from '@shared/enums';
+import {
+  CANCEL_BLOCKED_REASONS,
+  CHECKOUT_UNAVAILABLE_CODES,
+  PAYMENT_PROVIDERS,
+} from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
   adminOrderListQuerySchema,
@@ -105,13 +109,28 @@ const checkoutSessionSchema = registry.register(
                 .enum(CHECKOUT_UNAVAILABLE_CODES)
                 .nullable()
                 .describe(
-                  'BC-37: DISABLED (COD switched off), PINCODE (not at this pincode), LIMIT (above ' +
-                    'the COD limit), ONLINE_UNAVAILABLE; null when available',
+                  'BC-37: DISABLED (switched off in the payment settings), PINCODE (not at this ' +
+                    'pincode), LIMIT (above the COD limit), ONLINE_UNAVAILABLE (online payment is ' +
+                    'not enabled on this server); null when available',
                 ),
+              feePaise: z
+                .number()
+                .int()
+                .describe(
+                  "A-037: what this method adds - the payment settings' COD fee, 0 otherwise; " +
+                    'charged with delivery (inside shippingPaise, taxed like it)',
+                ),
+              grandTotalPaise: z
+                .number()
+                .int()
+                .describe('A-037: the order total when paid this way, fee and its tax included'),
             })
             .passthrough(),
         )
-        .describe('Every payment method, with why it is not offered when it is not'),
+        .describe(
+          'Every payment method, with why it is not offered when it is not. A-037: the admin ' +
+            'payment settings decide (methods, COD switch, COD limit and fee), read on every quote',
+        ),
       issues: z.array(anyObject),
       isCheckoutReady: z.boolean(),
       codAvailable: z.boolean(),
@@ -138,7 +157,17 @@ const orderSchema = registry.register(
       cancelBlockedReason: z
         .enum(CANCEL_BLOCKED_REASONS)
         .nullable()
-        .describe('BC-9: why not, when `cancellable` is false'),
+        .describe(
+          'BC-9: why not, when `cancellable` is false. A-037: WINDOW_CLOSED - past the payment ' +
+            "settings' cancellation window (the shopper's view only; staff may still cancel)",
+        ),
+      cancellableUntil: z
+        .string()
+        .nullable()
+        .describe(
+          "A-037: until when the shopper may cancel by themselves (the settings' window from " +
+            'placedAt); null when no window applies or on the admin view',
+        ),
     })
     .passthrough(),
 );
@@ -652,13 +681,64 @@ registry.registerPath({
   },
 });
 
+const paymentSettingsDtoSchema = registry.register(
+  'PaymentSettings',
+  z
+    .object({
+      splitEnabled: z
+        .boolean()
+        .describe(
+          'Split the online payments of orders placed from now on; orders placed while it was ' +
+            'on keep their split. In effect only while availability.split is true',
+        ),
+      codEnabled: z.boolean(),
+      codMaxOrderPaise: z
+        .number()
+        .int()
+        .describe('The largest order, fee included, that may be paid on delivery'),
+      codFeePaise: z
+        .number()
+        .int()
+        .describe('Added to COD orders with delivery: part of shippingPaise, taxed like it'),
+      methodsEnabled: z.array(z.enum(PAYMENT_PROVIDERS)),
+      captureMode: z.enum(['AUTOMATIC', 'MANUAL']),
+      captureWindowMinutes: z.number().int(),
+      holdMinutes: z
+        .number()
+        .int()
+        .describe('How long a checkout session and an unpaid order keep their holds'),
+      cancellationWindowHours: z
+        .number()
+        .int()
+        .describe(
+          'Hours after placing in which a shopper may cancel a confirmed order; 0 = staff only',
+        ),
+      autoConfirmCod: z.boolean().describe('Always true: COD orders are confirmed when placed'),
+      availability: z.object({
+        onlinePayments: z
+          .boolean()
+          .describe(
+            'False while Razorpay is not enabled on this server: RAZORPAY is never offered',
+          ),
+        split: z
+          .boolean()
+          .describe('False while Route is not configured on this server: no order is split'),
+      }),
+    })
+    .openapi({
+      description:
+        'A-037: every field is in effect - checkout, the split engine, cancellation and the worker ' +
+        'read these, never the env. Cached at most 30 s; a change drops the cache at once.',
+    }),
+);
+
 registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/payments/settings`,
   tags: ['Payments'],
   summary: 'Admin: payment settings',
   responses: {
-    200: jsonContent(successBodySchema(anyObject), 'Payment settings'),
+    200: jsonContent(successBodySchema(paymentSettingsDtoSchema), 'Payment settings'),
     ...commonErrorResponses,
   },
 });
@@ -668,9 +748,13 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/payments/settings`,
   tags: ['Payments'],
   summary: 'Admin: update payment settings',
+  description:
+    'A-037: the fields sent are written together and take effect on the next checkout read (the ' +
+    'settings cache is dropped at once). 422 SETTING_NOT_AVAILABLE for `autoConfirmCod: false`: ' +
+    'COD orders are confirmed when placed, and no staff-confirmation hold exists.',
   request: { body: { content: { 'application/json': { schema: paymentSettingsSchema } } } },
   responses: {
-    200: jsonContent(successBodySchema(anyObject), 'Payment settings'),
+    200: jsonContent(successBodySchema(paymentSettingsDtoSchema), 'Payment settings, as now read'),
     ...commonErrorResponses,
   },
 });

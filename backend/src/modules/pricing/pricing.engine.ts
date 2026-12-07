@@ -44,6 +44,7 @@ import { resolvePriceList, resolveTier } from './tier.resolver';
  *   7 line discounts      auto rules, then the coupon
  *   8 cart level          cart discounts and coupons allocated back proportionally
  *   9 shipping            zone rate, free-above threshold, FREE_SHIPPING coupons
+ *  9b COD fee             a COD order's fee (A-037), with delivery, after free shipping
  *  10 tax                 GST per line, inclusive or exclusive, CGST+SGST or IGST
  *  11 rounding            whole-rupee adjustment when enabled
  *  12 invariant           components must sum to the grand total, or we throw
@@ -125,6 +126,8 @@ export function hashContext(context: PricingContext, request: PriceRequest): str
       })),
       couponCode: request.couponCode ?? null,
       shippingMethod: request.shippingMethod ?? null,
+      // Only when charged, so every quote without a COD fee keeps its existing hash (A-037).
+      ...(request.codFeePaise ? { codFeePaise: request.codFeePaise } : {}),
       now: request.now,
     },
   });
@@ -709,6 +712,34 @@ export function calculate(
     });
   }
 
+  /*
+   * 9b — A-037: the cash on delivery fee. Charged with delivery, after the free-shipping threshold
+   * and coupons (it is not a delivery rate, so neither waives it), and taxed exactly like shipping
+   * below: an incidental charge takes the tax of the goods it comes with.
+   */
+  const codFeePaise = Math.max(0, Math.trunc(request.codFeePaise ?? 0));
+  if (codFeePaise > 0) {
+    shippingPaise += codFeePaise;
+    cartComponents.push({
+      code: 'COD_FEE',
+      label: 'Cash on delivery fee',
+      kind: 'SHIPPING',
+      amountPaise: codFeePaise,
+      sourceType: 'PAYMENT_METHOD',
+    });
+
+    if (options.collectTrace) {
+      trace.push({
+        step: 'shipping',
+        ruleId: null,
+        ruleName: 'Cash on delivery fee',
+        matched: true,
+        amountPaise: codFeePaise,
+        reason: 'paid on delivery',
+      });
+    }
+  }
+
   /* 10 — tax per line */
   const shippingAllocations = allocateProportionally(
     context.settings.shippingTaxable ? shippingPaise : 0,
@@ -827,6 +858,7 @@ export function calculate(
     roundingPaise,
     grandTotalPaise,
     totalSavingsPaise: lines.reduce((total, line) => total + line.savingsPaise, 0),
+    ...(codFeePaise > 0 ? { codFeePaise } : {}),
     ...(appliedCouponCode ? { appliedCouponCode } : {}),
     appliedRuleIds: [...new Set(appliedRuleIds)],
     placeOfSupply: {

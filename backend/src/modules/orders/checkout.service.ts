@@ -15,12 +15,13 @@ import type {
   CheckoutPaymentMethodDto,
   CheckoutSessionDto,
   OrderAddressDto,
+  PaymentSettingsDto,
   PlaceOrderResultDto,
   VerifyPaymentResultDto,
 } from '@shared/types/order';
 import type { PriceBreakdown } from '@shared/types/pricing';
 
-import { codEnabled, env, onlinePaymentsEnabled } from '../../config/env';
+import { env, onlinePaymentsEnabled } from '../../config/env';
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { payment as paymentDriver } from '../../container';
@@ -33,7 +34,7 @@ import type { BuyerContact } from '../pricing/buyer';
 import { couponRedemptionService } from '../pricing/coupon.redemption.service';
 import { discountService } from '../pricing/discount.service';
 import { shippingService } from '../pricing/shipping.service';
-import { paymentAdminService } from '../payments/paymentAdmin.service';
+import { paymentSettingsService } from '../payments/paymentSettings.service';
 import { refundService } from '../payments/refund/refund.service';
 import { splitService } from '../payments/split/split.service';
 import { addressRepository, type CartWithItems } from '../../repositories/cart.repository';
@@ -132,8 +133,12 @@ function sessionContactOf(owner: CheckoutOwner, session: NonNullable<SessionRow>
   return buyerContactOf(owner, { email: session.contactEmail, phone: session.contactPhone });
 }
 
-/** The quote the shopper agreed to, reduced to one comparable string. */
-function hashQuote(breakdown: PriceBreakdown): string {
+/**
+ * The quote the shopper agreed to, reduced to one comparable string. A-037 - the cash on delivery
+ * fee the session offered is part of it, so a fee changed mid-checkout is a PRICE_CHANGED, never a
+ * different total charged on delivery; without a fee the hash is what it always was.
+ */
+function hashQuote(breakdown: PriceBreakdown, codFeePaise = 0): string {
   return createHash('sha256')
     .update(
       JSON.stringify({
@@ -145,6 +150,7 @@ function hashQuote(breakdown: PriceBreakdown): string {
         rounding: breakdown.roundingPaise,
         coupon: breakdown.appliedCouponCode ?? null,
         lines: breakdown.lines.map((line) => [line.lineId, line.qty, line.totalPaise]),
+        ...(codFeePaise > 0 ? { codFee: codFeePaise } : {}),
       }),
     )
     .digest('hex')
@@ -236,6 +242,7 @@ export const checkoutService = {
     }
 
     const breakdown = await this.quote(cart, owner.customerId, contact);
+    const settings = await paymentSettingsService.read();
 
     const existing = await checkoutSessionRepository.findActiveForCart(cart.id);
     const payload = {
@@ -254,10 +261,11 @@ export const checkoutService = {
       contactPhone: input.contact?.phone ?? null,
       customerNote: input.customerNote ?? null,
       giftMessage: input.giftMessage ?? null,
-      quoteHash: hashQuote(breakdown),
+      quoteHash: hashQuote(breakdown, settings.codFeePaise),
       quotedTotalPaise: breakdown.grandTotalPaise,
       quotedAt: new Date(),
-      expiresAt: new Date(Date.now() + env.CHECKOUT_HOLD_MINUTES * 60_000),
+      // A-037 - the admin's hold, not the env's.
+      expiresAt: paymentSettingsService.holdUntil(settings),
       status: 'ACTIVE',
     };
 
@@ -265,7 +273,14 @@ export const checkoutService = {
       ? await checkoutSessionRepository.update(existing.id, payload)
       : await checkoutSessionRepository.create(payload);
 
-    return this.toDto(session, cart, breakdown, validation.issues, serviceability);
+    const codBreakdown = await this.codQuote(cart, owner.customerId, contact, breakdown, settings);
+    return this.toDto(session, {
+      breakdown,
+      codBreakdown,
+      issues: validation.issues,
+      serviceability,
+      settings,
+    });
   },
 
   /** Re-quotes on every read, so "the price changed while you were away" is always detectable. */
@@ -274,13 +289,14 @@ export const checkoutService = {
     const cart = await cartService.reload(session.cartId);
     const contact = sessionContactOf(owner, session);
 
-    const [breakdown, validation] = await Promise.all([
+    const [breakdown, validation, settings] = await Promise.all([
       this.quote(cart, owner.customerId, contact),
       cartValidationService.validate(cart, {
         autoFix: false,
         customerId: owner.customerId,
         contact,
       }),
+      paymentSettingsService.read(),
     ]);
 
     const addresses = this.addressesOf(session);
@@ -288,7 +304,14 @@ export const checkoutService = {
       ? await shippingService.serviceability(addresses.shipping.pincode)
       : null;
 
-    return this.toDto(session, cart, breakdown, validation.issues, serviceability);
+    const codBreakdown = await this.codQuote(cart, owner.customerId, contact, breakdown, settings);
+    return this.toDto(session, {
+      breakdown,
+      codBreakdown,
+      issues: validation.issues,
+      serviceability,
+      settings,
+    });
   },
 
   async patch(
@@ -353,14 +376,13 @@ export const checkoutService = {
     }
 
     const reloaded = await cartService.reload(refreshed.cartId);
-    const breakdown = await this.quote(
-      reloaded,
-      owner.customerId,
-      sessionContactOf(owner, refreshed),
-    );
+    const [breakdown, settings] = await Promise.all([
+      this.quote(reloaded, owner.customerId, sessionContactOf(owner, refreshed)),
+      paymentSettingsService.read(),
+    ]);
 
     await checkoutSessionRepository.update(sessionId, {
-      quoteHash: hashQuote(breakdown),
+      quoteHash: hashQuote(breakdown, settings.codFeePaise),
       quotedTotalPaise: breakdown.grandTotalPaise,
       quotedAt: new Date(),
     });
@@ -491,11 +513,14 @@ export const checkoutService = {
       });
     }
 
-    const breakdown = await this.quote(cart, owner.customerId, contact);
+    const [breakdown, settings] = await Promise.all([
+      this.quote(cart, owner.customerId, contact),
+      paymentSettingsService.read(),
+    ]);
 
     // L1/L2: what the shopper agreed to is compared with what the engine says NOW, and a difference
     // stops the order rather than quietly charging a different number.
-    if (hashQuote(breakdown) !== session.quoteHash) {
+    if (hashQuote(breakdown, settings.codFeePaise) !== session.quoteHash) {
       throw new AppError(409, 'PRICE_CHANGED', 'The price changed while you were checking out', {
         previousTotalPaise: session.quotedTotalPaise,
         currentTotalPaise: breakdown.grandTotalPaise,
@@ -504,7 +529,12 @@ export const checkoutService = {
     }
 
     const provider = (input.paymentProvider ?? 'RAZORPAY') as PaymentProvider;
-    await this.assertProviderAllowed(provider, breakdown.grandTotalPaise, cart);
+    // A-037 - a COD order is priced with its fee, exactly as the session's methods[] showed it.
+    const priced =
+      provider === 'COD'
+        ? await this.codQuote(cart, owner.customerId, contact, breakdown, settings)
+        : breakdown;
+    await this.assertProviderAllowed(provider, priced.grandTotalPaise, cart, settings);
 
     const addresses = this.addressesOf(session);
     if (!addresses.shipping) {
@@ -521,17 +551,15 @@ export const checkoutService = {
     const order = await this.createOrder({
       cart,
       session,
-      breakdown,
+      breakdown: priced,
       addresses: addresses as { shipping: OrderAddressDto; billing: OrderAddressDto },
       owner,
       provider,
       meta,
+      settings,
     });
 
     if (provider === 'COD') return this.confirmCod(order, owner);
-
-    // A-015 - the order carries its capture policy, so Razorpay and reconciliation share a window.
-    const settings = await paymentAdminService.readSettings();
 
     // Everything above is committed; only now do we talk to the outside world.
     try {
@@ -540,6 +568,7 @@ export const checkoutService = {
         currency: 'INR',
         receipt: order.orderNumber,
         notes: { orderId: order.id, orderNumber: order.orderNumber },
+        // A-015 - the order carries its capture policy, so Razorpay and reconciliation share it.
         capture: { mode: settings.captureMode, windowMinutes: settings.captureWindowMinutes },
       });
 
@@ -1065,13 +1094,30 @@ export const checkoutService = {
     cart: CartWithItems,
     customerId: string | null,
     contact: BuyerContact | null = null,
+    codFeePaise = 0,
   ): Promise<PriceBreakdown> {
     const { breakdown } = await cartPricingService.quote(cart, {
       customerId,
       persist: false,
       ...(contact ? { contact } : {}),
+      ...(codFeePaise > 0 ? { codFeePaise } : {}),
     });
     return breakdown;
+  },
+
+  /**
+   * A-037 - what a cash-on-delivery order costs: the engine's quote with the payment settings' fee,
+   * or the session's own quote when there is no fee to charge.
+   */
+  async codQuote(
+    cart: CartWithItems,
+    customerId: string | null,
+    contact: BuyerContact | null,
+    breakdown: PriceBreakdown,
+    settings: PaymentSettingsDto,
+  ): Promise<PriceBreakdown> {
+    if (settings.codFeePaise <= 0 || breakdown.lines.length === 0) return breakdown;
+    return this.quote(cart, customerId, contact, settings.codFeePaise);
   },
 
   async owned(sessionId: string, owner: CheckoutOwner): Promise<NonNullable<SessionRow>> {
@@ -1167,89 +1213,145 @@ export const checkoutService = {
     return serviceability;
   },
 
+  /**
+   * BC-37 and A-037 - why a method is not offered now, by the admin's payment settings and what
+   * this server can do; null when it is. One rule for methods[] and for place, so the session
+   * never offers what place refuses.
+   */
+  onlineRefusal(settings: PaymentSettingsDto): [CheckoutUnavailableCode, string] | null {
+    // Razorpay is on hold, and the mock cannot vouch for a payment in production.
+    if (!onlinePaymentsEnabled)
+      return ['ONLINE_UNAVAILABLE', 'Online payment is not available yet'];
+    if (!settings.methodsEnabled.includes('RAZORPAY')) {
+      return ['DISABLED', 'Online payment is switched off'];
+    }
+    return null;
+  },
+
+  codRefusal(
+    amountPaise: number,
+    codAvailable: boolean,
+    settings: PaymentSettingsDto,
+  ): [CheckoutUnavailableCode, string] | null {
+    if (!settings.codEnabled || !settings.methodsEnabled.includes('COD')) {
+      return ['DISABLED', 'Cash on delivery is switched off'];
+    }
+    if (!codAvailable) return ['PINCODE', 'Not offered at this pincode'];
+    if (amountPaise > settings.codMaxOrderPaise) {
+      return ['LIMIT', 'This order is too large for cash on delivery'];
+    }
+    return null;
+  },
+
   async assertProviderAllowed(
     provider: PaymentProvider,
     amountPaise: number,
     cart: CartWithItems,
+    settings: PaymentSettingsDto,
   ): Promise<void> {
     if (provider !== 'COD') {
-      // Razorpay is on hold, and the mock cannot vouch for a payment in production.
-      if (!onlinePaymentsEnabled) {
+      const refusal = this.onlineRefusal(settings);
+      if (refusal?.[0] === 'ONLINE_UNAVAILABLE') {
         throw new AppError(
           422,
           'ONLINE_PAYMENT_UNAVAILABLE',
           'Online payment is not available yet — please choose cash on delivery',
         );
       }
+      if (refusal) {
+        throw new AppError(
+          422,
+          'ONLINE_PAYMENT_UNAVAILABLE',
+          'Online payment is switched off right now — choose another way to pay',
+          { unavailableCode: refusal[0] },
+        );
+      }
       return;
     }
 
-    if (!codEnabled) {
-      throw new AppError(422, 'COD_UNAVAILABLE', 'Cash on delivery is switched off');
+    const codAvailable = cart.pincode
+      ? (await shippingService.serviceability(cart.pincode)).codAvailable
+      : true;
+    const refusal = this.codRefusal(amountPaise, codAvailable, settings);
+
+    if (refusal?.[0] === 'DISABLED') {
+      throw new AppError(422, 'COD_UNAVAILABLE', 'Cash on delivery is switched off', {
+        unavailableCode: refusal[0],
+      });
     }
-    if (amountPaise > env.COD_MAX_ORDER_PAISE) {
+    if (refusal?.[0] === 'PINCODE') {
+      throw new AppError(
+        422,
+        'COD_UNAVAILABLE',
+        'Cash on delivery is not offered at that pincode',
+        {
+          unavailableCode: refusal[0],
+        },
+      );
+    }
+    if (refusal?.[0] === 'LIMIT') {
       throw new AppError(
         422,
         'COD_LIMIT_EXCEEDED',
         'This order is too large for cash on delivery',
         {
-          maxPaise: env.COD_MAX_ORDER_PAISE,
+          maxPaise: settings.codMaxOrderPaise,
           amountPaise,
         },
       );
     }
-
-    if (cart.pincode) {
-      const serviceability = await shippingService.serviceability(cart.pincode);
-      if (!serviceability.codAvailable) {
-        throw new AppError(
-          422,
-          'COD_UNAVAILABLE',
-          'Cash on delivery is not offered at that pincode',
-        );
-      }
-    }
   },
 
-  async methodsFor(
-    amountPaise: number,
-    codAvailable: boolean,
-  ): Promise<CheckoutPaymentMethodDto[]> {
+  methodsFor(view: {
+    breakdown: PriceBreakdown;
+    codBreakdown: PriceBreakdown;
+    codAvailable: boolean;
+    settings: PaymentSettingsDto;
+  }): CheckoutPaymentMethodDto[] {
     // BC-37: the code says why, so a client never has to read the English reason.
-    const codRefusal: [CheckoutUnavailableCode, string] | null = !codEnabled
-      ? ['DISABLED', 'Cash on delivery is switched off']
-      : !codAvailable
-        ? ['PINCODE', 'Not offered at this pincode']
-        : amountPaise > env.COD_MAX_ORDER_PAISE
-          ? ['LIMIT', 'This order is too large for cash on delivery']
-          : null;
+    const online = this.onlineRefusal(view.settings);
+    const cod = this.codRefusal(
+      view.codBreakdown.grandTotalPaise,
+      view.codAvailable,
+      view.settings,
+    );
 
     return [
       {
         provider: 'RAZORPAY',
         label: 'Card, UPI, netbanking or wallet',
-        isAvailable: onlinePaymentsEnabled,
-        unavailableReason: onlinePaymentsEnabled ? null : 'Online payment is not available yet',
-        unavailableCode: onlinePaymentsEnabled ? null : 'ONLINE_UNAVAILABLE',
+        isAvailable: online === null,
+        unavailableReason: online?.[1] ?? null,
+        unavailableCode: online?.[0] ?? null,
+        feePaise: 0,
+        grandTotalPaise: view.breakdown.grandTotalPaise,
       },
       {
         provider: 'COD',
         label: 'Cash on delivery',
-        isAvailable: codRefusal === null,
-        unavailableReason: codRefusal?.[1] ?? null,
-        unavailableCode: codRefusal?.[0] ?? null,
+        isAvailable: cod === null,
+        unavailableReason: cod?.[1] ?? null,
+        unavailableCode: cod?.[0] ?? null,
+        feePaise: view.codBreakdown.codFeePaise ?? 0,
+        grandTotalPaise: view.codBreakdown.grandTotalPaise,
       },
     ];
   },
 
-  async toDto(
+  toDto(
     session: NonNullable<SessionRow>,
-    cart: CartWithItems,
-    breakdown: PriceBreakdown,
-    issues: CartIssueDto[],
-    serviceability: Awaited<ReturnType<typeof shippingService.serviceability>> | null,
-  ): Promise<CheckoutSessionDto> {
+    view: {
+      breakdown: PriceBreakdown;
+      /** The quote with the COD fee; the same as `breakdown` when there is none. */
+      codBreakdown: PriceBreakdown;
+      issues: CartIssueDto[];
+      serviceability: Awaited<ReturnType<typeof shippingService.serviceability>> | null;
+      settings: PaymentSettingsDto;
+    },
+  ): CheckoutSessionDto {
+    const { breakdown, issues, serviceability, settings } = view;
     const addresses = this.addressesOf(session);
+    const codAvailable = serviceability?.codAvailable ?? false;
 
     return {
       id: session.id,
@@ -1266,22 +1368,23 @@ export const checkoutService = {
       breakdown,
       quotedTotalPaise: session.quotedTotalPaise,
       quoteHash: session.quoteHash,
-      priceChanged: hashQuote(breakdown) !== session.quoteHash,
-      methods: await this.methodsFor(
-        breakdown.grandTotalPaise,
-        serviceability?.codAvailable ?? false,
-      ),
+      priceChanged: hashQuote(breakdown, settings.codFeePaise) !== session.quoteHash,
+      methods: this.methodsFor({
+        breakdown,
+        codBreakdown: view.codBreakdown,
+        codAvailable,
+        settings,
+      }),
       issues,
       isCheckoutReady: issues.every((issue) => issue.severity !== 'BLOCKING'),
       etaMinDays: serviceability?.etaMinDays ?? null,
       etaMaxDays: serviceability?.etaMaxDays ?? null,
-      codAvailable: (serviceability?.codAvailable ?? false) && codEnabled,
+      codAvailable: codAvailable && settings.codEnabled && settings.methodsEnabled.includes('COD'),
       expiresAt: session.expiresAt.toISOString(),
       status: session.status,
       version: session.version,
     };
   },
-
   async toPlaceResult(order: OrderWithDetail, _owner: CheckoutOwner): Promise<PlaceOrderResultDto> {
     // The answer a second caller gets must describe the same order the first one got: the
     // provider it was placed with and its provider order, not an assumption (A-003, A-080).
@@ -1323,8 +1426,10 @@ export const checkoutService = {
     owner: CheckoutOwner;
     provider: PaymentProvider;
     meta: RequestMeta;
+    /** A-037 - the payment settings this placement was checked against. */
+    settings: PaymentSettingsDto;
   }): Promise<OrderWithDetail> {
-    const { cart, session, breakdown, addresses, owner, meta } = args;
+    const { cart, session, breakdown, addresses, owner, meta, settings } = args;
 
     const items = cartPricingService.activeItems(cart);
     const byLineId = new Map(breakdown.lines.map((line, index) => [items[index]!.id, line]));
@@ -1397,8 +1502,9 @@ export const checkoutService = {
       },
     );
 
-    const expiresAt = new Date(Date.now() + env.CHECKOUT_HOLD_MINUTES * 60_000);
     const placedAt = new Date();
+    // A-037 - the admin's hold, not the env's.
+    const expiresAt = paymentSettingsService.holdUntil(settings, placedAt);
 
     // A-083 - read before the transaction opens, so it holds one connection and only writes.
     const splitPlan = await splitService.planForPlacement(

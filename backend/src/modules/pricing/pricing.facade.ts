@@ -42,6 +42,8 @@ export interface QuoteInput {
   now?: Date;
   /** See LoadContextInput.reachableOnly: set by the public quote endpoints. */
   reachableOnly?: boolean;
+  /** See PriceRequest.codFeePaise: set by checkout only, for a cash-on-delivery order (A-037). */
+  codFeePaise?: number;
 }
 
 function toLoadInput(input: QuoteInput, now: Date): LoadContextInput {
@@ -78,6 +80,7 @@ function toRequest(input: QuoteInput, now: Date): PriceRequest {
     ...(input.pincode ? { pincode: input.pincode } : {}),
     channel: input.channel ?? 'WEB',
     ...(input.shippingMethod ? { shippingMethod: input.shippingMethod } : {}),
+    ...(input.codFeePaise ? { codFeePaise: input.codFeePaise } : {}),
     now: now.toISOString(),
   };
 }

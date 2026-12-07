@@ -4,7 +4,7 @@ import type { Prisma, SplitRule as SplitRuleRow } from '@prisma/client';
 import type { SplitBasis, SplitMode, SplitScope, TransferStatus } from '@shared/enums';
 import type { SplitAllocationDto, SplitPreviewDto } from '@shared/types/order';
 
-import { env, splitEnabled, splitOnHoldByDefault } from '../../../config/env';
+import { splitEnabled, splitOnHoldByDefault } from '../../../config/env';
 import { logger } from '../../../config/logger';
 import { prisma } from '../../../config/prisma';
 import { payment as paymentDriver } from '../../../container';
@@ -22,6 +22,7 @@ import {
   splitRuleRepository,
 } from '../../../repositories/payment.repository';
 import { AppError } from '../../../utils/AppError';
+import { paymentSettingsService } from '../paymentSettings.service';
 import { transferStatusFromProvider } from '../paymentStates';
 
 import {
@@ -201,6 +202,10 @@ export const splitService = {
    * transaction holds one connection and only inserts (`persistPlan`). A misconfiguration the
    * engine refuses (no REMAINDER rule, no active primary account) therefore stops the placement
    * before anything is held (A-027). Lines are keyed by their position until the order exists.
+   *
+   * A-037 - only while the admin's split switch is on (and Route is configured here): an order
+   * placed while it is off carries no split, and its money stays with the primary account. An
+   * order placed while it was on keeps its split, so a switch flipped later never strands a plan.
    */
   async planForPlacement(
     order: {
@@ -211,6 +216,7 @@ export const splitService = {
     transferablePaise: number,
   ): Promise<SplitPlan | null> {
     if (!splitEnabled) return null;
+    if (!(await paymentSettingsService.read()).splitEnabled) return null;
 
     const [rules, accounts] = await Promise.all([this.rules(), this.accounts()]);
     if (accounts.length === 0) return null;
@@ -627,9 +633,5 @@ export const splitService = {
 
   isInvariantError(error: unknown): error is SplitInvariantError {
     return error instanceof SplitInvariantError;
-  },
-
-  get enabled(): boolean {
-    return splitEnabled && env.SPLIT_ENABLED === 'true';
   },
 };

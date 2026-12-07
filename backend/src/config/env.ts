@@ -292,7 +292,10 @@ const envSchema = z
      * failure that is safe to repeat. Anything else is settled by reading Razorpay back (A-011).
      */
     PAYMENT_MAX_RETRIES: z.coerce.number().int().min(0).max(10).default(3),
-    /** How long a PENDING_PAYMENT order keeps its stock and coupon holds. */
+    /**
+     * A-037 - the first value of the `payment.hold_minutes` setting on a new install (and while
+     * the row is missing); the admin's setting decides after that.
+     */
     CHECKOUT_HOLD_MINUTES: z.coerce.number().int().min(1).max(1_440).default(20),
     ORDER_NUMBER_PREFIX: z
       .string()
@@ -302,9 +305,14 @@ const envSchema = z
       .max(8)
       .regex(/^[A-Z]+$/)
       .default('CW'),
+    /**
+     * A-037 - first values of the `payment.cod.*` settings on a new install (and while a row is
+     * missing); the admin's payment settings decide after that.
+     */
     COD_ENABLED: z.enum(['true', 'false']).default('true'),
     COD_MAX_ORDER_PAISE: z.coerce.number().int().min(0).default(5_000_000),
     COD_FEE_PAISE: z.coerce.number().int().min(0).default(0),
+    /** Whether Route can split here at all; the admin's `payment.split.enabled` switches it. */
     SPLIT_ENABLED: z.enum(['true', 'false']).default('true'),
     SPLIT_ON_HOLD_DEFAULT: z.enum(['true', 'false']).default('false'),
     WEBHOOK_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),

@@ -52,10 +52,17 @@ import {
 import { AppError } from '../../utils/AppError';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import { notificationService } from '../notifications/notification.service';
+import { paymentSettingsService } from '../payments/paymentSettings.service';
 import { refundService } from '../payments/refund/refund.service';
 import { jsonColumn } from '../../utils/jsonColumn';
 
-import { CANCELLABLE_STATUSES, DISPATCHED_FULFILMENT, cancelDecision } from './cancelRule';
+import {
+  CANCELLABLE_STATUSES,
+  DISPATCHED_FULFILMENT,
+  cancelDeadline,
+  cancelDecision,
+  type CancelWindow,
+} from './cancelRule';
 import { checkoutService } from './checkout.service';
 import { ledgerIntegrityService } from './ledgerIntegrity.service';
 import { ACTION_ONLY_STATUSES, adminSettableFrom, orderStateMachine } from './orderStateMachine';
@@ -156,12 +163,21 @@ function toTimelineDto(row: OrderWithDetail['history'][number]): OrderTimelineEn
   };
 }
 
-/** BC-9 — what the cancel endpoint would say now, from the same rule it enforces. */
+/**
+ * BC-9 — what the cancel endpoint would say now, from the same rule it enforces. A-037 - the
+ * shopper's view passes the cancellation window, and says until when it is open.
+ */
 function cancelFlags(
   order: OrderWithDetail,
-): Pick<OrderDto, 'cancellable' | 'cancelBlockedReason'> {
-  const decision = cancelDecision(order);
-  return { cancellable: decision.cancellable, cancelBlockedReason: decision.reason };
+  window?: CancelWindow,
+): Pick<OrderDto, 'cancellable' | 'cancelBlockedReason' | 'cancellableUntil'> {
+  const decision = cancelDecision(order, window);
+  const until = decision.cancellable ? cancelDeadline(order, window) : null;
+  return {
+    cancellable: decision.cancellable,
+    cancelBlockedReason: decision.reason,
+    cancellableUntil: until?.toISOString() ?? null,
+  };
 }
 
 const NOT_CANCELLABLE_MESSAGE: Record<CancelBlockedReason, string> = {
@@ -172,10 +188,20 @@ const NOT_CANCELLABLE_MESSAGE: Record<CancelBlockedReason, string> = {
   REFUNDED: 'This order has been refunded',
   CANCELLED: 'This order is already cancelled',
   EXPIRED: 'This order expired without being paid',
+  WINDOW_CLOSED: 'This order can no longer be cancelled online. Contact us and we will help.',
 };
 
+/** A-037 - the words for a closed window name the window the shop set. */
+function windowClosedMessage(hours: number): string {
+  return hours > 0
+    ? `Orders can be cancelled online within ${hours} hours of being placed, and this one is past ` +
+        'that. Contact us and we will help.'
+    : 'Orders cannot be cancelled online. Contact us and we will help.';
+}
+
 export const orderService = {
-  toDto(order: OrderWithDetail): OrderDto {
+  /** `window`: the shopper's cancellation window (A-037); staff views pass none. */
+  toDto(order: OrderWithDetail, window?: CancelWindow): OrderDto {
     const shipping = order.addresses.find((row) => row.type === 'SHIPPING');
     const billing = order.addresses.find((row) => row.type === 'BILLING');
 
@@ -219,7 +245,7 @@ export const orderService = {
       confirmedAt: order.confirmedAt?.toISOString() ?? null,
       cancelledAt: order.cancelledAt?.toISOString() ?? null,
       cancelReason: order.cancelReason,
-      ...cancelFlags(order),
+      ...cancelFlags(order, window),
       expiresAt: order.expiresAt?.toISOString() ?? null,
       createdAt: order.createdAt.toISOString(),
       version: order.version,
@@ -255,7 +281,13 @@ export const orderService = {
     if (!order || order.customerId !== customerId) {
       throw AppError.notFound('Order not found', { orderNumber });
     }
-    return this.toDto(order);
+    return this.toDto(order, await this.shopperWindow());
+  },
+
+  /** A-037 - the cancellation window a shopper is held to, from the payment settings. */
+  async shopperWindow(now = new Date()): Promise<CancelWindow> {
+    const settings = await paymentSettingsService.read();
+    return { hours: settings.cancellationWindowHours, now };
   },
 
   async timelineForCustomer(
@@ -342,10 +374,16 @@ export const orderService = {
       throw AppError.notFound('Order not found', { orderNumber });
     }
 
-    // BC-9 — the same rule `OrderDto.cancellable` reports.
-    const decision = cancelDecision(order);
+    // BC-9 — the same rule `OrderDto.cancellable` reports. A-037 - a shopper is held to the
+    // cancellation window; staff (no customer) are not.
+    const window = customerId !== null ? await this.shopperWindow() : undefined;
+    const decision = cancelDecision(order, window);
     if (!decision.cancellable) {
-      throw new AppError(409, 'ORDER_NOT_CANCELLABLE', NOT_CANCELLABLE_MESSAGE[decision.reason], {
+      const message =
+        decision.reason === 'WINDOW_CLOSED' && window
+          ? windowClosedMessage(window.hours)
+          : NOT_CANCELLABLE_MESSAGE[decision.reason];
+      throw new AppError(409, 'ORDER_NOT_CANCELLABLE', message, {
         status: order.status,
         reason: decision.reason,
         cancellable: CANCELLABLE_STATUSES,

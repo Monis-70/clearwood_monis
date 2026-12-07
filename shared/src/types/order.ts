@@ -155,6 +155,12 @@ export interface OrderDto {
   cancellable: boolean;
   /** BC-9: why not, when `cancellable` is false; null when it is true. */
   cancelBlockedReason: CancelBlockedReason | null;
+  /**
+   * A-037: until when the shopper may still cancel this order by themselves (the payment
+   * settings' cancellation window, counted from `placedAt`); null when no window applies - the
+   * order is not cancellable, not yet confirmed, or seen by staff, who may cancel at any time.
+   */
+  cancellableUntil: string | null;
   expiresAt: string | null;
   createdAt: string;
   version: number;
@@ -197,6 +203,14 @@ export interface CheckoutPaymentMethodDto {
   unavailableReason: string | null;
   /** BC-37: why the method is not offered, as a code; null when it is available. */
   unavailableCode: CheckoutUnavailableCode | null;
+  /**
+   * A-037: what choosing this method adds to the order - the payment settings' cash on delivery
+   * fee for COD, 0 otherwise. Charged with delivery: it is part of `shippingPaise` and taxed like
+   * it, so the total below is the engine's, not this fee added to the session's total.
+   */
+  feePaise: number;
+  /** A-037: the order's grand total when paid this way (the breakdown's total plus any fee). */
+  grandTotalPaise: number;
 }
 
 export interface CheckoutSessionDto {
@@ -534,6 +548,43 @@ export interface PaymentAttentionDto {
   orders: PaymentAttentionOrderDto[];
   /** Every entry above. */
   total: number;
+}
+
+/* ------------------------------------------------------- payment settings */
+
+/**
+ * `GET` and `PUT /api/v1/admin/payments/settings` (A-037). Every field is in effect: checkout, the
+ * split engine, cancellation and the worker read these (cached for at most 30 s, dropped at once
+ * by a change), never the env. `availability` says what this server can do whatever is chosen.
+ */
+export interface PaymentSettingsDto {
+  /**
+   * Split the online payments of orders placed from now on with the Route partners. Orders placed
+   * while it was on keep their split; in effect only while `availability.split` is true.
+   */
+  splitEnabled: boolean;
+  codEnabled: boolean;
+  /** The largest order, fee included, that may be paid on delivery. */
+  codMaxOrderPaise: number;
+  /** Added to cash-on-delivery orders with delivery: part of `shippingPaise`, taxed like it. */
+  codFeePaise: number;
+  /** The methods checkout offers; RAZORPAY also needs `availability.onlinePayments`. */
+  methodsEnabled: PaymentProvider[];
+  captureMode: 'AUTOMATIC' | 'MANUAL';
+  /** A-015: how long after a payment is created it can still be captured. */
+  captureWindowMinutes: number;
+  /** How long a checkout session and an unpaid order keep their stock and coupon holds. */
+  holdMinutes: number;
+  /** Hours after placing in which a shopper may cancel a confirmed order; 0 = only staff can. */
+  cancellationWindowHours: number;
+  /** Always true: COD orders are confirmed when placed (no staff-confirmation hold is built). */
+  autoConfirmCod: boolean;
+  availability: {
+    /** False while Razorpay is not enabled on this server: RAZORPAY is then never offered. */
+    onlinePayments: boolean;
+    /** False while Route is not configured on this server: no order is split. */
+    split: boolean;
+  };
 }
 
 /* ------------------------------------------------------------------ admin */

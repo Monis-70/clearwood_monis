@@ -6,8 +6,10 @@ import { log, prisma } from './context';
  * Payment and order settings.
  *
  * Structural, not demo data: checkout needs to know whether COD is on and how long a payment hold
- * lasts on any install. `payment.split.enabled` was a Prompt 1 placeholder; this is where it is
- * flipped on for real.
+ * lasts on any install. A-037 - every row here is read where it acts (paymentSettings.service), so
+ * the admin's value is the one in effect; the env keys used below only give a NEW install its first
+ * value. The order number prefix is not here: it is env-only (ORDER_NUMBER_PREFIX), and the copy
+ * this seed used to write was removed by migration 20261207090000_drop_env_only_settings.
  */
 
 interface SeedSetting {
@@ -69,13 +71,6 @@ const SETTINGS: SeedSetting[] = [
     value: String(env.CHECKOUT_HOLD_MINUTES),
     group: 'payment',
     valueType: 'number',
-    isPublic: false,
-  },
-  {
-    key: 'order.number_prefix',
-    value: env.ORDER_NUMBER_PREFIX,
-    group: 'order',
-    valueType: 'string',
     isPublic: false,
   },
   {

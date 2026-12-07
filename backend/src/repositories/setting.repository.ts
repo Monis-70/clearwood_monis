@@ -26,6 +26,30 @@ export const settingRepository = {
     });
   },
 
+  /**
+   * Writes several settings together or not at all. Only `value` changes on a row that exists:
+   * its group, type and visibility are the seed's (A-008).
+   */
+  async upsertMany(
+    rows: readonly {
+      key: string;
+      value: string;
+      group: string;
+      valueType: string;
+      isPublic: boolean;
+    }[],
+  ): Promise<void> {
+    await prisma.$transaction(
+      rows.map((row) =>
+        prisma.appSetting.upsert({
+          where: { key: row.key },
+          update: { value: row.value },
+          create: row,
+        }),
+      ),
+    );
+  },
+
   count(): Promise<number> {
     return prisma.appSetting.count();
   },

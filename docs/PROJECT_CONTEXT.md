@@ -1273,6 +1273,25 @@ order and a `kind` — refunds unverified, stuck, unbooked or failed, money on a
 reversals, stock, transfers refused or never answered, events out of attempts, and orders whose
 follow-up steps keep failing.
 
+**The payment settings are in effect (AUDIT A-037).** Each payment setting lives in ONE place, its
+`AppSetting` row, and is read where it acts through `paymentSettingsService.read()` (cached under
+the settings namespace for at most 30 s; `PUT /admin/payments/settings` writes the fields in one
+transaction and drops the cache, the storefront's public map included): the COD switch, limit and
+fee and the methods list decide `methods[]` and place by one rule (`onlineRefusal`/`codRefusal`);
+the hold decides a session's and an unpaid order's `expiresAt`; capture mode and window go with
+every Razorpay order and reconciliation; the split switch decides whether an order placed now is
+split (orders placed while it was on keep their plan); the cancellation window bounds a shopper's
+own cancel of a CONFIRMED or PROCESSING order (`cancelDecision(order, window)`, WINDOW_CLOSED,
+`cancellableUntil`; staff are never bound; 0 hours = staff only). The COD fee is an incidental
+charge of the supply: the engine adds it after free shipping (`COD_FEE`, kind SHIPPING, source
+`PAYMENT_METHOD`) into `shippingPaise`, taxed at the goods' rates like shipping, and the session's
+quote hash includes the fee shown, so a fee changed mid-checkout is a PRICE_CHANGED. The env keys
+`COD_ENABLED`, `COD_MAX_ORDER_PAISE`, `COD_FEE_PAISE` and `CHECKOUT_HOLD_MINUTES` only give a new
+install its first values; `RAZORPAY_ENABLED` and `SPLIT_ENABLED` say what the server can do at all
+(`availability`), which no setting widens. `autoConfirmCod: false` is refused (422
+SETTING_NOT_AVAILABLE): COD confirms on place and no staff hold exists (D2). The env-only order
+number prefix is no longer copied into a row.
+
 ### Redaction rules
 
 `redactProviderPayload()` in `drivers/payment/payment.driver.ts` is the single gate. Anything stored

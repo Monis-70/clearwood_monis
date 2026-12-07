@@ -66,6 +66,8 @@ export interface InvoiceDocumentData {
   subtotalPaise: number;
   discountPaise: number;
   shippingPaise: number;
+  /** A-037 - "Shipping", or what else the delivery charge includes (the COD fee). */
+  shippingLabel?: string;
   cgstPaise: number;
   sgstPaise: number;
   igstPaise: number;
@@ -284,7 +286,9 @@ export function renderInvoicePdf(data: InvoiceDocumentData): Promise<RenderedDoc
     ...(data.discountPaise !== 0
       ? ([['Discount', -data.discountPaise]] as [string, number][])
       : []),
-    ...(data.shippingPaise !== 0 ? ([['Shipping', data.shippingPaise]] as [string, number][]) : []),
+    ...(data.shippingPaise !== 0
+      ? ([[data.shippingLabel ?? 'Shipping', data.shippingPaise]] as [string, number][])
+      : []),
     ...(data.isInterState
       ? ([['IGST', data.igstPaise]] as [string, number][])
       : ([
