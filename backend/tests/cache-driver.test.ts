@@ -4,7 +4,11 @@ import type { Redis } from 'ioredis';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
 import { decode, encode } from '../src/drivers/cache/cache.codec';
-import { MAX_TTL_SECONDS, effectiveTtl } from '../src/drivers/cache/cache.driver';
+import {
+  MAX_TTL_SECONDS,
+  RELEASE_SHARED_PREFIXES,
+  effectiveTtl,
+} from '../src/drivers/cache/cache.driver';
 import { MemoryCacheDriver } from '../src/drivers/cache/memory.cache';
 import { RedisCacheDriver } from '../src/drivers/cache/redis.cache';
 import {
@@ -164,6 +168,7 @@ describe('RedisCacheDriver when Redis is unreachable', () => {
   );
   const cache = new RedisCacheDriver(client, {
     keyPrefix: 'cwtest:',
+    release: 'r1',
     maxValueBytes: 1_048_576,
     onClose: () => closeRedisClient(client),
   });
@@ -308,13 +313,18 @@ class ScriptedRedis extends EventEmitter {
 }
 
 describe('RedisCacheDriver invalidation replay', () => {
-  function driver(redis: ScriptedRedis): RedisCacheDriver {
+  function driver(redis: ScriptedRedis, release = 'r1'): RedisCacheDriver {
     return new RedisCacheDriver(redis as unknown as Redis, {
       keyPrefix: 'cw:',
+      release,
+      sharedPrefixes: RELEASE_SHARED_PREFIXES,
       maxValueBytes: 1_048_576,
       onClose: async () => undefined,
     });
   }
+
+  /** Where the driver keeps `name` (A-180: the key ends with the release). */
+  const stored = (name: string, release = 'r1'): string => `cw:${name}@${release}`;
 
   it('never serves a value whose invalidation did not reach Redis', async () => {
     const redis = new ScriptedRedis();
@@ -347,8 +357,8 @@ describe('RedisCacheDriver invalidation replay', () => {
     redis.emit('ready');
     await vi.waitFor(() => expect(cache.unconfirmedPrefixes).toEqual([]));
 
-    expect(redis.data.has('cw:sf:pdp:kabir')).toBe(false);
-    expect(redis.data.has('cw:sf:list:x')).toBe(true);
+    expect(redis.data.has(stored('sf:pdp:kabir'))).toBe(false);
+    expect(redis.data.has(stored('sf:list:x'))).toBe(true);
 
     await cache.set('sf:pdp:kabir', { name: 'new' }, 60);
     expect(await cache.get('sf:pdp:kabir')).toEqual({ name: 'new' });
@@ -357,10 +367,10 @@ describe('RedisCacheDriver invalidation replay', () => {
   it('drops an unreadable entry instead of serving it', async () => {
     const redis = new ScriptedRedis();
     const cache = driver(redis);
-    redis.data.set('cw:settings:public:all', '{"half":');
+    redis.data.set(stored('settings:public:all'), '{"half":');
 
     expect(await cache.get('settings:public:all')).toBeNull();
-    expect(redis.data.has('cw:settings:public:all')).toBe(false);
+    expect(redis.data.has(stored('settings:public:all'))).toBe(false);
   });
 
   it('sweeps every prefix requested in the same tick with one SCAN pass', async () => {
@@ -378,9 +388,9 @@ describe('RedisCacheDriver invalidation replay', () => {
     ]);
 
     expect(redis.calls.filter((call) => call === 'scan')).toHaveLength(1);
-    expect(redis.data.has('cw:prod:1')).toBe(false);
-    expect(redis.data.has('cw:sf:pdp:1')).toBe(false);
-    expect(redis.data.has('cw:cms:page:1')).toBe(true);
+    expect(redis.data.has(stored('prod:1'))).toBe(false);
+    expect(redis.data.has(stored('sf:pdp:1'))).toBe(false);
+    expect(redis.data.has(stored('cms:page:1'))).toBe(true);
   });
 
   it('matches a prefix literally, even when it contains glob characters', async () => {
@@ -391,6 +401,26 @@ describe('RedisCacheDriver invalidation replay', () => {
     await cache.delByPrefix('sf:sugg:so*a?[x]:');
 
     expect(scan).toHaveBeenCalledWith('0', 'MATCH', 'cw:sf:sugg:so\\*a\\?\\[x\\]:*', 'COUNT', 500);
+  });
+
+  it('never serves a value cached under another release, and drops every release on an edit (A-180)', async () => {
+    const redis = new ScriptedRedis();
+    const previous = driver(redis, '1.0.0+aaaaaaaaaaaa');
+    const next = driver(redis, '1.0.1+bbbbbbbbbbbb');
+
+    await previous.set('cat:tree:all', { shape: 'without listingCount' }, 300);
+    expect(await next.get('cat:tree:all')).toBeNull();
+    await next.set('cat:tree:all', { shape: 'with listingCount' }, 300);
+    expect(await previous.get('cat:tree:all')).toEqual({ shape: 'without listingCount' });
+    expect(await next.get('cat:tree:all')).toEqual({ shape: 'with listingCount' });
+
+    // A view window is state, not an answer: both releases share it.
+    await previous.set('sf:view:session-1:product-1', 1, 60);
+    expect(await next.get('sf:view:session-1:product-1')).toBe(1);
+
+    await next.delByPrefix('cat:tree:');
+    expect(await previous.get('cat:tree:all')).toBeNull();
+    expect([...redis.data.keys()].filter((key) => key.startsWith('cw:cat:'))).toEqual([]);
   });
 });
 
@@ -442,11 +472,13 @@ describe('a value read before an invalidation is never cached after it', () => {
     const redis = new ScriptedRedis();
     const workerA = new RedisCacheDriver(redis as unknown as Redis, {
       keyPrefix: 'cw:',
+      release: 'r1',
       maxValueBytes: 1_048_576,
       onClose: async () => undefined,
     });
     const workerB = new RedisCacheDriver(redis as unknown as Redis, {
       keyPrefix: 'cw:',
+      release: 'r1',
       maxValueBytes: 1_048_576,
       onClose: async () => undefined,
     });
@@ -458,7 +490,7 @@ describe('a value read before an invalidation is never cached after it', () => {
     read.finish({ name: 'old' });
 
     expect(await racing).toEqual({ name: 'old' });
-    expect(redis.data.has('cw:sf:pdp:kabir:x')).toBe(false);
+    expect(redis.data.has('cw:sf:pdp:kabir:x@r1')).toBe(false);
 
     await workerA.wrap('sf:pdp:kabir:x', 60, async () => ({ name: 'new' }));
     expect(await workerB.get('sf:pdp:kabir:x')).toEqual({ name: 'new' });

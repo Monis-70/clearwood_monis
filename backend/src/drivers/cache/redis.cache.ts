@@ -10,6 +10,13 @@ import { throttledWarn } from './throttledLog';
 export interface RedisCacheOptions {
   /** Prepended to every key (`REDIS_KEY_PREFIX`), so a sweep never touches another app's keys. */
   keyPrefix: string;
+  /**
+   * A-180 — the release this process runs (src/config/release.ts), shared by every worker of one
+   * deploy. It ends every entry's key, so this process never reads another release's entries.
+   */
+  release: string;
+  /** Namespaces every release shares one entry of (RELEASE_SHARED_PREFIXES): state, not DTOs. */
+  sharedPrefixes?: readonly string[];
   maxValueBytes: number;
   /** The connection's owner decides how it ends. */
   onClose: () => Promise<void>;
@@ -17,6 +24,8 @@ export interface RedisCacheOptions {
 
 const SCAN_COUNT = 500;
 const REPLAY_INTERVAL_MS = 1_000;
+/** Between a key and its release; a release never contains it (RELEASE_PATTERN). */
+const RELEASE_SEPARATOR = '@';
 
 /**
  * A-176 — every key expires, the epoch included: it outlives the last invalidation by a day. Each
@@ -54,6 +63,11 @@ function commonPrefix(values: string[]): string {
  * if the epoch it read before building is still current. A worker that read the database just
  * before another worker's write can therefore never put that stale value back after the
  * invalidation.
+ *
+ * A-180 — an entry is stored as `<keyPrefix><key>@<release>`. A deploy reads only its own release's
+ * entries, so it never serves an answer shaped by the code before it; a sweep matches
+ * `<keyPrefix><prefix>*` and so drops every release's entries, and the epoch has no release, so an
+ * edit handled by a worker of either release during `pm2 reload` holds for the workers of both.
  */
 export class RedisCacheDriver implements CacheDriver {
   readonly name = 'redis' as const;
@@ -83,7 +97,7 @@ export class RedisCacheDriver implements CacheDriver {
 
     let text: string | null;
     try {
-      text = await this.redis.get(this.options.keyPrefix + key);
+      text = await this.redis.get(this.entryKey(key));
     } catch (error) {
       this.warn('get', error);
       return null;
@@ -110,7 +124,7 @@ export class RedisCacheDriver implements CacheDriver {
     }
 
     try {
-      await this.redis.set(this.options.keyPrefix + key, encoded.text, 'EX', ttl);
+      await this.redis.set(this.entryKey(key), encoded.text, 'EX', ttl);
     } catch (error) {
       this.warn('set', error);
     }
@@ -121,7 +135,7 @@ export class RedisCacheDriver implements CacheDriver {
       await this.redis
         .multi()
         .set(this.epochKey, randomUUID(), 'EX', EPOCH_TTL_SECONDS)
-        .unlink(this.options.keyPrefix + key)
+        .unlink(this.entryKey(key))
         .exec();
     } catch (error) {
       this.unconfirmed.add(key);
@@ -189,6 +203,13 @@ export class RedisCacheDriver implements CacheDriver {
     return false;
   }
 
+  /** Where `key` lives in Redis: this release's entry, or the one entry of a shared namespace. */
+  private entryKey(key: string): string {
+    const stored = this.options.keyPrefix + key;
+    if (this.options.sharedPrefixes?.some((prefix) => key.startsWith(prefix))) return stored;
+    return `${stored}${RELEASE_SEPARATOR}${this.options.release}`;
+  }
+
   /** `null` when Redis cannot say: the caller then serves the value without caching it. */
   private async readEpoch(): Promise<string | null> {
     try {
@@ -219,7 +240,7 @@ export class RedisCacheDriver implements CacheDriver {
         SET_IF_EPOCH,
         2,
         this.epochKey,
-        this.options.keyPrefix + key,
+        this.entryKey(key),
         epoch,
         encoded.text,
         ttl,

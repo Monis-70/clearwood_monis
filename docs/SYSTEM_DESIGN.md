@@ -182,6 +182,14 @@ configuration (a few hundred keys per audience) ≤ 50 MB; rate-limit counters (
 clients × 3 limiters × ≈ 100 B) < 1 MB. Total well under 200 MB: 768 MB is ≥ 3× headroom. Local
 measurement: the local stack's Redis peaked at 3.8 MB across the storefront e2e runs.
 
+**A deploy starts a fresh set of entries (A-180).** Every cache key ends with the release that wrote
+it (`@<version>+<commit>`), so the new release never reads the previous one's answers; those are no
+longer read and expire by their TTL - with the default TTLs within 5 minutes (the longest,
+`CATALOG_CACHE_TTL_SECONDS` and `CMS_CACHE_TTL_SECONDS`, are 300 s), or as long as a TTL raised
+toward the 24 h cap. While they run out the cache can hold two working sets, ≤ 400 MB: still inside
+`maxmemory 768mb`. Invalidations, the epoch, the rate-limit counters and the view windows carry no
+release.
+
 **Eviction policy: `noeviction`.** Every key the API writes has a TTL of at most 24 h (cache:
 `effectiveTtl`, PROJECT_CONTEXT §42; counters: the window), so memory is reclaimed by expiry, not
 eviction. Why not an LRU policy: under `allkeys-lru` (what `infra/README.md` configured before this
@@ -331,6 +339,7 @@ law requires those records.
 | SSR is trusted only with the token on a loopback socket                       | A-058, BC-5                         | 2       |
 | Limiter keys are canonical, hashed, IPv6 /64; every credential path limited   | A-019, BC-32                        | 2       |
 | Every Redis key expires; counters are never evicted                           | A-176                               | 2       |
+| A deploy never serves the previous release's cached answers                   | A-180                               | 3       |
 | One rule decides cancellability, and a cancel returns its stock               | BC-9, A-039, AG-2                   | 2       |
 | Contracts additive, written down, one register                                | A-155, A-157, BC_REGISTER           | 2, 8    |
 | One writer per invariant, proven by parallel tests                            | §37, A-092, A-164                   | 1 – 5   |

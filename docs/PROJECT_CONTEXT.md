@@ -2480,6 +2480,31 @@ a warning at boot, because every worker would keep its own cache and rate-limit 
   Prefix deletion is SCAN + UNLINK over this prefix only - never `KEYS`, never `FLUSHDB`. Prefixes
   requested in the same tick share one SCAN pass.
 
+### Every deploy reads its own entries (A-180)
+
+Redis outlives a deploy, so the Redis driver ends every entry's key with the **release** that wrote
+it: `cw:cat:tree:all@0.1.0+54629f4b7f47`. A release reads only its own entries, so an answer cached
+by the code before it is never served in a shape the new code - or its clients - do not expect
+(seen after the Phase 2 restart: the category tree without `listingCount` for up to 300 s).
+
+- **One release per deploy, never per process** (`config/release.ts`, `config/buildIdentity.ts`):
+  `APP_RELEASE` when the deploy names one; else `dist/release.json`, which `npm run build` stamps
+  with the backend version and commit (`scripts/stamp-release.cjs`); else, run from source
+  (`tsx`: development, `npm run job`), the same pair read from the checkout, with
+  `.dirty-<digest>` while it has uncommitted changes. Production refuses to start the Redis cache
+  without one; `npm run preflight` prints it.
+- **Invalidation still reaches every release.** A sweep matches from the front of the key, and the
+  invalidation epoch has no release, so an edit handled by an old worker during `pm2 reload` also
+  drops - and blocks the stale write of - the new workers' entries.
+- **State keeps one entry for every release:** the view windows (`sf:view:`,
+  `RELEASE_SHARED_PREFIXES`) and the rate-limit counters (their own store, below) carry no release,
+  so a deploy resets neither. `del(key)` drops this release's entry only (it is used for an
+  unreadable one); invalidate shared data with `delByPrefix`.
+- The previous release's entries are never read again and expire by their TTL. The memory driver
+  needs none of this: a deploy restarts the process, and its cache with it.
+- A changed DTO shape therefore needs no hand-versioned key any more (`sf:set:v2` in
+  `storefrontSettings.service.ts` was one; it stays, harmlessly).
+
 ### Failure semantics
 
 | Situation                | Behaviour                                                                                                                      |

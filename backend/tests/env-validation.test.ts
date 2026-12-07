@@ -41,6 +41,7 @@ describe('the environment check at boot', () => {
       TRUST_PROXY: 'true',
       CACHE_DRIVER: 'redis',
       REDIS_URL: '',
+      APP_RELEASE: 'release 7@main',
       STOREFRONT_REVALIDATE_URL: 'http://localhost:3001/_cw/revalidate',
       STOREFRONT_REVALIDATE_SECRET: '',
       SEARCH_DRIVER: 'meili',
@@ -74,6 +75,7 @@ describe('the environment check at boot', () => {
     expect(report).toContain('TRUST_PROXY: "true" is not allowed');
     for (const line of [
       'REDIS_URL: required when CACHE_DRIVER=redis',
+      'APP_RELEASE: letters, digits, ".", "_", "+" or "-", at most 64',
       'STOREFRONT_REVALIDATE_SECRET: required when STOREFRONT_REVALIDATE_URL is set',
       'MEILI_HOST: required when SEARCH_DRIVER=meili',
       'MEILI_API_KEY: required when SEARCH_DRIVER=meili',

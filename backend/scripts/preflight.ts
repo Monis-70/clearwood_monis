@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
 
+import { RELEASE_PATTERN, RELEASE_STAMP_NAME, resolveRelease } from '../src/config/buildIdentity';
 import { findPlaceholderSecrets, readExamplePlaceholders } from '../src/config/productionSecrets';
 import { CASE_SENSITIVE_COLLATION, compareWithRegister } from '../src/db/caseSensitiveColumns';
 
@@ -279,9 +280,51 @@ async function checkRedis(): Promise<void> {
   }
 }
 
+/* --------------------------------------------------------------- release */
+
+const RELEASE_FROM = {
+  APP_RELEASE: 'APP_RELEASE',
+  build: 'stamped by npm run build',
+  checkout: 'read from the git checkout: no build stamp',
+  version: 'the version alone: every deploy would share it',
+} as const;
+
+/**
+ * A-180 — the release every cache key of the deployed build ends with, worked out exactly as the
+ * compiled server will: APP_RELEASE, else dist/release.json, else the checkout. Production refuses
+ * a build it cannot name, and a malformed APP_RELEASE (the server would not start).
+ */
+function checkRelease(): void {
+  if (process.env.CACHE_DRIVER !== 'redis') return;
+
+  const name = 'cache keys carry the release (A-180)';
+  const appRelease = process.env.APP_RELEASE || undefined;
+  if (appRelease !== undefined && !RELEASE_PATTERN.test(appRelease)) {
+    record(name, false, 'APP_RELEASE: letters, digits, ".", "_", "+" or "-", at most 64');
+    return;
+  }
+
+  const { version = '0.0.0' } = JSON.parse(
+    readFileSync(path.join(backendRoot, 'package.json'), 'utf8'),
+  ) as { version?: string };
+  try {
+    const release = resolveRelease({
+      appRelease,
+      stampFile: path.join(backendRoot, 'dist', RELEASE_STAMP_NAME),
+      checkoutDir: backendRoot,
+      version,
+      production: process.env.NODE_ENV === 'production',
+    });
+    record(name, true, `${release.value} (${RELEASE_FROM[release.source]})`);
+  } catch (error) {
+    record(name, false, (error as Error).message);
+  }
+}
+
 async function main(): Promise<void> {
   await checkDatabase();
   await checkRedis();
+  checkRelease();
 
   const width = Math.max(...checks.map((check) => check.name.length));
 

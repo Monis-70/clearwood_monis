@@ -165,7 +165,9 @@ REDIS_URL=redis://:THE-REDIS-PASSWORD@127.0.0.1:6380/0
 REDIS_KEY_PREFIX=cw:
 ```
 
-The URL is never logged. Give each environment sharing one Redis its own `REDIS_KEY_PREFIX`.
+The URL is never logged. Give each environment sharing one Redis its own `REDIS_KEY_PREFIX`. Within
+it, every cache entry's key also ends with the release that wrote it (A-180, section 9), so a deploy
+never needs the cache cleared by hand.
 
 **When Redis is down the API keeps serving.** Reads fall back to MySQL, rate limits count per worker
 until it returns, and `/ready` answers `200` with `status: "degraded"` so the workers stay in
@@ -430,6 +432,49 @@ database Prisma needs. Use `migrate deploy`.
 
 The test suite refuses to run against anything but `127.0.0.1:3306` or `localhost:3306`, and
 refuses the database named `clearwood_prod` outright — it creates and drops databases.
+
+---
+
+## 9. Deploying a new release
+
+```bash
+cd /srv/clearwood
+git pull --ff-only
+npm ci
+npm run build              # also writes backend/dist/release.json: "[build] release 0.1.0+<commit>"
+cd backend
+npm run check:production
+npm run db:deploy          # the release's migrations, before the new code (docs/DB_MIGRATION_PLAN.md)
+npm run preflight          # PASS  cache keys carry the release (A-180) — 0.1.0+<commit> (stamped by npm run build)
+cd ..
+pm2 reload infra/ecosystem.config.cjs
+pm2 logs clearwood-api --lines 200 | grep 'cache release'    # the new release, on every worker
+```
+
+Run the migrations before the reload only when the release's sections in
+`docs/DB_MIGRATION_PLAN.md` call them additive and online-safe (Phase 3's all are): the old workers
+keep serving on the new schema until the reload. A section that says otherwise gives its own order.
+
+**Every deploy reads a fresh cache (A-180).** Redis outlives the deploy, so every cache entry's key
+ends with the release that wrote it (`cw:cat:tree:all@0.1.0+54629f4b7f47`) and a release reads only
+its own entries: an answer the previous code cached is never served in a shape the new code - or the
+storefront and the admin - do not expect. The release is the backend version and the commit that
+`npm run build` stamped into `backend/dist/release.json` (`npm run job` runs from source and reads
+the same pair from the checkout). It is one value for every worker of a deploy, never per process,
+so the workers share one cache. An edit still reaches every release's entries - during
+`pm2 reload` the old and new workers serve side by side - and the rate-limit counters and view
+windows carry no release, so a deploy resets neither. The previous release's entries expire by
+their TTL (300 s with the defaults). With `NODE_ENV=production` the Redis cache refuses to start on
+a build it cannot name (no stamp, no git checkout, no `APP_RELEASE`); `npm run preflight` says so
+first.
+
+To name a release yourself, set `APP_RELEASE` (letters, digits, `.`, `_`, `+`, `-`) in the deploy
+command - never as a fixed value in `backend/.env`, where every later deploy would share it:
+
+```bash
+APP_RELEASE="$(git rev-parse --short=12 HEAD)-$(date +%Y%m%d%H%M)" \
+  pm2 reload infra/ecosystem.config.cjs --update-env
+```
 
 ---
 

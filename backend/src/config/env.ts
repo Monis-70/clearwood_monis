@@ -15,6 +15,7 @@ import {
   STORAGE_DRIVERS,
 } from '@shared/enums';
 
+import { RELEASE_PATTERN } from './buildIdentity';
 import { assertProductionSecrets } from './productionSecrets';
 
 /**
@@ -130,6 +131,17 @@ const envSchema = z
       .string()
       .regex(/^[a-z0-9][a-z0-9_-]{0,30}:$/, 'lowercase letters, digits, _ or -, ending in ":"')
       .default('cw:'),
+    /**
+     * A-180 — the release every cache entry's key ends with (src/config/release.ts). Blank: the
+     * version and commit `npm run build` stamped, or the checkout's when run from source.
+     */
+    APP_RELEASE: z
+      .string()
+      .regex(
+        RELEASE_PATTERN,
+        'letters, digits, ".", "_", "+" or "-", at most 64, starting with a letter or digit',
+      )
+      .optional(),
     REDIS_CONNECT_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).default(2_000),
     REDIS_COMMAND_TIMEOUT_MS: z.coerce.number().int().min(50).max(10_000).default(500),
     CACHE_MAX_ITEMS: z.coerce.number().int().min(16).default(2000),

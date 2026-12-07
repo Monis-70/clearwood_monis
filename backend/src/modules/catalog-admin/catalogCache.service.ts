@@ -1,6 +1,7 @@
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { cache } from '../../container';
+import { VIEW_WINDOW_PREFIX } from '../../drivers/cache/cache.driver';
 import { catalogEvents } from '../../events/catalogEvents';
 import {
   storefrontRevalidator,
@@ -52,7 +53,8 @@ export const CATALOG_CACHE_PREFIXES = {
   storefrontFacets: 'sf:facet:',
   storefrontPdp: 'sf:pdp:',
   storefrontSuggest: 'sf:sugg:',
-  storefrontView: 'sf:view:',
+  // One entry for every release (A-180, RELEASE_SHARED_PREFIXES): a deploy must not reset it.
+  storefrontView: VIEW_WINDOW_PREFIX,
   addressPincode: 'addr:pin:',
   cmsPage: 'cms:page:',
   cmsBanner: 'cms:banner:',

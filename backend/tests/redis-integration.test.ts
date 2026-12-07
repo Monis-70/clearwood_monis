@@ -8,6 +8,7 @@ import type { Redis } from 'ioredis';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { RELEASE_SHARED_PREFIXES } from '../src/drivers/cache/cache.driver';
 import { RedisCacheDriver } from '../src/drivers/cache/redis.cache';
 import { closeRedisClient, createRedisClient } from '../src/drivers/cache/redis.connection';
 import { RedisRateLimitStore } from '../src/middleware/rateLimitStore';
@@ -25,6 +26,8 @@ const redisUrl = process.env.CLEARWOOD_TEST_REDIS_URL;
 const backendRoot = path.resolve(__dirname, '..');
 const tsxCli = path.resolve(backendRoot, '..', 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const runPrefix = `cwtest-${randomBytes(4).toString('hex')}:`;
+/** The release every driver here runs, unless a test plays a deploy (A-180). */
+const RELEASE = '1.0.0+test';
 
 function assertLocal(url: string): void {
   const host = new URL(url).hostname;
@@ -47,19 +50,26 @@ async function ready(client: Redis): Promise<void> {
 
 const drivers = new Map<string, RedisCacheDriver>();
 
-/** One driver per connection and prefix, as in production (one per process). */
-function cacheOn(client: Redis, keyPrefix = runPrefix): RedisCacheDriver {
-  const id = `${client.options.connectionName}|${keyPrefix}`;
+/** One driver per connection, prefix and release, as in production (one per process). */
+function cacheOn(client: Redis, keyPrefix = runPrefix, release = RELEASE): RedisCacheDriver {
+  const id = `${client.options.connectionName}|${keyPrefix}|${release}`;
   let driver = drivers.get(id);
   if (!driver) {
     driver = new RedisCacheDriver(client, {
       keyPrefix,
+      release,
+      sharedPrefixes: RELEASE_SHARED_PREFIXES,
       maxValueBytes: 64 * 1024,
       onClose: async () => undefined,
     });
     drivers.set(id, driver);
   }
   return driver;
+}
+
+/** The Redis key a driver keeps `key` under (A-180: it ends with the release). */
+function stored(key: string, keyPrefix = runPrefix, release = RELEASE): string {
+  return `${keyPrefix}${key}@${release}`;
 }
 
 async function keysUnder(client: Redis, prefix: string): Promise<string[]> {
@@ -86,7 +96,8 @@ function inAnotherProcess(body: string): string {
       );
       await new Promise((resolve) => client.once('ready', resolve));
       const cache = new RedisCacheDriver(client, {
-        keyPrefix: process.env.CW_PREFIX, maxValueBytes: 65536, onClose: async () => undefined,
+        keyPrefix: process.env.CW_PREFIX, release: process.env.CW_RELEASE,
+        maxValueBytes: 65536, onClose: async () => undefined,
       });
       ${body}
       await closeRedisClient(client);
@@ -101,6 +112,7 @@ function inAnotherProcess(body: string): string {
       LOG_LEVEL: 'silent',
       CW_REDIS: redisUrl,
       CW_PREFIX: runPrefix,
+      CW_RELEASE: RELEASE,
     },
     encoding: 'utf8',
     stdio: 'pipe',
@@ -132,7 +144,7 @@ describe.skipIf(!redisUrl)('Redis integration (real server)', () => {
       await cache.set('sf:pdp:kabir', { name: 'Kabir', pricePaise: 4_999_900 }, 30);
 
       expect(await cache.get('sf:pdp:kabir')).toEqual({ name: 'Kabir', pricePaise: 4_999_900 });
-      const ttl = await a.pttl(`${runPrefix}sf:pdp:kabir`);
+      const ttl = await a.pttl(stored('sf:pdp:kabir'));
       expect(ttl).toBeGreaterThan(0);
       expect(ttl).toBeLessThanOrEqual(30_000);
     });
@@ -143,16 +155,18 @@ describe.skipIf(!redisUrl)('Redis integration (real server)', () => {
       await cache.set('ttl:zero', 1, 0);
       await cache.set('ttl:big', 'x'.repeat(128 * 1024), 60);
 
-      expect(await a.ttl(`${runPrefix}ttl:huge`)).toBeLessThanOrEqual(86_400);
-      expect(await a.exists(`${runPrefix}ttl:zero`, `${runPrefix}ttl:big`)).toBe(0);
+      const huge = await a.ttl(stored('ttl:huge'));
+      expect(huge).toBeGreaterThan(0);
+      expect(huge).toBeLessThanOrEqual(86_400);
+      expect(await a.exists(stored('ttl:zero'), stored('ttl:big'))).toBe(0);
     });
 
     it('treats a malformed entry as a miss and removes it', async () => {
       const cache = cacheOn(a);
-      await a.set(`${runPrefix}settings:public:all`, '{"half":', 'EX', 60);
+      await a.set(stored('settings:public:all'), '{"half":', 'EX', 60);
 
       expect(await cache.get('settings:public:all')).toBeNull();
-      expect(await a.exists(`${runPrefix}settings:public:all`)).toBe(0);
+      expect(await a.exists(stored('settings:public:all'))).toBe(0);
     });
 
     it('drops one namespace only, literally, and never touches another prefix', async () => {
@@ -241,7 +255,7 @@ describe.skipIf(!redisUrl)('Redis integration (real server)', () => {
       finish({ name: 'stale' });
 
       expect(await racing).toEqual({ name: 'stale' });
-      expect(await a.exists(`${runPrefix}sf:pdp:race`)).toBe(0);
+      expect(await a.exists(stored('sf:pdp:race'))).toBe(0);
 
       await workerA.wrap('sf:pdp:race', 120, async () => ({ name: 'fresh' }));
       expect(await workerB.get('sf:pdp:race')).toEqual({ name: 'fresh' });
@@ -265,6 +279,77 @@ describe.skipIf(!redisUrl)('Redis integration (real server)', () => {
 
     it('reports up to the readiness probe', async () => {
       expect(await cacheOn(a).ping()).toBe(true);
+    });
+  });
+
+  describe("a deploy never serves the previous release's entries (A-180)", () => {
+    // Two releases side by side, as during `pm2 reload`: the old release's workers still serve.
+    const PREVIOUS = '1.0.0+aaaaaaaaaaaa';
+    const NEXT = '1.0.1+bbbbbbbbbbbb';
+
+    it('reads only what its own release cached, and an edit from either release drops both', async () => {
+      const previous = cacheOn(a, runPrefix, PREVIOUS);
+      const next = cacheOn(b, runPrefix, NEXT);
+
+      await previous.set('cat:tree:all', { shape: 'without listingCount' }, 300);
+      expect(await next.get('cat:tree:all')).toBeNull();
+      expect(
+        await next.wrap('cat:tree:all', 300, async () => ({ shape: 'with listingCount' })),
+      ).toEqual({ shape: 'with listingCount' });
+      expect(await next.get('cat:tree:all')).toEqual({ shape: 'with listingCount' });
+      expect(await previous.get('cat:tree:all')).toEqual({ shape: 'without listingCount' });
+      expect(
+        await a.exists(
+          stored('cat:tree:all', runPrefix, PREVIOUS),
+          stored('cat:tree:all', runPrefix, NEXT),
+        ),
+      ).toBe(2);
+
+      await previous.delByPrefix('cat:tree:');
+
+      expect(
+        await a.exists(
+          stored('cat:tree:all', runPrefix, PREVIOUS),
+          stored('cat:tree:all', runPrefix, NEXT),
+        ),
+      ).toBe(0);
+      expect(await next.get('cat:tree:all')).toBeNull();
+    });
+
+    it('shares one invalidation epoch: an edit by the old release stops a stale write by the new', async () => {
+      const previous = cacheOn(a, runPrefix, PREVIOUS);
+      const next = cacheOn(b, runPrefix, NEXT);
+      let finish!: (value: string) => void;
+      let markStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+
+      const building = next.wrap('sf:pdp:epoch', 120, () => {
+        markStarted();
+        return new Promise<string>((resolve) => {
+          finish = resolve;
+        });
+      });
+      await started;
+      await previous.delByPrefix('sf:pdp:');
+      finish('stale');
+
+      expect(await building).toBe('stale');
+      expect(await a.exists(stored('sf:pdp:epoch', runPrefix, NEXT))).toBe(0);
+
+      await next.wrap('sf:pdp:epoch', 120, async () => 'fresh');
+      expect(await a.exists(stored('sf:pdp:epoch', runPrefix, NEXT))).toBe(1);
+    });
+
+    it('keeps one view window for every release, so a deploy does not count a view twice', async () => {
+      const previous = cacheOn(a, runPrefix, PREVIOUS);
+      const next = cacheOn(b, runPrefix, NEXT);
+
+      await previous.set('sf:view:session-1:product-1', 1, 60);
+
+      expect(await next.get('sf:view:session-1:product-1')).toBe(1);
+      expect(await a.exists(`${runPrefix}sf:view:session-1:product-1`)).toBe(1);
     });
   });
 
@@ -371,7 +456,7 @@ describe.skipIf(!redisUrl)('Redis integration (real server)', () => {
       expect(keys).toEqual(
         expect.arrayContaining([
           `${prefix}!epoch`,
-          `${prefix}cat:tree:all`,
+          stored('cat:tree:all', prefix),
           `${prefix}rl:auth:customer-login:198.51.100.9`,
         ]),
       );
@@ -401,7 +486,7 @@ describe.skipIf(!redisUrl)('Redis integration (real server)', () => {
       release();
 
       expect(await building).toBe('stale');
-      expect(await a.exists(`${prefix}sf:pdp:x`)).toBe(0);
+      expect(await a.exists(stored('sf:pdp:x', prefix))).toBe(0);
     });
 
     function preflightWith(env: NodeJS.ProcessEnv): string {
