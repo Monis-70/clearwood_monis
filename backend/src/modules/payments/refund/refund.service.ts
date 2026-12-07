@@ -1,6 +1,6 @@
 import { Prisma, type Order, type OrderItem } from '@prisma/client';
 
-import type { TransferStatus } from '@shared/enums';
+import type { ReversalStatus, TransferStatus } from '@shared/enums';
 import type { RefundRequestInput } from '@shared/schemas/fulfilment';
 
 import { logger } from '../../../config/logger';
@@ -26,7 +26,11 @@ import { AppError } from '../../../utils/AppError';
 import { jsonColumn } from '../../../utils/jsonColumn';
 import { inventoryService } from '../../catalog-admin/inventory.service';
 import { shipmentService } from '../../fulfilment/shipment.service';
-import { refundStatusFromProvider, SETTLED_TRANSFER_STATUSES } from '../paymentStates';
+import {
+  refundStatusFromProvider,
+  RESERVED_REVERSAL_STATUSES,
+  SETTLED_TRANSFER_STATUSES,
+} from '../paymentStates';
 
 import {
   calculateRefund,
@@ -673,11 +677,20 @@ export const refundService = {
       );
     }
 
-    return refundRepository.update(refundId, {
-      status: 'APPROVED',
+    // M2 - from REQUESTED only, in the write: a second approval finds it APPROVED already.
+    const moved = await refundRepository.advance(refundId, 'APPROVED', {
       approvedById: actor.actorId ?? null,
       approvedAt: new Date(),
     });
+    const current = await refundRepository.findById(refundId);
+    if (!moved && current?.status !== 'APPROVED') {
+      throw new AppError(
+        409,
+        'REFUND_NOT_APPROVABLE',
+        `A refund in ${current?.status ?? 'an unknown state'} cannot be approved`,
+      );
+    }
+    return current!;
   },
 
   /**
@@ -741,7 +754,8 @@ export const refundService = {
      * workers would each hold their own. Only a conditional UPDATE can decide a winner, and the
      * null-lock predicate is what makes it a claim rather than a race.
      */
-    const claimed = await refundRepository.claimForExecution(refundId, refund.status);
+    const claimedAt = new Date();
+    const claimed = await refundRepository.claimForExecution(refundId, refund.status, claimedAt);
 
     if (!claimed) {
       const current = await refundRepository.findById(refundId);
@@ -758,7 +772,11 @@ export const refundService = {
     const payment = await paymentRepository.findById(refund.paymentId);
 
     if (!order || !payment?.providerPaymentId) {
-      await refundRepository.update(refundId, { status: 'FAILED', executionLockedAt: null });
+      await refundRepository.advance(refundId, 'FAILED', {
+        failedAt: new Date(),
+        executionLockedAt: null,
+        errorDescription: 'The original payment cannot be located.',
+      });
       throw new AppError(422, 'REFUND_NOT_POSSIBLE', 'The original payment cannot be located');
     }
 
@@ -821,12 +839,17 @@ export const refundService = {
         await refundRepository.update(refundId, { capacityReserved: true });
       } catch (error) {
         // Nothing was claimed and nothing was sent: the plan is void (a retry plans afresh), and
-        // the lock goes back so the refund can be retried.
+        // the refund goes back to what it was - a retried FAILED one stays FAILED, for staff.
         await this.cancelPlannedReversals(refundId, 'The refund could not claim its capacity');
-        await refundRepository.update(refundId, {
-          status: 'APPROVED',
-          executionLockedAt: null,
-        });
+        const released = await refundRepository.releaseExecution(
+          refundId,
+          claimedAt,
+          refund.status === 'FAILED' ? 'FAILED' : 'APPROVED',
+        );
+        if (!released) {
+          // M2 - nothing to undo: reconciliation took the claim over (it outlived its lease).
+          logger.warn({ refundNumber: refund.refundNumber }, 'refund claim was taken over');
+        }
         throw error;
       }
     }
@@ -1445,8 +1468,7 @@ export const refundService = {
        * provider what actually happened. Same rule as the stale lock: only something that can
        * verify is allowed to decide.
        */
-      await refundRepository.update(refundId, {
-        status: 'PENDING_VERIFICATION',
+      await refundRepository.advance(refundId, 'PENDING_VERIFICATION', {
         executionLockedAt: null,
         errorDescription: `Unverified: ${message}`.slice(0, 500),
       });
@@ -1469,8 +1491,7 @@ export const refundService = {
     await refundReservation.releaseAll(held.orderId, held.amountPaise, held.reservations);
     await this.cancelPlannedReversals(refundId, 'The refund did not go through');
 
-    await refundRepository.update(refundId, {
-      status: 'FAILED',
+    await refundRepository.advance(refundId, 'FAILED', {
       failedAt: new Date(),
       executionLockedAt: null,
       capacityReserved: false,
@@ -1517,7 +1538,13 @@ export const refundService = {
       });
     }
   },
-  /** H5 - the provider reversed the transfers itself; we record what it did and reverse nothing. */
+  /**
+   * H5 - the provider reversed the transfers itself; we record what it did and reverse nothing.
+   * One row per refund and leg: Razorpay's reversal goes on the row an earlier explicit attempt
+   * planned when that row holds nothing (`adoptProviderReversal`), else on a new row - and a leg
+   * already recorded, or whose row moved meanwhile, adds nothing to the leg (M2: no status is
+   * rewritten in place).
+   */
   async recordProviderReversals(
     refundId: string,
     reversals: { providerReversalId: string; providerTransferId: string; amountPaise: number }[],
@@ -1528,40 +1555,50 @@ export const refundService = {
       });
       if (!transfer) continue;
 
-      const existing = await prisma.transferReversal.findFirst({
+      const rows = await prisma.transferReversal.findMany({
         where: { refundId, paymentTransferId: transfer.id },
       });
+      if (rows.some((row) => row.status === 'PROCESSED')) continue;
 
-      await prisma.$transaction([
-        existing
-          ? prisma.transferReversal.update({
-              where: { id: existing.id },
-              data: {
-                providerReversalId: reversal.providerReversalId,
-                amountPaise: reversal.amountPaise,
-                status: 'PROCESSED',
-                processedAt: new Date(),
-              },
-            })
-          : prisma.transferReversal.create({
-              data: {
-                paymentTransferId: transfer.id,
-                refundId,
-                providerReversalId: reversal.providerReversalId,
-                amountPaise: reversal.amountPaise,
-                status: 'PROCESSED',
-                processedAt: new Date(),
-              },
-            }),
+      const reusable = rows.find(
+        (row) => (row.status === 'CANCELLED' || row.status === 'FAILED') && !row.providerReversalId,
+      );
+      const live = rows.find((row) =>
+        RESERVED_REVERSAL_STATUSES.includes(row.status as ReversalStatus),
+      );
+      const data = {
+        providerReversalId: reversal.providerReversalId,
+        amountPaise: reversal.amountPaise,
+        processedAt: new Date(),
+      };
+
+      await prisma.$transaction(async (tx) => {
+        const recorded = reusable
+          ? await transferReversalRepository.adoptProviderReversal(reusable.id, data, tx)
+          : !live &&
+            Boolean(
+              await tx.transferReversal.create({
+                data: { ...data, paymentTransferId: transfer.id, refundId, status: 'PROCESSED' },
+              }),
+            );
+        if (!recorded) {
+          // A planned row still live (only an explicit strategy plans one): the reversal job settles
+          // it by reading Razorpay back, and the ledger reports the leg until then.
+          logger.error(
+            { refundId, transferId: transfer.id, status: (reusable ?? live)?.status },
+            'a provider reversal met a live planned reversal; left for the reversal job',
+          );
+          return;
+        }
         // H2 - predicated, so a reversal can never take more than the transfer holds.
-        prisma.paymentTransfer.updateMany({
+        await tx.paymentTransfer.updateMany({
           where: {
             id: transfer.id,
             reversedPaise: { lte: transfer.amountPaise - reversal.amountPaise },
           },
           data: { reversedPaise: { increment: reversal.amountPaise } },
-        }),
-      ]);
+        });
+      });
     }
   },
 

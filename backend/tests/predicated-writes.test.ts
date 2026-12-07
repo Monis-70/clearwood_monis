@@ -134,6 +134,42 @@ describe('the contention register', () => {
         "refusal. Compare against the row's own columns instead — see PROJECT_CONTEXT §37.",
     ).toEqual([]);
   });
+
+  it('moves no money status with a plain update (M2)', () => {
+    /*
+     * Payments, refunds, transfers, reversals and webhook events change status only through a
+     * predicated write - `advance` (the predecessor tables in paymentStates.ts), a claim, or the
+     * undoing of one - so a stale writer matches nothing instead of moving a row backwards. A
+     * plain `update` of `status` is what the refund paths did before the Phase 3 sweep.
+     */
+    const SCOPE = /^(modules[\\/]payments[\\/]|repositories[\\/]payment\.repository\.ts$)/;
+    // The courier events' old release, used by tracking.service only: A-181, Phase 4.
+    const KNOWN = new Set(['webhookEvent']);
+
+    const scoped = sources.filter((file) => SCOPE.test(file.path));
+    const offenders: string[] = [];
+
+    for (const file of scoped) {
+      const flat = file.text.replace(/\r?\n/g, ' ');
+      const viaRepository = /\b(\w+Repository)\.update\(\s*[\w.!?]+,\s*\{([^}]*)\}/g;
+      const viaClient =
+        /\b(?:prisma|tx)\.(\w+)\.update\(\s*\{\s*where:\s*\{[^}]*\},\s*data:\s*\{([^}]*)\}/g;
+
+      for (const match of [...flat.matchAll(viaRepository), ...flat.matchAll(viaClient)]) {
+        if (!/\bstatus\b/.test(match[2]!) || KNOWN.has(match[1]!)) continue;
+        offenders.push(`${file.path}: ${match[0].slice(0, 90)}`);
+      }
+    }
+
+    // G1: the scope is the money code, and its predicated helper is in it.
+    expect(scoped.length).toBeGreaterThan(10);
+    expect(scoped.some((file) => file.text.includes('refundRepository.advance('))).toBe(true);
+    expect(
+      offenders,
+      "A status written by a plain update can move a row backwards: use the entity's `advance` " +
+        '(paymentStates.ts) or a claim - see PROJECT_CONTEXT §37.',
+    ).toEqual([]);
+  });
 });
 
 /* ---------------------------------- A-164: payout edits claim the version they were made from */

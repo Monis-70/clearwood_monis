@@ -178,6 +178,39 @@ describe('H7 - reserve, confirm, release', () => {
     });
     for (const transfer of transfers) expect(transfer.reversalReservedPaise).toBe(0);
   });
+
+  it('a FAILED refund retried without room stays FAILED, for staff, and is sent nowhere', async () => {
+    // The Phase 3 sweep (M2): releasing the claim used to write APPROVED whatever it was claimed
+    // from, so a failed refund dropped off the attention queue as if it were waiting its turn.
+    const order = await placeAndPayOrder({ qty: 2, slug: 'arjun-wingback-lounge-chair' });
+    const [retried, other] = await recordAmountOnlyRefunds(
+      order,
+      2,
+      Math.floor((order.paidPaise * 3) / 5),
+    );
+
+    mock.setScenario('refund-failure');
+    await expect(refundService.execute(retried!.id)).rejects.toThrow();
+    mock.setScenario('success');
+    await refundService.execute(other!.id);
+
+    const payment = await prisma.payment.findFirstOrThrow({
+      where: { orderId: order.orderId, status: 'CAPTURED' },
+    });
+    const sentBefore = (await paymentDriver.fetchRefundsForPayment(payment.providerPaymentId!))
+      .length;
+
+    await expect(refundService.execute(retried!.id)).rejects.toMatchObject({
+      code: 'REFUND_EXCEEDS_PAID',
+    });
+
+    const row = await prisma.refund.findUniqueOrThrow({ where: { id: retried!.id } });
+    expect(row.status).toBe('FAILED');
+    expect(row.executionLockedAt).toBeNull();
+    expect((await paymentDriver.fetchRefundsForPayment(payment.providerPaymentId!)).length).toBe(
+      sentBefore,
+    );
+  });
 });
 
 /* --------------------------------------------------- UNKNOWN holds, and what follows */

@@ -674,17 +674,38 @@ export const refundRepository = {
    *
    * A single conditional UPDATE decides the winner across every PM2 worker. The `executionLockedAt:
    * null` predicate is what makes it a claim: a refund already being executed has a lock, so the
-   * second caller's WHERE matches nothing and it is told so.
+   * second caller's WHERE matches nothing and it is told so. `at` is the claim's own mark, which
+   * `releaseExecution` matches.
    */
-  async claimForExecution(id: string, fromStatus: string): Promise<boolean> {
+  async claimForExecution(id: string, fromStatus: string, at = new Date()): Promise<boolean> {
     const { count } = await prisma.refund.updateMany({
       where: { id, status: fromStatus, executionLockedAt: null },
       data: {
         status: 'PROCESSING',
-        executionLockedAt: new Date(),
+        executionLockedAt: at,
         executionAttempt: { increment: 1 },
         version: { increment: 1 },
       },
+    });
+    return count === 1;
+  },
+
+  /**
+   * Gives back an execution claim that sent nothing: the refund returns to the status it was
+   * claimed from (APPROVED, or FAILED for a retry, which keeps it on the attention queue). Not a
+   * move in REFUND_PREDECESSORS but the undoing of a claim, so it is predicated on the claim
+   * itself - still PROCESSING under this claim's mark, with no provider refund - and false when
+   * anything else has taken the refund since.
+   */
+  async releaseExecution(
+    id: string,
+    claimedAt: Date,
+    backTo: 'APPROVED' | 'FAILED',
+    data: Prisma.RefundUpdateManyMutationInput = {},
+  ): Promise<boolean> {
+    const { count } = await prisma.refund.updateMany({
+      where: { id, status: 'PROCESSING', executionLockedAt: claimedAt, providerRefundId: null },
+      data: { ...data, status: backTo, executionLockedAt: null, version: { increment: 1 } },
     });
     return count === 1;
   },
@@ -1093,6 +1114,24 @@ export const transferReversalRepository = {
     const { count } = await tx.transferReversal.updateMany({
       where: { id, status: { in: [...REVERSAL_PREDECESSORS[to]] } },
       data: { ...data, status: to },
+    });
+    return count === 1;
+  },
+
+  /**
+   * H5 - Razorpay reversed a leg with the refund itself. Its reversal is recorded on the row an
+   * earlier attempt planned for that leg (one row per refund and leg), but only on a row that
+   * holds nothing and will never be sent: CANCELLED (that attempt sent nothing) or FAILED with no
+   * reversal of ours behind it. False when the row is anything else, or moved meanwhile.
+   */
+  async adoptProviderReversal(
+    id: string,
+    data: { providerReversalId: string; amountPaise: number; processedAt: Date },
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const { count } = await tx.transferReversal.updateMany({
+      where: { id, status: { in: ['CANCELLED', 'FAILED'] }, providerReversalId: null },
+      data: { ...data, status: 'PROCESSED' },
     });
     return count === 1;
   },
