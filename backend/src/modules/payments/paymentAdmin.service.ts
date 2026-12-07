@@ -134,12 +134,21 @@ export const paymentAdminService = {
       });
     }
 
-    const { version: _version, isPrimary, ...rest } = input;
-    const updated = await splitAccountRepository.update(id, rest);
+    const { version, isPrimary, ...rest } = input;
+    if (version === undefined) {
+      await splitAccountRepository.update(id, rest);
+    } else if (!(await splitAccountRepository.updateFromVersion(id, version, rest))) {
+      // A-164 - another edit from the same version landed between the check above and this write.
+      const current = await splitAccountRepository.findById(id);
+      throw new AppError(409, 'STALE_RESOURCE', 'Somebody else changed this account — reload', {
+        expected: version,
+        actual: current?.version ?? null,
+      });
+    }
 
     if (isPrimary) await splitAccountRepository.setPrimary(id);
 
-    return toAccountDto((await splitAccountRepository.findById(updated.id))!);
+    return toAccountDto((await splitAccountRepository.findById(id))!);
   },
 
   /* ------------------------------------------------------------ rules */
@@ -190,8 +199,18 @@ export const paymentAdminService = {
     const isActive = input.isActive ?? existing.isActive;
     await splitService.assertSingleRemainder(mode, isActive, id);
 
-    const { version: _version, ...rest } = input;
-    return toRuleDto(await splitRuleRepository.update(id, rest));
+    const { version, ...rest } = input;
+    if (version === undefined) return toRuleDto(await splitRuleRepository.update(id, rest));
+
+    if (!(await splitRuleRepository.updateFromVersion(id, version, rest))) {
+      // A-164 - another edit from the same version landed between the check above and this write.
+      const current = await splitRuleRepository.findById(id);
+      throw new AppError(409, 'STALE_RESOURCE', 'Somebody else changed this rule — reload', {
+        expected: version,
+        actual: current?.version ?? null,
+      });
+    }
+    return toRuleDto((await splitRuleRepository.findById(id))!);
   },
 
   async removeRule(id: string): Promise<void> {

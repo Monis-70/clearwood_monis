@@ -252,6 +252,14 @@ GET {{api}}/admin/payments/split-rules
 ### 22. And the accounts they pay.
 GET {{api}}/admin/payments/split-accounts
 
+### 22a. Edit a rule from the version it was loaded with (A-164): the version is claimed in the
+### write, so of two edits sent together from one version exactly one lands; the other answers 409
+### STALE_RESOURCE with `details { expected, actual }`. Send this twice: the second is the 409.
+PATCH {{api}}/admin/payments/split-rules/REPLACE_WITH_RULE_ID
+Content-Type: application/json
+
+{ "notes": "Reviewed", "version": 0 }
+
 ### 23. Retry only the FAILED payout legs. A successful transfer is never touched. Each leg is
 ### claimed first (FAILED → RETRYING), so two clicks at once send it once, and Razorpay is read
 ### back before anything is sent (A-018). `succeeded` counts legs Razorpay accepted; they are paid

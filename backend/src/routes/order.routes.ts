@@ -719,6 +719,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/payments/split-rules/{id}`,
   tags: ['Payments'],
   summary: 'Admin: update a split rule',
+  description:
+    'Send the `version` the edit was made from: it is claimed in the write (A-164), so of two ' +
+    'edits from one version exactly one lands and the other answers 409 STALE_RESOURCE with ' +
+    '`details { expected, actual }` - reload and edit again.',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: splitRuleUpdateSchema } } },
@@ -769,6 +773,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/payments/split-accounts/{id}`,
   tags: ['Payments'],
   summary: 'Admin: update a payout account',
+  description:
+    'Send the `version` the edit was made from: it is claimed in the write (A-164), so of two ' +
+    'edits from one version exactly one lands and the other answers 409 STALE_RESOURCE with ' +
+    '`details { expected, actual }` - reload and edit again.',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: splitAccountUpdateSchema } } },

@@ -1,8 +1,17 @@
+import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import request from 'supertest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { passwordService } from '../src/modules/auth/password.service';
+import {
+  splitAccountRepository,
+  splitRuleRepository,
+} from '../src/repositories/payment.repository';
 import { CONTENTION_CODES } from '../src/utils/conflictCodes';
 
 /**
@@ -124,5 +133,129 @@ describe('the contention register', () => {
       'A predicate pinned to a value the caller already read cannot tell a lost race from a ' +
         "refusal. Compare against the row's own columns instead — see PROJECT_CONTEXT §37.",
     ).toEqual([]);
+  });
+});
+
+/* ---------------------------------- A-164: payout edits claim the version they were made from */
+
+describe('two edits of one payout row from the same version: one lands (A-164)', () => {
+  const app = createApp();
+  const TAG = randomBytes(4).toString('hex');
+  const PASSWORD = 'Rosewood-Teak-2026';
+  let session: { cookie: string; csrf: string };
+
+  beforeAll(async () => {
+    const email = `predicated.${TAG}@clearwood.local`;
+    const role = await prisma.role.findUniqueOrThrow({ where: { code: 'SUPER_ADMIN' } });
+    const user = await prisma.adminUser.create({
+      data: {
+        email,
+        name: 'Predicated writes',
+        passwordHash: await passwordService.hash(PASSWORD),
+        status: 'ACTIVE',
+      },
+    });
+    await prisma.adminUserRole.create({ data: { adminUserId: user.id, roleId: role.id } });
+
+    const login = await request(app)
+      .post('/api/v1/admin/auth/login')
+      .send({ email, password: PASSWORD });
+    expect(login.status, JSON.stringify(login.body)).toBe(200);
+    const raw = login.headers['set-cookie'];
+    const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    session = {
+      cookie: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+      csrf:
+        cookies
+          .find((cookie) => cookie.startsWith('cw_adm_csrf='))
+          ?.split(';')[0]
+          ?.split('=')[1] ?? '',
+    };
+  });
+
+  const write = (method: 'post' | 'patch', url: string, body: object) =>
+    request(app)
+      [method](`/api/v1/admin/payments${url}`)
+      .set('Cookie', session.cookie)
+      .set('X-CSRF-Token', session.csrf)
+      .send(body);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /**
+   * Holds each of the first two reads of the row until both have happened, so both edits check
+   * the same version before either writes: the race is real every time, not when timing allows.
+   */
+  function bothReadFirst(repository: { findById(id: string): Promise<unknown> }) {
+    const real = repository.findById.bind(repository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+
+    vi.spyOn(repository, 'findById').mockImplementation(async (id: string) => {
+      const row = await real(id);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return row as never;
+    });
+  }
+
+  /** Two edits sent together, both from `version`: their statuses. */
+  async function race(url: string, version: number, edits: [object, object]) {
+    const answers = await Promise.all(
+      edits.map((edit) => write('patch', url, { ...edit, version })),
+    );
+    return answers.map((answer) => answer.status).sort();
+  }
+
+  it('lets one of two simultaneous split account edits through and refuses the other', async () => {
+    const created = await write('post', '/split-accounts', {
+      key: `RACE_${TAG}`,
+      name: 'Race workshop',
+      providerAccountId: `acc_test_race_${TAG}`,
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const account = created.body.data as { id: string; version: number };
+
+    bothReadFirst(splitAccountRepository);
+    const statuses = await race(`/split-accounts/${account.id}`, account.version, [
+      { name: 'First edit' },
+      { name: 'Second edit' },
+    ]);
+
+    expect(statuses).toEqual([200, 409]);
+    expect(
+      await prisma.splitAccount.findUniqueOrThrow({ where: { id: account.id } }),
+    ).toMatchObject({ version: account.version + 1 });
+  });
+
+  it('lets one of two simultaneous split rule edits through and refuses the other', async () => {
+    const created = await write('post', '/split-rules', {
+      code: `race-${TAG}`,
+      name: 'Race rule',
+      mode: 'FIXED',
+      valuePaise: 25_000,
+      recipientKey: 'PARTNER_A',
+      priority: 50,
+      isActive: false,
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const rule = created.body.data as { id: string; version: number };
+
+    bothReadFirst(splitRuleRepository);
+    const statuses = await race(`/split-rules/${rule.id}`, rule.version, [
+      { valuePaise: 30_000 },
+      { valuePaise: 40_000 },
+    ]);
+
+    expect(statuses).toEqual([200, 409]);
+    expect(await prisma.splitRule.findUniqueOrThrow({ where: { id: rule.id } })).toMatchObject({
+      version: rule.version + 1,
+    });
   });
 });

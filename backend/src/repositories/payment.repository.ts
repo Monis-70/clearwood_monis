@@ -434,6 +434,22 @@ export const splitAccountRepository = {
     });
   },
 
+  /**
+   * A-164 - an edit claims the version it was made from in the write itself, so of two edits from
+   * one version exactly one lands; false when the row moved on first.
+   */
+  async updateFromVersion(
+    id: string,
+    version: number,
+    data: Prisma.SplitAccountUpdateManyMutationInput,
+  ): Promise<boolean> {
+    const { count } = await prisma.splitAccount.updateMany({
+      where: { id, version },
+      data: { ...data, version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
   /** Only one account may be primary; demoting the others is part of the same write. */
   async setPrimary(id: string): Promise<void> {
     await prisma.$transaction([
@@ -502,6 +518,19 @@ export const splitRuleRepository = {
       where: { id },
       data: { ...data, version: { increment: 1 } },
     });
+  },
+
+  /** A-164 - as `splitAccountRepository.updateFromVersion`: the edit claims its version. */
+  async updateFromVersion(
+    id: string,
+    version: number,
+    data: Prisma.SplitRuleUpdateManyMutationInput,
+  ): Promise<boolean> {
+    const { count } = await prisma.splitRule.updateMany({
+      where: { id, version },
+      data: { ...data, version: { increment: 1 } },
+    });
+    return count === 1;
   },
 
   remove(id: string) {
