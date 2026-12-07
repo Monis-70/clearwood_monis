@@ -260,6 +260,9 @@ npm run check:production
 - **`OK - every production secret has a real value`** → proceed.
 - A list of key names → those keys still hold their `.env.example` placeholder, or are too short.
   Fix every one. The application **will refuse to boot** otherwise; the same check runs at startup.
+- With `RAZORPAY_ENABLED=true` it also requires `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` as
+  Razorpay issued them and `RAZORPAY_WEBHOOK_SECRET` (32+ random characters, the same on the
+  webhook in Razorpay's dashboard), and refuses the mock driver's committed values (D4).
 
 It prints key names only, never values.
 

@@ -1,6 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
+import {
+  MOCK_KEY_ID,
+  MOCK_KEY_SECRET,
+  MOCK_WEBHOOK_SECRET,
+} from '../drivers/payment/mock.credentials';
+
 /**
  * Production refuses to boot while a secret is still the value shipped in `.env.example`.
  *
@@ -37,10 +43,31 @@ export const OPTIONAL_GUARDED_SECRETS = ['INTERNAL_SSR_TOKEN'] as const;
 /** Development switches production must never run with (BC-28: the outbox publishes tokens). */
 export const DEVELOPMENT_ONLY_FLAGS = ['DEV_OUTBOX_ENABLED', 'JOBS_IN_PROCESS'] as const;
 
+/**
+ * D4 (Phase 3) - Razorpay switched on (`RAZORPAY_ENABLED=true`) needs its key pair and its webhook
+ * secret, and never the mock driver's committed ones: production refuses to boot rather than run
+ * with no online payment, or with webhooks anybody could sign. Razorpay issues the key pair; the
+ * webhook secret is the owner's own choice, so it is held to the app's own length.
+ */
+export const RAZORPAY_SECRETS = [
+  'RAZORPAY_KEY_ID',
+  'RAZORPAY_KEY_SECRET',
+  'RAZORPAY_WEBHOOK_SECRET',
+] as const;
+
+const COMMITTED_RAZORPAY_VALUES: readonly string[] = [
+  MOCK_KEY_ID,
+  MOCK_KEY_SECRET,
+  MOCK_WEBHOOK_SECRET,
+];
+
 /** Short enough that swapping a placeholder for "abc" does not pass. */
 const MINIMUM_LENGTH: Record<string, number> = {
   ADMIN_SEED_EMAIL: 6,
   ADMIN_SEED_PASSWORD: 12,
+  // An identifier, not a secret: it only has to be there.
+  RAZORPAY_KEY_ID: 1,
+  RAZORPAY_KEY_SECRET: 16,
 };
 
 const DEFAULT_MINIMUM_LENGTH = 32;
@@ -64,6 +91,7 @@ export interface SecretProblem {
   key: string;
   reason:
     | 'still the placeholder from .env.example'
+    | 'a development value committed to this repository'
     | 'too short to be a real secret'
     | 'not set'
     | 'must be false in production';
@@ -106,6 +134,22 @@ export function findPlaceholderSecrets(
 
   for (const key of DEVELOPMENT_ONLY_FLAGS) {
     if (env[key] === 'true') problems.push({ key, reason: 'must be false in production' });
+  }
+
+  if (env.RAZORPAY_ENABLED === 'true') {
+    for (const key of RAZORPAY_SECRETS) {
+      const value = env[key];
+
+      if (value === undefined || value === '') {
+        problems.push({ key, reason: 'not set' });
+      } else if (placeholders.get(key) === value) {
+        problems.push({ key, reason: 'still the placeholder from .env.example' });
+      } else if (COMMITTED_RAZORPAY_VALUES.includes(value)) {
+        problems.push({ key, reason: 'a development value committed to this repository' });
+      } else if (value.length < (MINIMUM_LENGTH[key] ?? DEFAULT_MINIMUM_LENGTH)) {
+        problems.push({ key, reason: 'too short to be a real secret' });
+      }
+    }
   }
 
   return problems;

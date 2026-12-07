@@ -2486,6 +2486,13 @@ does nothing.
 `npm run check:production` runs the same logic on demand. It is deliberately NOT part of
 `npm run check`: it fails by design today, and a check people learn to ignore is worse than none.
 
+**Razorpay switched on (D4, Phase 3).** With `RAZORPAY_ENABLED=true` the same check requires
+`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` (16+ characters, as Razorpay issued it) and
+`RAZORPAY_WEBHOOK_SECRET` (the owner's choice, held to the 32 characters of the app's own secrets),
+and refuses the mock driver's committed credentials (`drivers/payment/mock.credentials.ts`, the one
+copy). Production refuses to boot rather than run with no online payment or with webhooks anybody
+could sign.
+
 The admin user currently in production was seeded as `admin@clearwood.local` with the placeholder
 password. The boot refusal is what makes that safe to have done.
 

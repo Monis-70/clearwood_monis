@@ -8,6 +8,7 @@ import {
   findPlaceholderSecrets,
   readExamplePlaceholders,
 } from '../src/config/productionSecrets';
+import { MOCK_KEY_ID, MOCK_KEY_SECRET } from '../src/drivers/payment';
 
 /**
  * Production must not start while a secret is still the value shipped in `.env.example`.
@@ -100,5 +101,66 @@ describe('production refuses to boot on a placeholder secret', () => {
     // G1: proves the boot reached app construction, not merely that nothing threw.
     const app = createApp();
     expect(typeof app.listen).toBe('function');
+  });
+});
+
+describe('Razorpay switched on needs its own keys and webhook secret (D4)', () => {
+  const RAZORPAY_KEYS = ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET'];
+
+  const real: Record<string, string> = Object.fromEntries(
+    GUARDED_SECRETS.map((key) => [
+      key,
+      key === 'ADMIN_SEED_EMAIL' ? 'owner@clearwoodfurnitures.com' : 'x'.repeat(48),
+    ]),
+  );
+
+  it('refuses RAZORPAY_ENABLED=true without the key pair and the webhook secret, naming each', () => {
+    expect(findPlaceholderSecrets({ ...real, RAZORPAY_ENABLED: 'true' }, placeholders)).toEqual(
+      RAZORPAY_KEYS.map((key) => ({ key, reason: 'not set' })),
+    );
+    // G1: the same values with Razorpay off pass, so the refusal is the switch's.
+    expect(findPlaceholderSecrets({ ...real, RAZORPAY_ENABLED: 'false' }, placeholders)).toEqual(
+      [],
+    );
+  });
+
+  it("refuses the mock's committed credentials and a short webhook secret", () => {
+    const problems = findPlaceholderSecrets(
+      {
+        ...real,
+        RAZORPAY_ENABLED: 'true',
+        RAZORPAY_KEY_ID: MOCK_KEY_ID,
+        RAZORPAY_KEY_SECRET: MOCK_KEY_SECRET,
+        RAZORPAY_WEBHOOK_SECRET: 'whsec-too-short',
+      },
+      placeholders,
+    );
+
+    expect(problems).toEqual([
+      { key: 'RAZORPAY_KEY_ID', reason: 'a development value committed to this repository' },
+      { key: 'RAZORPAY_KEY_SECRET', reason: 'a development value committed to this repository' },
+      { key: 'RAZORPAY_WEBHOOK_SECRET', reason: 'too short to be a real secret' },
+    ]);
+  });
+
+  it('accepts keys Razorpay issued with a long webhook secret, and will not boot without them', () => {
+    const issued = {
+      RAZORPAY_ENABLED: 'true',
+      RAZORPAY_KEY_ID: 'rzp_live_configcheck01',
+      RAZORPAY_KEY_SECRET: 'k'.repeat(24),
+      RAZORPAY_WEBHOOK_SECRET: 'w'.repeat(40),
+    };
+    expect(findPlaceholderSecrets({ ...real, ...issued }, placeholders)).toEqual([]);
+
+    let message = '';
+    try {
+      assertProductionSecrets(
+        { NODE_ENV: 'production', ...real, RAZORPAY_ENABLED: 'true' },
+        exampleFile,
+      );
+    } catch (error) {
+      message = String((error as Error).message);
+    }
+    for (const key of RAZORPAY_KEYS) expect(message).toContain(key);
   });
 });

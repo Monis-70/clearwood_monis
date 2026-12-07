@@ -19,6 +19,7 @@ import type {
   ProviderTransferRequest,
 } from './payment.driver';
 import { ProviderCallError, webhookEntity, webhookEventId } from './payment.driver';
+import { MOCK_KEY_ID, MOCK_KEY_SECRET, MOCK_WEBHOOK_SECRET } from './mock.credentials';
 import {
   razorpayShapes,
   type RazorpayOrderStatus,
@@ -44,9 +45,7 @@ import {
  * ordering ₹x.99 — see `scenarioForAmount`.
  */
 
-export const MOCK_KEY_ID = 'rzp_test_mock0000000000';
-export const MOCK_KEY_SECRET = 'mock_key_secret_for_tests_only';
-export const MOCK_WEBHOOK_SECRET = 'mock_webhook_secret_for_tests_only';
+export { MOCK_KEY_ID, MOCK_KEY_SECRET, MOCK_WEBHOOK_SECRET } from './mock.credentials';
 
 export type MockScenario =
   | 'success'
