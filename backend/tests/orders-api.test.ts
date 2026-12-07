@@ -1862,6 +1862,13 @@ describe('cancellation', () => {
           select: { amountPaise: true, status: true },
         }),
       ).toEqual([{ amountPaise: order.amountPaise, status: 'REQUESTED' }]);
+      // Phase 3: and the shopper is told it has started, for the whole amount, with no date.
+      expect((await as(session).get(path)).body.data.refund).toEqual({
+        state: 'REQUESTED',
+        pendingPaise: order.amountPaise,
+        refundedPaise: 0,
+        lastProcessedAt: null,
+      });
 
       const again = await as(session).post(`${path}/cancel`).send({ reason: 'CUSTOMER_REQUEST' });
       expect(again.status).toBe(409);

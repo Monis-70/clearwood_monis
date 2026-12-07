@@ -247,6 +247,16 @@ export type VerifyPaymentOutcome = (typeof VERIFY_PAYMENT_OUTCOMES)[number];
 export const VerifyPaymentOutcome = enumFrom(VERIFY_PAYMENT_OUTCOMES);
 
 /**
+ * Phase 3 - the money going back on an order, as the shopper is told it (the words are in
+ * docs/handoff/STOREFRONT.md). REQUESTED: started, waiting for staff or its turn; PROCESSING:
+ * Razorpay has it and the bank credits it in a few working days; PROCESSED: back with the shopper;
+ * ATTENTION: our team is resolving it - never promise a date.
+ */
+export const SHOPPER_REFUND_STATES = ['REQUESTED', 'PROCESSING', 'PROCESSED', 'ATTENTION'] as const;
+export type ShopperRefundState = (typeof SHOPPER_REFUND_STATES)[number];
+export const ShopperRefundState = enumFrom(SHOPPER_REFUND_STATES);
+
+/**
  * A-040, BC-40 - why an entry is on `GET /admin/payments/attention`. Each names one failure a
  * person must look at; docs/handoff/ADMIN.md gives the words and what to do for each.
  */

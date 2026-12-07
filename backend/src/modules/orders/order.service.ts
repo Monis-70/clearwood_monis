@@ -32,6 +32,7 @@ import type {
   PaymentDto,
   PaymentTransferDto,
   RefundDto,
+  ShopperRefundDto,
   SplitAllocationDto,
   StockReservationDto,
 } from '@shared/types/order';
@@ -201,9 +202,60 @@ function windowClosedMessage(hours: number): string {
     : 'Orders cannot be cancelled online. Contact us and we will help.';
 }
 
+/** What `shopperRefund` reads of a refund. */
+export interface RefundForShopper {
+  status: string;
+  amountPaise: number;
+  processedAt: Date | null;
+}
+
+/**
+ * Phase 3 - an order's refunds summed up for the shopper (OrderDto.refund; the words are in
+ * docs/handoff/STOREFRONT.md). The least settled refund decides the state: one our team must
+ * resolve (FAILED, or held for verification with Razorpay) is ATTENTION and promises no date;
+ * then one at Razorpay (PROCESSING); then one requested or approved; else all are PROCESSED.
+ * Rejected and cancelled refunds never moved money and are left out; none left is null.
+ */
+export function shopperRefund(refunds: readonly RefundForShopper[]): ShopperRefundDto | null {
+  const counted = refunds.filter(
+    (refund) => refund.status !== 'REJECTED' && refund.status !== 'CANCELLED',
+  );
+  if (counted.length === 0) return null;
+
+  const has = (...statuses: string[]) => counted.some((refund) => statuses.includes(refund.status));
+  const processed = counted.filter((refund) => refund.status === 'PROCESSED');
+  const sum = (rows: readonly RefundForShopper[]) =>
+    rows.reduce((total, refund) => total + refund.amountPaise, 0);
+  const last = processed.reduce<Date | null>(
+    (latest, refund) =>
+      refund.processedAt && (!latest || refund.processedAt > latest) ? refund.processedAt : latest,
+    null,
+  );
+
+  return {
+    state: has('FAILED', 'PENDING_VERIFICATION')
+      ? 'ATTENTION'
+      : has('PROCESSING')
+        ? 'PROCESSING'
+        : has('REQUESTED', 'APPROVED')
+          ? 'REQUESTED'
+          : 'PROCESSED',
+    pendingPaise: sum(counted.filter((refund) => refund.status !== 'PROCESSED')),
+    refundedPaise: sum(processed),
+    lastProcessedAt: last?.toISOString() ?? null,
+  };
+}
+
 export const orderService = {
-  /** `window`: the shopper's cancellation window (A-037); staff views pass none. */
-  toDto(order: OrderWithDetail, window?: CancelWindow): OrderDto {
+  /**
+   * `window`: the shopper's cancellation window (A-037); staff views pass none. `refunds`: the
+   * order's refunds (`refundRepository.forOrder`), summed up in `refund`.
+   */
+  toDto(
+    order: OrderWithDetail,
+    window: CancelWindow | undefined,
+    refunds: readonly RefundForShopper[],
+  ): OrderDto {
     const shipping = order.addresses.find((row) => row.type === 'SHIPPING');
     const billing = order.addresses.find((row) => row.type === 'BILLING');
 
@@ -248,6 +300,7 @@ export const orderService = {
       cancelledAt: order.cancelledAt?.toISOString() ?? null,
       cancelReason: order.cancelReason,
       ...cancelFlags(order, window),
+      refund: shopperRefund(refunds),
       expiresAt: order.expiresAt?.toISOString() ?? null,
       createdAt: order.createdAt.toISOString(),
       version: order.version,
@@ -283,7 +336,7 @@ export const orderService = {
     if (!order || order.customerId !== customerId) {
       throw AppError.notFound('Order not found', { orderNumber });
     }
-    return this.toDto(order, await this.shopperWindow());
+    return this.toDto(order, await this.shopperWindow(), await refundRepository.forOrder(order.id));
   },
 
   /** A-037 - the cancellation window a shopper is held to, from the payment settings. */
@@ -432,7 +485,7 @@ export const orderService = {
 
     await notificationService.dispatch('ORDER_CANCELLED', { orderId: cancelled.id });
 
-    return this.toDto(cancelled);
+    return this.toDto(cancelled, undefined, await refundRepository.forOrder(cancelled.id));
   },
 
   /**
@@ -499,7 +552,10 @@ export const orderService = {
         actorName: actor.actorName,
         isCustomerVisible: input.isCustomerVisible,
       });
-      return { order: this.toDto(updated), from };
+      return {
+        order: this.toDto(updated, undefined, await refundRepository.forOrder(updated.id)),
+        from,
+      };
     } catch (error) {
       // The state machine lists every legal next step; this endpoint offers only its own.
       if (error instanceof AppError && error.code === 'INVALID_ORDER_TRANSITION') {
@@ -570,7 +626,7 @@ export const orderService = {
 
     return {
       ...row,
-      order: this.toDto(order),
+      order: this.toDto(order, undefined, refunds),
       payments: payments.map((payment): PaymentDto => ({
         id: payment.id,
         provider: payment.provider as PaymentProvider,

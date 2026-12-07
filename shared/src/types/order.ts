@@ -15,6 +15,7 @@ import type {
   RefundStatus,
   ReservationStatus,
   SettlementStatus,
+  ShopperRefundState,
   SplitBasis,
   SplitMode,
   SplitScope,
@@ -163,9 +164,26 @@ export interface OrderDto {
    * order is not cancellable, not yet confirmed, or seen by staff, who may cancel at any time.
    */
   cancellableUntil: string | null;
+  /**
+   * Phase 3 - the money going back on this order, as the shopper is told it; null when no refund
+   * was ever asked for (rejected and cancelled refunds do not count).
+   */
+  refund: ShopperRefundDto | null;
   expiresAt: string | null;
   createdAt: string;
   version: number;
+}
+
+/** Phase 3 - the refunds of an order, summed up for the shopper (docs/handoff/STOREFRONT.md). */
+export interface ShopperRefundDto {
+  /** The least settled refund decides: ATTENTION, then PROCESSING, then REQUESTED, else PROCESSED. */
+  state: ShopperRefundState;
+  /** Paise still to go back: refunds requested, approved, at Razorpay, or with our team. */
+  pendingPaise: number;
+  /** Paise already back with the shopper (processed refunds). */
+  refundedPaise: number;
+  /** When the latest refund was processed; null until one is. */
+  lastProcessedAt: string | null;
 }
 
 /** What a guest sees from `/orders/track` — deliberately narrower than `OrderDto`. */

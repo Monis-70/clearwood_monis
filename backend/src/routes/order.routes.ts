@@ -6,6 +6,7 @@ import {
   CHECKOUT_UNAVAILABLE_CODES,
   COD_GUEST_VERIFICATION_MODES,
   PAYMENT_PROVIDERS,
+  SHOPPER_REFUND_STATES,
 } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
@@ -181,6 +182,19 @@ const orderSchema = registry.register(
         .describe(
           "A-037: until when the shopper may cancel by themselves (the settings' window from " +
             'placedAt); null when no window applies or on the admin view',
+        ),
+      refund: z
+        .object({
+          state: z.enum(SHOPPER_REFUND_STATES),
+          pendingPaise: z.number().int(),
+          refundedPaise: z.number().int(),
+          lastProcessedAt: z.string().nullable(),
+        })
+        .nullable()
+        .describe(
+          'Phase 3: the money going back on this order, as the shopper is told it (null when no ' +
+            'refund was asked for). The least settled refund decides `state`: ATTENTION (our team ' +
+            'is resolving it - promise no date), PROCESSING (at Razorpay), REQUESTED, PROCESSED',
         ),
     })
     .passthrough(),
