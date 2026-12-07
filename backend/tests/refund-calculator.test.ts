@@ -1,9 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
+import type {
+  PriceRequest,
+  PricingContext,
+  PricingLineContext,
+  PricingSettings,
+} from '@shared/types/pricing';
+
+import { calculate } from '../src/modules/pricing/pricing.engine';
 import {
   calculateRefund,
+  linesThatNoLongerFit,
   RefundCalculationError,
   remainingQty,
+  withOpenClaims,
+  type OpenRefundClaim,
+  type RefundComputation,
   type RefundOrderContext,
   type RefundableLine,
 } from '../src/modules/payments/refund/refundCalculator';
@@ -219,6 +231,436 @@ describe('refundCalculator', () => {
   it('ignores units that were cancelled before dispatch', () => {
     const partlyCancelled = line({ qty: 3, cancelledQty: 1 });
     expect(remainingQty(partlyCancelled)).toBe(2);
+  });
+});
+
+/* ------------------------------------- A-036 / A-075: tax per head, shipping and rounding */
+
+/** What booking a refund does to the order the next refund reads (applyToOrder, in memory). */
+function booked(context: RefundOrderContext, result: RefundComputation): RefundOrderContext {
+  return {
+    ...context,
+    refundedPaise: context.refundedPaise + result.totalPaise,
+    refundedShippingPaise: (context.refundedShippingPaise ?? 0) + result.shippingPaise,
+    refundedRoundingPaise: (context.refundedRoundingPaise ?? 0) + result.roundingPaise,
+    lines: context.lines.map((entry) => {
+      const taken = result.lines.find((item) => item.orderItemId === entry.orderItemId);
+      return taken
+        ? {
+            ...entry,
+            refundedQty: entry.refundedQty + taken.qty,
+            refundedAmountPaise: entry.refundedAmountPaise + taken.amountPaise,
+            refundedCgstPaise: (entry.refundedCgstPaise ?? 0) + taken.cgstPaise,
+            refundedSgstPaise: (entry.refundedSgstPaise ?? 0) + taken.sgstPaise,
+            refundedIgstPaise: (entry.refundedIgstPaise ?? 0) + taken.igstPaise,
+          }
+        : entry;
+    }),
+  };
+}
+
+/** A computed refund as the claim it makes while it waits (A-017). */
+function claimOf(result: RefundComputation): OpenRefundClaim {
+  return {
+    amountPaise: result.totalPaise,
+    capacityReserved: false,
+    shippingPaise: result.shippingPaise,
+    roundingPaise: result.roundingPaise,
+    items: result.lines.map((item) => ({
+      orderItemId: item.orderItemId,
+      qty: item.qty,
+      amountPaise: item.amountPaise,
+      cgstPaise: item.cgstPaise,
+      sgstPaise: item.sgstPaise,
+      igstPaise: item.igstPaise,
+    })),
+  };
+}
+
+function total(values: number[]): number {
+  return values.reduce((sum, value) => sum + value, 0);
+}
+
+describe('A-075 - the tax of successive refunds of one line', () => {
+  // Three units taxed 100 paise intra-state: 50 CGST + 50 SGST on 556 paise of goods.
+  const taxedLine = () =>
+    order({
+      lines: [
+        line({
+          qty: 3,
+          unitPricePaise: 185,
+          lineSubtotalPaise: 556,
+          taxablePaise: 556,
+          taxPaise: 100,
+          cgstPaise: 50,
+          sgstPaise: 50,
+          lineTotalPaise: 656,
+        }),
+      ],
+    });
+
+  it('returns exactly the line’s 100 paise over three single-unit refunds, each booked first', () => {
+    let context = taxedLine();
+    const refunds: RefundComputation[] = [];
+    for (let unit = 0; unit < 3; unit += 1) {
+      const result = calculateRefund(context, [{ orderItemId: 'item-1', qty: 1 }]);
+      refunds.push(result);
+      context = booked(context, result);
+    }
+
+    expect(total(refunds.map((refund) => refund.taxPaise))).toBe(100);
+    expect(total(refunds.map((refund) => refund.cgstPaise))).toBe(50);
+    expect(total(refunds.map((refund) => refund.sgstPaise))).toBe(50);
+    expect(total(refunds.map((refund) => refund.totalPaise))).toBe(656);
+  });
+
+  it('claims exactly the line’s tax with three pending refunds, which fit in any execution order', () => {
+    const claims: OpenRefundClaim[] = [];
+    const refunds: RefundComputation[] = [];
+    for (let unit = 0; unit < 3; unit += 1) {
+      const result = calculateRefund(withOpenClaims(taxedLine(), claims), [
+        { orderItemId: 'item-1', qty: 1 },
+      ]);
+      refunds.push(result);
+      claims.push(claimOf(result));
+    }
+    expect(total(refunds.map((refund) => refund.cgstPaise))).toBe(50);
+    expect(total(refunds.map((refund) => refund.sgstPaise))).toBe(50);
+
+    // Executed last first: each must still fit what the booked ones and the waiting ones leave.
+    let context = taxedLine();
+    const waiting = new Set([0, 1, 2]);
+    for (const index of [2, 0, 1]) {
+      waiting.delete(index);
+      const others = [...waiting].map((other) => claims[other]!);
+      expect(linesThatNoLongerFit(withOpenClaims(context, others), refunds[index]!.lines)).toEqual(
+        [],
+      );
+      context = booked(context, refunds[index]!);
+    }
+    expect(context.lines[0]).toMatchObject({
+      refundedQty: 3,
+      refundedAmountPaise: 656,
+      refundedCgstPaise: 50,
+      refundedSgstPaise: 50,
+    });
+  });
+});
+
+describe('A-036 - the delivery charge, its tax and the rounding', () => {
+  // Two units: 10,000 paise of goods and 1,000 of delivery, taxed 18 % intra-state on 11,000 -
+  // 990 CGST + 990 SGST, of which 90 + 90 is the delivery's. 12,980 rounded to 13,000.
+  const delivered = () =>
+    order({
+      lines: [
+        line({
+          qty: 2,
+          unitPricePaise: 5_000,
+          lineSubtotalPaise: 10_000,
+          taxablePaise: 11_000,
+          taxPaise: 1_980,
+          cgstPaise: 990,
+          sgstPaise: 990,
+          lineTotalPaise: 11_980,
+        }),
+      ],
+      shippingPaise: 1_000,
+      roundingPaise: 20,
+      grandTotalPaise: 13_000,
+      paidPaise: 13_000,
+    });
+
+  it('returns the goods’ tax with goods, and the delivery’s tax and the rounding with the last', () => {
+    const first = calculateRefund(delivered(), [{ orderItemId: 'item-1', qty: 1 }]);
+    expect(first).toMatchObject({
+      totalPaise: 5_900,
+      cgstPaise: 450,
+      sgstPaise: 450,
+      shippingPaise: 0,
+      roundingPaise: 0,
+    });
+
+    const last = calculateRefund(booked(delivered(), first), [{ orderItemId: 'item-1', qty: 1 }]);
+    expect(last).toMatchObject({
+      shippingPaise: 1_000,
+      shippingCgstPaise: 90,
+      shippingSgstPaise: 90,
+      cgstPaise: 540,
+      roundingPaise: 20,
+      totalPaise: 7_100,
+    });
+    expect(first.totalPaise + last.totalPaise).toBe(13_000);
+    expect(first.cgstPaise + last.cgstPaise).toBe(990);
+  });
+
+  it('gives the delivery back once: a later refund leaves it out, claimed or booked', () => {
+    const early = calculateRefund(delivered(), [{ orderItemId: 'item-1', qty: 1 }], {
+      includeShipping: true,
+    });
+    expect(early.totalPaise).toBe(5_900 + 1_180);
+
+    for (const context of [
+      withOpenClaims(delivered(), [claimOf(early)]),
+      booked(delivered(), early),
+    ]) {
+      const rest = calculateRefund(context, [{ orderItemId: 'item-1', qty: 1 }], {
+        includeShipping: true,
+      });
+      expect(rest).toMatchObject({
+        shippingPaise: 0,
+        shippingCgstPaise: 0,
+        roundingPaise: 20,
+        totalPaise: 5_920,
+      });
+    }
+  });
+
+  it('with no unit left, refunds what is left of the order: the delivery and its tax', () => {
+    const goods = calculateRefund(delivered(), [{ orderItemId: 'item-1', qty: 2 }], {
+      includeShipping: false,
+    });
+    expect(goods).toMatchObject({ shippingPaise: 0, roundingPaise: 20, totalPaise: 11_820 });
+
+    const rest = calculateRefund(booked(delivered(), goods), [], { includeShipping: true });
+    expect(rest).toMatchObject({ shippingPaise: 1_000, roundingPaise: 0, totalPaise: 1_180 });
+    expect(goods.totalPaise + rest.totalPaise).toBe(13_000);
+
+    // While a unit is left, a refund still has to name one.
+    expect(() => calculateRefund(delivered(), [], { includeShipping: true })).toThrow(
+      /at least one line/,
+    );
+  });
+
+  it('splits the same way when the prices included the tax', () => {
+    // 11,800 of goods (10,000 + 1,800 tax) and 1,180 of delivery (1,000 + 180), 18 % intra-state.
+    const inclusive = order({
+      pricesIncludeTax: true,
+      lines: [
+        line({
+          qty: 2,
+          unitPricePaise: 5_900,
+          lineSubtotalPaise: 11_800,
+          taxablePaise: 11_000,
+          taxPaise: 1_980,
+          cgstPaise: 990,
+          sgstPaise: 990,
+          lineTotalPaise: 11_800,
+        }),
+      ],
+      shippingPaise: 1_180,
+      grandTotalPaise: 12_980,
+      paidPaise: 12_980,
+    });
+
+    expect(calculateRefund(inclusive, [{ orderItemId: 'item-1', qty: 2 }])).toMatchObject({
+      goodsPaise: 10_000,
+      cgstPaise: 990,
+      sgstPaise: 990,
+      shippingPaise: 1_000,
+      shippingCgstPaise: 90,
+      shippingSgstPaise: 90,
+      totalPaise: 12_980,
+    });
+  });
+});
+
+/* -------------------------------- every refund sequence adds up, on orders the engine priced */
+
+/** mulberry32: the same orders and the same refund sequences on every run. */
+function seeded(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A random order priced by the real engine, as checkout freezes it onto the order (L2). */
+function pricedOrder(random: () => number, index: number): RefundOrderContext {
+  const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!;
+  const settings: PricingSettings = {
+    pricesIncludeTax: random() < 0.3,
+    sellerStateCode: 'MH',
+    defaultPlaceOfSupply: 'MH',
+    shippingTaxable: random() < 0.8,
+    shippingTaxRateBp: 1_800,
+    roundTotalToRupee: random() < 0.7,
+    freeShippingThresholdPaise: 5_000_000,
+    showSavingsBadge: false,
+    minOrderValuePaise: 0,
+  };
+
+  const lines: PricingLineContext[] = Array.from(
+    { length: 1 + Math.floor(random() * 3) },
+    (_, n) => ({
+      lineId: `L${n}`,
+      productId: `p${n}`,
+      productName: `Product ${n}`,
+      productSlug: `product-${n}`,
+      variantId: `v${n}`,
+      variantSku: `SKU-${n}`,
+      baseUnitPaise: 1_000 + Math.floor(random() * 3_000_000),
+      listPricePaise: null,
+      categoryIds: [],
+      collectionIds: [],
+      brandId: null,
+      optionValueIds: [],
+      taxClass: {
+        id: `tax-${n}`,
+        code: 'GST',
+        rateBp: pick([0, 500, 1_200, 1_800, 2_800]),
+        hsnCode: '9403',
+      },
+      isMadeToOrder: false,
+      leadTimeDays: null,
+      weightGrams: 5_000,
+      adjustments: [],
+      tiers: [],
+      priceListItems: [],
+    }),
+  );
+
+  const context: PricingContext = {
+    settings,
+    customerGroup: null,
+    customerId: null,
+    isFirstOrder: false,
+    channel: 'WEB',
+    buyerStateCode: pick(['MH', 'KA']),
+    pincode: '400001',
+    lines,
+    coupon:
+      random() < 0.4
+        ? {
+            id: 'c-ten',
+            code: 'TEN',
+            name: 'Ten off',
+            type: 'PERCENT',
+            valueBp: 1_000,
+            valuePaise: null,
+            minSubtotalPaise: null,
+            maxDiscountPaise: null,
+            isStackable: false,
+            isAutoApply: false,
+            firstOrderOnly: false,
+            appliesTo: null,
+            termsText: null,
+          }
+        : null,
+    autoCoupons: [],
+    discountRules: [],
+    shippingRates: [
+      {
+        id: 'rate-1',
+        zoneId: 'zone-1',
+        zoneCode: 'METRO',
+        method: 'STANDARD',
+        name: 'Standard delivery',
+        conditionType: 'PRICE',
+        minValue: null,
+        maxValue: null,
+        basePaise: pick([0, 4_999, 49_900, 99_900]),
+        perUnitPaise: null,
+        freeAbovePaise: null,
+        etaMinDays: 2,
+        etaMaxDays: 5,
+        priority: 10,
+      },
+    ],
+    shippingZoneCode: null,
+  };
+  const request: PriceRequest = {
+    lines: lines.map((entry) => ({
+      lineId: entry.lineId,
+      productId: entry.productId,
+      variantId: entry.variantId,
+      qty: 1 + Math.floor(random() * 4),
+    })),
+    channel: 'WEB',
+    now: '2026-06-15T10:00:00.000Z',
+  };
+
+  const { breakdown } = calculate(context, request);
+
+  return {
+    orderId: `order-${index}`,
+    grandTotalPaise: breakdown.grandTotalPaise,
+    paidPaise: breakdown.grandTotalPaise,
+    refundedPaise: 0,
+    shippingPaise: breakdown.shippingPaise,
+    roundingPaise: breakdown.roundingPaise,
+    pricesIncludeTax: breakdown.pricesIncludeTax,
+    lines: breakdown.lines.map((entry) => ({
+      orderItemId: entry.lineId,
+      sku: entry.lineId,
+      qty: entry.qty,
+      cancelledQty: 0,
+      refundedQty: 0,
+      refundedAmountPaise: 0,
+      unitPricePaise: entry.unitPricePaise,
+      lineSubtotalPaise: entry.subtotalPaise,
+      lineDiscountPaise: entry.discountPaise,
+      taxablePaise: entry.taxablePaise,
+      taxPaise: entry.taxPaise,
+      cgstPaise: entry.taxSplit.cgstPaise,
+      sgstPaise: entry.taxSplit.sgstPaise,
+      igstPaise: entry.taxSplit.igstPaise,
+      taxRateBp: entry.taxRateBp,
+      lineTotalPaise: entry.totalPaise,
+    })),
+  };
+}
+
+describe('A-036 / A-075 - any sequence of refunds returns exactly what was paid, head by head', () => {
+  it('holds for 300 seeded orders, refunded in random parts, some waiting while others book', () => {
+    const random = seeded(0xa036);
+
+    for (let index = 0; index < 300; index += 1) {
+      const priced = pricedOrder(random, index);
+      let context = priced;
+      const waiting: RefundComputation[] = [];
+      const refunds: RefundComputation[] = [];
+
+      const view = () => withOpenClaims(context, waiting.map(claimOf));
+      while (view().lines.some((entry) => remainingQty(entry) > 0)) {
+        const open = view().lines.filter((entry) => remainingQty(entry) > 0);
+        const target = open[Math.floor(random() * open.length)]!;
+        const qty = 1 + Math.floor(random() * remainingQty(target));
+
+        const result = calculateRefund(view(), [{ orderItemId: target.orderItemId, qty }], {
+          ...(random() < 0.2 ? { includeShipping: true } : {}),
+        });
+        refunds.push(result);
+
+        if (random() < 0.5) waiting.push(result);
+        else context = booked(context, result);
+      }
+      // The ones still waiting execute last, newest first.
+      for (const result of waiting.reverse()) context = booked(context, result);
+
+      const label = `order ${index}`;
+      expect(total(refunds.map((refund) => refund.totalPaise)), label).toBe(priced.paidPaise);
+      for (const head of ['cgstPaise', 'sgstPaise', 'igstPaise'] as const) {
+        expect(total(refunds.map((refund) => refund[head])), `${label} ${head}`).toBe(
+          total(priced.lines.map((entry) => entry[head])),
+        );
+      }
+      expect(context.refundedRoundingPaise, label).toBe(priced.roundingPaise);
+      // The delivery charge goes back once: before its tax, or with it when prices included it.
+      const shippingNet = total(refunds.map((refund) => refund.shippingPaise));
+      const shippingTax = total(
+        refunds.map(
+          (refund) =>
+            refund.shippingCgstPaise + refund.shippingSgstPaise + refund.shippingIgstPaise,
+        ),
+      );
+      expect(priced.pricesIncludeTax ? shippingNet + shippingTax : shippingNet, label).toBe(
+        priced.shippingPaise,
+      );
+    }
   });
 });
 

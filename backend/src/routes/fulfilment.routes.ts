@@ -471,7 +471,9 @@ registry.registerPath({
   summary: 'Admin: what this refund would cost, and who pays it',
   description:
     'NO SIDE EFFECTS, and no amount is accepted: quantities in, money out. Shows the per-line ' +
-    'maths and the reversal plan for every linked account before anything is committed.',
+    'maths and the reversal plan for every linked account before anything is committed. A refund ' +
+    'the calculator refuses (more units than remain, a line not on the order, nothing left) is ' +
+    '422 REFUND_CALCULATION_INVALID, as when it is raised.',
   security: [{ adminBearer: [] }],
   request: {
     ...orderNumberParam,
@@ -492,7 +494,12 @@ registry.registerPath({
     'The amount is derived from the frozen order lines and FROZEN on the refund, so the figures ' +
     'an approver sees are the figures that will be paid. Refunds still in flight (requested, ' +
     'approved, executing or unverified) already claim their units and money, so a unit is never ' +
-    'claimed twice: 422 REFUND_CALCULATION_INVALID (A-017).',
+    'claimed twice: 422 REFUND_CALCULATION_INVALID (A-017). A-036/A-075: each unit takes its ' +
+    'share of what is left of its line, head by head (CGST, SGST, IGST frozen on each item); the ' +
+    'tax charged on the line\u2019s share of the delivery goes back with the delivery charge, and ' +
+    'the delivery and the rounding go back once each, claimed like the units. `lines` may be ' +
+    'empty only once every unit has gone back, to return the delivery charge (with its tax) and ' +
+    'the rounding left.',
   security: [{ adminBearer: [] }],
   request: {
     ...orderNumberParam,
@@ -529,7 +536,8 @@ registry.registerPath({
     'Reserves the capacity, then calls the provider. A timeout is held as PENDING_VERIFICATION ' +
     'and can only be resolved by reconciliation \u2014 never retried from here. The refund\u2019s lines ' +
     'are checked again inside that reservation: a retried FAILED refund whose units another refund ' +
-    'has taken since answers 409 REFUND_LINE_EXCEEDED and calls nobody (A-017).',
+    'has taken since answers 409 REFUND_LINE_EXCEEDED and calls nobody (A-017); so does one whose ' +
+    'tax, delivery charge or rounding another refund has taken since (A-036).',
   security: [{ adminBearer: [] }],
   request: {
     params: idParamSchema,

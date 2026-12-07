@@ -131,7 +131,7 @@ export interface PlacedOnlineOrder {
 
 /** Cart to a placed, unpaid online order, the way a shopper gets there. */
 export async function placeOnlineOrder(
-  options: { qty?: number; slug?: string } = {},
+  options: { qty?: number; slug?: string; address?: Partial<typeof DEFAULT_ADDRESS> } = {},
 ): Promise<PlacedOnlineOrder> {
   const shopper = new Shopper();
   const slug = options.slug ?? 'nilgiri-rocking-chair';
@@ -149,7 +149,7 @@ export async function placeOnlineOrder(
 
   const init = await shopper.post('/checkout/init', {
     contact: { email: 'fixture.buyer@example.com', phone: DEFAULT_ADDRESS.phone },
-    shippingAddress: DEFAULT_ADDRESS,
+    shippingAddress: { ...DEFAULT_ADDRESS, ...options.address },
     sameAsShipping: true,
   });
 
@@ -175,7 +175,12 @@ export async function placeOnlineOrder(
 }
 
 export async function placeAndPayOrder(
-  options: { qty?: number; slug?: string; pay?: PayProviderOrder } = {},
+  options: {
+    qty?: number;
+    slug?: string;
+    pay?: PayProviderOrder;
+    address?: Partial<typeof DEFAULT_ADDRESS>;
+  } = {},
 ): Promise<PaidOrderFixture> {
   const placed = await placeOnlineOrder(options);
 

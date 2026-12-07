@@ -206,7 +206,11 @@ plus the previous build: nothing else references the table.
   `npm run listing:reconcile --workspace backend` runs one pass on demand.
 
 Engine version 2 (`PRICING_ENGINE_VERSION=2`) is a behaviour change, not a schema change: orders
-keep their frozen breakdowns and the version they were priced with.
+keep their frozen breakdowns and the version they were priced with. Engine version 3 (Phase 3,
+A-076, lead decision D1: CGST and SGST each on the taxable value, half-up) is the same kind of
+change: orders priced by 2 keep their stored heads, which refunds and credit notes read as stored.
+Set `PRICING_ENGINE_VERSION=3` in every environment's `.env` when deploying it (it is the label
+breakdowns carry).
 
 ## 4d. `20260924150000_catalog_management` (catalog management phase)
 
@@ -511,6 +515,35 @@ create-only setting `payment.cod.collection_alert_days` 3 and the permission `pa
   Idempotency-Key).
 - Rollback: drop the four columns. The previous release ignores recorded collections (their orders
   keep `paidPaise`) and cannot record offline COD refunds.
+
+## 4u. `20261207130000_refund_tax_heads` (production program Phase 3, AUDIT A-036, A-075)
+
+Additive: `RefundItem.cgstPaise`, `sgstPaise`, `igstPaise` (an item's tax per head, frozen when the
+refund is requested - what its credit note prints); `Refund.shippingPaise`, `shippingCgstPaise`,
+`shippingSgstPaise`, `shippingIgstPaise` and `roundingPaise` (the parts of the amount that are the
+order's rather than a line's: with the items they add up to the amount); `OrderItem.refundedCgstPaise`,
+`refundedSgstPaise`, `refundedIgstPaise` (a line's tax booked refunds gave back, per head); and
+`Order.refundedShippingPaise`, `refundedRoundingPaise` (the delivery charge before its tax and the
+rounding booked refunds gave back - each goes back once). All `INT NOT NULL DEFAULT 0`.
+
+- Online safety: MySQL 8 adds every column in place (`ALGORITHM=INSTANT`). The backfill is four
+  set-based UPDATEs over refund rows only (a few per order), safe to run with traffic.
+- Backfill (best effort, refunds recorded before this release): an item's `taxPaise` is split by its
+  order's treatment (IGST when the order charged IGST, else CGST = half rounded down, SGST the rest:
+  the split those orders were priced with); a refund with items gets back the shipping and rounding
+  its amount carries beyond them when that remainder is exactly the order's shipping, its rounding
+  or both (anything else stays 0 and `refund_parts_sum_to_amount_*` names the refund); the per-head,
+  shipping and rounding counters are rebuilt from the refunds already booked (PROCESSED and
+  `capacityConfirmed`). Refunds without items (cancellations before this release, A-016 returns)
+  keep no parts: their credit note is refused (422 CREDIT_NOTE_NOT_ISSUABLE, `details.reason`
+  NO_PARTS); prepare one for an older cancellation refund by hand.
+- Behaviour that follows from it: a goods refund returns the goods and their tax; the tax charged on
+  the line's share of the delivery goes back with the delivery charge. A refund requested before
+  this release and still waiting may therefore no longer fit its line when executed (409
+  REFUND_LINE_EXCEEDED): reject it and request it again.
+- Rollback: drop the columns. The previous release refunds a line's whole tax with the line and
+  prints credit notes from a fresh half split again (A-036); refunds recorded meanwhile keep their
+  amounts.
 
 ## 5. Testing note
 

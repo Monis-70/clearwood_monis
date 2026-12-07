@@ -254,7 +254,12 @@ export const refundLineSchema = z.object({
 
 export const refundRequestSchema = z
   .object({
-    lines: z.array(refundLineSchema).min(1).max(200),
+    /**
+     * A-036: empty only to give back what is left of the order once every unit has gone back -
+     * the delivery charge with its tax (`includeShipping`) and the rounding. While a unit remains,
+     * the calculator refuses an empty list (422 REFUND_CALCULATION_INVALID).
+     */
+    lines: z.array(refundLineSchema).max(200),
     reason: z.enum(REFUND_REASONS).default('CUSTOMER_REQUEST'),
     note: z.string().trim().max(500).optional(),
     /** Whether the delivery charge goes back. Defaults to "only if the order closes out". */

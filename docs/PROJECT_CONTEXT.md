@@ -1328,6 +1328,39 @@ is a COD_UNCOLLECTED entry on the attention queue. A COD refund is paid by staff
 (`refundService.executeOffline`; no provider call, no bank details); verification finishes one a
 crash left PROCESSING from that record. Courier remittance comes with Shiprocket (Phase 4).
 
+**GST documents add up (AUDIT A-036, A-075, A-076, lead decision D1).** Tax is computed per head
+(`gstOnTaxable`, `gstFromInclusive` in shared/money): intra-state, CGST and SGST are each the
+line's taxable value at half the rate, rounded half-up, and the line's tax is their sum, so they are
+always equal; inter-state, IGST is the full rate rounded once. A line's tax can differ by a paisa
+from the full rate rounded once, so a whole-rupee total can move by ₹1 at a boundary (taxable
+100,127 paise at 18 %: 118,100, not 118,200); breakdowns say `engineVersion` 3 and orders keep the
+heads they were priced with. A line's tax covers its goods and its share of the delivery charge
+(the engine taxes the delivery at each line's rate), so the refund calculator splits each head once,
+losslessly, between the two (`lineTaxParts`). A refund of units returns their share of what is LEFT
+of the line - its value and each head, spread over the remaining units - and booked refunds count
+each head per line (`OrderItem.refundedCgstPaise`, `refundedSgstPaise`, `refundedIgstPaise`), so
+three one-unit refunds return exactly the line's tax. The delivery charge goes back once, whole,
+with the tax the lines charged on it (`Refund.shippingPaise` and its heads,
+`Order.refundedShippingPaise`); the rounding once, with the refund that returns the last unit
+(`Refund.roundingPaise`, `Order.refundedRoundingPaise`). A refund freezes all of it when requested
+(`RefundItem` heads), so its parts add up to its amount; refunds in flight claim their heads,
+delivery and rounding as they claim units (A-017), execution checks them again (409
+REFUND_LINE_EXCEEDED), booking moves each counter by a predicated write, and un-booking a refund
+Razorpay failed (A-013) is all or nothing. A cancelled paid order's refund is built by the same
+calculator from what is still refundable (`refundService.requestCancellationRefund`), so its credit
+note reverses the order's tax; only when the lines no longer account for the money the order holds
+(an amount-only refund from before Phase 3) is it recorded as an amount, logged. Credit notes print
+the stored heads, a delivery row with its own tax and the rounding, total what the rows add up to,
+and are refused when a refund's parts disagree with its amount (409 CREDIT_NOTE_MISMATCH, before a
+number is allocated) or when it records none (422 CREDIT_NOTE_NOT_ISSUABLE, NO_PARTS: money the
+order did not take, or a cancellation refund from before this change). A refund may name no line
+once every unit has gone back, to return the delivery charge with its tax and the rounding left (a
+return never includes the delivery); and the preview answers the calculator's refusals with 422,
+as raising a refund does.
+The ledger adds `refund_tax_heads_match_<sku>`, `refund_shipping_matches_order`,
+`refund_rounding_matches_order`, `refunded_cgst|sgst|igst_within_invoice` and
+`refund_parts_sum_to_amount_<number>`.
+
 ### Redaction rules
 
 `redactProviderPayload()` in `drivers/payment/payment.driver.ts` is the single gate. Anything stored

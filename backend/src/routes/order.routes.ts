@@ -417,9 +417,12 @@ registry.registerPath({
     '`details.reason`, a `cancelBlockedReason`). A confirmed order\u2019s sold units go back on ' +
     'sale with the status, once, with one CANCELLATION ledger row each (A-039). A paid order also ' +
     'gets a Refund row in REQUESTED for what is still refundable; executing that refund is Prompt ' +
-    '9B. The status moves before any hold is released: if a payment was captured for an unpaid ' +
-    'order a moment earlier, the cancel answers 409 ORDER_CHANGED and can be repeated on the ' +
-    'now-confirmed order; a payment captured after the cancel is refunded in full (A-016).',
+    '9B. A-036: that refund is built by the refund calculator from the units, the delivery charge ' +
+    'and the rounding still refundable (refunds in flight keep what they claimed), so its credit ' +
+    'note reverses the tax the invoice charged. The status moves before any hold is released: if ' +
+    'a payment was captured for an unpaid order a moment earlier, the cancel answers 409 ' +
+    'ORDER_CHANGED and can be repeated on the now-confirmed order; a payment captured after the ' +
+    'cancel is refunded in full (A-016).',
   request: {
     params: orderNumberParamSchema,
     body: { content: { 'application/json': { schema: orderCancelSchema } } },
@@ -640,7 +643,9 @@ registry.registerPath({
   description:
     'Every check says what it compares: `unit` is `money` (paise) or `count` (BC-42). A-040 adds ' +
     'captured_payment_confirms_order, payment_status_matches_order, draft_order_holds_no_stock ' +
-    'and per-line refund_lines_match_<sku> / refund_amounts_match_<sku>.',
+    'and per-line refund_lines_match_<sku> / refund_amounts_match_<sku>. A-036/A-075 add per-line ' +
+    'refund_tax_heads_match_<sku>, refund_shipping_matches_order, refund_rounding_matches_order, ' +
+    'refunded_cgst|sgst|igst_within_invoice and per-refund refund_parts_sum_to_amount_<number>.',
   request: { params: idParamSchema },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Ledger report'),

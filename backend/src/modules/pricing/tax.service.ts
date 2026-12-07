@@ -1,5 +1,4 @@
-import type { PricingSettings, PricingTaxClass, TaxSplit } from '@shared/types/pricing';
-import { applyBasisPoints, splitGst, taxFromInclusive } from '@shared/money';
+import type { PricingSettings, PricingTaxClass } from '@shared/types/pricing';
 
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
@@ -10,9 +9,9 @@ import { PRICING_CACHE_PREFIXES } from '../catalog-admin/catalogCache.service';
 /**
  * GST resolution.
  *
- * The maths itself is pure and lives in shared/money (`applyBasisPoints`, `taxFromInclusive`,
- * `splitGst`) so the engine can use it without any I/O; this service is the database side —
- * looking up tax classes and deciding the place of supply.
+ * The maths itself is pure and lives in shared/money (`gstOnTaxable`, `gstFromInclusive`) so the
+ * engine can use it without any I/O; this service is the database side — looking up tax classes
+ * and deciding the place of supply.
  *
  * Place of supply: seller state vs the customer's shipping state. Same state means CGST + SGST at
  * half the rate each; different means IGST at the full rate. An unknown state falls back to the
@@ -71,23 +70,6 @@ export const taxService = {
       isIntraState: seller === buyer,
       isFallback: buyerStateCode === null,
     };
-  },
-
-  /** Tax on one amount, honouring the inclusive/exclusive setting. */
-  computeTax(
-    amountPaise: number,
-    rateBp: number,
-    pricesIncludeTax: boolean,
-  ): { taxPaise: number; taxablePaise: number } {
-    if (pricesIncludeTax) {
-      const taxPaise = taxFromInclusive(amountPaise, rateBp);
-      return { taxPaise, taxablePaise: amountPaise - taxPaise };
-    }
-    return { taxPaise: applyBasisPoints(amountPaise, rateBp), taxablePaise: amountPaise };
-  },
-
-  split(taxPaise: number, isIntraState: boolean): TaxSplit {
-    return splitGst(taxPaise, isIntraState);
   },
 };
 

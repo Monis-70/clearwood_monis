@@ -284,24 +284,134 @@ export const ledgerIntegrityService = {
     /* 8b. A-017 - each line's refund counters are what the booked refunds' items add up to. */
     const bookedItems = await prisma.refundItem.findMany({
       where: { refund: { orderId: order.id, status: 'PROCESSED', capacityConfirmed: true } },
-      select: { orderItemId: true, qty: true, amountPaise: true },
+      select: {
+        orderItemId: true,
+        qty: true,
+        amountPaise: true,
+        cgstPaise: true,
+        sgstPaise: true,
+        igstPaise: true,
+      },
     });
     for (const item of order.items) {
       const lines = bookedItems.filter((line) => line.orderItemId === item.id);
+      const booked = (pick: (line: (typeof lines)[number]) => number) =>
+        lines.reduce((sum, line) => sum + pick(line), 0);
       checks.push(
         check(
           'count',
           `refund_lines_match_${item.sku}`,
-          lines.reduce((sum, line) => sum + line.qty, 0),
+          booked((line) => line.qty),
           item.refundedQty,
           'OrderItem.refundedQty must equal the units of its booked refunds',
         ),
         check(
           'money',
           `refund_amounts_match_${item.sku}`,
-          lines.reduce((sum, line) => sum + line.amountPaise, 0),
+          booked((line) => line.amountPaise),
           item.refundedAmountPaise,
           'OrderItem.refundedAmountPaise must equal the amounts of its booked refunds',
+        ),
+        /* 8c. A-075 - and so is its tax refunded, head by head: the paise they are apart. */
+        check(
+          'money',
+          `refund_tax_heads_match_${item.sku}`,
+          0,
+          Math.abs(booked((line) => line.cgstPaise) - item.refundedCgstPaise) +
+            Math.abs(booked((line) => line.sgstPaise) - item.refundedSgstPaise) +
+            Math.abs(booked((line) => line.igstPaise) - item.refundedIgstPaise),
+          'OrderItem.refundedCgst/Sgst/IgstPaise must each equal the tax of its booked refunds',
+        ),
+      );
+    }
+
+    /* 8d. A-036 - the delivery charge and the rounding go back once, as the booked refunds say,
+           and no head of tax goes back beyond what the invoice charged: the booked items' tax and
+           the booked delivery charges' tax, head by head, against the order's. */
+    const bookedRefunds = await prisma.refund.findMany({
+      where: { orderId: order.id, status: 'PROCESSED', capacityConfirmed: true },
+      select: {
+        shippingPaise: true,
+        shippingCgstPaise: true,
+        shippingSgstPaise: true,
+        shippingIgstPaise: true,
+        roundingPaise: true,
+      },
+    });
+    const bookedSum = (pick: (refund: (typeof bookedRefunds)[number]) => number) =>
+      bookedRefunds.reduce((sum, refund) => sum + pick(refund), 0);
+    checks.push(
+      check(
+        'money',
+        'refund_shipping_matches_order',
+        bookedSum((refund) => refund.shippingPaise),
+        order.refundedShippingPaise,
+        'Order.refundedShippingPaise must equal the shipping of its booked refunds',
+      ),
+      check(
+        'money',
+        'refund_rounding_matches_order',
+        bookedSum((refund) => refund.roundingPaise),
+        order.refundedRoundingPaise,
+        'Order.refundedRoundingPaise must equal the rounding of its booked refunds',
+      ),
+    );
+    const heads = [
+      ['cgst', 'CGST', order.cgstPaise, (line: (typeof bookedItems)[number]) => line.cgstPaise],
+      ['sgst', 'SGST', order.sgstPaise, (line: (typeof bookedItems)[number]) => line.sgstPaise],
+      ['igst', 'IGST', order.igstPaise, (line: (typeof bookedItems)[number]) => line.igstPaise],
+    ] as const;
+    const shippingHead = {
+      cgst: bookedSum((refund) => refund.shippingCgstPaise),
+      sgst: bookedSum((refund) => refund.shippingSgstPaise),
+      igst: bookedSum((refund) => refund.shippingIgstPaise),
+    };
+    for (const [key, label, charged, pick] of heads) {
+      const refundedHead =
+        bookedItems.reduce((sum, line) => sum + pick(line), 0) + shippingHead[key];
+      checks.push(
+        check(
+          'money',
+          `refunded_${key}_within_invoice`,
+          Math.min(refundedHead, charged),
+          refundedHead,
+          `the ${label} booked refunds give back must never exceed the order's ${label}`,
+        ),
+      );
+    }
+
+    /* 8e. A-036 - every refund's parts add up to its amount: items, delivery charge, its tax and
+           the rounding. A refund of money the order did not take (A-016) has no parts to add. */
+    const refundParts = await prisma.refund.findMany({
+      where: { orderId: order.id },
+      select: {
+        refundNumber: true,
+        amountPaise: true,
+        shippingPaise: true,
+        shippingCgstPaise: true,
+        shippingSgstPaise: true,
+        shippingIgstPaise: true,
+        roundingPaise: true,
+        items: { select: { amountPaise: true } },
+      },
+    });
+    for (const refund of refundParts) {
+      const parts =
+        refund.items.reduce((sum, item) => sum + item.amountPaise, 0) +
+        refund.shippingPaise +
+        refund.shippingCgstPaise +
+        refund.shippingSgstPaise +
+        refund.shippingIgstPaise +
+        refund.roundingPaise;
+      if (refund.items.length === 0 && parts === 0) continue;
+
+      checks.push(
+        check(
+          'money',
+          `refund_parts_sum_to_amount_${refund.refundNumber}`,
+          refund.amountPaise,
+          parts,
+          'a refund’s items, shipping, shipping tax and rounding must add up to Refund.amountPaise',
         ),
       );
     }

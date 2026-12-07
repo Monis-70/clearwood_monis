@@ -42,7 +42,8 @@ export interface InvoiceLine {
   unitPricePaise: number;
   discountPaise: number;
   taxablePaise: number;
-  taxRateBp: number;
+  /** Null on a row taxed at more than one rate (a delivery charge shared by goods of both). */
+  taxRateBp: number | null;
   cgstPaise: number;
   sgstPaise: number;
   igstPaise: number;
@@ -256,7 +257,9 @@ export function renderInvoicePdf(data: InvoiceDocumentData): Promise<RenderedDoc
           String(line.qty),
           rupees(line.unitPricePaise),
           rupees(line.taxablePaise),
-          `${rupees(line.igstPaise)} (${bp(line.taxRateBp)})`,
+          line.taxRateBp === null
+            ? rupees(line.igstPaise)
+            : `${rupees(line.igstPaise)} (${bp(line.taxRateBp)})`,
           rupees(line.totalPaise),
         ]
       : [

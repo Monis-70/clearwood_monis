@@ -431,17 +431,15 @@ export const orderService = {
   /**
    * Creates the REQUESTED refund row for what is still refundable. Execution belongs to 9B. Under
    * the order lock, with a reference derived from the order, so it is recorded once (A-016).
+   * A-036 - built by the refund calculator from the lines, the shipping and the rounding still
+   * refundable, so its credit note reverses the tax the invoice charged.
    */
   async requestRefundFor(order: OrderWithDetail, input: OrderCancelInput): Promise<void> {
     const captured = await paymentRepository.capturedFor(order.id);
     if (!captured) return;
 
-    const amountPaise = order.paidPaise - order.refundedPaise - order.refundReservedPaise;
-    if (amountPaise <= 0) return;
-
-    await refundService.recordAmountRefund(order.id, {
+    await refundService.requestCancellationRefund(order.id, {
       paymentId: captured.id,
-      amountPaise,
       reason: input.reason,
       note: input.note ?? null,
       requestedByType: order.customerId ? 'CUSTOMER' : 'SYSTEM',
@@ -649,6 +647,10 @@ export const orderService = {
         errorDescription: refund.errorDescription,
         payoutMethod: refund.payoutMethod as CodPayoutMethod | null,
         payoutReference: refund.payoutReference,
+        shippingPaise: refund.shippingPaise,
+        shippingTaxPaise:
+          refund.shippingCgstPaise + refund.shippingSgstPaise + refund.shippingIgstPaise,
+        roundingPaise: refund.roundingPaise,
         createdAt: refund.createdAt.toISOString(),
       })),
       timeline: order.history.map(toTimelineDto),

@@ -1746,6 +1746,11 @@ model Order {
   refundReservedPaise Int @default(0)
   duePaise            Int @default(0)
 
+  /// A-036 - the shipping charge (before its tax) and the rounding booked refunds have given
+  /// back. Each goes back once, whole: a refund books it only while its counter is still 0.
+  refundedShippingPaise Int @default(0)
+  refundedRoundingPaise Int @default(0)
+
   couponCode         String? @db.VarChar(64)
   appliedRuleIdsJson String? @db.LongText
 
@@ -1865,6 +1870,11 @@ model OrderItem {
   cancelledQty        Int @default(0)
   refundedQty         Int @default(0)
   refundedAmountPaise Int @default(0)
+  /// A-075 - the line's tax booked refunds have given back, per head, so the next refund takes
+  /// its share of what is left rather than a rounded share of the whole again.
+  refundedCgstPaise   Int @default(0)
+  refundedSgstPaise   Int @default(0)
+  refundedIgstPaise   Int @default(0)
 
   position  Int      @default(0)
   createdAt DateTime @default(now())
@@ -2120,6 +2130,16 @@ model Refund {
   reasonNote  String? @db.VarChar(1000)
   speed       String  @default("NORMAL") @db.VarChar(64)
 
+  /// A-036 - the parts of `amountPaise` that belong to the order rather than a line, frozen at
+  /// request time: the shipping charge before its tax, that tax per head, and the rounding. With
+  /// the items they add up to the amount; a refund of money the order did not take (A-016) has
+  /// none of them and no items.
+  shippingPaise     Int @default(0)
+  shippingCgstPaise Int @default(0)
+  shippingSgstPaise Int @default(0)
+  shippingIgstPaise Int @default(0)
+  roundingPaise     Int @default(0)
+
   providerRefundId String? @unique @db.VarChar(191)
   isFullRefund     Boolean @default(false)
 
@@ -2182,6 +2202,10 @@ model RefundItem {
   qty         Int
   amountPaise Int
   taxPaise    Int    @default(0)
+  /// A-036 - `taxPaise` per head, frozen at request time: what the credit note prints.
+  cgstPaise   Int    @default(0)
+  sgstPaise   Int    @default(0)
+  igstPaise   Int    @default(0)
 
   refund    Refund    @relation(fields: [refundId], references: [id], onDelete: Cascade)
   orderItem OrderItem @relation(fields: [orderItemId], references: [id])

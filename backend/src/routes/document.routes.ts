@@ -108,7 +108,14 @@ registry.registerPath({
   summary: 'Admin: issue the credit note for a processed refund',
   description:
     'A refund without a credit note is a GST problem: output tax declared on the invoice has to ' +
-    'be reversed on a document the department can see. One credit note per refund.',
+    'be reversed on a document the department can see. One credit note per refund. A-036: each ' +
+    'item prints the CGST, SGST and IGST frozen on it, a delivery row carries the delivery ' +
+    'charge and its own tax, the rounding is a row of its own, and the total is what the rows add ' +
+    'up to. 409 CREDIT_NOTE_MISMATCH when a refund\u2019s parts do not add up to its amount ' +
+    '(nothing is numbered); 422 CREDIT_NOTE_NOT_ISSUABLE with details.reason NO_PARTS for a ' +
+    'refund that records no items, delivery or rounding: money the order did not take (a ' +
+    'duplicate payment, a capture after it closed), or a cancellation refund recorded before ' +
+    'refunds kept their parts.',
   security: [{ adminBearer: [] }],
   request: { params: idParamSchema },
   responses: {

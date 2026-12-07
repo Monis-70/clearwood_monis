@@ -5,11 +5,15 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
+import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
+import { orderService } from '../src/modules/orders/order.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { processFollowUps } from './helpers/followUps';
+import { expectLedgerOk } from './helpers/ledger';
+import { placeAndPayOrder } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -507,7 +511,9 @@ describe('a unit is refunded once, however many refunds ask for it (A-017)', () 
 
     await refundService.approve(first.id, ADMIN);
     await refundService.execute(first.id);
-    expect(await refundedFor(stool.id)).toBe(stool.lineTotalPaise);
+    // Once: what the one refund of the whole line returned (its goods and their tax, A-036).
+    expect(first.items[0]!.amountPaise).toBeGreaterThan(0);
+    expect(await refundedFor(stool.id)).toBe(first.items[0]!.amountPaise);
   });
 
   it('lets exactly one of several simultaneous requests claim the unit', async () => {
@@ -543,7 +549,134 @@ describe('a unit is refunded once, however many refunds ask for it (A-017)', () 
       statusCode: 409,
       code: 'REFUND_LINE_EXCEEDED',
     });
-    expect(await refundedFor(stool.id)).toBe(stool.lineTotalPaise);
+    expect(await refundedFor(stool.id)).toBe(second.items[0]!.amountPaise);
+  });
+});
+
+describe('refunds waiting to execute claim their tax, delivery and rounding (A-036, A-075)', () => {
+  const ADMIN = { actorType: 'ADMIN' as const };
+  const STOOL = 'mahseer-counter-stool';
+
+  beforeAll(async () => {
+    await setStockForProduct(STOOL, 500);
+  });
+
+  const refundUnits = (
+    orderNumber: string,
+    orderItemId: string,
+    qty: number,
+    includeShipping: boolean,
+  ) =>
+    refundService.request(
+      orderNumber,
+      {
+        lines: [{ orderItemId, qty }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+
+  const execute = async (refundId: string) => {
+    await refundService.approve(refundId, ADMIN);
+    await refundService.execute(refundId);
+  };
+
+  it('gives each head of tax back exactly once when three waiting unit refunds run out of order', async () => {
+    // Three stools below the free-delivery threshold: the line's tax includes the delivery's.
+    const paid = await placeAndPayOrder({ qty: 3, slug: STOOL });
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: paid.orderId } });
+    expect(order.shippingPaise).toBeGreaterThan(0);
+
+    const units = [];
+    for (let unit = 0; unit < 3; unit += 1) {
+      units.push(await refundUnits(paid.orderNumber, paid.itemId, 1, false));
+    }
+    for (const index of [2, 0, 1]) await execute(units[index]!.id);
+
+    // With every unit back, only the delivery and its tax are left: refunded once, with no line.
+    const delivery = await refundService.request(
+      paid.orderNumber,
+      {
+        lines: [],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: true,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+    expect(delivery.items).toEqual([]);
+    expect(delivery.shippingPaise).toBe(order.shippingPaise);
+    await execute(delivery.id);
+
+    const line = await prisma.orderItem.findUniqueOrThrow({ where: { id: paid.itemId } });
+    const after = await prisma.order.findUniqueOrThrow({ where: { id: paid.orderId } });
+    const refunds = await prisma.refund.findMany({
+      where: { orderId: paid.orderId },
+      include: { items: true },
+    });
+    const sum = (pick: (refund: (typeof refunds)[number]) => number) =>
+      refunds.reduce((total, refund) => total + pick(refund), 0);
+
+    expect(after.refundedPaise).toBe(order.paidPaise);
+    expect(line.refundedQty).toBe(3);
+    // Head by head, the goods' tax and the delivery's together are exactly what was charged.
+    for (const head of ['cgstPaise', 'sgstPaise', 'igstPaise'] as const) {
+      const shippingHead = `shipping${head[0]!.toUpperCase()}${head.slice(1)}` as
+        'shippingCgstPaise' | 'shippingSgstPaise' | 'shippingIgstPaise';
+      expect(
+        sum((refund) => refund.items.reduce((total, item) => total + item[head], 0)) +
+          sum((refund) => refund[shippingHead]),
+        head,
+      ).toBe(order[head]);
+    }
+    expect(line.refundedIgstPaise + line.refundedCgstPaise + line.refundedSgstPaise).toBe(
+      sum((refund) => refund.items.reduce((total, item) => total + item.taxPaise, 0)),
+    );
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(paid.orderId), {
+      mustInclude: [
+        'refund_tax_heads_match_',
+        'refunded_igst_within_invoice',
+        'refund_parts_sum_to_amount_',
+      ],
+    });
+  });
+
+  it('a cancellation after an earlier delivery refund gives back the rest, and the delivery once', async () => {
+    const paid = await placeAndPayOrder({ qty: 3, slug: STOOL });
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: paid.orderId } });
+    expect(order.shippingPaise).toBeGreaterThan(0);
+
+    // One unit and the delivery, refunded early and still waiting when the order is cancelled.
+    const early = await refundUnits(paid.orderNumber, paid.itemId, 1, true);
+    expect(early.shippingPaise).toBe(order.shippingPaise);
+
+    await orderService.cancelForCustomer(null, paid.orderNumber, { reason: 'CUSTOMER_REQUEST' });
+    const cancellation = await prisma.refund.findUniqueOrThrow({
+      where: { clientReference: `${paid.orderNumber}/CANCEL/REFUND` },
+      include: { items: true },
+    });
+
+    // The two units left and the rounding: never the delivery again, never more than was paid.
+    expect(cancellation.items).toEqual([
+      expect.objectContaining({ orderItemId: paid.itemId, qty: 2 }),
+    ]);
+    expect(cancellation.shippingPaise).toBe(0);
+    expect(cancellation.roundingPaise).toBe(order.roundingPaise);
+    expect(early.amountPaise + cancellation.amountPaise).toBe(order.paidPaise);
+
+    await execute(cancellation.id);
+    await execute(early.id);
+
+    const after = await prisma.order.findUniqueOrThrow({ where: { id: paid.orderId } });
+    expect(after.refundedPaise).toBe(order.paidPaise);
+    expect(after.refundedShippingPaise).toBe(order.shippingPaise);
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(paid.orderId), {
+      mustInclude: ['refund_shipping_matches_order', 'refund_rounding_matches_order'],
+    });
   });
 });
 

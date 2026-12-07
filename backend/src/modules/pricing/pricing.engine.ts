@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import {
   allocateProportionally,
   applyBasisPoints,
+  gstFromInclusive,
+  gstOnTaxable,
   rupeeRoundingAdjustment,
   savingsPercentBp,
-  splitGst,
-  taxFromInclusive,
 } from '@shared/money';
 import type {
   LineBreakdown,
@@ -50,7 +50,11 @@ import { resolvePriceList, resolveTier } from './tier.resolver';
  *  12 invariant           components must sum to the grand total, or we throw
  */
 
-export const ENGINE_VERSION_DEFAULT = 2;
+/**
+ * The rule set a breakdown was priced by, recorded on every order. 3 (Phase 3, A-076): GST per head
+ * on the taxable value; 2 split one rounded tax total in two.
+ */
+export const ENGINE_VERSION_DEFAULT = 3;
 
 export class PricingInvariantError extends Error {
   readonly code = 'PRICING_INVARIANT_VIOLATION';
@@ -753,19 +757,20 @@ export function calculate(
     const allocatedShipping = shippingAllocations[index] ?? 0;
     const taxableBase = netLine + allocatedShipping;
 
-    let taxPaise: number;
-    let taxablePaise: number;
+    // A-076 (D1) - each head is computed on the taxable value (CGST and SGST at half the rate
+    // each, rounded half-up), and the line's tax is their sum.
+    const gst = settings.pricesIncludeTax
+      ? // The price already contains the tax: extract it rather than adding on top.
+        gstFromInclusive(taxableBase, rateBp, isIntraState(context))
+      : { ...gstOnTaxable(taxableBase, rateBp, isIntraState(context)), taxablePaise: taxableBase };
+    const taxPaise = gst.taxPaise;
+    const taxablePaise = gst.taxablePaise;
 
-    if (settings.pricesIncludeTax) {
-      // The price already contains the tax: extract it rather than adding on top.
-      taxPaise = taxFromInclusive(taxableBase, rateBp);
-      taxablePaise = taxableBase - taxPaise;
-    } else {
-      taxablePaise = taxableBase;
-      taxPaise = applyBasisPoints(taxableBase, rateBp);
-    }
-
-    const taxSplit = splitGst(taxPaise, isIntraState(context));
+    const taxSplit: TaxSplit = {
+      cgstPaise: gst.cgstPaise,
+      sgstPaise: gst.sgstPaise,
+      igstPaise: gst.igstPaise,
+    };
     const components: PriceComponent[] = [...draft.components];
 
     if (taxPaise !== 0) {

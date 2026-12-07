@@ -39,6 +39,10 @@ export interface RefundableLine {
   /** Units already refunded by an earlier refund. */
   refundedQty: number;
   refundedAmountPaise: number;
+  /** A-075 - the line's tax already refunded, per head (booked; `withOpenClaims` adds claims). */
+  refundedCgstPaise?: number;
+  refundedSgstPaise?: number;
+  refundedIgstPaise?: number;
   unitPricePaise: number;
   lineSubtotalPaise: number;
   lineDiscountPaise: number;
@@ -61,6 +65,12 @@ export interface RefundOrderContext {
   shippingPaise: number;
   /** Rounding applied to the order total at checkout, which has to be given back with the last unit. */
   roundingPaise: number;
+  /** Prices included the tax at checkout (the frozen breakdown says so): how a line's tax splits. */
+  pricesIncludeTax?: boolean;
+  /** A-036 - shipping (before its tax) already refunded or claimed: it goes back once, whole. */
+  refundedShippingPaise?: number;
+  /** A-036 - rounding already refunded or claimed: it goes back once, with the closing refund. */
+  refundedRoundingPaise?: number;
   lines: RefundableLine[];
 }
 
@@ -69,28 +79,41 @@ export interface RefundRequestLine {
   qty: number;
 }
 
-export interface RefundLineComputation {
+export interface TaxHeads {
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
+}
+
+export interface RefundLineComputation extends TaxHeads {
   orderItemId: string;
   sku: string;
   qty: number;
   /** Goods value before tax, net of this line's share of any discount. */
   taxablePaise: number;
+  /** The goods' tax: the sum of the heads. */
   taxPaise: number;
-  cgstPaise: number;
-  sgstPaise: number;
-  igstPaise: number;
+  /** Goods and their tax - never the line's shipping share or its tax, which go with shipping. */
   amountPaise: number;
   unitRefundPaise: number;
   /** True when this refund takes the line's last unshipped unit — the rounding lands here. */
   isFinalUnit: boolean;
 }
 
-export interface RefundComputation {
+export interface RefundComputation extends TaxHeads {
   lines: RefundLineComputation[];
+  /** Goods before tax: the lines' taxable values. */
   goodsPaise: number;
+  /** All tax going back: the lines' and the shipping's. */
   taxPaise: number;
+  /** The shipping charge going back, before its tax (0 when it is not, or went back already). */
   shippingPaise: number;
+  /** A-036 - the shipping charge's own tax, per head. */
+  shippingCgstPaise: number;
+  shippingSgstPaise: number;
+  shippingIgstPaise: number;
   roundingPaise: number;
+  /** goods + tax + shipping + rounding. */
   totalPaise: number;
   /** True when this refund closes out the entire order. */
   isFullRefund: boolean;
@@ -102,35 +125,96 @@ export function remainingQty(line: RefundableLine): number {
   return Math.max(line.qty - line.cancelledQty - line.refundedQty, 0);
 }
 
+/**
+ * A-036 - a line's tax covers its goods AND its share of the shipping charge (the engine taxes the
+ * shipping at each line's rate). Each head is split between the two once, losslessly, by their
+ * values, so a goods refund returns the goods' tax and the shipping's tax goes back with the
+ * shipping. `amountPoolPaise` is what refunding every unit of the line returns: goods and their
+ * tax.
+ */
+export function lineTaxParts(
+  line: RefundableLine,
+  pricesIncludeTax = false,
+): { goods: TaxHeads; shipping: TaxHeads; amountPoolPaise: number } {
+  const taxableBase = line.taxablePaise + (pricesIncludeTax ? line.taxPaise : 0);
+  const goodsBase = Math.max(line.lineSubtotalPaise - line.lineDiscountPaise, 0);
+  const shippingShare = Math.max(taxableBase - goodsBase, 0);
+
+  const split = (head: number): [number, number] => {
+    if (head === 0 || shippingShare === 0) return [head, 0];
+    const [goods = 0, shipping = 0] = allocateProportionally(head, [goodsBase, shippingShare]);
+    return [goods, shipping];
+  };
+
+  const [goodsCgst, shippingCgst] = split(line.cgstPaise);
+  const [goodsSgst, shippingSgst] = split(line.sgstPaise);
+  const [goodsIgst, shippingIgst] = split(line.igstPaise);
+  const shipping = { cgstPaise: shippingCgst, sgstPaise: shippingSgst, igstPaise: shippingIgst };
+
+  return {
+    goods: { cgstPaise: goodsCgst, sgstPaise: goodsSgst, igstPaise: goodsIgst },
+    shipping,
+    // Inclusive prices: the line total is the goods' price with its tax in it; exclusive: the
+    // line total also carries the shipping share's tax, which is the shipping's to return.
+    amountPoolPaise: pricesIncludeTax
+      ? line.lineTotalPaise
+      : line.lineTotalPaise - shipping.cgstPaise - shipping.sgstPaise - shipping.igstPaise,
+  };
+}
+
 /** A refund still in flight: requested, approved, executing or unverified, and not yet applied. */
 export interface OpenRefundClaim {
   amountPaise: number;
   /** True once execution has reserved it on the order, where `refundReservedPaise` counts it. */
   capacityReserved: boolean;
-  items: { orderItemId: string; qty: number; amountPaise: number }[];
+  /** A-036 - the shipping and rounding it takes back. */
+  shippingPaise?: number;
+  roundingPaise?: number;
+  items: {
+    orderItemId: string;
+    qty: number;
+    amountPaise: number;
+    cgstPaise?: number;
+    sgstPaise?: number;
+    igstPaise?: number;
+  }[];
 }
 
 /**
  * A-017 — the order as a new refund must see it: every refund still in flight counts as if it had
  * already been paid, per line and on the order, so two refunds can never both take the same unit or
  * the same money. `refundedQty` used to move only after execution, so a return refund and a manual
- * refund of the same chair both passed.
+ * refund of the same chair both passed. A-036/A-075 - the same holds for each head of tax, the
+ * shipping and the rounding a refund took when it was requested.
  */
 export function withOpenClaims(
   order: RefundOrderContext,
   claims: OpenRefundClaim[],
 ): RefundOrderContext {
-  const byLine = new Map<string, { qty: number; amountPaise: number }>();
+  const byLine = new Map<string, { qty: number; amountPaise: number } & TaxHeads>();
   let unreservedPaise = 0;
+  let shippingPaise = 0;
+  let roundingPaise = 0;
 
   for (const claim of claims) {
     if (!claim.capacityReserved) unreservedPaise += claim.amountPaise;
+    shippingPaise += claim.shippingPaise ?? 0;
+    roundingPaise += claim.roundingPaise ?? 0;
 
     for (const item of claim.items) {
-      const entry = byLine.get(item.orderItemId) ?? { qty: 0, amountPaise: 0 };
+      const entry = byLine.get(item.orderItemId) ?? {
+        qty: 0,
+        amountPaise: 0,
+        cgstPaise: 0,
+        sgstPaise: 0,
+        igstPaise: 0,
+      };
       byLine.set(item.orderItemId, {
         qty: entry.qty + item.qty,
         amountPaise: entry.amountPaise + item.amountPaise,
+        cgstPaise: entry.cgstPaise + (item.cgstPaise ?? 0),
+        sgstPaise: entry.sgstPaise + (item.sgstPaise ?? 0),
+        igstPaise: entry.igstPaise + (item.igstPaise ?? 0),
       });
     }
   }
@@ -138,6 +222,8 @@ export function withOpenClaims(
   return {
     ...order,
     refundReservedPaise: (order.refundReservedPaise ?? 0) + unreservedPaise,
+    refundedShippingPaise: (order.refundedShippingPaise ?? 0) + shippingPaise,
+    refundedRoundingPaise: (order.refundedRoundingPaise ?? 0) + roundingPaise,
     lines: order.lines.map((line) => {
       const claimed = byLine.get(line.orderItemId);
       return claimed
@@ -145,6 +231,9 @@ export function withOpenClaims(
             ...line,
             refundedQty: line.refundedQty + claimed.qty,
             refundedAmountPaise: line.refundedAmountPaise + claimed.amountPaise,
+            refundedCgstPaise: (line.refundedCgstPaise ?? 0) + claimed.cgstPaise,
+            refundedSgstPaise: (line.refundedSgstPaise ?? 0) + claimed.sgstPaise,
+            refundedIgstPaise: (line.refundedIgstPaise ?? 0) + claimed.igstPaise,
           }
         : line;
     }),
@@ -154,29 +243,55 @@ export function withOpenClaims(
 /** A-017 — the lines of a stored refund that no longer fit what is left of the order. */
 export function linesThatNoLongerFit(
   order: RefundOrderContext,
-  items: { orderItemId: string; qty: number; amountPaise: number }[],
+  items: {
+    orderItemId: string;
+    qty: number;
+    amountPaise: number;
+    cgstPaise?: number;
+    sgstPaise?: number;
+    igstPaise?: number;
+  }[],
 ): string[] {
   const byId = new Map(order.lines.map((line) => [line.orderItemId, line]));
 
   return items
     .filter((item) => {
       const line = byId.get(item.orderItemId);
+      if (!line) return true;
+      const tax = remainingLineTax(line, order.pricesIncludeTax);
       return (
-        !line || item.qty > remainingQty(line) || item.amountPaise > remainingLineValuePaise(line)
+        item.qty > remainingQty(line) ||
+        item.amountPaise > remainingLineValuePaise(line, order.pricesIncludeTax) ||
+        (item.cgstPaise ?? 0) > tax.cgstPaise ||
+        (item.sgstPaise ?? 0) > tax.sgstPaise ||
+        (item.igstPaise ?? 0) > tax.igstPaise
       );
     })
     .map((item) => item.orderItemId);
 }
 
 /**
- * Everything a line is still worth, in paise.
+ * Everything a line is still worth, in paise: its goods and their tax.
  *
  * Derived from the frozen totals minus what has already gone back, rather than from
  * `unitPrice × qty` — because the line total already carries its share of the cart-level discount
  * and its tax, and multiplying the unit price would quietly refund the discount too.
  */
-export function remainingLineValuePaise(line: RefundableLine): number {
-  return Math.max(line.lineTotalPaise - line.refundedAmountPaise, 0);
+export function remainingLineValuePaise(line: RefundableLine, pricesIncludeTax = false): number {
+  return Math.max(
+    lineTaxParts(line, pricesIncludeTax).amountPoolPaise - line.refundedAmountPaise,
+    0,
+  );
+}
+
+/** A-075 - the goods' tax still on the line, per head: what was taxed minus what went back. */
+export function remainingLineTax(line: RefundableLine, pricesIncludeTax = false): TaxHeads {
+  const { goods } = lineTaxParts(line, pricesIncludeTax);
+  return {
+    cgstPaise: Math.max(goods.cgstPaise - (line.refundedCgstPaise ?? 0), 0),
+    sgstPaise: Math.max(goods.sgstPaise - (line.refundedSgstPaise ?? 0), 0),
+    igstPaise: Math.max(goods.igstPaise - (line.refundedIgstPaise ?? 0), 0),
+  };
 }
 
 /**
@@ -196,18 +311,26 @@ function perUnit(totalPaise: number, units: number): number[] {
  * `shipping: true` adds the shipping charge back. That is a business decision, not a calculation —
  * a customer returning one of four chairs does not get the delivery refunded, but a customer whose
  * entire order is cancelled does — so the caller must say, and the caller is an admin.
+ *
+ * A-075 - every value is the units' share of what is LEFT: the line's remaining value and each
+ * head of its remaining tax, spread over its remaining units losslessly. Refunding a line unit by
+ * unit therefore returns exactly its tax (three single-unit refunds of a 100-paise line: 34, 33,
+ * 33), never a rounded proportion of the original added up again.
  */
 export function calculateRefund(
   order: RefundOrderContext,
   requested: RefundRequestLine[],
   options: { includeShipping?: boolean } = {},
 ): RefundComputation {
-  if (requested.length === 0) {
+  // A-036 - with no units left on any line, what remains is the order's own: the shipping and the
+  // rounding a cancellation still has to give back.
+  if (requested.length === 0 && order.lines.some((line) => remainingQty(line) > 0)) {
     throw new RefundCalculationError('A refund must include at least one line', {
       orderId: order.orderId,
     });
   }
 
+  const inclusive = order.pricesIncludeTax ?? false;
   const byId = new Map(order.lines.map((line) => [line.orderItemId, line]));
   const seen = new Set<string>();
   const lines: RefundLineComputation[] = [];
@@ -244,22 +367,14 @@ export function calculateRefund(
 
     // Units are valued against what is LEFT on the line, so a second partial refund cannot
     // re-refund value the first one already returned.
-    const units = perUnit(remainingLineValuePaise(line), available);
-    const taxUnits = perUnit(
-      Math.max(
-        line.taxPaise - proportionOf(line.taxPaise, line.lineTotalPaise, line.refundedAmountPaise),
-        0,
-      ),
-      available,
-    );
-    const cgstUnits = perUnit(shareOf(line.cgstPaise, line, available), available);
-    const sgstUnits = perUnit(shareOf(line.sgstPaise, line, available), available);
-    const igstUnits = perUnit(shareOf(line.igstPaise, line, available), available);
+    const tax = remainingLineTax(line, inclusive);
+    const take = (total: number): number => sum(perUnit(total, available).slice(0, request.qty));
 
-    const take = <T>(values: T[]): T[] => values.slice(0, request.qty);
-
-    const amountPaise = sum(take(units));
-    const taxPaise = sum(take(taxUnits));
+    const amountPaise = take(remainingLineValuePaise(line, inclusive));
+    const cgstPaise = take(tax.cgstPaise);
+    const sgstPaise = take(tax.sgstPaise);
+    const igstPaise = take(tax.igstPaise);
+    const taxPaise = cgstPaise + sgstPaise + igstPaise;
 
     lines.push({
       orderItemId: line.orderItemId,
@@ -267,9 +382,9 @@ export function calculateRefund(
       qty: request.qty,
       taxablePaise: amountPaise - taxPaise,
       taxPaise,
-      cgstPaise: sum(take(cgstUnits)),
-      sgstPaise: sum(take(sgstUnits)),
-      igstPaise: sum(take(igstUnits)),
+      cgstPaise,
+      sgstPaise,
+      igstPaise,
       amountPaise,
       unitRefundPaise: request.qty > 0 ? Math.round(amountPaise / request.qty) : 0,
       isFinalUnit: request.qty === available,
@@ -283,15 +398,36 @@ export function calculateRefund(
     return requestedQty >= remainingQty(line);
   });
 
-  const includeShipping = options.includeShipping ?? closesOrder;
-  const shippingPaise = includeShipping ? Math.max(order.shippingPaise, 0) : 0;
+  // A-036 - the shipping charge goes back once, whole, with the tax the lines charged on it.
+  const shippingTaken = (order.refundedShippingPaise ?? 0) > 0;
+  const includeShipping = (options.includeShipping ?? closesOrder) && !shippingTaken;
+  const shippingTax: TaxHeads = { cgstPaise: 0, sgstPaise: 0, igstPaise: 0 };
+  let shippingPaise = 0;
+  if (includeShipping && order.shippingPaise > 0) {
+    for (const line of order.lines) {
+      const { shipping } = lineTaxParts(line, inclusive);
+      shippingTax.cgstPaise += shipping.cgstPaise;
+      shippingTax.sgstPaise += shipping.sgstPaise;
+      shippingTax.igstPaise += shipping.igstPaise;
+    }
+    // Inclusive prices carry the shipping's tax inside the charge; exclusive, on top of it.
+    shippingPaise = inclusive
+      ? order.shippingPaise - shippingTax.cgstPaise - shippingTax.sgstPaise - shippingTax.igstPaise
+      : order.shippingPaise;
+  }
 
   // The checkout rounding belongs to the order, not to a line, so it only comes back when the
-  // whole order does. Otherwise two partial refunds would each try to return it.
-  const roundingPaise = closesOrder ? order.roundingPaise : 0;
+  // whole order does - and once. Otherwise two partial refunds would each try to return it.
+  const roundingPaise =
+    closesOrder && (order.refundedRoundingPaise ?? 0) === 0 ? order.roundingPaise : 0;
 
   const goodsPaise = sum(lines.map((line) => line.taxablePaise));
-  const taxPaise = sum(lines.map((line) => line.taxPaise));
+  const heads: TaxHeads = {
+    cgstPaise: sum(lines.map((line) => line.cgstPaise)) + shippingTax.cgstPaise,
+    sgstPaise: sum(lines.map((line) => line.sgstPaise)) + shippingTax.sgstPaise,
+    igstPaise: sum(lines.map((line) => line.igstPaise)) + shippingTax.igstPaise,
+  };
+  const taxPaise = heads.cgstPaise + heads.sgstPaise + heads.igstPaise;
   const totalPaise = goodsPaise + taxPaise + shippingPaise + roundingPaise;
 
   // Money held by a refund that has not landed yet is NOT available: if it did land, offering it
@@ -320,7 +456,11 @@ export function calculateRefund(
     lines,
     goodsPaise,
     taxPaise,
+    ...heads,
     shippingPaise,
+    shippingCgstPaise: shippingTax.cgstPaise,
+    shippingSgstPaise: shippingTax.sgstPaise,
+    shippingIgstPaise: shippingTax.igstPaise,
     roundingPaise,
     totalPaise,
     isFullRefund: closesOrder && totalPaise === maxRefundablePaise,
@@ -330,18 +470,4 @@ export function calculateRefund(
 
 function sum(values: number[]): number {
   return values.reduce((total, value) => total + value, 0);
-}
-
-/** The part of `component` corresponding to `part` of `whole`. Used to net off earlier refunds. */
-function proportionOf(component: number, whole: number, part: number): number {
-  if (whole <= 0 || part <= 0) return 0;
-  return Math.round((component * part) / whole);
-}
-
-function shareOf(component: number, line: RefundableLine, availableUnits: number): number {
-  if (availableUnits <= 0) return 0;
-  return Math.max(
-    component - proportionOf(component, line.lineTotalPaise, line.refundedAmountPaise),
-    0,
-  );
 }

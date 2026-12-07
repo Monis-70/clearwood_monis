@@ -301,8 +301,11 @@ export function savingsPercentBp(listPricePaise: number, sellingPricePaise: numb
 }
 
 /**
- * Splits a tax amount into CGST/SGST (intra-state) or IGST (inter-state).
- * The halves always sum back to the original, so no paise is created or lost.
+ * Splits a tax TOTAL into CGST/SGST (intra-state) or IGST (inter-state); the halves sum back.
+ *
+ * @deprecated A-076 (lead decision D1): GST is computed per head on the taxable value by
+ * `gstOnTaxable`, so the two halves are equal levies; splitting a rounded total made SGST one
+ * paisa more than CGST on every odd line. Kept only so nothing pinned to it breaks.
  */
 export function splitGst(
   taxPaise: number,
@@ -313,6 +316,71 @@ export function splitGst(
 
   const cgst = Math.trunc(taxPaise / 2);
   return { cgstPaise: cgst, sgstPaise: taxPaise - cgst, igstPaise: 0 };
+}
+
+/** `numerator / denominator` rounded half-up (away from zero), exactly, for integers. */
+function divideHalfUp(numerator: number, denominator: number): number {
+  const magnitude = Math.floor((Math.abs(numerator) * 2 + denominator) / (denominator * 2));
+  return numerator < 0 ? -magnitude : magnitude;
+}
+
+export interface GstOnTaxable {
+  taxPaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
+}
+
+/**
+ * GST on a taxable value (A-076, lead decision D1). Intra-state, CGST and SGST are levies of their
+ * own: each is the taxable value at HALF the rate, rounded half-up to the paisa, so they are always
+ * equal, and the tax is their sum. Inter-state, IGST is the taxable value at the full rate, rounded
+ * half-up. The intra-state tax can be one paisa off the full rate rounded once (taxable 100,127
+ * paise at 18 %: 9,011 + 9,011 = 18,022, where 18 % rounded once is 18,023) - and a whole-rupee
+ * total can then move by a rupee at the boundary (118,150 -> 118,149 rounds to 118,100, not 118,200).
+ */
+export function gstOnTaxable(
+  taxablePaise: number,
+  rateBp: number,
+  isIntraState: boolean,
+): GstOnTaxable {
+  assertPaise(taxablePaise, 'taxablePaise');
+  if (!Number.isInteger(rateBp) || rateBp < 0) {
+    throw new MoneyError('rateBp must be a non-negative integer');
+  }
+
+  if (!isIntraState) {
+    const igst = divideHalfUp(taxablePaise * rateBp, 10_000);
+    return { taxPaise: igst, cgstPaise: 0, sgstPaise: 0, igstPaise: igst };
+  }
+
+  const half = divideHalfUp(taxablePaise * rateBp, 20_000);
+  return { taxPaise: half * 2, cgstPaise: half, sgstPaise: half, igstPaise: 0 };
+}
+
+/**
+ * GST contained in a price that already includes it, per head (A-076). The taxable value is first
+ * taken out at the full rate; intra-state, each half is then computed on it as `gstOnTaxable` does
+ * and the taxable value is what is left of the price, so taxable + tax is always the price.
+ */
+export function gstFromInclusive(
+  grossPaise: number,
+  rateBp: number,
+  isIntraState: boolean,
+): GstOnTaxable & { taxablePaise: number } {
+  const whole = taxFromInclusive(grossPaise, rateBp);
+  if (!isIntraState) {
+    return {
+      taxPaise: whole,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: whole,
+      taxablePaise: grossPaise - whole,
+    };
+  }
+
+  const heads = gstOnTaxable(grossPaise - whole, rateBp, true);
+  return { ...heads, taxablePaise: grossPaise - heads.taxPaise };
 }
 
 /** Tax contained in a price that already includes it: `gross x rate / (10000 + rate)`. */

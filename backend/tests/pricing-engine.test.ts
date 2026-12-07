@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { allocateProportionally, splitPaise } from '@shared/money';
+import { allocateProportionally, gstFromInclusive, gstOnTaxable, splitPaise } from '@shared/money';
 import type {
   PriceRequest,
   PricingAdjustment,
@@ -616,6 +616,98 @@ describe('tax', () => {
     const { breakdown } = calculate(ctx, request());
     expect(breakdown.taxPaise).toBe(0);
     expect(breakdown.lines[0]!.hsnCode).toBe('9403');
+  });
+
+  // A-076 (lead decision D1): CGST and SGST are each the taxable value at half the rate, rounded
+  // half-up, and the line's tax is their sum.
+  it('computes CGST and SGST each on the taxable value, so they are equal (A-076)', () => {
+    const { breakdown } = calculate(
+      context({ lines: [line({ baseUnitPaise: 56_108 })] }),
+      request(),
+    );
+
+    // 56,108 x 9 % = 5,049.72 for each half; 18 % rounded once (10,099) split 5,049 + 5,050.
+    expect(breakdown.lines[0]!.taxSplit).toEqual({
+      cgstPaise: 5_050,
+      sgstPaise: 5_050,
+      igstPaise: 0,
+    });
+    expect(breakdown.lines[0]!.taxPaise).toBe(10_100);
+    expect(breakdown.taxSplit.cgstPaise).toBe(breakdown.taxSplit.sgstPaise);
+  });
+
+  it('moves a whole-rupee total by a rupee at the boundary, and only intra-state (D1)', () => {
+    const settings = { ...SETTINGS, roundTotalToRupee: true };
+    const lines = [line({ baseUnitPaise: 100_127 })];
+
+    const intra = calculate(context({ settings, lines }), request()).breakdown;
+    const inter = calculate(
+      context({ settings, lines, buyerStateCode: 'KA' }),
+      request(),
+    ).breakdown;
+
+    // 100,127 x 9 % = 9,011.43 twice: 18,022, so 118,149 rounds DOWN to 118,100.
+    expect(intra.taxPaise).toBe(18_022);
+    expect(intra.grandTotalPaise).toBe(118_100);
+    // IGST is the full rate rounded once: 18,022.86 is 18,023, so 118,150 rounds UP to 118,200.
+    expect(inter.taxPaise).toBe(18_023);
+    expect(inter.grandTotalPaise).toBe(118_200);
+  });
+
+  it('rounds each half up at exactly half a paisa (D1)', () => {
+    // 50 paise x 9 % = 4.5 for each half, so 5 + 5; IGST 50 x 18 % = 9 exactly.
+    expect(gstOnTaxable(50, 1_800, true)).toEqual({
+      taxPaise: 10,
+      cgstPaise: 5,
+      sgstPaise: 5,
+      igstPaise: 0,
+    });
+    expect(gstOnTaxable(50, 1_800, false)).toEqual({
+      taxPaise: 9,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: 9,
+    });
+  });
+
+  it('keeps every head within half a paisa of exact, over 5,000 seeded values (D1)', () => {
+    let state = 0x5eed_0076;
+    const next = (bound: number) => {
+      // mulberry32: the same 5,000 cases on every run.
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * bound);
+    };
+    const rates = [0, 25, 300, 500, 1_200, 1_800, 2_800];
+
+    for (let index = 0; index < 5_000; index += 1) {
+      const value = next(index % 2 === 0 ? 10_000 : 500_000_000);
+      const rateBp = rates[next(rates.length)]!;
+      const exact = value * rateBp; // the tax x 10,000
+
+      const intra = gstOnTaxable(value, rateBp, true);
+      expect(intra.cgstPaise).toBe(intra.sgstPaise);
+      expect(intra.taxPaise).toBe(intra.cgstPaise + intra.sgstPaise);
+      expect(intra.igstPaise).toBe(0);
+      // Each half within half a paisa of its exact value, so the tax within one paisa.
+      expect(Math.abs(intra.cgstPaise * 20_000 - exact)).toBeLessThanOrEqual(10_000);
+      expect(Math.abs(intra.taxPaise * 10_000 - exact)).toBeLessThanOrEqual(10_000);
+
+      const inter = gstOnTaxable(value, rateBp, false);
+      expect(inter.taxPaise).toBe(inter.igstPaise);
+      expect(Math.abs(inter.igstPaise * 10_000 - exact)).toBeLessThanOrEqual(5_000);
+
+      for (const intraState of [true, false]) {
+        const inclusive = gstFromInclusive(value, rateBp, intraState);
+        expect(inclusive.taxablePaise + inclusive.taxPaise).toBe(value);
+        expect(inclusive.cgstPaise + inclusive.sgstPaise + inclusive.igstPaise).toBe(
+          inclusive.taxPaise,
+        );
+        expect(inclusive.cgstPaise).toBe(inclusive.sgstPaise);
+      }
+    }
   });
 });
 

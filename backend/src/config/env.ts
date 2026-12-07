@@ -226,7 +226,8 @@ const envSchema = z
     PRICING_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(120),
     PRICING_MAX_QUOTE_ITEMS: z.coerce.number().int().min(1).max(500).default(50),
     COUPON_CODE_LENGTH: z.coerce.number().int().min(4).max(32).default(10),
-    PRICING_ENGINE_VERSION: z.coerce.number().int().min(1).max(1_000).default(2),
+    /** The rule set breakdowns are labelled with (pricing.engine ENGINE_VERSION_DEFAULT); 3 since A-076. */
+    PRICING_ENGINE_VERSION: z.coerce.number().int().min(1).max(1_000).default(3),
 
     // --- storefront search (Prompt 7) ---
     SEARCH_DRIVER: z.enum(SEARCH_DRIVERS).default('sql'),

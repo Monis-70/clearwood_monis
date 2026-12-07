@@ -28,6 +28,7 @@ import { privatiseDocuments } from '../src/modules/documents/documentStorage';
 import { invoiceService } from '../src/modules/documents/invoice.service';
 import { renderInvoicePdf, type InvoiceDocumentData } from '../src/modules/documents/pdf.renderer';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
+import { orderService } from '../src/modules/orders/order.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 import { documentSequenceRepository } from '../src/repositories/document.repository';
@@ -402,6 +403,180 @@ describe('credit notes', () => {
 
     expect(response.status).toBe(422);
     expect(response.body.error.code).toBe('CREDIT_NOTE_NOT_ISSUABLE');
+  });
+});
+
+/* ------------------------------------------ credit notes state their tax (A-036, A-075) */
+
+describe('a credit note reverses the tax the invoice charged (A-036)', () => {
+  const ADMIN = { actorType: 'ADMIN' as const };
+  // Below the free-delivery threshold, so the order carries a delivery charge and its tax.
+  const STOOL = 'mahseer-counter-stool';
+  const MUMBAI = { city: 'Mumbai', state: 'Maharashtra', stateCode: 'MH', pincode: '400001' };
+
+  beforeAll(async () => {
+    await setStockForProduct(STOOL, 400);
+  });
+
+  const invoice = async (orderNumber: string) => {
+    const issued = await post(superAdmin, `/orders/${enc(orderNumber)}/documents/invoice`);
+    expect(issued.status, JSON.stringify(issued.body)).toBe(201);
+  };
+
+  const refundAll = async (orderNumber: string, orderItemId: string, qty: number) => {
+    const refund = await refundService.request(
+      orderNumber,
+      {
+        lines: [{ orderItemId, qty }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: true,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+    await refundService.approve(refund.id, ADMIN);
+    await refundService.execute(refund.id);
+    return refund;
+  };
+
+  /** The credit note's figures, and the invoice's, as their PDFs print them. */
+  const documentsOf = async (orderId: string, refundId: string) => {
+    const order = (await orderRepository.findById(orderId))!;
+    const refund = await prisma.refund.findUniqueOrThrow({
+      where: { id: refundId },
+      include: { items: true },
+    });
+    return {
+      order,
+      refund,
+      note: await invoiceService.buildCreditNoteData(order, 'CN-TEST', refund, null),
+      invoice: await invoiceService.buildInvoiceData(order, 'INV-TEST', 'TAX_INVOICE'),
+    };
+  };
+
+  it('prints each head as stored, with a delivery row, adding up to the refund', async () => {
+    const paid = await placeAndPayOrder({ qty: 2, slug: STOOL, address: MUMBAI });
+    await invoice(paid.orderNumber);
+    const refund = await refundAll(paid.orderNumber, paid.itemId, 2);
+
+    const issued = await post(superAdmin, `/refunds/${refund.id}/credit-note`);
+    expect(issued.status, JSON.stringify(issued.body)).toBe(201);
+
+    const { order, note, invoice: invoiceData } = await documentsOf(paid.orderId, refund.id);
+    expect(order.shippingPaise).toBeGreaterThan(0);
+    expect(order.cgstPaise).toBeGreaterThan(0);
+
+    // The whole order went back, so the note reverses exactly the invoice's tax, head by head.
+    expect([note.cgstPaise, note.sgstPaise, note.igstPaise]).toEqual([
+      invoiceData.cgstPaise,
+      invoiceData.sgstPaise,
+      invoiceData.igstPaise,
+    ]);
+    // A delivery row carries the delivery's share of that tax ...
+    const deliveryRow = note.lines.find((row) => row.description.startsWith('Shipping'));
+    expect(deliveryRow?.taxablePaise).toBe(refund.shippingPaise);
+    expect(deliveryRow!.cgstPaise).toBeGreaterThan(0);
+    // ... and the rows, the tax and the rounding add up to the refund and the stored note.
+    const rows = note.lines.reduce(
+      (sum, row) => sum + row.taxablePaise + row.cgstPaise + row.sgstPaise + row.igstPaise,
+      0,
+    );
+    expect(rows + note.roundingPaise).toBe(refund.amountPaise);
+    expect(note.roundingPaise).toBe(order.roundingPaise);
+    expect(issued.body.data.totalPaise).toBe(refund.amountPaise);
+  });
+
+  it('prints the heads stored on the order, never a fresh half split of the tax', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: STOOL, address: MUMBAI });
+    // An order priced before D1 could carry unequal halves: move a paisa from one to the other.
+    const item = await prisma.orderItem.findUniqueOrThrow({ where: { id: paid.itemId } });
+    await prisma.orderItem.update({
+      where: { id: item.id },
+      data: { cgstPaise: item.cgstPaise - 1, sgstPaise: item.sgstPaise + 1 },
+    });
+    await prisma.order.update({
+      where: { id: paid.orderId },
+      data: { cgstPaise: { decrement: 1 }, sgstPaise: { increment: 1 } },
+    });
+    await invoice(paid.orderNumber);
+    const refund = await refundAll(paid.orderNumber, paid.itemId, 1);
+
+    const { note, invoice: invoiceData } = await documentsOf(paid.orderId, refund.id);
+    expect(invoiceData.sgstPaise - invoiceData.cgstPaise).toBe(2);
+    expect([note.cgstPaise, note.sgstPaise]).toEqual([
+      invoiceData.cgstPaise,
+      invoiceData.sgstPaise,
+    ]);
+  });
+
+  it('carries the order’s tax on the credit note of a cancelled, invoiced order', async () => {
+    const paid = await placeAndPayOrder({ qty: 2, slug: STOOL, address: MUMBAI });
+    await invoice(paid.orderNumber);
+
+    await orderService.cancelForCustomer(null, paid.orderNumber, { reason: 'CUSTOMER_REQUEST' });
+    const refund = await prisma.refund.findUniqueOrThrow({
+      where: { clientReference: `${paid.orderNumber}/CANCEL/REFUND` },
+    });
+    await refundService.approve(refund.id, ADMIN);
+    await refundService.execute(refund.id);
+
+    const issued = await post(superAdmin, `/refunds/${refund.id}/credit-note`);
+    expect(issued.status, JSON.stringify(issued.body)).toBe(201);
+
+    const order = (await orderRepository.findById(paid.orderId))!;
+    expect(order.cgstPaise + order.sgstPaise).toBeGreaterThan(0);
+    expect(issued.body.data.taxPaise).toBe(order.cgstPaise + order.sgstPaise + order.igstPaise);
+    expect(issued.body.data.totalPaise).toBe(order.paidPaise);
+  });
+
+  it('refuses a credit note for money the order did not take, which reverses no supply', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: STOOL });
+    const captured = await prisma.payment.findFirstOrThrow({
+      where: { orderId: paid.orderId, status: 'CAPTURED' },
+    });
+    const refund = await refundService.recordAmountRefund(paid.orderId, {
+      paymentId: captured.id,
+      amountPaise: 1_000,
+      reason: 'DUPLICATE_PAYMENT',
+      note: null,
+      requestedByType: 'SYSTEM',
+    });
+    await refundService.approve(refund.id, ADMIN);
+    await refundService.execute(refund.id);
+
+    const response = await post(superAdmin, `/refunds/${refund.id}/credit-note`);
+
+    expect(response.status).toBe(422);
+    expect(response.body.error).toMatchObject({
+      code: 'CREDIT_NOTE_NOT_ISSUABLE',
+      details: { reason: 'NO_PARTS' },
+    });
+  });
+
+  it('the ledger catches a refund whose parts disagree, and tax given back beyond the invoice', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: STOOL });
+    const refund = await refundAll(paid.orderNumber, paid.itemId, 1);
+    const clean = await ledgerIntegrityService.verifyOrder(paid.orderId);
+    expectLedgerOk(clean, {
+      mustInclude: ['refund_parts_sum_to_amount_', 'refunded_igst_within_invoice'],
+    });
+
+    await prisma.refund.update({
+      where: { id: refund.id },
+      data: { shippingPaise: { increment: 1 } },
+    });
+    await prisma.refundItem.updateMany({
+      where: { refundId: refund.id },
+      data: { igstPaise: { increment: 1 } },
+    });
+
+    const report = await ledgerIntegrityService.verifyOrder(paid.orderId);
+    const failing = (prefix: string) =>
+      report.checks.find((check) => check.name.startsWith(prefix))?.ok;
+    expect(failing('refund_parts_sum_to_amount_')).toBe(false);
+    expect(failing('refunded_igst_within_invoice')).toBe(false);
+    expect(failing('refund_tax_heads_match_')).toBe(false);
   });
 });
 

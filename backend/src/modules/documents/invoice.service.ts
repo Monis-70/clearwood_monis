@@ -50,6 +50,107 @@ function shippingLabelOf(order: { breakdownJson: string }): string {
   return codFeePaise > 0 ? 'Shipping and cash on delivery fee' : 'Shipping';
 }
 
+/** A processed refund as its credit note reads it: the parts frozen when it was requested. */
+export interface CreditNoteRefund {
+  refundNumber: string;
+  amountPaise: number;
+  shippingPaise: number;
+  shippingCgstPaise: number;
+  shippingSgstPaise: number;
+  shippingIgstPaise: number;
+  roundingPaise: number;
+  items: {
+    orderItemId: string;
+    qty: number;
+    amountPaise: number;
+    cgstPaise: number;
+    sgstPaise: number;
+    igstPaise: number;
+  }[];
+}
+
+/**
+ * A-036 - a credit note's rows and totals, from the refund's frozen parts only: each item with the
+ * CGST, SGST and IGST stored on it, the delivery charge with its own tax, and the rounding. The
+ * total is what the rows add up to, so a refund whose parts disagree with its amount shows it.
+ */
+export function creditNoteBody(
+  order: Pick<OrderWithDetail, 'breakdownJson' | 'items'>,
+  refund: CreditNoteRefund,
+): Pick<
+  InvoiceDocumentData,
+  | 'lines'
+  | 'subtotalPaise'
+  | 'cgstPaise'
+  | 'sgstPaise'
+  | 'igstPaise'
+  | 'roundingPaise'
+  | 'totalPaise'
+> {
+  const itemsById = new Map(order.items.map((item) => [item.id, item]));
+
+  const lines: InvoiceLine[] = refund.items.map((entry) => {
+    const source = itemsById.get(entry.orderItemId);
+    const taxPaise = entry.cgstPaise + entry.sgstPaise + entry.igstPaise;
+
+    return {
+      description: source
+        ? source.variantName
+          ? `${source.productName} (${source.variantName})`
+          : source.productName
+        : 'Refunded item',
+      hsnCode: source?.hsnCode ?? null,
+      qty: entry.qty,
+      unitPricePaise: entry.qty > 0 ? Math.round(entry.amountPaise / entry.qty) : 0,
+      discountPaise: 0,
+      taxablePaise: entry.amountPaise - taxPaise,
+      taxRateBp: source?.taxRateBp ?? 0,
+      cgstPaise: entry.cgstPaise,
+      sgstPaise: entry.sgstPaise,
+      igstPaise: entry.igstPaise,
+      totalPaise: entry.amountPaise,
+    };
+  });
+
+  const shippingTaxPaise =
+    refund.shippingCgstPaise + refund.shippingSgstPaise + refund.shippingIgstPaise;
+  if (refund.shippingPaise + shippingTaxPaise !== 0) {
+    // The delivery charge is taxed at the rate of the goods it came with, so one rate prints only
+    // when every line has it; untaxed delivery prints 0 %.
+    const rates = new Set(order.items.map((item) => item.taxRateBp));
+    lines.push({
+      description: shippingLabelOf(order),
+      hsnCode: null,
+      qty: 1,
+      unitPricePaise: refund.shippingPaise + shippingTaxPaise,
+      discountPaise: 0,
+      taxablePaise: refund.shippingPaise,
+      taxRateBp: shippingTaxPaise === 0 ? 0 : rates.size === 1 ? [...rates][0]! : null,
+      cgstPaise: refund.shippingCgstPaise,
+      sgstPaise: refund.shippingSgstPaise,
+      igstPaise: refund.shippingIgstPaise,
+      totalPaise: refund.shippingPaise + shippingTaxPaise,
+    });
+  }
+
+  const add = (pick: (line: InvoiceLine) => number) =>
+    lines.reduce((sum, line) => sum + pick(line), 0);
+  const subtotalPaise = add((line) => line.taxablePaise);
+  const cgstPaise = add((line) => line.cgstPaise);
+  const sgstPaise = add((line) => line.sgstPaise);
+  const igstPaise = add((line) => line.igstPaise);
+
+  return {
+    lines,
+    subtotalPaise,
+    cgstPaise,
+    sgstPaise,
+    igstPaise,
+    roundingPaise: refund.roundingPaise,
+    totalPaise: subtotalPaise + cgstPaise + sgstPaise + igstPaise + refund.roundingPaise,
+  };
+}
+
 const PREFIX: Record<string, string> = {
   TAX_INVOICE: 'invoice',
   CREDIT_NOTE: 'credit-note',
@@ -207,8 +308,37 @@ export const invoiceService = {
     const already = await prisma.orderDocument.findFirst({ where: { refundId } });
     if (already) return already;
 
+    // A-036 - a refund that records no items, delivery or rounding has nothing a credit note could
+    // state the tax of: money the order did not take (A-016: a duplicate payment, a capture after
+    // it closed), which reverses no supply, or a cancellation refund recorded before refunds kept
+    // their parts.
+    if (refund.items.length === 0 && refund.shippingPaise === 0 && refund.roundingPaise === 0) {
+      throw new AppError(
+        422,
+        'CREDIT_NOTE_NOT_ISSUABLE',
+        'This refund records no items, delivery charge or rounding, so a credit note could not state the tax it reverses. A refund of a payment the order did not take needs none; for an older cancellation refund, prepare the credit note by hand.',
+        { status: refund.status, reason: 'NO_PARTS' },
+      );
+    }
+
     const order = await orderRepository.findById(refund.orderId);
     if (!order) throw AppError.notFound('Order not found');
+
+    // Checked before a number is allocated: a credit note is never regenerated, so one that would
+    // misstate its refund is refused rather than issued.
+    const body = creditNoteBody(order, refund);
+    if (body.totalPaise !== refund.amountPaise) {
+      throw new AppError(
+        409,
+        'CREDIT_NOTE_MISMATCH',
+        'This refund’s items, delivery and rounding do not add up to its amount, so a credit note would misstate it. Check this refund before issuing one.',
+        {
+          refundNumber: refund.refundNumber,
+          amountPaise: refund.amountPaise,
+          partsPaise: body.totalPaise,
+        },
+      );
+    }
 
     const invoice = await documentRepository.findForOrder(order.id, 'TAX_INVOICE');
 
@@ -311,11 +441,7 @@ export const invoiceService = {
   async buildCreditNoteData(
     order: OrderWithDetail,
     documentNumber: string,
-    refund: {
-      refundNumber: string;
-      amountPaise: number;
-      items: { orderItemId: string; qty: number; amountPaise: number; taxPaise: number }[];
-    },
+    refund: CreditNoteRefund,
     againstDocumentNumber: string | null,
   ): Promise<InvoiceDocumentData> {
     const seller = await sellerParty();
@@ -326,40 +452,7 @@ export const invoiceService = {
 
     if (!primary) throw new AppError(422, 'ORDER_ADDRESS_MISSING', 'This order has no address');
 
-    const isInterState = order.igstPaise > 0;
-    const itemsById = new Map(order.items.map((item) => [item.id, item]));
-
-    const lines: InvoiceLine[] = refund.items.map((entry) => {
-      const source = itemsById.get(entry.orderItemId);
-      const taxable = entry.amountPaise - entry.taxPaise;
-
-      // Tax splits follow the ORIGINAL invoice's treatment, never a fresh decision.
-      const half = Math.round(entry.taxPaise / 2);
-
-      return {
-        description: source
-          ? source.variantName
-            ? `${source.productName} (${source.variantName})`
-            : source.productName
-          : 'Refunded item',
-        hsnCode: source?.hsnCode ?? null,
-        qty: entry.qty,
-        unitPricePaise: entry.qty > 0 ? Math.round(entry.amountPaise / entry.qty) : 0,
-        discountPaise: 0,
-        taxablePaise: taxable,
-        taxRateBp: source?.taxRateBp ?? 0,
-        cgstPaise: isInterState ? 0 : half,
-        sgstPaise: isInterState ? 0 : entry.taxPaise - half,
-        igstPaise: isInterState ? entry.taxPaise : 0,
-        totalPaise: entry.amountPaise,
-      };
-    });
-
-    const taxTotal = lines.reduce(
-      (sum, line) => sum + line.cgstPaise + line.sgstPaise + line.igstPaise,
-      0,
-    );
-    const taxableTotal = lines.reduce((sum, line) => sum + line.taxablePaise, 0);
+    const body = creditNoteBody(order, refund);
 
     return {
       kind: 'CREDIT_NOTE',
@@ -372,17 +465,18 @@ export const invoiceService = {
       billTo: addressParty(primary),
       shipTo: null,
       placeOfSupply: `${primary.state} (${primary.stateCode})`,
-      isInterState,
-      lines,
-      subtotalPaise: taxableTotal,
+      isInterState: order.igstPaise > 0,
+      lines: body.lines,
+      subtotalPaise: body.subtotalPaise,
       discountPaise: 0,
+      // The delivery charge is a row of its own, with its tax, so it is not added again here.
       shippingPaise: 0,
-      cgstPaise: isInterState ? 0 : lines.reduce((sum, line) => sum + line.cgstPaise, 0),
-      sgstPaise: isInterState ? 0 : lines.reduce((sum, line) => sum + line.sgstPaise, 0),
-      igstPaise: isInterState ? taxTotal : 0,
-      roundingPaise: 0,
-      totalPaise: refund.amountPaise,
-      amountInWords: amountInWords(refund.amountPaise),
+      cgstPaise: body.cgstPaise,
+      sgstPaise: body.sgstPaise,
+      igstPaise: body.igstPaise,
+      roundingPaise: body.roundingPaise,
+      totalPaise: body.totalPaise,
+      amountInWords: amountInWords(body.totalPaise),
       notes: [`Issued against refund ${refund.refundNumber}.`],
     };
   },

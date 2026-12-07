@@ -354,6 +354,14 @@ export interface RefundDto {
    */
   payoutMethod: CodPayoutMethod | null;
   payoutReference: string | null;
+  /**
+   * A-036: the parts of `amountPaise` that are the order's rather than a line's - the delivery
+   * charge before its tax, that tax, and the rounding. 0 when the refund does not return them; a
+   * refund of money the order did not take has none.
+   */
+  shippingPaise: number;
+  shippingTaxPaise: number;
+  roundingPaise: number;
   createdAt: string;
 }
 

@@ -22,6 +22,7 @@ import {
   transferReversalRepository,
 } from '../../../repositories/payment.repository';
 import { AppError } from '../../../utils/AppError';
+import { jsonColumn } from '../../../utils/jsonColumn';
 import { inventoryService } from '../../catalog-admin/inventory.service';
 import { orderStateMachine } from '../../orders/orderStateMachine';
 import { refundStatusFromProvider, SETTLED_TRANSFER_STATUSES } from '../paymentStates';
@@ -30,6 +31,7 @@ import {
   calculateRefund,
   linesThatNoLongerFit,
   RefundCalculationError,
+  remainingQty,
   withOpenClaims,
   type RefundComputation,
   type RefundOrderContext,
@@ -72,6 +74,9 @@ interface Actor {
 /** Thrown inside the reversal transaction so a rejected guard rolls the increment back. */
 class TransferGuardRejection extends Error {}
 
+/** Thrown inside `unbook`'s transaction so a counter that misses rolls every decrement back. */
+class UnbookRejection extends Error {}
+
 /** A reversal sent this long ago has had its answer; one Razorpay had not made by then never was. */
 const REVERSAL_ANSWER_MS = 10 * 60_000;
 
@@ -84,6 +89,8 @@ const UNBOOKABLE: Record<string, string> = {
     'Razorpay processed this refund, but the order has no room left to record it: its refunds would exceed what was paid. Check this order’s refunds before refunding anything else.',
   REFUND_EXCEEDS_LINE:
     'Razorpay processed this refund, but one of its lines would be refunded beyond what was ordered. Check this order’s refunds before refunding anything else.',
+  REFUND_EXCEEDS_SHIPPING:
+    'Razorpay processed this refund, but another refund had already given back this order’s delivery charge or its rounding. Check this order’s refunds before refunding anything else.',
 };
 
 export interface RefundPreview {
@@ -103,7 +110,20 @@ type RefundableOrder = Pick<
   | 'refundReservedPaise'
   | 'shippingPaise'
   | 'roundingPaise'
+  | 'refundedShippingPaise'
+  | 'refundedRoundingPaise'
+  | 'breakdownJson'
 > & { items: OrderItem[] };
+
+/**
+ * A-036 - whether the order's prices included the tax, as its frozen breakdown says: it decides
+ * how a line's tax splits between its goods and its share of the shipping. An unreadable breakdown
+ * is logged by jsonColumn and read as exclusive, the seeded setting.
+ */
+const breakdownColumn = jsonColumn<{ pricesIncludeTax?: boolean }>(
+  undefined,
+  'Order.breakdownJson',
+);
 
 function toRefundContext(order: RefundableOrder): RefundOrderContext {
   return {
@@ -114,6 +134,9 @@ function toRefundContext(order: RefundableOrder): RefundOrderContext {
     refundReservedPaise: order.refundReservedPaise,
     shippingPaise: order.shippingPaise,
     roundingPaise: order.roundingPaise,
+    pricesIncludeTax: breakdownColumn.parse(order.breakdownJson, {}).pricesIncludeTax === true,
+    refundedShippingPaise: order.refundedShippingPaise,
+    refundedRoundingPaise: order.refundedRoundingPaise,
     lines: order.items.map((item) => ({
       orderItemId: item.id,
       sku: item.sku,
@@ -121,6 +144,9 @@ function toRefundContext(order: RefundableOrder): RefundOrderContext {
       cancelledQty: item.cancelledQty,
       refundedQty: item.refundedQty,
       refundedAmountPaise: item.refundedAmountPaise,
+      refundedCgstPaise: item.refundedCgstPaise,
+      refundedSgstPaise: item.refundedSgstPaise,
+      refundedIgstPaise: item.refundedIgstPaise,
       unitPricePaise: item.unitPricePaise,
       lineSubtotalPaise: item.lineSubtotalPaise,
       lineDiscountPaise: item.lineDiscountPaise,
@@ -133,6 +159,51 @@ function toRefundContext(order: RefundableOrder): RefundOrderContext {
       lineTotalPaise: item.lineTotalPaise,
     })),
   };
+}
+
+/**
+ * A-036 - the parts of a computed refund frozen on its row with the amount: each item's tax per
+ * head, the shipping and its tax, the rounding. The credit note prints them; nothing re-derives
+ * them later.
+ */
+function frozenParts(computation: RefundComputation) {
+  return {
+    amountPaise: computation.totalPaise,
+    isFullRefund: computation.isFullRefund,
+    shippingPaise: computation.shippingPaise,
+    shippingCgstPaise: computation.shippingCgstPaise,
+    shippingSgstPaise: computation.shippingSgstPaise,
+    shippingIgstPaise: computation.shippingIgstPaise,
+    roundingPaise: computation.roundingPaise,
+    items: {
+      create: computation.lines.map((line) => ({
+        orderItemId: line.orderItemId,
+        qty: line.qty,
+        amountPaise: line.amountPaise,
+        taxPaise: line.taxPaise,
+        cgstPaise: line.cgstPaise,
+        sgstPaise: line.sgstPaise,
+        igstPaise: line.igstPaise,
+      })),
+    },
+  };
+}
+
+/**
+ * The refund the request describes, or the calculator's refusal as a 422 the caller can act on
+ * (R4): a refusal is an answer, never a 500. Preview and request share it.
+ */
+function computeRefund(context: RefundOrderContext, input: RefundRequestInput): RefundComputation {
+  try {
+    return calculateRefund(context, input.lines, {
+      ...(input.includeShipping === undefined ? {} : { includeShipping: input.includeShipping }),
+    });
+  } catch (error) {
+    if (error instanceof RefundCalculationError) {
+      throw new AppError(422, error.code, error.message, error.details);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -192,9 +263,7 @@ export const refundService = {
       toRefundContext(order),
       await refundRepository.openClaims(order.id),
     );
-    const computation = calculateRefund(context, input.lines, {
-      ...(input.includeShipping === undefined ? {} : { includeShipping: input.includeShipping }),
-    });
+    const computation = computeRefund(context, input);
 
     const transfers = await reversibleTransfers(order.id);
     const reversalPlan = planReversals(
@@ -271,20 +340,7 @@ export const refundService = {
           toRefundContext(order),
           await refundRepository.openClaims(order.id, tx),
         );
-
-        let computation: RefundComputation;
-        try {
-          computation = calculateRefund(context, input.lines, {
-            ...(input.includeShipping === undefined
-              ? {}
-              : { includeShipping: input.includeShipping }),
-          });
-        } catch (error) {
-          if (error instanceof RefundCalculationError) {
-            throw new AppError(422, error.code, error.message, error.details);
-          }
-          throw error;
-        }
+        const computation = computeRefund(context, input);
 
         // Counted under the lock, so two requests can no longer draw the same number.
         const sequence = (await tx.refund.count({ where: { orderId: order.id } })) + 1;
@@ -296,23 +352,14 @@ export const refundService = {
             paymentId: captured.id,
             refundNumber,
             // Frozen here. Execution reads this and never recomputes.
-            amountPaise: computation.totalPaise,
+            ...frozenParts(computation),
             status: 'REQUESTED',
             reason: input.reason,
             reasonNote: input.note ?? null,
-            isFullRefund: computation.isFullRefund,
             requestedByType: actor.actorType,
             requestedById: actor.actorId ?? null,
             restockRequested: input.restock,
             clientReference: options.clientReference ?? refundNumber,
-            items: {
-              create: computation.lines.map((line) => ({
-                orderItemId: line.orderItemId,
-                qty: line.qty,
-                amountPaise: line.amountPaise,
-                taxPaise: line.taxPaise,
-              })),
-            },
           },
           include: { items: true },
         });
@@ -330,9 +377,9 @@ export const refundService = {
   },
 
   /**
-   * Records an amount-only refund (no lines) under the order lock: the cancel path's refund of a paid
-   * order, and A-016's refund of money captured for an order that was already closed. A
-   * `clientReference` makes it idempotent, as in `request`.
+   * Records an amount-only refund (no lines) under the order lock: A-016's refund of money captured
+   * for an order that did not take it. It has no parts, so it reverses no supply and gets no
+   * credit note (A-036). A `clientReference` makes it idempotent, as in `request`.
    */
   async recordAmountRefund(
     orderId: string,
@@ -401,6 +448,99 @@ export const refundService = {
         clientReference: input.clientReference ?? refundNumber,
       },
     });
+  },
+
+  /**
+   * A-036 - the refund of a cancelled order: every unit still refundable, the shipping and the
+   * rounding, built by the calculator like any other refund, so its credit note reverses the tax
+   * the invoice charged. Under the order lock and keyed on the order, so it is recorded once
+   * (A-016); refunds still in flight keep what they claimed. Null when nothing is left.
+   */
+  async requestCancellationRefund(
+    orderId: string,
+    input: {
+      paymentId: string;
+      reason: string;
+      note: string | null;
+      requestedByType: Actor['actorType'];
+      requestedById?: string | null;
+      clientReference: string;
+    },
+  ) {
+    return prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
+
+        const existing = await tx.refund.findUnique({
+          where: { clientReference: input.clientReference },
+        });
+        if (existing) return existing;
+
+        const order = await tx.order.findUniqueOrThrow({
+          where: { id: orderId },
+          include: { items: { orderBy: { position: 'asc' } } },
+        });
+        const context = withOpenClaims(
+          toRefundContext(order),
+          await refundRepository.openClaims(order.id, tx),
+        );
+        const heldPaise =
+          context.paidPaise - context.refundedPaise - (context.refundReservedPaise ?? 0);
+        if (heldPaise <= 0) return null;
+
+        const lines = context.lines
+          .filter((line) => remainingQty(line) > 0)
+          .map((line) => ({ orderItemId: line.orderItemId, qty: remainingQty(line) }));
+
+        let computation: RefundComputation | null = null;
+        try {
+          computation = calculateRefund(context, lines, { includeShipping: true });
+        } catch (error) {
+          if (!(error instanceof RefundCalculationError)) throw error;
+        }
+
+        if (!computation || computation.totalPaise !== heldPaise) {
+          // M4 - the lines no longer account for the money the order holds (a refund recorded
+          // before C4 took an amount without lines, or the payment differs from the total). A
+          // cancelled order keeps no money (A-016), so it goes back as an amount; the log names
+          // the order, and that refund has no parts for a credit note to print.
+          logger.error(
+            { orderId, heldPaise, computedPaise: computation?.totalPaise ?? null },
+            'cancellation refund recorded as an amount: the order lines do not account for its money',
+          );
+          return this.recordAmountRefundIn(tx, orderId, {
+            paymentId: input.paymentId,
+            amountPaise: heldPaise,
+            reason: input.reason,
+            note: input.note,
+            requestedByType: input.requestedByType,
+            requestedById: input.requestedById ?? null,
+            clientReference: input.clientReference,
+          });
+        }
+
+        const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
+        const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
+
+        return tx.refund.create({
+          data: {
+            orderId,
+            paymentId: input.paymentId,
+            refundNumber,
+            ...frozenParts(computation),
+            status: 'REQUESTED',
+            reason: input.reason,
+            reasonNote: input.note,
+            requestedByType: input.requestedByType,
+            requestedById: input.requestedById ?? null,
+            // The cancellation put the units back on sale itself (A-039).
+            restockRequested: false,
+            clientReference: input.clientReference,
+          },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   },
 
   async approve(refundId: string, actor: Actor) {
@@ -808,7 +948,7 @@ export const refundService = {
       .map((row) => ({ transferId: row.paymentTransferId, amountPaise: row.amountPaise }));
 
     if (before.capacityConfirmed) {
-      await this.unbook(before);
+      const unbooked = await this.unbook(before);
       await prisma.$transaction(async (tx) => {
         for (const reservation of plannedReservations) {
           await refundReservation.releaseTransfer(
@@ -818,15 +958,27 @@ export const refundService = {
           );
         }
       });
-      await refundRepository.update(refundId, {
-        capacityConfirmed: false,
-        capacityReserved: false,
-        errorDescription:
-          `${reason} It had been booked as refunded; the order's refunded amount was put back. Refund the customer another way, or retry this refund.`.slice(
-            0,
-            500,
-          ),
-      });
+      await refundRepository.update(
+        refundId,
+        unbooked
+          ? {
+              capacityConfirmed: false,
+              capacityReserved: false,
+              errorDescription:
+                `${reason} It had been booked as refunded; the order's refunded amount was put back. Refund the customer another way, or retry this refund.`.slice(
+                  0,
+                  500,
+                ),
+            }
+          : {
+              // M4 - left booked, so the ledger shows counters that hold a refund that failed.
+              errorDescription:
+                `${reason} It had been booked as refunded, but the order's refund counters no longer hold its share, so they were left as they are. Check this order's refunds, then refund the customer another way.`.slice(
+                  0,
+                  500,
+                ),
+            },
+      );
     } else if (before.capacityReserved) {
       await refundReservation.releaseAll(before.orderId, before.amountPaise, plannedReservations);
       await refundRepository.update(refundId, { capacityReserved: false });
@@ -850,32 +1002,69 @@ export const refundService = {
 
   /**
    * A-013 - takes a booked refund off the order and its lines again, each by a predicated
-   * decrement, so it can never go below zero or touch another refund's share.
+   * decrement, so it can never go below zero or touch another refund's share. All or nothing
+   * (M4): a counter that no longer holds this refund's share rolls every decrement back and
+   * answers false, for the caller to record.
    */
-  async unbook(refund: NonNullable<Awaited<ReturnType<typeof refundRepository.findById>>>) {
-    await prisma.$transaction(async (tx) => {
-      await tx.order.updateMany({
-        where: { id: refund.orderId, refundedPaise: { gte: refund.amountPaise } },
-        data: { refundedPaise: { decrement: refund.amountPaise }, version: { increment: 1 } },
-      });
-
-      for (const item of refund.items) {
-        await tx.orderItem.updateMany({
+  async unbook(
+    refund: NonNullable<Awaited<ReturnType<typeof refundRepository.findById>>>,
+  ): Promise<boolean> {
+    const unbooked = await prisma
+      .$transaction(async (tx) => {
+        const money = await tx.order.updateMany({
           where: {
-            id: item.orderItemId,
-            refundedQty: { gte: item.qty },
-            refundedAmountPaise: { gte: item.amountPaise },
+            id: refund.orderId,
+            refundedPaise: { gte: refund.amountPaise },
+            refundedShippingPaise: { gte: refund.shippingPaise },
+            // The rounding went back once, whole, so the counter holds exactly this refund's.
+            ...(refund.roundingPaise !== 0 ? { refundedRoundingPaise: refund.roundingPaise } : {}),
           },
           data: {
-            refundedQty: { decrement: item.qty },
-            refundedAmountPaise: { decrement: item.amountPaise },
+            refundedPaise: { decrement: refund.amountPaise },
+            refundedShippingPaise: { decrement: refund.shippingPaise },
+            refundedRoundingPaise: { decrement: refund.roundingPaise },
+            version: { increment: 1 },
           },
         });
-      }
-    });
+        if (money.count !== 1) throw new UnbookRejection();
+
+        for (const item of refund.items) {
+          const line = await tx.orderItem.updateMany({
+            where: {
+              id: item.orderItemId,
+              refundedQty: { gte: item.qty },
+              refundedAmountPaise: { gte: item.amountPaise },
+              refundedCgstPaise: { gte: item.cgstPaise },
+              refundedSgstPaise: { gte: item.sgstPaise },
+              refundedIgstPaise: { gte: item.igstPaise },
+            },
+            data: {
+              refundedQty: { decrement: item.qty },
+              refundedAmountPaise: { decrement: item.amountPaise },
+              refundedCgstPaise: { decrement: item.cgstPaise },
+              refundedSgstPaise: { decrement: item.sgstPaise },
+              refundedIgstPaise: { decrement: item.igstPaise },
+            },
+          });
+          if (line.count !== 1) throw new UnbookRejection();
+        }
+        return true;
+      })
+      .catch((error: unknown) => {
+        if (error instanceof UnbookRejection) return false;
+        throw error;
+      });
+
+    if (!unbooked) {
+      logger.error(
+        { refundNumber: refund.refundNumber, orderId: refund.orderId },
+        'a failed refund could not be taken off the order: its counters no longer hold its share',
+      );
+      return false;
+    }
 
     const order = await orderRepository.findById(refund.orderId);
-    if (!order || order.paidPaise <= 0) return;
+    if (!order || order.paidPaise <= 0) return true;
 
     // The payment's state follows what is left booked; the order's status is left as it is.
     await orderRepository.update(order.id, {
@@ -886,6 +1075,7 @@ export const refundService = {
             ? 'REFUNDED'
             : 'PARTIALLY_REFUNDED',
     });
+    return true;
   },
 
   /**
@@ -961,18 +1151,30 @@ export const refundService = {
   /**
    * A-017 — run inside the capacity reservation, under the order lock, before the provider call:
    * the refund's lines must still fit what is left once every OTHER refund in flight is counted. A
-   * FAILED refund gave its claim back, so retrying one has to win it again here.
+   * FAILED refund gave its claim back, so retrying one has to win it again here. A-036 - so must
+   * its tax per head, and the shipping and rounding, which go back once.
    */
   async assertLinesStillFit(
     refund: {
       id: string;
       orderId: string;
       refundNumber: string;
-      items: { orderItemId: string; qty: number; amountPaise: number }[];
+      shippingPaise: number;
+      roundingPaise: number;
+      items: {
+        orderItemId: string;
+        qty: number;
+        amountPaise: number;
+        cgstPaise: number;
+        sgstPaise: number;
+        igstPaise: number;
+      }[];
     },
     tx: Prisma.TransactionClient,
   ): Promise<void> {
-    if (refund.items.length === 0) return;
+    if (refund.items.length === 0 && refund.shippingPaise === 0 && refund.roundingPaise === 0) {
+      return;
+    }
 
     const order = await tx.order.findUniqueOrThrow({
       where: { id: refund.orderId },
@@ -990,6 +1192,17 @@ export const refundService = {
         'REFUND_LINE_EXCEEDED',
         'Another refund has already returned some of these units',
         { refundNumber: refund.refundNumber, orderItemIds: exceeded },
+      );
+    }
+
+    const shippingTaken = refund.shippingPaise > 0 && (context.refundedShippingPaise ?? 0) > 0;
+    const roundingTaken = refund.roundingPaise !== 0 && (context.refundedRoundingPaise ?? 0) !== 0;
+    if (shippingTaken || roundingTaken) {
+      throw new AppError(
+        409,
+        'REFUND_LINE_EXCEEDED',
+        'Another refund has already returned this order’s delivery charge or its rounding',
+        { refundNumber: refund.refundNumber, shipping: shippingTaken, rounding: roundingTaken },
       );
     }
   },
@@ -1525,20 +1738,50 @@ export const refundService = {
           );
         }
 
+        // A-036 - the shipping and the rounding go back once: booked only while still 0.
+        if (refund.shippingPaise !== 0 || refund.roundingPaise !== 0) {
+          const parts = await tx.order.updateMany({
+            where: {
+              id: order.id,
+              ...(refund.shippingPaise !== 0 ? { refundedShippingPaise: 0 } : {}),
+              ...(refund.roundingPaise !== 0 ? { refundedRoundingPaise: 0 } : {}),
+            },
+            data: {
+              refundedShippingPaise: { increment: refund.shippingPaise },
+              refundedRoundingPaise: { increment: refund.roundingPaise },
+            },
+          });
+          if (parts.count !== 1) {
+            throw new AppError(
+              409,
+              'REFUND_EXCEEDS_SHIPPING',
+              'Another refund has already given back this order’s delivery charge or rounding',
+              { refundNumber: refund.refundNumber },
+            );
+          }
+        }
+
         for (const item of refund.items) {
           const line = order.items.find((candidate) => candidate.id === item.orderItemId);
           if (!line) continue;
 
-          // Same predicate shape per line: a line can never be refunded beyond its own total.
+          // Same predicate shape per line: a line can never be refunded beyond its own total, nor
+          // any head of its tax beyond what the invoice charged on it (A-075).
           const applied = await tx.orderItem.updateMany({
             where: {
               id: item.orderItemId,
               refundedQty: { lte: line.qty - item.qty },
               refundedAmountPaise: { lte: line.lineTotalPaise - item.amountPaise },
+              refundedCgstPaise: { lte: line.cgstPaise - item.cgstPaise },
+              refundedSgstPaise: { lte: line.sgstPaise - item.sgstPaise },
+              refundedIgstPaise: { lte: line.igstPaise - item.igstPaise },
             },
             data: {
               refundedQty: { increment: item.qty },
               refundedAmountPaise: { increment: item.amountPaise },
+              refundedCgstPaise: { increment: item.cgstPaise },
+              refundedSgstPaise: { increment: item.sgstPaise },
+              refundedIgstPaise: { increment: item.igstPaise },
             },
           });
 

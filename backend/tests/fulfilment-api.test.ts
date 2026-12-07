@@ -9,6 +9,7 @@ import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
+import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 import {
   pickupLocationRepository,
@@ -374,6 +375,74 @@ describe('refund preview over HTTP', () => {
     });
 
     expect(response.status).toBe(422);
+  });
+
+  it('answers 422, never 500, for a refund the calculator refuses', async () => {
+    const order = await shippableOrder(1);
+
+    // More units than remain, and no unit named while units remain.
+    for (const lines of [[{ orderItemId: order.itemId, qty: 2 }], []]) {
+      const response = await post(superAdmin, `/orders/${enc(order.orderNumber)}/refunds/preview`, {
+        lines,
+        reason: 'CUSTOMER_REQUEST',
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(422);
+      expect(response.body.error.code).toBe('REFUND_CALCULATION_INVALID');
+    }
+  });
+
+  it('gives the delivery charge back alone once every unit went back without it (A-036)', async () => {
+    const ADMIN = { actorType: 'ADMIN' as const };
+    // Below the free-delivery threshold, so the order carries a delivery charge and its tax.
+    const STOOL = 'mahseer-counter-stool';
+    await setStockForProduct(STOOL, 100);
+    const paid = await placeAndPayOrder({ qty: 1, slug: STOOL });
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: paid.orderId } });
+    expect(order.shippingPaise).toBeGreaterThan(0);
+
+    // A return's refund: the unit and the rounding, never the delivery.
+    const unit = await refundService.request(
+      paid.orderNumber,
+      {
+        lines: [{ orderItemId: paid.itemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: false,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+    await refundService.approve(unit.id, ADMIN);
+    await refundService.execute(unit.id);
+
+    const body = {
+      lines: [],
+      reason: 'CUSTOMER_REQUEST',
+      includeShipping: true,
+      restock: false,
+      reversalPolicy: 'PROPORTIONAL',
+    };
+    const path = `/orders/${enc(paid.orderNumber)}/refunds`;
+
+    const preview = await post(superAdmin, `${path}/preview`, body);
+    expect(preview.status, JSON.stringify(preview.body)).toBe(200);
+    expect(preview.body.data.computation).toMatchObject({
+      lines: [],
+      shippingPaise: order.shippingPaise,
+      roundingPaise: 0,
+      totalPaise: order.paidPaise - unit.amountPaise,
+    });
+
+    const raised = await post(superAdmin, path, body);
+    expect(raised.status, JSON.stringify(raised.body)).toBe(201);
+    expect(raised.body.data.amountPaise).toBe(order.paidPaise - unit.amountPaise);
+
+    // Once: with the delivery claimed, nothing is left to give back.
+    const again = await post(superAdmin, `${path}/preview`, body);
+    expect(again.status, JSON.stringify(again.body)).toBe(422);
   });
 });
 
