@@ -311,14 +311,14 @@ at its timeout (shorter than its lease) between items. Every run leaves its metr
 (`runCount`, `failCount`, `lastDurationMs`, `lastResultJson`, `lastError`, `nextRunAt`) and one log
 line (`job run completed` / `job run failed`).
 
-| Job (row name)            | Does                                                                                                                                    | Every          | Lease | Timeout | Batch |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ----- | ------- | ----- |
-| `webhook-processing`      | processes stored Razorpay events: new ones, FAILED ones due a retry, and ones whose processor stopped, each on its own lease (A-033)    | 10 s + 0–5 s   | 300 s | 240 s   | 50    |
-| `order-follow-up`         | what follows a confirmation: holds become the sale, the Route transfers, the confirmation email; re-run after a failure (A-029)         | 15 s + 0–5 s   | 300 s | 240 s   | 50    |
-| `payment-reconciliation`  | asks Razorpay about unpaid orders past their hold before releasing anything (A-015); settles transfer legs and reversals; ledger report | 300 s + 0–30 s | 600 s | 480 s   | 100   |
-| `refund-verification`     | reads back refunds and reversals Razorpay never answered (H4, A-034)                                                                    | 120 s + 0–15 s | 300 s | 240 s   | 100   |
-| `checkout-session-expiry` | ends checkout sessions past their expiry (orders are never expired on the clock alone)                                                  | 300 s + 0–30 s | 120 s | 60 s    | 1000  |
-| `listing-index`           | the listing reconciler: price windows that opened or closed (PROJECT_CONTEXT §45, §47); it leases this row itself                       | 60 s + 0–10 s  | 300 s | 300 s   | —     |
+| Job (row name)            | Does                                                                                                                                                                        | Every          | Lease | Timeout | Batch |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ----- | ------- | ----- |
+| `webhook-processing`      | processes stored Razorpay events: new ones, FAILED ones due a retry, and ones whose processor stopped, each on its own lease (A-033)                                        | 10 s + 0–5 s   | 300 s | 240 s   | 50    |
+| `order-follow-up`         | what follows a confirmation, online or cash on delivery: holds become the sale, the Route transfers, the confirmation email of a paid order; re-run after a failure (A-029) | 15 s + 0–5 s   | 300 s | 240 s   | 50    |
+| `payment-reconciliation`  | asks Razorpay about unpaid orders past their hold before releasing anything (A-015); settles transfer legs and reversals; ledger report                                     | 300 s + 0–30 s | 600 s | 480 s   | 100   |
+| `refund-verification`     | reads back refunds and reversals Razorpay never answered (H4, A-034)                                                                                                        | 120 s + 0–15 s | 300 s | 240 s   | 100   |
+| `checkout-session-expiry` | ends checkout sessions past their expiry (orders are never expired on the clock alone)                                                                                      | 300 s + 0–30 s | 120 s | 60 s    | 1000  |
+| `listing-index`           | the listing reconciler: price windows that opened or closed (PROJECT_CONTEXT §45, §47); it leases this row itself                                                           | 60 s + 0–10 s  | 300 s | 300 s   | —     |
 
 The admin's **Reconcile** (`POST /api/v1/admin/orders/reconcile`) runs `payment-reconciliation`
 now under the same lease: while the worker is running it, the click answers 409

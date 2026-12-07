@@ -969,14 +969,19 @@ export const checkoutService = {
   /* -------------------------------------------------------------- COD */
 
   async confirmCod(order: OrderWithDetail, owner: CheckoutOwner): Promise<PlaceOrderResultDto> {
-    // Its PENDING COD payment row was written with the order, in the placement's transaction.
-    await this.commitHolds(order);
-
+    // Its PENDING COD payment row was written with the order, in the placement's transaction. The
+    // confirmation commits with its follow-up steps due (A-029), and those make the holds the sale:
+    // a process that dies in between leaves a confirmed order the worker finishes, never sold
+    // units on an order the expiry sweep would close without giving them back (the Phase 3 sweep).
     const confirmed = await orderStateMachine.transition(order, 'CONFIRMED', {
       note: 'cash on delivery — confirmed without a payment',
       actorType: 'SYSTEM',
       unpaidConfirmation: true,
+      data: { followUpAt: new Date() },
     });
+
+    const { runFollowUpNow } = await import('./orderFollowUp.service');
+    await runFollowUpNow(confirmed.id);
 
     await this.completeSessionFor(confirmed, owner);
 

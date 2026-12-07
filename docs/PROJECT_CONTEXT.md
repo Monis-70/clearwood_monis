@@ -1256,6 +1256,12 @@ each safe to run again, on a lease, retried after 1, 4, 16 … minutes with the 
 `followUpError`. Verify (a shopper is waiting) only turns the holds into the sale before it answers;
 the webhook and reconciliation, already in the worker, run every step at once. Every other status
 change writes its history row in the transaction of the status (`orderStateMachine.transition`).
+Cash on delivery confirms the same way (the Phase 3 sweep): `confirmCod` moves the order to
+CONFIRMED with its steps due in one transaction, then runs them at once - so a process that dies in
+between leaves a confirmed order the worker finishes, never sold units on an unconfirmed order that
+the expiry sweep would close without them, and a failed sale no longer fails the placement. A COD
+order has no Route transfers, and the confirmation email follows a payment only (its template says
+the money arrived; a COD confirmation email is A-183).
 
 **The money control sees every failure (AUDIT A-040, BC-40 – BC-42).** `ledgerIntegrity.verifyOrder`
 also fails `captured_payment_confirms_order` (a payment captured on an order still waiting — the

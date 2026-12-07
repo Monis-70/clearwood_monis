@@ -992,6 +992,90 @@ describe('cash on delivery', () => {
     ).toBe(0);
   });
 
+  /** The Phase 3 sweep (class 5): a crash between confirming and selling may cost no unit. */
+  async function variantOf(slug: string) {
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    const id = product.variants[0]!.id;
+    return {
+      productId: product.id,
+      variantId: id,
+      stock: async () => {
+        const row = await prisma.productVariant.findUniqueOrThrow({ where: { id } });
+        return { stockQty: row.stockQty, reservedQty: row.reservedQty };
+      },
+    };
+  }
+
+  it('gives every held unit back when the process dies at the confirmation', async () => {
+    const item = await variantOf('konark-storage-bench');
+    const before = await item.stock();
+    const confirm = orderStateMachine.transition.bind(orderStateMachine);
+    const died = vi
+      .spyOn(orderStateMachine, 'transition')
+      .mockImplementation(async (order, to, context) => {
+        if (to === 'CONFIRMED') throw new Error('the process died here');
+        return confirm(order, to, context);
+      });
+
+    const shopper = new Shopper();
+    await shopper.post('/cart/items', {
+      productId: item.productId,
+      variantId: item.variantId,
+      qty: 1,
+    });
+    const init = await shopper.post('/checkout/init', {
+      contact: newGuest(),
+      shippingAddress: ADDRESS,
+      sameAsShipping: true,
+    });
+    const placed = await shopper.post(`/checkout/${init.body.data.id}/place`, {
+      paymentProvider: 'COD',
+    });
+    died.mockRestore();
+    expect(placed.status).toBe(500);
+
+    const { orderId } = await prisma.checkoutSession.findUniqueOrThrow({
+      where: { id: init.body.data.id },
+    });
+    await prisma.order.update({
+      where: { id: orderId! },
+      data: { expiresAt: new Date(Date.now() - 60_000) },
+    });
+    await reconciliationService.run({ limit: 50 });
+
+    expect((await orderRepository.findById(orderId!))!.status).toBe('EXPIRED');
+    expect(await item.stock()).toEqual(before);
+  });
+
+  it('stays confirmed when the sale cannot be made at once, and the worker makes it', async () => {
+    const item = await variantOf('konark-storage-bench');
+    const before = await item.stock();
+    const blip = vi
+      .spyOn(checkoutService, 'commitHolds')
+      .mockRejectedValueOnce(new Error('database blip'));
+
+    const order = await placeOrder({
+      slug: 'konark-storage-bench',
+      provider: 'COD',
+      contact: newGuest(),
+    });
+    blip.mockRestore();
+
+    const row = await orderRepository.findById(order.orderId);
+    expect(row).toMatchObject({ status: 'CONFIRMED', followUpError: 'database blip' });
+    expect(row!.followUpAt).not.toBeNull();
+    expect(await item.stock()).toEqual({ ...before, reservedQty: before.reservedQty + 1 });
+
+    await prisma.order.update({ where: { id: order.orderId }, data: { followUpAt: new Date() } });
+    await processFollowUps();
+
+    expect(await item.stock()).toEqual({ ...before, stockQty: before.stockQty - 1 });
+    expect((await orderRepository.findById(order.orderId))!.followUpAt).toBeNull();
+  });
+
   it('refuses COD above the configured ceiling', async () => {
     const shopper = new Shopper();
     const product = await prisma.product.findUniqueOrThrow({
