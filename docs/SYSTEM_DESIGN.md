@@ -132,12 +132,112 @@ parallel-request test. The register of predicated writes is PROJECT_CONTEXT §37
 | One ACTIVE cart per owner; line quantity; cart version | `cart.service`                                                      | unique `activeOwnerKey`; quantity compare-and-set; version moves on every change (BC-24; A-092 P5)                                                  | `cart-api.test.ts`                                                                   |
 | Order and document numbers                             | `orderSequenceRepository`, `documentSequenceRepository`             | `lastNumber` compare-and-set with retries                                                                                                           | `orders-api.test.ts`, `documents.test.ts`                                            |
 | Refresh-token rotation                                 | `refreshTokenRepository.claim`                                      | `usedAt IS NULL AND revokedAt IS NULL`; reuse revokes the family                                                                                    | `auth-*.test.ts`                                                                     |
-| Admin edits                                            | `repositories/versioned.updateVersioned`                            | `version = <caller's>` → 409 `STALE_RESOURCE` (gaps: A-164, A-170)                                                                                  | `predicated-writes.test.ts`                                                          |
+| Admin edits                                            | `repositories/versioned.updateVersioned`                            | `version = <caller's>` → 409 `STALE_RESOURCE` (split accounts and rules claim it in the write, A-164; the remaining gaps are A-170)                 | `predicated-writes.test.ts`                                                          |
 | Listing index and every scheduled job                  | the lease holder of its `MaintenanceTask` row                       | compare-and-set on `leaseExpiresAt`                                                                                                                 | `listing-reconciler*.test.ts`                                                        |
 
 Rules: no outbound call, event or cache drop inside a transaction (Appendix C of AUDIT: holds for
 all 44 transactions); side effects run after commit; a lost event is repaired by a reconciler, never
 by trusting the event (§45).
+
+### Payment sequences (Phase 3)
+
+Every step below is a predicated write on an allowed predecessor (M2), so any of them may run twice,
+in any order, from any of its callers; the step that loses a race is a no-op its caller sees.
+Razorpay stays off (`RAZORPAY_ENABLED=false`) until the owner goes live; the code below runs today
+against the mock driver and the fake server built from the same recorded fixtures (A1, M7).
+
+**Online payment: place → pay → verify or webhook → confirm → follow-ups.**
+
+1. **Place** (`POST /checkout/{sessionId}/place`). ONE transaction writes the order, its stock holds,
+   the coupon hold and the split allocations (A-027; the split is computed before it opens), with the
+   holds kept for the settings' `holdMinutes`. After commit, one bounded call creates the Razorpay
+   order (receipt = the order number; the capture mode and window as its `payment.capture` options).
+   A refusal or a timeout fails the order and gives its holds back (L5): no payment can exist
+   against a Razorpay order whose id the shopper never received.
+2. **Pay.** The shopper pays in Razorpay's widget. Every attempt is its own `Payment` row, found by
+   its Razorpay payment id (A-014); a failed attempt never fails an order Razorpay still lets them pay.
+3. **Verify** (`POST /checkout/verify`, the browser's optimistic path, L3). The signature, then one
+   bounded read of the payment (A-031): `captured` confirms; `authorized` is recorded AUTHORIZED and
+   the order keeps its holds (A-015) until Razorpay captures it (AUTOMATIC) or the worker does
+   (MANUAL); `failed` fails only that attempt; a read that fails answers `PAYMENT_PENDING`, never a
+   5xx hiding a payment. The answer's `outcome` (CONFIRMED, PAYMENT_PENDING, PAYMENT_FAILED,
+   REFUND_REQUESTED) is what the shopper is told.
+4. **Webhook** (`POST /webhooks/razorpay`). The signature over the raw body, the event stored
+   RECEIVED under `x-razorpay-event-id` (else the body's sha256, A-012), then 2xx; the route never
+   calls Razorpay (A-033). `webhook-processing` takes it on its own lease and routes it by family
+   (A-013): `payment.captured` and `order.paid` confirm; `payment.authorized` records the
+   authorisation; `payment.failed` fails that attempt; `refund.*` moves the refund forward;
+   `transfer.*` the Route leg; `settlement.processed` records the settlement. A status only moves
+   forward (A-032): a late `authorized` never undoes a capture.
+5. **Confirm** (`checkoutService.confirmPayment`, from 3, 4 or reconciliation, whichever is first).
+   ONE transaction: the payment's compare-and-set to CAPTURED and the order's (`paymentStatus`,
+   `paidPaise`, CONFIRMED, `confirmedPaymentId`, `followUpAt`) (A-029). A caller whose payment
+   compare-and-set lost still confirms an order not yet CONFIRMED. Money that reaches an order closed
+   first is recorded and its refund asked for (A-016; the shopper is told REFUND_REQUESTED); that
+   refund waits on the attention queue (CAPTURE_ON_CLOSED_ORDER) until staff approve and execute it.
+6. **Follow-ups** (`order-follow-up`; the worker's own callers run them at once). Keyed on the
+   order's state, each re-runnable: the holds become the sale and the coupon is spent (A-010); the
+   Route transfers of the confirming payment, written as PENDING intents first, each leg sent once,
+   read back by `notes.allocationId` when an answer was lost and never sending a share a refund has
+   taken back (A-018); the confirmation email, once. A failure makes them due again after 1, 4, 16 …
+   minutes (at most 6 h) and puts the order on the queue (FOLLOW_UP_FAILING).
+
+**Cash on delivery.** Place confirms at once (CONFIRMED with `followUpAt` set, in one transaction):
+the holds become the sale, no transfer and no email (A-183). Guests are capped per phone, email,
+device and connection, and may be asked to confirm their phone first (A-026, D2). "COD collected"
+records the cash once, in its own transaction: the COD payment PENDING → CAPTURED and
+`order.paidPaise` from 0, no status, stock, transfer or refund path (A-038, D3); a delivered order
+whose cash nobody recorded is put on the queue after `codCollectionAlertDays` (COD_UNCOLLECTED).
+
+**Refund → reversal.**
+
+1. **Request** (staff: `POST /admin/orders/{orderNumber}/refunds`; a cancel asks for its own, keyed
+   `<orderNumber>/CANCEL/REFUND`). The calculator prices it from its lines, delivery and rounding
+   with CGST, SGST and IGST per head (A-036, A-075, A-076); units no parcel carries yet come off the
+   shipping while it is live (A-078). REQUESTED → APPROVED is a predicated approval.
+2. **Execute** (`POST /admin/refunds/{id}/execute`). Claimed APPROVED or FAILED → PROCESSING with an
+   execution lock (H1); the reversal plan is made and recorded and the capacity reserved
+   (`paid ≥ refunded + reserved + amount`, H7) before Razorpay is touched; a refund Razorpay already
+   holds under the same reference is adopted, never sent again (H3); else one `createRefund` with
+   `X-Refund-Idempotency` keyed on the refund and its attempt (A-011).
+3. **Outcome.** `processed`: booked once (`settleProcessed`: capacity confirmed in the order
+   increment's transaction, A-034; the order's and lines' counters; `paymentStatus`
+   PARTIALLY_REFUNDED or REFUNDED, A-078; restock if asked). `pending`: stays PROCESSING with its
+   capacity held until the `refund.processed` webhook or `refund-verification` settles it. No answer
+   (timeout, reset, 5xx, lost response): PENDING_VERIFICATION, capacity held, 502
+   `REFUND_PENDING_VERIFICATION`; only verification, which lists the payment's refunds at Razorpay,
+   may settle it (H4). Refused: FAILED, capacity released, the planned reversals void, the withdrawn
+   units back to the shipping, REFUND_FAILED on the queue. A `refund.failed` after a refund was booked
+   reverses the counters with a predicated update and raises REFUND_FAILED (A-013).
+4. **Reversals** (Route). Exactly one side reverses (H5). Legs Razorpay reports processed are
+   reversed now; a PENDING or unknown leg keeps a durable reversal obligation, executed when the leg
+   settles; a leg not yet sent is reduced or cancelled (A-018, A-163). Every terminal reversal
+   outcome releases or confirms its capacity reservation; an unanswered one is settled by
+   `refund-verification` (REVERSAL_UNVERIFIED, REVERSAL_FAILED on the queue).
+5. **Cash on delivery.** Staff pay outside the system and execute with
+   `payout { method, reference }` (the UTR): claimed and booked like a processed provider refund,
+   no provider called, no bank detail stored (A-038).
+
+**Reconciliation** (`payment-reconciliation`, every 5 minutes; "Run reconciliation" in the admin
+takes the same lease, 409 `RECONCILIATION_RUNNING`). Each step is isolated (A-040: a failed one is
+named in `stepsFailed` and the rest still run) and each order within it:
+
+| Step                 | What it settles                                                                                                                                                                                                                                                        |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| open orders          | unpaid orders past their hold: Razorpay's payments for the order (`paid` and `attempted`) decide (A-015): captured → confirm; authorised → wait (MANUAL: capture, then confirm); expire only `created` with no payment, or every attempt failed and the window is over |
+| closed orders        | orders closed unpaid inside the capture window: a capture Razorpay made after the close is recorded and its refund asked for (A-016, A-040)                                                                                                                            |
+| cancellation refunds | a cancelled, paid order of the last 7 days whose refund the cancel never asked for (the Phase 3 sweep)                                                                                                                                                                 |
+| transfers            | a captured payment with no Route legs: its follow-ups made due again; allocation totals against legs                                                                                                                                                                   |
+| orphan reservations  | holds a closed order still keeps, given back (`RECONCILED_ORPHAN`); what is left is counted for a person                                                                                                                                                               |
+| stale drafts         | a placement that died before it finished: expired, holds given back (A-027)                                                                                                                                                                                            |
+| reserved stock       | variants whose `reservedQty` is not the sum of their RESERVED holds (reported)                                                                                                                                                                                         |
+| holds                | a confirmed order's hold that never became the sale (A-010)                                                                                                                                                                                                            |
+| refunds              | PENDING_VERIFICATION and long-pending refunds, read back from Razorpay (H4)                                                                                                                                                                                            |
+| transfer legs        | legs not settled, read back by `notes.allocationId` (A-018)                                                                                                                                                                                                            |
+| reversals            | reversals with no answer, read back per transfer                                                                                                                                                                                                                       |
+
+Whatever a step cannot settle is an entry on `GET /admin/payments/attention` (BC-40), with the
+order it belongs to (BC-41) and staff words for what to do.
 
 ---
 
@@ -269,17 +369,17 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
 
 ## 7. Failure modes
 
-| Failure                     | Behaviour today                                                                                                                                                                                                                                      | Target                                                                                                                             |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Redis down or slow          | reads from MySQL; limits per process; `/ready` 200 `degraded`; 500 ms command timeout (§42)                                                                                                                                                          | a circuit breaker for a slow Redis (A-130, P6)                                                                                     |
-| Redis full                  | (with `noeviction`) writes refused and logged; same as down for writes                                                                                                                                                                               | alert at 80 % `used_memory` (P7)                                                                                                   |
-| MySQL down / pool exhausted | `/ready` 503; requests answer **400** (A-053)                                                                                                                                                                                                        | 503 `SERVICE_UNAVAILABLE` (A-053, P5); `/ready` with a deadline (A-127, P7)                                                        |
-| Provider timeout            | Razorpay 15 s; a POST is retried only when it never connected, anything else is read back (A-011); the webhook route never calls Razorpay, the worker does (A-033); Shiprocket 20 s × 2; revalidation 3 s, fire and forget                           | provider calls idempotent and bounded (P3, P4); slow work in the worker (P5)                                                       |
-| Webhook not processed       | stored first, answered after; not stored is a 503 so Razorpay delivers again; FAILED retried after 1, 4, 16, 64 … min up to `WEBHOOK_MAX_ATTEMPTS`, then kept FAILED for staff; a dead processor's event taken over after its 5-minute lease (A-033) | exhausted events in the attention queue (B7)                                                                                       |
-| Worker crash                | every job's lease expires (its lease column in the job table) and the restarted worker takes it; a run cut short is safe (every step predicated)                                                                                                     | stuck jobs recovered (A-114, P5)                                                                                                   |
-| Deploy / restart            | `pm2 reload`; HTTP drained, but events, revalidation tags and the lease are not (A-124)                                                                                                                                                              | full drain; `kill_timeout` > the app's own 10 s deadline (A-124, P7)                                                               |
-| Disk full                   | uploads fail; MySQL stops writing (→ 400/503)                                                                                                                                                                                                        | alert at 80 %; log rotation; media to S3 (P7)                                                                                      |
-| Backup / restore            | none on the box                                                                                                                                                                                                                                      | nightly `mysqldump --single-transaction` + the private-documents folder, copied off the box, one restore drill before go-live (P7) |
+| Failure                     | Behaviour today                                                                                                                                                                                                                                                                            | Target                                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Redis down or slow          | reads from MySQL; limits per process; `/ready` 200 `degraded`; 500 ms command timeout (§42)                                                                                                                                                                                                | a circuit breaker for a slow Redis (A-130, P6)                                                                                     |
+| Redis full                  | (with `noeviction`) writes refused and logged; same as down for writes                                                                                                                                                                                                                     | alert at 80 % `used_memory` (P7)                                                                                                   |
+| MySQL down / pool exhausted | `/ready` 503; requests answer **400** (A-053)                                                                                                                                                                                                                                              | 503 `SERVICE_UNAVAILABLE` (A-053, P5); `/ready` with a deadline (A-127, P7)                                                        |
+| Provider timeout            | Razorpay 15 s; a POST is retried only when it never connected, anything else is read back (A-011); the webhook route never calls Razorpay, the worker does (A-033); Shiprocket 20 s × 2; revalidation 3 s, fire and forget                                                                 | Shiprocket's calls idempotent and bounded the same way (P4); slow work in the worker (P5)                                          |
+| Webhook not processed       | stored first, answered after; not stored is a 503 so Razorpay delivers again; FAILED retried after 1, 4, 16, 64 … min up to `WEBHOOK_MAX_ATTEMPTS`, then kept FAILED and put on the attention queue (WEBHOOK_FAILED); a dead processor's event taken over after its 5-minute lease (A-033) | an alert when the queue is not empty (P7)                                                                                          |
+| Worker crash                | every job's lease expires (its lease column in the job table) and the restarted worker takes it; a run cut short is safe (every step predicated)                                                                                                                                           | stuck jobs recovered (A-114, P5)                                                                                                   |
+| Deploy / restart            | `pm2 reload`; HTTP drained, but events, revalidation tags and the lease are not (A-124)                                                                                                                                                                                                    | full drain; `kill_timeout` > the app's own 10 s deadline (A-124, P7)                                                               |
+| Disk full                   | uploads fail; MySQL stops writing (→ 400/503)                                                                                                                                                                                                                                              | alert at 80 %; log rotation; media to S3 (P7)                                                                                      |
+| Backup / restore            | none on the box                                                                                                                                                                                                                                                                            | nightly `mysqldump --single-transaction` + the private-documents folder, copied off the box, one restore drill before go-live (P7) |
 
 ---
 
@@ -331,26 +431,28 @@ law requires those records.
 
 ## 10. Design rules, the findings that enforce them, and when
 
-| Design rule                                                                   | AUDIT / BC ids                      | Phase   |
-| ----------------------------------------------------------------------------- | ----------------------------------- | ------- |
-| Personalised answers are never shared-cached                                  | A-102, BC-7                         | 2       |
-| Only real pages in the sitemap; no cache entry for a page that does not exist | A-103, BC-6                         | 2       |
-| Counts precomputed, never per request                                         | A-104, BC-12                        | 2       |
-| SSR is trusted only with the token on a loopback socket                       | A-058, BC-5                         | 2       |
-| Limiter keys are canonical, hashed, IPv6 /64; every credential path limited   | A-019, BC-32                        | 2       |
-| Every Redis key expires; counters are never evicted                           | A-176                               | 2       |
-| A deploy never serves the previous release's cached answers                   | A-180                               | 3       |
-| One rule decides cancellability, and a cancel returns its stock               | BC-9, A-039, AG-2                   | 2       |
-| Contracts additive, written down, one register                                | A-155, A-157, BC_REGISTER           | 2, 8    |
-| One writer per invariant, proven by parallel tests                            | §37, A-092, A-164                   | 1 – 5   |
-| No timers in web workers; every job leased in `clearwood-worker`              | A-028, A-114, A-124                 | 3, 5, 7 |
-| Provider calls idempotent, bounded, outside transactions                      | A-011 – A-015, A-018, A-045, A-132  | 3, 4, 5 |
-| MySQL down is 503, not 400                                                    | A-053                               | 5       |
-| Realms isolated at the origin layer                                           | A-021                               | 5       |
-| Retention per table; erasure anonymises, statutory records stay               | A-114, BC-29                        | 5, 2    |
-| Every hot statement indexed and budgeted; 5× catalogue headroom               | A-107 – A-113, A-117 – A-120, A-122 | 6       |
-| A slow Redis cannot slow the API                                              | A-130, A-131                        | 6       |
-| Observable: traceId everywhere, metrics, honest `/ready`, alerts              | A-125, A-126, A-127                 | 7       |
-| nginx pack: TLS, `limit_req`, header strip, body limits, timeouts             | A-058, A-068, BC-5                  | 7       |
-| Backups of MySQL and private documents with a restore drill                   | A-009, §7                           | 7       |
-| OpenAPI complete; handoffs final                                              | A-154 – A-157                       | 8       |
+| Design rule                                                                   | AUDIT / BC ids                                                 | Phase   |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------- | ------- |
+| Personalised answers are never shared-cached                                  | A-102, BC-7                                                    | 2       |
+| Only real pages in the sitemap; no cache entry for a page that does not exist | A-103, BC-6                                                    | 2       |
+| Counts precomputed, never per request                                         | A-104, BC-12                                                   | 2       |
+| SSR is trusted only with the token on a loopback socket                       | A-058, BC-5                                                    | 2       |
+| Limiter keys are canonical, hashed, IPv6 /64; every credential path limited   | A-019, BC-32                                                   | 2       |
+| Every Redis key expires; counters are never evicted                           | A-176                                                          | 2       |
+| A deploy never serves the previous release's cached answers                   | A-180                                                          | 3       |
+| One rule decides cancellability, and a cancel returns its stock               | BC-9, A-039, AG-2                                              | 2       |
+| Contracts additive, written down, one register                                | A-155, A-157, BC_REGISTER                                      | 2, 8    |
+| One writer per invariant, proven by parallel tests                            | §37, A-092, A-164                                              | 1 – 5   |
+| No timers in web workers; every job leased in `clearwood-worker`              | A-028, A-114, A-124                                            | 3, 5, 7 |
+| Provider calls idempotent, bounded, outside transactions                      | A-011 – A-015, A-018, A-045, A-132                             | 3, 4, 5 |
+| Money moves forward only, exactly once, and every failure reaches a person    | A-013, A-014, A-016, A-018, A-029 – A-034, A-040, A-163, BC-40 | 3       |
+| Tax per head (CGST, SGST, IGST), half-up; every document adds up              | A-036, A-075, A-076                                            | 3       |
+| MySQL down is 503, not 400                                                    | A-053                                                          | 5       |
+| Realms isolated at the origin layer                                           | A-021                                                          | 5       |
+| Retention per table; erasure anonymises, statutory records stay               | A-114, BC-29                                                   | 5, 2    |
+| Every hot statement indexed and budgeted; 5× catalogue headroom               | A-107 – A-113, A-117 – A-120, A-122                            | 6       |
+| A slow Redis cannot slow the API                                              | A-130, A-131                                                   | 6       |
+| Observable: traceId everywhere, metrics, honest `/ready`, alerts              | A-125, A-126, A-127                                            | 7       |
+| nginx pack: TLS, `limit_req`, header strip, body limits, timeouts             | A-058, A-068, BC-5                                             | 7       |
+| Backups of MySQL and private documents with a restore drill                   | A-009, §7                                                      | 7       |
+| OpenAPI complete; handoffs final                                              | A-154 – A-157                                                  | 8       |
