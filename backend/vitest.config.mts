@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import { defineConfig } from 'vitest/config';
+import { coverageConfigDefaults, defineConfig } from 'vitest/config';
 
 const backendDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
 
@@ -44,6 +44,10 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
+      // The two process entry points listen, trap signals and exit, so they only run as processes
+      // and in-process coverage cannot reach them: tests/process-entry.test.ts starts each for real.
+      // What they wire (createApp, JobRunner, the jobs) is measured where it lives.
+      exclude: [...coverageConfigDefaults.exclude, 'src/server.ts', 'src/worker.ts'],
       reporter: ['text-summary', 'json-summary', 'html'],
       reportsDirectory: './coverage',
     },

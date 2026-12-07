@@ -7,7 +7,12 @@ import { describe, expect, it } from 'vitest';
 
 import { env, resolveOnlinePayments, resolveShippingDriver } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
-import { MOCK_WEBHOOK_SECRET, MockPaymentDriver, createPayment } from '../src/drivers/payment';
+import {
+  MOCK_WEBHOOK_SECRET,
+  MockPaymentDriver,
+  RazorpayPaymentDriver,
+  createPayment,
+} from '../src/drivers/payment';
 import { providerGateway } from '../src/modules/fulfilment/providerGateway.service';
 
 /**
@@ -92,6 +97,13 @@ describe('Razorpay is on hold', () => {
     expect(enabled.status, enabled.output).toBe(0);
     expect(resolved(enabled.output).drivers.payment).toBe('razorpay');
   }, 60_000);
+
+  it('builds the live driver only for PAYMENT_DRIVER=razorpay', () => {
+    expect(createPayment({ ...env, PAYMENT_DRIVER: 'razorpay' })).toBeInstanceOf(
+      RazorpayPaymentDriver,
+    );
+    expect(createPayment({ ...env, PAYMENT_DRIVER: 'mock' })).toBeInstanceOf(MockPaymentDriver);
+  });
 
   it('offers online payment in production only through a deliberately enabled provider', () => {
     const production = { NODE_ENV: 'production' as const, RAZORPAY_ENABLED: 'false' as const };

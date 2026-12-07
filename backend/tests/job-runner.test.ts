@@ -5,13 +5,21 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma, withConnectionLimit } from '../src/config/prisma';
+import { payment as paymentDriver } from '../src/container';
+import { ProviderCallError } from '../src/drivers/payment';
 import { JOB_CODES } from '../src/jobs/codes';
-import { paymentReconciliationJob } from '../src/jobs/definitions';
+import {
+  checkoutSessionExpiryJob,
+  paymentReconciliationJob,
+  refundVerificationJob,
+  scheduledJobs,
+} from '../src/jobs/definitions';
 import { JobRunner, JobTimeoutError, runJob, type JobDefinition } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
+import { refundService } from '../src/modules/payments/refund/refund.service';
 import { maintenanceTaskRepository } from '../src/repositories/maintenanceTask.repository';
 
-import { placeOnlineOrder } from './helpers/paidOrder';
+import { Shopper, placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -85,6 +93,7 @@ beforeAll(async () => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('the job runner (A-028)', () => {
@@ -94,6 +103,85 @@ describe('the job runner (A-028)', () => {
       select: { name: true },
     });
     expect(rows.map((row) => row.name).sort()).toEqual(Object.values(JOB_CODES).sort());
+  });
+
+  it('stops every offered job before its lease can be taken over, but the self-leased one', () => {
+    const offered = scheduledJobs();
+    expect(offered.map((job) => job.code)).toEqual(
+      expect.arrayContaining([
+        JOB_CODES.webhookProcessing,
+        JOB_CODES.orderFollowUp,
+        JOB_CODES.paymentReconciliation,
+        JOB_CODES.refundVerification,
+        JOB_CODES.checkoutSessionExpiry,
+      ]),
+    );
+    for (const job of offered.filter((entry) => !entry.selfLeased)) {
+      expect(job.timeoutSeconds, job.code).toBeLessThan(job.leaseSeconds);
+    }
+  });
+
+  it('ends a checkout session past its expiry when checkout-session-expiry runs', async () => {
+    const shopper = new Shopper();
+    await shopper.post('/cart/items', { slug: SLUG, qty: 1 });
+    const init = await shopper.post('/checkout/init', {
+      contact: { email: 'jobs.expiry@example.com', phone: '919810000124' },
+      shippingAddress: {
+        fullName: 'Jobs Buyer',
+        phone: '919810000124',
+        line1: '14 Residency Road',
+        city: 'Bengaluru',
+        state: 'Karnataka',
+        stateCode: 'KA',
+        pincode: '560025',
+      },
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    const sessionId = init.body.data.id as string;
+    await prisma.checkoutSession.update({
+      where: { id: sessionId },
+      data: { expiresAt: new Date(Date.now() - 60_000) },
+    });
+
+    const run = await runJob(checkoutSessionExpiryJob, { owner: 'expirer', force: true });
+
+    expect(run.ran).toBe(true);
+    expect(run.result?.expired).toBeGreaterThanOrEqual(1);
+    expect(
+      (await prisma.checkoutSession.findUniqueOrThrow({ where: { id: sessionId } })).status,
+    ).toBe('EXPIRED');
+  });
+
+  it('settles a refund Razorpay never answered when refund-verification runs', async () => {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 1 });
+    const requested = await refundService.request(
+      paid.orderNumber,
+      {
+        lines: [{ orderItemId: paid.itemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      { actorType: 'SYSTEM' },
+    );
+    await refundService.approve(requested.id, { actorType: 'SYSTEM' });
+    vi.spyOn(paymentDriver, 'createRefund').mockRejectedValueOnce(
+      new ProviderCallError('UNKNOWN', 'socket hang up'),
+    );
+    await expect(refundService.execute(requested.id)).rejects.toMatchObject({
+      code: 'REFUND_PENDING_VERIFICATION',
+    });
+
+    const run = await runJob(refundVerificationJob, { owner: 'verifier', force: true });
+
+    expect(run.ran).toBe(true);
+    expect(run.result?.refunds.resolved).toBeGreaterThanOrEqual(1);
+    expect(await prisma.refund.findUniqueOrThrow({ where: { id: requested.id } })).toMatchObject({
+      status: 'FAILED',
+      capacityReserved: false,
+      errorDescription: 'Verified with the provider: no refund was created',
+    });
   });
 
   it('expires a lapsed unpaid order within one interval, with one of two runners holding the lease', async () => {

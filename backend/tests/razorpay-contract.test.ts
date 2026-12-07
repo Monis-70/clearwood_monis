@@ -380,6 +380,26 @@ describe('the mock driver and the fake Razorpay emit those shapes', () => {
     );
   });
 
+  it('the mock settles what it captured, the way Razorpay reports a settlement', async () => {
+    const mock = new MockPaymentDriver();
+    const from = new Date('2026-12-01T00:00:00Z');
+    const to = new Date('2026-12-02T00:00:00Z');
+    // G1: nothing captured, nothing settled.
+    expect(await mock.fetchSettlements(from, to)).toEqual([]);
+
+    const order = await mock.createOrder({ amountPaise: 150_000, receipt: 'CW/2026-27/000002' });
+    mock.simulateCheckout(order.providerOrderId);
+    const [settlement] = await mock.fetchSettlements(from, to);
+
+    expectSameShape(
+      entityOf('webhooks/settlement.processed.json', 'settlement'),
+      settlement!.raw as RazorpayEntity,
+      'settlement',
+    );
+    // M5: what is paid out and the fee kept add back up to every captured paisa.
+    expect(settlement!.amountPaise + settlement!.feePaise).toBe(150_000);
+  });
+
   describe('the fake, through the real driver and the real fetch client', () => {
     const fake = new FakeRazorpay();
     let driver: RazorpayPaymentDriver;
