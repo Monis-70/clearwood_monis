@@ -490,6 +490,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/orders/{id}/ledger-check`,
   tags: ['Payments'],
   summary: 'Admin: does this order’s money balance?',
+  description:
+    'Every check says what it compares: `unit` is `money` (paise) or `count` (BC-42). A-040 adds ' +
+    'captured_payment_confirms_order, payment_status_matches_order, draft_order_holds_no_stock ' +
+    'and per-line refund_lines_match_<sku> / refund_amounts_match_<sku>.',
   request: { params: idParamSchema },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Ledger report'),
@@ -511,10 +515,16 @@ registry.registerPath({
     'order is asked about again after the hold minutes or when its window ends, whichever is ' +
     'sooner (`waiting`); one Razorpay could not be asked about is left as it is (`unreachable`). ' +
     'Also reports ledger anomalies, verifies refunds held for verification, and turns the stock ' +
-    'hold of a confirmed order whose consume failed into its sale (A-010).',
+    'hold of a confirmed order whose consume failed into its sale (A-010). A-040: orders closed ' +
+    'while unpaid inside the capture window are asked about too (`closedChecked`), and money ' +
+    'Razorpay captured for one is recorded and its refund asked for (`refundsRequested`); a ' +
+    'captured payment with no Route transfers has them made by the worker (`transfersRepaired`); ' +
+    'each step is isolated, and one that failed is named in `stepsFailed` while the rest still ' +
+    'run. Runs under the lease the worker uses: 409 RECONCILIATION_RUNNING while it is running.',
   request: { body: { content: { 'application/json': { schema: reconcileSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Reconciliation report'),
+    409: jsonContent(errorBodySchema, 'RECONCILIATION_RUNNING'),
     ...commonErrorResponses,
   },
 });
@@ -625,12 +635,16 @@ registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/payments/attention`,
   tags: ['Admin payments'],
-  summary: 'Admin: refunds and reversals that need an operator decision',
+  summary: 'Admin: everything about money that needs an operator decision',
   description:
-    '`refunds` and `reversals` the provider never confirmed or rejected, refunds still waiting to ' +
-    'send money back from a closed order (A-016), and `stock` (A-010): ' +
-    'holds a confirmed order never took off stock (the reconciliation sweep retries them) and ' +
-    'holds marked consumed with no ledger row. `total` counts all three.',
+    'BC-40 — `PaymentAttentionDto` in @shared/types/order. Every entry carries `kind` ' +
+    '(PAYMENT_ATTENTION_KINDS), its order (`orderId`, `orderNumber`; BC-41), staff words in ' +
+    '`reason` and `canRetry`. `refunds` the provider never confirmed, refused, or processed without ' +
+    'the order recording it, and money a closed order still holds (A-016); `reversals` never ' +
+    'answered or refused; `stock` (A-010): holds a confirmed order never took off stock and holds ' +
+    'marked consumed with no ledger row; `transfers` Razorpay refused, or sent with no answer for ' +
+    'an hour (A-040); `webhooks` that failed on every attempt (A-033); `orders` whose follow-up ' +
+    'steps keep failing (A-029). `total` counts every entry.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

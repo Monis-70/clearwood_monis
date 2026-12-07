@@ -217,7 +217,8 @@ Content-Type: application/json
 ### 16. The order, rendered from its FROZEN snapshot — never re-quoted.
 GET {{api}}/admin/orders/{{orderId}}
 
-### 17. Does the money balance? Every check must be ok.
+### 17. Does the money balance? Every check must be ok. Each says what it compares: `unit` is
+### `money` (paise) or `count` (BC-42).
 GET {{api}}/admin/orders/{{orderId}}/ledger-check
 
 ### 18. Guest tracking: order number plus the contact on the order. Nothing sensitive comes back.
@@ -423,10 +424,20 @@ Content-Type: application/json
 ### it reports captured-without-transfers, allocation mismatches and orphan reservations. It also
 ### turns the stock hold of a confirmed order whose consume failed into its sale (A-010);
 ### whatever still fails is listed under `stock` in GET {{api}}/admin/payments/attention.
+### A-040: orders closed while unpaid inside the capture window are asked about too
+### (`closedChecked`); money Razorpay captured for one is recorded and its refund asked for
+### (`refundsRequested`); a captured payment with no transfers gets them from the worker
+### (`transfersRepaired`); a step that fails is named in `stepsFailed` and the rest still run.
 POST {{api}}/admin/orders/reconcile
 Content-Type: application/json
 
 { "olderThanMinutes": 0, "limit": 50 }
+
+### 40a. Everything about money that needs a person (BC-40): `PaymentAttentionDto` in
+### @shared/types/order. Every entry carries `kind`, its order (`orderId`, `orderNumber`; BC-41),
+### `reason` (staff words) and `canRetry`: refunds, reversals, stock, transfers refused or never
+### answered, Razorpay events out of attempts, orders whose follow-up steps keep failing.
+GET {{api}}/admin/payments/attention
 
 ### ------------------------------------- coupon terms follow the buyer (A-005)
 

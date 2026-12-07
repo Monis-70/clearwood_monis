@@ -5,6 +5,7 @@ import type {
   FulfillmentStatus,
   OrderChannel,
   OrderStatus,
+  PaymentAttentionKind,
   PaymentMethodType,
   PaymentProvider,
   PaymentStatus,
@@ -16,6 +17,7 @@ import type {
   SplitMode,
   SplitScope,
   TransferStatus,
+  LedgerCheckUnit,
   VerifyPaymentOutcome,
   WebhookStatus,
 } from '../enums';
@@ -424,6 +426,8 @@ export interface LedgerCheckDto {
     expected: number;
     actual: number;
     message: string;
+    /** BC-42 - `money`: expected and actual are paise; `count`: they count things. */
+    unit: LedgerCheckUnit;
   }[];
 }
 
@@ -439,6 +443,93 @@ export interface ReconciliationReportDto {
   capturedWithoutTransfers: string[];
   allocationMismatches: string[];
   orphanReservations: number;
+  /** A-040 - closed orders (inside the capture window) asked about at Razorpay by this run. */
+  closedChecked: number;
+  /** A-016 - refunds asked for because money reached an order closed first (this run). */
+  refundsRequested: number;
+  /** A-040 - captured payments with no Route transfers whose follow-up steps were made due. */
+  transfersRepaired: number;
+  /** A-040 - steps of the run that failed; the rest still ran. Empty when all went well. */
+  stepsFailed: string[];
+}
+
+/* -------------------------------------------------- the attention queue (BC-40) */
+
+/** What every entry of the attention queue says (BC-40, BC-41). */
+export interface PaymentAttentionEntryBase {
+  kind: PaymentAttentionKind;
+  /** BC-41 - the order the entry is about; null only for an event no order was tied to. */
+  orderId: string | null;
+  orderNumber: string | null;
+  /** Staff words: what happened and what to do. */
+  reason: string;
+  /** Whether the entry offers a retry button; false means a sweep or a person settles it. */
+  canRetry: boolean;
+}
+
+export interface PaymentAttentionRefundDto extends PaymentAttentionEntryBase {
+  id: string;
+  refundNumber: string;
+  status: RefundStatus;
+  amountPaise: number;
+  executionAttempt: number;
+  executionLockedAt: string | null;
+  providerRefundId: string | null;
+  /** H7 - held capacity is why an order may refuse a further refund. */
+  capacityHeldPaise: number;
+}
+
+export interface PaymentAttentionReversalDto extends PaymentAttentionEntryBase {
+  id: string;
+  refundNumber: string | null;
+  status: string;
+  amountPaise: number;
+  error: string | null;
+}
+
+export interface PaymentAttentionStockDto extends PaymentAttentionEntryBase {
+  id: string;
+  orderStatus: OrderStatus;
+  variantId: string;
+  qty: number;
+  status: ReservationStatus;
+}
+
+export interface PaymentAttentionTransferDto extends PaymentAttentionEntryBase {
+  id: string;
+  accountKey: string;
+  status: TransferStatus;
+  amountPaise: number;
+  providerTransferId: string | null;
+  sentAt: string | null;
+  error: string | null;
+}
+
+export interface PaymentAttentionWebhookDto extends PaymentAttentionEntryBase {
+  id: string;
+  eventType: string;
+  attempts: number;
+  error: string | null;
+}
+
+export interface PaymentAttentionOrderDto extends PaymentAttentionEntryBase {
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  /** FOLLOW_UP_FAILING: how many times the steps ran, and the last reason. */
+  followUpAttempts: number;
+  error: string | null;
+}
+
+/** `GET /api/v1/admin/payments/attention` (BC-40). */
+export interface PaymentAttentionDto {
+  refunds: PaymentAttentionRefundDto[];
+  reversals: PaymentAttentionReversalDto[];
+  stock: PaymentAttentionStockDto[];
+  transfers: PaymentAttentionTransferDto[];
+  webhooks: PaymentAttentionWebhookDto[];
+  orders: PaymentAttentionOrderDto[];
+  /** Every entry above. */
+  total: number;
 }
 
 /* ------------------------------------------------------------------ admin */

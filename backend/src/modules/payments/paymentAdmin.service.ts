@@ -1,5 +1,15 @@
 import type { SplitAccount, SplitRule } from '@prisma/client';
-import type { SplitBasis, SplitMode, SplitScope } from '@shared/enums';
+import type {
+  OrderStatus,
+  PaymentAttentionKind,
+  PaymentStatus,
+  RefundStatus,
+  ReservationStatus,
+  SplitBasis,
+  SplitMode,
+  SplitScope,
+  TransferStatus,
+} from '@shared/enums';
 import type {
   PaymentSettingsInput,
   SplitAccountCreateInput,
@@ -8,15 +18,18 @@ import type {
   SplitRuleListQuery,
   SplitRuleUpdateInput,
 } from '@shared/schemas/order';
-import type { SplitAccountDto, SplitRuleDto } from '@shared/types/order';
+import type { PaymentAttentionDto, SplitAccountDto, SplitRuleDto } from '@shared/types/order';
 
 import { codEnabled, env, splitEnabled } from '../../config/env';
 import { prisma } from '../../config/prisma';
-import { stockReservationRepository } from '../../repositories/order.repository';
+import { orderRepository, stockReservationRepository } from '../../repositories/order.repository';
 import {
+  paymentTransferRepository,
+  refundRepository,
   splitAccountRepository,
   splitRuleRepository,
-  refundRepository,
+  transferReversalRepository,
+  webhookEventRepository,
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
@@ -67,6 +80,12 @@ const SETTING_KEYS = {
  * free held stock sooner; Razorpay then refunds a later authorisation instead of capturing it.
  */
 export const DEFAULT_CAPTURE_WINDOW_MINUTES = 4320;
+
+/** A-040 - a Route transfer sent this long ago with no answer and no report is for a person. */
+const TRANSFER_SILENCE_MS = 60 * 60_000;
+
+/** A-040 - follow-up steps failing this many times in a row are for a person (A-029). */
+const FOLLOW_UP_ATTENTION_ATTEMPTS = 3;
 
 function toAccountDto(row: SplitAccount): SplitAccountDto {
   return {
@@ -219,27 +238,38 @@ export const paymentAdminService = {
   /* --------------------------------------------------------- settings */
 
   /**
-   * H6 - the needs-attention queue.
+   * H6 - the needs-attention queue (BC-40: `PaymentAttentionDto` in @shared/types/order).
    *
    * PENDING_VERIFICATION is the important entry: it means a provider call may or may not have moved
    * a customer's money, and no sweep is allowed to guess. Everything here waits for a person.
-   * A-010 adds `stock`: holds a confirmed order never took off, and consumptions with no ledger row.
+   * Every entry carries its order (BC-41) and a `kind` (A-040): refunds, reversals, stock (A-010),
+   * Route transfers refused or never answered, Razorpay events that ran out of attempts, and
+   * orders whose follow-up steps keep failing (A-029).
    */
-  async needsAttention() {
-    const cutoff = new Date(Date.now() - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
+  async needsAttention(): Promise<PaymentAttentionDto> {
+    const now = Date.now();
+    const cutoff = new Date(now - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
 
-    const [refunds, reversals, unsold, unrecorded] = await Promise.all([
+    const [refunds, reversals, unsold, unrecorded, legs, events, followUps] = await Promise.all([
       refundRepository.needsAttention(cutoff),
-      prisma.transferReversal.findMany({
-        where: { status: { in: ['PENDING_VERIFICATION', 'FAILED'] } },
-        include: { refund: { select: { refundNumber: true } } },
-        orderBy: { createdAt: 'desc' },
-        take: 200,
-      }),
+      transferReversalRepository.needsAttention(),
       // A-010 — stock a confirmed order never took off, and consumptions with no ledger row.
       stockReservationRepository.heldForOrdersIn(COMMITTED_STATUSES),
       stockReservationRepository.consumedWithoutLedger(),
+      paymentTransferRepository.needsAttention(new Date(now - TRANSFER_SILENCE_MS)),
+      webhookEventRepository.exhausted('RAZORPAY', env.WEBHOOK_MAX_ATTEMPTS),
+      orderRepository.followUpsFailing(FOLLOW_UP_ATTENTION_ATTEMPTS),
     ]);
+
+    const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {
+      if (refund.status === 'PENDING_VERIFICATION') return 'REFUND_UNVERIFIED';
+      if (refund.status === 'PROCESSING') return 'REFUND_STUCK';
+      if (refund.status === 'PROCESSED') return 'REFUND_NOT_BOOKED';
+      if (refund.status === 'REQUESTED' || refund.status === 'APPROVED') {
+        return 'CAPTURE_ON_CLOSED_ORDER';
+      }
+      return 'REFUND_FAILED';
+    };
 
     const reason = (refund: (typeof refunds)[number]): string => {
       if (refund.status === 'PENDING_VERIFICATION') {
@@ -264,15 +294,23 @@ export const paymentAdminService = {
       return refund.errorDescription ?? 'The provider rejected this refund.';
     };
 
-    return {
+    const eventOrders = await orderRepository.numbersFor(
+      events.flatMap((event) =>
+        event.relatedEntityType === 'Order' && event.relatedEntityId ? [event.relatedEntityId] : [],
+      ),
+    );
+
+    const queue: Omit<PaymentAttentionDto, 'total'> = {
       refunds: refunds.map((refund) => ({
+        kind: refundKind(refund),
+        orderId: refund.order.id,
+        orderNumber: refund.order.orderNumber,
         id: refund.id,
         refundNumber: refund.refundNumber,
-        orderNumber: refund.order.orderNumber,
-        status: refund.status,
+        status: refund.status as RefundStatus,
         amountPaise: refund.amountPaise,
         executionAttempt: refund.executionAttempt,
-        executionLockedAt: refund.executionLockedAt,
+        executionLockedAt: refund.executionLockedAt?.toISOString() ?? null,
         providerRefundId: refund.providerRefundId,
         // H7 - held capacity is why an order may refuse a further refund.
         capacityHeldPaise: refund.capacityReserved ? refund.amountPaise : 0,
@@ -281,29 +319,85 @@ export const paymentAdminService = {
         canRetry: refund.status === 'FAILED',
       })),
       reversals: reversals.map((reversal) => ({
+        kind: reversal.status === 'FAILED' ? 'REVERSAL_FAILED' : 'REVERSAL_UNVERIFIED',
+        orderId: reversal.refund?.orderId ?? null,
+        orderNumber: reversal.refund?.order.orderNumber ?? null,
         id: reversal.id,
         refundNumber: reversal.refund?.refundNumber ?? null,
         status: reversal.status,
         amountPaise: reversal.amountPaise,
         error: reversal.errorDescription,
+        reason:
+          reversal.status === 'FAILED'
+            ? `Razorpay refused to take this partner's share back${reversal.errorDescription ? `: ${reversal.errorDescription}` : ''}. Retry it once the cause is fixed.`
+            : "Razorpay never answered this reversal of a partner's share. Reconciliation reads it back; nothing to do unless it stays here.",
         canRetry: reversal.status === 'FAILED',
       })),
       stock: [...unsold, ...unrecorded].map((reservation) => ({
-        id: reservation.id,
+        kind: reservation.status === 'RESERVED' ? 'STOCK_NOT_TAKEN' : 'STOCK_NOT_RECORDED',
+        orderId: reservation.orderId,
         orderNumber: reservation.order.orderNumber,
-        orderStatus: reservation.order.status,
+        id: reservation.id,
+        orderStatus: reservation.order.status as OrderStatus,
         variantId: reservation.variantId,
         qty: reservation.qty,
-        status: reservation.status,
+        status: reservation.status as ReservationStatus,
         reason:
           reservation.status === 'RESERVED'
             ? 'The order is confirmed but this stock was never taken off. The reconciliation sweep retries it; if it keeps failing, check the variant.'
             : 'This hold is marked consumed but no stock movement was recorded. Check the variant’s stock against its ledger.',
+        canRetry: false,
       })),
-      total: refunds.length + reversals.length + unsold.length + unrecorded.length,
+      transfers: legs.map((leg) => ({
+        kind: leg.status === 'FAILED' ? 'TRANSFER_FAILED' : 'TRANSFER_AMBIGUOUS',
+        orderId: leg.payment.orderId,
+        orderNumber: leg.payment.order.orderNumber,
+        id: leg.id,
+        accountKey: leg.account.key,
+        status: leg.status as TransferStatus,
+        amountPaise: leg.amountPaise,
+        providerTransferId: leg.providerTransferId,
+        sentAt: leg.sentAt?.toISOString() ?? null,
+        error: leg.errorDescription,
+        reason:
+          leg.status === 'FAILED'
+            ? `Razorpay refused this Route transfer to ${leg.account.key}${leg.errorDescription ? `: ${leg.errorDescription}` : ''}. Check the linked account, then retry the order's transfers.`
+            : 'This Route transfer was sent and Razorpay never answered or reported it. Reconciliation keeps reading it back; if it stays here, look for it in the Razorpay Dashboard before doing anything.',
+        canRetry: leg.status === 'FAILED',
+      })),
+      webhooks: events.map((event) => {
+        const orderId =
+          event.relatedEntityType === 'Order' ? (event.relatedEntityId ?? null) : null;
+        return {
+          kind: 'WEBHOOK_FAILED' as const,
+          orderId,
+          orderNumber: orderId ? (eventOrders.get(orderId) ?? null) : null,
+          id: event.id,
+          eventType: event.eventType,
+          attempts: event.attempts,
+          error: event.errorMessage,
+          reason: `Razorpay's ${event.eventType} event failed on every attempt${event.errorMessage ? `: ${event.errorMessage}` : ''}. Fix the cause, then replay it.`,
+          canRetry: true,
+        };
+      }),
+      orders: followUps.map((order) => ({
+        kind: 'FOLLOW_UP_FAILING' as const,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        status: order.status as OrderStatus,
+        paymentStatus: order.paymentStatus as PaymentStatus,
+        followUpAttempts: order.followUpAttempts,
+        error: order.followUpError,
+        reason: `What follows this order's confirmation (its stock, its Route transfers, the confirmation email) has failed ${order.followUpAttempts} times${order.followUpError ? `: ${order.followUpError}` : ''}. It keeps retrying on its own; fix the cause.`,
+        canRetry: false,
+      })),
+    };
+
+    return {
+      ...queue,
+      total: Object.values(queue).reduce((sum, entries) => sum + entries.length, 0),
     };
   },
-
   async readSettings(): Promise<PaymentSettings> {
     const rows = await prisma.appSetting.findMany({
       where: { key: { in: Object.values(SETTING_KEYS).map((entry) => entry.key) } },

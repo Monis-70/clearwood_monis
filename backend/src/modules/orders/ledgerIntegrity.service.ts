@@ -1,4 +1,4 @@
-import type { OrderStatus, ShipmentStatus, TransferStatus } from '@shared/enums';
+import type { LedgerCheckUnit, OrderStatus, ShipmentStatus, TransferStatus } from '@shared/enums';
 import type { LedgerCheckDto } from '@shared/types/order';
 
 import { env } from '../../config/env';
@@ -36,11 +36,25 @@ interface Check {
   expected: number;
   actual: number;
   message: string;
+  unit: LedgerCheckUnit;
 }
 
-function check(name: string, expected: number, actual: number, message: string): Check {
-  return { name, ok: expected === actual, expected, actual, message };
+/** BC-42 - every check says what it counts: paise (`money`) or things (`count`). */
+function check(
+  unit: LedgerCheckUnit,
+  name: string,
+  expected: number,
+  actual: number,
+  message: string,
+): Check {
+  return { name, ok: expected === actual, expected, actual, message, unit };
 }
+
+/** A payment that took money, whatever has been refunded since. */
+const CAPTURED_FAMILY = ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'];
+
+/** A placement still in flight may hold stock on its DRAFT order for this long (A-003's lease). */
+const DRAFT_HOLD_GRACE_MS = 120_000;
 
 export const ledgerIntegrityService = {
   async verifyOrder(orderId: string): Promise<LedgerCheckDto> {
@@ -62,6 +76,7 @@ export const ledgerIntegrityService = {
     const cartLevel = order.shippingPaise + order.roundingPaise;
     checks.push(
       check(
+        'money',
         'lines_sum_to_grand_total',
         order.grandTotalPaise,
         lineTotal + cartLevel,
@@ -73,6 +88,7 @@ export const ledgerIntegrityService = {
     const frozen = JSON.parse(order.breakdownJson) as { grandTotalPaise?: number };
     checks.push(
       check(
+        'money',
         'frozen_breakdown_matches_columns',
         order.grandTotalPaise,
         frozen.grandTotalPaise ?? -1,
@@ -89,6 +105,7 @@ export const ledgerIntegrityService = {
     const refunded = refundSum._sum.amountPaise ?? 0;
     checks.push(
       check(
+        'money',
         'paid_equals_captured',
         order.paidPaise,
         captured,
@@ -99,6 +116,7 @@ export const ledgerIntegrityService = {
     /* 3b. And nothing may be refunded that was never taken. */
     checks.push(
       check(
+        'money',
         'refunded_within_paid',
         Math.min(refunded, order.paidPaise),
         refunded,
@@ -110,12 +128,41 @@ export const ledgerIntegrityService = {
     const capturedCount = payments.filter((row) => row.status === 'CAPTURED').length;
     checks.push(
       check(
+        'count',
         'at_most_one_captured_payment',
         Math.min(capturedCount, 1),
         capturedCount,
         'an order may have at most one CAPTURED payment',
       ),
     );
+
+    /* 4b. A-029 - money taken confirms the order: an order still DRAFT or waiting for payment
+           holds no captured payment (a confirmation that stopped between its writes did). */
+    const paidPayments = payments.filter((row) => CAPTURED_FAMILY.includes(row.status)).length;
+    if (order.status === 'DRAFT' || order.status === 'PENDING_PAYMENT') {
+      checks.push(
+        check(
+          'count',
+          'captured_payment_confirms_order',
+          0,
+          paidPayments,
+          'an order still waiting for its payment must not hold a captured one',
+        ),
+      );
+    }
+
+    /* 4c. A-032 - the order's payment status says captured exactly when a payment took money. */
+    if (order.grandTotalPaise > 0) {
+      checks.push(
+        check(
+          'count',
+          'payment_status_matches_order',
+          paidPayments > 0 ? 1 : 0,
+          CAPTURED_FAMILY.includes(order.paymentStatus) ? 1 : 0,
+          'Order.paymentStatus must read captured (or refunded) exactly when a payment took money',
+        ),
+      );
+    }
 
     /* 5. Transfers equal the transferable amount of the captured payment. */
     const capturedPayment = payments.find((row) => row.status === 'CAPTURED');
@@ -126,6 +173,7 @@ export const ledgerIntegrityService = {
     if (capturedPayment && capturedPayment.isTransferable && transfers.length > 0) {
       checks.push(
         check(
+          'money',
           'transfers_equal_transferable',
           capturedPayment.capturedPaise,
           transferred +
@@ -144,6 +192,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'money',
           'allocations_match_transfers',
           allocated,
           transferRows,
@@ -158,6 +207,7 @@ export const ledgerIntegrityService = {
       const stillHeld = reservations.filter((row) => row.status === 'RESERVED').length;
       checks.push(
         check(
+          'count',
           'no_orphan_reservations',
           0,
           stillHeld,
@@ -169,6 +219,7 @@ export const ledgerIntegrityService = {
     /* 7b. A-010 — a consumed hold moved stock: it points at the ledger row that took it off. */
     checks.push(
       check(
+        'count',
         'consumed_reservations_have_ledger_rows',
         0,
         reservations.filter((row) => row.status === 'CONSUMED' && !row.inventoryLedgerIdOnConsume)
@@ -181,6 +232,7 @@ export const ledgerIntegrityService = {
     if (!terminal && COMMITTED_STATUSES.includes(order.status as OrderStatus)) {
       checks.push(
         check(
+          'count',
           'committed_order_consumed_its_stock',
           0,
           reservations.filter((row) => row.status === 'RESERVED').length,
@@ -193,10 +245,25 @@ export const ledgerIntegrityService = {
     if (['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'].includes(order.status)) {
       checks.push(
         check(
+          'money',
           'closed_order_holds_no_money',
           0,
           Math.max(order.paidPaise - order.refundedPaise, 0),
           'a cancelled, expired or failed order must refund everything captured for it',
+        ),
+      );
+    }
+
+    /* 7e. A-027 - a DRAFT order is a placement in flight: one older than a placement's lease
+           died, and must not be holding stock. */
+    if (order.status === 'DRAFT' && order.createdAt.getTime() < Date.now() - DRAFT_HOLD_GRACE_MS) {
+      checks.push(
+        check(
+          'count',
+          'draft_order_holds_no_stock',
+          0,
+          reservations.filter((row) => row.status === 'RESERVED').length,
+          'a DRAFT order whose placement died must not be holding stock',
         ),
       );
     }
@@ -206,12 +273,38 @@ export const ledgerIntegrityService = {
     /* 8. The refunds that actually processed are exactly what the order claims to have returned. */
     checks.push(
       check(
+        'money',
         'processed_refunds_equal_order_refunded',
         order.refundedPaise,
         refunded,
         'sum(Refund.amountPaise where PROCESSED) must equal Order.refundedPaise',
       ),
     );
+
+    /* 8b. A-017 - each line's refund counters are what the booked refunds' items add up to. */
+    const bookedItems = await prisma.refundItem.findMany({
+      where: { refund: { orderId: order.id, status: 'PROCESSED', capacityConfirmed: true } },
+      select: { orderItemId: true, qty: true, amountPaise: true },
+    });
+    for (const item of order.items) {
+      const lines = bookedItems.filter((line) => line.orderItemId === item.id);
+      checks.push(
+        check(
+          'count',
+          `refund_lines_match_${item.sku}`,
+          lines.reduce((sum, line) => sum + line.qty, 0),
+          item.refundedQty,
+          'OrderItem.refundedQty must equal the units of its booked refunds',
+        ),
+        check(
+          'money',
+          `refund_amounts_match_${item.sku}`,
+          lines.reduce((sum, line) => sum + line.amountPaise, 0),
+          item.refundedAmountPaise,
+          'OrderItem.refundedAmountPaise must equal the amounts of its booked refunds',
+        ),
+      );
+    }
 
     /* 9. Each transfer's reversed total is what its PROCESSED reversals add up to, and no more
           than the transfer itself ever held. */
@@ -224,6 +317,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'money',
           `reversals_match_transfer_${transfer.id.slice(-6)}`,
           transfer.reversedPaise,
           reversedSum,
@@ -233,6 +327,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'money',
           `reversal_within_transfer_${transfer.id.slice(-6)}`,
           Math.min(transfer.reversedPaise, transfer.amountPaise),
           transfer.reversedPaise,
@@ -248,6 +343,7 @@ export const ledgerIntegrityService = {
       });
       checks.push(
         check(
+          'money',
           `reversal_reservation_owned_${transfer.id.slice(-6)}`,
           pending._sum.amountPaise ?? 0,
           transfer.reversalReservedPaise,
@@ -272,6 +368,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'money',
           `refund_reversals_within_amount_${refund.refundNumber}`,
           Math.min(reversedForRefund, refund.amountPaise),
           reversedForRefund,
@@ -283,6 +380,7 @@ export const ledgerIntegrityService = {
       if (!hasTransfers) {
         checks.push(
           check(
+            'money',
             `refund_no_reversals_${refund.refundNumber}`,
             0,
             reversedForRefund,
@@ -300,6 +398,7 @@ export const ledgerIntegrityService = {
 
     checks.push(
       check(
+        'money',
         'reversed_within_transferred',
         Math.min(reversedTotal, transferredOut),
         reversedTotal,
@@ -322,6 +421,7 @@ export const ledgerIntegrityService = {
 
     checks.push(
       check(
+        'count',
         'no_silently_stuck_refunds',
         0,
         stuck,
@@ -335,6 +435,7 @@ export const ledgerIntegrityService = {
            reservation mechanism exists to keep, so it is asserted unconditionally. */
     checks.push(
       check(
+        'money',
         'refunded_plus_reserved_within_paid',
         Math.min(order.refundedPaise + order.refundReservedPaise, order.paidPaise),
         order.refundedPaise + order.refundReservedPaise,
@@ -346,6 +447,7 @@ export const ledgerIntegrityService = {
     for (const transfer of transfers) {
       checks.push(
         check(
+          'money',
           `reversed_plus_reserved_within_transfer_${transfer.id.slice(-6)}`,
           Math.min(transfer.reversedPaise + transfer.reversalReservedPaise, transfer.amountPaise),
           transfer.reversedPaise + transfer.reversalReservedPaise,
@@ -367,6 +469,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'count',
           'reservation_is_not_orphaned',
           1,
           inFlight > 0 ? 1 : 0,
@@ -393,6 +496,7 @@ export const ledgerIntegrityService = {
 
     checks.push(
       check(
+        'count',
         'no_foreign_shipment_items',
         0,
         foreign,
@@ -411,6 +515,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'count',
           `shipped_within_ordered_${item.sku}`,
           Math.min(shipped, shippable),
           shipped,
@@ -428,6 +533,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'count',
           `fulfilled_matches_dispatched_${item.sku}`,
           Math.min(dispatched, shippable),
           item.fulfilledQty,
@@ -448,6 +554,7 @@ export const ledgerIntegrityService = {
       if (collecting.length > 0) {
         checks.push(
           check(
+            'money',
             'cod_allocated_equals_due',
             order.duePaise,
             collecting.reduce((sum, shipment) => sum + shipment.codAmountPaise, 0),
@@ -491,6 +598,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'count',
           `returned_within_delivered_${item.sku}`,
           Math.min(returned, delivered),
           returned,
@@ -515,6 +623,7 @@ export const ledgerIntegrityService = {
     if (invoice) {
       checks.push(
         check(
+          'money',
           'invoice_total_matches_order',
           order.grandTotalPaise,
           invoice.totalPaise,
@@ -524,6 +633,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'money',
           'invoice_tax_matches_order',
           order.cgstPaise + order.sgstPaise + order.igstPaise,
           invoice.taxPaise,
@@ -534,6 +644,7 @@ export const ledgerIntegrityService = {
       /* 20. One invoice per order. Two would be two demands for the same money. */
       checks.push(
         check(
+          'count',
           'one_invoice_per_order',
           1,
           invoices.length,
@@ -551,6 +662,7 @@ export const ledgerIntegrityService = {
 
       checks.push(
         check(
+          'money',
           `credit_note_matches_refund_${noteRefund.refundNumber}`,
           noteRefund.amountPaise,
           note.totalPaise,

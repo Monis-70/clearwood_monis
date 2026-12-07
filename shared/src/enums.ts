@@ -228,6 +228,45 @@ export const VERIFY_PAYMENT_OUTCOMES = [
 export type VerifyPaymentOutcome = (typeof VERIFY_PAYMENT_OUTCOMES)[number];
 export const VerifyPaymentOutcome = enumFrom(VERIFY_PAYMENT_OUTCOMES);
 
+/**
+ * A-040, BC-40 - why an entry is on `GET /admin/payments/attention`. Each names one failure a
+ * person must look at; docs/handoff/ADMIN.md gives the words and what to do for each.
+ */
+export const PAYMENT_ATTENTION_KINDS = [
+  /** Razorpay never answered the refund; only reconciliation may settle it. */
+  'REFUND_UNVERIFIED',
+  /** Locked past its timeout, or held `pending` at Razorpay for longer than usual. */
+  'REFUND_STUCK',
+  /** Razorpay processed it, and the order could not record it. */
+  'REFUND_NOT_BOOKED',
+  /** Razorpay refused or failed it: the customer has not been paid back. */
+  'REFUND_FAILED',
+  /** A closed order still holds money captured for it (A-016): approve and execute the refund. */
+  'CAPTURE_ON_CLOSED_ORDER',
+  'REVERSAL_UNVERIFIED',
+  'REVERSAL_FAILED',
+  /** Razorpay refused a Route transfer. */
+  'TRANSFER_FAILED',
+  /** A Route transfer sent with no answer, and not reported since. */
+  'TRANSFER_AMBIGUOUS',
+  /** A confirmed order's hold never became the sale. */
+  'STOCK_NOT_TAKEN',
+  /** A hold marked consumed with no stock movement recorded. */
+  'STOCK_NOT_RECORDED',
+  /** A Razorpay event that failed on every attempt it had. */
+  'WEBHOOK_FAILED',
+  /** What follows an order's confirmation keeps failing (A-029). */
+  'FOLLOW_UP_FAILING',
+  /** A delivered cash-on-delivery order whose cash was never recorded as collected (A-038). */
+  'COD_UNCOLLECTED',
+] as const;
+export type PaymentAttentionKind = (typeof PAYMENT_ATTENTION_KINDS)[number];
+export const PaymentAttentionKind = enumFrom(PAYMENT_ATTENTION_KINDS);
+
+/** BC-42 - what an order money-check row counts: paise, or things (units, rows, documents). */
+export const LEDGER_CHECK_UNITS = ['money', 'count'] as const;
+export type LedgerCheckUnit = (typeof LEDGER_CHECK_UNITS)[number];
+
 /** A hold on stock. Every RESERVED row has an expiry and an owner — see L5. */
 export const RESERVATION_STATUSES = [
   'RESERVED',

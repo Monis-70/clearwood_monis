@@ -16,6 +16,9 @@ const withDetail = {
 
 export type OrderWithDetail = Prisma.OrderGetPayload<{ include: typeof withDetail }>;
 
+/** The statuses an unpaid order is closed in (A-016): its holds went back. */
+const CLOSED_UNPAID = ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'] as const;
+
 const ADMIN_SORTABLE = ['createdAt', 'placedAt', 'grandTotalPaise', 'orderNumber'] as const;
 
 export const orderRepository = {
@@ -264,6 +267,86 @@ export const orderRepository = {
       data: { paymentCheckAt: at },
     });
     return count === 1;
+  },
+
+  /**
+   * A-040 - orders closed while unpaid that Razorpay may still capture money for (inside the
+   * capture window, created after `createdAfter`) and that are due a look: a late approval's
+   * money is found and asked back even when its webhook never came. Never looked at first.
+   */
+  findClosedChecksDue(createdAfter: Date, now: Date, limit: number): Promise<OrderWithDetail[]> {
+    return prisma.order.findMany({
+      where: {
+        status: { in: [...CLOSED_UNPAID] },
+        paymentStatus: { notIn: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] },
+        createdAt: { gte: createdAfter },
+        payments: { some: { providerOrderId: { not: null } } },
+        OR: [{ paymentCheckAt: null }, { paymentCheckAt: { lte: now } }],
+      },
+      include: withDetail,
+      orderBy: [{ paymentCheckAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
+      take: limit,
+    });
+  },
+
+  /** A-040 - when a closed order is next asked about. A no-op unless it is still closed. */
+  async scheduleClosedCheck(orderId: string, at: Date): Promise<boolean> {
+    const { count } = await prisma.order.updateMany({
+      where: { id: orderId, status: { in: [...CLOSED_UNPAID] } },
+      data: { paymentCheckAt: at },
+    });
+    return count === 1;
+  },
+
+  /**
+   * A-040 - a live order's captured payment with no Route legs: its follow-up steps are made due
+   * so the worker makes them, from this payment. Only when the order is still live, nothing is
+   * due already, and the payment is the one that confirmed it (or, for an order confirmed before
+   * A-029, recorded as such now).
+   */
+  async scheduleTransferRepair(
+    orderId: string,
+    paymentId: string,
+    liveStatuses: readonly string[],
+    now: Date,
+  ): Promise<boolean> {
+    const { count } = await prisma.order.updateMany({
+      where: {
+        id: orderId,
+        status: { in: [...liveStatuses] },
+        followUpAt: null,
+        OR: [{ confirmedPaymentId: paymentId }, { confirmedPaymentId: null }],
+      },
+      data: { confirmedPaymentId: paymentId, followUpAt: now },
+    });
+    return count === 1;
+  },
+
+  /** A-040 - orders whose follow-up steps keep failing, for a person to look at. */
+  followUpsFailing(minAttempts: number) {
+    return prisma.order.findMany({
+      where: { followUpError: { not: null }, followUpAttempts: { gte: minAttempts } },
+      select: {
+        id: true,
+        orderNumber: true,
+        status: true,
+        paymentStatus: true,
+        followUpAttempts: true,
+        followUpError: true,
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 200,
+    });
+  },
+
+  /** Order numbers by id, for entries that only carry an id. */
+  async numbersFor(ids: string[]): Promise<Map<string, string>> {
+    if (ids.length === 0) return new Map();
+    const rows = await prisma.order.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, orderNumber: true },
+    });
+    return new Map(rows.map((row) => [row.id, row.orderNumber]));
   },
 
   async countsByStatus(): Promise<{ status: string; count: number }[]> {

@@ -1,6 +1,8 @@
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { PAYMENT_ATTENTION_KINDS } from '@shared/enums';
+
 import { createApp } from '../src/app';
 
 import { env } from '../src/config/env';
@@ -24,6 +26,7 @@ import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 
 import { expectLedgerOk } from './helpers/ledger';
+import { processFollowUps } from './helpers/followUps';
 import { placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
 import { FakeRazorpay, routeContainerTo, type FakeWebhook } from './helpers/razorpayFake';
 import { setStockForProduct } from './helpers/stock';
@@ -1368,6 +1371,252 @@ describe('verify confirms only what Razorpay says is captured (A-031)', () => {
     });
     expect(await attemptOf(completed.providerPaymentId)).toMatchObject({ status: 'FAILED' });
     expect(await heldUnits(placed.orderId)).toBe(1);
+  });
+});
+
+describe('the ledger, reconciliation and the attention queue see every money failure (A-040, BC-40 – BC-42)', () => {
+  const TRANSFER_POSTS = /\/v1\/payments\/[^/]+\/transfers$/;
+
+  async function failingChecks(orderId: string): Promise<string[]> {
+    const report = await ledgerIntegrityService.verifyOrder(orderId);
+    return report.checks.filter((entry) => !entry.ok).map((entry) => entry.name);
+  }
+
+  function legsOf(orderId: string) {
+    return prisma.paymentTransfer.findMany({ where: { payment: { orderId } } });
+  }
+
+  it('fails a check for each end state A-040 lists, and says what every check counts', async () => {
+    const healthy = await placeAndPayOrder({ slug: SLUG, qty: 2, pay: payAtRazorpay });
+    const sku = (await prisma.orderItem.findUniqueOrThrow({ where: { id: healthy.itemId } })).sku;
+    const report = await ledgerIntegrityService.verifyOrder(healthy.orderId);
+    expect(report.ok).toBe(true);
+    for (const entry of report.checks) expect(['money', 'count']).toContain(entry.unit);
+    const unitOf = (name: string) => report.checks.find((entry) => entry.name === name)?.unit;
+    expect(unitOf('paid_equals_captured')).toBe('money');
+    expect(unitOf('at_most_one_captured_payment')).toBe('count');
+    expect(unitOf('payment_status_matches_order')).toBe('count');
+    expect(unitOf(`refund_lines_match_${sku}`)).toBe('count');
+    expect(unitOf(`refund_amounts_match_${sku}`)).toBe('money');
+
+    // A-029 - a confirmation stopped between its writes: the payment captured, the order waiting.
+    const stuck = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    await prisma.payment.updateMany({
+      where: { orderId: stuck.orderId },
+      data: { status: 'CAPTURED', capturedPaise: stuck.amountPaise },
+    });
+    expect(await failingChecks(stuck.orderId)).toEqual(
+      expect.arrayContaining(['captured_payment_confirms_order', 'payment_status_matches_order']),
+    );
+
+    // A-032 - a confirmed order whose payment reads authorised again.
+    const downgraded = await placeAndPayOrder({ slug: SLUG, qty: 1, pay: payAtRazorpay });
+    await prisma.payment.updateMany({
+      where: { orderId: downgraded.orderId, status: 'CAPTURED' },
+      data: { status: 'AUTHORIZED' },
+    });
+    expect(await failingChecks(downgraded.orderId)).toContain('payment_status_matches_order');
+
+    // A-027 - a placement that died, its DRAFT order still holding stock.
+    const draft = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    await prisma.order.update({
+      where: { id: draft.orderId },
+      data: { status: 'DRAFT', createdAt: new Date(Date.now() - 10 * 60_000) },
+    });
+    expect(await failingChecks(draft.orderId)).toContain('draft_order_holds_no_stock');
+
+    // A-017 - a booked refund whose line never counted it.
+    const refund = await approvedRefundOfOneUnit(healthy);
+    await refundService.execute(refund.id);
+    fake.outbox.splice(0);
+    expect(await failingChecks(healthy.orderId)).toEqual([]);
+    await prisma.orderItem.update({
+      where: { id: healthy.itemId },
+      data: { refundedQty: 0, refundedAmountPaise: 0 },
+    });
+    expect(await failingChecks(healthy.orderId)).toEqual(
+      expect.arrayContaining([`refund_lines_match_${sku}`, `refund_amounts_match_${sku}`]),
+    );
+  });
+
+  it('finds money Razorpay captured for an order it had closed, and asks for it back once', async () => {
+    const placed = await placeOnlineOrder({ slug: SLUG, qty: 1 });
+    // The shopper cancelled; their UPI approval went through later, and every webhook was lost.
+    await orderService.cancelForCustomer(null, placed.orderNumber, { reason: 'CUSTOMER_REQUEST' });
+    fake.pay(placed.providerOrderId, 'captured');
+    fake.outbox.splice(0);
+
+    const report = await reconciliationService.run();
+
+    expect(report.closedChecked).toBeGreaterThanOrEqual(1);
+    expect(report.refundsRequested).toBeGreaterThanOrEqual(1);
+    expect(
+      await prisma.order.findUniqueOrThrow({
+        where: { id: placed.orderId },
+        select: { status: true, paidPaise: true },
+      }),
+    ).toEqual({ status: 'CANCELLED', paidPaise: placed.amountPaise });
+    const refunds = await prisma.refund.findMany({ where: { orderId: placed.orderId } });
+    expect(refunds.map((row) => [row.amountPaise, row.status])).toEqual([
+      [placed.amountPaise, 'REQUESTED'],
+    ]);
+    const queue = await paymentAdminService.needsAttention();
+    expect(queue.refunds).toContainEqual(
+      expect.objectContaining({
+        kind: 'CAPTURE_ON_CLOSED_ORDER',
+        orderId: placed.orderId,
+        orderNumber: placed.orderNumber,
+      }),
+    );
+
+    await reconciliationService.run();
+    expect(await prisma.refund.count({ where: { orderId: placed.orderId } })).toBe(1);
+  });
+
+  it('has the worker make the transfers a captured payment never got, and finishes a run past a step that fails', async () => {
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 1, pay: payAtRazorpay });
+    // Confirmed before A-029, its transfers never made: no legs, nothing due.
+    await prisma.paymentTransfer.deleteMany({ where: { payment: { orderId: paid.orderId } } });
+    await prisma.order.update({
+      where: { id: paid.orderId },
+      data: { confirmedPaymentId: null, followUpAt: null },
+    });
+
+    const legSweep = vi
+      .spyOn(splitService, 'reconcileTransfers')
+      .mockRejectedValueOnce(new Error('Lock wait timeout exceeded; try restarting transaction'));
+    const reversals = vi.spyOn(refundService, 'verifyPendingReversals');
+    let report: Awaited<ReturnType<typeof reconciliationService.run>>;
+    try {
+      report = await reconciliationService.run();
+      expect(reversals).toHaveBeenCalled();
+    } finally {
+      legSweep.mockRestore();
+      reversals.mockRestore();
+    }
+
+    expect(report.stepsFailed).toEqual(['transfer legs']);
+    expect(report.capturedWithoutTransfers).toContain(paid.orderId);
+    expect(report.transfersRepaired).toBeGreaterThanOrEqual(1);
+
+    await processFollowUps();
+    expect((await legsOf(paid.orderId)).length).toBeGreaterThan(0);
+  });
+
+  it('lists every failure for a person with its kind and its order, and a refund the order could not record at once', async () => {
+    // A Route transfer Razorpay refused.
+    fake.inject(
+      { method: 'POST', path: TRANSFER_POSTS },
+      {
+        kind: 'status',
+        status: 400,
+        body: razorpayShapes.error({ description: 'The linked account is not activated' }),
+      },
+    );
+    const refused = await placeAndPayOrder({ slug: SLUG, qty: 1, pay: payAtRazorpay });
+    // One sent with no answer, never reported since.
+    fake.inject({ method: 'POST', path: TRANSFER_POSTS }, { kind: 'lost-after-commit' });
+    const silent = await placeAndPayOrder({ slug: SLUG, qty: 1, pay: payAtRazorpay });
+    await prisma.paymentTransfer.updateMany({
+      where: { payment: { orderId: silent.orderId } },
+      data: { sentAt: new Date(Date.now() - 2 * 60 * 60_000) },
+    });
+    // A Razorpay event that failed on every attempt it had.
+    const { placed, captured } = await capturedAtRazorpay();
+    const event = await prisma.webhookEvent.create({
+      data: {
+        provider: 'RAZORPAY',
+        providerEventId: captured.eventId,
+        eventType: 'payment.captured',
+        signatureValid: true,
+        payloadJson: captured.body.toString('utf8'),
+        status: 'FAILED',
+        attempts: env.WEBHOOK_MAX_ATTEMPTS,
+        errorMessage: 'Deadlock found when trying to get lock',
+        relatedEntityType: 'Order',
+        relatedEntityId: placed.orderId,
+      },
+    });
+    // An order whose follow-up steps keep failing.
+    await prisma.order.update({
+      where: { id: silent.orderId },
+      data: {
+        followUpAt: new Date(Date.now() + 60 * 60_000),
+        followUpAttempts: 3,
+        followUpError: 'Deadlock found when trying to get lock',
+      },
+    });
+    // A refund Razorpay processed that one of its lines cannot take (A-040: never only logged).
+    const paid = await placeAndPayOrder({ slug: SLUG, qty: 2, pay: payAtRazorpay });
+    const refund = await approvedRefundOfOneUnit(paid);
+    fake.refundStartsAs = 'pending';
+    try {
+      await refundService.execute(refund.id);
+    } finally {
+      fake.refundStartsAs = 'processed';
+    }
+    fake.outbox.splice(0);
+    await prisma.orderItem.update({ where: { id: paid.itemId }, data: { refundedQty: 2 } });
+    const waiting = await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } });
+    fake.settleRefund(waiting.providerRefundId!, 'processed');
+    await fake.deliver(deliver);
+
+    expect(await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } })).toMatchObject({
+      status: 'PROCESSED',
+      capacityConfirmed: false,
+    });
+
+    const queue = await paymentAdminService.needsAttention();
+
+    expect(queue.transfers).toContainEqual(
+      expect.objectContaining({
+        kind: 'TRANSFER_FAILED',
+        orderId: refused.orderId,
+        orderNumber: refused.orderNumber,
+        canRetry: true,
+      }),
+    );
+    expect(queue.transfers).toContainEqual(
+      expect.objectContaining({
+        kind: 'TRANSFER_AMBIGUOUS',
+        orderId: silent.orderId,
+        canRetry: false,
+      }),
+    );
+    expect(queue.webhooks).toContainEqual(
+      expect.objectContaining({
+        kind: 'WEBHOOK_FAILED',
+        id: event.id,
+        orderId: placed.orderId,
+        orderNumber: placed.orderNumber,
+        canRetry: true,
+      }),
+    );
+    expect(queue.orders).toContainEqual(
+      expect.objectContaining({
+        kind: 'FOLLOW_UP_FAILING',
+        orderId: silent.orderId,
+        followUpAttempts: 3,
+      }),
+    );
+    const unbooked = queue.refunds.find((entry) => entry.id === refund.id);
+    expect(unbooked).toMatchObject({ kind: 'REFUND_NOT_BOOKED', orderId: paid.orderId });
+    expect(unbooked!.reason).toContain('beyond what was ordered');
+
+    const entries = [
+      ...queue.refunds,
+      ...queue.reversals,
+      ...queue.stock,
+      ...queue.transfers,
+      ...queue.webhooks,
+      ...queue.orders,
+    ];
+    expect(queue.total).toBe(entries.length);
+    for (const entry of entries) {
+      expect(PAYMENT_ATTENTION_KINDS).toContain(entry.kind);
+      expect(entry.reason.length).toBeGreaterThan(0);
+      if (entry.kind !== 'WEBHOOK_FAILED') expect(entry.orderId).toEqual(expect.any(String));
+    }
   });
 });
 

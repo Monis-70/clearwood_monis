@@ -316,14 +316,18 @@ describe("taking a partner's share back", () => {
 
     const queue = await attention();
     for (const reversal of reversals) {
-      expect(queue.reversals).toContainEqual({
-        id: reversal.id,
-        refundNumber: refund.refundNumber,
-        status: 'PENDING_VERIFICATION',
-        amountPaise: reversal.amountPaise,
-        error: 'Simulated timeout during reversal',
-        canRetry: false,
-      });
+      expect(queue.reversals).toContainEqual(
+        expect.objectContaining({
+          kind: 'REVERSAL_UNVERIFIED',
+          orderId: paid.orderId,
+          id: reversal.id,
+          refundNumber: refund.refundNumber,
+          status: 'PENDING_VERIFICATION',
+          amountPaise: reversal.amountPaise,
+          error: 'Simulated timeout during reversal',
+          canRetry: false,
+        }),
+      );
     }
   });
 

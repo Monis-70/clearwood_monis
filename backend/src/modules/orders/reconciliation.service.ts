@@ -4,6 +4,7 @@ import { logger } from '../../config/logger';
 import { env } from '../../config/env';
 import { payment as paymentDriver } from '../../container';
 import type { OrderCapturePolicy, ProviderPayment } from '../../drivers/payment/payment.driver';
+import { JobLeaseLostError, JobTimeoutError } from '../../jobs/jobRunner';
 import {
   orderRepository,
   stockReservationRepository,
@@ -48,6 +49,12 @@ import { COMMITTED_STATUSES, isTerminal } from './orderStateMachine';
  */
 
 type OrderOutcome = 'CONFIRMED' | 'EXPIRED' | 'WAITING' | 'UNREACHABLE' | 'UNCHANGED';
+
+/**
+ * A-040 - how often a closed order is asked about again while Razorpay can still capture a
+ * payment for it (its capture window, 3 days by default): a dozen looks at most.
+ */
+const CLOSED_RECHECK_MS = 6 * 60 * 60_000;
 
 interface SweepContext {
   policy: OrderCapturePolicy;
@@ -102,6 +109,27 @@ export const reconciliationService = {
       capturedWithoutTransfers: [],
       allocationMismatches: [],
       orphanReservations: 0,
+      closedChecked: 0,
+      refundsRequested: 0,
+      transfersRepaired: 0,
+      stepsFailed: [],
+    };
+
+    /**
+     * A-040 - each step is isolated: one that fails is named in the report and logged, and the
+     * rest still run. Only the runner's own stop (its timeout, a lost lease) ends the run.
+     */
+    const step = async (name: string, work: () => Promise<void>): Promise<void> => {
+      try {
+        await work();
+      } catch (error) {
+        if (error instanceof JobTimeoutError || error instanceof JobLeaseLostError) throw error;
+        report.stepsFailed.push(name);
+        logger.error(
+          { err: error, step: name },
+          'a reconciliation step failed; the rest still ran',
+        );
+      }
     };
 
     for (const order of due) {
@@ -132,52 +160,125 @@ export const reconciliationService = {
       }
     }
 
+    // A-040 - orders closed while unpaid, inside the capture window: money Razorpay captured after
+    // we closed one (a late approval) is found and asked back even when its webhook never came.
+    await step('closed orders', async () => {
+      const createdAfter = new Date(now.getTime() - context.policy.windowMinutes * 60_000);
+      for (const order of await orderRepository.findClosedChecksDue(createdAfter, now, limit)) {
+        await keepAlive();
+        report.closedChecked += 1;
+        try {
+          report.refundsRequested += await this.reconcileClosedOrder(order, context);
+        } catch (error) {
+          logger.error(
+            { err: error, orderId: order.id },
+            'reconciliation could not ask about a closed order — asked again next run',
+          );
+        }
+      }
+    });
+
     /* Ledger anomalies that need a human even when no order was swept. */
 
-    const capturedWithoutTransfers = await paymentRepository.capturedWithoutTransfers();
-    report.capturedWithoutTransfers = capturedWithoutTransfers.map((row) => row.orderId);
+    await step('transfers', async () => {
+      const capturedWithoutTransfers = await paymentRepository.capturedWithoutTransfers();
+      report.capturedWithoutTransfers = capturedWithoutTransfers.map((row) => row.orderId);
+      const live = COMMITTED_STATUSES.filter((status) => !isTerminal(status));
 
-    for (const row of capturedWithoutTransfers) {
-      const allocations = await splitAllocationRepository.sumForOrder(row.orderId);
-      const transfers = await paymentTransferRepository.sumForPayment(row.id);
+      for (const row of capturedWithoutTransfers) {
+        const allocations = await splitAllocationRepository.sumForOrder(row.orderId);
+        const transfers = await paymentTransferRepository.sumForPayment(row.id);
 
-      if ((allocations._sum.amountPaise ?? 0) !== (transfers._sum.amountPaise ?? 0)) {
-        report.allocationMismatches.push(row.orderId);
+        if ((allocations._sum.amountPaise ?? 0) !== (transfers._sum.amountPaise ?? 0)) {
+          report.allocationMismatches.push(row.orderId);
+        }
+
+        // A-040 - repaired, not only reported: the confirming payment's follow-up steps make its
+        // legs. An order with more than one captured payment is left to a person.
+        const captured = (await paymentRepository.forOrder(row.orderId)).filter(
+          (payment) => payment.status === 'CAPTURED',
+        );
+        if (
+          captured.length === 1 &&
+          (await orderRepository.scheduleTransferRepair(row.orderId, row.id, live, now))
+        ) {
+          report.transfersRepaired += 1;
+        }
       }
-    }
+    });
 
-    report.orphanReservations = await stockReservationRepository.countOrphans();
+    await step('orphan reservations', async () => {
+      report.orphanReservations = await stockReservationRepository.countOrphans();
+    });
 
     // A-010 - a confirmed order whose hold never became a sale (its consume failed) is retried
     // here; whatever still fails stays in the needs-attention queue. A terminal order's leftover
     // hold is an orphan for a person, never a sale to record now.
-    const consuming = COMMITTED_STATUSES.filter((status) => !isTerminal(status));
-    for (const hold of await stockReservationRepository.heldForOrdersIn(consuming)) {
-      await inventoryService
-        .consume(hold, {
-          refType: 'ORDER',
-          refId: hold.orderId,
-          note: `order ${hold.order.orderNumber} (reconciliation)`,
-        })
-        .catch((error: unknown) =>
-          logger.error(
-            { err: error, reservationId: hold.id, variantId: hold.variantId },
-            'a confirmed order still could not consume its stock reservation',
-          ),
-        );
-    }
+    await step('holds', async () => {
+      const consuming = COMMITTED_STATUSES.filter((status) => !isTerminal(status));
+      for (const hold of await stockReservationRepository.heldForOrdersIn(consuming)) {
+        await inventoryService
+          .consume(hold, {
+            refType: 'ORDER',
+            refId: hold.orderId,
+            note: `order ${hold.order.orderNumber} (reconciliation)`,
+          })
+          .catch((error: unknown) =>
+            logger.error(
+              { err: error, reservationId: hold.id, variantId: hold.variantId },
+              'a confirmed order still could not consume its stock reservation',
+            ),
+          );
+      }
+    });
 
     // H4 - the only thing allowed to resolve an unverified refund.
-    await this.verifyPendingRefunds({ limit, keepAlive });
+    await step('refunds', async () => {
+      await this.verifyPendingRefunds({ limit, keepAlive });
+    });
 
     // A-018 - transfer legs not settled, and reversals with no answer, settled with Razorpay.
-    await splitService.reconcileTransfers({ now, limit });
-    const { refundService } = await import('../payments/refund/refund.service');
-    await refundService.verifyPendingReversals(now, { limit, keepAlive });
+    await step('transfer legs', async () => {
+      await splitService.reconcileTransfers({ now, limit });
+    });
+    await step('reversals', async () => {
+      const { refundService } = await import('../payments/refund/refund.service');
+      await refundService.verifyPendingReversals(now, { limit, keepAlive });
+    });
 
     return report;
   },
 
+  /**
+   * A-040 - a closed order Razorpay may still have taken money for: every payment it reports
+   * captured is recorded on the order and its refund asked for (A-016, through confirmPayment);
+   * an authorised one is left for Razorpay to capture (then its capture is found here, or comes
+   * by webhook) or to let lapse. Asked again later until the capture window ends. Returns how
+   * many refunds this asked for.
+   */
+  async reconcileClosedOrder(order: OrderWithDetail, context: SweepContext): Promise<number> {
+    // Asked again later whatever happens below, so a failing order never blocks the batch.
+    await orderRepository.scheduleClosedCheck(
+      order.id,
+      new Date(context.now.getTime() + CLOSED_RECHECK_MS),
+    );
+
+    const attempts = await paymentRepository.forOrder(order.id);
+    const providerOrderId = attempts.find((row) => row.providerOrderId)?.providerOrderId ?? null;
+    if (!providerOrderId) return 0;
+
+    const providerOrder = await paymentDriver.fetchOrder(providerOrderId);
+    if (providerOrder.status === 'created') return 0;
+
+    let requested = 0;
+    for (const payment of await paymentDriver.fetchOrderPayments(providerOrderId)) {
+      if (!isCaptured(payment)) continue;
+      if ((await this.confirmWith(order, providerOrderId, payment)) === 'REFUND_REQUESTED') {
+        requested += 1;
+      }
+    }
+    return requested;
+  },
   /** One order, decided by the confirmation policy from what Razorpay reports (A-015). */
   async reconcileOrder(order: OrderWithDetail, context: SweepContext): Promise<OrderOutcome> {
     const attempts = await paymentRepository.forOrder(order.id);
@@ -317,6 +418,8 @@ export const reconciliationService = {
     if (!closed) return 'UNCHANGED';
 
     await checkoutService.releaseHolds(closed, 'RECONCILED_EXPIRED');
+    // Razorpay was asked just now: the closed-order sweep looks again later, not this run.
+    await orderRepository.scheduleClosedCheck(order.id, new Date(Date.now() + CLOSED_RECHECK_MS));
     return 'EXPIRED';
   },
 

@@ -1241,6 +1241,22 @@ each safe to run again, on a lease, retried after 1, 4, 16 … minutes with the 
 the webhook and reconciliation, already in the worker, run every step at once. Every other status
 change writes its history row in the transaction of the status (`orderStateMachine.transition`).
 
+**The money control sees every failure (AUDIT A-040, BC-40 – BC-42).** `ledgerIntegrity.verifyOrder`
+also fails `captured_payment_confirms_order` (a payment captured on an order still waiting — the
+A-029 state), `payment_status_matches_order` (the order's payment status disagreeing with its
+payments — A-032), `draft_order_holds_no_stock` (a placement that died holding stock — A-027) and,
+per line, `refund_lines_match_<sku>` / `refund_amounts_match_<sku>` (booked refund items against
+the line counters — A-017); every check carries `unit` (`money` in paise, or `count`). A refund
+Razorpay processed that the order or one of its lines cannot record is rolled back with the reason
+kept on it (`REFUND_EXCEEDS_PAID`, `REFUND_EXCEEDS_LINE`), never only logged. Reconciliation also
+asks Razorpay about orders closed while unpaid inside the capture window (every 6 hours), so money a
+late approval brought is recorded and its refund asked for even when the webhook never came; has
+the worker make the transfers of a captured payment that never got them; and isolates each step
+(`stepsFailed`). `GET /admin/payments/attention` is `PaymentAttentionDto`: every entry has its
+order and a `kind` — refunds unverified, stuck, unbooked or failed, money on a closed order,
+reversals, stock, transfers refused or never answered, events out of attempts, and orders whose
+follow-up steps keep failing.
+
 ### Redaction rules
 
 `redactProviderPayload()` in `drivers/payment/payment.driver.ts` is the single gate. Anything stored

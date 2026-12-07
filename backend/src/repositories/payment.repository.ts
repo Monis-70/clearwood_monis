@@ -354,6 +354,27 @@ export const paymentTransferRepository = {
       data: { updatedAt: new Date() },
     });
   },
+
+  /**
+   * A-040 - legs for a person: refused by Razorpay (FAILED), and sent with no answer that
+   * Razorpay has not reported since `silentSince` (ambiguous; reconciliation keeps reading them).
+   */
+  needsAttention(silentSince: Date) {
+    return prisma.paymentTransfer.findMany({
+      where: {
+        OR: [
+          { status: 'FAILED' },
+          { status: 'PENDING', providerTransferId: null, sentAt: { lt: silentSince } },
+        ],
+      },
+      include: {
+        payment: { select: { orderId: true, order: { select: { orderNumber: true } } } },
+        account: { select: { key: true } },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 200,
+    });
+  },
 };
 
 export const splitAccountRepository = {
@@ -646,6 +667,8 @@ export const refundRepository = {
           },
           // A-013 - Razorpay processed it, and the order could not take it.
           { status: 'PROCESSED', capacityConfirmed: false, updatedAt: { lt: olderThan } },
+          // A-040 - the booking was refused, and why is on record: listed at once.
+          { status: 'PROCESSED', capacityConfirmed: false, errorDescription: { not: null } },
           { status: 'FAILED' },
           // A-016 - money a closed order still holds, waiting for somebody to send it back.
           {
@@ -654,7 +677,7 @@ export const refundRepository = {
           },
         ],
       },
-      include: { order: { select: { orderNumber: true } } },
+      include: { order: { select: { id: true, orderNumber: true, status: true } } },
       orderBy: { updatedAt: 'desc' },
       take: 200,
     });
@@ -892,6 +915,15 @@ export const webhookEventRepository = {
     return count === 1;
   },
 
+  /** A-040 - Razorpay events that failed on every attempt they had: for a person to replay. */
+  exhausted(provider: string, maxAttempts: number) {
+    return prisma.webhookEvent.findMany({
+      where: { provider, status: 'FAILED', attempts: { gte: maxAttempts } },
+      orderBy: { receivedAt: 'desc' },
+      take: 200,
+    });
+  },
+
   async list(query: WebhookListQuery) {
     const where: Prisma.WebhookEventWhereInput = {
       ...(query.status ? { status: query.status } : {}),
@@ -946,6 +978,20 @@ export const transferReversalRepository = {
       data: { ...data, status: to },
     });
     return count === 1;
+  },
+
+  /** A-040 - reversals for a person: never answered, or refused by Razorpay. */
+  needsAttention() {
+    return prisma.transferReversal.findMany({
+      where: { status: { in: ['PENDING_VERIFICATION', 'FAILED'] } },
+      include: {
+        refund: {
+          select: { refundNumber: true, orderId: true, order: { select: { orderNumber: true } } },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+    });
   },
 };
 

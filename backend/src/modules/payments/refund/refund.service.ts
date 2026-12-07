@@ -75,6 +75,17 @@ class TransferGuardRejection extends Error {}
 /** A reversal sent this long ago has had its answer; one Razorpay had not made by then never was. */
 const REVERSAL_ANSWER_MS = 10 * 60_000;
 
+/**
+ * A-040 - why a refund Razorpay processed could not be booked on the order: kept on the refund,
+ * which the attention queue lists at once (REFUND_NOT_BOOKED).
+ */
+const UNBOOKABLE: Record<string, string> = {
+  REFUND_EXCEEDS_PAID:
+    'Razorpay processed this refund, but the order has no room left to record it: its refunds would exceed what was paid. Check this order’s refunds before refunding anything else.',
+  REFUND_EXCEEDS_LINE:
+    'Razorpay processed this refund, but one of its lines would be refunded beyond what was ordered. Check this order’s refunds before refunding anything else.',
+};
+
 export interface RefundPreview {
   computation: RefundComputation;
   reversalPlan: ReversalPlan;
@@ -1375,88 +1386,99 @@ export const refundService = {
      * event - matches nothing and books nothing; it can never count this refund twice or consume
      * another refund's reservation.
      */
-    const booked = await prisma.$transaction(async (tx) => {
-      const claimed = await tx.refund.updateMany({
-        where: { id: refundId, capacityConfirmed: false },
-        data: { capacityConfirmed: true, version: { increment: 1 } },
-      });
-      if (claimed.count !== 1) return false;
-
-      /**
-       * H7 - the reservation becomes settled money.
-       *
-       * The capacity was claimed before the provider call, so this only moves it from reserved to
-       * refunded. A refund adopted by reconciliation may never have reserved, so the plain
-       * predicate remains as the fallback.
-       */
-      const confirmed = refund.capacityReserved
-        ? await refundReservation.confirmOrder(order.id, refund.amountPaise, tx)
-        : false;
-
-      const guarded = confirmed
-        ? { count: 1 }
-        : await tx.order.updateMany({
-            where: {
-              id: order.id,
-              // Only if this refund still fits within what the customer actually paid.
-              refundedPaise: { lte: order.paidPaise - refund.amountPaise },
-            },
-            data: { refundedPaise: { increment: refund.amountPaise }, version: { increment: 1 } },
-          });
-
-      if (guarded.count !== 1) {
-        const current = await tx.order.findUnique({ where: { id: order.id } });
-
-        logger.error(
-          {
-            orderId: order.id,
-            refundNumber: refund.refundNumber,
-            attempted: refund.amountPaise,
-            alreadyRefunded: current?.refundedPaise,
-            paid: current?.paidPaise,
-          },
-          'refund would exceed what was paid — order not updated',
-        );
-
-        // Rolls the claim back with everything else: the refund stays unbooked, for staff.
-        throw new AppError(
-          409,
-          'REFUND_EXCEEDS_PAID',
-          'This refund would take back more than was paid for the order',
-          {
-            paidPaise: current?.paidPaise ?? order.paidPaise,
-            refundedPaise: current?.refundedPaise ?? order.refundedPaise,
-            attemptedPaise: refund.amountPaise,
-          },
-        );
-      }
-
-      for (const item of refund.items) {
-        const line = order.items.find((candidate) => candidate.id === item.orderItemId);
-        if (!line) continue;
-
-        // Same predicate shape per line: a line can never be refunded beyond its own total.
-        const applied = await tx.orderItem.updateMany({
-          where: {
-            id: item.orderItemId,
-            refundedQty: { lte: line.qty - item.qty },
-            refundedAmountPaise: { lte: line.lineTotalPaise - item.amountPaise },
-          },
-          data: {
-            refundedQty: { increment: item.qty },
-            refundedAmountPaise: { increment: item.amountPaise },
-          },
+    const booked = await prisma
+      .$transaction(async (tx) => {
+        const claimed = await tx.refund.updateMany({
+          where: { id: refundId, capacityConfirmed: false },
+          data: { capacityConfirmed: true, version: { increment: 1 } },
         });
+        if (claimed.count !== 1) return false;
 
-        if (applied.count !== 1) {
+        /**
+         * H7 - the reservation becomes settled money.
+         *
+         * The capacity was claimed before the provider call, so this only moves it from reserved to
+         * refunded. A refund adopted by reconciliation may never have reserved, so the plain
+         * predicate remains as the fallback.
+         */
+        const confirmed = refund.capacityReserved
+          ? await refundReservation.confirmOrder(order.id, refund.amountPaise, tx)
+          : false;
+
+        const guarded = confirmed
+          ? { count: 1 }
+          : await tx.order.updateMany({
+              where: {
+                id: order.id,
+                // Only if this refund still fits within what the customer actually paid.
+                refundedPaise: { lte: order.paidPaise - refund.amountPaise },
+              },
+              data: { refundedPaise: { increment: refund.amountPaise }, version: { increment: 1 } },
+            });
+
+        if (guarded.count !== 1) {
+          const current = await tx.order.findUnique({ where: { id: order.id } });
+
           logger.error(
-            { orderItemId: item.orderItemId, refundNumber: refund.refundNumber },
-            'refund line would exceed the order line — line not updated',
+            {
+              orderId: order.id,
+              refundNumber: refund.refundNumber,
+              attempted: refund.amountPaise,
+              alreadyRefunded: current?.refundedPaise,
+              paid: current?.paidPaise,
+            },
+            'refund would exceed what was paid — order not updated',
+          );
+
+          // Rolls the claim back with everything else: the refund stays unbooked, for staff.
+          throw new AppError(
+            409,
+            'REFUND_EXCEEDS_PAID',
+            'This refund would take back more than was paid for the order',
+            {
+              paidPaise: current?.paidPaise ?? order.paidPaise,
+              refundedPaise: current?.refundedPaise ?? order.refundedPaise,
+              attemptedPaise: refund.amountPaise,
+            },
           );
         }
-      }
-      return true;
-    });
+
+        for (const item of refund.items) {
+          const line = order.items.find((candidate) => candidate.id === item.orderItemId);
+          if (!line) continue;
+
+          // Same predicate shape per line: a line can never be refunded beyond its own total.
+          const applied = await tx.orderItem.updateMany({
+            where: {
+              id: item.orderItemId,
+              refundedQty: { lte: line.qty - item.qty },
+              refundedAmountPaise: { lte: line.lineTotalPaise - item.amountPaise },
+            },
+            data: {
+              refundedQty: { increment: item.qty },
+              refundedAmountPaise: { increment: item.amountPaise },
+            },
+          });
+
+          if (applied.count !== 1) {
+            // M4 - rolls the whole booking back, like REFUND_EXCEEDS_PAID: a line that cannot take
+            // its share must not leave the order's counters disagreeing with the line's.
+            throw new AppError(
+              409,
+              'REFUND_EXCEEDS_LINE',
+              'This refund would take back more of an order line than was ordered',
+              { orderItemId: item.orderItemId, refundNumber: refund.refundNumber },
+            );
+          }
+        }
+        return true;
+      })
+      .catch(async (error: unknown) => {
+        const words = error instanceof AppError ? UNBOOKABLE[error.code] : undefined;
+        // M4 - recorded as state: PROCESSED and unbooked, listed on the attention queue at once.
+        if (words) await refundRepository.update(refundId, { errorDescription: words });
+        throw error;
+      });
 
     if (!booked) return;
 
