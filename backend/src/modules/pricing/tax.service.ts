@@ -1,4 +1,4 @@
-import type { PricingSettings, PricingTaxClass } from '@shared/types/pricing';
+import type { PricingTaxClass } from '@shared/types/pricing';
 
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
@@ -10,28 +10,12 @@ import { PRICING_CACHE_PREFIXES } from '../catalog-admin/catalogCache.service';
  * GST resolution.
  *
  * The maths itself is pure and lives in shared/money (`gstOnTaxable`, `gstFromInclusive`) so the
- * engine can use it without any I/O; this service is the database side — looking up tax classes
- * and deciding the place of supply.
- *
- * Place of supply: seller state vs the customer's shipping state. Same state means CGST + SGST at
- * half the rate each; different means IGST at the full rate. An unknown state falls back to the
- * configured default and the breakdown flags it.
+ * engine can use it without any I/O; this service is the database side - looking up tax classes.
+ * The place of supply (seller state against the shipping state: CGST + SGST within a state, IGST
+ * across states) is decided by the engine (`pricing.engine.ts`, `isIntraState`).
  */
 
-export interface PlaceOfSupplyDecision {
-  sellerStateCode: string;
-  buyerStateCode: string;
-  isIntraState: boolean;
-  isFallback: boolean;
-}
-
 export const taxService = {
-  async findTaxClass(id: string | null): Promise<PricingTaxClass | null> {
-    if (!id) return null;
-    const row = await prisma.taxClass.findFirst({ where: { id, ...notDeleted } });
-    return row ? toDto(row) : null;
-  },
-
   async findByCode(code: string): Promise<PricingTaxClass | null> {
     const row = await prisma.taxClass.findFirst({ where: { code, ...notDeleted } });
     return row ? toDto(row) : null;
@@ -53,23 +37,6 @@ export const taxService = {
         return row ? toDto(row) : { id: 'none', code: 'GST_0', rateBp: 0, hsnCode: null };
       },
     );
-  },
-
-  async allTaxClasses(): Promise<PricingTaxClass[]> {
-    const rows = await prisma.taxClass.findMany({ where: notDeleted, orderBy: { rateBp: 'asc' } });
-    return rows.map(toDto);
-  },
-
-  placeOfSupply(settings: PricingSettings, buyerStateCode: string | null): PlaceOfSupplyDecision {
-    const seller = settings.sellerStateCode.toUpperCase();
-    const buyer = (buyerStateCode ?? settings.defaultPlaceOfSupply).toUpperCase();
-
-    return {
-      sellerStateCode: seller,
-      buyerStateCode: buyer,
-      isIntraState: seller === buyer,
-      isFallback: buyerStateCode === null,
-    };
   },
 };
 
