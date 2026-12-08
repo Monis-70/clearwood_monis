@@ -541,7 +541,10 @@ registry.registerPath({
     'stock and the money (A-030). Asking for CANCELLED, EXPIRED, PAYMENT_FAILED, REFUNDED or ' +
     'PARTIALLY_REFUNDED answers 422 STATUS_REQUIRES_ACTION with details { from, to, action: ' +
     "CANCEL | REFUND, use: 'POST <route>', allowed }. A refused step answers 409 " +
-    'INVALID_ORDER_TRANSITION whose details.allowed lists only what this endpoint can set.',
+    'INVALID_ORDER_TRANSITION whose details.allowed lists only what this endpoint can set. ' +
+    'The steps back (READY_TO_SHIP, SHIPPED or OUT_FOR_DELIVERY to an earlier fulfilment status) ' +
+    'are taken only by the parcels (A-043): an order follows a cancelled, returned-to-us or ' +
+    're-attempted parcel by itself, and asked here such a step answers 409 INVALID_ORDER_TRANSITION.',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: adminOrderStatusSchema } } },

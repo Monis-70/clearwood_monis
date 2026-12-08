@@ -3,6 +3,7 @@ import type { Prisma } from '@prisma/client';
 import type { AdminShipmentListQuery, NdrListQuery } from '@shared/schemas/fulfilment';
 
 import { prisma } from '../config/prisma';
+import { VOID_STATUSES } from '../modules/fulfilment/shipmentStateMachine';
 
 import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
@@ -133,9 +134,10 @@ export const shipmentRepository = {
   /**
    * A-078 - the units of each line a live FORWARD parcel carries: what a refund can no longer take
    * off the shipping, and - the entire defence against over-shipping - what counts against the
-   * ordered quantity (`shipmentService.remainingQuantities`). Cancelled parcels are excluded, so
-   * their quantities return to the pool. Return parcels are goods coming back, never units on
-   * their way out: counted as shipped, a unit never sent would no longer be owed (the sweep).
+   * ordered quantity (`shipmentService.remainingQuantities`). Void parcels are excluded (A-043:
+   * cancelled, back with us, or lost), so their quantities return to the pool and can ship again.
+   * Return parcels are goods coming back, never units on their way out: counted as shipped, a unit
+   * never sent would no longer be owed (the sweep).
    */
   async forwardParcelledByOrderItem(
     orderId: string,
@@ -143,7 +145,7 @@ export const shipmentRepository = {
   ): Promise<Map<string, number>> {
     const rows = await tx.shipmentItem.groupBy({
       by: ['orderItemId'],
-      where: { shipment: { orderId, direction: 'FORWARD', status: { not: 'CANCELLED' } } },
+      where: { shipment: { orderId, direction: 'FORWARD', status: { notIn: VOID_STATUSES } } },
       _sum: { qty: true },
     });
 

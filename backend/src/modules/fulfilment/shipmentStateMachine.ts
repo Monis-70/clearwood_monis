@@ -79,14 +79,22 @@ export function isDispatched(status: string): boolean {
   return DISPATCHED_STATUSES.includes(status as ShipmentStatus);
 }
 
-/** Statuses whose quantities no longer count against the order (see over-ship checks). */
-export const VOID_STATUSES: ShipmentStatus[] = ['CANCELLED'];
+/**
+ * Statuses whose quantities no longer count against the order (A-043): a cancelled parcel, one
+ * that came back to us, and one the courier lost. Their units are owed again, so they can be
+ * shipped in a new parcel or refunded; and they collect no cash on delivery (`COD_VOID_STATUSES`).
+ */
+export const VOID_STATUSES: ShipmentStatus[] = ['CANCELLED', 'RTO_DELIVERED', 'LOST'];
+
+export function isVoid(status: string): boolean {
+  return VOID_STATUSES.includes(status as ShipmentStatus);
+}
 
 /**
  * A-007 — parcels that will never collect cash on delivery: cancelled, back with us, or gone. A
  * COD amount on one of them moves to a parcel that is still going to the customer.
  */
-export const COD_VOID_STATUSES: ShipmentStatus[] = ['CANCELLED', 'RTO_DELIVERED', 'LOST'];
+export const COD_VOID_STATUSES: ShipmentStatus[] = VOID_STATUSES;
 
 /** A-007 — no courier has been told a COD amount yet, so it is still ours to move. */
 export const COD_MOVABLE_STATUSES: ShipmentStatus[] = ['DRAFT', 'READY'];
@@ -229,45 +237,60 @@ export function mapProviderStatus(
 }
 
 /**
+ * Live parcels that put the order at SHIPPED: the goods are with a courier (on the way, out again
+ * after a failed attempt, coming back, or waiting on a cancellation the courier has to agree to),
+ * or with the customer while another parcel is not.
+ */
+const SHIPPED_PARCEL_STATUSES: ShipmentStatus[] = [
+  'PICKED_UP',
+  'IN_TRANSIT',
+  'UNDELIVERED',
+  'RTO_INITIATED',
+  'CANCELLATION_REQUESTED',
+  'DELIVERED',
+];
+
+/** Live parcels that put the order at READY_TO_SHIP: packed and booked, not collected yet. */
+const BOOKED_PARCEL_STATUSES: ShipmentStatus[] = ['READY', 'AWB_ASSIGNED', 'PICKUP_SCHEDULED'];
+
+/**
  * What the ORDER should say, given every shipment on it.
  *
- * The rule is "the least-advanced parcel wins", because an order is only delivered when the
- * customer has everything. Cancelled shipments are ignored. Returns null when the shipments imply
- * nothing (all cancelled, or none yet), leaving the order status untouched.
+ * Only live forward parcels speak (`VOID_STATUSES` - cancelled, back with us, lost - do not), the
+ * most advanced first: any parcel out for delivery, then any that left us, then any booked, then
+ * any being packed. DELIVERED needs every live parcel delivered and nothing left unshipped.
+ *
+ * A-043 - two void parcels still say something. A LOST parcel's goods left us and never came back,
+ * so the order stays SHIPPED until a replacement or a refund settles it (never back where a cancel
+ * would put lost goods on sale). With nothing live and nothing lost - every parcel cancelled or
+ * returned to us - an order still owed units is worked on again: PROCESSING, from which it ships
+ * again or is cancelled. Returns null when the parcels imply nothing (none yet, or nothing owed),
+ * leaving the order status untouched.
  */
 export function deriveOrderStatus(
   shipments: { status: string; direction: string }[],
   allItemsShipped: boolean,
 ): 'PROCESSING' | 'READY_TO_SHIP' | 'SHIPPED' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | null {
-  const forward = shipments.filter(
-    (shipment) => shipment.direction === 'FORWARD' && shipment.status !== 'CANCELLED',
-  );
-
+  const forward = shipments.filter((shipment) => shipment.direction === 'FORWARD');
   if (forward.length === 0) return null;
 
-  const statuses = new Set(forward.map((shipment) => shipment.status));
+  const live = forward.filter((shipment) => !isVoid(shipment.status));
+  const statuses = new Set(live.map((shipment) => shipment.status as ShipmentStatus));
+  const lost = forward.some((shipment) => shipment.status === 'LOST');
 
   // Everything arrived — but only if there is nothing left unshipped in the order.
-  if (allItemsShipped && [...statuses].every((status) => status === 'DELIVERED'))
+  if (live.length > 0 && allItemsShipped && [...statuses].every((status) => status === 'DELIVERED'))
     return 'DELIVERED';
 
   if (statuses.has('OUT_FOR_DELIVERY')) return 'OUT_FOR_DELIVERY';
 
-  if (
-    statuses.has('PICKED_UP') ||
-    statuses.has('IN_TRANSIT') ||
-    statuses.has('UNDELIVERED') ||
-    statuses.has('RTO_INITIATED') ||
-    statuses.has('DELIVERED')
-  ) {
-    return 'SHIPPED';
-  }
+  if (lost || SHIPPED_PARCEL_STATUSES.some((status) => statuses.has(status))) return 'SHIPPED';
 
-  if (statuses.has('AWB_ASSIGNED') || statuses.has('PICKUP_SCHEDULED') || statuses.has('READY')) {
-    return 'READY_TO_SHIP';
-  }
+  if (BOOKED_PARCEL_STATUSES.some((status) => statuses.has(status))) return 'READY_TO_SHIP';
 
-  return 'PROCESSING';
+  if (live.length > 0 || !allItemsShipped) return 'PROCESSING';
+
+  return null;
 }
 
 /**

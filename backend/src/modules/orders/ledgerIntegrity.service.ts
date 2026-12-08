@@ -11,7 +11,7 @@ import {
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
-import { COD_VOID_STATUSES, isDispatched } from '../fulfilment/shipmentStateMachine';
+import { COD_VOID_STATUSES, isDispatched, isVoid } from '../fulfilment/shipmentStateMachine';
 import { RESERVED_REVERSAL_STATUSES } from '../payments/paymentStates';
 
 import { COMMITTED_STATUSES } from './orderStateMachine';
@@ -602,6 +602,11 @@ export const ledgerIntegrityService = {
     });
 
     const liveShipments = shipments.filter((shipment) => shipment.status !== 'CANCELLED');
+    // A-043 - what counts against the ordered quantity: forward parcels that are not void
+    // (cancelled, back with us, lost), exactly as `shipmentService.remainingQuantities` counts.
+    const parcelling = shipments.filter(
+      (shipment) => shipment.direction === 'FORWARD' && !isVoid(shipment.status),
+    );
 
     /* 15. A shipment may never carry an item belonging to another order. That would put one
            customer's goods on another customer's parcel. */
@@ -630,7 +635,7 @@ export const ledgerIntegrityService = {
       );
 
       /* 16. Never ship more than was ordered. */
-      const shipped = liveShipments
+      const shipped = parcelling
         .flatMap((shipment) => shipment.items)
         .filter((line) => line.orderItemId === item.id)
         .reduce((sum, line) => sum + line.qty, 0);
@@ -641,7 +646,7 @@ export const ledgerIntegrityService = {
           `shipped_within_ordered_${item.sku}`,
           Math.min(shipped, shippable),
           shipped,
-          'sum(ShipmentItem.qty) must never exceed ordered minus cancelled minus refunded before a parcel took them',
+          'sum(ShipmentItem.qty) of forward parcels not cancelled, returned or lost must never exceed ordered minus cancelled minus refunded before a parcel took them',
         ),
       );
 

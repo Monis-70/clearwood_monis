@@ -214,7 +214,8 @@ registry.registerPath({
     'under the order lock, so of two drafts at once only one takes a unit (422 ' +
     'SHIPMENT_OVER_QUANTITY). The order status is checked again under that lock too: an order ' +
     'cancelled meanwhile answers 422 ORDER_NOT_SHIPPABLE. Units a live refund took off the ' +
-    'shipping are not remaining (A-078). ' +
+    'shipping are not remaining (A-078); units on a parcel that was cancelled, came back to us ' +
+    '(RTO_DELIVERED) or was LOST are remaining again (A-043), so a new parcel ships them. ' +
     'An order may ship from CONFIRMED through DELIVERED (a unit owed again after its refund ' +
     'failed) and from PARTIALLY_REFUNDED (an order a refund stopped before Phase 3). On a COD ' +
     'order, `codAmountPaise` is decided under the order lock: the parcels still going to the ' +

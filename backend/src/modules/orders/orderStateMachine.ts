@@ -28,9 +28,18 @@ export const ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   PAYMENT_FAILED: ['PENDING_PAYMENT', 'CONFIRMED', 'CANCELLED', 'EXPIRED'],
   CONFIRMED: ['PROCESSING', 'READY_TO_SHIP', 'CANCELLED', 'REFUNDED', 'PARTIALLY_REFUNDED'],
   PROCESSING: ['READY_TO_SHIP', 'CANCELLED', 'REFUNDED', 'PARTIALLY_REFUNDED'],
-  READY_TO_SHIP: ['SHIPPED', 'CANCELLED', 'REFUNDED', 'PARTIALLY_REFUNDED'],
-  SHIPPED: ['OUT_FOR_DELIVERY', 'DELIVERED', 'RETURN_REQUESTED', 'PARTIALLY_REFUNDED'],
-  OUT_FOR_DELIVERY: ['DELIVERED', 'RETURN_REQUESTED'],
+  // A-043 - the edges back (PARCEL_ONLY_EDGES) follow parcels that were cancelled, came back to
+  // us, or went back out after a failed attempt.
+  READY_TO_SHIP: ['SHIPPED', 'CANCELLED', 'REFUNDED', 'PARTIALLY_REFUNDED', 'PROCESSING'],
+  SHIPPED: [
+    'OUT_FOR_DELIVERY',
+    'DELIVERED',
+    'RETURN_REQUESTED',
+    'PARTIALLY_REFUNDED',
+    'READY_TO_SHIP',
+    'PROCESSING',
+  ],
+  OUT_FOR_DELIVERY: ['DELIVERED', 'RETURN_REQUESTED', 'SHIPPED', 'READY_TO_SHIP', 'PROCESSING'],
   DELIVERED: ['RETURN_REQUESTED', 'PARTIALLY_REFUNDED', 'REFUNDED'],
   RETURN_REQUESTED: ['RETURNED', 'DELIVERED'],
   RETURNED: ['REFUNDED', 'PARTIALLY_REFUNDED'],
@@ -67,9 +76,27 @@ export const ACTION_ONLY_STATUSES: Partial<Record<OrderStatus, 'CANCEL' | 'REFUN
   PARTIALLY_REFUNDED: 'REFUND',
 };
 
-/** Where `POST /admin/orders/{id}/status` may move an order from `from` (A-030). */
+/**
+ * A-043 - edges only the order's parcels take (`shipmentService.syncOrderStatus`): back to a status
+ * its parcels bear out again, after a booked parcel was cancelled, the goods came back to us, or a
+ * parcel out for delivery went back on the road. Nobody sets them by hand: set by hand, SHIPPED →
+ * PROCESSING would make an order with goods on a truck cancellable.
+ */
+export const PARCEL_ONLY_EDGES: Partial<Record<OrderStatus, OrderStatus[]>> = {
+  READY_TO_SHIP: ['PROCESSING'],
+  SHIPPED: ['READY_TO_SHIP', 'PROCESSING'],
+  OUT_FOR_DELIVERY: ['SHIPPED', 'READY_TO_SHIP', 'PROCESSING'],
+};
+
+export function isParcelOnlyEdge(from: OrderStatus, to: OrderStatus): boolean {
+  return PARCEL_ONLY_EDGES[from]?.includes(to) ?? false;
+}
+
+/** Where `POST /admin/orders/{id}/status` may move an order from `from` (A-030, A-043). */
 export function adminSettableFrom(from: OrderStatus): OrderStatus[] {
-  return (ORDER_TRANSITIONS[from] ?? []).filter((to) => !ACTION_ONLY_STATUSES[to]);
+  return (ORDER_TRANSITIONS[from] ?? []).filter(
+    (to) => !ACTION_ONLY_STATUSES[to] && !isParcelOnlyEdge(from, to),
+  );
 }
 
 /** Statuses that mean the order is real and must never be swept. */
@@ -117,6 +144,8 @@ export interface TransitionContext {
   data?: TransitionData;
   /** Set only by the COD path: confirming an order that is legitimately still unpaid. */
   unpaidConfirmation?: boolean;
+  /** Set only by the parcel sync: the order follows its parcels back (A-043, PARCEL_ONLY_EDGES). */
+  followsParcels?: boolean;
   /**
    * Extra conditions the compare-and-set must also match. A-016: closing an unpaid order requires
    * `paymentStatus: 'PENDING'`, so a capture that claimed it first keeps its holds.
@@ -179,6 +208,15 @@ function assertMove(order: OrderWithDetail, to: OrderStatus, context: Transition
       'INVALID_ORDER_TRANSITION',
       `An order cannot go from ${from} to ${to}`,
       { from, to, allowed: ORDER_TRANSITIONS[from] ?? [] },
+    );
+  }
+
+  if (isParcelOnlyEdge(from, to) && !context.followsParcels) {
+    throw new AppError(
+      409,
+      'INVALID_ORDER_TRANSITION',
+      `An order goes from ${from} back to ${to} only when its parcels do`,
+      { from, to, allowed: adminSettableFrom(from) },
     );
   }
 

@@ -1,6 +1,8 @@
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import type { ShipmentStatus } from '@shared/enums';
+
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
@@ -9,6 +11,7 @@ import { passwordService } from '../src/modules/auth/password.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
 import { shipmentService } from '../src/modules/fulfilment/shipment.service';
 import { trackingService } from '../src/modules/fulfilment/tracking.service';
+import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { orderRepository } from '../src/repositories/order.repository';
 import { returnRepository } from '../src/repositories/return.repository';
@@ -18,6 +21,7 @@ import {
   shippingProviderRepository,
 } from '../src/repositories/shipment.repository';
 
+import { expectLedgerOk } from './helpers/ledger';
 import { placeAndPayOrder, Shopper } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
 
@@ -339,7 +343,7 @@ function bothReadFirst(repository: { findByNumber(number: string): Promise<unkno
 
 /** A paid order's parcel, hand-arranged, moved through `steps` by staff. */
 async function parcelThrough(
-  steps: ('PICKED_UP' | 'IN_TRANSIT' | 'OUT_FOR_DELIVERY' | 'DELIVERED')[],
+  steps: ShipmentStatus[],
 ): Promise<{ shipmentNumber: string; orderId: string; orderNumber: string; itemId: string }> {
   const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });
   const shipment = await shipmentService.create(paid.orderNumber, { manual: true }, STAFF);
@@ -529,5 +533,127 @@ describe('a parcel is drafted under the order lock, once per click (A-042)', () 
     expect(again.headers['idempotent-replay']).toBe('true');
     expect(again.body.data.shipmentNumber).toBe(first.body.data.shipmentNumber);
     expect(await prisma.shipment.count({ where: { orderId: paid.orderId } })).toBe(1);
+  });
+});
+
+/* ------------------------- A-043: a parcel that came back or was lost leaves a way forward */
+
+describe('a parcel that came back or was lost leaves the order a way forward (A-043)', () => {
+  const orderOf = async (orderId: string) => {
+    const detail = await get(`/orders/${orderId}`);
+    expect(detail.status, JSON.stringify(detail.body)).toBe(200);
+    return {
+      status: detail.body.data.status as string,
+      actions: (detail.body.data.allowedActions as { action: string }[]).map(
+        (entry) => entry.action,
+      ),
+    };
+  };
+
+  /** Drafts the order's next parcel over the route, the way the admin panel does. */
+  const reship = (orderNumber: string, tag: string) =>
+    post(
+      `/orders/${enc(orderNumber)}/shipments`,
+      { manual: true },
+      { 'Idempotency-Key': `a043-${tag}-${orderNumber}` },
+    );
+
+  /** Books, collects and delivers a drafted parcel. */
+  async function deliver(shipmentNumber: string): Promise<void> {
+    await shipmentService.assignAwb(
+      shipmentNumber,
+      { manualAwb: `A043-${Date.now()}`, manualCourierName: 'Own truck' },
+      STAFF,
+    );
+    for (const status of ['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED'] as const) {
+      await trackingService.setStatus(shipmentNumber, { status, isCustomerVisible: true }, STAFF);
+    }
+  }
+
+  it('ships again what came back to us, and the order follows the new parcel', async () => {
+    // The customer refused the parcel: it came back to us.
+    const refused = await parcelThrough([
+      'PICKED_UP',
+      'IN_TRANSIT',
+      'RTO_INITIATED',
+      'RTO_DELIVERED',
+    ]);
+
+    const back = await orderOf(refused.orderId);
+    expect(back.status, 'nothing is out with a courier any more').toBe('PROCESSING');
+    expect(back.actions).toEqual(expect.arrayContaining(['SHIP', 'CANCEL']));
+
+    const again = await reship(refused.orderNumber, 'rto');
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    expect(again.body.data.items).toEqual([expect.objectContaining({ qty: 2 })]);
+
+    await deliver(again.body.data.shipmentNumber as string);
+    expect((await orderOf(refused.orderId)).status).toBe('DELIVERED');
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(refused.orderId), {
+      mustInclude: ['shipped_within_ordered', 'fulfilled_matches_dispatched'],
+    });
+  });
+
+  it('lets staff cancel an order whose goods all came back', async () => {
+    const refused = await parcelThrough([
+      'PICKED_UP',
+      'OUT_FOR_DELIVERY',
+      'UNDELIVERED',
+      'RTO_INITIATED',
+      'RTO_DELIVERED',
+    ]);
+
+    const cancelled = await post(`/orders/${refused.orderId}/cancel`, {
+      reason: 'CUSTOMER_REQUEST',
+    });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    expect(cancelled.body.data.status).toBe('CANCELLED');
+  });
+
+  it('ships again what was lost, and keeps the order shipped meanwhile', async () => {
+    const lost = await parcelThrough(['PICKED_UP', 'IN_TRANSIT', 'LOST']);
+
+    // The goods left us and never came back: the order is not put back on sale by a cancel.
+    const gone = await orderOf(lost.orderId);
+    expect(gone.status).toBe('SHIPPED');
+    expect(gone.actions).toContain('SHIP');
+    expect(gone.actions).not.toContain('CANCEL');
+
+    const again = await reship(lost.orderNumber, 'lost');
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    expect((await orderOf(lost.orderId)).status, 'a replacement is on its way').toBe('SHIPPED');
+
+    await deliver(again.body.data.shipmentNumber as string);
+    expect((await orderOf(lost.orderId)).status).toBe('DELIVERED');
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(lost.orderId), {
+      mustInclude: ['shipped_within_ordered'],
+    });
+  });
+
+  it('follows a failed delivery attempt back to SHIPPED, and tells the customer once', async () => {
+    const attempt = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY', 'UNDELIVERED']);
+
+    expect((await orderOf(attempt.orderId)).status).toBe('SHIPPED');
+    expect(
+      await prisma.notificationLog.count({
+        where: { orderId: attempt.orderId, event: 'ORDER_SHIPPED' },
+      }),
+      'going back is not news: one "shipped" message',
+    ).toBe(1);
+  });
+
+  it('takes an order whose booked parcel was cancelled back to PROCESSING, where it can be cancelled', async () => {
+    const booked = await parcelThrough([]);
+    expect((await orderOf(booked.orderId)).status).toBe('READY_TO_SHIP');
+
+    await shipmentService.cancel(
+      booked.shipmentNumber,
+      { reason: 'Customer called', force: false },
+      STAFF,
+    );
+
+    const after = await orderOf(booked.orderId);
+    expect(after.status).toBe('PROCESSING');
+    expect(after.actions).toEqual(expect.arrayContaining(['SHIP', 'CANCEL']));
   });
 });

@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 
-import type { ShipmentEventSource, ShipmentStatus } from '@shared/enums';
+import type { OrderStatus, ShipmentEventSource, ShipmentStatus } from '@shared/enums';
 import type {
   AssignAwbInput as AssignAwbBody,
   SchedulePickupInput,
@@ -27,7 +27,7 @@ import { AppError } from '../../utils/AppError';
 import type { RequestContext } from '../../utils/requestContext';
 import { auditService } from '../auth/audit.service';
 import { notificationService } from '../notifications/notification.service';
-import { orderStateMachine } from '../orders/orderStateMachine';
+import { isParcelOnlyEdge, orderStateMachine } from '../orders/orderStateMachine';
 
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
 import { providerGateway } from './providerGateway.service';
@@ -1160,6 +1160,9 @@ export const shipmentService = {
     // A REVERSE-only situation, or a refund already in flight, must not drag the order backwards.
     if (!orderStateMachine.canTransition(order.status as never, derived as never)) return;
 
+    // A-043 - an order going back (its parcels came back or went out again) is not news to send.
+    const back = isParcelOnlyEdge(order.status as OrderStatus, derived);
+
     await orderStateMachine.transition(order, derived as never, {
       note: 'Derived from shipment progress',
       actorType: actor.actorType,
@@ -1168,6 +1171,7 @@ export const shipmentService = {
       actorEmail: actor.actorEmail ?? null,
       request: actor.request ?? null,
       isCustomerVisible: true,
+      followsParcels: true,
     });
 
     /**
@@ -1175,7 +1179,7 @@ export const shipmentService = {
      * cannot fail the sync. Driven off the DERIVED status rather than the individual shipment so
      * a three-parcel order gets one "delivered" email when the last box lands, not three.
      */
-    const event = SHIPMENT_NOTIFICATIONS[derived];
+    const event = back ? undefined : SHIPMENT_NOTIFICATIONS[derived];
     if (event) {
       const forward = shipments.find((shipment) => shipment.direction === 'FORWARD');
       await notificationService.dispatch(
