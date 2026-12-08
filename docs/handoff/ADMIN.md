@@ -24,7 +24,7 @@ new pin holds and run `npm run docs:handoff` in `backend/`: section 3 then start
 2. Check the backend: `git -C ..\clearwood-backend-repo fetch`, then
    `git -C ..\clearwood-backend-repo status -sb` answers `## main...origin/main` with nothing
    listed, and `git -C ..\clearwood-backend-repo log -1 --format=%H` is the commit to pin. Pin only
-   a commit on the backend's `origin/main` (section 8).
+   a commit on the backend's `origin/main` (section 10).
 3. `npm run contracts:sync -- --backend ../clearwood-backend-repo` (or set
    `CLEARWOOD_BACKEND_DIR`): copies `shared/src` into `src/contracts/shared`, regenerates
    `contracts/route-inventory.json` and records the commit in `contracts/manifest.json`. Read the
@@ -34,7 +34,7 @@ new pin holds and run `npm run docs:handoff` in `backend/`: section 3 then start
 5. Adopt the rows of section 3 the admin has not adopted yet, one commit per AUDIT or BC id, with
    the words given there.
 6. `npm run verify`, then `npm run e2e:real` against the local stack running the pinned backend
-   (with section 5's fix in place).
+   (with section 7's fix in place).
 
 ## 3. Contract changes since the pin
 
@@ -153,7 +153,7 @@ crew or courier brought (the amount due, who, when, an optional reference) on an
 delivery, delivered or coming back; it changes no status and no stock. A COD order's refund is paid
 by staff outside the system (bank transfer or UPI): execute it with `payout { method, reference }`
 (the UTR) - the system keeps the reference, never the customer's bank details. Courier remittance
-comes with Shiprocket (Phase 4).
+comes with Shiprocket (Phase 10, lead decision D1 (Phases 4–5)).
 
 **Split edits answer 409 (ADM-15, A-164).** Send the `version` the form loaded; of two edits from one
 version one lands and the other answers 409 `STALE_RESOURCE` `{ expected, actual }`: the existing
@@ -173,7 +173,110 @@ add up to its amount - check the refund before issuing one.
 gives its units back to the shipping, so `fulfillmentStatus` can move from FULFILLED back to
 PARTIALLY_FULFILLED.
 
-## 5. Production configuration the admin needs
+## 5. Phases 4–5: what the admin can build now
+
+Backend Phases 4 and 5 (from 2026-12-08, `docs/AUDIT.md` §8 "Phases 4–5") make the shop that runs
+today correct: cash on delivery, manual shipping, staff-operated returns, the catalogue, the CMS and
+the admin. Razorpay goes live in Phase 9 and Shiprocket in Phase 10. Section 3 has every contract
+change with its words; this section is the map, one entry per ADM item and pass-4 ask, kept current
+as each lands.
+
+| Ask                                                           | Backend                                                   | State                     |
+| ------------------------------------------------------------- | --------------------------------------------------------- | ------------------------- |
+| ADM-14 (raise a return; status after its refund)              | A-047, A-048 (C1, C2)                                     | pending                   |
+| ADM-16 (partial restock)                                      | A-165 (C2)                                                | pending                   |
+| ADM-21 (shipment writes and follow-through)                   | A-041 – A-043, A-084, A-085, A-087, A-088, A-090 (B2, B3) | in progress               |
+| ADM-22 (pincode ranges)                                       | A-152 (B6)                                                | in progress               |
+| ADM-27 (CART-scope and FREE_SHIPPING rules)                   | A-167 (F3, lead decision D6)                              | pending                   |
+| ADM-29 (publish gate, duplicate, default variant)             | A-098 – A-100 (F1)                                        | pending                   |
+| ADM-31 (seeds keep your choices)                              | A-121 (F2)                                                | pending                   |
+| ADM-32 (CMS drafts)                                           | A-052, A-074 (G1, lead decision D3)                       | pending                   |
+| ADM-33 (Publish now means now)                                | A-101 (G2)                                                | pending                   |
+| ADM-35 (search rebuild as a job)                              | A-054, A-132 (G3, A7)                                     | in progress (A7)          |
+| ADM-36 (failed uploads)                                       | A-055 (F6)                                                | pending                   |
+| ADM-38 (a customer's records)                                 | BC-45 (D5)                                                | pending                   |
+| ADM-39 (cart list, wishlist stats)                            | A-168 (E3)                                                | pending                   |
+| ADM-40 (cart clean-up dry run)                                | A-051, A-116, A-172 (E3)                                  | pending                   |
+| ADM-41 (the three exports)                                    | A-175 (H3, lead decision D7)                              | pending                   |
+| ADM-44 (per-realm origins)                                    | A-021 (D2)                                                | pending                   |
+| ADM-45 (sign-in lockout; long User-Agent)                     | A-020 (D1), A-023 (A3)                                    | A-023 done; A-020 pending |
+| ADM-48 (IST dates and ranges)                                 | A-035, A-082 (A1)                                         | done (below)              |
+| ADM-49 (a failed export)                                      | A-150 (H3)                                                | pending                   |
+| ADM-50 (invoice numbering)                                    | A-079 (C4)                                                | pending                   |
+| ADM-52 (long work as jobs)                                    | A-132 (A7, lead decision D12)                             | in progress               |
+| ADM-53 (database outage)                                      | A-053 (A2)                                                | done (below)              |
+| UX-03 → BC-49 (allowed actions)                               | lead decision D10 (B1)                                    | in progress               |
+| UX-15 → BC-50 (group members' names)                          | D5                                                        | pending                   |
+| UX-16 → BC-51 (order numbers in the notification log)         | H4                                                        | done (below)              |
+| UX-22 → BC-52 (jobs' queued time)                             | G3                                                        | pending                   |
+| UX-34 → BC-53 (publish answers its state)                     | G2                                                        | pending                   |
+| UX-45 → BC-54 (order history)                                 | B1                                                        | in progress               |
+| UX-46 → BC-55 (ship in one dialog)                            | B4                                                        | in progress               |
+| UX-54 → BC-56 (category counts; order numbers on stock moves) | F5                                                        | pending                   |
+| UX-56 → BC-57 (block audit rows)                              | G1                                                        | pending                   |
+| UX-58 → BC-58 (`details.field`)                               | A2                                                        | done (below)              |
+| UX-62 → BC-59 (GSTIN)                                         | H4                                                        | pending                   |
+| UX-63 → BC-60 (block edits mark the page)                     | G1                                                        | pending                   |
+| UX-66 → BC-61 (customer search)                               | D5                                                        | pending                   |
+| UX-71 → BC-62 (names on price rows; rule filters)             | F5                                                        | pending                   |
+| UX-72 (pincode ranges)                                        | A-152 (B6)                                                | in progress               |
+| UX-75 → BC-63 (role admin counts)                             | H4                                                        | done (below)              |
+| UX-76 → BC-64 (audit rows keep the record's name)             | H1                                                        | pending                   |
+| UX-77 (sessions)                                              | A-178 (D4)                                                | pending                   |
+| UX-42 (a delivered COD order reads "Unpaid")                  | the admin's own (pass 5, Phase 3's COD collected, A-038)  | nothing from the backend  |
+
+**Every launcher sets `NODE_ENV` (A-022).** The API, the worker and every `npm run` script refuse to
+start without `NODE_ENV` and name it. `stack.ps1` sets `NODE_ENV=development` for every API it starts
+(:7181 and :7185), so nothing changes there; any other launcher (a Playwright `webServer`, a CI job)
+must set it too. The one-time code is echoed as `devCode` only with `OTP_DEV_CODE_ENABLED=true`,
+outside production.
+
+**Jobs run inside the local API until AG-4 (lead decision D11).** The lead's `start-local-api.ps1`
+sets `JOBS_IN_PROCESS=true`, so every local API hosts the worker's jobs until `local-stack/stack.ps1`
+gets a `worker` command (AG-4). Production refuses `JOBS_IN_PROCESS`.
+
+**ADM-53: a database outage answers 503 (A-053).** Unreachable, slow or exhausted databases answer
+503 `SERVICE_UNAVAILABLE` with a `Retry-After` header (seconds), never 400: say "The service is
+briefly unavailable. Try again in a moment." and keep the form's input. Show `VALUE_TOO_LONG` ("This
+is too long.") and `DUPLICATE_RESOURCE` ("This value is already used by another record.") on the
+field `details.field` names, at the top when it is null. A schema fault is 500 `DATABASE_ERROR`.
+
+**UX-58: refusals name their field (BC-58).** 409 `SLUG_TAKEN` from pages, stores and help articles
+carries `details.field: "slug"`: show the clash under the URL slug field, "Another page already uses
+this slug. Choose another one." (for a store: "Another store …", for an article: "Another article
+…"). Every field-level refusal Phases 4–5 add carries `details.field`.
+
+**ADM-48: dates are IST (A-035, A-082).** Invoice and credit-note numbers follow the financial year
+of the IST issue date, and every date on a document is the IST day (to show a date the way the
+documents print it, use `formatIstDate` or `istDateString` from `shared`). Send the report's days as
+date-only `YYYY-MM-DD`, `to` being the last day wanted: it includes that whole day in India time (a
+financial year is `from=2026-04-01&to=2027-03-31`); never add a day or send `T23:59:59`. Every admin
+list's day filter works the same way (a range built from instants now leaves out a row exactly at
+`to`). On 422 for a date show "Pick a date that exists." (for a date and time: "Pick a date and time
+that exist."); for the report cap keep "A report may cover at most 366 days." Where these days carry
+a label, call them dates in India time.
+
+**Media uploads (A-024 and its siblings).** PDFs, MP4 and WebM upload and are stored as uploaded
+(`DOCUMENT`/`VIDEO`, `READY`, `variants: []`): show a file or video icon instead of an image preview
+("PDFs and videos now upload. They are stored as they are, without thumbnails or sizes."). On 415
+for a `.heic` or `.heif` file say "iPhone photos (HEIC) can't be uploaded yet. Save it as JPEG (on an
+iPhone: Settings → Camera → Formats → Most Compatible) and upload it again." Offer only the roles a
+file's kind can fill (a PDF: "Dimension sheet"; a video: "Video", "360° view"); on 422
+`MEDIA_KIND_NOT_ALLOWED` show "This file can't be used here. A PDF can only be a dimension sheet, and
+a video only a video." under the role, and pick images only from IMAGE media in the category,
+collection, banner, page and SEO image pickers.
+
+**UX-16: the notification log names its orders (BC-51).** Each row carries `orderNumber` (and
+`shipmentId`): link it as "Open order CW/2026-27/000123"; a row with an `orderId` but no
+`orderNumber` named an order that does not exist ("Order not found"). The interim lookup of order
+numbers by id can go.
+
+**UX-75: roles say who holds them (BC-63).** Every role carries `adminCount`, the number a delete
+refusal counts (a deleted admin holds nothing): show "Held by N admins" and offer Delete only at 0.
+The 409 for a held role says `details.holders`: "N admins still have this role. Give them another
+role first, then delete it."
+
+## 6. Production configuration the admin needs
 
 The API and the admin run on one machine behind nginx (`infra/README.md`); the admin is a static
 build on its own origin. Every secret comes from the deployment's secret store and is never
@@ -190,7 +293,7 @@ committed.
 | `STOREFRONT_REVALIDATE_URL` / `STOREFRONT_REVALIDATE_SECRET` | API         | as in `docs/handoff/STOREFRONT.md`                 | an admin write shows on the storefront at once (BC-13)                                                                  |
 | Redis `maxmemory 768mb`, `maxmemory-policy noeviction`       | API's Redis | always (A-176)                                     | an evicted cache epoch would serve stale pages; `npm run preflight` refuses any other policy when `NODE_ENV=production` |
 
-## 6. The fix for `e2e-real/backend-alignment.spec.ts:69`
+## 7. The fix for `e2e-real/backend-alignment.spec.ts:69`
 
 The test "specifications: only resolved attributes, and a refused save is explained in place" was
 written against `e37609f`. Backend `524633b` keeps the specifications a product already holds
@@ -217,12 +320,12 @@ The admin's local `befafb0` (ADM-02) makes exactly this change, along with the b
 value is kept on save but blocks publishing; a new one is refused). It has not run against a real
 stack yet: `npm run e2e:real` proves it.
 
-## 7. Open asks
+## 8. Open asks
 
 The register is [`docs/BC_REGISTER.md`](../BC_REGISTER.md). Phase 3 closed BC-40, BC-41 and BC-42
 (`2eda63d`: the attention queue's shared type, its order ids and the money-check units; section 4).
-BC-45 (a customer's addresses, group membership, wishlists and status history, ADM-38's asks) is
-Phase 8.
+BC-45 (a customer's addresses, group membership, wishlists and status history, ADM-38's asks) moved
+to Phases 4–5 (D5; lead decision D1).
 
 - **AG-1** (customers in the admin): the API is done (`fc5f5e2`): `GET /admin/customers`,
   `GET /admin/customers/{id}` and `POST /admin/customers/{id}/status`, which ends the customer's
@@ -248,20 +351,20 @@ Your risk register (`docs/CURRENT_STATE.md` §5) in the backend's `docs/AUDIT.md
 | F9 (no customer directory)    | AG-1       | the API is done (`fc5f5e2`); the screen is the admin's final prompt                                                                  |
 | F14-db (old category links)   | BC-22      | done (`fc67b3e`): `npm run catalog:backfill-category-attributes --workspace backend` lists the missing links, `-- --apply` adds them |
 | S3 (OpenAPI debt)             | A-155      | the debt is pinned at 139 (`585c22d`), all of it admin routes; the burn-down is Phase 8                                              |
-| S2 (permissions, no endpoint) | A-175      | Phase 8; `order.customer.block` now guards the AG-1 status route                                                                     |
-| C4 (unversioned writes)       | A-170      | Phase 8                                                                                                                              |
-| C5 (writes not audited)       | A-128      | Phase 7                                                                                                                              |
-| C7 (pincode ranges)           | A-152      | Phase 8                                                                                                                              |
-| C8 (shipping tax class)       | A-171      | Phase 8                                                                                                                              |
-| C9 (clean-up dry run)         | A-172      | Phase 8; the detach itself is A-051 (Phase 5)                                                                                        |
+| S2 (permissions, no endpoint) | A-175      | Phases 4–5 (H3, lead decision D7: the three exports are built); `order.customer.block` already guards the AG-1 status route          |
+| C4 (unversioned writes)       | A-170      | Phases 4–5 (F4)                                                                                                                      |
+| C5 (writes not audited)       | A-128      | Phases 4–5 (H1)                                                                                                                      |
+| C7 (pincode ranges)           | A-152      | Phases 4–5 (B6)                                                                                                                      |
+| C8 (shipping tax class)       | A-171      | Phases 4–5 (F3)                                                                                                                      |
+| C9 (clean-up dry run)         | A-172      | Phases 4–5 (E3, with the detach itself, A-051)                                                                                       |
 | C10 (reads that write)        | A-066      | Phase 7                                                                                                                              |
 | E1 (enquiry quote, history)   | A-173      | waits for a product decision                                                                                                         |
 | admin-created orders          | A-174      | waits for a product decision                                                                                                         |
 
-## 8. The local stack
+## 9. The local stack
 
 `local-stack/compose.yaml` starts Redis with `--maxmemory-policy allkeys-lru`. Production runs
-`noeviction` (A-176; section 5): switch the local stack to `noeviction` so local runs behave like
+`noeviction` (A-176; section 6): switch the local stack to `noeviction` so local runs behave like
 production. The backend's `npm run preflight` reports any other policy and refuses it only when
 `NODE_ENV=production`.
 
@@ -269,7 +372,7 @@ The scheduled jobs need a runner (AG-4): `npm run dev:worker --workspace backend
 `JOBS_IN_PROCESS=true` for the API. `npm run job --workspace backend -- <name> --force` runs one
 job once (the names are in the backend's `infra/README.md`).
 
-## 9. Backend branches that are not `main`
+## 10. Backend branches that are not `main`
 
 `work/phase1-2` and `phase2` (earlier sessions, never pushed) are left for the lead to delete:
 `075a02c` (A-030) was carried into Phase 3 - the order screen's status change can no longer end an

@@ -24,7 +24,7 @@ new pin holds and run `npm run docs:handoff` in `backend/`: section 3 then start
 2. Check the backend: `git -C ..\clearwood-backend-repo fetch`, then
    `git -C ..\clearwood-backend-repo status -sb` answers `## main...origin/main` with nothing
    listed, and `git -C ..\clearwood-backend-repo log -1 --format=%H` is the commit to pin. Pin only
-   a commit on the backend's `origin/main` (section 6).
+   a commit on the backend's `origin/main` (section 8).
 3. `npm run contracts:sync -- --backend ../clearwood-backend-repo`: copies `shared/src` into
    `src/contracts/shared`, regenerates `contracts/route-inventory.json` (public routes only) and
    records the commit in `contracts/manifest.json`. Read the diff it prints.
@@ -183,10 +183,58 @@ cancel also starts a refund of everything still refundable - the goods, the deli
 A cancel that answers 409 `ORDER_CHANGED` (a payment or a refund landed meanwhile): "This order
 just changed. Reload it and try again."
 
-**What stays frozen.** Shopper returns (`/me/orders/*/returns*`) wait for A-047 (Phase 5); a
-cash-on-delivery order gets no confirmation email yet (A-183).
+**What stays frozen.** Shopper return requests stay off: staff raise returns (lead decision D2,
+section 5); a cash-on-delivery order gets no confirmation email yet (A-183, section 5).
 
-## 5. Production configuration the storefront needs
+## 5. Manual shipping, returns and the cart (13C)
+
+**13B (the COD contract) can start now:** Phase 3 is on `main` (`4ef517f`, pushed 2026-12-08), and
+section 4 is its contract.
+
+Backend Phases 4 and 5 (from 2026-12-08, `docs/AUDIT.md` §8 "Phases 4–5") make the shop that runs
+today correct: cash on delivery, manual shipping (staff enter the courier and the AWB), returns run
+by staff, the catalogue and the CMS. Section 3 has every contract change with its words; this is the
+map for 13C, kept current as each item lands.
+
+| 13C needs                                                                      | Backend                      | State        |
+| ------------------------------------------------------------------------------ | ---------------------------- | ------------ |
+| Shipment states under manual shipping, with words; when "Expected" may be said | B1 – B4                      | in progress  |
+| `PublicShipmentTrackingDto` for the public tracking page (your D80)            | BC-47 (B7)                   | in progress  |
+| The order's read-only `returns` summary (lead decision D2)                     | C3                           | pending      |
+| A COD order's confirmation email                                               | A-183 (C4)                   | pending      |
+| UNAVAILABLE cart lines; CATALOG_ONLY adds                                      | A-049, A-050 (E1)            | pending      |
+| Carts kept while idle                                                          | A-051 (E3)                   | pending      |
+| The customization limit; the `If-Match` 409; the cart limits                   | A-025, A-092, A-097 (E2)     | pending      |
+| Recently viewed through the API                                                | A-169 (E4)                   | pending      |
+| Free delivery said by the breakdown (your D76's "BC-41")                       | BC-44 (B6)                   | in progress  |
+| The CMS, content and settings DTOs from `shared` (your D13's "BC-11")          | BC-39 (G4)                   | pending      |
+| Renditions for full-bleed slots and phones (your D76)                          | BC-46 (F6, lead decision D9) | pending      |
+| Settings freshness                                                             | A-146 (F3)                   | pending      |
+| CMS drafts: the public site shows only published revisions                     | A-052 (G1, lead decision D3) | pending      |
+| 503 with `Retry-After`                                                         | A-053                        | done (below) |
+| IST dates on documents                                                         | A-035                        | done (below) |
+| Hindi search                                                                   | A-189                        | done (below) |
+
+**503 with `Retry-After` (A-053).** A database that is unreachable, slow or out of connections
+answers 503 `SERVICE_UNAVAILABLE` with a `Retry-After` header in seconds, never 400 `DATABASE_ERROR`.
+Treat it as a short outage, as your D88 already does: wait `Retry-After` seconds before one automatic
+retry, then say "We couldn't reach our store just now. Please try again in a moment." with a Try
+again button.
+
+**IST dates on documents (A-035).** An invoice PDF carries the date it was issued in India, and its
+number follows the financial year of that day; nothing to show differently. Re-pin `shared` for the
+new `shared/src/time.ts` (`formatIstDate`, `istDateString`) if you print a date the way the documents
+do.
+
+**Hindi search (A-189).** A search in Hindi is matched word for word (it was matched letter by letter):
+nothing to change.
+
+**What stays frozen.** Shopper return requests: returns are raised by staff after the customer
+contacts the store (lead decision D2; `FEATURE_CUSTOMER_RETURNS` stays false and the shopper's return
+routes stay 404), so a return starts with "contact us", never a form. Online payment waits for Phase 9
+(Razorpay go-live) and courier tracking for Phase 10 (Shiprocket).
+
+## 6. Production configuration the storefront needs
 
 The API and the storefront run on one machine behind nginx (`infra/README.md`). Every secret comes
 from the deployment's secret store and is never committed.
@@ -206,17 +254,18 @@ from the deployment's secret store and is never committed.
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS`                      | API                            | `300` / `60000`                                                                                          | the global budget per client IP, server renders exempt (BC-5)                                               |
 | `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_MS`            | API                            | `10` / `60000`                                                                                           | every named limit: sign-in and code checks per account from any client, shopping actions per shopper        |
 
-## 6. Open asks
+## 7. Open asks
 
 The register is [`docs/BC_REGISTER.md`](../BC_REGISTER.md). Phase 2 closed BC-26 to BC-38; Phase 3
 closed BC-43 (your D75's "BC-40": `hasPassword` on `CustomerDto`, `66d7056`). Section 3 has each
 change and its words; the closing commits are in the register. Open today: BC-14, BC-16, BC-17 and
 BC-18 wait for product decisions; BC-15 is Phase 7; BC-39 (D13's "BC-11": export the CMS and
-content DTOs) and BC-44 (D76's "BC-41": free delivery said by the breakdown) are Phase 8. AG-3 (the
+content DTOs) and BC-44 (D76's "BC-41": free delivery said by the breakdown) moved to Phases 4–5
+(lead decision D1; section 5), with BC-46 (renditions) and BC-47 (the tracking DTO). AG-3 (the
 admin's `stack.ps1` starts the API with the development outbox and the SSR token your real-stack
 proofs need) is the admin's next pass.
 
-## 7. Backend branches that are not `main`
+## 8. Backend branches that are not `main`
 
 `work/phase1-2` and `phase2` (earlier sessions, never pushed) are left for the lead to delete:
 `075a02c` (A-030) was carried into Phase 3 and `db3b51f` is superseded by `3fab82c`. Never pin
