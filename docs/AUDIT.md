@@ -1404,6 +1404,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** A copy can take a slug that still redirects to the renamed original; a failure half-way leaves a half-copied draft, and the released idempotency key lets the retry create a second copy.
 - **Fix.** `assertSlugFree` in `duplicate`; one transaction for the copy (media usage after commit).
 - **Test.** Rename A `oak-table` → `oak-table-v2`; duplicating B with slug `oak-table` answers 409.
+- **Phases 4–5 (found by A6, the outbox).** Product `create` and `setCategories` have the same flaw as `duplicate`: `product.admin.service.ts` commits each step separately and enqueues the outbox row only in the last one (`finishWrite`), so a crash between steps leaves a committed DRAFT whose search document and caches no outbox row will ever update until its next save. Same fix (one transaction per operation, its outbox row inside it); test: a failure injected between the steps leaves nothing committed.
 
 ### A-100
 
@@ -2151,6 +2152,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 - **Impact.** After a change to what the seed's services write, tests can run against a database the old code seeded and pass or fail for the wrong reason.
 - **Fix.** Add the source files the seed imports (their import graph from `prisma/seed`) to the fingerprint, or the whole of `src/` behind a flag for fail-first runs.
 - **Test.** A change to a service the seed calls yields a new fingerprint; a change to an unrelated route does not.
+- **Phases 4–5 (found by A6).** Seed 44 reads `backend/src/jobs/codes.ts` (the `MaintenanceTask` rows, now with `outbox-drain` and `admin-jobs`), and since the outbox the seed's catalogue writes leave PENDING `OutboxEvent` rows through `src/` services: both are seed inputs the fingerprint misses.
 
 ### A-185
 
