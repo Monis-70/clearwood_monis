@@ -5,6 +5,7 @@ import type {
   CodGuestVerificationMode,
   CodPayoutMethod,
   FulfillmentStatus,
+  OrderAction,
   OrderChannel,
   OrderStatus,
   PaymentAttentionKind,
@@ -759,4 +760,15 @@ export interface AdminOrderDetailDto extends AdminOrderRowDto {
   refunds: RefundDto[];
   timeline: OrderTimelineEntryDto[];
   integrity: LedgerCheckDto;
+  /**
+   * D10 (UX-03, BC-49): what the admin can do to this order now, from the same tables and rules
+   * the routes enforce. A hint: a change in between still answers with the route's refusal.
+   */
+  allowedActions?: OrderAllowedAction[];
+}
+
+/** D10: one action the admin can take now; CHANGE_STATUS names the statuses it may set. */
+export interface OrderAllowedAction {
+  action: OrderAction;
+  toStatuses?: OrderStatus[];
 }

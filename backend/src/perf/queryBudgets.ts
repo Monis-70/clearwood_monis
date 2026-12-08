@@ -151,15 +151,18 @@ export const QUERY_BUDGETS = {
   },
   ADMIN_ORDER_DETAIL: {
     path: 'GET /admin/orders/:id',
-    measured: 46,
-    ceiling: 48,
+    measured: 52,
+    ceiling: 54,
     scaleInvariant: false,
     note:
       'One order with its items, addresses, payments, transfers, reversals, refunds, shipments ' +
       'and audit trail, and the ledger check it embeds, whose checks each read what they test. ' +
       'Phase 3: 42 -> 46 - that check gained the money checks of A-036, A-038, A-040 and A-078 ' +
       '(refunds, shipments, returns, documents); the reversal totals of every Route leg are one ' +
-      'grouped read, not two per leg.',
+      'grouped read, not two per leg. Phases 4-5: 46 -> 52 - D10 `allowedActions` asks each ' +
+      "route's own rule with a constant few reads, whatever the order holds: the captured payment " +
+      'and the refunds still in flight (REFUND), the parcelled and withdrawn units (SHIP), the tax ' +
+      'invoice (ISSUE_INVOICE).',
   },
   // Prompt 3 baseline. Counts are cold (page caches dropped) against the seeded catalog.
   CATEGORY_TREE: {

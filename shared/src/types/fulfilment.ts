@@ -10,10 +10,12 @@ import type {
   PackagingType,
   ProviderFailureKind,
   ProviderOperationStatus,
+  ReturnAction,
   ReturnItemCondition,
   ReturnReason,
   ReturnResolution,
   ReturnStatus,
+  ShipmentAction,
   ShipmentDirection,
   ShipmentEventSource,
   ShipmentStatus,
@@ -224,6 +226,14 @@ export interface ShipmentDto {
   events: ShipmentEventDto[];
   version: number;
   createdAt: string;
+  /** D10 (UX-03, BC-49): what the admin can do to this parcel now, from the shipment table. */
+  allowedActions?: ShipmentAllowedAction[];
+}
+
+/** D10: one action the admin can take on a parcel now; CHANGE_STATUS names its statuses. */
+export interface ShipmentAllowedAction {
+  action: ShipmentAction;
+  toStatuses?: ShipmentStatus[];
 }
 
 /**
@@ -317,6 +327,13 @@ export interface ReturnRequestDto {
   completedAt: string | null;
   createdAt: string;
   version: number;
+  /** D10 (UX-03, BC-49): what the admin can do to this return now, from the return table. */
+  allowedActions?: ReturnAllowedAction[];
+}
+
+/** D10: one action the admin can take on a return now. */
+export interface ReturnAllowedAction {
+  action: ReturnAction;
 }
 
 /* --------------------------------------------------------------- documents */

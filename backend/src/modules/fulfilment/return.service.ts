@@ -18,6 +18,14 @@ import { orderStateMachine } from '../orders/orderStateMachine';
 import { refundService } from '../payments/refund/refund.service';
 
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
+import {
+  assertTransition,
+  COMPLETION_LEASE_MS,
+  RETURN_TRANSITIONS,
+  returnAllowedActions,
+} from './returnStateMachine';
+
+export { RETURN_TRANSITIONS };
 
 /**
  * Returns: goods coming back, and the money that follows them.
@@ -43,37 +51,6 @@ interface Actor {
 
 /** Statuses from which goods can legitimately be sent back. */
 const RETURNABLE_ORDER_STATUSES = ['DELIVERED', 'RETURN_REQUESTED', 'PARTIALLY_REFUNDED'];
-
-/** A COMPLETING return untouched this long belonged to a request that died (A-017). */
-const COMPLETION_LEASE_MS = 120_000;
-
-export const RETURN_TRANSITIONS: Record<ReturnStatus, ReturnStatus[]> = {
-  REQUESTED: ['APPROVED', 'REJECTED', 'CANCELLED'],
-  APPROVED: ['PICKUP_SCHEDULED', 'IN_TRANSIT', 'RECEIVED', 'CANCELLED'],
-  PICKUP_SCHEDULED: ['IN_TRANSIT', 'RECEIVED', 'CANCELLED'],
-  IN_TRANSIT: ['RECEIVED', 'CANCELLED'],
-  RECEIVED: ['INSPECTED'],
-  INSPECTED: ['COMPLETING', 'REJECTED'],
-  // Claimed by one `complete` call; the restock and the refund happen in between (A-017).
-  COMPLETING: ['COMPLETED'],
-  // Terminal.
-  COMPLETED: [],
-  REJECTED: [],
-  CANCELLED: [],
-};
-
-function assertTransition(returnNumber: string, from: ReturnStatus, to: ReturnStatus): void {
-  if (from === to) return;
-
-  if (!RETURN_TRANSITIONS[from]?.includes(to)) {
-    throw new AppError(
-      409,
-      'RETURN_TRANSITION_INVALID',
-      `Return ${returnNumber} cannot go from ${from} to ${to}`,
-      { from, to, allowed: RETURN_TRANSITIONS[from] ?? [] },
-    );
-  }
-}
 
 export const returnService = {
   /* ------------------------------------------------------------ mapping */
@@ -118,6 +95,11 @@ export const returnService = {
         awbNumber: shipment.awbNumber,
       })),
     };
+  },
+
+  /** The admin's view: the return and what staff can do to it now (D10). */
+  toAdminDto(request: ReturnWithDetail) {
+    return { ...returnService.toDto(request), allowedActions: returnAllowedActions(request) };
   },
 
   /* ------------------------------------------------------------ reading */

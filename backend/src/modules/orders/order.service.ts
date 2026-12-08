@@ -24,6 +24,7 @@ import type {
   AdminOrderDetailDto,
   AdminOrderRowDto,
   OrderAddressDto,
+  OrderAllowedAction,
   OrderDto,
   OrderItemDto,
   OrderSummaryDto,
@@ -55,7 +56,10 @@ import {
 import { AppError } from '../../utils/AppError';
 import { type StatusActor } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
+import { invoiceable } from '../documents/invoiceRules';
+import { shipmentService } from '../fulfilment/shipment.service';
 import { notificationService } from '../notifications/notification.service';
+import { codCollectionRefusal } from '../payments/codCollection.service';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
 import { refundService } from '../payments/refund/refund.service';
 import { jsonColumn } from '../../utils/jsonColumn';
@@ -69,7 +73,12 @@ import {
 } from './cancelRule';
 import { checkoutService } from './checkout.service';
 import { ledgerIntegrityService } from './ledgerIntegrity.service';
-import { ACTION_ONLY_STATUSES, adminSettableFrom, orderStateMachine } from './orderStateMachine';
+import {
+  ACTION_ONLY_STATUSES,
+  adminSettableFrom,
+  orderStateMachine,
+  settableNow,
+} from './orderStateMachine';
 
 /** A-030 — the sentence a refused status change shows; `details.use` names the route. */
 const STATUS_ACTION_MESSAGES = {
@@ -640,6 +649,7 @@ export const orderService = {
     return {
       ...row,
       order: this.toDto(order, undefined, refunds),
+      allowedActions: await this.allowedActions(order, payments),
       payments: payments.map((payment): PaymentDto => ({
         id: payment.id,
         provider: payment.provider as PaymentProvider,
@@ -737,5 +747,39 @@ export const orderService = {
   async timeline(orderId: string): Promise<OrderTimelineEntryDto[]> {
     const rows = await orderRepository.history(orderId);
     return rows.map(toTimelineDto);
+  },
+
+  /**
+   * D10 (UX-03, BC-49) - what staff can do to this order now. Each action asks the rule its own
+   * route enforces, never a copy of it: the status table and its guards, the one cancel rule, the
+   * refund's own refusal, what is left to ship, the cash-on-delivery rule and the invoice's.
+   */
+  async allowedActions(
+    order: OrderWithDetail,
+    payments: {
+      provider: string;
+      status: string;
+      attemptNumber: number;
+      capturedAt: Date | null;
+    }[],
+  ): Promise<OrderAllowedAction[]> {
+    const actions: OrderAllowedAction[] = [];
+
+    const toStatuses = settableNow(order);
+    if (toStatuses.length > 0) actions.push({ action: 'CHANGE_STATUS', toStatuses });
+    if (cancelDecision(order).cancellable) actions.push({ action: 'CANCEL' });
+    if (await refundService.refundable(order)) actions.push({ action: 'REFUND' });
+    if (await shipmentService.canShip(order)) actions.push({ action: 'SHIP' });
+
+    // The COD payment `codPaymentFor` reads: the first cash-on-delivery attempt.
+    const cod =
+      [...payments]
+        .sort((left, right) => left.attemptNumber - right.attemptNumber)
+        .find((payment) => payment.provider === 'COD') ?? null;
+    if (cod && !codCollectionRefusal(order, cod)) actions.push({ action: 'RECORD_COD_COLLECTED' });
+
+    if (await invoiceable(order)) actions.push({ action: 'ISSUE_INVOICE' });
+
+    return actions;
   },
 };

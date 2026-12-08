@@ -1,4 +1,5 @@
 import type { FulfillmentStatus, ShipmentStatus } from '@shared/enums';
+import type { ShipmentAllowedAction } from '@shared/types/fulfilment';
 
 import { AppError } from '../../utils/AppError';
 
@@ -113,6 +114,55 @@ export function assertTransition(
       { from, to },
     );
   }
+}
+
+/** Statuses in which a courier physically has the parcel: cancelling it is a request, not ours. */
+export const COLLECTED_STATUSES: ShipmentStatus[] = [
+  'PICKED_UP',
+  'IN_TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'UNDELIVERED',
+];
+
+/** What `shipmentService.cancel` moves a parcel to: stopped while ours, a request once collected. */
+export function cancelTargetFor(status: ShipmentStatus): ShipmentStatus {
+  return COLLECTED_STATUSES.includes(status) ? 'CANCELLATION_REQUESTED' : 'CANCELLED';
+}
+
+/** `cancel` refuses these outright (delivered, or back with us); a CANCELLED one is a no-op. */
+export const NOT_CANCELLABLE_STATUSES: ShipmentStatus[] = ['DELIVERED', 'RTO_DELIVERED'];
+
+/** `assignAwb` books a tracking number from these (a DRAFT is packed first). */
+const AWB_ASSIGNABLE_STATUSES: ShipmentStatus[] = ['DRAFT', 'READY', 'AWB_ASSIGNED'];
+
+/**
+ * D10 - what the admin can do to this parcel now, read from this table and the rules the service
+ * enforces: every status the status route may move it to, a tracking number while it has none,
+ * and a cancel `cancel` would take.
+ */
+export function shipmentAllowedActions(shipment: {
+  status: string;
+  awbNumber: string | null;
+}): ShipmentAllowedAction[] {
+  const status = shipment.status as ShipmentStatus;
+  const actions: ShipmentAllowedAction[] = [];
+
+  const toStatuses = SHIPMENT_TRANSITIONS[status] ?? [];
+  if (toStatuses.length > 0) actions.push({ action: 'CHANGE_STATUS', toStatuses: [...toStatuses] });
+
+  if (!shipment.awbNumber && AWB_ASSIGNABLE_STATUSES.includes(status)) {
+    actions.push({ action: 'ASSIGN_AWB' });
+  }
+
+  if (
+    status !== 'CANCELLED' &&
+    !NOT_CANCELLABLE_STATUSES.includes(status) &&
+    canTransition(status, cancelTargetFor(status))
+  ) {
+    actions.push({ action: 'CANCEL' });
+  }
+
+  return actions;
 }
 
 /**

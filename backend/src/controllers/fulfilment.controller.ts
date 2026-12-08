@@ -244,12 +244,12 @@ export const adminNdrController = {
 export const adminReturnController = {
   async list(req: Request, res: Response): Promise<void> {
     const page = await returnService.listForAdmin(req.query as unknown as AdminReturnListQuery);
-    paginated(res, page.items.map(returnService.toDto), page);
+    paginated(res, page.items.map(returnService.toAdminDto), page);
   },
 
   async detail(req: Request, res: Response): Promise<void> {
     const { returnNumber } = req.params as { returnNumber: string };
-    ok(res, returnService.toDto(await returnService.getByNumber(returnNumber)));
+    ok(res, returnService.toAdminDto(await returnService.getByNumber(returnNumber)));
   },
 
   async approve(req: Request, res: Response): Promise<void> {
@@ -267,7 +267,7 @@ export const adminReturnController = {
       meta: { returnNumber, approvedAmountPaise: request.approvedAmountPaise },
     });
 
-    ok(res, returnService.toDto(request));
+    ok(res, returnService.toAdminDto(request));
   },
 
   async reject(req: Request, res: Response): Promise<void> {
@@ -275,7 +275,7 @@ export const adminReturnController = {
 
     ok(
       res,
-      returnService.toDto(
+      returnService.toAdminDto(
         await returnService.reject(returnNumber, req.body as ReturnRejectInput, adminActor(req)),
       ),
     );
@@ -283,7 +283,10 @@ export const adminReturnController = {
 
   async receive(req: Request, res: Response): Promise<void> {
     const { returnNumber } = req.params as { returnNumber: string };
-    ok(res, returnService.toDto(await returnService.markReceived(returnNumber, adminActor(req))));
+    ok(
+      res,
+      returnService.toAdminDto(await returnService.markReceived(returnNumber, adminActor(req))),
+    );
   },
 
   async inspect(req: Request, res: Response): Promise<void> {
@@ -301,7 +304,7 @@ export const adminReturnController = {
       meta: { returnNumber, status: request.status },
     });
 
-    ok(res, returnService.toDto(request));
+    ok(res, returnService.toAdminDto(request));
   },
 
   async complete(req: Request, res: Response): Promise<void> {
@@ -316,7 +319,7 @@ export const adminReturnController = {
       meta: { returnNumber, refundId: request.refundId },
     });
 
-    ok(res, returnService.toDto(request));
+    ok(res, returnService.toAdminDto(request));
   },
 };
 

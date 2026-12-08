@@ -160,6 +160,15 @@ const GUARDS: Partial<
       : 'an order is partly refunded only once some of its money went back',
 };
 
+/**
+ * D10 - where `POST /admin/orders/{id}/status` would move this order now: the edges staff may set
+ * from its status (A-030) whose guard holds as well, so a status the route refuses is never
+ * offered.
+ */
+export function settableNow(order: OrderWithDetail): OrderStatus[] {
+  return adminSettableFrom(order.status as OrderStatus).filter((to) => !GUARDS[to]?.(order, {}));
+}
+
 /** The table's and the guards' answer for one move: INVALID_ORDER_TRANSITION when it is no. */
 function assertMove(order: OrderWithDetail, to: OrderStatus, context: TransitionContext): void {
   const from = order.status as OrderStatus;

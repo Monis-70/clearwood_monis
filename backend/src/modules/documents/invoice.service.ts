@@ -15,6 +15,7 @@ import { notificationService } from '../notifications/notification.service';
 
 import { amountInWords } from './amountInWords';
 import { documentStorageKey, readDocumentBytes } from './documentStorage';
+import { INVOICEABLE_ORDER_STATUSES } from './invoiceRules';
 import {
   checksumOf,
   renderInvoicePdf,
@@ -232,20 +233,7 @@ export const invoiceService = {
     if (existing) return existing;
 
     // An invoice is a demand for money that has been agreed; a draft has agreed nothing.
-    if (
-      ![
-        'CONFIRMED',
-        'PROCESSING',
-        'READY_TO_SHIP',
-        'SHIPPED',
-        'OUT_FOR_DELIVERY',
-        'DELIVERED',
-        'RETURN_REQUESTED',
-        'RETURNED',
-        'PARTIALLY_REFUNDED',
-        'REFUNDED',
-      ].includes(order.status)
-    ) {
+    if (!INVOICEABLE_ORDER_STATUSES.includes(order.status)) {
       throw new AppError(
         422,
         'INVOICE_NOT_ISSUABLE',

@@ -38,6 +38,45 @@ function collectedAlready(orderNumber: string, capturedAt: Date | null): AppErro
   );
 }
 
+/**
+ * Why the cash of this order cannot be recorded as collected now, or null when it can: the one
+ * rule `collect` enforces and D10's `RECORD_COD_COLLECTED` reports. `payment` is the order's COD
+ * payment (`paymentRepository.codPaymentFor`), null when it has none.
+ */
+export function codCollectionRefusal(
+  order: { orderNumber: string; status: string; duePaise: number },
+  payment: { status: string; capturedAt: Date | null } | null,
+): AppError | null {
+  if (!payment) {
+    return new AppError(
+      409,
+      'NOT_A_COD_ORDER',
+      `Order ${order.orderNumber} was not placed for cash on delivery: there is no cash to record.`,
+      { orderNumber: order.orderNumber },
+    );
+  }
+  if (payment.status === 'CAPTURED') return collectedAlready(order.orderNumber, payment.capturedAt);
+
+  if (!(COD_COLLECTABLE_STATUSES as readonly string[]).includes(order.status)) {
+    return new AppError(
+      409,
+      'COD_NOT_COLLECTABLE',
+      `Cash is collected on delivery, and order ${order.orderNumber} is ${order.status}: record ` +
+        'the cash once the order is out for delivery or delivered.',
+      { status: order.status, collectable: COD_COLLECTABLE_STATUSES },
+    );
+  }
+  if (order.duePaise <= 0) {
+    return new AppError(
+      409,
+      'COD_NOTHING_DUE',
+      `Nothing is due on order ${order.orderNumber}: there is no cash to record.`,
+      { orderNumber: order.orderNumber },
+    );
+  }
+  return null;
+}
+
 export const codCollectionService = {
   async collect(
     orderId: string,
@@ -48,34 +87,9 @@ export const codCollectionService = {
     if (!order) throw AppError.notFound('Order not found', { orderId });
 
     const payment = await paymentRepository.codPaymentFor(order.id);
-    if (!payment) {
-      throw new AppError(
-        409,
-        'NOT_A_COD_ORDER',
-        `Order ${order.orderNumber} was not placed for cash on delivery: there is no cash to record.`,
-        { orderNumber: order.orderNumber },
-      );
-    }
-    if (payment.status === 'CAPTURED')
-      throw collectedAlready(order.orderNumber, payment.capturedAt);
-
-    if (!(COD_COLLECTABLE_STATUSES as readonly string[]).includes(order.status)) {
-      throw new AppError(
-        409,
-        'COD_NOT_COLLECTABLE',
-        `Cash is collected on delivery, and order ${order.orderNumber} is ${order.status}: record ` +
-          'the cash once the order is out for delivery or delivered.',
-        { status: order.status, collectable: COD_COLLECTABLE_STATUSES },
-      );
-    }
-    if (order.duePaise <= 0) {
-      throw new AppError(
-        409,
-        'COD_NOTHING_DUE',
-        `Nothing is due on order ${order.orderNumber}: there is no cash to record.`,
-        { orderNumber: order.orderNumber },
-      );
-    }
+    const refusal = codCollectionRefusal(order, payment);
+    // The rule refuses an order without a COD payment, so `payment` is set past this line.
+    if (refusal || !payment) throw refusal ?? AppError.internal();
     if (input.amountPaise !== undefined && input.amountPaise !== order.duePaise) {
       throw new AppError(
         422,

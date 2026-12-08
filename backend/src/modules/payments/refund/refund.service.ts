@@ -412,6 +412,22 @@ export const refundService = {
   },
 
   /**
+   * D10 - whether a refund can be requested on this order now: nothing blocks it
+   * (`blockedReason`), and money is left that no refund still in flight already claims (A-017's
+   * open claims, as `request` counts them). Which lines, and how much, the calculator decides per
+   * request.
+   */
+  async refundable(order: OrderWithDetail): Promise<boolean> {
+    if ((await this.blockedReason(order)) !== null) return false;
+
+    const context = withOpenClaims(
+      toRefundContext(order),
+      await refundRepository.openClaims(order.id),
+    );
+    return context.paidPaise - context.refundedPaise - (context.refundReservedPaise ?? 0) > 0;
+  },
+
+  /**
    * Records a refund and freezes its amount. Money does NOT move here.
    *
    * Splitting request from execution is what makes approval meaningful: the figures an approver

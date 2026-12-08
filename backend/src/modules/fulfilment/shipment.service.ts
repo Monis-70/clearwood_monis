@@ -30,11 +30,14 @@ import { fulfilmentNumberService } from './fulfilmentNumber.service';
 import { providerGateway } from './providerGateway.service';
 import {
   assertTransition,
+  cancelTargetFor,
   COD_MOVABLE_STATUSES,
   COD_VOID_STATUSES,
   deriveFulfilledQuantities,
   deriveFulfillmentStatus,
   deriveOrderStatus,
+  NOT_CANCELLABLE_STATUSES,
+  shipmentAllowedActions,
 } from './shipmentStateMachine';
 
 /** Derived order statuses the customer is emailed about. Anything absent is an internal move. */
@@ -78,7 +81,7 @@ interface Actor {
  * shipping failed or was rejected. The quantities decide what may go: nothing left is
  * SHIPMENT_EMPTY.
  */
-const SHIPPABLE_ORDER_STATUSES = [
+const SHIPPABLE_ORDER_STATUSES: readonly string[] = [
   'CONFIRMED',
   'PROCESSING',
   'READY_TO_SHIP',
@@ -209,6 +212,8 @@ export const shipmentService = {
         (ndr) => ndr.status === 'OPEN' || ndr.status === 'ACTION_REQUESTED',
       ).length,
       createdAt: shipment.createdAt.toISOString(),
+      // D10 - what staff can do to this parcel now, from the shipment table.
+      allowedActions: shipmentAllowedActions(shipment),
     };
   },
 
@@ -318,6 +323,15 @@ export const shipmentService = {
         lineDiscountPaise: item.lineDiscountPaise,
       };
     });
+  },
+
+  /**
+   * D10 - whether `create` would draft a parcel for this order now: it is in a status that ships
+   * and some unit is still owed (`remainingQuantities`).
+   */
+  async canShip(order: Pick<OrderWithDetail, 'id' | 'status' | 'items'>): Promise<boolean> {
+    if (!SHIPPABLE_ORDER_STATUSES.includes(order.status)) return false;
+    return (await this.remainingQuantities(order)).some((entry) => entry.remaining > 0);
   },
 
   /* ----------------------------------------------------------- creation */
@@ -606,8 +620,15 @@ export const shipmentService = {
     const shipment = await this.getByNumber(shipmentNumber);
 
     if (shipment.awbNumber) {
-      // Already done. Returning the shipment is the correct idempotent answer.
-      return shipment;
+      // Already done: the same answer again is the correct idempotent reply. Another number is not
+      // a retry, and silently keeping the old one would leave staff believing they corrected it.
+      if (!input.manualAwb || input.manualAwb === shipment.awbNumber) return shipment;
+      throw new AppError(
+        409,
+        'AWB_ALREADY_ASSIGNED',
+        `Shipment ${shipmentNumber} already has tracking number ${shipment.awbNumber}`,
+        { field: 'manualAwb', shipmentNumber, awbNumber: shipment.awbNumber },
+      );
     }
 
     /**
@@ -825,7 +846,7 @@ export const shipmentService = {
 
     if (status === 'CANCELLED') return shipment;
 
-    if (status === 'DELIVERED' || status === 'RTO_DELIVERED') {
+    if (NOT_CANCELLABLE_STATUSES.includes(status)) {
       throw new AppError(
         422,
         'SHIPMENT_NOT_CANCELLABLE',
@@ -833,13 +854,8 @@ export const shipmentService = {
       );
     }
 
-    const alreadyCollected = [
-      'PICKED_UP',
-      'IN_TRANSIT',
-      'OUT_FOR_DELIVERY',
-      'UNDELIVERED',
-    ].includes(status);
-    const target: ShipmentStatus = alreadyCollected ? 'CANCELLATION_REQUESTED' : 'CANCELLED';
+    const target = cancelTargetFor(status);
+    const alreadyCollected = target === 'CANCELLATION_REQUESTED';
 
     assertTransition(shipmentNumber, status, target);
 

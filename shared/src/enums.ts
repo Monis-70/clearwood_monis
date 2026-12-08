@@ -334,6 +334,28 @@ export type CancelBlockedReason = (typeof CANCEL_BLOCKED_REASONS)[number];
 export const CancelBlockedReason = enumFrom(CANCEL_BLOCKED_REASONS);
 export const isCancelBlockedReason = guard(CANCEL_BLOCKED_REASONS);
 
+/**
+ * D10 (UX-03, BC-49): what an admin can do to an order now. `AdminOrderDetailDto.allowedActions`
+ * lists one only while its route would accept it, from the rules the services enforce.
+ * CHANGE_STATUS: `POST /admin/orders/{id}/status` (with `toStatuses`, the statuses it may set);
+ * CANCEL: `POST /admin/orders/{id}/cancel`; REFUND: `POST /admin/orders/{orderNumber}/refunds`
+ * (which lines and how much the calculator still decides per request); SHIP: `POST
+ * /admin/orders/{orderNumber}/shipments`; RECORD_COD_COLLECTED: `POST
+ * /admin/orders/{id}/cod-collected`; ISSUE_INVOICE: `POST
+ * /admin/orders/{orderNumber}/documents/invoice` (once: never while an invoice exists).
+ */
+export const ORDER_ACTIONS = [
+  'CHANGE_STATUS',
+  'CANCEL',
+  'REFUND',
+  'SHIP',
+  'RECORD_COD_COLLECTED',
+  'ISSUE_INVOICE',
+] as const;
+export type OrderAction = (typeof ORDER_ACTIONS)[number];
+export const OrderAction = enumFrom(ORDER_ACTIONS);
+export const isOrderAction = guard(ORDER_ACTIONS);
+
 export const CHECKOUT_STEPS = ['CART', 'ADDRESS', 'REVIEW', 'PAYMENT', 'COMPLETE'] as const;
 export type CheckoutStep = (typeof CHECKOUT_STEPS)[number];
 export const CheckoutStep = enumFrom(CHECKOUT_STEPS);
@@ -370,6 +392,18 @@ export const SHIPMENT_STATUSES = [
 export type ShipmentStatus = (typeof SHIPMENT_STATUSES)[number];
 export const ShipmentStatus = enumFrom(SHIPMENT_STATUSES);
 export const isShipmentStatus = guard(SHIPMENT_STATUSES);
+
+/**
+ * D10 (UX-03, BC-49): what an admin can do to a parcel now (`allowedActions` on the admin's
+ * shipment), from the shipment table and the rules the service enforces. CHANGE_STATUS: `POST
+ * /admin/shipments/{shipmentNumber}/status` (with `toStatuses`); ASSIGN_AWB: `POST
+ * /admin/shipments/{shipmentNumber}/awb` (a parcel with no tracking number yet); CANCEL: `POST
+ * /admin/shipments/{shipmentNumber}/cancel` (stopped, or a stop asked of the courier).
+ */
+export const SHIPMENT_ACTIONS = ['CHANGE_STATUS', 'ASSIGN_AWB', 'CANCEL'] as const;
+export type ShipmentAction = (typeof SHIPMENT_ACTIONS)[number];
+export const ShipmentAction = enumFrom(SHIPMENT_ACTIONS);
+export const isShipmentAction = guard(SHIPMENT_ACTIONS);
 
 /** Forward to the customer, or reverse back to us. */
 export const SHIPMENT_DIRECTIONS = ['FORWARD', 'REVERSE'] as const;
@@ -468,6 +502,16 @@ export const RETURN_STATUSES = [
 export type ReturnStatus = (typeof RETURN_STATUSES)[number];
 export const ReturnStatus = enumFrom(RETURN_STATUSES);
 export const isReturnStatus = guard(RETURN_STATUSES);
+
+/**
+ * D10 (UX-03, BC-49): what an admin can do to a return now (`allowedActions` on the admin's
+ * return), from the return table: APPROVE, REJECT, RECEIVE, INSPECT and COMPLETE, each the `POST
+ * /admin/returns/{returnNumber}/…` route of that name (`receive` for RECEIVE).
+ */
+export const RETURN_ACTIONS = ['APPROVE', 'REJECT', 'RECEIVE', 'INSPECT', 'COMPLETE'] as const;
+export type ReturnAction = (typeof RETURN_ACTIONS)[number];
+export const ReturnAction = enumFrom(RETURN_ACTIONS);
+export const isReturnAction = guard(RETURN_ACTIONS);
 
 export const RETURN_REASONS = [
   'DAMAGED_IN_TRANSIT',
