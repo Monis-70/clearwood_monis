@@ -157,6 +157,21 @@ X-CSRF-Token: {{csrf}}
 
 { "items": [{ "slug": "{{slug}}", "qty": 2 }] }
 
+### 13e. Free delivery is the whole order's: a LINE rule that gives it is refused, 422
+### DISCOUNT_RULE_UNSUPPORTED with `details.field` scope (on create, and on a change of scope or
+### actions). As a CART rule it makes delivery free.
+POST {{api}}/admin/pricing/discount-rules
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{
+  "code": "HTTP_LINE_FREE_DELIVERY",
+  "name": "Free delivery per line",
+  "scope": "LINE",
+  "conditions": { "match": "ALL", "conditions": [{ "field": "qty", "operator": "GREATER_OR_EQUAL", "value": 1 }] },
+  "actions": [{ "type": "FREE_SHIPPING" }]
+}
+
 ### 13f. Clean up the CART rule.
 DELETE {{api}}/admin/pricing/discount-rules/{{cartRule.response.body.data.id}}
 X-CSRF-Token: {{csrf}}

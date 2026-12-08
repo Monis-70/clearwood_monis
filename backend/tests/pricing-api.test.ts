@@ -1270,6 +1270,68 @@ describe('automatic discount rules (A-167, D6)', () => {
       await removeRule(rule.id);
     }
   });
+
+  it('refuses to store a LINE rule that gives free delivery, on create and on change (422)', async () => {
+    const lineCode = code('LINE_SHIP');
+    const refused = await as(superAdmin)
+      .post('/api/v1/admin/pricing/discount-rules')
+      .send({
+        code: lineCode,
+        name: 'Free delivery per line',
+        scope: 'LINE',
+        conditions: anyCart,
+        actions: [{ type: 'PERCENT', valueBp: 500 }, { type: 'FREE_SHIPPING' }],
+      });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'DISCOUNT_RULE_UNSUPPORTED',
+      details: { field: 'scope', scope: 'LINE', action: 'FREE_SHIPPING' },
+    });
+    expect(await prisma.discountRule.count({ where: { code: lineCode } })).toBe(0);
+
+    const cart = await createRule({
+      code: code('CART_SHIP'),
+      scope: 'CART',
+      actions: [{ type: 'FREE_SHIPPING' }],
+    });
+    const percent = await createRule({
+      code: code('LINE_PERCENT'),
+      scope: 'LINE',
+      actions: [{ type: 'PERCENT', valueBp: 500 }],
+    });
+
+    try {
+      const toLine = await as(superAdmin)
+        .patch(`/api/v1/admin/pricing/discount-rules/${cart.id}`)
+        .send({ scope: 'LINE', version: cart.version });
+      expect(toLine.status, JSON.stringify(toLine.body)).toBe(422);
+      expect(toLine.body.error.code).toBe('DISCOUNT_RULE_UNSUPPORTED');
+
+      const gainsFreeDelivery = await as(superAdmin)
+        .patch(`/api/v1/admin/pricing/discount-rules/${percent.id}`)
+        .send({ actions: [{ type: 'FREE_SHIPPING' }], version: percent.version });
+      expect(gainsFreeDelivery.status, JSON.stringify(gainsFreeDelivery.body)).toBe(422);
+      expect(gainsFreeDelivery.body.error.details).toMatchObject({ field: 'scope' });
+
+      const rows = await prisma.discountRule.findMany({
+        where: { id: { in: [cart.id, percent.id] } },
+        orderBy: { scope: 'asc' },
+      });
+      expect(rows.map((row) => [row.scope, JSON.parse(row.actionsJson), row.version])).toEqual([
+        ['CART', [{ type: 'FREE_SHIPPING' }], cart.version],
+        ['LINE', [{ type: 'PERCENT', valueBp: 500 }], percent.version],
+      ]);
+
+      // Anything else about such a rule may still change.
+      const renamed = await as(superAdmin)
+        .patch(`/api/v1/admin/pricing/discount-rules/${cart.id}`)
+        .send({ name: 'Free delivery, renamed', version: cart.version });
+      expect(renamed.status, JSON.stringify(renamed.body)).toBe(200);
+    } finally {
+      await removeRule(cart.id);
+      await removeRule(percent.id);
+    }
+  });
 });
 
 describe('public settings after a settings write (A-146)', () => {

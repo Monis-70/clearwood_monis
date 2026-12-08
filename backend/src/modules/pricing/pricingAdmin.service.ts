@@ -40,6 +40,7 @@ import type { ListQuery } from '@shared/schemas/common';
 import type { CustomerStatus } from '@shared/enums';
 import type {
   CustomerGroupMemberDto,
+  DiscountAction,
   PricingSettings,
   ShippingPincodeRangeDto,
 } from '@shared/types/pricing';
@@ -611,6 +612,24 @@ export const couponAdminService = {
 
 /* --------------------------------------------------------- discount rules */
 
+const ruleActionsColumn = jsonColumn<DiscountAction[]>(undefined, 'DiscountRule.actionsJson');
+
+/**
+ * A-167 (lead decision D6) - never store a rule the engine cannot apply. Free delivery is the whole
+ * order's (step 9), so only a CART rule can give it: a LINE rule with a FREE_SHIPPING action would
+ * save, show as active and change nothing.
+ */
+function assertApplicable(rule: { scope: string; actions: readonly DiscountAction[] }): void {
+  if (rule.scope === 'LINE' && rule.actions.some((action) => action.type === 'FREE_SHIPPING')) {
+    throw new AppError(
+      422,
+      'DISCOUNT_RULE_UNSUPPORTED',
+      'Free delivery is for the whole order: choose "the whole cart", or remove the free delivery.',
+      { field: 'scope', scope: rule.scope, action: 'FREE_SHIPPING' },
+    );
+  }
+}
+
 export const discountRuleService = {
   async list(query: ListQuery): Promise<PageResult<DiscountRule>> {
     const args = { where: notDeleted };
@@ -632,6 +651,7 @@ export const discountRuleService = {
   },
 
   async create(input: DiscountRuleCreateInput): Promise<DiscountRule> {
+    assertApplicable(input);
     const clash = await prisma.discountRule.count({ where: { code: input.code } });
     if (clash > 0) {
       throw AppError.conflict('That rule code is already in use', {
@@ -661,8 +681,16 @@ export const discountRuleService = {
   },
 
   async update(id: string, input: DiscountRuleUpdateInput): Promise<DiscountRule> {
-    await this.get(id);
+    const stored = await this.get(id);
     const { version, conditions, actions, ...rest } = input;
+
+    // The combination being stored: a change that touches neither keeps the one stored.
+    if (input.scope !== undefined || actions !== undefined) {
+      assertApplicable({
+        scope: input.scope ?? stored.scope,
+        actions: actions ?? ruleActionsColumn.parse(stored.actionsJson, []),
+      });
+    }
 
     const data: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(rest)) {
