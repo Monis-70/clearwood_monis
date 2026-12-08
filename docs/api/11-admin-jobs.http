@@ -19,7 +19,9 @@ Content-Type: application/json
 
 ### 2. Queue every automatic collection's evaluation (needs catalog.collection.update).
 ### 202 at once: `status` QUEUED, `progress` null. Asking again while it is QUEUED or RUNNING
-### answers the same job (same id) - try it twice.
+### answers the same job (same id) - try it twice. It replaces the synchronous
+### POST {{admin}}/collections/evaluate-all, DEPRECATED (lead decision D12): that route still
+### answers as before and is removed after the admin's final pass (Phase 8).
 # @name queued
 POST {{admin}}/jobs
 Content-Type: application/json

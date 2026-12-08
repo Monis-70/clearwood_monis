@@ -312,6 +312,11 @@ export const adminCollectionRulesController = {
     ok(res, await collectionRulesService.preview(input.rules, input.sampleSize));
   },
 
+  /**
+   * @deprecated A-132 (lead decision D12): use `POST /api/v1/admin/jobs` with kind
+   * `collections.evaluate-all`. This synchronous route keeps its status codes and shape until the
+   * admin's final pass (Phase 8).
+   */
   async evaluateAll(_req: Request, res: Response): Promise<void> {
     ok(res, await collectionRulesService.evaluateAll());
   },

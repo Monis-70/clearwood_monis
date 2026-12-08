@@ -765,6 +765,8 @@ adminStorefrontRouter.post(
   asyncHandler(adminCollectionRulesController.preview),
 );
 
+// DEPRECATED (A-132, D12): `POST /admin/jobs` with kind `collections.evaluate-all` replaces it; it
+// keeps its status codes and shape until the admin's final pass (Phase 8).
 adminStorefrontRouter.post(
   '/collections/evaluate-all',
   ...guard,

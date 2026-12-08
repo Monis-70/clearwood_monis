@@ -68,7 +68,12 @@ registry.registerPath({
     'with the job at once; the job runner (the `admin-jobs` job, every 5 s) runs it. Poll ' +
     '`GET /admin/jobs/{id}` every 2 s while it is QUEUED or RUNNING. Asking again for the same work ' +
     'while it is queued or running answers that job (same id) instead of queueing another. CSRF; ' +
-    'audited; optional `Idempotency-Key`. An unknown kind or an option the kind does not take is 422.',
+    'audited; optional `Idempotency-Key`. An unknown kind or an option the kind does not take is ' +
+    '422.\n\nIt replaces two synchronous routes, now **deprecated**: ' +
+    '`POST /admin/catalog/import/jobs/{id}/commit` (kind `catalog.import.commit`) and ' +
+    '`POST /admin/collections/evaluate-all` (kind `collections.evaluate-all`). Both keep their ' +
+    "status codes and shapes until the admin's final pass (Phase 8), then go. " +
+    '`POST /admin/search/reindex` stays: it queues a `search.reindex` job itself.',
   security: [{ adminCookie: [] }],
   request: { body: jsonContent(adminJobCreateSchema, 'The kind and its options') },
   responses: {

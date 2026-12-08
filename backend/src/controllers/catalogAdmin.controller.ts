@@ -1068,6 +1068,11 @@ export const adminImportExportController = {
     ok(res, job, null, 201);
   },
 
+  /**
+   * @deprecated A-132 (lead decision D12): use `POST /api/v1/admin/jobs` with kind
+   * `catalog.import.commit` (options `{ importJobId }`; the validated file is kept). This
+   * synchronous commit keeps its status codes and shape until the admin's final pass (Phase 8).
+   */
   async commit(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
 

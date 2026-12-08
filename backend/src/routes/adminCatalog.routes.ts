@@ -1385,6 +1385,8 @@ adminCatalogRouter.get(
   asyncHandler(adminImportExportController.getJob),
 );
 
+// DEPRECATED (A-132, D12): `POST /admin/jobs` with kind `catalog.import.commit` replaces it; it keeps
+// its status codes and shape until the admin's final pass (Phase 8).
 adminCatalogRouter.post(
   '/catalog/import/jobs/:id/commit',
   ...guard,

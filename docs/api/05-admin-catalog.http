@@ -258,7 +258,9 @@ Content-Type: text/csv
 ### 28. Inspect the validation report (row + column + message per error)
 GET {{api}}/admin/catalog/import/jobs/{{jobId}}
 
-### 29. Commit it for real (re-attach the same file)
+### 29. Commit it for real (re-attach the same file).
+### DEPRECATED (A-132, lead decision D12): use 29a. This synchronous commit still answers as before
+### and is removed after the admin's final pass (Phase 8).
 POST {{api}}/admin/catalog/import/jobs/{{jobId}}/commit
 X-CSRF-Token: {{csrf}}
 Idempotency-Key: demo-import-commit-0001
@@ -270,6 +272,14 @@ Content-Type: text/csv
 
 < ./products.csv
 --ClearWoodBoundary--
+
+### 29a. The same commit as a job (A-132): nothing attached - the validated file was kept. 202 at
+### once; poll GET {{api}}/admin/jobs/{id} every 2 s while QUEUED or RUNNING (docs/api/11-admin-jobs.http).
+POST {{api}}/admin/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "catalog.import.commit", "options": { "importJobId": "{{jobId}}" } }
 
 ### 30. Import history
 GET {{api}}/admin/catalog/import/jobs?limit=10
