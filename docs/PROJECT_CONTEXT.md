@@ -4024,3 +4024,25 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   `20261206120000_customer_admin_directory` (§4k).
 - **HANDOFFS**: the storefront's open asks are down to the product decisions, BC-15 and BC-39; the
   admin's AG-1 API is done and its screen is the admin's final prompt.
+
+## 53. Production program Phases 4–5: the shop that runs today
+
+The brief is `clearwood-next/07-BACKEND-PHASES-4-5-PROMPT.txt`; its lead decisions D1 – D12 are in
+`docs/AUDIT.md` §3 and its checklist and closures in §8 "Phases 4–5". The rules below are binding on
+every later change.
+
+### A-132 - deadlines and long work (S7)
+
+- Code that calls out takes the request's signal from `backend/src/utils/deadline.ts`
+  (`currentDeadline()`, `remainingMs()`, `attemptSignal(ms)`), never a threaded parameter. Every
+  request runs under `REQUEST_DEADLINE_MS` (`middleware/requestDeadline.ts`); outside a request
+  there is no deadline unless the caller opens one (`withDeadline`). A batched send that serves many
+  requests runs `outsideDeadline`.
+- The deadline never answers the request and never cuts database work: it ends outbound calls, and a
+  provider call cut short is classified as A-011 says (UNKNOWN when a write may have been sent, read
+  back later; RETRYABLE when nothing was sent).
+- Work that can outgrow a request is a kind in `backend/src/modules/jobs/adminJobKinds.ts` (an
+  options schema, the permission of the route it replaces, a timeout, and `run(context)` calling
+  `keepAlive()` and `progress()` between batches), reached through `POST /api/v1/admin/jobs` (lead
+  decision D12), never a new synchronous route. An older synchronous route keeps its status code and
+  shape, is marked `deprecated` in OpenAPI, and goes after the admin's final pass (Phase 8).

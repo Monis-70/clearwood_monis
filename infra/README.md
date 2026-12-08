@@ -319,19 +319,26 @@ at its timeout (shorter than its lease) between items. Every run leaves its metr
 (`runCount`, `failCount`, `lastDurationMs`, `lastResultJson`, `lastError`, `nextRunAt`) and one log
 line (`job run completed` / `job run failed`).
 
-| Job (row name)            | Does                                                                                                                                                                                                                                            | Every          | Lease | Timeout | Batch |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ----- | ------- | ----- |
-| `webhook-processing`      | processes stored Razorpay events: new ones, FAILED ones due a retry, and ones whose processor stopped, each on its own lease (A-033)                                                                                                            | 10 s + 0–5 s   | 300 s | 240 s   | 50    |
-| `order-follow-up`         | what follows a confirmation, online or cash on delivery: holds become the sale, the Route transfers, the confirmation email of a paid order; re-run after a failure (A-029)                                                                     | 15 s + 0–5 s   | 300 s | 240 s   | 50    |
-| `payment-reconciliation`  | asks Razorpay about unpaid orders past their hold before releasing anything (A-015); settles transfer legs and reversals; asks for a cancelled order's refund its cancel never got to; gives back holds closed orders still keep; ledger report | 300 s + 0–30 s | 600 s | 480 s   | 100   |
-| `refund-verification`     | reads back refunds and reversals Razorpay never answered (H4, A-034)                                                                                                                                                                            | 120 s + 0–15 s | 300 s | 240 s   | 100   |
-| `checkout-session-expiry` | ends checkout sessions past their expiry (orders are never expired on the clock alone)                                                                                                                                                          | 300 s + 0–30 s | 120 s | 60 s    | 1000  |
-| `listing-index`           | the listing reconciler: price windows that opened or closed (PROJECT_CONTEXT §45, §47); it leases this row itself                                                                                                                               | 60 s + 0–10 s  | 300 s | 300 s   | —     |
+| Job (row name)            | Does                                                                                                                                                                                                                                                      | Every          | Lease                 | Timeout               | Batch |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | --------------------- | --------------------- | ----- |
+| `webhook-processing`      | processes stored Razorpay events: new ones, FAILED ones due a retry, and ones whose processor stopped, each on its own lease (A-033)                                                                                                                      | 10 s + 0–5 s   | 300 s                 | 240 s                 | 50    |
+| `order-follow-up`         | what follows a confirmation, online or cash on delivery: holds become the sale, the Route transfers, the confirmation email of a paid order; re-run after a failure (A-029)                                                                               | 15 s + 0–5 s   | 300 s                 | 240 s                 | 50    |
+| `payment-reconciliation`  | asks Razorpay about unpaid orders past their hold before releasing anything (A-015); settles transfer legs and reversals; asks for a cancelled order's refund its cancel never got to; gives back holds closed orders still keep; ledger report           | 300 s + 0–30 s | 600 s                 | 480 s                 | 100   |
+| `refund-verification`     | reads back refunds and reversals Razorpay never answered (H4, A-034)                                                                                                                                                                                      | 120 s + 0–15 s | 300 s                 | 240 s                 | 100   |
+| `checkout-session-expiry` | ends checkout sessions past their expiry (orders are never expired on the clock alone)                                                                                                                                                                    | 300 s + 0–30 s | 120 s                 | 60 s                  | 1000  |
+| `listing-index`           | the listing reconciler: price windows that opened or closed (PROJECT_CONTEXT §45, §47); it leases this row itself                                                                                                                                         | 60 s + 0–10 s  | 300 s                 | 300 s                 | —     |
+| `admin-jobs`              | runs the long admin work staff queued (`POST /api/v1/admin/jobs`, the search reindex): the reindex, an import's commit, evaluating every automatic collection; one per kind at a time, each on its own lease; a dead worker's job is queued again (A-132) | 5 s + 0–2 s    | 60 s per job, renewed | per kind, 900–1,800 s | 1     |
 
 The admin's **Reconcile** (`POST /api/v1/admin/orders/reconcile`) runs `payment-reconciliation`
 now under the same lease: while the worker is running it, the click answers 409
 `RECONCILIATION_RUNNING`. Not scheduled yet: cart clean-up (A-051, Phase 5), tracking polls
-(Phase 4), purges (A-114, Phase 5).
+(Phase 10), purges (A-114, Phase 5).
+
+**Admin jobs need the worker (A-132).** A search reindex, an import's commit and "evaluate every
+collection" are queued (`AdminJob` rows) and answered 202 at once; `admin-jobs` runs them. With the
+worker stopped they wait QUEUED (a reindex PENDING) and run when it starts; a job whose worker died
+is queued again after its 60 s lease and fails `JOB_WORKER_LOST` after 3 attempts.
+`GET /api/v1/admin/jobs?status=FAILED` lists what failed.
 
 **Webhooks, confirmation emails and Route transfers need the worker.** `POST
 /api/v1/webhooks/razorpay` only stores a signed event and answers; `webhook-processing` acts on
@@ -358,6 +365,7 @@ same lease, so an overlap with a slow run (or with a worker) is harmless:
 */2 * * * * cd /srv/clearwood/backend && npm run job -- refund-verification >> /var/log/clearwood/jobs.log 2>&1
 */5 * * * * cd /srv/clearwood/backend && npm run job -- checkout-session-expiry >> /var/log/clearwood/jobs.log 2>&1
 * * * * * cd /srv/clearwood/backend && npm run listing:reconcile >> /var/log/clearwood/reconcile.log 2>&1
+* * * * * cd /srv/clearwood/backend && npm run job -- admin-jobs >> /var/log/clearwood/jobs.log 2>&1
 ```
 
 `npm run job -- <name> --force` runs a job now whatever its schedule (never beside a live lease).

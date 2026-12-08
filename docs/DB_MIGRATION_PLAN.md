@@ -572,6 +572,28 @@ refund withdraws none.
 - Rollback: drop the column. The previous release moves the status on every refund again (A-078)
   and ignores withdrawals; orders shipped meanwhile keep their parcels.
 
+## 4x. `20261208110000_admin_jobs` (production program Phases 4–5, AUDIT A-132, lead decision D12)
+
+Additive: the table `AdminJob`, one row per piece of long admin work the job runner does instead of
+a request: `kind VARCHAR(64)`, `status VARCHAR(16)` (QUEUED, RUNNING, SUCCEEDED, FAILED;
+`JOB_STATUSES`), `optionsJson TEXT`, `progressJson TEXT NULL`, `resultJson LONGTEXT NULL`,
+`errorJson TEXT NULL`, `requestedById`, `queuedAt`, `startedAt` (the latest run), `finishedAt`,
+`attempts`, the lease (`leaseOwner VARCHAR(191)`, `leaseExpiresAt`), `dedupeHash CHAR(64)` unique (a
+SHA-256 of the kind and its canonical options while QUEUED or RUNNING, NULL once finished: the same
+request twice queues once) and `runningKind VARCHAR(64)` unique (the kind while RUNNING: one run per
+kind). Indexes `(status, queuedAt)` (the claim), `(kind, status, queuedAt)` and `(queuedAt)` (the
+list).
+
+- Online safety: one new, empty table; nothing before this release reads it. The previous release
+  keeps working on the new schema (it never writes the table).
+- Collation: `dedupeHash` is `utf8mb4_bin` and listed in `src/db/caseSensitiveColumns.ts`.
+- After deploying: keep `clearwood-worker` running (its `admin-jobs` job runs the queue; it creates
+  its `MaintenanceTask` row if the seed has not). Until it runs, a requested reindex stays PENDING
+  and a queued commit QUEUED. No data step.
+- Rollback: stop the worker, `DROP TABLE AdminJob`. A reindex queued but not run stays PENDING (run
+  it again); an import whose commit was queued stays VALIDATED (commit it with its file through the
+  synchronous route); files left in private `imports/` may be deleted.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
