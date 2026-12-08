@@ -114,7 +114,8 @@ export const adminJobService = {
 
   /**
    * Queues `kind` with `options` - its own rows in the same transaction - or answers the job already
-   * queued or running for the same work (`queued: false`).
+   * queued or running for the same work (`queued: false`). The options are the kind's, defaults
+   * applied, so every caller asking for the same work asks for it in the same words.
    */
   async enqueue(request: {
     kind: JobKind;
@@ -122,7 +123,8 @@ export const adminJobService = {
     requestedById: string | null;
   }): Promise<{ job: AdminJob; queued: boolean }> {
     const definition = adminJobKind(request.kind) as AnyAdminJobKind;
-    const optionsJson = canonical(request.options);
+    const options = definition.options.parse(request.options);
+    const optionsJson = canonical(options);
     const dedupeHash = createHash('sha256').update(`${request.kind}\n${optionsJson}`).digest('hex');
 
     // A twin can win the insert, then finish, between our two reads; a third try settles it.
@@ -134,7 +136,7 @@ export const adminJobService = {
         const job = await adminJobRepository.queue(
           { kind: request.kind, optionsJson, dedupeHash, requestedById: request.requestedById },
           definition.prepare
-            ? (tx, row) => definition.prepare!(tx, row.id, request.options, request.requestedById)
+            ? (tx, row) => definition.prepare!(tx, row.id, options, request.requestedById)
             : undefined,
         );
         return { job, queued: true };

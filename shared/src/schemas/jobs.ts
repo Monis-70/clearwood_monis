@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { JOB_KINDS, JOB_STATUSES } from '../enums';
+import { JOB_KINDS, JOB_STATUSES, SEARCH_ENTITY_TYPES } from '../enums';
 import { idSchema, listQuerySchema } from './common';
 
 /**
@@ -9,10 +9,27 @@ import { idSchema, listQuerySchema } from './common';
  * Each kind validates its own options; an unknown kind or a stray option is 422.
  */
 
+/**
+ * `search.reindex`: what `POST /api/v1/admin/search/reindex` does - one entity type, or every one;
+ * `full` clears the index of that type first.
+ */
+export const searchReindexJobOptionsSchema = z
+  .object({
+    entityType: z.enum(SEARCH_ENTITY_TYPES).optional(),
+    full: z.boolean().default(false),
+  })
+  .strict();
+
 /** `collections.evaluate-all`: every AUTOMATIC collection, materialised again. No options. */
 export const evaluateAllJobOptionsSchema = z.object({}).strict();
 
 export const adminJobCreateSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('search.reindex'),
+      options: searchReindexJobOptionsSchema.default({}),
+    })
+    .strict(),
   z
     .object({
       kind: z.literal('collections.evaluate-all'),

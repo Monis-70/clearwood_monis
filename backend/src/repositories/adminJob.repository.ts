@@ -61,6 +61,11 @@ export const adminJobRepository = {
     return prisma.adminJob.findUnique({ where: { dedupeHash } });
   },
 
+  findByIds(ids: readonly string[]): Promise<AdminJob[]> {
+    if (ids.length === 0) return Promise.resolve([]);
+    return prisma.adminJob.findMany({ where: { id: { in: [...ids] } } });
+  },
+
   async list(query: AdminJobPageQuery): Promise<PageResult<AdminJob>> {
     const where: Prisma.AdminJobWhereInput = {
       kind: { in: [...query.kinds] },

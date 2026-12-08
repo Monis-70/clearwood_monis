@@ -1,13 +1,16 @@
-import type { SearchDocument } from '@prisma/client';
+import type { AdminJob, Prisma, SearchDocument, SearchIndexJob } from '@prisma/client';
 
 import type { SearchEntityType } from '@shared/enums';
 import type { ListQuery } from '@shared/schemas/common';
 import type { SynonymCreateInput, SynonymUpdateInput } from '@shared/schemas/storefront';
+import type { JobErrorDto } from '@shared/types/jobs';
 import type { SearchIndexJobDto } from '@shared/types/storefront';
 
 import { logger } from '../../config/logger';
 import { search } from '../../container';
 import { SqlSearchDriver } from '../../drivers/search';
+import { JobLeaseLostError } from '../../jobs/jobRunner';
+import { adminJobRepository } from '../../repositories/adminJob.repository';
 import { searchIndexJobRepository } from '../../repositories/searchAnalytics.repository';
 import {
   searchDocumentRepository,
@@ -17,6 +20,8 @@ import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
+import { adminJobService, toJobStatusDto } from '../jobs/adminJob.service';
+import type { AdminJobContext, AdminJobOutcome } from '../jobs/adminJobKinds';
 
 import { listingIndexService } from './listingIndex.service';
 import { searchIndexerService } from './searchIndexer.service';
@@ -53,18 +58,18 @@ function toDto(row: {
   };
 }
 
-function toJobDto(job: {
-  id: string;
-  status: string;
-  entityType: string | null;
-  isFull: boolean;
-  total: number;
-  processed: number;
-  failed: number;
-  startedAt: Date | null;
-  finishedAt: Date | null;
-  errorsJson: string | null;
-}): SearchIndexJobDto {
+/**
+ * A reindex as its own row says, with the job form's fields (A-132): the admin job of the same id
+ * when there is one (every reindex since Phases 4-5), else what an older row says of itself.
+ */
+function toJobDto(job: SearchIndexJob, adminJob: AdminJob | null): SearchIndexJobDto {
+  const errors = errorList.parse(job.errorsJson, []);
+  const legacyError: JobErrorDto | null =
+    job.status === 'FAILED'
+      ? { code: 'REINDEX_FAILED', message: errors[0] ?? 'The reindex failed' }
+      : null;
+  const form = adminJob ? toJobStatusDto(adminJob) : null;
+
   return {
     id: job.id,
     status: job.status,
@@ -75,7 +80,16 @@ function toJobDto(job: {
     failed: job.failed,
     startedAt: job.startedAt?.toISOString() ?? null,
     finishedAt: job.finishedAt?.toISOString() ?? null,
-    errors: errorList.parse(job.errorsJson, []),
+    errors,
+    kind: 'search.reindex',
+    queuedAt: form?.queuedAt ?? job.createdAt.toISOString(),
+    progress: form
+      ? form.progress
+      : job.status === 'PENDING'
+        ? null
+        : { processed: job.processed, total: job.total },
+    result: form ? form.result : null,
+    error: form ? form.error : legacyError,
   };
 }
 
@@ -145,33 +159,77 @@ export const searchAdminService = {
   },
 
   /**
-   * Reindexing runs inline and chunked. The job row exists so the admin panel can poll progress
-   * and so Prompt 17 can move this onto a queue without a migration.
+   * A-132 - queues the rebuild as an admin job (`search.reindex`) and answers at once: the job
+   * runner does the work, never this request. Its SearchIndexJob row has the job's id and is written
+   * in the same transaction, PENDING until the runner starts it. A second request for the same
+   * rebuild while it is queued or running answers that job.
    */
   async reindex(
     entityType: SearchEntityType | undefined,
     full: boolean,
     triggeredById: string | null,
   ): Promise<SearchIndexJobDto> {
-    const job = await searchIndexJobRepository.create({
+    const { job } = await adminJobService.enqueue({
+      kind: 'search.reindex',
+      options: { ...(entityType ? { entityType } : {}), full },
+      requestedById: triggeredById,
+    });
+    return this.job(job.id);
+  },
+
+  /** The SearchIndexJob row a queued reindex starts as (the admin job's `prepare`). */
+  pendingRow(
+    tx: Prisma.TransactionClient,
+    jobId: string,
+    options: { entityType?: SearchEntityType; full: boolean },
+    triggeredById: string | null,
+  ): Promise<SearchIndexJob> {
+    return searchIndexJobRepository.create(
+      {
+        id: jobId,
+        status: 'PENDING',
+        entityType: options.entityType ?? null,
+        isFull: options.full,
+        triggeredById,
+      },
+      tx,
+    );
+  },
+
+  /**
+   * The rebuild itself, run by the job runner on the job's lease (A-132): chunked, its progress on
+   * both rows, the lease renewed between batches. How it clears and fills the index is unchanged
+   * (A-054 is its own item).
+   */
+  async runReindex(
+    context: AdminJobContext,
+    options: { entityType?: SearchEntityType; full: boolean },
+  ): Promise<AdminJobOutcome> {
+    const jobId = context.jobId;
+    await searchIndexJobRepository.update(jobId, {
       status: 'RUNNING',
-      entityType: entityType ?? null,
-      isFull: full,
       startedAt: new Date(),
-      triggeredById,
+      finishedAt: null,
+      processed: 0,
+      failed: 0,
+      errorsJson: null,
     });
 
     try {
-      if (full) await search.clear(entityType);
+      if (options.full) await search.clear(options.entityType);
 
       const outcome = await searchIndexerService.reindexAll(
-        entityType,
+        options.entityType,
         async (processed, total) => {
-          await searchIndexJobRepository.update(job.id, { processed, total });
+          await searchIndexJobRepository.update(jobId, { processed, total });
+          await context.progress(processed, total);
         },
+        context.keepAlive,
       );
 
-      const finished = await searchIndexJobRepository.update(job.id, {
+      // A runner that lost the job must not write its end over the one now running it.
+      await context.assertLease();
+      await searchIndexJobRepository.update(jobId, {
         status: outcome.failed > 0 ? 'FAILED' : 'COMPLETED',
         total: outcome.total,
         processed: outcome.processed,
@@ -179,29 +237,59 @@ export const searchAdminService = {
         finishedAt: new Date(),
         errorsJson: outcome.errors.length > 0 ? JSON.stringify(outcome.errors) : null,
       });
-
       await catalogCacheService.invalidateStorefront();
-      return toJobDto(finished);
-    } catch (error) {
-      logger.error({ err: error, jobId: job.id }, 'reindex failed');
 
-      const failed = await searchIndexJobRepository.update(job.id, {
+      const result = {
+        total: outcome.total,
+        processed: outcome.processed,
+        written: outcome.written,
+        failed: outcome.failed,
+        errors: outcome.errors,
+      };
+      return outcome.failed > 0
+        ? {
+            result,
+            failure: {
+              code: 'REINDEX_INCOMPLETE',
+              message: `${outcome.failed} of ${outcome.total} products could not be indexed; the result names them.`,
+            },
+          }
+        : { result };
+    } catch (error) {
+      // Another runner holds the job now: its rows are that runner's to write.
+      if (error instanceof JobLeaseLostError) throw error;
+
+      logger.error({ err: error, jobId }, 'reindex failed');
+      await searchIndexJobRepository.update(jobId, {
         status: 'FAILED',
         finishedAt: new Date(),
         errorsJson: JSON.stringify([error instanceof Error ? error.message : 'unknown error']),
       });
-      return toJobDto(failed);
+      throw error;
     }
+  },
+
+  /** A reindex the runner gave up (its workers died on every attempt) says so on its own row. */
+  async abandonReindex(jobId: string): Promise<void> {
+    await searchIndexJobRepository.update(jobId, {
+      status: 'FAILED',
+      finishedAt: new Date(),
+      errorsJson: JSON.stringify(['The job was given up: its worker stopped on every attempt']),
+    });
   },
 
   async job(id: string): Promise<SearchIndexJobDto> {
     const job = await searchIndexJobRepository.findById(id);
     if (!job) throw AppError.notFound('Reindex job not found', { id });
-    return toJobDto(job);
+    return toJobDto(job, await adminJobRepository.findById(id));
   },
 
   async recentJobs(take = 10): Promise<SearchIndexJobDto[]> {
-    return (await searchIndexJobRepository.listRecent(take)).map(toJobDto);
+    const jobs = await searchIndexJobRepository.listRecent(take);
+    const forms = new Map(
+      (await adminJobRepository.findByIds(jobs.map((job) => job.id))).map((row) => [row.id, row]),
+    );
+    return jobs.map((job) => toJobDto(job, forms.get(job.id) ?? null));
   },
 
   /** What the index actually holds for one product — the first thing to check when relevance lies. */

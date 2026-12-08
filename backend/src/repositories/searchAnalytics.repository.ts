@@ -191,8 +191,11 @@ export const productStatRepository = {
 };
 
 export const searchIndexJobRepository = {
-  create(data: Prisma.SearchIndexJobCreateInput): Promise<SearchIndexJob> {
-    return prisma.searchIndexJob.create({ data });
+  create(
+    data: Prisma.SearchIndexJobCreateInput,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<SearchIndexJob> {
+    return tx.searchIndexJob.create({ data });
   },
 
   findById(id: string): Promise<SearchIndexJob | null> {

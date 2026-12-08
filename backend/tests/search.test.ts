@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
@@ -14,6 +14,8 @@ import type {
 } from '../src/drivers/search';
 import { SqlSearchDriver, normalise, tokenise } from '../src/drivers/search';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { adminJobsJob } from '../src/jobs/definitions';
+import { runJob } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
 
@@ -498,15 +500,85 @@ describe('indexing', () => {
 });
 
 describe('admin search management', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /**
+   * A-132: the rebuild is queued for the job runner and no longer finishes inside the request. So
+   * this test waits for it the way the admin now must - it runs the worker's tick (as the
+   * clearwood-worker would) and then reads the job - instead of reading COMPLETED off the 202.
+   */
   it('runs a reindex job and reports its progress', async () => {
     const response = await as(superAdmin).post(`${API}/admin/search/reindex?entityType=BRAND`);
 
     expect(response.status).toBe(202);
-    expect(response.body.data.status).toBe('COMPLETED');
+    await runJob(adminJobsJob, { owner: 'search-test-worker' });
 
     const job = await as(superAdmin).get(`${API}/admin/search/jobs/${response.body.data.id}`);
     expect(job.status).toBe(200);
+    expect(job.body.data.status).toBe('COMPLETED');
     expect(job.body.data.entityType).toBe('BRAND');
+  });
+
+  it('answers 202 before the rebuild runs, and the job runner rebuilds it (A-132)', async () => {
+    const reindexAll = vi.spyOn(searchIndexerService, 'reindexAll');
+
+    const response = await as(superAdmin).post(`${API}/admin/search/reindex?entityType=BRAND`);
+
+    expect(response.status).toBe(202);
+    expect(response.body.data).toMatchObject({
+      status: 'PENDING',
+      entityType: 'BRAND',
+      isFull: false,
+      startedAt: null,
+      finishedAt: null,
+      kind: 'search.reindex',
+      progress: null,
+      result: null,
+      error: null,
+    });
+    expect(response.body.data.queuedAt).toEqual(expect.any(String));
+    // Nothing was rebuilt inside the request.
+    expect(reindexAll).not.toHaveBeenCalled();
+    const id = response.body.data.id as string;
+
+    // The same rebuild asked for again - through either form - is the same job, queued once.
+    const again = await as(superAdmin).post(`${API}/admin/search/reindex?entityType=BRAND`);
+    expect(again.body.data.id).toBe(id);
+    const form = await as(superAdmin)
+      .post(`${API}/admin/jobs`)
+      .send({ kind: 'search.reindex', options: { entityType: 'BRAND' } });
+    expect(form.status, JSON.stringify(form.body)).toBe(202);
+    expect(form.body.data).toMatchObject({ id, kind: 'search.reindex', status: 'QUEUED' });
+
+    const run = await runJob(adminJobsJob, { owner: 'search-test-worker' });
+    expect(run.result?.ran).toEqual({ id, kind: 'search.reindex', outcome: 'SUCCEEDED' });
+    expect(reindexAll).toHaveBeenCalledTimes(1);
+
+    const job = (await as(superAdmin).get(`${API}/admin/search/jobs/${id}`)).body.data;
+    expect(job).toMatchObject({ status: 'COMPLETED', entityType: 'BRAND', failed: 0, error: null });
+    expect(job.result).toMatchObject({ failed: 0, errors: [] });
+    expect(job.finishedAt).toEqual(expect.any(String));
+    const viaForm = (await as(superAdmin).get(`${API}/admin/jobs/${id}`)).body.data;
+    expect(viaForm).toMatchObject({ id, status: 'SUCCEEDED', result: job.result, error: null });
+  });
+
+  it('records a rebuild that fails on both its rows, with a stable code (A-132)', async () => {
+    vi.spyOn(searchIndexerService, 'reindexAll').mockRejectedValueOnce(new Error('index offline'));
+
+    const response = await as(superAdmin).post(`${API}/admin/search/reindex?entityType=BRAND`);
+    await runJob(adminJobsJob, { owner: 'search-test-worker' });
+
+    const id = response.body.data.id as string;
+    const job = (await as(superAdmin).get(`${API}/admin/search/jobs/${id}`)).body.data;
+    expect(job).toMatchObject({
+      status: 'FAILED',
+      errors: ['index offline'],
+      error: { code: 'JOB_FAILED' },
+    });
+    const viaForm = (await as(superAdmin).get(`${API}/admin/jobs/${id}`)).body.data;
+    expect(viaForm).toMatchObject({ status: 'FAILED', error: { code: 'JOB_FAILED' } });
   });
 
   it('reports top queries, zero-result queries and a CTR', async () => {

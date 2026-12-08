@@ -2,7 +2,7 @@ import type { Prisma } from '@prisma/client';
 import type { z } from 'zod';
 
 import type { AuditSeverity, JobKind, Permission } from '@shared/enums';
-import { evaluateAllJobOptionsSchema } from '@shared/schemas/jobs';
+import { evaluateAllJobOptionsSchema, searchReindexJobOptionsSchema } from '@shared/schemas/jobs';
 import type { JobErrorDto } from '@shared/types/jobs';
 import type { CollectionEvaluationDto } from '@shared/types/storefront';
 
@@ -10,6 +10,7 @@ import type { AuthContext } from '../../types/express';
 import { AppError } from '../../utils/AppError';
 import { rbacService } from '../auth/rbac.service';
 import { collectionRulesService } from '../storefront/collectionRules.service';
+import { searchAdminService } from '../storefront/searchAdmin.service';
 
 /**
  * A-132 (lead decision D12) - the kinds of long admin work the job runner does instead of a
@@ -82,6 +83,22 @@ function itemError(error: unknown): JobErrorDto {
     : { code: 'INTERNAL_SERVER_ERROR', message: 'Something went wrong' };
 }
 
+/**
+ * `POST /api/v1/admin/search/reindex`, as a job - that route now queues this kind too. Its
+ * SearchIndexJob row shares the job's id.
+ */
+const searchReindex = define({
+  kind: 'search.reindex',
+  options: searchReindexJobOptionsSchema,
+  required: ['catalog.product.update'],
+  auditSeverity: 'NOTICE',
+  timeoutSeconds: 1_800,
+  prepare: (tx, jobId, options, requestedById) =>
+    searchAdminService.pendingRow(tx, jobId, options, requestedById).then(() => undefined),
+  run: (context, options) => searchAdminService.runReindex(context, options),
+  abandoned: (jobId) => searchAdminService.abandonReindex(jobId),
+});
+
 /** `POST /api/v1/admin/collections/evaluate-all`, as a job. */
 const evaluateAllCollections = define({
   kind: 'collections.evaluate-all',
@@ -110,6 +127,7 @@ const evaluateAllCollections = define({
 });
 
 const KINDS: Record<JobKind, AnyAdminJobKind> = {
+  'search.reindex': searchReindex,
   'collections.evaluate-all': evaluateAllCollections,
 };
 

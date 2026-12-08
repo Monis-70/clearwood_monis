@@ -8,6 +8,7 @@ import type {
   SearchEntityType,
   SuggestionType,
 } from '../enums';
+import type { JobErrorDto, JobProgressDto } from './jobs';
 import type { PriceBreakdown } from './pricing';
 
 /**
@@ -436,6 +437,7 @@ export interface SearchAnalyticsDto {
 
 export interface SearchIndexJobDto {
   id: string;
+  /** PENDING while queued for the job runner (A-132), then RUNNING, COMPLETED or FAILED. */
   status: string;
   entityType: string | null;
   isFull: boolean;
@@ -445,6 +447,15 @@ export interface SearchIndexJobDto {
   startedAt: string | null;
   finishedAt: string | null;
   errors: string[];
+  /**
+   * A-132 (D12) - the job form's fields: the reindex is an admin job of this kind, with this same
+   * id at `GET /api/v1/admin/jobs/{id}`. Always sent since Phases 4-5.
+   */
+  kind?: 'search.reindex';
+  queuedAt?: string;
+  progress?: JobProgressDto | null;
+  result?: unknown;
+  error?: JobErrorDto | null;
 }
 
 export interface RelatedQuery {

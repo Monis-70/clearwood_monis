@@ -453,7 +453,14 @@ registry.registerPath({
   method: 'post',
   path: `${ADMIN_PREFIX}/search/reindex`,
   tags: ['Search'],
-  summary: 'Admin: rebuild the search index (chunked, returns a job)',
+  summary: 'Admin: queue a rebuild of the search index (202 at once; returns its job)',
+  description:
+    'A-132 (D12). Queues the rebuild for the job runner as an admin job of kind `search.reindex` ' +
+    'and answers 202 at once with the reindex job, `status` PENDING; the work no longer runs in ' +
+    'this request. Poll `GET /admin/search/jobs/{id}` - or `GET /admin/jobs/{id}`, the same id - ' +
+    'every 2 s while it is PENDING or RUNNING. Asking again while the same rebuild is queued or ' +
+    'running answers that job. The job carries the job form fields `kind`, `queuedAt`, ' +
+    '`progress`, `result` and `error`.',
   security: [{ adminCookie: [] }],
   request: { query: reindexQuerySchema },
   responses: {

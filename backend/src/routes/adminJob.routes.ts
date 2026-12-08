@@ -60,7 +60,8 @@ registry.registerPath({
   summary: 'Admin: queue long admin work for the job runner (202)',
   description:
     'A-132, lead decision D12. `{ kind, options }`; each kind needs the permission of the route it ' +
-    'replaces - `collections.evaluate-all` (no options) `catalog.collection.update`. Answers 202 ' +
+    'replaces - `search.reindex` (options `entityType`, `full`) `catalog.product.update`, ' +
+    '`collections.evaluate-all` (no options) `catalog.collection.update`. Answers 202 ' +
     'with the job at once; the job runner (the `admin-jobs` job, every 5 s) runs it. Poll ' +
     '`GET /admin/jobs/{id}` every 2 s while it is QUEUED or RUNNING. Asking again for the same work ' +
     'while it is queued or running answers that job (same id) instead of queueing another. CSRF; ' +
