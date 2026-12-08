@@ -32,6 +32,7 @@
 import { timingSafeEqual } from 'node:crypto';
 
 import type { ShippingProviderDriver } from '@shared/enums';
+import { istDateString } from '@shared/time';
 import type { CourierOptionDto, ProviderCapabilities } from '@shared/types/fulfilment';
 
 import { env } from '../../config/env';
@@ -593,7 +594,8 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
     const body = await this.call('POST', PATHS.generatePickup, {
       body: {
         shipment_id: [providerShipmentId],
-        ...(pickupDate ? { pickup_date: [pickupDate.toISOString().slice(0, 10)] } : {}),
+        // The pickup day in India: `pickupDate` is 00:00 IST on it, which is the day before in UTC.
+        ...(pickupDate ? { pickup_date: [istDateString(pickupDate)] } : {}),
       },
       operation: 'pickup scheduling',
     });

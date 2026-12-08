@@ -1,13 +1,20 @@
 import request from 'supertest';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { istDayStart } from '@shared/time';
 import type { CourierOptionDto } from '@shared/types/fulfilment';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
-import { MOCK_SHIPPING_TOKEN, MockShippingDriver, ProviderError } from '../src/drivers/shipping';
+import {
+  MOCK_SHIPPING_TOKEN,
+  MockShippingDriver,
+  ProviderError,
+  ShiprocketShippingDriver,
+  type ShippingHttpClient,
+} from '../src/drivers/shipping';
 import { passwordService } from '../src/modules/auth/password.service';
 import { providerGateway } from '../src/modules/fulfilment/providerGateway.service';
 import { rankCouriers, shipmentService } from '../src/modules/fulfilment/shipment.service';
@@ -56,6 +63,7 @@ interface EventDto {
   description: string;
   source: string;
   isCustomerVisible: boolean;
+  occurredAt: string;
 }
 
 interface ShipmentDto {
@@ -831,6 +839,64 @@ describe('scheduling a pickup with the courier', () => {
     const row = await prisma.shipment.findUniqueOrThrow({ where: { shipmentNumber: docketed } });
     expect(row.status).toBe('AWB_ASSIGNED');
     expect(await providerOperationRepository.listFor('Shipment', row.id)).toEqual([]);
+  });
+
+  it('reads a pickup day and a scan time typed in India time, on a UTC server (A-082 class)', async () => {
+    const order = await paidOrder(1);
+    const parcel = await booked(order.orderNumber);
+
+    const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = 'UTC';
+    let pickup: request.Response;
+    let collected: request.Response;
+    try {
+      // G1: this process reads a zone-less time as UTC, as the VPS does.
+      expect(new Date('2027-04-01T10:00').toISOString()).toBe('2027-04-01T10:00:00.000Z');
+      pickup = await post(`/shipments/${enc(parcel.shipmentNumber)}/pickup`, {
+        pickupDate: '2031-01-16',
+      });
+      collected = await post(`/shipments/${enc(parcel.shipmentNumber)}/status`, {
+        status: 'PICKED_UP',
+        occurredAt: '2031-01-16T10:00',
+        isCustomerVisible: true,
+      });
+    } finally {
+      process.env.TZ = before;
+    }
+
+    expect(pickup.status, JSON.stringify(pickup.body)).toBe(200);
+    // A day is its first moment in India: 00:00 IST on 16 January.
+    expect((pickup.body.data as ShipmentDto).pickupScheduledAt).toBe('2031-01-15T18:30:00.000Z');
+
+    expect(collected.status, JSON.stringify(collected.body)).toBe(200);
+    const event = (collected.body.data as ShipmentDto).events.find(
+      (entry) => entry.status === 'PICKED_UP',
+    );
+    expect(event?.occurredAt).toBe('2031-01-16T04:30:00.000Z');
+  });
+
+  it('asks Shiprocket for the pickup day India names, never its UTC day (A-082 class)', async () => {
+    const sent: { url: string; body: unknown }[] = [];
+    const http: ShippingHttpClient = {
+      async request({ url, body }) {
+        sent.push({ url, body: body === undefined ? null : (JSON.parse(body) as unknown) });
+        return url.endsWith('/auth/login')
+          ? { status: 200, body: { token: 'test-only-token' } }
+          : { status: 200, body: { pickup_status: 1, response: { pickup_token_number: 'PT1' } } };
+      },
+    };
+    const shiprocket = new ShiprocketShippingDriver(http, {
+      email: 'desk@example.com',
+      password: 'test-only-password',
+      webhookToken: 'test-only-webhook-token',
+      baseUrl: 'https://shiprocket.test/v1/external',
+    });
+
+    // What `pickupDate: '2031-01-16'` now becomes: 00:00 IST, which is still the 15th in UTC.
+    await shiprocket.schedulePickup('SR-1', istDayStart('2031-01-16'));
+
+    const pickup = sent.find((entry) => entry.url.endsWith('/courier/generate/pickup'));
+    expect(pickup?.body).toEqual({ shipment_id: ['SR-1'], pickup_date: ['2031-01-16'] });
   });
 });
 

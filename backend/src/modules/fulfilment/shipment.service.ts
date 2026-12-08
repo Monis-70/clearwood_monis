@@ -8,6 +8,7 @@ import type {
   ShipmentCancelInput,
   ShipmentCreateInput,
 } from '@shared/schemas/fulfilment';
+import { istDateString } from '@shared/time';
 import type { CourierOptionDto, ShipmentTrackingDto } from '@shared/types/fulfilment';
 
 import { logger } from '../../config/logger';
@@ -760,7 +761,8 @@ export const shipmentService = {
         operation: 'schedulePickup',
         entityType: 'Shipment',
         entityId: shipment.id,
-        ...(input.pickupDate ? { salt: input.pickupDate.toISOString().slice(0, 10) } : {}),
+        // The pickup DAY, as India names it (S4).
+        ...(input.pickupDate ? { salt: istDateString(input.pickupDate) } : {}),
       },
       (driver) =>
         driver.schedulePickup(shipment.providerShipmentId!, input.pickupDate ?? undefined),

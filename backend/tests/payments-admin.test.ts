@@ -447,4 +447,30 @@ describe('split rules', () => {
       'NOT_FOUND',
     );
   });
+
+  it('reads a rule window and a hold typed in India time, on a UTC server (A-082 class)', async () => {
+    const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = 'UTC';
+    let rule: SplitRule;
+    try {
+      // G1: this process reads a zone-less time as UTC, as the VPS does.
+      expect(new Date('2027-04-01T10:00').toISOString()).toBe('2027-04-01T10:00:00.000Z');
+      rule = await createRule('april-window', {
+        startsAt: '2027-04-01T10:00',
+        endsAt: '2027-04-30',
+        onHold: true,
+        onHoldUntil: '2027-05-15',
+      });
+    } finally {
+      process.env.TZ = before;
+    }
+
+    expect(rule).toMatchObject({
+      startsAt: '2027-04-01T04:30:00.000Z',
+      // A rule is in force while `endsAt >= now`: the whole IST 30th, to its last millisecond.
+      endsAt: '2027-04-30T18:29:59.999Z',
+      // Held through the whole IST 15th: released at 00:00 IST on 16 May.
+      onHoldUntil: '2027-05-15T18:30:00.000Z',
+    });
+  });
 });

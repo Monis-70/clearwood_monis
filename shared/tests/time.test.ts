@@ -8,11 +8,14 @@ import {
   isDateOnly,
   istDateString,
   istDayStart,
+  istInstantSchema,
   istLocalToInstant,
   istNextDayStart,
   istParts,
   istRangeEndSchema,
   istRangeStartSchema,
+  istWindowEndInclusiveSchema,
+  istWindowEndSchema,
 } from '../src/time';
 
 /** 1 April 2027, 00:30 IST: still 31 March in UTC, and the first half hour of FY 2027-28. */
@@ -199,5 +202,68 @@ describe('range bounds in a query', () => {
     expect(range.safeParse({ from: '2027-02-30T10:00' }).success).toBe(false);
     expect(range.safeParse({ to: '2027-03-31 24:00' }).success).toBe(false);
     expect(range.safeParse({ to: 'soon' }).success).toBe(false);
+  });
+});
+
+describe('instants and windows an admin enters (A-082 class)', () => {
+  const window = z.object({
+    at: istInstantSchema.optional(),
+    endsAt: istWindowEndSchema.nullish(),
+    lastAt: istWindowEndInclusiveSchema.nullish(),
+  });
+
+  it('reads a date-time without a zone as IST wall-clock time on a UTC host', () => {
+    useZone('UTC');
+    // G1: this process really reads a zone-less time as UTC, so IST is not the host's reading.
+    expect(new Date('2027-04-01T10:00').toISOString()).toBe('2027-04-01T10:00:00.000Z');
+
+    const parsed = window.parse({
+      at: '2027-04-01T10:00',
+      endsAt: '2027-04-30 18:00',
+      lastAt: '2027-04-30T23:59:30',
+    });
+    expect(parsed.at?.toISOString()).toBe('2027-04-01T04:30:00.000Z');
+    expect(parsed.endsAt?.toISOString()).toBe('2027-04-30T12:30:00.000Z');
+    expect(parsed.lastAt?.toISOString()).toBe('2027-04-30T18:29:30.000Z');
+  });
+
+  it('takes a date-only day as its first moment, or as its whole day for a window end', () => {
+    useZone('UTC');
+    const parsed = window.parse({ at: '2027-04-01', endsAt: '2027-04-30', lastAt: '2027-04-30' });
+
+    expect(parsed.at?.toISOString()).toBe('2027-03-31T18:30:00.000Z');
+    // Kept while `endsAt > now`: closed from 00:00 IST on 1 May.
+    expect(parsed.endsAt?.toISOString()).toBe('2027-04-30T18:30:00.000Z');
+    // Kept while `endsAt >= now`: its last millisecond, so 00:00 IST on 1 May is outside too.
+    expect(parsed.lastAt?.toISOString()).toBe('2027-04-30T18:29:59.999Z');
+    expect(istDateString(parsed.lastAt!)).toBe('2027-04-30');
+    expect(parsed.endsAt!.getTime() - parsed.lastAt!.getTime()).toBe(1);
+  });
+
+  it('passes an instant and a Date through, and keeps null and a missing value', () => {
+    const parsed = window.parse({
+      at: '2027-04-01T10:00:00.000Z',
+      endsAt: '2027-04-30T23:00:00+05:30',
+      lastAt: BOUNDARY,
+    });
+    expect(parsed.at?.toISOString()).toBe('2027-04-01T10:00:00.000Z');
+    expect(parsed.endsAt?.toISOString()).toBe('2027-04-30T17:30:00.000Z');
+    expect(parsed.lastAt?.toISOString()).toBe(BOUNDARY.toISOString());
+
+    expect(window.parse({ endsAt: null, lastAt: null })).toEqual({ endsAt: null, lastAt: null });
+    expect(window.parse({})).toEqual({});
+  });
+
+  it('refuses a day or a time that does not exist instead of rolling it over', () => {
+    for (const value of [
+      '2027-02-30',
+      '2027-02-29T10:00',
+      '2027-04-31 09:00',
+      '2027-04-01T24:00',
+    ]) {
+      expect(window.safeParse({ at: value }).success, value).toBe(false);
+      expect(window.safeParse({ endsAt: value }).success, value).toBe(false);
+      expect(window.safeParse({ lastAt: value }).success, value).toBe(false);
+    }
   });
 });

@@ -18,6 +18,7 @@ import {
   STOCK_STATUSES,
   VISIBILITIES,
 } from '../enums';
+import { istInstantSchema, istWindowEndInclusiveSchema } from '../time';
 import type { CategoryNode, NavigationNode } from '../types/catalog';
 
 import {
@@ -348,8 +349,9 @@ const priceAdjustmentBaseSchema = z.object({
   attributeValueId: idSchema.nullish(),
   minQty: z.number().int().min(1).nullish(),
   maxQty: z.number().int().min(1).nullish(),
-  startsAt: z.coerce.date().nullish(),
-  endsAt: z.coerce.date().nullish(),
+  /** Applies while `startsAt <= now <= endsAt`: a date-only `endsAt` ends 23:59:59.999 IST. */
+  startsAt: istInstantSchema.nullish(),
+  endsAt: istWindowEndInclusiveSchema.nullish(),
   conditionsJson: z.string().nullish(),
   note: z.string().max(500).nullish(),
 });

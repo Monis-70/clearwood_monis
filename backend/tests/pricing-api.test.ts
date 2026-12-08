@@ -575,6 +575,61 @@ describe('admin simulate and explain', () => {
   });
 });
 
+describe('pricing windows typed in India time (A-082 class)', () => {
+  /** Runs `fn` with the process in UTC, as the VPS runs (its TZ is not pinned). */
+  async function onUtcHost<T>(fn: () => Promise<T>): Promise<T> {
+    const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = 'UTC';
+    try {
+      // G1: this process reads a zone-less time as UTC, so an IST answer is not the host's.
+      expect(new Date('2027-04-01T10:00').toISOString()).toBe('2027-04-01T10:00:00.000Z');
+      return await fn();
+    } finally {
+      process.env.TZ = before;
+    }
+  }
+
+  it('keeps a coupon for 1 – 30 April from 00:00 IST on the 1st through the whole IST 30th', async () => {
+    const code = `APRIL${Date.now().toString(36).toUpperCase()}`;
+    const created = await onUtcHost(() =>
+      as(superAdmin).post('/api/v1/admin/pricing/coupons').send({
+        code,
+        name: 'April in India',
+        type: 'PERCENT',
+        valueBp: 1_000,
+        startsAt: '2027-04-01',
+        endsAt: '2027-04-30',
+      }),
+    );
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    // The window is closed (`endsAt >= now`), so a whole day ends on its last millisecond.
+    expect(created.body.data).toMatchObject({
+      startsAt: '2027-03-31T18:30:00.000Z',
+      endsAt: '2027-04-30T18:29:59.999Z',
+    });
+
+    const appliedAt = async (now: string): Promise<string | null> => {
+      const response = await onUtcHost(() =>
+        as(superAdmin)
+          .post('/api/v1/admin/pricing/simulate')
+          .send({
+            items: [{ slug: demoSlug, qty: 1 }],
+            couponCode: code,
+            now,
+            includeTrace: false,
+          }),
+      );
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return response.body.data.breakdown.appliedCouponCode ?? null;
+    };
+
+    expect(await appliedAt('2027-04-01T00:00'), '00:00 IST on 1 April').toBe(code);
+    expect(await appliedAt('2027-04-30T23:59'), '23:59 IST on 30 April').toBe(code);
+    expect(await appliedAt('2027-03-31T23:59'), 'the evening before').toBeNull();
+    expect(await appliedAt('2027-05-01T00:00'), '00:00 IST on 1 May').toBeNull();
+  });
+});
+
 describe('admin pricing CRUD and RBAC', () => {
   it('rejects anonymous and customer-realm callers with 401', async () => {
     expect((await request(app).get('/api/v1/admin/pricing/coupons')).status).toBe(401);

@@ -9,6 +9,7 @@ import {
   SHIPPING_CONDITION_TYPES,
   SHIPPING_METHODS,
 } from '../enums';
+import { istInstantSchema, istWindowEndInclusiveSchema } from '../time';
 
 import { versionSchema } from './catalogAdmin';
 import { booleanQuerySchema, idSchema, listQuerySchema, paiseSchema } from './common';
@@ -143,11 +144,14 @@ export const pincodeParamSchema = z.object({
   pincode: z.string().regex(/^[1-9][0-9]{5}$/, 'An Indian pincode is six digits'),
 });
 
-/** The admin simulator may override the clock and the customer group. */
+/**
+ * The admin simulator may override the clock and the customer group. `now` without a zone is IST
+ * wall-clock time; a date-only day is 00:00 IST.
+ */
 export const simulateSchema = quoteRequestSchema.extend({
   customerGroupId: idSchema.optional(),
   customerId: idSchema.optional(),
-  now: z.coerce.date().optional(),
+  now: istInstantSchema.optional(),
   includeTrace: z.boolean().default(true),
 });
 
@@ -177,6 +181,10 @@ export const customerGroupMembersSchema = z.object({
 
 /* ------------------------------------------------------------ price lists */
 
+/**
+ * Every pricing window below applies while `startsAt <= now <= endsAt`, so a date-only `endsAt`
+ * keeps all of that IST day and ends on its last millisecond, 23:59:59.999 IST.
+ */
 export const priceListCreateSchema = z.object({
   code: z
     .string()
@@ -187,8 +195,8 @@ export const priceListCreateSchema = z.object({
   customerGroupId: idSchema.nullish(),
   channel: pricingChannelSchema.default('WEB'),
   priority: z.number().int().min(0).max(10_000).default(100),
-  startsAt: z.coerce.date().nullish(),
-  endsAt: z.coerce.date().nullish(),
+  startsAt: istInstantSchema.nullish(),
+  endsAt: istWindowEndInclusiveSchema.nullish(),
   isActive: z.boolean().default(true),
 });
 
@@ -293,8 +301,8 @@ export const couponBaseSchema = z.object({
   maxDiscountPaise: paiseSchema.nullish(),
   usageLimit: z.number().int().min(1).max(1_000_000).nullish(),
   perCustomerLimit: z.number().int().min(1).max(1_000).nullish(),
-  startsAt: z.coerce.date().nullish(),
-  endsAt: z.coerce.date().nullish(),
+  startsAt: istInstantSchema.nullish(),
+  endsAt: istWindowEndInclusiveSchema.nullish(),
   isActive: z.boolean().default(true),
   isStackable: z.boolean().default(false),
   isAutoApply: z.boolean().default(false),
@@ -336,8 +344,8 @@ export const couponUpdateSchema = z.object({
   maxDiscountPaise: paiseSchema.nullish(),
   usageLimit: z.number().int().min(1).max(1_000_000).nullish(),
   perCustomerLimit: z.number().int().min(1).max(1_000).nullish(),
-  startsAt: z.coerce.date().nullish(),
-  endsAt: z.coerce.date().nullish(),
+  startsAt: istInstantSchema.nullish(),
+  endsAt: istWindowEndInclusiveSchema.nullish(),
   isActive: z.boolean().optional(),
   isStackable: z.boolean().optional(),
   isAutoApply: z.boolean().optional(),
@@ -379,8 +387,8 @@ export const discountRuleCreateSchema = z.object({
   stopFurtherRules: z.boolean().default(false),
   conditions: ruleConditionGroupSchema,
   actions: z.array(discountActionSchema).min(1).max(5),
-  startsAt: z.coerce.date().nullish(),
-  endsAt: z.coerce.date().nullish(),
+  startsAt: istInstantSchema.nullish(),
+  endsAt: istWindowEndInclusiveSchema.nullish(),
   isActive: z.boolean().default(true),
   usageLimit: z.number().int().min(1).max(1_000_000).nullish(),
 });

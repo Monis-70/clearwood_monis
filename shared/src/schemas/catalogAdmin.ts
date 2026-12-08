@@ -14,7 +14,13 @@ import {
   RULE_MATCH_MODES,
   SLUG_ENTITY_TYPES,
 } from '../enums';
-import { istRangeEndSchema, istRangeStartSchema } from '../time';
+import {
+  istInstantSchema,
+  istRangeEndSchema,
+  istRangeStartSchema,
+  istWindowEndInclusiveSchema,
+  istWindowEndSchema,
+} from '../time';
 
 import {
   attributeDataTypeSchema,
@@ -323,7 +329,8 @@ export const productCreateSchema = z.object({
   heightMm: z.number().int().min(0).nullish(),
   seatHeightMm: z.number().int().min(0).nullish(),
   isFeatured: z.boolean().default(false),
-  featuredUntil: z.coerce.date().nullish(),
+  /** Featured while `featuredUntil > now`: a date-only day keeps all of that IST day. */
+  featuredUntil: istWindowEndSchema.nullish(),
   isNewArrival: z.boolean().default(false),
   isSpecialCollection: z.boolean().default(false),
   isBestSeller: z.boolean().default(false),
@@ -348,16 +355,19 @@ export const productCategoriesSchema = z.object({
   categoryIds: z.array(idSchema).max(30).default([]),
 });
 
-/** `publishAt` in the future schedules the product; absent or past publishes it now. */
+/**
+ * `publishAt` in the future schedules the product; absent or past publishes it now. A date-time
+ * without a zone is IST; a date-only day is 00:00 IST.
+ */
 export const productPublishSchema = z.object({
-  publishAt: z.coerce.date().optional(),
+  publishAt: istInstantSchema.optional(),
 });
 
 /** The merchandising state a bulk action may set; at least one field. */
 export const merchandisingSchema = z
   .object({
     isFeatured: z.boolean().optional(),
-    featuredUntil: z.coerce.date().nullish(),
+    featuredUntil: istWindowEndSchema.nullish(),
     isNewArrival: z.boolean().optional(),
     isBestSeller: z.boolean().optional(),
     isSpecialCollection: z.boolean().optional(),
@@ -580,8 +590,9 @@ const collectionFields = z.object({
   mobileBannerMediaId: idSchema.nullish(),
   isActive: z.boolean().default(true),
   position: z.number().int().min(0).max(10_000).default(0),
-  startsAt: z.coerce.date().nullish(),
-  endsAt: z.coerce.date().nullish(),
+  /** Live while `startsAt <= now < endsAt`: a date-only `endsAt` keeps all of that IST day. */
+  startsAt: istInstantSchema.nullish(),
+  endsAt: istWindowEndSchema.nullish(),
   seoTitle: z.string().max(180).nullish(),
   seoDescription: z.string().max(400).nullish(),
 });
@@ -634,8 +645,9 @@ export const priceAdjustmentCreateSchema = z
     attributeValueId: idSchema.nullish(),
     minQty: z.number().int().min(1).nullish(),
     maxQty: z.number().int().min(1).nullish(),
-    startsAt: z.coerce.date().nullish(),
-    endsAt: z.coerce.date().nullish(),
+    /** Applies while `startsAt <= now <= endsAt`: a date-only `endsAt` ends 23:59:59.999 IST. */
+    startsAt: istInstantSchema.nullish(),
+    endsAt: istWindowEndInclusiveSchema.nullish(),
     note: noteField,
   })
   .superRefine((value, ctx) => {
@@ -663,8 +675,8 @@ export const priceAdjustmentUpdateSchema = z.object({
   valueBp: z.number().int().nullish(),
   minQty: z.number().int().min(1).nullish(),
   maxQty: z.number().int().min(1).nullish(),
-  startsAt: z.coerce.date().nullish(),
-  endsAt: z.coerce.date().nullish(),
+  startsAt: istInstantSchema.nullish(),
+  endsAt: istWindowEndInclusiveSchema.nullish(),
   note: noteField,
   version: versionSchema,
 });

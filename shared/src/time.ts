@@ -131,17 +131,27 @@ export function istLocalToInstant(value: string): Date | null {
   );
 }
 
-/* ------------------------------------------------------------ range bounds */
+/* ---------------------------------------------------- range bounds and instants */
 
-function rangeBound(edge: 'start' | 'end') {
+type Edge = 'start' | 'end' | 'endInclusive';
+
+/**
+ * What a date or a time typed into a request means. A day or a time that does not exist is
+ * refused, never rolled into the next one; a date-time without a zone is IST wall-clock time; a
+ * value with its own zone, or a `Date`, is already an instant and passes unchanged. A date-only
+ * day is its first moment for a `start`; for an end it keeps the whole IST day: the next day's
+ * first moment for an exclusive `end`, its own last millisecond for an `endInclusive`.
+ */
+function istReading(edge: Edge) {
   return (value: unknown): unknown => {
     if (typeof value !== 'string') return value;
     const text = value.trim();
 
-    // A day or a time that does not exist is refused, never rolled into the next one.
     if (DATE_ONLY.test(text)) {
       if (!isDateOnly(text)) return new Date(Number.NaN);
-      return edge === 'start' ? istDayStart(text) : istNextDayStart(text);
+      if (edge === 'start') return istDayStart(text);
+      const next = istNextDayStart(text);
+      return edge === 'end' ? next : new Date(next.getTime() - 1);
     }
     if (LOCAL_DATE_TIME.test(text)) return istLocalToInstant(text) ?? new Date(Number.NaN);
 
@@ -153,10 +163,37 @@ function rangeBound(edge: 'start' | 'end') {
  * The START of a date range (inclusive). A date-only `YYYY-MM-DD` is 00:00 IST that day, a
  * date-time without a zone is IST wall-clock time, and an ISO 8601 instant passes unchanged.
  */
-export const istRangeStartSchema = z.preprocess(rangeBound('start'), z.coerce.date());
+export const istRangeStartSchema = z.preprocess(istReading('start'), z.coerce.date());
 
 /**
  * The END of a date range, always EXCLUSIVE. A date-only `YYYY-MM-DD` keeps that whole IST day
  * (the range stops at 00:00 IST on the day after); an instant is the first moment left out.
  */
-export const istRangeEndSchema = z.preprocess(rangeBound('end'), z.coerce.date());
+export const istRangeEndSchema = z.preprocess(istReading('end'), z.coerce.date());
+
+/**
+ * A moment an admin enters (S4): a single instant (`publishAt`, `scheduledAt`, `occurredAt`, a
+ * pickup day, the simulator's `now`) or the START of a window (`startsAt`). A date-only
+ * `YYYY-MM-DD` is 00:00 IST that day, a date-time without a zone is IST wall-clock time, an ISO
+ * 8601 instant passes unchanged, and a day or a time that does not exist is refused.
+ */
+export const istInstantSchema = z.preprocess(istReading('start'), z.coerce.date());
+
+/**
+ * The END of a window the service keeps open while `end > now` (banners, blocks, announcements,
+ * collections, a page's `expiresAt`, `featuredUntil`, a payout's `onHoldUntil`). A date-only day
+ * keeps that whole IST day: the window closes at 00:00 IST on the next one. Otherwise as
+ * `istInstantSchema`.
+ */
+export const istWindowEndSchema = z.preprocess(istReading('end'), z.coerce.date());
+
+/**
+ * The END of a window the service keeps open while `end >= now` (the pricing windows: price
+ * adjustments, price lists, coupons, discount rules, split rules). A date-only day keeps that whole
+ * IST day: it ends on its last millisecond, 23:59:59.999 IST, so 00:00 IST on the next day is
+ * outside, exactly as with an exclusive end. Otherwise as `istInstantSchema`.
+ */
+export const istWindowEndInclusiveSchema = z.preprocess(
+  istReading('endInclusive'),
+  z.coerce.date(),
+);

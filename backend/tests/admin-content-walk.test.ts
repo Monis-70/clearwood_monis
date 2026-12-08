@@ -159,6 +159,61 @@ describe('the page builder', () => {
   });
 });
 
+describe('a schedule typed in India time (A-082 class)', () => {
+  const slug = `walk-ist-${tag}`;
+  const pageIds: string[] = [];
+
+  afterAll(async () => {
+    await prisma.page.deleteMany({ where: { id: { in: pageIds } } });
+  });
+
+  /** The IST wall clock of an instant, as a datetime-local field shows it: `2027-04-01T10:00`. */
+  function istWallClock(instant: Date): string {
+    const ist = new Date(instant.getTime() + 330 * 60_000).toISOString();
+    return `${ist.slice(0, 10)}T${ist.slice(11, 16)}`;
+  }
+
+  it('puts a page live at the IST time it was scheduled for, on a UTC server', async () => {
+    const created = expectOk(await as.post('/cms/pages', { slug, title: 'IST page' }), 201);
+    pageIds.push(created.id);
+    expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: BLOCK_REGISTRY.RICH_TEXT.defaultConfig,
+      }),
+      201,
+    );
+
+    // Two minutes ago in India, typed without a zone: due now, wherever the server runs.
+    const due = new Date(Math.floor((Date.now() - 120_000) / 60_000) * 60_000);
+    const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = 'UTC';
+    let scheduled: { scheduledAt: string; expiresAt: string; status: string };
+    let live: request.Response;
+    try {
+      // G1: this process reads a zone-less time as UTC, as the VPS does.
+      expect(new Date('2027-04-01T10:00').toISOString()).toBe('2027-04-01T10:00:00.000Z');
+      scheduled = expectOk(
+        await as.post(`/cms/pages/${created.id}/schedule`, {
+          scheduledAt: istWallClock(due),
+          expiresAt: '2099-04-30',
+        }),
+      );
+      live = await request(app).get(`${API}/content/pages/${slug}`);
+    } finally {
+      process.env.TZ = before;
+    }
+
+    expect(scheduled).toMatchObject({
+      status: 'SCHEDULED',
+      scheduledAt: due.toISOString(),
+      // A date-only expiry keeps that whole IST day: the page goes at 00:00 IST on 1 May.
+      expiresAt: '2099-04-30T18:30:00.000Z',
+    });
+    expect(live.status, JSON.stringify(live.body)).toBe(200);
+  });
+});
+
 describe('banners and the announcement bar', () => {
   const bannerIds: string[] = [];
   const announcementIds: string[] = [];

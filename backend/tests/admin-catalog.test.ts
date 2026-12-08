@@ -507,6 +507,53 @@ describe('publishing', () => {
     expect(response.body.data.lastPublishedAt).not.toBeNull();
   });
 
+  it('schedules a publishAt typed without a zone at that time in India, on a UTC server (A-082 class)', async () => {
+    const [taxClass, category, media] = await Promise.all([
+      prisma.taxClass.findFirstOrThrow({ where: { isActive: true, deletedAt: null } }),
+      prisma.category.findFirstOrThrow({ where: { isActive: true, deletedAt: null } }),
+      prisma.media.findFirstOrThrow({ where: { status: 'READY', deletedAt: null } }),
+    ]);
+
+    // A date-only end keeps that whole IST day: featured until 00:00 IST on 1 May.
+    const product = await createProduct({
+      name: 'Scheduled Bench',
+      basePricePaise: 1_299_900,
+      taxClassId: taxClass.id,
+      primaryCategoryId: category.id,
+      isFeatured: true,
+      featuredUntil: '2027-04-30',
+    });
+    await prisma.productMedia.create({
+      data: {
+        productId: product.id,
+        mediaId: media.id,
+        role: 'PRIMARY',
+        primaryMark: true,
+        position: 0,
+      },
+    });
+
+    const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = 'UTC';
+    let response: request.Response;
+    try {
+      // G1: this process reads a zone-less time as UTC, as the VPS does.
+      expect(new Date('2027-04-01T10:00').toISOString()).toBe('2027-04-01T10:00:00.000Z');
+      response = await as(superAdmin)
+        .post(`/api/v1/admin/catalog/products/${product.id}/publish`)
+        .send({ publishAt: '2027-04-01T10:00' });
+    } finally {
+      process.env.TZ = before;
+    }
+
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(response.body.data).toMatchObject({
+      status: 'ACTIVE',
+      publishedAt: '2027-04-01T04:30:00.000Z',
+      featuredUntil: '2027-04-30T18:30:00.000Z',
+    });
+  });
+
   it('scores completeness deterministically', async () => {
     const product = await createProduct({ name: 'Completeness Probe' });
 

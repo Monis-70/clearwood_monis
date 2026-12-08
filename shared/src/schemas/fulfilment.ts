@@ -17,7 +17,7 @@ import {
   SHIPMENT_STATUSES,
   SHIPPING_PROVIDER_DRIVERS,
 } from '../enums';
-import { istRangeEndSchema, istRangeStartSchema } from '../time';
+import { istInstantSchema, istRangeEndSchema, istRangeStartSchema } from '../time';
 
 import { indianPhoneSchema, pincodeSchema, stateCodeSchema } from './cart';
 import { booleanQuerySchema, idSchema, listQuerySchema, paiseSchema } from './common';
@@ -95,7 +95,8 @@ export type AssignAwbInput = z.infer<typeof assignAwbSchema>;
 
 export const schedulePickupSchema = z
   .object({
-    pickupDate: z.coerce.date().optional(),
+    /** The pickup day: a date-only day is 00:00 IST that day, a time without a zone is IST. */
+    pickupDate: istInstantSchema.optional(),
     note: z.string().trim().max(500).optional(),
   })
   .strict();
@@ -116,7 +117,8 @@ export const shipmentStatusSchema = z
     status: z.enum(SHIPMENT_STATUSES),
     description: z.string().trim().max(500).optional(),
     location: z.string().trim().max(120).optional(),
-    occurredAt: z.coerce.date().optional(),
+    /** When it happened: a date-time without a zone is IST, a date-only day 00:00 IST. */
+    occurredAt: istInstantSchema.optional(),
     isCustomerVisible: z.boolean().default(true),
   })
   .strict();
@@ -158,7 +160,10 @@ export const ndrActionSchema = z
   .object({
     action: z.enum(NDR_ACTIONS),
     note: z.string().trim().max(500).optional(),
-    /** Only meaningful for REATTEMPT. */
+    /**
+     * Only meaningful for REATTEMPT, and only the Shiprocket driver reads it (as its UTC day).
+     * TODO (A-091): an IST day, together with the driver's `deferred_date`, in Phase 10.
+     */
     reattemptDate: z.coerce.date().optional(),
   })
   .strict();

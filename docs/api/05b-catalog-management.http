@@ -55,7 +55,8 @@ GET {{api}}/admin/catalog/products?limit=1
 ###
 @productId = {{productPage.response.body.data.0.id}}
 
-### 6. Schedule it: publishedAt in the future means SCHEDULED; the reconciler lists it on time
+### 6. Schedule it: publishedAt in the future means SCHEDULED; the reconciler lists it on time.
+### A time without a zone is India time: "2026-10-01T10:00" is this same instant.
 POST {{api}}/admin/catalog/products/{{productId}}/publish
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
@@ -66,7 +67,8 @@ X-CSRF-Token: {{csrf}}
 POST {{api}}/admin/catalog/products/{{productId}}/publish
 X-CSRF-Token: {{csrf}}
 
-### 8. Bulk merchandising: featured until a date, with the product's own badge
+### 8. Bulk merchandising: featured until a date, with the product's own badge.
+### A date-only "2026-10-15" keeps the whole of 15 October in India (until 00:00 IST on the 16th).
 POST {{api}}/admin/catalog/bulk
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}

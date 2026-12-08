@@ -12,6 +12,7 @@ import {
   PAGE_STATUSES,
   PAGE_TYPES,
 } from '../enums';
+import { istInstantSchema, istWindowEndSchema } from '../time';
 import { booleanQuerySchema, listQuerySchema } from './common';
 import { leadFormKeySchema } from './catalogAdmin';
 
@@ -92,10 +93,14 @@ export const pageListQuerySchema = listQuerySchema.extend({
 });
 export type PageListQuery = z.infer<typeof pageListQuerySchema>;
 
+/**
+ * Live from `scheduledAt` while `expiresAt > now`. A date-time without a zone is IST; a date-only
+ * `scheduledAt` is 00:00 IST, a date-only `expiresAt` keeps all of that IST day.
+ */
 export const pageScheduleSchema = z
   .object({
-    scheduledAt: z.coerce.date(),
-    expiresAt: z.coerce.date().nullish(),
+    scheduledAt: istInstantSchema,
+    expiresAt: istWindowEndSchema.nullish(),
   })
   .strict()
   .refine((input) => !input.expiresAt || input.expiresAt > input.scheduledAt, {
@@ -118,8 +123,9 @@ export const blockCreateSchema = z
     isActive: z.boolean().default(true),
     deviceVisibility: z.enum(DEVICE_VISIBILITIES).default('ALL'),
     config: z.record(z.unknown()).default({}),
-    startsAt: z.coerce.date().nullish(),
-    endsAt: z.coerce.date().nullish(),
+    /** Shown while `startsAt <= now < endsAt`, as every CMS window below. */
+    startsAt: istInstantSchema.nullish(),
+    endsAt: istWindowEndSchema.nullish(),
     anchorId: z
       .string()
       .trim()
@@ -170,8 +176,8 @@ export const bannerCreateSchema = z
     position: z.number().int().min(0).max(999).default(0),
     isActive: z.boolean().default(true),
     deviceVisibility: z.enum(DEVICE_VISIBILITIES).default('ALL'),
-    startsAt: z.coerce.date().nullish(),
-    endsAt: z.coerce.date().nullish(),
+    startsAt: istInstantSchema.nullish(),
+    endsAt: istWindowEndSchema.nullish(),
     targetCategoryIds: z.array(z.string().max(40)).max(50).nullish(),
     targetCollectionIds: z.array(z.string().max(40)).max(50).nullish(),
   })
@@ -222,8 +228,8 @@ export const announcementCreateSchema = z
     backgroundHex: hex.nullish(),
     textHex: hex.nullish(),
     isDismissible: z.boolean().default(true),
-    startsAt: z.coerce.date().nullish(),
-    endsAt: z.coerce.date().nullish(),
+    startsAt: istInstantSchema.nullish(),
+    endsAt: istWindowEndSchema.nullish(),
     isActive: z.boolean().default(true),
     position: z.number().int().min(0).max(999).default(0),
     deviceVisibility: z.enum(DEVICE_VISIBILITIES).default('ALL'),
@@ -350,7 +356,7 @@ export const testimonialCreateSchema = z
     isFeatured: z.boolean().default(false),
     position: z.number().int().min(0).max(999).default(0),
     isActive: z.boolean().default(true),
-    capturedAt: z.coerce.date().nullish(),
+    capturedAt: istInstantSchema.nullish(),
   })
   .strict();
 export type TestimonialCreateInput = z.infer<typeof testimonialCreateSchema>;

@@ -11,7 +11,13 @@ import {
   SPLIT_SCOPES,
   WEBHOOK_STATUSES,
 } from '../enums';
-import { istRangeEndSchema, istRangeStartSchema } from '../time';
+import {
+  istInstantSchema,
+  istRangeEndSchema,
+  istRangeStartSchema,
+  istWindowEndInclusiveSchema,
+  istWindowEndSchema,
+} from '../time';
 
 import { otpCodeSchema } from './auth';
 import { addressCreateSchema, indianPhoneSchema } from './cart';
@@ -239,12 +245,14 @@ const splitRuleShape = {
   recipientKey: z.string().trim().toUpperCase().min(2).max(40),
   priority: z.number().int().min(0).max(10_000).default(100),
   isActive: z.boolean().default(true),
-  startsAt: z.coerce.date().nullish(),
-  endsAt: z.coerce.date().nullish(),
+  /** In force while `startsAt <= now <= endsAt`: a date-only `endsAt` ends 23:59:59.999 IST. */
+  startsAt: istInstantSchema.nullish(),
+  endsAt: istWindowEndInclusiveSchema.nullish(),
   minOrderPaise: paiseSchema.nullish(),
   maxTransferPaise: paiseSchema.nullish(),
   onHold: z.boolean().default(false),
-  onHoldUntil: z.coerce.date().nullish(),
+  /** Held until this moment: a date-only day holds through all of it (released 00:00 IST next). */
+  onHoldUntil: istWindowEndSchema.nullish(),
   notes: z.string().trim().max(500).nullish(),
 };
 
