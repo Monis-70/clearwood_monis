@@ -452,7 +452,9 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
   same holds for the echoed one-time code (`OTP_DEV_CODE_ENABLED`) and the jobs in the API
   (`JOBS_IN_PROCESS`). `NODE_ENV` itself has no default (A-022): a process started without it
   refuses to boot, `check:production` refuses anything but `production`, and every process logs
-  its environment at boot, as a warning when it is not production.
+  its environment at boot, as a warning when it is not production. Production also refuses CSRF
+  switched off (`CSRF_ENABLED` other than `true`) and the demo seed (`SEED_DEMO=true`), at boot and
+  in `check:production` (A-068 part, Phases 4–5).
 
 ---
 

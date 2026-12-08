@@ -4072,3 +4072,31 @@ payload, dedupeKey }) })`, or through the catalogue's helpers in `events/catalog
 - Tests that write and then read a document or a count call `catalogEvents.settled()`; a test of a
   worker-only row drives the drain (`deliver({ includeWorkerOnly: true, … })`), as production's
   `outbox-drain` does.
+
+### The Part A sweep's rules (S4, S5, S6, overflow)
+
+- **Dates in requests (S4).** A request date is read only as ISO 8601, through `shared/src/time.ts`,
+  never `z.coerce.date()` on a raw string. A date-time without a zone is IST wall-clock time; one
+  with `Z` or an offset is the instant it names; a day or a time that does not exist is 422. Choose
+  the schema by what the field means:
+  - `istInstantSchema`: a moment or the start of a window (a date-only value is 00:00 IST);
+  - `istWindowEndSchema`: the end of a window kept open while `end > now` (a date-only day keeps
+    that whole IST day, up to 00:00 IST the next);
+  - `istWindowEndInclusiveSchema`: an end kept open while `end >= now` (the pricing windows; up to
+    23:59:59.999 IST);
+  - `istRangeStartSchema` and `istRangeEndSchema`: list and report filters (half-open).
+
+  Every new date field is classified in `shared/tests/entered-instants.test.ts`, which fails on a
+  request date it does not know.
+
+- **`details.field` (S5, UX-58).** A refusal about one value the client sent names it: the request
+  key, dotted for a list row (`items.0.qty`). A refusal about the record's state, a stale version, a
+  header or a path parameter, or a line the server derived itself, names none.
+- **Column limits (A-023 class).** Every write schema's cap is at most its column; the guard
+  (`backend/tests/request-column-limits.test.ts`) maps each write schema to its model, so a new
+  write schema is added to its `WRITES` map. A field kept in a `TEXT` column whose cap exceeds
+  21,845 characters adds `.superRefine(fitsTextColumn)` (a Hindi character takes three bytes). A
+  derived column (rendered HTML, a path, a generated name) is measured before the write and refused
+  on the request field that made it too long.
+- **Fail closed (S6).** Production refuses at boot, and `npm run check:production` refuses,
+  `CSRF_ENABLED` other than `true` and `SEED_DEMO=true`, beside the development switches (A-022).
