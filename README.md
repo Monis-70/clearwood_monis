@@ -13,7 +13,8 @@ they both consume.
 
 ## Prerequisites
 
-**Node 20+ and npm. That is the entire list.**
+**Node 22.12 or newer and npm. That is the entire list.** (`engines.node` is `>=22.12.0`, the
+floor sanitize-html declares; `npm run preflight` checks it.)
 
 No Docker, no MySQL, no Redis, no S3 bucket, no Razorpay account, no domain. Every external
 dependency sits behind a driver interface selected by an env var, so going live later is a
@@ -933,7 +934,7 @@ the commits; each contract change is in `docs/CONTRACT_CHANGES.md`, each cross-r
 
 ```
 clearwood/
-  backend/            Node 20 + Express 4 + TypeScript + Prisma
+  backend/            Node 22.12+ + Express 4 + TypeScript + Prisma
     prisma/           schema.prisma, migrations/, seed.ts
       seed/           01-settings … 07-demo-catalog, media-assets, data/ (pure data files)
     src/

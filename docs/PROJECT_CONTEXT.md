@@ -552,6 +552,18 @@ import { MediaPicker } from '@/features/media/MediaPicker';
 Do not move, rename or fork it. New behaviour arrives as optional props
 (`multiple`, `kind`, `folderId`, `excludeIds`, `title`) so existing call sites keep working.
 
+### What decodes an upload, and where each kind may go (A-024, Phases 4–5)
+
+- libvips loaders are an allowlist (`image.processor.ts`): every loader is blocked at startup and
+  only JPEG (with Ultra HDR), PNG, WebP, GIF, HEIF (for AVIF) and SVG are let back in. A type added
+  to the upload validator needs its loader family added there.
+- Videos (MP4, WebM) and documents (PDF) are stored exactly as uploaded; no image decoder reads them.
+- The upload validator identifies an ISO-BMFF file by its brands: AVIF is an image, the MP4 family
+  a video, and HEIC/HEIF or an unknown brand is refused (415).
+- A file fills only the slots its kind can: a document is a dimension sheet, a video plays in the
+  VIDEO or 360° slot, an image fills every picture slot (422 `MEDIA_KIND_NOT_ALLOWED`); the public
+  image query resolves IMAGE media only, so a non-image in an image slot drops as a gone image does.
+
 ---
 
 ## 14. Admin catalog contracts (Prompt 5)

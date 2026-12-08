@@ -8,13 +8,13 @@ end.
 
 ## 0. Prerequisites
 
-| Thing   | Version                                    | Why                                                                     |
-| ------- | ------------------------------------------ | ----------------------------------------------------------------------- |
-| Ubuntu  | 22.04 or 24.04                             | what the commands below assume                                          |
-| Node.js | **20 or newer** (`engines.node` is `>=20`) | the app is built and run with it                                        |
-| MySQL   | **8.0**                                    | `utf8mb4_0900_*` collations, `SET PERSIST`                              |
-| Redis   | **7.x**                                    | shared cache and rate limits for the four PM2 workers ([2b](#2b-redis)) |
-| pm2     | latest                                     | process manager                                                         |
+| Thing   | Version                                                                                                   | Why                                                                     |
+| ------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Ubuntu  | 22.04 or 24.04                                                                                            | what the commands below assume                                          |
+| Node.js | **22.12 or newer** (`engines.node` is `>=22.12.0`: sanitize-html declares it, and its parser is ESM-only) | the app is built and run with it                                        |
+| MySQL   | **8.0**                                                                                                   | `utf8mb4_0900_*` collations, `SET PERSIST`                              |
+| Redis   | **7.x**                                                                                                   | shared cache and rate limits for the four PM2 workers ([2b](#2b-redis)) |
+| pm2     | latest                                                                                                    | process manager                                                         |
 
 `sharp` and `argon2` are **native modules**: `npm ci` installs the prebuilt binary for the server's
 platform. sharp's binary carries its own libvips, so the libvips that runs is the one

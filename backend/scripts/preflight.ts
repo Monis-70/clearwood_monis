@@ -6,6 +6,7 @@ import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
 
 import { RELEASE_PATTERN, RELEASE_STAMP_NAME, resolveRelease } from '../src/config/buildIdentity';
+import { satisfiesNodeRange } from '../src/config/nodeVersion';
 import {
   DEVELOPMENT_ONLY_FLAGS,
   findPreflightSecretProblems,
@@ -40,13 +41,6 @@ const record = (name: string, ok: boolean, detail?: string): void => {
 
 /* ------------------------------------------------------------------ node */
 
-function satisfies(version: string, range: string): boolean {
-  const wanted = /(\d+)/.exec(range)?.[1];
-  const actual = /(\d+)/.exec(version.replace(/^v/, ''))?.[1];
-
-  return wanted !== undefined && actual !== undefined && Number(actual) >= Number(wanted);
-}
-
 const engines = (
   JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
     engines?: { node?: string };
@@ -56,7 +50,7 @@ const engines = (
 if (engines?.node) {
   record(
     `node ${process.version} satisfies engines.node "${engines.node}"`,
-    satisfies(process.version, engines.node),
+    satisfiesNodeRange(process.version, engines.node),
   );
 } else {
   record('package.json declares engines.node', false, 'no engines field to check against');

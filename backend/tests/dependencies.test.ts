@@ -4,6 +4,8 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { compareVersions, floorOf, satisfiesNodeRange } from '../src/config/nodeVersion';
+
 /**
  * A-024 — the runtime dependencies that parse what a request carries stay at or above the release
  * that closed each advisory reachable from a request (the triage is in docs/AUDIT.md, Appendix G).
@@ -100,5 +102,59 @@ describe('runtime dependency floors (A-024)', () => {
       meetsFloor(installed, entry.floors),
       `${entry.name} ${installed} is below ${entry.floors.join(' / ')}`,
     ).toBe(true);
+  });
+});
+
+/**
+ * A-024's sibling: `engines.node` said `>=20` while sanitize-html (2.17.7 already) declares
+ * `>=22.12.0` and its htmlparser2 12 `>=20.19.0` (ESM-only, loaded through require(esm)), so the
+ * preflight passed a Node the sanitiser cannot load on - and it compared majors only.
+ */
+describe('the Node floor (A-024)', () => {
+  const repoRoot = path.resolve(backendDir, '..');
+  const read = <T>(file: string): T =>
+    JSON.parse(readFileSync(path.join(repoRoot, file), 'utf8')) as T;
+
+  it('reads engines ranges the way npm writes them, comparing x.y.z', () => {
+    expect(satisfiesNodeRange('v22.12.0', '>=22.12.0')).toBe(true);
+    expect(satisfiesNodeRange('v22.5.1', '>=22.12.0')).toBe(false);
+    expect(satisfiesNodeRange('v20.19.0', '^18 || ^20 || >= 21')).toBe(true);
+    expect(satisfiesNodeRange('v19.0.0', '^18 || ^20 || >= 21')).toBe(false);
+    expect(satisfiesNodeRange('v22.12.0', '>= 0.8.0')).toBe(true);
+    expect(satisfiesNodeRange('v22.12.0', '^20.17.0 || >=22.9.0')).toBe(true);
+    expect(satisfiesNodeRange('v22.12.0', '>=14.0.0 <22')).toBe(false);
+    expect(compareVersions('22.12.0', '22.9.9')).toBeGreaterThan(0);
+  });
+
+  it('declares a floor that every runtime dependency accepts', () => {
+    const declared = read<{ engines?: { node?: string } }>('package.json').engines?.node ?? '';
+    const floor = floorOf(declared);
+    expect(floor, `engines.node is "${declared}", not ">=x.y.z"`).not.toBeNull();
+
+    const lock = read<{
+      packages: Record<
+        string,
+        { dev?: boolean; optional?: boolean; engines?: unknown; version?: string }
+      >;
+    }>('package-lock.json');
+    // Platform builds (sharp's @img/* binaries) are optional and install only where they match;
+    // sharp itself carries the floor they share.
+    const runtime = Object.entries(lock.packages).flatMap(([key, entry]) => {
+      const node = (entry.engines as { node?: unknown } | undefined)?.node;
+      return key.startsWith('node_modules/') &&
+        !entry.dev &&
+        !entry.optional &&
+        typeof node === 'string'
+        ? [{ name: key.replace(/^.*node_modules\//, ''), version: entry.version, node }]
+        : [];
+    });
+    // G1: the lockfile's runtime tree really was read.
+    expect(runtime.length).toBeGreaterThan(20);
+    expect(runtime.map((entry) => entry.name)).toContain('sanitize-html');
+
+    const unmet = runtime
+      .filter((entry) => !satisfiesNodeRange(floor!, entry.node))
+      .map((entry) => `${entry.name}@${entry.version} needs node ${entry.node}`);
+    expect(unmet, `engines.node ${declared} is below what these need`).toEqual([]);
   });
 });
