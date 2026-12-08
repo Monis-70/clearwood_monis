@@ -1,6 +1,7 @@
 import type { PriceBreakdown } from '@shared/types/pricing';
 import type { PriceChangeDto } from '@shared/types/cart';
 
+import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import type { CartWithItems } from '../../repositories/cart.repository';
 import { cartRepository } from '../../repositories/cart.repository';
@@ -49,10 +50,17 @@ export const cartPricingService = {
     return activeLines(cart);
   },
 
-  /** A-049 - the active lines the engine may price: every one that can still be bought. */
+  /**
+   * A-049 - the active lines the engine may price: every one that can still be bought. A-097 - a cart
+   * from before the line cap was kept by its writes may hold more lines than one quote may price
+   * (env refuses CART_MAX_LINES above PRICING_MAX_QUOTE_ITEMS): the first ones are priced and the
+   * cart answers its TOO_MANY_LINES blocker instead of a failed quote.
+   */
   sellableItems(cart: CartWithItems, facts: LineFacts[]): CartLine[] {
     const sellable = new Set(facts.filter((fact) => fact.isSellable).map((fact) => fact.lineId));
-    return this.activeItems(cart).filter((item) => sellable.has(item.id));
+    return this.activeItems(cart)
+      .filter((item) => sellable.has(item.id))
+      .slice(0, env.PRICING_MAX_QUOTE_ITEMS);
   },
 
   /** The quote request for the lines that can still be bought (A-049). */

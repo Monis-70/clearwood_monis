@@ -614,6 +614,15 @@ const envSchema = z
       });
     }
 
+    // A-097: every line a cart may hold is priced by one quote.
+    if (value.CART_MAX_LINES > value.PRICING_MAX_QUOTE_ITEMS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CART_MAX_LINES'],
+        message: `must not exceed PRICING_MAX_QUOTE_ITEMS (${value.PRICING_MAX_QUOTE_ITEMS}): a full cart must still be priced`,
+      });
+    }
+
     if (value.STOREFRONT_REVALIDATE_URL) {
       requireKey(
         'STOREFRONT_REVALIDATE_SECRET',

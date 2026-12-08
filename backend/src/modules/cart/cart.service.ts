@@ -1,5 +1,3 @@
-import type { Prisma } from '@prisma/client';
-
 import type { SaveState } from '@shared/enums';
 import type { CartAddItemInput, CartUpdateItemInput } from '@shared/schemas/cart';
 import type {
@@ -25,6 +23,7 @@ import { optionAvailabilityService } from '../storefront/optionAvailability.serv
 
 import type { CartOwner } from './cartIdentity';
 import { cartIdentity, isGuestActivityStale } from './cartIdentity';
+import { qtyLimit, roomFor, tooManyLines } from './cartLimits';
 import { cartPricingService, parseOptions } from './cartPricing.service';
 import { cartValidationService, type LineFacts } from './cartValidation.service';
 import { assertVersion, writeCart } from './cartWriter';
@@ -121,58 +120,61 @@ export const cartService = {
     input: CartAddItemInput,
   ): Promise<{ cart: CartWithItems; lineId: string }> {
     const resolved = await this.resolveLine(input);
-
-    const existingLines = cart.items.filter((item) => item.saveState === 'IN_CART').length;
-    const known = await cartRepository.findItemByKey(cart.id, resolved.lineKey);
-
-    if (!known && existingLines >= env.CART_MAX_LINES) {
-      throw new AppError(
-        422,
-        'CART_TOO_MANY_LINES',
-        `A cart can hold at most ${env.CART_MAX_LINES} different items`,
-        { max: env.CART_MAX_LINES },
-      );
-    }
-
-    const ceiling = Math.min(
-      resolved.maxOrderQty ?? env.CART_MAX_QTY_PER_LINE,
-      env.CART_MAX_QTY_PER_LINE,
-    );
-    const requested = Math.max(input.qty, resolved.minOrderQty);
-    const qty = Math.min(requested, ceiling);
+    const product = {
+      id: resolved.productId,
+      name: resolved.productName,
+      maxOrderQty: resolved.maxOrderQty,
+    };
 
     // A-129: the line, the cart's count, the add's event row and the counter it moves commit
     // together. Prompt 7 left ProductStat.cartAddCount at zero on purpose; this is where it starts
     // moving, once per add: the counter's row is keyed on the event row. A-092/A-096: on the cart's
-    // claim, so a simultaneous add of this line waits for this one, then tops it up.
+    // claim, so a simultaneous add of this line waits for this one, then tops it up. A-097: the
+    // limits are decided on the lines read under that claim.
     const lineId = await writeCart(cart.id, null, async (tx) => {
-      const existing = await cartRepository.findItemByKey(cart.id, resolved.lineKey, tx);
-      const position = existing?.position ?? (await cartRepository.maxPosition(cart.id, tx)) + 1;
+      const lines = await cartRepository.linesOf(cart.id, tx);
+      const existing = lines.find((line) => line.lineKey === resolved.lineKey);
+      if (!existing && lines.length >= env.CART_MAX_LINES) throw tooManyLines();
 
-      const item = await cartRepository.upsertItem(
-        cart.id,
-        resolved.lineKey,
-        {
-          productId: resolved.productId,
-          variantId: resolved.variantId,
-          qty,
-          selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
-          customizationJson: input.customization ? JSON.stringify(input.customization) : null,
-          customizationHash: resolved.customizationHash,
-          saveState: 'IN_CART',
-          addedUnitPricePaise: resolved.unitPricePaise,
-          addedTotalPaise: resolved.unitPricePaise * qty,
-          productNameSnapshot: resolved.productName,
-          variantNameSnapshot: resolved.variantName,
-          skuSnapshot: resolved.sku,
-          imageMediaIdSnapshot: resolved.imageMediaId,
-          note: input.note ?? null,
-          position,
-        } satisfies Omit<Prisma.CartItemUncheckedCreateInput, 'cartId' | 'lineKey'>,
-        qty,
-        ceiling,
-        tx,
+      const room = roomFor(lines, product, existing?.id ?? null);
+      const inCart = existing?.saveState === 'IN_CART' ? existing.qty : 0;
+      const qty = Math.min(
+        existing ? existing.qty + input.qty : Math.max(input.qty, resolved.minOrderQty),
+        room.max,
       );
+      // Nothing can be added: never a 201 that changed nothing.
+      if (qty <= inCart || qty < resolved.minOrderQty) {
+        throw qtyLimit(product, room, room.others + inCart);
+      }
+
+      const item = existing
+        ? await cartRepository.updateItem(
+            existing.id,
+            { qty, saveState: 'IN_CART', note: input.note ?? null },
+            tx,
+          )
+        : await cartRepository.createItem(
+            {
+              cartId: cart.id,
+              lineKey: resolved.lineKey,
+              productId: resolved.productId,
+              variantId: resolved.variantId,
+              qty,
+              selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
+              customizationJson: input.customization ? JSON.stringify(input.customization) : null,
+              customizationHash: resolved.customizationHash,
+              saveState: 'IN_CART',
+              addedUnitPricePaise: resolved.unitPricePaise,
+              addedTotalPaise: resolved.unitPricePaise * qty,
+              productNameSnapshot: resolved.productName,
+              variantNameSnapshot: resolved.variantName,
+              skuSnapshot: resolved.sku,
+              imageMediaIdSnapshot: resolved.imageMediaId,
+              note: input.note ?? null,
+              position: Math.max(-1, ...lines.map((line) => line.position)) + 1,
+            },
+            tx,
+          );
 
       await cartRepository.recount(cart.id, tx);
       const eventId = await cartRepository.recordEvent(
@@ -207,17 +209,30 @@ export const cartService = {
     if (input.qty === 0) return this.removeItem(cart, lineId, expectedVersion);
 
     await writeCart(cart.id, expectedVersion, async (tx) => {
-      const item = await cartRepository.findItem(cart.id, lineId, tx);
+      const lines = await cartRepository.linesOf(cart.id, tx);
+      const item = lines.find((line) => line.id === lineId);
       if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
 
       if (input.qty !== undefined) {
-        const facts = await cartRepository.findProductFacts([item.productId], tx);
-        const ceiling = Math.min(
-          facts[0]?.maxOrderQty ?? env.CART_MAX_QTY_PER_LINE,
-          env.CART_MAX_QTY_PER_LINE,
-        );
+        const [facts] = await cartRepository.findProductFacts([item.productId], tx);
+        const product = {
+          id: item.productId,
+          name: facts?.name ?? item.productNameSnapshot,
+          maxOrderQty: facts?.maxOrderQty ?? null,
+        };
+        // A-097 - a saved line keeps the per-line limit; one in the cart shares the product's.
+        const room = roomFor(item.saveState === 'IN_CART' ? lines : [], product, item.id);
+        const min = facts?.minOrderQty ?? 1;
+        if (room.max < min) {
+          throw qtyLimit(
+            product,
+            room,
+            room.others + (item.saveState === 'IN_CART' ? item.qty : 0),
+          );
+        }
+
         // On the claim: no other write changes this line meanwhile, so nothing can be lost.
-        const next = Math.min(Math.max(input.qty, facts[0]?.minOrderQty ?? 1), ceiling);
+        const next = Math.min(Math.max(input.qty, min), room.max);
         await cartRepository.updateItem(item.id, { qty: next }, tx);
       }
 
@@ -261,8 +276,24 @@ export const cartService = {
     expectedVersion: number | null = null,
   ): Promise<CartWithItems> {
     await writeCart(cart.id, expectedVersion, async (tx) => {
-      const item = await cartRepository.findItem(cart.id, lineId, tx);
+      const lines = await cartRepository.linesOf(cart.id, tx);
+      const item = lines.find((line) => line.id === lineId);
       if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
+
+      // A-097 - a saved line coming back takes a place in the cart and its product's maximum.
+      if (saveState === 'IN_CART' && item.saveState !== 'IN_CART') {
+        const inCart = lines.filter((line) => line.saveState === 'IN_CART').length;
+        if (inCart >= env.CART_MAX_LINES) throw tooManyLines();
+
+        const [facts] = await cartRepository.findProductFacts([item.productId], tx);
+        const product = {
+          id: item.productId,
+          name: facts?.name ?? item.productNameSnapshot,
+          maxOrderQty: facts?.maxOrderQty ?? null,
+        };
+        const room = roomFor(lines, product, item.id);
+        if (item.qty > room.max) throw qtyLimit(product, room, room.others);
+      }
 
       await cartRepository.updateItem(item.id, { saveState }, tx);
       await cartRepository.recount(cart.id, tx);
@@ -460,7 +491,9 @@ export const cartService = {
       ? product.variants.find((candidate) => candidate.id === variantId)
       : undefined;
 
-    if (variantId && !variant) {
+    // A-097 - a variant switched off (named, or the default) is not for sale: never a line that is
+    // UNAVAILABLE from the moment it is added.
+    if (variantId && (!variant || !variant.isActive)) {
       throw AppError.notFound('That option is not available', { variantId });
     }
 

@@ -29,6 +29,17 @@ export interface QuoteSeen {
   lastQuotedAt: Date;
 }
 
+/** A-097 - what a cart write's limits are decided on, per line. */
+export interface LineRow {
+  id: string;
+  lineKey: string;
+  productId: string;
+  qty: number;
+  saveState: string;
+  position: number;
+  productNameSnapshot: string;
+}
+
 const ADMIN_SORTABLE = [
   'lastActivityAt',
   'createdAt',
@@ -180,6 +191,26 @@ export const cartRepository = {
     client: Prisma.TransactionClient = prisma,
   ): Promise<CartItem | null> {
     return client.cartItem.findFirst({ where: { id: lineId, cartId } });
+  },
+
+  /** A-097 - every line of a cart, read under its claim: what a write's limits are decided on. */
+  linesOf(cartId: string, tx: Prisma.TransactionClient): Promise<LineRow[]> {
+    return tx.cartItem.findMany({
+      where: { cartId },
+      select: {
+        id: true,
+        lineKey: true,
+        productId: true,
+        qty: true,
+        saveState: true,
+        position: true,
+        productNameSnapshot: true,
+      },
+    });
+  },
+
+  createItem(data: Prisma.CartItemUncheckedCreateInput, tx: Prisma.TransactionClient) {
+    return tx.cartItem.create({ data });
   },
 
   findItemByKey(

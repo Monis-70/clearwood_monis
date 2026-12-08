@@ -210,6 +210,15 @@ describe('the environment check at boot', () => {
       'OTP_MAX_PER_HOUR: must be at most OTP_CLIENT_MAX_PER_HOUR (8), the budget of one client',
     );
   });
+
+  it('refuses a cart that may hold more lines than one quote may price (A-097)', async () => {
+    const report = await refusal({ CART_MAX_LINES: '60', PRICING_MAX_QUOTE_ITEMS: '50' });
+
+    expect(report).toContain('Invalid environment configuration:');
+    expect(report).toContain(
+      'CART_MAX_LINES: must not exceed PRICING_MAX_QUOTE_ITEMS (50): a full cart must still be priced',
+    );
+  });
 });
 
 /* ------------------------------------------------------- per-realm origins (A-021) */

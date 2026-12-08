@@ -210,7 +210,13 @@ registry.registerPath({
   responses: {
     201: jsonContent(successBodySchema(cartSchema), 'Cart'),
     ...commonErrorResponses,
-    422: jsonContent(errorBodySchema, 'VARIANT_NOT_RESOLVABLE or a cart limit'),
+    422: jsonContent(
+      errorBodySchema,
+      'VARIANT_NOT_RESOLVABLE; CART_TOO_MANY_LINES (every line counts, saved ones too); ' +
+        'CART_QTY_LIMIT (nothing more of this product fits: `details { limit, field, productId, ' +
+        'inCart }`). A product’s maximum holds across its lines; a quantity over what fits is ' +
+        'lowered to it (A-097)',
+    ),
   },
 });
 
@@ -411,6 +417,7 @@ const lineMove = (
   suffix: string,
   summary: string,
   body?: Parameters<typeof jsonContent>[0],
+  refused?: string,
 ): void => {
   registry.registerPath({
     method: 'post',
@@ -427,16 +434,23 @@ const lineMove = (
       ...staleCart,
       ...notFoundResponse,
       ...commonErrorResponses,
+      ...(refused ? { 422: jsonContent(errorBodySchema, refused) } : {}),
     },
   });
 };
 
 lineMove('save-for-later', 'Move a line to the "saved for later" list on the same cart');
-lineMove('move-to-cart', 'Move a saved-for-later line back into the cart');
+lineMove(
+  'move-to-cart',
+  'Move a saved-for-later line back into the cart',
+  undefined,
+  'CART_TOO_MANY_LINES or CART_QTY_LIMIT: the cart has no room for it (A-097)',
+);
 lineMove(
   'move-to-wishlist',
   'Move a line to a wishlist (the default list unless `wishlistId` is given)',
   moveToWishlistSchema,
+  'PRODUCT_UNAVAILABLE: the line’s product can no longer be bought (A-049)',
 );
 
 registry.registerPath({

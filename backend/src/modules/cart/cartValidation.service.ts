@@ -73,6 +73,8 @@ export const cartValidationService = {
     }
 
     const serviceability = cart.pincode ? await shippingService.serviceability(cart.pincode) : null;
+    // A-097 - a product's maximum holds across its lines: each gets what the lines before it left.
+    const usedByProduct = new Map<string, number>();
 
     for (const fact of facts) {
       const line = (
@@ -141,21 +143,22 @@ export const cartValidationService = {
         }
       }
 
-      const ceiling = Math.min(
-        fact.maxOrderQty ?? env.CART_MAX_QTY_PER_LINE,
-        env.CART_MAX_QTY_PER_LINE,
-      );
+      const used = usedByProduct.get(fact.productId) ?? 0;
+      const byProduct = fact.maxOrderQty === null ? Infinity : fact.maxOrderQty - used;
+      const ceiling = Math.max(0, Math.min(byProduct, env.CART_MAX_QTY_PER_LINE));
+      const limit =
+        byProduct < env.CART_MAX_QTY_PER_LINE ? fact.maxOrderQty! : env.CART_MAX_QTY_PER_LINE;
+      usedByProduct.set(fact.productId, used + Math.min(fact.qty, ceiling));
       if (fact.qty > ceiling) {
-        line(
-          'ABOVE_MAX_QTY',
-          'BLOCKING',
-          `You can order at most ${ceiling} of ${fact.productName}`,
-          {
-            suggestedQty: ceiling,
-          },
-        );
+        line('ABOVE_MAX_QTY', 'BLOCKING', `You can order at most ${limit} of ${fact.productName}`, {
+          suggestedQty: ceiling,
+        });
         if (options.autoFix) {
-          fixes.push({ lineId: fact.lineId, action: 'CLAMPED', fromQty: fact.qty, toQty: ceiling });
+          fixes.push(
+            ceiling === 0
+              ? { lineId: fact.lineId, action: 'REMOVED' }
+              : { lineId: fact.lineId, action: 'CLAMPED', fromQty: fact.qty, toQty: ceiling },
+          );
         }
       }
 

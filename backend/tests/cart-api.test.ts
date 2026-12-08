@@ -9,6 +9,7 @@ import { deliver } from '../src/events/outboxDelivery';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { buildLineKey } from '../src/modules/cart/lineKey';
 import { passwordService } from '../src/modules/auth/password.service';
+import { cartRepository } from '../src/repositories/cart.repository';
 import { productStatRepository } from '../src/repositories/searchAnalytics.repository';
 import { mark } from '../src/utils/uniqueMark';
 
@@ -183,7 +184,10 @@ async function fixture(slug: string): Promise<ProductFixture> {
  * A product of this test's own, two variants in stock, so a test may trash it or delete a variant
  * without touching the seeded catalog the other tests share.
  */
-async function disposableProduct(tag: string): Promise<ProductFixture> {
+async function disposableProduct(
+  tag: string,
+  options: { maxOrderQty?: number } = {},
+): Promise<ProductFixture> {
   const unique = `${tag}-${Math.random().toString(36).slice(2, 8)}`;
   const product = await prisma.product.create({
     data: {
@@ -193,6 +197,7 @@ async function disposableProduct(tag: string): Promise<ProductFixture> {
       status: 'ACTIVE',
       visibility: 'PUBLIC',
       basePricePaise: 12_500_00,
+      maxOrderQty: options.maxOrderQty ?? null,
       publishedAt: new Date(Date.now() - 86_400_000),
     },
   });
@@ -1530,4 +1535,194 @@ describe('a line whose product or variant is gone (A-049)', () => {
     expect(lists.body.data[0].items[0]).toMatchObject({ productId: gone.id, product: null });
     expect((await as(session).get(`${API}/cart`)).status).toBe(200);
   }, 60_000);
+});
+
+/* ------------------------------- A-097: the write that would break a limit is the one that keeps it */
+
+describe('cart limits, kept by the write that would break them (A-097)', () => {
+  type Line = { id: string; productId: string; variantId: string | null; qty: number };
+
+  /** Lines a cart may hold from before its writes kept the limits: written directly. */
+  async function legacyLines(cartId: string, count: number): Promise<void> {
+    const start = await prisma.cartItem.count({ where: { cartId } });
+    await prisma.cartItem.createMany({
+      data: Array.from({ length: count }, (_, index) => ({
+        cartId,
+        lineKey: `legacy-${cartId}-${start + index}`,
+        productId: table.id,
+        variantId: table.variantA,
+        qty: 1,
+        saveState: 'IN_CART',
+        productNameSnapshot: 'Legacy line',
+        skuSnapshot: 'LEGACY',
+        position: 100 + start + index,
+      })),
+    });
+  }
+
+  /** Holds the next two reads of a cart until both happened: both writes start from one count. */
+  function bothReadTheCartFirst(): void {
+    const real = cartRepository.findActiveByOwnerKey.bind(cartRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(cartRepository, 'findActiveByOwnerKey').mockImplementation(async (key: string) => {
+      const row = await real(key);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return row;
+    });
+  }
+
+  it('counts a saved line toward CART_MAX_LINES too', async () => {
+    const guest = new Guest();
+    const first = await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA });
+    const cartId = first.body.data.id as string;
+    await legacyLines(cartId, env.CART_MAX_LINES - 1);
+    const saved = await guest.post(`/cart/items/${first.body.data.lines[0].id}/save-for-later`);
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+
+    const over = await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantB });
+    expect(over.status, JSON.stringify(over.body)).toBe(422);
+    expect(over.body.error).toMatchObject({
+      code: 'CART_TOO_MANY_LINES',
+      details: { limit: env.CART_MAX_LINES, field: 'lines' },
+    });
+    expect(await prisma.cartItem.count({ where: { cartId } })).toBe(env.CART_MAX_LINES);
+  });
+
+  it('refuses to move a saved line back into a full cart', async () => {
+    const guest = new Guest();
+    const first = await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA });
+    const lineId = first.body.data.lines[0].id as string;
+    expect((await guest.post(`/cart/items/${lineId}/save-for-later`)).status).toBe(200);
+    // Full from before the limits were kept: every slot in the cart is taken.
+    await legacyLines(first.body.data.id as string, env.CART_MAX_LINES);
+
+    const back = await guest.post(`/cart/items/${lineId}/move-to-cart`);
+    expect(back.status, JSON.stringify(back.body)).toBe(422);
+    expect(back.body.error).toMatchObject({
+      code: 'CART_TOO_MANY_LINES',
+      details: { limit: env.CART_MAX_LINES, field: 'lines' },
+    });
+    expect((await prisma.cartItem.findUniqueOrThrow({ where: { id: lineId } })).saveState).toBe(
+      'SAVED_FOR_LATER',
+    );
+  });
+
+  it('gives the last line to one of two simultaneous adds', async () => {
+    const guest = new Guest();
+    const first = await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA });
+    const cartId = first.body.data.id as string;
+    await legacyLines(cartId, env.CART_MAX_LINES - 2);
+
+    bothReadTheCartFirst();
+    try {
+      const answers = await Promise.all(
+        [
+          { productId: sofa.id, variantId: sofa.variantB },
+          { productId: table.id, variantId: table.variantA },
+        ].map((body) =>
+          request(app).post(`${API}/cart/items`).set('Cookie', guest.cookie).send(body),
+        ),
+      );
+      expect(answers.map((answer) => answer.status).sort()).toEqual([201, 422]);
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(await prisma.cartItem.count({ where: { cartId } })).toBe(env.CART_MAX_LINES);
+  });
+
+  it('keeps a product’s maximum across its lines, and refuses an add that cannot add anything', async () => {
+    const capped = await disposableProduct('cap', { maxOrderQty: 3 });
+    const guest = new Guest();
+    const lineOf = (lines: Line[], variantId: string) =>
+      lines.find((line) => line.variantId === variantId)!;
+
+    const a = await guest.post('/cart/items', {
+      productId: capped.id,
+      variantId: capped.variantA,
+      qty: 2,
+    });
+    expect(a.status).toBe(201);
+    const b = await guest.post('/cart/items', {
+      productId: capped.id,
+      variantId: capped.variantB,
+      qty: 2,
+    });
+    expect(b.status).toBe(201);
+    // Two of the first finish leave room for one of the second: 3 in all.
+    expect(lineOf(b.body.data.lines, capped.variantB).qty).toBe(1);
+
+    const more = await guest.post('/cart/items', {
+      productId: capped.id,
+      variantId: capped.variantB,
+      qty: 1,
+    });
+    expect(more.status, JSON.stringify(more.body)).toBe(422);
+    expect(more.body.error).toMatchObject({
+      code: 'CART_QTY_LIMIT',
+      details: { limit: 3, field: 'qty', productId: capped.id, inCart: 3 },
+    });
+
+    const aLine = lineOf(b.body.data.lines, capped.variantA).id;
+    const patched = await guest.patch(`/cart/items/${aLine}`, { qty: 3 });
+    expect(patched.status).toBe(200);
+    expect(lineOf(patched.body.data.lines, capped.variantA).qty).toBe(2);
+
+    // A cart from before the limits were kept: over the maximum across its lines is a blocker.
+    await prisma.cartItem.updateMany({
+      where: { cartId: b.body.data.id as string },
+      data: { qty: 2 },
+    });
+    const checked = await guest.post('/cart/validate');
+    expect(checked.body.data.isCheckoutReady).toBe(false);
+    expect(checked.body.data.issues).toContainEqual(
+      expect.objectContaining({
+        lineId: lineOf(b.body.data.lines, capped.variantB).id,
+        code: 'ABOVE_MAX_QTY',
+        suggestedQty: 1,
+      }),
+    );
+  });
+
+  it('refuses a variant that is switched off, named or the default', async () => {
+    const product = await disposableProduct('off');
+    await prisma.productVariant.update({
+      where: { id: product.variantB },
+      data: { isActive: false },
+    });
+
+    const named = await new Guest().post('/cart/items', {
+      productId: product.id,
+      variantId: product.variantB,
+    });
+    expect(named.status, JSON.stringify(named.body)).toBe(404);
+    expect(named.body.error.details).toMatchObject({ variantId: product.variantB });
+
+    await prisma.productVariant.update({
+      where: { id: product.variantA },
+      data: { isActive: false },
+    });
+    const byDefault = await new Guest().post('/cart/items', { productId: product.id });
+    expect(byDefault.status, JSON.stringify(byDefault.body)).toBe(404);
+  });
+
+  it('answers a cart over the line cap with its blocking issue, not a failed quote', async () => {
+    const guest = new Guest();
+    const first = await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA });
+    await legacyLines(first.body.data.id as string, env.CART_MAX_LINES);
+
+    const read = await guest.get('/cart');
+    expect(read.status, JSON.stringify(read.body)).toBe(200);
+    expect(read.body.data.issues).toContainEqual(
+      expect.objectContaining({ code: 'TOO_MANY_LINES', severity: 'BLOCKING' }),
+    );
+    expect(read.body.data.isCheckoutReady).toBe(false);
+    expect(read.body.data.breakdown.grandTotalPaise).toBeGreaterThan(0);
+    expect((await guest.post('/cart/validate')).status).toBe(200);
+  });
 });

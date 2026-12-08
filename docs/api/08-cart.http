@@ -40,6 +40,10 @@ Content-Type: application/json
 { "productId": "{{productId}}", "variantId": "{{beigeVelvet}}", "qty": 1 }
 
 ### 5. Add Beige / Cotton again — the SAME lineKey, so qty becomes 2 rather than a third line.
+### A-097: a product's maximum holds across all its lines; a quantity over what still fits is
+### lowered to it, and an add that fits nothing more is 422 CART_QTY_LIMIT
+### (`details { limit, field: "qty", productId, inCart }`). Every line counts toward
+### CART_MAX_LINES, saved ones too (422 CART_TOO_MANY_LINES, `details { limit, field: "lines" }`).
 POST {{api}}/cart/items
 Content-Type: application/json
 
