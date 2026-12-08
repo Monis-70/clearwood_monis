@@ -80,11 +80,12 @@ const mediaSelect = {
 } as const;
 
 export const cmsHydrationRepository = {
+  /** Live READY assets only: one whose upload failed or is still processing has nothing to show. */
   mediaByIds(ids: string[]) {
     if (ids.length === 0) return Promise.resolve([]);
 
     return prisma.media.findMany({
-      where: { id: { in: ids }, deletedAt: null },
+      where: { id: { in: ids }, deletedAt: null, status: 'READY' },
       select: mediaSelect,
     });
   },

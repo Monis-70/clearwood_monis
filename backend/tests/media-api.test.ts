@@ -967,4 +967,38 @@ describe('GET /api/v1/catalog/products/:slug/gallery', () => {
     const response = await request(app).get('/api/v1/catalog/products/not-a-real-product/gallery');
     expect(response.status).toBe(404);
   });
+
+  it('never shows an asset that is not READY (A-055 class)', async () => {
+    const link = await prisma.productMedia.findFirstOrThrow({
+      where: {
+        role: 'GALLERY',
+        variantId: null,
+        attributeValueId: null,
+        product: { deletedAt: null, status: 'ACTIVE' },
+      },
+      include: { product: { select: { slug: true } } },
+      orderBy: { id: 'asc' },
+    });
+    const gallery = async () => {
+      const response = await request(app).get(
+        `/api/v1/catalog/products/${link.product.slug}/gallery`,
+      );
+      expect(response.status).toBe(200);
+      return (response.body.data.items as { mediaId: string }[]).map((item) => item.mediaId);
+    };
+
+    // G1: the same asset is in the gallery while it is READY.
+    expect(await gallery()).toContain(link.mediaId);
+
+    for (const status of ['FAILED', 'PROCESSING']) {
+      await prisma.media.update({ where: { id: link.mediaId }, data: { status } });
+      try {
+        const items = await gallery();
+        expect(items.length, status).toBeGreaterThan(0);
+        expect(items, status).not.toContain(link.mediaId);
+      } finally {
+        await prisma.media.update({ where: { id: link.mediaId }, data: { status: 'READY' } });
+      }
+    }
+  });
 });

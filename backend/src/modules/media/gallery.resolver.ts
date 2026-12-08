@@ -85,10 +85,17 @@ function toItem(row: ProductMediaWithMedia, query: GalleryQuery): GalleryItemDto
   };
 }
 
-/** The sort and filter one product's rows go through, shared by the single and batched paths. */
+/**
+ * The sort and filter one product's rows go through, shared by the single and batched paths. Only
+ * a live READY asset is shown: one whose upload failed or is still processing has no files to
+ * serve (A-055).
+ */
 function orderFor(rows: ProductMediaWithMedia[], query: GalleryQuery): GalleryItemDto[] {
   return rows
-    .filter((row) => row.media.deletedAt === null && isVisible(row, query))
+    .filter(
+      (row) =>
+        row.media.deletedAt === null && row.media.status === 'READY' && isVisible(row, query),
+    )
     .sort((a, b) => {
       const bySpecificity = specificity(a, query) - specificity(b, query);
       if (bySpecificity !== 0) return bySpecificity;

@@ -802,6 +802,51 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
     }
   }, 180_000);
 
+  it('never shows a CMS block image whose asset is deleted or not READY (A-055 class)', async () => {
+    const page = await prisma.page.findUniqueOrThrow({ where: { slug: 'about-us' } });
+    const block = await prisma.pageBlock.create({
+      data: {
+        pageId: page.id,
+        type: 'BANNER_FULL',
+        position: 990,
+        isActive: true,
+        configJson: JSON.stringify({
+          mediaId: media.ready,
+          mobileMediaId: media.failed,
+          headline: 'Made in our own workshop',
+        }),
+      },
+    });
+    const shown = async () => {
+      await dropCaches();
+      const data = await getData('/content/pages/about-us');
+      return (data.blocks as Json[]).find((row) => row.id === block.id)!.data as Json;
+    };
+
+    try {
+      const first = await shown();
+      // G1: the block shows a READY asset, so the null beside it is about the asset.
+      expect(first.media?.id).toBe(media.ready);
+      expect(first.mobileMedia).toBeNull();
+
+      await prisma.pageBlock.update({
+        where: { id: block.id },
+        data: {
+          configJson: JSON.stringify({
+            mediaId: media.deleted,
+            mobileMediaId: media.ready,
+            headline: 'Made in our own workshop',
+          }),
+        },
+      });
+      const second = await shown();
+      expect(second.media).toBeNull();
+      expect(second.mobileMedia?.id).toBe(media.ready);
+    } finally {
+      await prisma.pageBlock.delete({ where: { id: block.id } });
+    }
+  });
+
   it('adds at most one media statement to any payload, a cold swatch map included', async () => {
     const byPath = new Map(surfaces.map((surface) => [surface.path, surface]));
     const countFor = async (surface: Surface) => {
