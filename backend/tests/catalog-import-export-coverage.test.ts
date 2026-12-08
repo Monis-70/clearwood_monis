@@ -1868,6 +1868,61 @@ describe('PRICE_ADJUSTMENT import', () => {
       ],
     );
   });
+
+  it('refuses a row whose name several live rules of its scope share, and updates none of them', async () => {
+    const left = await product('twin-left');
+    const right = await product('twin-right');
+    const twin = `IX twin ${tag}`;
+    const rules = [];
+    for (const [index, target] of [left, right].entries()) {
+      rules.push(
+        await prisma.priceAdjustment.create({
+          data: {
+            name: twin,
+            scope: 'PRODUCT',
+            adjustmentType: 'PERCENT',
+            valueBp: 100 * (index + 1),
+            productId: target.id,
+            isActive: false,
+          },
+        }),
+      );
+    }
+    const [first, second] = rules;
+    const file = ['name,scope,valueBp,productSku', `${twin},PRODUCT,900,${left.sku}`];
+
+    const refused = await commit('PRICE_ADJUSTMENT', file);
+    expect(refused.status).toBe('FAILED');
+    expect(refused.errors).toEqual([
+      {
+        row: 2,
+        column: 'name',
+        message: `Several PRODUCT rules are called "${twin}": give each its own name, then import the file again`,
+      },
+    ]);
+    // Neither rule took the other's place.
+    expect(
+      await prisma.priceAdjustment.findMany({
+        where: { id: { in: [first!.id, second!.id] } },
+        select: { id: true, valueBp: true, productId: true, version: true },
+        orderBy: { valueBp: 'asc' },
+      }),
+    ).toEqual([
+      { id: first!.id, valueBp: 100, productId: left.id, version: 0 },
+      { id: second!.id, valueBp: 200, productId: right.id, version: 0 },
+    ]);
+
+    // A deleted namesake does not count: the one live rule is updated.
+    await prisma.priceAdjustment.update({
+      where: { id: second!.id },
+      data: { deletedAt: new Date() },
+    });
+    const updated = await commit('PRICE_ADJUSTMENT', file);
+    expect(updated.status, JSON.stringify(updated.errors)).toBe('COMPLETED');
+    expect(
+      await prisma.priceAdjustment.findUniqueOrThrow({ where: { id: first!.id } }),
+    ).toMatchObject({ valueBp: 900, productId: left.id, version: 1 });
+  });
 });
 
 describe('INVENTORY import', () => {

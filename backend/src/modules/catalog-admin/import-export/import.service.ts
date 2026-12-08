@@ -989,9 +989,19 @@ const writers: Record<ImportEntity, Writer> = {
     const scope = c.oneOf('scope', PRICE_ADJUSTMENT_SCOPES);
     if (!scope) throw new RowError('scope', 'scope is required');
 
-    const existing = await tx.priceAdjustment.findFirst({
+    // A rule is found by its name within its scope. A name that several live rules share names
+    // none of them: updating whichever came first would give it another rule's target and value.
+    const namesakes = await tx.priceAdjustment.findMany({
       where: { name: data.name, scope, deletedAt: null },
+      take: 2,
     });
+    if (namesakes.length > 1) {
+      throw new RowError(
+        'name',
+        `Several ${scope} rules are called "${data.name}": give each its own name, then import the file again`,
+      );
+    }
+    const existing = namesakes[0] ?? null;
 
     // The stored rule with the file's columns on top, validated like an admin create.
     const input: Record<string, unknown> = existing
