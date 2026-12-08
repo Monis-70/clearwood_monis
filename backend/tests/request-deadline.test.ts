@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
+import { MockPaymentDriver, ProviderCallError } from '../src/drivers/payment';
 import {
   ProviderError,
   ShiprocketShippingDriver,
@@ -285,5 +286,36 @@ describe('outbound calls take the deadline (A-132)', () => {
     expect((failure as ProviderError).kind).toBe('TIMEOUT');
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(sent.filter((url) => url.includes('/courier/track/awb/'))).toHaveLength(1);
+  });
+
+  it('holds the mock payment provider to the same: nothing after the deadline, never past its budget', async () => {
+    const mock = new MockPaymentDriver({ budgetMs: 5_000 });
+    const order = await mock.createOrder({ amountPaise: 10_000, receipt: 'CW/DEADLINE/1' });
+
+    // Out of time before the call: nothing reaches the provider, so it may be asked again.
+    const late = await withDeadline(10, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return mock.fetchOrder(order.providerOrderId).catch((error: unknown) => error);
+    });
+    expect(late).toBeInstanceOf(ProviderCallError);
+    expect((late as ProviderCallError).outcome).toBe('RETRYABLE');
+
+    // A provider that never answers: a read ends at the deadline, a write at the budget.
+    mock.setScenario('unresponsive');
+    let started = Date.now();
+    const read = await withDeadline(200, () =>
+      mock.fetchOrder(order.providerOrderId).catch((error: unknown) => error),
+    );
+    expect((read as ProviderCallError).outcome).toBe('RETRYABLE');
+    expect(Date.now() - started).toBeLessThan(1_500);
+
+    mock.setBudgetMs(150);
+    started = Date.now();
+    const write = await mock
+      .createRefund('pay_DeadlineProbe01', { amountPaise: 1_000 })
+      .catch((error: unknown) => error);
+    expect((write as ProviderCallError).outcome).toBe('UNKNOWN');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(100);
+    expect(Date.now() - started).toBeLessThan(1_500);
   });
 });

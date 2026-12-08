@@ -455,4 +455,96 @@ describe('the job form (A-132, D12)', () => {
     expect(scheduledJobs().map((job) => job.code)).toContain(JOB_CODES.adminJobs);
     expect(JOB_KINDS).toContain(KIND);
   });
+
+  it('fails a job of a kind this release does not know, or with options it no longer takes', async () => {
+    const queue = (kind: string, optionsJson: string, seed: string) =>
+      adminJobRepository.queue({
+        kind,
+        optionsJson,
+        dedupeHash: createHash('sha256').update(`${TAG}:${seed}`).digest('hex'),
+        requestedById: null,
+      });
+
+    const retired = await queue('retired.kind', '{}', 'retired');
+    expect((await adminJobRunner.tick('worker-e')).ran).toEqual({
+      id: retired.id,
+      kind: 'retired.kind',
+      outcome: 'FAILED',
+    });
+    const stale = await queue(KIND, '{"force":true}', 'stale-options');
+    expect((await adminJobRunner.tick('worker-e')).ran?.outcome).toBe('FAILED');
+
+    const rows = await prisma.adminJob.findMany({ where: { id: { in: [retired.id, stale.id] } } });
+    expect(
+      rows.map((row) => [row.id, JSON.parse(row.errorJson!).code, row.runningKind]).sort(),
+    ).toEqual(
+      [
+        [retired.id, 'JOB_KIND_UNKNOWN', null],
+        [stale.id, 'JOB_OPTIONS_INVALID', null],
+      ].sort(),
+    );
+  });
+
+  it('stops a run whose job another runner took, and writes nothing over it', async () => {
+    const { job } = await adminJobService.enqueue({ kind: KIND, options: {}, requestedById: null });
+    const realEvaluate = collectionRulesService.evaluate.bind(collectionRulesService);
+    let taken = false;
+    vi.spyOn(collectionRulesService, 'evaluate').mockImplementation(async (id, options) => {
+      if (!taken) {
+        taken = true;
+        // Its lease ran out while it was busy, and another runner took the job.
+        await prisma.adminJob.update({
+          where: { id: job.id },
+          data: { leaseOwner: 'runner-that-took-it' },
+        });
+      }
+      return realEvaluate(id, options);
+    });
+
+    const tick = await adminJobRunner.tick('runner-that-stalled');
+
+    expect(tick.ran).toEqual({ id: job.id, kind: KIND, outcome: 'LEASE_LOST' });
+    expect(await prisma.adminJob.findUniqueOrThrow({ where: { id: job.id } })).toMatchObject({
+      status: 'RUNNING',
+      leaseOwner: 'runner-that-took-it',
+      progressJson: null,
+      finishedAt: null,
+    });
+
+    // The runner that holds it now ends it.
+    expect(
+      await adminJobRepository.finish(job.id, 'runner-that-took-it', {
+        status: 'SUCCEEDED',
+        finishedAt: new Date(),
+        resultJson: null,
+        errorJson: null,
+      }),
+    ).toBe(true);
+  });
+
+  it('gives up a reindex on its own row too when its workers died on every attempt', async () => {
+    const { job } = await adminJobService.enqueue({
+      kind: 'search.reindex',
+      options: { entityType: 'BRAND' },
+      requestedById: null,
+    });
+    await adminJobRepository.claim(
+      job.id,
+      'search.reindex',
+      'worker-that-died',
+      new Date(Date.now() - 61_000),
+      new Date(Date.now() - 1_000),
+    );
+    await prisma.adminJob.update({
+      where: { id: job.id },
+      data: { attempts: ADMIN_JOB_MAX_ATTEMPTS },
+    });
+
+    expect((await adminJobRunner.tick('worker-alive')).givenUp).toBe(1);
+
+    expect(await prisma.searchIndexJob.findUniqueOrThrow({ where: { id: job.id } })).toMatchObject({
+      status: 'FAILED',
+      errorsJson: JSON.stringify(['The job was given up: its worker stopped on every attempt']),
+    });
+  });
 });

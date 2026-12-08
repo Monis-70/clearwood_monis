@@ -581,6 +581,59 @@ describe('admin search management', () => {
     expect(viaForm).toMatchObject({ status: 'FAILED', error: { code: 'JOB_FAILED' } });
   });
 
+  it('fails a rebuild that could not index every product with REINDEX_INCOMPLETE (A-132)', async () => {
+    vi.spyOn(searchIndexerService, 'buildProductDocument').mockRejectedValueOnce(
+      new Error('broken product'),
+    );
+
+    const response = await as(superAdmin).post(`${API}/admin/search/reindex?entityType=PRODUCT`);
+    await runJob(adminJobsJob, { owner: 'search-test-worker' });
+
+    const id = response.body.data.id as string;
+    const job = (await as(superAdmin).get(`${API}/admin/search/jobs/${id}`)).body.data;
+    expect(job).toMatchObject({
+      status: 'FAILED',
+      failed: 1,
+      error: { code: 'REINDEX_INCOMPLETE' },
+    });
+    // G1: the others were indexed, and the one that was not is named.
+    expect(job.processed).toBeGreaterThan(1);
+    expect(job.result).toMatchObject({
+      failed: 1,
+      errors: [expect.stringContaining('broken product')],
+    });
+    expect(job.progress).toEqual({ processed: job.processed, total: job.total });
+  });
+
+  it('lists recent reindex jobs with the job form fields, rows from before it included (A-132)', async () => {
+    const older = await prisma.searchIndexJob.create({
+      data: {
+        status: 'FAILED',
+        entityType: 'PAGE',
+        total: 3,
+        processed: 3,
+        failed: 1,
+        errorsJson: JSON.stringify(['help-article: broken']),
+        startedAt: new Date(),
+        finishedAt: new Date(),
+      },
+    });
+
+    const listed = await as(superAdmin).get(`${API}/admin/search/jobs`);
+    expect(listed.status).toBe(200);
+    const jobs = listed.body.data as { id: string; kind: string; result: unknown }[];
+    expect(jobs.find((job) => job.id === older.id)).toMatchObject({
+      kind: 'search.reindex',
+      queuedAt: older.createdAt.toISOString(),
+      progress: { processed: 3, total: 3 },
+      result: null,
+      error: { code: 'REINDEX_FAILED', message: 'help-article: broken' },
+    });
+    // The rebuilds this file queued carry their job's result.
+    expect(jobs.some((job) => job.id !== older.id && job.result !== null)).toBe(true);
+    expect(jobs.every((job) => job.kind === 'search.reindex')).toBe(true);
+  });
+
   it('reports top queries, zero-result queries and a CTR', async () => {
     await searchFor('sofa');
     await searchFor(`nothinglikethis${Date.now()}`);
