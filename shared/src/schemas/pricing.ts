@@ -309,7 +309,7 @@ export const couponBaseSchema = z.object({
   firstOrderOnly: z.boolean().default(false),
   appliesTo: couponAppliesToSchema.nullish(),
   description: z.string().max(1_000).nullish(),
-  termsText: z.string().max(4_000).nullish(),
+  termsText: z.string().max(1_000).nullish(),
 });
 
 export const couponCreateSchema = couponBaseSchema.superRefine((value, ctx) => {
@@ -352,7 +352,7 @@ export const couponUpdateSchema = z.object({
   firstOrderOnly: z.boolean().optional(),
   appliesTo: couponAppliesToSchema.nullish(),
   description: z.string().max(1_000).nullish(),
-  termsText: z.string().max(4_000).nullish(),
+  termsText: z.string().max(1_000).nullish(),
   version: versionSchema,
 });
 
@@ -466,7 +466,7 @@ export const shippingPincodeCreateSchema = z.object({
   zoneId: idSchema,
   pincode: z.string().regex(/^[1-9][0-9]{5}$/),
   city: z.string().max(120).nullish(),
-  state: z.string().max(120).nullish(),
+  state: z.string().max(64).nullish(),
   stateCode: z.string().length(2).nullish(),
   isServiceable: z.boolean().default(true),
   codAvailable: z.boolean().default(false),

@@ -38,6 +38,7 @@ import {
 import {
   basisPointsSchema,
   booleanQuerySchema,
+  fitsTextColumn,
   idSchema,
   listQuerySchema,
   paiseSchema,
@@ -307,7 +308,8 @@ export const productCreateSchema = z.object({
   name: nameField,
   subtitle: z.string().max(200).nullish(),
   shortDescription: z.string().max(600).nullish(),
-  description: z.string().max(40_000).nullish(),
+  // A TEXT column: 40,000 characters of English, fewer of Hindi (65,535 bytes).
+  description: z.string().max(40_000).superRefine(fitsTextColumn).nullish(),
   productType: productTypeSchema.default('SIMPLE'),
   visibility: visibilitySchema.default('PUBLIC'),
   brandId: idSchema.nullish(),
@@ -319,7 +321,7 @@ export const productCreateSchema = z.object({
   leadTimeDays: z.number().int().min(0).max(365).nullish(),
   allowCustomization: z.boolean().default(false),
   manufacturedInHouse: z.boolean().default(true),
-  manufacturingNote: z.string().max(2_000).nullish(),
+  manufacturingNote: z.string().max(255).nullish(),
   warrantyMonths: z.number().int().min(0).max(600).nullish(),
   careInstructions: z.string().max(4_000).nullish(),
   assemblyRequired: z.boolean().default(false),

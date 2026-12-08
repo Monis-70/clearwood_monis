@@ -59,3 +59,49 @@ export const paiseSchema = z.number().int().min(0);
 
 /** Rates and percentages are integer basis points: 18% = 1800, 100% = 10000. */
 export const basisPointsSchema = z.number().int().min(0).max(1_000_000);
+
+/**
+ * A MySQL `TEXT` column holds 65,535 BYTES, and utf8mb4 spends up to three of them on a
+ * character a string counts as one (Devanagari, for one): a cap in characters lets a long Hindi
+ * text past the column. A field kept in one adds `.superRefine(fitsTextColumn)` to its cap.
+ */
+export const TEXT_COLUMN_MAX_BYTES = 65_535;
+
+/** The bytes one character (a code point) takes in UTF-8. */
+function utf8Size(char: string): number {
+  const point = char.codePointAt(0) ?? 0;
+  return point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+}
+
+/** The bytes `value` takes in UTF-8, as MySQL stores it. */
+export function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (const char of value) bytes += utf8Size(char);
+  return bytes;
+}
+
+/**
+ * Refuses a string longer than a `TEXT` column holds: 422 `too_big` on the field. Its `maximum` is
+ * in characters, as every other string limit's (A-195: clients say "at most {maximum}
+ * characters"): as many characters of THIS text as the bytes hold, never splitting one - 21,845
+ * for Hindi, where English would have room for 65,535.
+ */
+export function fitsTextColumn(value: string, ctx: z.RefinementCtx): void {
+  if (utf8ByteLength(value) <= TEXT_COLUMN_MAX_BYTES) return;
+
+  let bytes = 0;
+  let fit = 0;
+  for (const char of value) {
+    bytes += utf8Size(char);
+    if (bytes > TEXT_COLUMN_MAX_BYTES) break;
+    fit += char.length;
+  }
+
+  ctx.addIssue({
+    code: z.ZodIssueCode.too_big,
+    type: 'string',
+    maximum: fit,
+    inclusive: true,
+    message: `This is too long to save: at most ${fit} characters of this text fit`,
+  });
+}

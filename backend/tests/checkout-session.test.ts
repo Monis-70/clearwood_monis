@@ -807,6 +807,35 @@ describe('opening a checkout', () => {
     expect((await open({ phone: newContact().phone })).status).toBe(201);
   });
 
+  it('refuses an address or a contact longer than the order keeps, at init (A-023 class)', async () => {
+    const shopper = new Shopper();
+    const added = await shopper.post('/cart/items', { ...(await lineOf('chai-balcony-table')) });
+    const cartId = added.body.data.id as string;
+    const open = (body: object) =>
+      shopper.post('/checkout/init', {
+        contact: newContact(),
+        shippingAddress: MUMBAI,
+        sameAsShipping: true,
+        ...body,
+      });
+
+    // A 65-character state (OrderAddress.state holds 64) opened the session and failed only when
+    // the order was written; a 192-character email (contactEmail holds 191) failed in MySQL.
+    const refusals: Array<[object, string]> = [
+      [{ shippingAddress: { ...MUMBAI, state: 'M'.repeat(65) } }, 'shippingAddress.state'],
+      [{ contact: { email: `${'a'.repeat(180)}@example.com` } }, 'contact.email'],
+    ];
+    for (const [body, path] of refusals) {
+      const response = await open(body);
+      expect(response.status, JSON.stringify(response.body)).toBe(422);
+      expect(response.body.error.code).toBe('VALIDATION_ERROR');
+      expect(response.body.error.details).toEqual([
+        expect.objectContaining({ path, code: 'too_big' }),
+      ]);
+    }
+    expect(await prisma.checkoutSession.count({ where: { cartId } })).toBe(0);
+  });
+
   it('refuses a shipping pincode the admin has marked as not delivered to', async () => {
     const zone = await prisma.shippingZone.findFirstOrThrow({ where: { code: 'REST_OF_INDIA' } });
     const marked = await as(superAdmin).post('/admin/pricing/shipping-pincodes').send({

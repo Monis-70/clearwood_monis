@@ -24,6 +24,8 @@ GET {{api}}/admin/media/config
 ### 3. Upload a file.
 ### REST Client builds the multipart body from the boundary below — point the path at any
 ### local image. `files` is the field name; repeat the part to upload several at once.
+### `folderPath` (created as needed) is at most 147 characters: every storage key starts with it
+### and must fit `Media.path` (255). Longer is 422 VALIDATION_ERROR on folderPath, before any work.
 # @name upload
 POST {{api}}/admin/media/upload
 X-CSRF-Token: {{csrf}}

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { MEDIA_FOLDER_PATH_MAX_LENGTH } from '../constants';
 import { MEDIA_SOURCES, MEDIA_STATUSES, MEDIA_USAGE_TYPES } from '../enums';
 import { istRangeEndSchema, istRangeStartSchema } from '../time';
 
@@ -57,7 +58,7 @@ export type MediaUpdateInput = z.infer<typeof mediaUpdateSchema>;
 
 export const mediaUploadMetaSchema = z.object({
   folderId: idSchema.optional(),
-  folderPath: z.string().trim().max(400).optional(),
+  folderPath: z.string().trim().max(MEDIA_FOLDER_PATH_MAX_LENGTH).optional(),
   altText: z.string().trim().max(300).optional(),
   title: z.string().trim().max(200).optional(),
   tags: z
@@ -87,7 +88,7 @@ export const mediaPresignSchema = z.object({
   fileName: z.string().trim().min(1).max(200),
   contentType: z.string().trim().min(3).max(120),
   sizeBytes: z.number().int().min(1),
-  folderPath: z.string().trim().max(400).optional(),
+  folderPath: z.string().trim().max(MEDIA_FOLDER_PATH_MAX_LENGTH).optional(),
 });
 export type MediaPresignInput = z.infer<typeof mediaPresignSchema>;
 

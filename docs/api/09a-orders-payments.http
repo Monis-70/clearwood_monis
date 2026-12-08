@@ -34,7 +34,9 @@ GET {{api}}/cart
 ### ------------------------------------------------------- checkout
 
 ### 4. Open a checkout. Validates the cart with autoFix OFF and refuses on any BLOCKING issue,
-### snapshots the address, checks serviceability, and remembers the hash of the quote.
+### snapshots the address, checks serviceability, and remembers the hash of the quote. No field may
+### be longer than the order keeps it (`contact.email` 191 characters, an address `state` 64): a
+### longer one is 422 VALIDATION_ERROR on its path here, never a failure when the order is placed.
 # @name checkout
 POST {{api}}/checkout/init
 Content-Type: application/json

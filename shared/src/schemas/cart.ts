@@ -163,7 +163,7 @@ export const addressCreateSchema = z.object({
   line2: z.string().trim().max(200).nullish(),
   landmark: z.string().trim().max(120).nullish(),
   city: z.string().trim().min(2).max(80),
-  state: z.string().trim().min(2).max(80),
+  state: z.string().trim().min(2).max(64),
   stateCode: stateCodeSchema,
   pincode: pincodeSchema,
   country: z.string().trim().length(2).default('IN'),

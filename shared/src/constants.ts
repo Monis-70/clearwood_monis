@@ -172,6 +172,13 @@ export const SYSTEM_MEDIA_FOLDERS = [
 /** Longest edge of a stored original; anything larger is downscaled on upload. */
 export const MAX_MEDIA_DEPTH = 4;
 
+/**
+ * The longest folder path an upload may name ("products/sofas/fabric"). Every storage key starts
+ * with it and adds at most 108 characters (`/yyyy/mm/`, the asset's id, its file name, a rendition
+ * label and an extension) to fit `Media.path`'s 255.
+ */
+export const MEDIA_FOLDER_PATH_MAX_LENGTH = 147;
+
 /** The widest mega-menu the storefront lays out; navigation items may use columns 0..this. */
 export const NAVIGATION_MENU_COLUMN_MAX = 10;
 

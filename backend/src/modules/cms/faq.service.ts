@@ -12,8 +12,10 @@ import type {
   HelpCategoryCreateInput,
   HelpCategoryUpdateInput,
 } from '@shared/schemas/cms';
+import { utf8ByteLength } from '@shared/schemas/common';
 
 import { prisma } from '../../config/prisma';
+import { TEXT_MAX_BYTES } from '../../db/columnSizes';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { faqRepository, helpRepository } from '../../repositories/faq.repository';
@@ -385,13 +387,26 @@ export const helpService = {
     return helpRepository.listArticles(filter);
   },
 
-  /** Markdown is rendered and sanitised HERE, at write time. Read paths never run a parser. */
+  /**
+   * Markdown is rendered and sanitised HERE, at write time. Read paths never run a parser. The HTML
+   * is longer than its Markdown and has a TEXT column of its own, so an article whose Markdown fits
+   * but whose HTML would not is refused on the field the editor wrote (the A-023 class).
+   */
   async renderBody(bodyMarkdown: string): Promise<string> {
-    return sanitizeRichHtml(markdown.render(bodyMarkdown), {
+    const html = sanitizeRichHtml(markdown.render(bodyMarkdown), {
       iframeHosts: await cmsCacheService.iframeHosts(),
       // A help article has no reason to embed a third-party frame.
       allowIframes: false,
     });
+    if (utf8ByteLength(html) > TEXT_MAX_BYTES) {
+      throw new AppError(
+        422,
+        'VALUE_TOO_LONG',
+        'This article is too long once formatted: shorten it or split it in two',
+        { field: 'bodyMarkdown' },
+      );
+    }
+    return html;
   },
 
   async createArticle(input: HelpArticleCreateInput) {

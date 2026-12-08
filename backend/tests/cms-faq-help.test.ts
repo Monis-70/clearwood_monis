@@ -300,6 +300,48 @@ describe('the help centre over HTTP', () => {
     }
   });
 
+  /** A TEXT column holds 65,535 bytes: the Markdown, and the HTML rendered from it, must fit. */
+  it('refuses an article too long for its column, on the field the editor wrote (A-023 class)', async () => {
+    const category = await prisma.helpCategory.findFirstOrThrow({ where: { deletedAt: null } });
+    const write = (bodyMarkdown: string) =>
+      post(superAdmin, '/cms/help/articles', {
+        helpCategoryId: category.id,
+        slug: 'too-long-to-keep',
+        title: 'Too long to keep',
+        bodyMarkdown,
+        status: 'DRAFT',
+      });
+
+    try {
+      // 21,846 Devanagari letters: inside the 60,000-character cap, three bytes past the column.
+      const hindi = await write('\u0915'.repeat(21_846));
+      expect(hindi.status, JSON.stringify(hindi.body).slice(0, 500)).toBe(422);
+      expect(hindi.body.error.code).toBe('VALIDATION_ERROR');
+      // A-195: the limit is said in characters - as many of this text as the column's bytes hold.
+      expect(hindi.body.error.details).toEqual([
+        expect.objectContaining({
+          path: 'bodyMarkdown',
+          code: 'too_big',
+          type: 'string',
+          maximum: 21_845,
+          inclusive: true,
+        }),
+      ]);
+
+      // 15,000 list items fit as Markdown (60,000 bytes), not as HTML (`<li>a</li>` each).
+      const list = await write('- a\n'.repeat(15_000));
+      expect(list.status, JSON.stringify(list.body).slice(0, 500)).toBe(422);
+      expect(list.body.error).toMatchObject({
+        code: 'VALUE_TOO_LONG',
+        details: { field: 'bodyMarkdown' },
+      });
+
+      expect(await prisma.helpArticle.count({ where: { slug: 'too-long-to-keep' } })).toBe(0);
+    } finally {
+      await prisma.helpArticle.deleteMany({ where: { slug: 'too-long-to-keep' } });
+    }
+  });
+
   it('refuses an iframe even from a whitelisted host in a help article', async () => {
     const html = await helpService.renderBody(
       'Watch this\n\n<iframe src="https://www.youtube.com/embed/x"></iframe>',

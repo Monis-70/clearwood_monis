@@ -40,7 +40,7 @@ import {
 /* --------------------------------------------------------------- checkout */
 
 const contactSchema = z.object({
-  email: z.string().trim().toLowerCase().email().max(255).optional(),
+  email: z.string().trim().toLowerCase().email().max(191).optional(),
   phone: indianPhoneSchema.optional(),
 });
 
@@ -212,7 +212,8 @@ export const splitAccountCreateSchema = z
       .max(40)
       .regex(/^[A-Z][A-Z0-9_]*$/, 'A-Z, digits and underscores only'),
     name: z.string().trim().min(2).max(120),
-    providerAccountId: z.string().trim().min(3).max(120),
+    // A Razorpay linked account id ("acc_..."), kept in a 64-character column.
+    providerAccountId: z.string().trim().min(3).max(64),
     isActive: z.boolean().default(true),
     isPrimary: z.boolean().default(false),
     notes: z.string().trim().max(500).nullish(),
