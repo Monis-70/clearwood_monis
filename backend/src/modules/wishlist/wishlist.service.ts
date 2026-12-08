@@ -184,15 +184,19 @@ export const wishlistService = {
   },
 
   async update(owner: CartOwner, id: string, input: WishlistUpdateInput): Promise<WishlistDto> {
-    const list = await this.ownedForWrite(owner, id);
+    // A-201 - a default list not stored yet is at version 0, and a refused rename stores nothing.
+    const stored =
+      id === DEFAULT_WISHLIST_ID ? await this.storedDefault(owner) : await this.owned(owner, id);
+    const currentVersion = stored?.version ?? 0;
 
-    if (list.version !== input.version) {
+    if (currentVersion !== input.version) {
       throw new AppError(409, 'STALE_RESOURCE', 'This list changed elsewhere — reload', {
         yourVersion: input.version,
-        currentVersion: list.version,
+        currentVersion,
       });
     }
 
+    const list = stored ?? (await this.defaultList(owner));
     await wishlistRepository.update(list.id, {
       ...(input.name === undefined ? {} : { name: input.name }),
       ...(input.isPublic === undefined ? {} : { isPublic: input.isPublic }),
@@ -225,6 +229,15 @@ export const wishlistService = {
     id: string | null,
     input: WishlistAddItemInput,
   ): Promise<WishlistDto> {
+    // A-201 - the product first: a save that is refused creates no default list.
+    const resolved = await cartService.resolveLine({
+      ...(input.productId ? { productId: input.productId } : {}),
+      ...(input.slug ? { slug: input.slug } : {}),
+      variantId: input.variantId ?? null,
+      optionValueIds: input.optionValueIds,
+      qty: 1,
+    });
+
     const list = id ? await this.ownedForWrite(owner, id) : await this.defaultList(owner);
 
     if (list.itemCount >= env.WISHLIST_MAX_ITEMS) {
@@ -235,14 +248,6 @@ export const wishlistService = {
         { max: env.WISHLIST_MAX_ITEMS },
       );
     }
-
-    const resolved = await cartService.resolveLine({
-      ...(input.productId ? { productId: input.productId } : {}),
-      ...(input.slug ? { slug: input.slug } : {}),
-      variantId: input.variantId ?? null,
-      optionValueIds: input.optionValueIds,
-      qty: 1,
-    });
 
     const position = list.items.length;
 

@@ -724,6 +724,22 @@ describe('a read stores no list (A-201)', () => {
     expect(lists.map((entry) => entry.id)).toEqual([list.id]);
   });
 
+  it('stores no list for a first save or a rename that is refused', async () => {
+    const shopper = await customer('refused-first');
+
+    const unknown = await as(shopper)
+      .post(`/wishlists/${DEFAULT_WISHLIST_ID}/items`)
+      .send({ productId: 'cnothingbythisid000000000' });
+    expect(unknown.status, JSON.stringify(unknown.body)).toBe(404);
+    const stale = await as(shopper)
+      .patch(`/wishlists/${DEFAULT_WISHLIST_ID}`)
+      .send({ name: 'Renamed', version: 3 });
+    expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+    expect(stale.body.error.details).toEqual({ yourVersion: 3, currentVersion: 0 });
+
+    expect(await prisma.wishlist.count({ where: { customerId: shopper.id } })).toBe(0);
+  });
+
   it('creates one default list when first saves arrive at the same moment', async () => {
     const shopper = await customer('first-saves');
 

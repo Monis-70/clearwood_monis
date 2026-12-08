@@ -158,6 +158,17 @@ const wishlist = (
     include: { items: true },
   });
 
+/** A seeded product a guest can save: a save of it is refused only by the list it is sent to. */
+async function savable(): Promise<{ productId: string; variantId: string }> {
+  const product = await prisma.product.findUniqueOrThrow({
+    where: { slug: 'nilgiri-rocking-chair' },
+    include: {
+      variants: { where: { deletedAt: null, isActive: true }, orderBy: { sku: 'asc' }, take: 1 },
+    },
+  });
+  return { productId: product.id, variantId: product.variants[0]!.id };
+}
+
 /** The guest cookie a response set (`<session>.<expiry>.<signature>`), if it set one. */
 function setGuestCookie(response: request.Response): string | null {
   const raw = response.headers['set-cookie'] as string[] | string | undefined;
@@ -899,10 +910,22 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     }
 
     // Day 20: one guest's saves are refused - their list is full, then a list that is not theirs.
+    // The product is one they could save anywhere else, so each list is what refuses it.
+    await prisma.wishlistItem.createMany({
+      data: Array.from({ length: env.WISHLIST_MAX_ITEMS }, () => ({
+        wishlistId: lists.refused!,
+        productId: `product-${unique()}`,
+        lineKey: digest(),
+        addedAt: ago(20 * DAY),
+        createdAt: ago(20 * DAY),
+        updatedAt: ago(20 * DAY),
+      })),
+    });
     await prisma.wishlist.update({
       where: { id: lists.refused! },
       data: { itemCount: env.WISHLIST_MAX_ITEMS, updatedAt: ago(20 * DAY) },
     });
+    const product = await savable();
     for (const url of [
       `/api/v1/wishlists/${lists.refused!}/items`,
       `/api/v1/wishlists/missing-${unique()}/items`,
@@ -910,7 +933,7 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
       const refusal = await request(app)
         .post(url)
         .set('Cookie', guests.refused.cookie)
-        .send({ productId: `product-${unique()}` });
+        .send(product);
       expect([404, 422]).toContain(refusal.status);
       guests.refused.take(refusal, 20);
     }
@@ -945,12 +968,12 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     const first = guest.take(await request(app).get('/api/v1/wishlists'), 0);
     expect(setGuestCookie(first) !== null, 'a request that succeeded sets it').toBe(true);
     const listId = (first.body as { data: { id: string }[] }).data[0]!.id;
-    const fullList = await wishlist({ sessionId: guest.sessionId }, new Date(), { items: 1 });
-    await prisma.wishlist.update({
-      where: { id: fullList.id },
-      data: { itemCount: env.WISHLIST_MAX_ITEMS },
+    const fullList = await wishlist({ sessionId: guest.sessionId }, new Date(), {
+      items: env.WISHLIST_MAX_ITEMS,
     });
-    const product = { productId: `product-${unique()}` };
+    // A product the guest could save to any list with room, so each list is what refuses it.
+    const product = await savable();
+    const gone = { productId: `product-${unique()}` };
 
     const refusals: Array<[string, () => request.Test]> = [
       [
@@ -972,7 +995,7 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
         () =>
           request(app)
             .post('/api/v1/cart/items')
-            .send({ ...product, qty: 1 }),
+            .send({ ...gone, qty: 1 }),
       ],
     ];
     for (const [refusal, send] of refusals) {
@@ -983,7 +1006,7 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     // A first visit whose request is refused gets no cookie either.
     const stranger = await request(app)
       .post('/api/v1/cart/items')
-      .send({ ...product, qty: 1 });
+      .send({ ...gone, qty: 1 });
     expect(stranger.status).toBeGreaterThanOrEqual(400);
     expect(setGuestCookie(stranger) !== null, 'a first visit refused: a cookie minted').toBe(false);
 
