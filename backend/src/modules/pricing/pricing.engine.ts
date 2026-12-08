@@ -8,6 +8,7 @@ import {
   rupeeRoundingAdjustment,
   savingsPercentBp,
 } from '@shared/money';
+import { istParts } from '@shared/time';
 import type {
   LineBreakdown,
   PriceBreakdown,
@@ -164,7 +165,8 @@ function buildFacts(
     channel: context.channel,
     pincode: context.pincode,
     isFirstOrder: context.isFirstOrder,
-    weekday: now.getUTCDay(),
+    // "Today" for a weekday rule is the day in India (S4), not the UTC day.
+    weekday: istParts(now).weekday,
   };
 }
 

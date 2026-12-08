@@ -71,6 +71,8 @@ export interface IstParts {
   day: number;
   hour: number;
   minute: number;
+  /** 0 = Sunday … 6 = Saturday, the day of the week in India. */
+  weekday: number;
 }
 
 /** An instant's calendar fields in IST. */
@@ -82,6 +84,7 @@ export function istParts(instant: Date): IstParts {
     day: wall.getUTCDate(),
     hour: wall.getUTCHours(),
     minute: wall.getUTCMinutes(),
+    weekday: wall.getUTCDay(),
   };
 }
 

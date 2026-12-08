@@ -45,7 +45,14 @@ describe('the IST calendar, whatever zone the process runs in', () => {
       };
       if (zone in hours) expect(BOUNDARY.getHours()).toBe(hours[zone]);
 
-      expect(istParts(BOUNDARY)).toEqual({ year: 2027, month: 4, day: 1, hour: 0, minute: 30 });
+      expect(istParts(BOUNDARY)).toEqual({
+        year: 2027,
+        month: 4,
+        day: 1,
+        hour: 0,
+        minute: 30,
+        weekday: 4,
+      });
       expect(istDateString(BOUNDARY)).toBe('2027-04-01');
       expect(formatIstDate(BOUNDARY)).toBe('01/04/2027');
       expect(financialYearKey(BOUNDARY)).toBe('2027-28');

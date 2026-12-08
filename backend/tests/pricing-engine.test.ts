@@ -146,6 +146,28 @@ describe('engine purity', () => {
     expect(during.lines[0]!.unitPricePaise).toBe(900_000);
   });
 
+  it('reads a weekday rule by the IST day, whatever the UTC day (A-035 class)', () => {
+    // Thursdays only. 1 April 2027 is a Thursday in India from 00:00 IST, while UTC still reads
+    // Wednesday 31 March until 05:30 IST.
+    const thursdays = adjustment({
+      id: 'adj-thursday',
+      adjustmentType: 'PERCENT',
+      basis: 'BASE',
+      valueBp: -1000,
+      conditions: {
+        match: 'ALL',
+        conditions: [{ field: 'weekday', operator: 'EQUALS', value: 4 }],
+      },
+    });
+    const ctx = context({ lines: [line({ adjustments: [thursdays] })] });
+    const priceAt = (now: string) =>
+      calculate(ctx, request(1, { now })).breakdown.lines[0]!.unitPricePaise;
+
+    expect(priceAt('2027-03-31T18:29:59.999Z')).toBe(1_000_000); // Wednesday, 23:59 IST
+    expect(priceAt('2027-03-31T19:00:00.000Z')).toBe(900_000); // Thursday, 00:30 IST
+    expect(priceAt('2027-04-01T18:30:00.000Z')).toBe(1_000_000); // Friday, 00:00 IST
+  });
+
   it('imports no database client', async () => {
     // A single accidental Prisma import would make the engine unreplayable and untestable.
     const source = await import('node:fs/promises').then((fs) =>

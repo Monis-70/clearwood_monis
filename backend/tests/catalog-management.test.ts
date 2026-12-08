@@ -751,6 +751,37 @@ describe('the admin product list', () => {
   });
 });
 
+/* ------------------------------------------------------ weekday price rules */
+
+describe('weekday price rules', () => {
+  it("re-prices a weekday rule's products at IST midnight, not UTC midnight (A-035 class)", async () => {
+    const shelf = await category('weekday');
+    const item = await product('weekday-item', shelf.id);
+    await prisma.priceAdjustment.create({
+      data: {
+        name: `Thursdays ${tag}`,
+        scope: 'PRODUCT',
+        productId: item.id,
+        adjustmentType: 'PERCENT',
+        valueBp: -1000,
+        conditionsJson: JSON.stringify({
+          match: 'ALL',
+          conditions: [{ field: 'weekday', operator: 'EQUALS', value: 4 }],
+        }),
+      },
+    });
+    const reaches = async (from: string, to: string) => {
+      const plan = await listingReconciler.plan(new Date(from), new Date(to));
+      return plan.reach === 'ALL' || plan.reach.includes(item.id);
+    };
+
+    // 23:30 to 00:30 IST: the day changes in India (Wednesday to Thursday), not in UTC.
+    expect(await reaches('2027-03-31T18:00:00.000Z', '2027-03-31T19:00:00.000Z')).toBe(true);
+    // 04:30 to 06:30 IST: midnight in UTC, but still Thursday in India.
+    expect(await reaches('2027-03-31T23:00:00.000Z', '2027-04-01T01:00:00.000Z')).toBe(false);
+  });
+});
+
 /* ------------------------------------------------------------------- import */
 
 describe('CSV import applies the admin API rules', () => {

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 
+import { istDateString } from '@shared/time';
+
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { catalogScheduleRepository } from '../../repositories/catalogSchedule.repository';
@@ -27,7 +29,7 @@ import { settingsService } from './storefrontSettings.service';
  * Each run, under a MySQL lease (MaintenanceTask 'listing-index'), covers the span since the last
  * run's watermark and re-prices:
  *   - every product a price window opened or closed for in that span (PriceAdjustment and
- *     PriceList startsAt/endsAt, weekday-conditioned rules at each UTC midnight), for the default
+ *     PriceList startsAt/endsAt, weekday-conditioned rules at each IST midnight), for the default
  *     audience the index is priced for;
  *   - everything, when a rebuild was requested (a pricing write whose reach is unknown or wide)
  *     or a GLOBAL rule's window crossed;
@@ -103,7 +105,8 @@ class LeaseLostError extends Error {
   }
 }
 
-const utcDay = (date: Date) => Math.floor(date.getTime() / 86_400_000);
+/** The day turns at midnight in India (S4): weekday rules and the daily recount follow it. */
+const sameIstDay = (a: Date, b: Date): boolean => istDateString(a) === istDateString(b);
 
 let inFlight: Promise<ReconcileOutcome> | null = null;
 
@@ -316,7 +319,7 @@ export const listingReconciler = {
       collectionsChanged: 0,
       countsUpdated: 0,
     };
-    if (!crossed && !written && utcDay(from) === utcDay(to)) {
+    if (!crossed && !written && sameIstDay(from, to)) {
       // BC-12: a listing count never computed (the column is new, a row was seeded) is counted
       // now rather than at the next write or midnight. One small read, on quiet passes only.
       if (await categoryRepository.hasUncountedListing()) {
@@ -345,7 +348,8 @@ export const listingReconciler = {
     from: Date,
     to: Date,
   ): Promise<{ reach: 'ALL' | string[]; windows: number; checkoutRules: number }> {
-    const dayChanged = utcDay(from) !== utcDay(to);
+    // A weekday rule changes its answer when the day changes in India (S4), not in UTC.
+    const dayChanged = !sameIstDay(from, to);
     const [adjustments, weekday, priceLists, defaultGroupId, checkoutRules] = await Promise.all([
       priceScheduleRepository.adjustmentsCrossing(from, to),
       dayChanged ? priceScheduleRepository.weekdayAdjustments() : Promise.resolve([]),

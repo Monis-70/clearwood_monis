@@ -27,7 +27,7 @@ export interface ConditionFacts {
   channel: string;
   pincode: string | null;
   isFirstOrder: boolean;
-  /** 0 = Sunday, matching Date#getUTCDay. */
+  /** 0 = Sunday, the day of the week in India (IST), not the UTC day. */
   weekday: number;
 }
 

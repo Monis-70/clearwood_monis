@@ -57,7 +57,7 @@ export const priceScheduleRepository = {
     });
   },
 
-  /** Rules whose conditions read `weekday`: their result changes at every UTC midnight. */
+  /** Rules whose conditions read `weekday`: their result changes at every IST midnight. */
   weekdayAdjustments(): Promise<WindowedAdjustment[]> {
     return prisma.priceAdjustment.findMany({
       where: { deletedAt: null, isActive: true, conditionsJson: { contains: '"weekday"' } },
