@@ -152,3 +152,43 @@ Content-Type: application/json
 ### 18. Clean up
 DELETE {{api}}/admin/pricing/coupons/{{couponId}}
 X-CSRF-Token: {{csrf}}
+
+### ------------------------------------------------- delivery areas (A-152)
+### Pincode ranges: where a pincode has no row of its own, the narrowest range that holds it
+### decides its zone, the newest of equal widths. Paste a zone id from
+### GET {{api}}/admin/pricing/shipping-zones.
+
+@zoneId = paste-a-zone-id
+
+### 19. Add a range (`version` 0, with its zone's code and name).
+# @name newRange
+POST {{api}}/admin/pricing/shipping-pincode-ranges
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "zoneId": "{{zoneId}}", "fromPincode": "682010", "toPincode": "682050" }
+
+###
+@rangeId = {{newRange.response.body.data.id}}
+
+### 20. The ranges of one zone, paged (R5) and sortable (fromPincode, toPincode, createdAt).
+GET {{api}}/admin/pricing/shipping-pincode-ranges?zoneId={{zoneId}}&page=1&limit=20&sort=fromPincode&order=asc
+
+### 21. The ranges that hold one pincode, in the order serviceability tries them.
+GET {{api}}/admin/pricing/shipping-pincode-ranges?pincode=682030
+
+### 22. Edit it from the version it was read at (a stale version is 409 STALE_RESOURCE; a range
+### ending before it starts is 422 naming the bound sent; an unknown zone 422
+### SHIPPING_ZONE_UNKNOWN).
+PATCH {{api}}/admin/pricing/shipping-pincode-ranges/{{rangeId}}
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "toPincode": "682060", "stateCode": "KL", "version": {{newRange.response.body.data.version}} }
+
+### 23. Delete it: 682030 falls back to the next range holding it, or the default zone.
+DELETE {{api}}/admin/pricing/shipping-pincode-ranges/{{rangeId}}
+X-CSRF-Token: {{csrf}}
+
+### 24. Serviceability after the delete (matchedBy DEFAULT, unless another range holds it).
+GET {{api}}/shipping/serviceability/682030

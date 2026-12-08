@@ -19,6 +19,8 @@ import type {
   QuoteRequestInput,
   ShippingPincodeCreateInput,
   ShippingPincodeRangeCreateInput,
+  ShippingPincodeRangeListQuery,
+  ShippingPincodeRangeUpdateInput,
   ShippingRateCreateInput,
   ShippingRateUpdateInput,
   ShippingZoneCreateInput,
@@ -556,12 +558,63 @@ export const adminShippingController = {
   },
 
   async createRange(req: Request, res: Response): Promise<void> {
-    ok(
-      res,
-      await shippingAdminService.createRange(req.body as ShippingPincodeRangeCreateInput),
-      null,
-      201,
+    const range = await shippingAdminService.createRange(
+      req.body as ShippingPincodeRangeCreateInput,
     );
+    await auditService.recordFromRequest(req, {
+      action: 'CREATE',
+      entity: 'ShippingPincodeRange',
+      entityId: range.id,
+      meta: {
+        zoneCode: range.zoneCode,
+        fromPincode: range.fromPincode,
+        toPincode: range.toPincode,
+      },
+    });
+    ok(res, range, null, 201);
+  },
+
+  /** A-152: R5 paging, by zone, or the ranges that hold one pincode in the order they apply. */
+  async ranges(req: Request, res: Response): Promise<void> {
+    const page = await shippingAdminService.ranges(
+      req.query as unknown as ShippingPincodeRangeListQuery,
+    );
+    paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
+  },
+
+  async updateRange(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as unknown as IdParam;
+    const { before, after } = await shippingAdminService.updateRange(
+      id,
+      req.body as ShippingPincodeRangeUpdateInput,
+    );
+    await auditService.recordFromRequest(req, {
+      action: 'UPDATE',
+      entity: 'ShippingPincodeRange',
+      entityId: id,
+      changes: auditService.diff(
+        { ...before, updatedAt: undefined, version: undefined },
+        { ...after, updatedAt: undefined, version: undefined },
+      ),
+    });
+    ok(res, after);
+  },
+
+  async removeRange(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as unknown as IdParam;
+    const removed = await shippingAdminService.removeRange(id);
+    await auditService.recordFromRequest(req, {
+      action: 'DELETE',
+      entity: 'ShippingPincodeRange',
+      entityId: id,
+      meta: {
+        zoneCode: removed.zoneCode,
+        fromPincode: removed.fromPincode,
+        toPincode: removed.toPincode,
+        stateCode: removed.stateCode,
+      },
+    });
+    ok(res, { deleted: true });
   },
 
   async importPincodes(req: Request, res: Response): Promise<void> {

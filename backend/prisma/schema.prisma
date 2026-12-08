@@ -1022,12 +1022,15 @@ model ShippingPincode {
   @@index([zoneId])
 }
 
+/// A-152 - where serviceability finds no exact pincode, the narrowest range that holds the pincode
+/// decides its zone, the newest of equal widths (`shippingPincodeRangeRepository.covering`).
 model ShippingPincodeRange {
   id          String   @id @default(cuid()) @db.VarChar(64)
   zoneId      String   @db.VarChar(64)
   fromPincode String   @db.VarChar(191)
   toPincode   String   @db.VarChar(191)
   stateCode   String?  @db.VarChar(64)
+  version     Int      @default(0)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 

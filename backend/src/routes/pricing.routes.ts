@@ -20,6 +20,8 @@ import {
   quoteRequestSchema,
   shippingPincodeCreateSchema,
   shippingPincodeRangeCreateSchema,
+  shippingPincodeRangeListQuerySchema,
+  shippingPincodeRangeUpdateSchema,
   shippingRateCreateSchema,
   shippingRateUpdateSchema,
   shippingZoneCreateSchema,
@@ -264,6 +266,84 @@ registry.registerPath({
     201: jsonContent(successBodySchema(z.record(z.any())), 'Created'),
     ...unauthorised,
     ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+/* A-152: delivery areas. `ShippingPincodeRangeDto` in @shared/types/pricing. */
+const shippingPincodeRangeSchema = registry.register(
+  'ShippingPincodeRange',
+  z.object({
+    id: z.string(),
+    zoneId: z.string(),
+    zoneCode: z.string(),
+    zoneName: z.string(),
+    fromPincode: z.string(),
+    toPincode: z.string(),
+    stateCode: z.string().nullable(),
+    version: z.number().int().describe('Send it back with an edit: a stale one is 409'),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/shipping-pincode-ranges`,
+  tags: ['Pricing'],
+  summary: 'Admin: pincode ranges (delivery areas)',
+  description:
+    'A-152: paged (R5), by `zoneId`, sortable by `fromPincode`, `toPincode`, `createdAt`, ' +
+    '`updatedAt`. `pincode` lists the ranges that hold it, in the order serviceability tries ' +
+    'them (unless `sort` is given): where a pincode has no row of its own, the narrowest range ' +
+    'that holds it decides its zone, the newest of equal widths. Needs `pricing.tax.read`.',
+  request: { query: shippingPincodeRangeListQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(shippingPincodeRangeSchema)), 'Pincode ranges'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${ADMIN_PREFIX}/pricing/shipping-pincode-ranges/{id}`,
+  tags: ['Pricing'],
+  summary: 'Admin: edit a pincode range',
+  description:
+    'A-152: names the `version` it was made from (409 STALE_RESOURCE when another edit landed ' +
+    'first). A range that would end before it starts is 422 VALIDATION_ERROR naming the bound ' +
+    'sent (`details.field`); a zone that does not exist is 422 SHIPPING_ZONE_UNKNOWN ' +
+    '(`details.field` zoneId). Serviceability follows at once. Needs `pricing.tax.update`.',
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: shippingPincodeRangeUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(shippingPincodeRangeSchema), 'The range, as now stored'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${ADMIN_PREFIX}/pricing/shipping-pincode-ranges/{id}`,
+  tags: ['Pricing'],
+  summary: 'Admin: delete a pincode range',
+  description:
+    'A-152: removed for good, as pincodes are; the audit row keeps what it was. Its pincodes ' +
+    'fall back to the next range that holds them, or to the default zone. Needs ' +
+    '`pricing.tax.update`.',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ deleted: z.literal(true) })), 'Deleted'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
     ...commonErrorResponses,
   },
 });
@@ -675,4 +755,28 @@ adminPricingRouter.post(
   requirePermission('pricing.tax.update'),
   validate({ body: shippingPincodeRangeCreateSchema }),
   asyncHandler(adminShippingController.createRange),
+);
+
+adminPricingRouter.get(
+  '/pricing/shipping-pincode-ranges',
+  authenticate('ADMIN'),
+  requirePermission('pricing.tax.read'),
+  validate({ query: shippingPincodeRangeListQuerySchema }),
+  asyncHandler(adminShippingController.ranges),
+);
+
+adminPricingRouter.patch(
+  '/pricing/shipping-pincode-ranges/:id',
+  ...guard,
+  requirePermission('pricing.tax.update'),
+  validate({ params: idParamSchema, body: shippingPincodeRangeUpdateSchema }),
+  asyncHandler(adminShippingController.updateRange),
+);
+
+adminPricingRouter.delete(
+  '/pricing/shipping-pincode-ranges/:id',
+  ...guard,
+  requirePermission('pricing.tax.update'),
+  validate({ params: idParamSchema }),
+  asyncHandler(adminShippingController.removeRange),
 );

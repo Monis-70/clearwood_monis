@@ -24,6 +24,8 @@ import type {
   PricingSettingsUpdateInput,
   ShippingPincodeCreateInput,
   ShippingPincodeRangeCreateInput,
+  ShippingPincodeRangeListQuery,
+  ShippingPincodeRangeUpdateInput,
   ShippingRateCreateInput,
   ShippingRateUpdateInput,
   ShippingZoneCreateInput,
@@ -33,13 +35,17 @@ import type {
   TierPriceUpdateInput,
 } from '@shared/schemas/pricing';
 import type { ListQuery } from '@shared/schemas/common';
-import type { PricingSettings } from '@shared/types/pricing';
+import type { PricingSettings, ShippingPincodeRangeDto } from '@shared/types/pricing';
 
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import {
+  shippingPincodeRangeRepository,
+  type PincodeRangeWithZone,
+} from '../../repositories/shippingPincodeRange.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
@@ -598,6 +604,31 @@ export const discountRuleService = {
 
 /* --------------------------------------------------------------- shipping */
 
+function toRangeDto(row: PincodeRangeWithZone): ShippingPincodeRangeDto {
+  return {
+    id: row.id,
+    zoneId: row.zoneId,
+    zoneCode: row.zone.code,
+    zoneName: row.zone.name,
+    fromPincode: row.fromPincode,
+    toPincode: row.toPincode,
+    stateCode: row.stateCode,
+    version: row.version,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+/** A range belongs to a zone that exists: a deleted one would hold it where nothing reads it. */
+async function assertRangeZone(zoneId: string): Promise<void> {
+  if (!(await shippingPincodeRangeRepository.findZone(zoneId))) {
+    throw new AppError(422, 'SHIPPING_ZONE_UNKNOWN', 'There is no such shipping zone', {
+      field: 'zoneId',
+      zoneId,
+    });
+  }
+}
+
 export const shippingAdminService = {
   zones(): Promise<ShippingZone[]> {
     return prisma.shippingZone.findMany({ where: notDeleted, orderBy: { priority: 'asc' } });
@@ -721,12 +752,68 @@ export const shippingAdminService = {
     await touchedCheckout();
   },
 
-  async createRange(input: ShippingPincodeRangeCreateInput) {
-    const row = await prisma.shippingPincodeRange.create({
-      data: { ...input, stateCode: input.stateCode ?? null },
+  async createRange(input: ShippingPincodeRangeCreateInput): Promise<ShippingPincodeRangeDto> {
+    await assertRangeZone(input.zoneId);
+
+    const row = await shippingPincodeRangeRepository.create({
+      ...input,
+      stateCode: input.stateCode ?? null,
     });
     await touchedCheckout();
-    return row;
+    return toRangeDto(row);
+  },
+
+  /** A-152: the admin's list, by zone, by a pincode the ranges hold, paged (R5). */
+  async ranges(query: ShippingPincodeRangeListQuery): Promise<PageResult<ShippingPincodeRangeDto>> {
+    const page = await shippingPincodeRangeRepository.list(query);
+    return { ...page, items: page.items.map(toRangeDto) };
+  },
+
+  /**
+   * A-152: an edit names the version it was made from. A bound sent alone is checked against the
+   * other one as stored; a zone must exist.
+   */
+  async updateRange(
+    id: string,
+    input: ShippingPincodeRangeUpdateInput,
+  ): Promise<{ before: ShippingPincodeRangeDto; after: ShippingPincodeRangeDto }> {
+    const current = await shippingPincodeRangeRepository.findById(id);
+    if (!current) throw AppError.notFound('Pincode range not found', { id });
+
+    const fromPincode = input.fromPincode ?? current.fromPincode;
+    const toPincode = input.toPincode ?? current.toPincode;
+    if (Number(toPincode) < Number(fromPincode)) {
+      const field = input.toPincode === undefined ? 'fromPincode' : 'toPincode';
+      throw AppError.validation('The range would end before it starts', {
+        field,
+        fromPincode,
+        toPincode,
+      });
+    }
+    if (input.zoneId !== undefined) await assertRangeZone(input.zoneId);
+
+    const { version, ...rest } = input;
+    const data: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(rest)) {
+      if (value !== undefined) data[key] = value;
+    }
+
+    const updated = await shippingPincodeRangeRepository.update(id, version, data);
+    if (!updated) throw AppError.notFound('Pincode range not found', { id });
+
+    await touchedCheckout();
+    return { before: toRangeDto(current), after: toRangeDto(updated) };
+  },
+
+  /** A-152: hard-deleted, as pincodes are; the answer is the range as it was, for the audit row. */
+  async removeRange(id: string): Promise<ShippingPincodeRangeDto> {
+    const current = await shippingPincodeRangeRepository.findById(id);
+    if (!current || !(await shippingPincodeRangeRepository.delete(id))) {
+      throw AppError.notFound('Pincode range not found', { id });
+    }
+
+    await touchedCheckout();
+    return toRangeDto(current);
   },
 
   /** CSV import: `pincode,city,state,stateCode,isServiceable,codAvailable,etaMinDays,etaMaxDays`. */

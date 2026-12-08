@@ -195,6 +195,143 @@ describe('shipping serviceability', () => {
   });
 });
 
+describe('delivery areas: pincode ranges (A-152)', () => {
+  const RANGES = '/api/v1/admin/pricing/shipping-pincode-ranges';
+  const run = () => Math.random().toString(36).slice(2, 8).toUpperCase();
+
+  async function zone(label: string): Promise<{ id: string; code: string }> {
+    const code = `AREA_${label}_${run()}`;
+    const created = await as(superAdmin)
+      .post('/api/v1/admin/pricing/shipping-zones')
+      .send({ code, name: `Area ${label}`, priority: 50 });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    return { id: created.body.data.id as string, code };
+  }
+
+  async function range(zoneId: string, fromPincode: string, toPincode: string) {
+    const created = await as(superAdmin).post(RANGES).send({ zoneId, fromPincode, toPincode });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    return created.body.data as { id: string; version: number; zoneCode: string };
+  }
+
+  async function zoneOf(pincode: string): Promise<{ matchedBy: string; zoneCode: string | null }> {
+    const response = await request(app).get(`/api/v1/shipping/serviceability/${pincode}`);
+    expect(response.status).toBe(200);
+    return response.body.data;
+  }
+
+  it('lists a range by zone and by pincode, edits it with its version, and deletes it', async () => {
+    const north = await zone('NORTH');
+    const south = await zone('SOUTH');
+
+    const created = await range(north.id, '682010', '682050');
+    expect(created).toMatchObject({ version: 0, zoneCode: north.code, stateCode: null });
+    expect(await zoneOf('682030')).toMatchObject({ matchedBy: 'RANGE', zoneCode: north.code });
+
+    await range(north.id, '682100', '682110');
+    await range(north.id, '682200', '682210');
+    const page = await as(superAdmin).get(
+      `${RANGES}?zoneId=${north.id}&limit=2&sort=fromPincode&order=asc`,
+    );
+    expect(page.status, JSON.stringify(page.body)).toBe(200);
+    expect(page.body.data.map((row: { fromPincode: string }) => row.fromPincode)).toEqual([
+      '682010',
+      '682100',
+    ]);
+    expect(page.body.meta).toMatchObject({
+      page: 1,
+      limit: 2,
+      total: 3,
+      totalPages: 2,
+      hasNext: true,
+    });
+    const covering = await as(superAdmin).get(`${RANGES}?pincode=682030`);
+    expect(covering.body.data.map((row: { id: string }) => row.id)).toEqual([created.id]);
+
+    // Moved to another zone: serviceability follows at once.
+    const moved = await as(superAdmin)
+      .patch(`${RANGES}/${created.id}`)
+      .send({ zoneId: south.id, stateCode: 'KL', version: 0 });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect(moved.body.data).toMatchObject({ version: 1, zoneCode: south.code, stateCode: 'KL' });
+    expect(await zoneOf('682030')).toMatchObject({ matchedBy: 'RANGE', zoneCode: south.code });
+
+    // A second edit from the old version loses; a reversed range names its field.
+    const stale = await as(superAdmin)
+      .patch(`${RANGES}/${created.id}`)
+      .send({ toPincode: '682099', version: 0 });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error.code).toBe('STALE_RESOURCE');
+    const reversed = await as(superAdmin)
+      .patch(`${RANGES}/${created.id}`)
+      .send({ fromPincode: '682060', version: 1 });
+    expect(reversed.status).toBe(422);
+    expect(reversed.body.error.details).toMatchObject({ field: 'fromPincode' });
+    const nowhere = await as(superAdmin)
+      .patch(`${RANGES}/${created.id}`)
+      .send({ zoneId: 'no-such-zone', version: 1 });
+    expect(nowhere.status).toBe(422);
+    expect(nowhere.body.error).toMatchObject({
+      code: 'SHIPPING_ZONE_UNKNOWN',
+      details: { field: 'zoneId' },
+    });
+
+    const removed = await as(superAdmin).delete(`${RANGES}/${created.id}`);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect((await as(superAdmin).get(`${RANGES}?pincode=682030`)).body.data).toEqual([]);
+    expect(await zoneOf('682030')).toMatchObject({ matchedBy: 'DEFAULT' });
+    expect((await as(superAdmin).delete(`${RANGES}/${created.id}`)).status).toBe(404);
+
+    const audited = await prisma.auditLog.findMany({
+      where: { entity: 'ShippingPincodeRange', entityId: created.id },
+      select: { action: true },
+    });
+    expect(audited.map((row) => row.action).sort()).toEqual(['CREATE', 'DELETE', 'UPDATE']);
+  });
+
+  it('resolves overlapping ranges deterministically: the narrowest, then the newest', async () => {
+    const wide = await zone('WIDE');
+    const narrow = await zone('NARROW');
+    const twin = await zone('TWIN');
+
+    const ids = [
+      (await range(wide.id, '683000', '683999')).id,
+      (await range(narrow.id, '683020', '683040')).id,
+    ];
+
+    // A narrow range inside a wide one wins inside it; the wide one keeps the rest.
+    expect(await zoneOf('683030')).toMatchObject({ matchedBy: 'RANGE', zoneCode: narrow.code });
+    expect(await zoneOf('683500')).toMatchObject({ matchedBy: 'RANGE', zoneCode: wide.code });
+
+    // Of two ranges of the same width, the newer wins.
+    ids.push((await range(twin.id, '683020', '683040')).id);
+    expect(await zoneOf('683030')).toMatchObject({ matchedBy: 'RANGE', zoneCode: twin.code });
+
+    // The list answers them in the order serviceability tries them.
+    const covering = await as(superAdmin).get(`${RANGES}?pincode=683030`);
+    expect(covering.body.data.map((row: { id: string }) => row.id)).toEqual([
+      ids[2],
+      ids[1],
+      ids[0],
+    ]);
+
+    for (const id of ids) expect((await as(superAdmin).delete(`${RANGES}/${id}`)).status).toBe(200);
+  });
+
+  it('lets a catalog manager read the ranges and not change them', async () => {
+    const list = await as(catalogManager).get(RANGES);
+    expect(list.status).toBe(200);
+    expect(list.body.data.length).toBeGreaterThan(0);
+
+    const id = list.body.data[0].id as string;
+    expect((await as(catalogManager).patch(`${RANGES}/${id}`).send({ version: 0 })).status).toBe(
+      403,
+    );
+    expect((await as(catalogManager).delete(`${RANGES}/${id}`)).status).toBe(403);
+    expect((await as(contentManager).get(RANGES)).status).toBe(403);
+  });
+});
+
 describe('coupon validation', () => {
   const cart = () => ({ items: [{ slug: demoSlug, qty: 1 }] });
 

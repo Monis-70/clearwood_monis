@@ -211,6 +211,8 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/pricing/coupons',
       '/api/v1/admin/pricing/explain/{id}',
       '/api/v1/admin/pricing/settings',
+      '/api/v1/admin/pricing/shipping-pincode-ranges',
+      '/api/v1/admin/pricing/shipping-pincode-ranges/{id}',
       '/api/v1/admin/pricing/simulate',
       '/api/v1/admin/products/{productId}/media',
       '/api/v1/admin/refunds/{id}/approve',

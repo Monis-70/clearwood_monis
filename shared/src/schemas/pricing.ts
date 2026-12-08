@@ -491,6 +491,50 @@ export const shippingPincodeRangeCreateSchema = z
     }
   });
 
+/**
+ * A-152 - an edit names the version it was made from (409 STALE_RESOURCE when another edit landed
+ * first). A bound sent alone is checked against the stored other bound by the service.
+ */
+export const shippingPincodeRangeUpdateSchema = z
+  .object({
+    zoneId: idSchema.optional(),
+    fromPincode: z
+      .string()
+      .regex(/^[1-9][0-9]{5}$/)
+      .optional(),
+    toPincode: z
+      .string()
+      .regex(/^[1-9][0-9]{5}$/)
+      .optional(),
+    stateCode: z.string().length(2).nullish(),
+    version: versionSchema,
+  })
+  .superRefine((value, ctx) => {
+    if (
+      value.fromPincode !== undefined &&
+      value.toPincode !== undefined &&
+      Number(value.toPincode) < Number(value.fromPincode)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['toPincode'],
+        message: 'toPincode must not be lower than fromPincode',
+      });
+    }
+  });
+
+/**
+ * A-152 - `pincode` narrows the list to the ranges that hold it, answered (unless `sort` says
+ * otherwise) in the order serviceability tries them: the narrowest first, then the newest.
+ */
+export const shippingPincodeRangeListQuerySchema = listQuerySchema.extend({
+  zoneId: idSchema.optional(),
+  pincode: z
+    .string()
+    .regex(/^[1-9][0-9]{5}$/, 'An Indian pincode is six digits')
+    .optional(),
+});
+
 /* --------------------------------------------------------- pricing settings */
 
 export const pricingSettingsSchema = z.object({
@@ -542,6 +586,8 @@ export type ShippingRateCreateInput = z.infer<typeof shippingRateCreateSchema>;
 export type ShippingRateUpdateInput = z.infer<typeof shippingRateUpdateSchema>;
 export type ShippingPincodeCreateInput = z.infer<typeof shippingPincodeCreateSchema>;
 export type ShippingPincodeRangeCreateInput = z.infer<typeof shippingPincodeRangeCreateSchema>;
+export type ShippingPincodeRangeUpdateInput = z.infer<typeof shippingPincodeRangeUpdateSchema>;
+export type ShippingPincodeRangeListQuery = z.infer<typeof shippingPincodeRangeListQuerySchema>;
 
 export type PricingSettingsInput = z.infer<typeof pricingSettingsSchema>;
 export type PricingSettingsUpdateInput = z.infer<typeof pricingSettingsUpdateSchema>;
