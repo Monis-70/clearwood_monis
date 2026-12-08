@@ -1043,6 +1043,52 @@ describe('the order follows its parcels in the same transaction, and on every re
 
 /* ------------------------- A-087: a parcel at the customer's door can still be stopped */
 
+describe("an order with a return under way is its returns' to move (A-084)", () => {
+  it('keeps the order RETURN_REQUESTED when the first of two open returns is refunded', async () => {
+    const delivered = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED'], 2);
+    const raise = () =>
+      returnService.create(
+        delivered.orderNumber,
+        {
+          items: [{ orderItemId: delivered.itemId, qty: 1 }],
+          reason: 'DEFECTIVE',
+          resolution: 'REFUND',
+          isExchange: false,
+        },
+        STAFF,
+      );
+    const first = await raise();
+    await raise();
+    expect((await orderRepository.findById(delivered.orderId))!.status).toBe('RETURN_REQUESTED');
+
+    await returnService.approve(first.returnNumber, { schedulePickup: false }, STAFF);
+    await returnService.markReceived(first.returnNumber, STAFF);
+    await returnService.inspect(
+      first.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: first.items[0]!.id,
+            qtyReceived: 1,
+            condition: 'RESELLABLE',
+            restock: false,
+          },
+        ],
+      },
+      STAFF,
+    );
+    const completed = await returnService.complete(first.returnNumber, STAFF);
+    await refundService.approve(completed.refundId!, STAFF);
+    await refundService.execute(completed.refundId!);
+
+    expect(
+      (await orderRepository.findById(delivered.orderId))!.status,
+      'the second return is still open',
+    ).toBe('RETURN_REQUESTED');
+  });
+});
+
 describe('a parcel out for delivery or after a failed attempt can be stopped (A-087)', () => {
   it.each([
     ['OUT_FOR_DELIVERY', ['PICKED_UP', 'OUT_FOR_DELIVERY']],

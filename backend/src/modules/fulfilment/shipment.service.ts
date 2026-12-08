@@ -67,6 +67,9 @@ export interface ParcelStep {
 /** A-085 - the order messages a parcel's progress owes its customer. */
 type ParcelNotice = 'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED';
 
+/** Order statuses its returns own (`return.service`): the order no longer follows its parcels. */
+const RETURN_HELD_STATUSES: OrderStatus[] = ['RETURN_REQUESTED', 'RETURNED'];
+
 /**
  * A-085 - the parcel an order's message names: the one the move was about while it is live, else
  * the latest live forward parcel with a tracking number, else the latest live one. Never a
@@ -1517,6 +1520,11 @@ export const shipmentService = {
     // Fulfilment is written first: it is a fact about goods, independent of whether the order's
     // own status is allowed to move.
     await this.syncFulfillmentIn(tx, order, shipments);
+
+    // An order with a return under way is its returns' to move (`return.service`): its forward
+    // parcels say nothing new about it, so a refund booked for one return never takes it out of
+    // RETURN_REQUESTED while another is still open.
+    if (RETURN_HELD_STATUSES.includes(order.status as OrderStatus)) return;
 
     const remaining = await this.remainingQuantities(order, tx);
     const allItemsShipped = remaining.every((entry) => entry.remaining === 0);
