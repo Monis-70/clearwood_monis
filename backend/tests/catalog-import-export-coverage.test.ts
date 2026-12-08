@@ -723,6 +723,166 @@ describe('reading an import file', () => {
   });
 });
 
+describe('number cells', () => {
+  it('refuse at the dry run, on their column, a number past the admin API limits or the column', async () => {
+    const host = await product('num-host');
+    const variant = await prisma.productVariant.create({
+      data: { productId: host.id, sku: `IX-NUM-V-${TAG}` },
+    });
+    const sku = (n: number) => `IX-NUM-${n}-${TAG}`;
+    const money = 'is not an amount from 0.00 to 21474836.47';
+    const wholeNumber = 'is not a whole number from 0 to 2147483647';
+
+    await expectRefusals(
+      'PRODUCT',
+      [
+        'sku',
+        'name',
+        'basePriceRupees',
+        'compareAtPriceRupees',
+        'warrantyMonths',
+        'weightGrams',
+        'heightMm',
+      ],
+      [
+        {
+          cells: { sku: sku(1), name: 'IX Num', basePriceRupees: '-100' },
+          column: 'basePriceRupees',
+          message: `"-100" ${money}`,
+        },
+        {
+          cells: { sku: sku(2), name: 'IX Num', basePriceRupees: '21474836.48' },
+          column: 'basePriceRupees',
+          message: `"21474836.48" ${money}`,
+        },
+        {
+          cells: { sku: sku(3), name: 'IX Num', compareAtPriceRupees: '-0.01' },
+          column: 'compareAtPriceRupees',
+          message: `"-0.01" ${money}`,
+        },
+        {
+          cells: { sku: sku(4), name: 'IX Num', warrantyMonths: '601' },
+          column: 'warrantyMonths',
+          message: '"601" is not a whole number from 0 to 600',
+        },
+        {
+          cells: { sku: sku(5), name: 'IX Num', weightGrams: '3000000000' },
+          column: 'weightGrams',
+          message: `"3000000000" ${wholeNumber}`,
+        },
+        {
+          cells: { sku: sku(6), name: 'IX Num', heightMm: '2147483648' },
+          column: 'heightMm',
+          message: `"2147483648" ${wholeNumber}`,
+        },
+      ],
+      // The limits themselves are taken.
+      [
+        {
+          sku: sku(7),
+          name: 'IX Num Max',
+          basePriceRupees: '21474836.47',
+          warrantyMonths: '600',
+          weightGrams: '2147483647',
+        },
+      ],
+    );
+
+    await expectRefusals(
+      'VARIANT',
+      ['sku', 'productSku', 'priceRupees', 'position', 'lowStockThreshold'],
+      [
+        {
+          cells: { sku: sku(11), productSku: host.sku, priceRupees: '-5' },
+          column: 'priceRupees',
+          message: `"-5" ${money}`,
+        },
+        {
+          cells: { sku: sku(12), productSku: host.sku, position: '10001' },
+          column: 'position',
+          message: '"10001" is not a whole number from 0 to 10000',
+        },
+        {
+          cells: { sku: sku(13), productSku: host.sku, lowStockThreshold: '100001' },
+          column: 'lowStockThreshold',
+          message: '"100001" is not a whole number from 0 to 100000',
+        },
+      ],
+      [{ sku: sku(14), productSku: host.sku, position: '10000', lowStockThreshold: '100000' }],
+    );
+
+    await expectRefusals(
+      'CATEGORY',
+      ['slug', 'name', 'position'],
+      [
+        {
+          cells: { slug: `ix-num-cat-${tag}`, name: 'IX Num Cat', position: '100001' },
+          column: 'position',
+          message: '"100001" is not a whole number from 0 to 100000',
+        },
+      ],
+      [{ slug: `ix-num-cat-ok-${tag}`, name: 'IX Num Cat OK', position: '100000' }],
+    );
+
+    await expectRefusals(
+      'PRICE_ADJUSTMENT',
+      ['name', 'scope', 'adjustmentType', 'valueRupees', 'valueBp'],
+      [
+        {
+          cells: {
+            name: `IX num bp ${tag}`,
+            scope: 'GLOBAL',
+            adjustmentType: 'PERCENT',
+            valueBp: '2147483648',
+          },
+          column: 'valueBp',
+          message: '"2147483648" is not a whole number from -2147483648 to 2147483647',
+        },
+        {
+          cells: {
+            name: `IX num rupees ${tag}`,
+            scope: 'GLOBAL',
+            adjustmentType: 'FIXED_AMOUNT',
+            valueRupees: '-21474836.49',
+          },
+          column: 'valueRupees',
+          message: '"-21474836.49" is not an amount from -21474836.48 to 21474836.47',
+        },
+      ],
+      // What the admin API takes, the import takes: the API sets no floor on valueBp.
+      [
+        {
+          name: `IX num deep ${tag}`,
+          scope: 'GLOBAL',
+          adjustmentType: 'PERCENT',
+          valueBp: '-2000000',
+        },
+      ],
+    );
+
+    await expectRefusals(
+      'INVENTORY',
+      ['variantSku', 'stockQty'],
+      [
+        {
+          cells: { variantSku: variant.sku, stockQty: '1000001' },
+          column: 'stockQty',
+          message: '"1000001" is not a whole number from 0 to 1000000',
+        },
+        {
+          cells: { variantSku: variant.sku, stockQty: '3000000000' },
+          column: 'stockQty',
+          message: '"3000000000" is not a whole number from 0 to 1000000',
+        },
+      ],
+      [{ variantSku: variant.sku, stockQty: '1000000' }],
+    );
+    expect(
+      (await prisma.productVariant.findUniqueOrThrow({ where: { id: variant.id } })).stockQty,
+    ).toBe(0);
+  });
+});
+
 describe('PRODUCT import', () => {
   const header = [
     'sku',
@@ -773,7 +933,7 @@ describe('PRODUCT import', () => {
         {
           cells: { sku: fresh(5), name: 'IX Weight', weightGrams: '12.5' },
           column: 'weightGrams',
-          message: '"12.5" is not a whole number of at least 0',
+          message: '"12.5" is not a whole number from 0 to 2147483647',
         },
         {
           cells: { sku: fresh(6), name: 'IX Brand', brandSlug: `nope-${tag}` },
@@ -948,7 +1108,7 @@ describe('VARIANT import', () => {
         {
           cells: { sku: fresh(4), productSku: host.sku, position: '-1' },
           column: 'position',
-          message: '"-1" is not a whole number of at least 0',
+          message: '"-1" is not a whole number from 0 to 10000',
         },
         {
           cells: { sku: fresh(5), productSku: host.sku, isDefault: 'maybe' },
@@ -1148,7 +1308,7 @@ describe('CATEGORY import', () => {
         {
           cells: { slug: fresh(4), name: 'IX First', position: 'first' },
           column: 'position',
-          message: '"first" is not a whole number of at least 0',
+          message: '"first" is not a whole number from 0 to 100000',
         },
         {
           cells: { slug: fresh(5), name: 'IX Maybe', isActive: 'maybe' },
@@ -1307,7 +1467,7 @@ describe('ATTRIBUTE_VALUE import', () => {
         {
           cells: { attributeCode: finish.code, code: 'PINE', position: 'first' },
           column: 'position',
-          message: '"first" is not a whole number of at least 0',
+          message: '"first" is not a whole number from 0 to 10000',
         },
         {
           cells: { attributeCode: finish.code, code: 'ASH', isActive: 'maybe' },
@@ -1408,7 +1568,7 @@ describe('PRICE_ADJUSTMENT import', () => {
         {
           cells: { ...base, name: named(3), priority: 'high' },
           column: 'priority',
-          message: '"high" is not a whole number of at least 0',
+          message: '"high" is not a whole number from 0 to 10000',
         },
         {
           cells: { ...base, name: named(4), isActive: 'maybe' },
@@ -1423,7 +1583,7 @@ describe('PRICE_ADJUSTMENT import', () => {
         {
           cells: { ...base, name: named(6), valueBp: '1.5' },
           column: 'valueBp',
-          message: '"1.5" is not a whole number of at least -1000000',
+          message: '"1.5" is not a whole number from -2147483648 to 2147483647',
         },
         {
           cells: { ...base, name: named(7), productSku: `NOPE-${TAG}` },
@@ -1597,7 +1757,7 @@ describe('PRICE_ADJUSTMENT import', () => {
 });
 
 describe('INVENTORY import', () => {
-  it('refuses a missing or unknown variant and a quantity that is not a whole number of at least 0', async () => {
+  it('refuses a missing or unknown variant and a quantity outside the admin API limits', async () => {
     const holder = await product('inv-holder');
     const variant = await prisma.productVariant.create({
       data: { productId: holder.id, sku: `IX-INV-${TAG}` },
@@ -1617,12 +1777,12 @@ describe('INVENTORY import', () => {
         {
           cells: { variantSku: variant.sku, stockQty: '-3' },
           column: 'stockQty',
-          message: '"-3" is not a valid quantity',
+          message: '"-3" is not a whole number from 0 to 1000000',
         },
         {
           cells: { variantSku: variant.sku, stockQty: '2.5' },
           column: 'stockQty',
-          message: '"2.5" is not a valid quantity',
+          message: '"2.5" is not a whole number from 0 to 1000000',
         },
       ],
       [{ variantSku: variant.sku, stockQty: '4' }],

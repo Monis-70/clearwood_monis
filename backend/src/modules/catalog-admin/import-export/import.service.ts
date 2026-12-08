@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 
 import type { Prisma } from '@prisma/client';
 import { parse } from 'csv-parse/sync';
-import type { z } from 'zod';
+import { z } from 'zod';
 
 import {
   CATEGORY_KINDS,
@@ -17,6 +17,7 @@ import { MAX_CATEGORY_DEPTH, PRICE_ADJUSTMENT_SCOPE_FK } from '@shared/schemas/c
 import {
   attributeValueCreateSchema,
   categoryCreateSchema,
+  inventoryAdjustSchema,
   priceAdjustmentCreateSchema,
   productCreateSchema,
   variantCreateSchema,
@@ -28,6 +29,7 @@ import { env } from '../../../config/env';
 import { logger } from '../../../config/logger';
 import { prisma } from '../../../config/prisma';
 import { privateStorage } from '../../../container';
+import { INT_MAX, INT_MIN } from '../../../db/columnSizes';
 import { catalogOutbox } from '../../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../../events/outbox';
 import { JobLeaseLostError } from '../../../jobs/jobRunner';
@@ -46,7 +48,7 @@ import { expandCategorySelection, writeCategoryLinks } from '../product.admin.se
 import { assertCombinationFree, assertVariantOptions } from '../variant.admin.service';
 import { combinationKeyOf, type OptionPair } from '../variantOptions';
 
-import { csvToPaise, csvBoolean, unescapeCsvValue } from './csv';
+import { csvToPaise, csvBoolean, paiseToCsv, unescapeCsvValue } from './csv';
 import { EXPORT_HEADERS } from './export.service';
 
 /**
@@ -262,6 +264,61 @@ type Writer = (
 
 type Tx = Parameters<Writer>[1];
 
+/** The whole numbers a number cell may hold. */
+interface Bounds {
+  min: number;
+  max: number;
+}
+
+/**
+ * A number field's limits in the admin API's schema, within what its INT column holds: a cell
+ * beyond them fails the dry run on its column, never the commit in the database's words (the A-023
+ * class).
+ */
+function boundsOf(field: z.ZodTypeAny): Bounds {
+  let schema = field;
+  for (;;) {
+    if (schema instanceof z.ZodDefault) schema = schema.removeDefault();
+    else if (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) {
+      schema = schema.unwrap();
+    } else break;
+  }
+  if (!(schema instanceof z.ZodNumber)) throw new Error('boundsOf takes a number field');
+  return {
+    min: Math.max(schema.minValue ?? INT_MIN, INT_MIN),
+    max: Math.min(schema.maxValue ?? INT_MAX, INT_MAX),
+  };
+}
+
+const priceRuleFields = priceAdjustmentCreateSchema.innerType().shape;
+
+/** Every number column an import reads, with its limits. */
+const LIMITS = {
+  PRODUCT: {
+    basePriceRupees: boundsOf(productCreateSchema.shape.basePricePaise),
+    compareAtPriceRupees: boundsOf(productCreateSchema.shape.compareAtPricePaise),
+    warrantyMonths: boundsOf(productCreateSchema.shape.warrantyMonths),
+    weightGrams: boundsOf(productCreateSchema.shape.weightGrams),
+    lengthMm: boundsOf(productCreateSchema.shape.lengthMm),
+    widthMm: boundsOf(productCreateSchema.shape.widthMm),
+    heightMm: boundsOf(productCreateSchema.shape.heightMm),
+  },
+  VARIANT: {
+    priceRupees: boundsOf(variantCreateSchema.shape.pricePaise),
+    compareAtPriceRupees: boundsOf(variantCreateSchema.shape.compareAtPricePaise),
+    position: boundsOf(variantCreateSchema.shape.position),
+    lowStockThreshold: boundsOf(variantCreateSchema.shape.lowStockThreshold),
+  },
+  CATEGORY: { position: boundsOf(categoryCreateSchema.shape.position) },
+  ATTRIBUTE_VALUE: { position: boundsOf(attributeValueCreateSchema.shape.position) },
+  PRICE_ADJUSTMENT: {
+    priority: boundsOf(priceRuleFields.priority),
+    valueRupees: boundsOf(priceRuleFields.valuePaise),
+    valueBp: boundsOf(priceRuleFields.valueBp),
+  },
+  INVENTORY: { stockQty: boundsOf(inventoryAdjustSchema.shape.absolute) },
+} as const;
+
 /**
  * A row's cells. Partial updates: a column the file does not carry leaves the stored value alone,
  * an empty cell in a column it does carry clears a nullable field, and only a new row takes the
@@ -282,17 +339,29 @@ function cells(data: Record<string, string>) {
     has,
     filled: (column: string): boolean => raw(column) !== '',
     text: (column: string): string | null => raw(column) || null,
-    int(column: string, min = 0): number | null {
+    int(column: string, bounds: Bounds): number | null {
       const value = raw(column);
       if (value === '') return null;
       const parsed = Number(value);
-      if (!Number.isSafeInteger(parsed) || parsed < min) {
-        throw new RowError(column, `"${value}" is not a whole number of at least ${min}`);
+      if (!Number.isSafeInteger(parsed) || parsed < bounds.min || parsed > bounds.max) {
+        throw new RowError(
+          column,
+          `"${value}" is not a whole number from ${bounds.min} to ${bounds.max}`,
+        );
       }
       return parsed;
     },
     bool: (column: string): boolean | null => guard(column, () => csvBoolean(data[column])),
-    paise: (column: string): number | null => guard(column, () => csvToPaise(data[column], column)),
+    paise(column: string, bounds: Bounds): number | null {
+      const paise = guard(column, () => csvToPaise(data[column], column));
+      if (paise !== null && (paise < bounds.min || paise > bounds.max)) {
+        throw new RowError(
+          column,
+          `"${raw(column)}" is not an amount from ${paiseToCsv(bounds.min)} to ${paiseToCsv(bounds.max)}`,
+        );
+      }
+      return paise;
+    },
     oneOf<T extends string>(column: string, allowed: readonly T[]): T | null {
       const value = raw(column);
       if (value === '') return null;
@@ -455,14 +524,17 @@ const writers: Record<ImportEntity, Writer> = {
 
     const productType = c.oneOf('productType', PRODUCT_TYPES);
     const visibility = c.oneOf('visibility', VISIBILITIES);
-    const basePricePaise = c.paise('basePriceRupees');
-    const compareAtPricePaise = c.paise('compareAtPriceRupees');
+    const basePricePaise = c.paise('basePriceRupees', LIMITS.PRODUCT.basePriceRupees);
+    const compareAtPricePaise = c.paise(
+      'compareAtPriceRupees',
+      LIMITS.PRODUCT.compareAtPriceRupees,
+    );
     const measures = {
-      warrantyMonths: c.int('warrantyMonths'),
-      weightGrams: c.int('weightGrams'),
-      lengthMm: c.int('lengthMm'),
-      widthMm: c.int('widthMm'),
-      heightMm: c.int('heightMm'),
+      warrantyMonths: c.int('warrantyMonths', LIMITS.PRODUCT.warrantyMonths),
+      weightGrams: c.int('weightGrams', LIMITS.PRODUCT.weightGrams),
+      lengthMm: c.int('lengthMm', LIMITS.PRODUCT.lengthMm),
+      widthMm: c.int('widthMm', LIMITS.PRODUCT.widthMm),
+      heightMm: c.int('heightMm', LIMITS.PRODUCT.heightMm),
     };
 
     const brand = data.brandSlug
@@ -612,10 +684,13 @@ const writers: Record<ImportEntity, Writer> = {
     }
     checkText(data, variantCreateSchema.shape, ['sku', 'name', 'barcode']);
 
-    const pricePaise = c.paise('priceRupees');
-    const compareAtPricePaise = c.paise('compareAtPriceRupees');
-    const position = c.int('position');
-    const lowStockThreshold = c.int('lowStockThreshold');
+    const pricePaise = c.paise('priceRupees', LIMITS.VARIANT.priceRupees);
+    const compareAtPricePaise = c.paise(
+      'compareAtPriceRupees',
+      LIMITS.VARIANT.compareAtPriceRupees,
+    );
+    const position = c.int('position', LIMITS.VARIANT.position);
+    const lowStockThreshold = c.int('lowStockThreshold', LIMITS.VARIANT.lowStockThreshold);
     const isDefault = c.bool('isDefault');
     const isActive = c.bool('isActive');
     const allowBackorder = c.bool('allowBackorder');
@@ -730,7 +805,7 @@ const writers: Record<ImportEntity, Writer> = {
     ]);
 
     const kind = c.oneOf('kind', CATEGORY_KINDS);
-    const position = c.int('position');
+    const position = c.int('position', LIMITS.CATEGORY.position);
     const isActive = c.bool('isActive');
     const showInMenu = c.bool('showInMenu');
 
@@ -873,7 +948,9 @@ const writers: Record<ImportEntity, Writer> = {
       : { code: data.code, label: data.label || data.code };
     if (c.filled('label')) input.label = data.label;
     if (c.has('description')) input.description = c.text('description');
-    if (c.filled('position')) input.position = c.int('position');
+    if (c.filled('position')) {
+      input.position = c.int('position', LIMITS.ATTRIBUTE_VALUE.position);
+    }
     if (c.has('colorHex')) input.colorHex = c.text('colorHex');
     const isActive = c.bool('isActive');
     if (isActive !== null) input.isActive = isActive;
@@ -942,11 +1019,15 @@ const writers: Record<ImportEntity, Writer> = {
 
     if (c.filled('adjustmentType')) input.adjustmentType = data.adjustmentType;
     if (c.filled('basis')) input.basis = data.basis;
-    if (c.filled('priority')) input.priority = c.int('priority');
+    if (c.filled('priority')) {
+      input.priority = c.int('priority', LIMITS.PRICE_ADJUSTMENT.priority);
+    }
     const isActive = c.bool('isActive');
     if (isActive !== null) input.isActive = isActive;
-    if (c.has('valueRupees')) input.valuePaise = c.paise('valueRupees');
-    if (c.has('valueBp')) input.valueBp = c.int('valueBp', -1_000_000);
+    if (c.has('valueRupees')) {
+      input.valuePaise = c.paise('valueRupees', LIMITS.PRICE_ADJUSTMENT.valueRupees);
+    }
+    if (c.has('valueBp')) input.valueBp = c.int('valueBp', LIMITS.PRICE_ADJUSTMENT.valueBp);
     if (c.has('startsAt')) input.startsAt = c.text('startsAt');
     if (c.has('endsAt')) input.endsAt = c.text('endsAt');
 
@@ -1063,13 +1144,9 @@ const writers: Record<ImportEntity, Writer> = {
     });
     if (!variant) throw new RowError('variantSku', `unknown variant "${data.variantSku}"`);
 
-    if (data.stockQty === '' || data.stockQty === undefined) {
-      throw new RowError('stockQty', 'stockQty is required');
-    }
-    const target = Number(data.stockQty);
-    if (!Number.isInteger(target) || target < 0) {
-      throw new RowError('stockQty', `"${data.stockQty}" is not a valid quantity`);
-    }
+    // The admin API's limits for an absolute stock figure.
+    const target = cells(data).int('stockQty', LIMITS.INVENTORY.stockQty);
+    if (target === null) throw new RowError('stockQty', 'stockQty is required');
 
     if (dryRun) return;
 

@@ -38,6 +38,13 @@ export const COLUMN_SIZES = {
 /** A MySQL `TEXT` column (`@db.Text`, such as `AuditLog.meta`) holds this many BYTES. */
 export const TEXT_MAX_BYTES = 65_535;
 
+/**
+ * A MySQL `INT` column (`Int` in schema.prisma: every count, position, measure and paise amount)
+ * holds a whole number in this range; strict mode refuses one outside it.
+ */
+export const INT_MIN = -2_147_483_648;
+export const INT_MAX = 2_147_483_647;
+
 const sizes = COLUMN_SIZES;
 
 /** The most of a User-Agent that every column keeping one can hold. */
