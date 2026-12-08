@@ -806,3 +806,30 @@ adminStorefrontRouter.post(
   validate({ params: idParamSchema }),
   asyncHandler(adminCollectionRulesController.evaluate),
 );
+
+/* Registered in Phases 4-5 (F7, A-187) and struck from docs/openapi-debt.json. */
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/search/popularity/recompute`,
+  tags: ['Storefront'],
+  summary: 'Admin: recompute the popularity scores now (deprecated: use the job form)',
+  description:
+    'Deprecated (A-187, lead decision D12): use `POST /api/v1/admin/jobs` with kind ' +
+    '`popularity.recompute`, which runs in the job runner. This route runs the daily ' +
+    '`popularity-recompute` job under that job\u2019s own lease and answers `{ updated }`; beside a ' +
+    'recompute already running it answers 409 `POPULARITY_RECOMPUTE_RUNNING` ("Popularity scores ' +
+    'are being recomputed right now. Try again in a few minutes.") instead of a second run. It ' +
+    "keeps its status codes and shape until the admin's final pass (Phase 8) removes it.",
+  deprecated: true,
+  security: [{ adminCookie: [] }],
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.object({ updated: z.number().int() })),
+      'The products rescored',
+    ),
+    ...unauthorised,
+    ...forbidden,
+    409: jsonContent(errorBodySchema, 'POPULARITY_RECOMPUTE_RUNNING: a recompute is running'),
+    ...commonErrorResponses,
+  },
+});

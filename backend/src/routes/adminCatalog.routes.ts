@@ -1441,3 +1441,193 @@ adminCatalogRouter.post(
   uploadMiddleware.array('files'),
   asyncHandler(adminImportExportController.import),
 );
+
+/* ------------------------------------------------------------------------------------------
+ * Registered in Phases 4-5 (F3, F5, F7 and the lead's F1-F6) and struck from
+ * docs/openapi-debt.json: the admin catalog routes those items changed.
+ * ---------------------------------------------------------------------------------------- */
+
+const priceAdjustmentSchema = registry.register(
+  'PriceAdjustment',
+  z
+    .object({
+      id: z.string(),
+      name: z.string(),
+      scope: z.string(),
+      adjustmentType: z.string(),
+      valuePaise: z.number().int().nullable(),
+      valueBp: z.number().int().nullable(),
+      productId: z.string().nullable(),
+      variantId: z.string().nullable(),
+      minQty: z.number().int().nullable(),
+      maxQty: z.number().int().nullable(),
+      startsAt: z.string().nullable(),
+      endsAt: z.string().nullable(),
+      isActive: z.boolean(),
+      version: z.number().int(),
+      productName: z
+        .string()
+        .nullable()
+        .describe('UX-71: the product the rule is for, by name; null when it has none'),
+      productSku: z.string().nullable(),
+      variantSku: z.string().nullable(),
+    })
+    .passthrough(),
+);
+
+const inventoryLedgerEntrySchema = registry.register(
+  'InventoryLedgerEntry',
+  z.object({
+    id: z.string(),
+    variantId: z.string(),
+    delta: z.number().int(),
+    balanceAfter: z.number().int(),
+    reason: z.string(),
+    refType: z.string().nullable(),
+    refId: z.string().nullable(),
+    orderId: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        "UX-54: the order the move is about - an ORDER move's own, a return's or a refund's",
+      ),
+    orderNumber: z.string().nullable().optional(),
+    note: z.string().nullable(),
+    actorType: z.string(),
+    actorId: z.string().nullable(),
+    createdAt: z.string(),
+  }),
+);
+
+const priceRuleRefusals =
+  '422 VALIDATION_ERROR with `details.field`: `maxQty` for a quantity band that ends below its ' +
+  'start, `endsAt` for a window that ends at or before it starts';
+
+const deliveryTaxClass =
+  '409 TAX_CLASS_IN_USE (F3) for the class delivery is taxed at, `details` `{ id, code, name, ' +
+  'field: "shippingTaxClassCode" }`: choose another class for delivery in the pricing settings ' +
+  'first.';
+
+registry.registerPath({
+  method: 'get',
+  path: path('/catalog/categories/{id}'),
+  tags: ['Admin catalog'],
+  summary: 'One category, with its rolled-up `listingCount` (UX-54)',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(adminCategorySchema), 'Category'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: path('/catalog/price-adjustments'),
+  tags: ['Admin catalog'],
+  summary: 'List price rules, each naming its product (UX-71)',
+  request: { query: priceAdjustmentListQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(priceAdjustmentSchema)), 'Price rules (paginated)'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/catalog/price-adjustments'),
+  tags: ['Admin catalog'],
+  summary: 'Create a price rule',
+  description: `${priceRuleRefusals}.`,
+  request: { body: { content: { 'application/json': { schema: priceAdjustmentCreateSchema } } } },
+  responses: {
+    201: jsonContent(successBodySchema(priceAdjustmentSchema), 'Created'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: path('/catalog/price-adjustments/{id}'),
+  tags: ['Admin catalog'],
+  summary: 'Change a price rule (optimistic locking via `version`)',
+  description:
+    `Judged on the row the change leaves: ${priceRuleRefusals}, and \`valuePaise\` (F6) when it ` +
+    'would leave neither `valuePaise` nor `valueBp`.',
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: priceAdjustmentUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(priceAdjustmentSchema), 'Updated'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...stale,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: path('/catalog/variants/{id}/inventory'),
+  tags: ['Admin catalog'],
+  summary: "A variant's stock moves, newest first, each naming its order (UX-54)",
+  request: { params: idParamSchema, query: inventoryHistoryQuerySchema },
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.array(inventoryLedgerEntrySchema)),
+      'Stock moves (paginated)',
+    ),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: path('/catalog/tax-classes/{id}'),
+  tags: ['Admin catalog'],
+  summary: 'Change a tax class',
+  description: `A new \`code\` for the class delivery is taxed at is refused: ${deliveryTaxClass} Its name, rate and the rest may change.`,
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: taxClassUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(z.record(z.any())), 'Updated'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    409: jsonContent(errorBodySchema, 'TAX_CLASS_IN_USE'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: path('/catalog/tax-classes/{id}'),
+  tags: ['Admin catalog'],
+  summary: 'Remove a tax class',
+  description:
+    '409 TAX_CLASS_DEFAULT for the default class; 409 TAX_CLASS_IN_USE while products use it ' +
+    `(\`details.products\`), and ${deliveryTaxClass}`,
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ deleted: z.boolean() })), 'Removed'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    409: jsonContent(errorBodySchema, 'TAX_CLASS_DEFAULT or TAX_CLASS_IN_USE'),
+    ...commonErrorResponses,
+  },
+});

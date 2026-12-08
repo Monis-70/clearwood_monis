@@ -15,7 +15,7 @@ const app = createApp();
  * The exact debt count (A-155). Documenting a route lowers it in the same change; adding a route
  * to the debt is a review failure. Prompt 15/16 owns taking it to zero.
  */
-const DEBT_CEILING = 133;
+const DEBT_CEILING = 113;
 
 /** The only routes outside the admin API that may stay undocumented: neither is an API call. */
 const UNDOCUMENTED_INFRA_ROUTES = ['GET /media-signed/*', 'GET /openapi.json'];
@@ -112,6 +112,8 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/catalog/export/{entity}',
       '/api/v1/admin/catalog/import/jobs/{id}/commit',
       '/api/v1/admin/catalog/import/{entity}',
+      '/api/v1/admin/catalog/price-adjustments',
+      '/api/v1/admin/catalog/price-adjustments/{id}',
       '/api/v1/admin/catalog/products',
       '/api/v1/admin/catalog/products/{id}/publish',
       '/api/v1/admin/catalog/products/{id}/relations',
@@ -121,6 +123,8 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/catalog/products/{id}/variants/{variantId}',
       '/api/v1/admin/catalog/products/{id}/variants/{variantId}/set-default',
       '/api/v1/admin/catalog/settings',
+      '/api/v1/admin/catalog/tax-classes/{id}',
+      '/api/v1/admin/catalog/variants/{id}/inventory',
       '/api/v1/admin/catalog/variants/{id}/inventory/adjust',
       '/api/v1/admin/cms/announcements',
       '/api/v1/admin/cms/announcements/{id}',
@@ -217,12 +221,22 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/payments/split-simulate',
       '/api/v1/admin/permissions',
       '/api/v1/admin/pricing/coupons',
+      '/api/v1/admin/pricing/coupons/bulk-generate',
+      '/api/v1/admin/pricing/coupons/{id}',
       '/api/v1/admin/pricing/customer-groups/{id}/members',
+      '/api/v1/admin/pricing/discount-rules',
+      '/api/v1/admin/pricing/discount-rules/evaluate',
+      '/api/v1/admin/pricing/discount-rules/{id}',
       '/api/v1/admin/pricing/explain/{id}',
+      '/api/v1/admin/pricing/price-lists',
+      '/api/v1/admin/pricing/price-lists/{id}',
+      '/api/v1/admin/pricing/price-lists/{id}/items',
       '/api/v1/admin/pricing/settings',
       '/api/v1/admin/pricing/shipping-pincode-ranges',
       '/api/v1/admin/pricing/shipping-pincode-ranges/{id}',
       '/api/v1/admin/pricing/simulate',
+      '/api/v1/admin/pricing/tier-prices',
+      '/api/v1/admin/pricing/tier-prices/{id}',
       '/api/v1/admin/products/{productId}/media',
       '/api/v1/admin/refunds/{id}/approve',
       '/api/v1/admin/refunds/{id}/credit-note',
@@ -242,6 +256,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/roles/{id}',
       '/api/v1/admin/search/analytics',
       '/api/v1/admin/search/jobs/{id}',
+      '/api/v1/admin/search/popularity/recompute',
       '/api/v1/admin/search/reindex',
       '/api/v1/admin/search/synonyms',
       '/api/v1/admin/seo/preview/{type}/{id}',

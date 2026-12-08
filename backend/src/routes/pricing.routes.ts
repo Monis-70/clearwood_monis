@@ -887,3 +887,318 @@ adminPricingRouter.delete(
   validate({ params: idParamSchema }),
   asyncHandler(adminShippingController.removeRange),
 );
+
+/* ------------------------------------------------------------------------------------------
+ * Registered in Phases 4-5 (F3, F5, F7 and the lead's F1-F6) and struck from
+ * docs/openapi-debt.json: the admin pricing routes those items changed.
+ * ---------------------------------------------------------------------------------------- */
+
+const productLabels = {
+  productName: z
+    .string()
+    .nullable()
+    .describe('UX-71: the product the row is for, by name; null when it has none or it is gone'),
+  productSku: z.string().nullable(),
+  variantSku: z.string().nullable().describe("UX-71: a variant row's SKU"),
+};
+
+const stale = { 409: jsonContent(errorBodySchema, 'STALE_RESOURCE: changed since it was read') };
+const windowRefusal =
+  '422 VALIDATION_ERROR with `details.field` `endsAt` for a window that ends at or before it ' +
+  'starts; a change is judged against the end it leaves as stored.';
+
+const discountRuleSchema = registry.register(
+  'DiscountRule',
+  z.object({
+    id: z.string(),
+    code: z.string(),
+    name: z.string(),
+    scope: z.enum(['LINE', 'CART']),
+    priority: z.number().int(),
+    stopFurtherRules: z.boolean(),
+    conditionsJson: z.string(),
+    actionsJson: z.string(),
+    startsAt: z.string().nullable(),
+    endsAt: z.string().nullable(),
+    isActive: z.boolean(),
+    usageLimit: z.number().int().nullable(),
+    usedCount: z
+      .number()
+      .int()
+      .describe(
+        'F2: the orders holding one of its uses - claimed when an order is placed, kept when it ' +
+          'is confirmed, handed back when it is cancelled or expires unpaid',
+      ),
+    version: z.number().int(),
+  }),
+);
+
+const tierPriceSchema = registry.register(
+  'TierPrice',
+  z.object({
+    id: z.string(),
+    productId: z.string().nullable(),
+    variantId: z.string().nullable(),
+    customerGroupId: z.string().nullable(),
+    minQty: z.number().int(),
+    pricePaise: z.number().int().nullable(),
+    discountBp: z.number().int().nullable(),
+    isActive: z.boolean(),
+    version: z.number().int().describe('F6: send it back with a change'),
+    ...productLabels,
+  }),
+);
+
+const priceListItemSchema = registry.register(
+  'PriceListItem',
+  z
+    .object({
+      id: z.string(),
+      priceListId: z.string(),
+      productId: z.string().nullable(),
+      variantId: z.string().nullable(),
+      ...productLabels,
+    })
+    .passthrough(),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/discount-rules`,
+  tags: ['Pricing'],
+  summary: 'List the automatic discount rules (filtered, paged)',
+  description:
+    'UX-71 (BC-62): `q` matches the code or the name; `status` is the rule state now (ACTIVE, ' +
+    'SCHEDULED, ENDED, OFF, USED_UP); `scope` LINE or CART; `action` keeps the rules with an ' +
+    'action of that type; `activeFrom` / `activeTo` keep the rules whose window overlaps that ' +
+    'range (a rule without a window always does). Paged (R5).',
+  request: { query: discountRuleListQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(discountRuleSchema)), 'Rules (paginated)'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/pricing/discount-rules`,
+  tags: ['Pricing'],
+  summary: 'Create an automatic discount rule',
+  description:
+    'A-167 (lead decision D6): CART rules apply after the line rules, spread over the lines ' +
+    'their conditions hold for; FREE_SHIPPING makes delivery free. A rule the engine cannot ' +
+    'apply is refused: a LINE rule with FREE_SHIPPING is 422 `DISCOUNT_RULE_UNSUPPORTED` ' +
+    '(`details.field` scope). ' +
+    windowRefusal +
+    ' F2: `usageLimit` counts orders (`usedCount`).',
+  request: { body: { content: { 'application/json': { schema: discountRuleCreateSchema } } } },
+  responses: {
+    201: jsonContent(successBodySchema(discountRuleSchema), 'Created'),
+    ...unauthorised,
+    ...forbidden,
+    409: jsonContent(errorBodySchema, 'The code is in use'),
+    ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'DISCOUNT_RULE_UNSUPPORTED, or VALIDATION_ERROR'),
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${ADMIN_PREFIX}/pricing/discount-rules/{id}`,
+  tags: ['Pricing'],
+  summary: 'Change an automatic discount rule (optimistic locking via `version`)',
+  description:
+    'The scope and actions a change leaves are judged as on create (422 ' +
+    '`DISCOUNT_RULE_UNSUPPORTED`); a change touching neither is not. ' +
+    windowRefusal,
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: discountRuleUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(discountRuleSchema), 'Updated'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...stale,
+    ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'DISCOUNT_RULE_UNSUPPORTED, or VALIDATION_ERROR'),
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/pricing/discount-rules/evaluate`,
+  tags: ['Pricing'],
+  summary: 'Test the automatic discount rules on a sample cart',
+  description:
+    'Prices the cart with the same engine as checkout (A-167): `appliedRuleIds` names only the ' +
+    'rules that changed the price, and `trace` their steps (`<line>:discountRule` for a line ' +
+    'rule, `cart:discountRule` for a CART rule).',
+  request: { body: { content: { 'application/json': { schema: simulateSchema } } } },
+  responses: {
+    200: jsonContent(
+      successBodySchema(
+        z.object({
+          appliedRuleIds: z.array(z.string()),
+          discountPaise: z.number().int(),
+          trace: z.array(z.record(z.any())),
+        }),
+      ),
+      'The rules that applied',
+    ),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/price-lists/{id}/items`,
+  tags: ['Pricing'],
+  summary: "A price list's items, each naming its product (UX-71)",
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(priceListItemSchema)), 'Items'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/pricing/price-lists`,
+  tags: ['Pricing'],
+  summary: 'Create a price list',
+  description: windowRefusal,
+  request: { body: { content: { 'application/json': { schema: priceListCreateSchema } } } },
+  responses: {
+    201: jsonContent(successBodySchema(z.record(z.any())), 'Created'),
+    ...unauthorised,
+    ...forbidden,
+    409: jsonContent(errorBodySchema, 'The code is in use'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${ADMIN_PREFIX}/pricing/price-lists/{id}`,
+  tags: ['Pricing'],
+  summary: 'Change a price list (optimistic locking via `version`)',
+  description: windowRefusal,
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: priceListUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(z.record(z.any())), 'Updated'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...stale,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/tier-prices`,
+  tags: ['Pricing'],
+  summary: 'List tier prices, each naming its product (UX-71)',
+  request: { query: tierPriceListQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(tierPriceSchema)), 'Tier prices (paginated)'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${ADMIN_PREFIX}/pricing/tier-prices/{id}`,
+  tags: ['Pricing'],
+  summary: 'Change a tier price',
+  description:
+    'F6: send the `version` you read - another change made since answers 409 STALE_RESOURCE ' +
+    "(optional until the admin's final pass, Phase 8; every change moves it). A tier replaces the " +
+    'price or discounts it: exactly one of `pricePaise` and `discountBp` on the row the change ' +
+    'leaves, else 422 VALIDATION_ERROR with `details.field` pricePaise.',
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: tierPriceUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(tierPriceSchema), 'Updated'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...stale,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${ADMIN_PREFIX}/pricing/coupons/{id}`,
+  tags: ['Pricing'],
+  summary: 'Change a coupon (optimistic locking via `version`)',
+  description:
+    windowRefusal +
+    ' F1: `isAutoApply` coupons apply on their own to a quote with no code entered, the one ' +
+    'that charges least of those the buyer may use.',
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: couponUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(z.record(z.any())), 'Updated'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...stale,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/pricing/coupons/bulk-generate`,
+  tags: ['Pricing'],
+  summary: 'Generate single-use style coupon codes from a template',
+  description: `Rate-limited; optional \`Idempotency-Key\`. The template's window: ${windowRefusal}`,
+  request: { body: { content: { 'application/json': { schema: couponBulkGenerateSchema } } } },
+  responses: {
+    201: jsonContent(successBodySchema(z.object({ codes: z.array(z.string()) })), 'Generated'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'put',
+  path: `${ADMIN_PREFIX}/pricing/settings`,
+  tags: ['Pricing'],
+  summary: 'Change the pricing and GST settings',
+  description:
+    'Partial: the fields sent change. A-171: `shippingTaxClassCode` must name a tax class (422 ' +
+    '`TAX_CLASS_UNKNOWN`, `details.field` shippingTaxClassCode; nothing is stored). A-146: the ' +
+    'rows and the outbox work that drops the public settings and tells the storefront commit ' +
+    'together.',
+  request: {
+    body: { content: { 'application/json': { schema: pricingSettingsUpdateSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(pricingSettingsDtoSchema), 'Pricing settings'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'TAX_CLASS_UNKNOWN, or VALIDATION_ERROR'),
+  },
+});
