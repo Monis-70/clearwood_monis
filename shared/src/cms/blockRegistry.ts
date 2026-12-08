@@ -151,7 +151,7 @@ const definitions: BlockDefinition[] = [
     }),
     publishSchema: z.object({
       slides: z
-        .array(z.object({ mediaId, headline: heading.min(1) }))
+        .array(z.object({ mediaId, mobileMediaId: mediaId.optional(), headline: heading.min(1) }))
         .min(1)
         .max(8),
       autoplayMs: z.number().int().min(0).max(30_000),
@@ -313,7 +313,7 @@ const definitions: BlockDefinition[] = [
       ctaLabel: z.string().trim().max(60).optional(),
       ctaUrl: safeUrl.optional(),
     }),
-    publishSchema: z.object({ mediaId }).passthrough(),
+    publishSchema: z.object({ mediaId, mobileMediaId: mediaId.optional() }).passthrough(),
     defaultConfig: { mediaId: '' },
     mediaFields: ['mediaId', 'mobileMediaId'],
     referenceFields: {},

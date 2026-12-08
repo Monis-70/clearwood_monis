@@ -1,3 +1,4 @@
+import sharp from 'sharp';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -7,6 +8,7 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 import { bannerService } from '../src/modules/cms/banner.service';
+import { mediaService } from '../src/modules/media/media.service';
 import { resetClock, setClock } from '../src/utils/clock';
 
 /**
@@ -569,5 +571,134 @@ describe('every other refusal about one CMS field names it (UX-58)', () => {
       422,
       'payment.cod_enabled',
     );
+  });
+});
+
+describe('a hero slide’s portrait image for phones (D76, BC-46)', () => {
+  const slug = `hero-portrait-${tag}`;
+  const pageIds: string[] = [];
+
+  afterAll(async () => {
+    await prisma.page.deleteMany({ where: { id: { in: pageIds } } });
+  });
+
+  async function upload(name: string, width: number, height: number, red: number) {
+    const buffer = await sharp({
+      create: { width, height, channels: 3, background: { r: red, g: 96, b: 64 } },
+    })
+      .jpeg({ quality: 80 })
+      .toBuffer();
+    const { media } = await mediaService.upload({
+      buffer,
+      originalName: `${name}.jpg`,
+      declaredMimeType: 'image/jpeg',
+    });
+    return media.id;
+  }
+
+  /** `label:format` -> `widthxheight` for one resolved image. */
+  const sourcesOf = (image: {
+    sources: { label: string; format: string; width: number; height: number }[];
+  }) =>
+    Object.fromEntries(
+      image.sources.map((source) => [
+        `${source.label}:${source.format}`,
+        `${source.width}x${source.height}`,
+      ]),
+    );
+
+  it('is saved and published with the slide, and rendered with its own renditions until it is gone', async () => {
+    const wide = await upload(`hero-wide-${tag}`, 2600, 1300, 140);
+    const portrait = await upload(`hero-portrait-${tag}`, 1080, 1350, 90);
+
+    const page = expectOk(await as.post('/cms/pages', { slug, title: 'Hero portrait' }), 201);
+    pageIds.push(page.id);
+    const slide = { mediaId: wide, mobileMediaId: portrait, headline: 'Made in our own workshop' };
+    const hero = { slides: [slide], autoplayMs: 6_000, showDots: true };
+
+    const refused = await as.post(`/cms/pages/${page.id}/blocks`, {
+      type: 'HERO_SLIDER',
+      config: { ...hero, slides: [{ ...slide, mobileMediaId: 'm'.repeat(41) }] },
+    });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error.details).toMatchObject({ field: 'config.slides.0.mobileMediaId' });
+
+    expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks`, { type: 'HERO_SLIDER', config: hero }),
+      201,
+    );
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+
+    const rendered = async () => {
+      const response = await request(app).get(`${API}/content/pages/${slug}`);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      const block = (
+        response.body.data.blocks as { type: string; data: { slides: unknown[] } }[]
+      ).find((entry) => entry.type === 'HERO_SLIDER')!;
+      return block.data.slides[0] as {
+        mobileMediaId: string;
+        media: Parameters<typeof sourcesOf>[0] & { id: string };
+        mobileMedia: (Parameters<typeof sourcesOf>[0] & { id: string }) | null;
+      };
+    };
+
+    const shown = await rendered();
+    expect(shown.media.id).toBe(wide);
+    expect(sourcesOf(shown.media)).toMatchObject({ 'FULL_BLEED:WEBP': '2560x1280' });
+    expect(shown.mobileMedia?.id).toBe(portrait);
+    expect(sourcesOf(shown.mobileMedia!)).toMatchObject({ 'MOBILE_LARGE:WEBP': '1080x1350' });
+
+    // Gone from the library: the slide falls back to its own image, as for a gone image.
+    expectOk(await as.delete(`/media/${portrait}`));
+    const after = await rendered();
+    expect(after.mobileMedia).toBeNull();
+    expect(after.media.id).toBe(wide);
+  });
+
+  it('is checked again by the publish gate, like the slide’s image (and a full-width banner’s)', async () => {
+    const page = expectOk(
+      await as.post('/cms/pages', { slug: `${slug}-gate`, title: 'Hero gate' }),
+      201,
+    );
+    pageIds.push(page.id);
+    // Stored before the rule, or by hand: an empty portrait id on each.
+    const hero = await prisma.pageBlock.create({
+      data: {
+        pageId: page.id,
+        type: 'HERO_SLIDER',
+        position: 0,
+        isActive: true,
+        configJson: JSON.stringify({
+          slides: [{ mediaId: 'media-gate', mobileMediaId: '', headline: 'Gate' }],
+          autoplayMs: 6_000,
+          showDots: true,
+        }),
+      },
+    });
+    const banner = await prisma.pageBlock.create({
+      data: {
+        pageId: page.id,
+        type: 'BANNER_FULL',
+        position: 1,
+        isActive: true,
+        configJson: JSON.stringify({ mediaId: 'media-gate', mobileMediaId: '' }),
+      },
+    });
+
+    const refused = await as.post(`/cms/pages/${page.id}/publish`);
+
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error.code).toBe('PAGE_NOT_PUBLISHABLE');
+    const blockers = refused.body.error.details.blockers as {
+      code: string;
+      blockId: string;
+      detail: { issues: { path: string }[] };
+    }[];
+    expect(
+      blockers.map((blocker) => [blocker.code, blocker.blockId, blocker.detail.issues[0]?.path]),
+    ).toEqual([
+      ['BLOCK_INCOMPLETE', hero.id, 'slides.0.mobileMediaId'],
+      ['BLOCK_INCOMPLETE', banner.id, 'mobileMediaId'],
+    ]);
   });
 });
