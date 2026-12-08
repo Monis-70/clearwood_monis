@@ -149,25 +149,33 @@ export const wishlistService = {
   },
 
   async create(owner: CartOwner, input: WishlistCreateInput): Promise<WishlistDto> {
-    if (owner.customerId) {
-      const count = await wishlistRepository.countLists(owner.customerId);
-      if (count >= env.WISHLIST_MAX_LISTS) {
-        throw new AppError(
-          422,
-          'WISHLIST_LIMIT_REACHED',
-          `You can keep at most ${env.WISHLIST_MAX_LISTS} lists`,
-          { max: env.WISHLIST_MAX_LISTS },
-        );
+    // A-097's class: a customer's lists are counted under the customer's row lock, so two creates
+    // never both take the last place.
+    const created = await runInTransaction(async (tx) => {
+      if (owner.customerId) {
+        await wishlistRepository.lockCustomer(owner.customerId, tx);
+        const count = await wishlistRepository.countLists(owner.customerId, tx);
+        if (count >= env.WISHLIST_MAX_LISTS) {
+          throw new AppError(
+            422,
+            'WISHLIST_LIMIT_REACHED',
+            `You can keep at most ${env.WISHLIST_MAX_LISTS} lists`,
+            { max: env.WISHLIST_MAX_LISTS, limit: env.WISHLIST_MAX_LISTS, field: 'lists' },
+          );
+        }
       }
-    }
 
-    const created = await wishlistRepository.create({
-      customerId: owner.customerId,
-      sessionId: owner.sessionId,
-      name: input.name,
-      isPublic: input.isPublic,
-      isDefault: false,
-    });
+      return wishlistRepository.create(
+        {
+          customerId: owner.customerId,
+          sessionId: owner.sessionId,
+          name: input.name,
+          isPublic: input.isPublic,
+          isDefault: false,
+        },
+        tx,
+      );
+    }, READ_COMMITTED);
 
     return this.toDto(created);
   },

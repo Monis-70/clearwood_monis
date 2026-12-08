@@ -363,6 +363,45 @@ describe('named wishlists', () => {
     expect(again.status).toBe(201);
     expect(again.body.data.name).toBe('Room again');
   });
+
+  it('keeps the list cap when two lists are created at the same moment (A-097)', async () => {
+    const shopper = await customer('two-lists');
+    for (let count = 0; count < env.WISHLIST_MAX_LISTS - 1; count += 1) {
+      await createList(shopper, `List ${count}`);
+    }
+
+    // Both creates count the lists before either has made one. A create waiting on the other's
+    // lock never arrives here, so the hold also gives up after a moment.
+    const real = wishlistRepository.countLists.bind(wishlistRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+      setTimeout(resolve, 500);
+    });
+    vi.spyOn(wishlistRepository, 'countLists').mockImplementation(async (...args) => {
+      arrived += 1;
+      if (arrived === 2) release();
+      await gate;
+      return real(...args);
+    });
+
+    try {
+      const answers = await Promise.all(
+        ['Left wall', 'Right wall'].map((name) => as(shopper).post('/wishlists').send({ name })),
+      );
+      expect(answers.map((answer) => answer.status).sort()).toEqual([201, 422]);
+      expect(answers.find((answer) => answer.status === 422)!.body.error).toMatchObject({
+        code: 'WISHLIST_LIMIT_REACHED',
+        details: { limit: env.WISHLIST_MAX_LISTS, field: 'lists' },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(
+      await prisma.wishlist.count({ where: { customerId: shopper.id, deletedAt: null } }),
+    ).toBe(env.WISHLIST_MAX_LISTS);
+  });
 });
 
 /* ------------------------------------------------------------------ items */

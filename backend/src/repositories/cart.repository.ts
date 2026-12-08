@@ -496,8 +496,11 @@ export const wishlistRepository = {
     });
   },
 
-  create(data: Prisma.WishlistUncheckedCreateInput): Promise<WishlistWithItems> {
-    return prisma.wishlist.create({ data, include: withWishlistItems });
+  create(
+    data: Prisma.WishlistUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<WishlistWithItems> {
+    return client.wishlist.create({ data, include: withWishlistItems });
   },
 
   async update(id: string, data: Prisma.WishlistUpdateInput): Promise<void> {
@@ -582,8 +585,13 @@ export const wishlistRepository = {
     return itemCount;
   },
 
-  async countLists(customerId: string): Promise<number> {
-    return prisma.wishlist.count({ where: { customerId, ...notDeleted } });
+  async countLists(customerId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
+    return client.wishlist.count({ where: { customerId, ...notDeleted } });
+  },
+
+  /** A-097's class - a customer's list creates queue on the customer's row (held to the commit). */
+  async lockCustomer(customerId: string, tx: Prisma.TransactionClient): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM Customer WHERE id = ${customerId} FOR UPDATE`;
   },
 
   /* ----------------------------------------------------------------- admin */

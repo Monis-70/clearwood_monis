@@ -513,6 +513,11 @@ registry.registerPath({
   responses: {
     201: jsonContent(successBodySchema(wishlistSchema), 'Wishlist'),
     ...commonErrorResponses,
+    422: jsonContent(
+      errorBodySchema,
+      'WISHLIST_LIMIT_REACHED: a customer keeps at most WISHLIST_MAX_LISTS lists (`details { max, ' +
+        'limit, field: "lists" }`)',
+    ),
   },
 });
 
