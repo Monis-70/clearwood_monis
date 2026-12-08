@@ -176,6 +176,10 @@ X-CSRF-Token: {{csrf}}
 DELETE {{api}}/admin/pricing/discount-rules/{{cartRule.response.body.data.id}}
 X-CSRF-Token: {{csrf}}
 
+### 13g. UX-71: tier prices (and price-list items, GET /admin/pricing/price-lists/{id}/items) name
+### their product beside the ids: `productName`, `productSku`, and `variantSku` for a variant row.
+GET {{api}}/admin/pricing/tier-prices?productId={{productId}}
+
 ### 14. Create a coupon
 # @name newCoupon
 POST {{api}}/admin/pricing/coupons

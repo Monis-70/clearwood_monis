@@ -6,6 +6,7 @@ import type {
   DiscountRule,
   Prisma,
   PriceList,
+  PriceListItem,
   ShippingRate,
   ShippingZone,
   TierPrice,
@@ -56,6 +57,7 @@ import {
   type PincodeRangeWithZone,
 } from '../../repositories/shippingPincodeRange.repository';
 import { updateVersioned } from '../../repositories/versioned';
+import { withProductLabels, type ProductLabelFields } from '../../services/productLabels.service';
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
@@ -324,8 +326,11 @@ export const priceListService = {
     await touched();
   },
 
-  items(priceListId: string) {
-    return prisma.priceListItem.findMany({ where: { priceListId }, take: 2_000 });
+  /** UX-71: each item names its product (and a variant item its SKU) beside the ids. */
+  async items(priceListId: string): Promise<(PriceListItem & ProductLabelFields)[]> {
+    return withProductLabels(
+      await prisma.priceListItem.findMany({ where: { priceListId }, take: 2_000 }),
+    );
   },
 
   /** Replaces the whole item set in one transaction — a partial upload never half-applies. */
@@ -356,7 +361,8 @@ export const priceListService = {
 /* ------------------------------------------------------------ tier prices */
 
 export const tierPriceService = {
-  async list(query: TierPriceListQuery): Promise<PageResult<TierPrice>> {
+  /** UX-71: each tier names its product (and a variant tier its SKU) beside the ids. */
+  async list(query: TierPriceListQuery): Promise<PageResult<TierPrice & ProductLabelFields>> {
     const args = {
       where: {
         ...notDeleted,
@@ -374,7 +380,7 @@ export const tierPriceService = {
       }),
       prisma.tierPrice.count(args),
     ]);
-    return pageResult(items, total, query);
+    return pageResult(await withProductLabels(items), total, query);
   },
 
   async create(input: TierPriceCreateInput): Promise<TierPrice> {

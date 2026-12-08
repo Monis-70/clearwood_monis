@@ -1334,6 +1334,97 @@ describe('automatic discount rules (A-167, D6)', () => {
   });
 });
 
+describe('pricing rows name their product (UX-71, BC-62)', () => {
+  interface Labelled {
+    productId: string | null;
+    variantId: string | null;
+    productName: string | null;
+    productSku: string | null;
+    variantSku: string | null;
+  }
+
+  const KABIR = { productName: 'Kabir 3-Seater Fabric Sofa', productSku: 'CW-SOF-KABIR' };
+  const KING = {
+    productName: 'Ortho-Zen Pocket Spring Mattress',
+    productSku: 'CW-MAT-ORTHOZEN',
+    variantSku: 'CW-MAT-ORTHOZEN-KIN',
+  };
+
+  it('price-list items carry their product name and SKU, a variant row its SKU and its product', async () => {
+    const king = await prisma.productVariant.findFirstOrThrow({ where: { sku: KING.variantSku } });
+    const list = await as(superAdmin)
+      .post('/api/v1/admin/pricing/price-lists')
+      .send({
+        code: `UX71_${Date.now().toString(36).toUpperCase()}`,
+        name: 'UX-71',
+        isActive: false,
+      });
+    expect(list.status, JSON.stringify(list.body)).toBe(201);
+
+    try {
+      const saved = await as(superAdmin)
+        .put(`/api/v1/admin/pricing/price-lists/${list.body.data.id}/items`)
+        .send({
+          items: [
+            { productId: demoProductId, minQty: 1, pricePaise: 4_000_000 },
+            { variantId: king.id, minQty: 2, pricePaise: 3_000_000 },
+          ],
+        });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+
+      const items = await as(superAdmin).get(
+        `/api/v1/admin/pricing/price-lists/${list.body.data.id}/items`,
+      );
+      expect(items.status).toBe(200);
+      const rows = items.body.data as Labelled[];
+      expect(rows.find((row) => row.productId === demoProductId)).toMatchObject({
+        ...KABIR,
+        variantSku: null,
+      });
+      expect(rows.find((row) => row.variantId === king.id)).toMatchObject({
+        productId: null,
+        ...KING,
+      });
+    } finally {
+      await as(superAdmin).delete(`/api/v1/admin/pricing/price-lists/${list.body.data.id}`);
+    }
+  });
+
+  it('tier prices and price rules carry the product name and SKU beside its id', async () => {
+    const tiers = await as(superAdmin).get(
+      `/api/v1/admin/pricing/tier-prices?productId=${demoProductId}`,
+    );
+    expect(tiers.status).toBe(200);
+    expect(tiers.body.data.length).toBeGreaterThan(0);
+    for (const row of tiers.body.data as Labelled[]) {
+      expect(row).toMatchObject({ productId: demoProductId, ...KABIR, variantSku: null });
+    }
+
+    const rules = await as(superAdmin).get(
+      `/api/v1/admin/catalog/price-adjustments?productId=${demoProductId}`,
+    );
+    expect(rules.status).toBe(200);
+    expect(rules.body.data.length).toBeGreaterThan(0);
+    for (const row of rules.body.data as Labelled[]) expect(row).toMatchObject(KABIR);
+
+    const variantRules = await as(superAdmin).get(
+      '/api/v1/admin/catalog/price-adjustments?scope=VARIANT',
+    );
+    expect(
+      (variantRules.body.data as Labelled[]).find((row) => row.variantSku === KING.variantSku),
+    ).toMatchObject(KING);
+
+    // A rule about a category names no product.
+    const categoryRules = await as(superAdmin).get(
+      '/api/v1/admin/catalog/price-adjustments?scope=CATEGORY',
+    );
+    expect(categoryRules.body.data.length).toBeGreaterThan(0);
+    for (const row of categoryRules.body.data as Labelled[]) {
+      expect(row).toMatchObject({ productName: null, productSku: null, variantSku: null });
+    }
+  });
+});
+
 describe('public settings after a settings write (A-146)', () => {
   const THRESHOLD = 'pricing.free_shipping_threshold_paise';
   const publicSettings = async (group?: string) => {

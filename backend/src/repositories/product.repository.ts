@@ -148,6 +148,15 @@ export interface ProductFilter {
   status?: string;
 }
 
+/** UX-71 - what staff recognise a product or a variant by. */
+export interface ProductLabels {
+  products: Map<string, { name: string; sku: string }>;
+  variants: Map<
+    string,
+    { sku: string; productId: string; productName: string; productSku: string }
+  >;
+}
+
 function where(filter: ProductFilter = {}): Prisma.ProductWhereInput {
   return {
     ...notDeleted,
@@ -190,6 +199,49 @@ export const productRepository = {
       prisma.product.count(args),
     ]);
     return pageResult(items, total, query);
+  },
+
+  /**
+   * UX-71 - names and SKUs for rows that hold product and variant ids: one query each, however
+   * many rows. A product in the trash keeps its name: a row about it is still about it.
+   */
+  async labels(
+    productIds: readonly string[],
+    variantIds: readonly string[],
+  ): Promise<ProductLabels> {
+    const [products, variants] = await Promise.all([
+      productIds.length > 0
+        ? prisma.product.findMany({
+            where: { id: { in: [...new Set(productIds)] } },
+            select: { id: true, name: true, sku: true },
+          })
+        : Promise.resolve([]),
+      variantIds.length > 0
+        ? prisma.productVariant.findMany({
+            where: { id: { in: [...new Set(variantIds)] } },
+            select: {
+              id: true,
+              sku: true,
+              product: { select: { id: true, name: true, sku: true } },
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    return {
+      products: new Map(products.map((row) => [row.id, { name: row.name, sku: row.sku }])),
+      variants: new Map(
+        variants.map((row) => [
+          row.id,
+          {
+            sku: row.sku,
+            productId: row.product.id,
+            productName: row.product.name,
+            productSku: row.product.sku,
+          },
+        ]),
+      ),
+    };
   },
 
   /** Feeds Category.productCountCache: what a category's own listing can show, in one query. */

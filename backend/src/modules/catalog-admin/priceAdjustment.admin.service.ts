@@ -17,6 +17,7 @@ import {
   type RuleTarget,
 } from '../../repositories/priceSchedule.repository';
 import { updateVersioned } from '../../repositories/versioned';
+import { withProductLabels, type ProductLabelFields } from '../../services/productLabels.service';
 import { AppError } from '../../utils/AppError';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -82,7 +83,10 @@ function overlaps(
 }
 
 export const priceAdjustmentAdminService = {
-  async list(query: AdminPriceAdjustmentListQuery): Promise<PageResult<PriceAdjustment>> {
+  /** UX-71: each rule names its product (and a variant rule its SKU) beside the ids. */
+  async list(
+    query: AdminPriceAdjustmentListQuery,
+  ): Promise<PageResult<PriceAdjustment & ProductLabelFields>> {
     const args = {
       where: {
         ...notDeleted,
@@ -104,7 +108,7 @@ export const priceAdjustmentAdminService = {
       prisma.priceAdjustment.count(args),
     ]);
 
-    return pageResult(items, total, query);
+    return pageResult(await withProductLabels(items), total, query);
   },
 
   async get(id: string): Promise<PriceAdjustment> {

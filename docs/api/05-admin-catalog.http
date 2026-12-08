@@ -297,7 +297,9 @@ X-CSRF-Token: {{csrf}}
 
 { "action": "DEACTIVATE", "ids": ["{{productId}}"] }
 
-### 32. Price rules (stored and validated; the engine itself is Prompt 6)
+### 32. Price rules (stored and validated; the engine itself is Prompt 6). UX-71: each row names its
+### product beside the ids (`productName`, `productSku`; a VARIANT rule also `variantSku`, with its
+### product's name); a rule about no product has them null.
 GET {{api}}/admin/catalog/price-adjustments?limit=20
 
 ### 33. Overlapping rules that will fight each other once stacking exists
