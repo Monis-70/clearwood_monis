@@ -113,6 +113,18 @@ export const pageScheduleSchema = z
   });
 export type PageScheduleInput = z.infer<typeof pageScheduleSchema>;
 
+/**
+ * BC-53 (UX-34): Publish means live now. `expiresAt` moves the end of the page's window (as for
+ * a schedule) or, `null`, clears it; absent, the page keeps its end - and one whose end has
+ * passed is refused (422 PUBLISH_WINDOW_ENDED) until the request clears or moves it. No body is
+ * the same as `{}`.
+ */
+export const pagePublishSchema = z
+  .object({ expiresAt: istWindowEndSchema.nullable().optional() })
+  .strict()
+  .default({});
+export type PagePublishInput = z.infer<typeof pagePublishSchema>;
+
 export const pageDuplicateSchema = z
   .object({ slug, title: z.string().trim().min(1).max(200) })
   .strict();

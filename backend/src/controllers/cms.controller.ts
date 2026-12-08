@@ -17,6 +17,7 @@ import type {
   PageCreateInput,
   PageDuplicateInput,
   PageListQuery,
+  PagePublishInput,
   PageScheduleInput,
   PageUpdateInput,
 } from '@shared/schemas/cms';
@@ -102,6 +103,10 @@ function pageDto(page: PageView) {
     version: page.version,
     updatedAt: page.updatedAt.toISOString(),
     liveSlug: page.liveSlug,
+    // BC-53 (UX-34): what customers see now - LIVE, SCHEDULED, ENDED or NOT_LIVE - from, until.
+    state: page.state,
+    liveFrom: page.liveFrom?.toISOString() ?? null,
+    liveUntil: page.liveUntil?.toISOString() ?? null,
     hasUnpublishedChanges: page.hasUnpublishedChanges,
     allowedActions: page.allowedActions,
     blocks: page.blocks.map((block) => ({
@@ -282,7 +287,8 @@ export const adminPageController = {
   /** D3: the draft is frozen and made live; its audit row is written in the same transaction. */
   async publish(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    ok(res, await adminPage(await pagePublicationService.publish(id, actorOf(req))));
+    const input = req.body as PagePublishInput;
+    ok(res, await adminPage(await pagePublicationService.publish(id, input, actorOf(req))));
   },
 
   async unpublish(req: Request, res: Response): Promise<void> {

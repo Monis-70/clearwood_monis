@@ -1765,6 +1765,16 @@ export type PageAction = (typeof PAGE_ACTIONS)[number];
 export const PageAction = enumFrom(PAGE_ACTIONS);
 export const isPageAction = guard(PAGE_ACTIONS);
 
+/**
+ * BC-53 (UX-34): what customers see of a page right now - the admin page DTO's `state`, with
+ * `liveFrom` and `liveUntil`. LIVE: shown now. SCHEDULED: shown from `liveFrom`. ENDED: its
+ * window closed at `liveUntil`. NOT_LIVE: a draft or an unpublished page.
+ */
+export const PAGE_PUBLICATION_STATES = ['NOT_LIVE', 'SCHEDULED', 'LIVE', 'ENDED'] as const;
+export type PagePublicationState = (typeof PAGE_PUBLICATION_STATES)[number];
+export const PagePublicationState = enumFrom(PAGE_PUBLICATION_STATES);
+export const isPagePublicationState = guard(PAGE_PUBLICATION_STATES);
+
 export const PAGE_TYPES = [
   'STANDARD',
   'LANDING',

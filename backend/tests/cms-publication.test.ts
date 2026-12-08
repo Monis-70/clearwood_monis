@@ -1042,3 +1042,134 @@ describe('media usage counts the live and the scheduled revision, not only the d
     expect(await usedBy(page.id)).toEqual([]);
   });
 });
+
+/* --------------------------------- A-101, BC-53 (UX-34): publish means live now */
+
+describe('publish means live now, an ended window is refused, the answer says the state (A-101, BC-53)', () => {
+  const DAY = 24 * HOUR;
+  const near = (iso: string | null, instant: Date) =>
+    iso !== null && Math.abs(Date.parse(iso) - instant.getTime()) < 60_000;
+
+  it('replaces a stored future start with now (schedule, unpublish, publish: it renders)', async () => {
+    sequence += 1;
+    const created = expectOk(
+      await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: 'Published early' }),
+      201,
+    );
+    expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: text('<p>Early</p>'),
+      }),
+      201,
+    );
+    expectOk(
+      await as.post(`/cms/pages/${created.id}/schedule`, {
+        scheduledAt: new Date(Date.now() + 7 * DAY).toISOString(),
+      }),
+    );
+    expectOk(await as.post(`/cms/pages/${created.id}/unpublish`));
+
+    const published = expectOk(await as.post(`/cms/pages/${created.id}/publish`));
+    // A-101: the page renders at once (it used to wait for the old date).
+    expect((await shown(created.slug)).status).toBe(200);
+    expect(near(published.publishedAt, new Date())).toBe(true);
+    expect(published).toMatchObject({ status: 'PUBLISHED', state: 'LIVE', liveUntil: null });
+    expect(near(published.liveFrom, new Date())).toBe(true);
+  });
+
+  it('refuses a window that has already ended, unless the request clears or moves its end', async () => {
+    const page = await publishedPage('An ended offer');
+    const endedAt = new Date(Date.now() - DAY);
+    await prisma.page.update({
+      where: { id: page.id },
+      data: { publishedAt: new Date(Date.now() - 3 * DAY), expiresAt: endedAt },
+    });
+
+    const refused = await as.post(`/cms/pages/${page.id}/publish`);
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'PUBLISH_WINDOW_ENDED',
+      details: { field: 'expiresAt', endedAt: endedAt.toISOString() },
+    });
+    // The words a person reads carry the end in India's time.
+    expect(refused.body.error.message).toContain('IST');
+    expect(expectOk(await as.get(`/cms/pages/${page.id}`)).state).toBe('ENDED');
+
+    const until = new Date(Date.now() + 2 * DAY);
+    const moved = expectOk(
+      await as.post(`/cms/pages/${page.id}/publish`, { expiresAt: until.toISOString() }),
+    );
+    expect(moved).toMatchObject({ state: 'LIVE', liveUntil: until.toISOString() });
+    expect((await shown(page.slug)).status).toBe(200);
+
+    const cleared = expectOk(await as.post(`/cms/pages/${page.id}/publish`, { expiresAt: null }));
+    expect(cleared).toMatchObject({ state: 'LIVE', liveUntil: null, expiresAt: null });
+  });
+
+  it('says what each answer leaves the page as: scheduled, live, not live', async () => {
+    sequence += 1;
+    const created = expectOk(
+      await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: 'Stated' }),
+      201,
+    );
+    expect(created).toMatchObject({ state: 'NOT_LIVE', liveFrom: null, liveUntil: null });
+    expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: text('<p>Stated</p>'),
+      }),
+      201,
+    );
+
+    const from = new Date(Date.now() + DAY);
+    const until = new Date(Date.now() + 3 * DAY);
+    const scheduled = expectOk(
+      await as.post(`/cms/pages/${created.id}/schedule`, {
+        scheduledAt: from.toISOString(),
+        expiresAt: until.toISOString(),
+      }),
+    );
+    expect(scheduled).toMatchObject({
+      state: 'SCHEDULED',
+      liveFrom: from.toISOString(),
+      liveUntil: until.toISOString(),
+    });
+
+    const unpublished = expectOk(await as.post(`/cms/pages/${created.id}/unpublish`));
+    expect(unpublished.state).toBe('NOT_LIVE');
+
+    // A schedule whose end has already passed is refused too.
+    const ended = await as.post(`/cms/pages/${created.id}/schedule`, {
+      scheduledAt: new Date(Date.now() - 3 * DAY).toISOString(),
+      expiresAt: new Date(Date.now() - DAY).toISOString(),
+    });
+    expect(ended.status).toBe(422);
+    expect(ended.body.error.code).toBe('PUBLISH_WINDOW_ENDED');
+  });
+
+  it('reads a date or a time without a zone as India time (S4)', async () => {
+    const page = await publishedPage('Scheduled by date');
+    const zone = process.env.TZ;
+    process.env.TZ = 'UTC';
+    try {
+      const byDate = expectOk(
+        await as.post(`/cms/pages/${page.id}/schedule`, {
+          scheduledAt: '2030-01-01',
+          expiresAt: '2030-01-31',
+        }),
+      );
+      // 00:00 IST on 1 January, and the whole IST day of 31 January kept.
+      expect(byDate.scheduledAt).toBe('2029-12-31T18:30:00.000Z');
+      expect(byDate.expiresAt).toBe('2030-01-31T18:30:00.000Z');
+
+      const byTime = expectOk(
+        await as.post(`/cms/pages/${page.id}/schedule`, { scheduledAt: '2030-01-01T10:00' }),
+      );
+      expect(byTime.scheduledAt).toBe('2030-01-01T04:30:00.000Z');
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
+});

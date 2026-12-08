@@ -210,8 +210,19 @@ POST {{admin}}/cms/pages/{{pageId}}/preview
 X-CSRF-Token: {{csrf}}
 
 ### 8. Publish. Now it passes the gate, and the draft is frozen into the live revision (D3).
+### BC-53: Publish means live now - the answer says `state` (LIVE), `liveFrom` and `liveUntil`.
 POST {{admin}}/cms/pages/{{pageId}}/publish
 X-CSRF-Token: {{csrf}}
+
+### 8a. (BC-53, UX-34) Publish with an end: `expiresAt` moves it (an instant, or a date that
+### keeps that whole day in India), `null` clears it. A page whose end has passed is refused
+### with 422 PUBLISH_WINDOW_ENDED, details { field: "expiresAt", endedAt }, until the request
+### moves or clears it; a start still in the future is replaced by now.
+POST {{admin}}/cms/pages/{{pageId}}/publish
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "expiresAt": "2030-09-30" }
 
 ### 9. It is live.
 GET {{api}}/content/pages/monsoon-sale
@@ -228,11 +239,12 @@ GET {{api}}/content/pages/monsoon-sale
 
 ### 9c. Schedule the changes for later: the page stays live as it is until then, and the
 ### worker's outbox drain makes the frozen revision live at that time (`page.schedule.due`).
+### A date or a time without a zone is India time (S4): "2030-01-01T10:00" is 10:00 IST.
 POST {{admin}}/cms/pages/{{pageId}}/schedule
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
 
-{ "scheduledAt": "2030-01-01T04:30:00.000Z" }
+{ "scheduledAt": "2030-01-01T10:00" }
 
 ### 9d. Still the published revision.
 GET {{api}}/content/pages/monsoon-sale

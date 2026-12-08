@@ -1,7 +1,14 @@
 import type { Prisma } from '@prisma/client';
 
-import type { PageScheduleInput } from '@shared/schemas/cms';
-import { PAGE_ACTIONS, type BlockType, type PageAction, type PageStatus } from '@shared/enums';
+import type { PagePublishInput, PageScheduleInput } from '@shared/schemas/cms';
+import {
+  PAGE_ACTIONS,
+  type BlockType,
+  type PageAction,
+  type PagePublicationState,
+  type PageStatus,
+} from '@shared/enums';
+import { formatIstDate, istParts } from '@shared/time';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
@@ -90,11 +97,12 @@ const ACTION_WORDS: Record<PagePublicationAction, string> = {
 };
 
 /** A page as the admin is shown it: the draft, and how it stands against what is live (D3). */
-export type PageView = PageWithBlocks & {
-  /** The draft differs from the revision it was last published or scheduled as. */
-  hasUnpublishedChanges: boolean;
-  allowedActions: PageAction[];
-};
+export type PageView = PageWithBlocks &
+  PagePublicationFacts & {
+    /** The draft differs from the revision it was last published or scheduled as. */
+    hasUnpublishedChanges: boolean;
+    allowedActions: PageAction[];
+  };
 
 export interface PublishBlocker {
   code: string;
@@ -179,6 +187,65 @@ function allowedActionsOf(status: string, hasUnpublishedChanges: boolean): PageA
     (action) =>
       table[action] !== undefined && (action !== 'DISCARD_CHANGES' || hasUnpublishedChanges),
   );
+}
+
+/** An instant as a person in India reads it, `08/12/2026 18:30 IST` (S4: shared/src/time.ts). */
+function istDateTime(instant: Date): string {
+  const { hour, minute } = istParts(instant);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${formatIstDate(instant)} ${pad(hour)}:${pad(minute)} IST`;
+}
+
+/**
+ * BC-53 (UX-34): a window whose end has already passed would show customers nothing, so it is
+ * refused, naming the field to change and when it ended.
+ */
+function assertWindowOpen(expiresAt: Date | null, now: Date): void {
+  if (expiresAt && expiresAt <= now) {
+    throw new AppError(
+      422,
+      'PUBLISH_WINDOW_ENDED',
+      `This page's end, ${istDateTime(expiresAt)}, has passed: clear the end or choose a later one`,
+      { field: 'expiresAt', endedAt: expiresAt.toISOString() },
+    );
+  }
+}
+
+export interface PagePublicationFacts {
+  state: PagePublicationState;
+  /** When what customers see started (LIVE, ENDED) or starts (SCHEDULED). */
+  liveFrom: Date | null;
+  /** When it stops (LIVE, SCHEDULED) or stopped (ENDED); null: no end. */
+  liveUntil: Date | null;
+}
+
+/** BC-53: what customers see of a page right now, from when, until when. */
+function publicationOf(
+  page: {
+    status: string;
+    publishedAt: Date | null;
+    scheduledAt: Date | null;
+    expiresAt: Date | null;
+    publishedRevisionId: string | null;
+    scheduledRevisionId: string | null;
+  },
+  now: Date,
+): PagePublicationFacts {
+  const listed = page.status === 'PUBLISHED' || page.status === 'SCHEDULED';
+  if (!listed || (!page.publishedRevisionId && !page.scheduledRevisionId)) {
+    return { state: 'NOT_LIVE', liveFrom: null, liveUntil: null };
+  }
+  if (page.expiresAt && page.expiresAt <= now) {
+    return { state: 'ENDED', liveFrom: page.publishedAt, liveUntil: page.expiresAt };
+  }
+  if (page.publishedRevisionId && (!page.publishedAt || page.publishedAt <= now)) {
+    return { state: 'LIVE', liveFrom: page.publishedAt, liveUntil: page.expiresAt };
+  }
+  return {
+    state: 'SCHEDULED',
+    liveFrom: page.publishedRevisionId ? page.publishedAt : page.scheduledAt,
+    liveUntil: page.expiresAt,
+  };
 }
 
 /** S1 - the compare-and-set; a miss on a staff path is 409 with a stable code. */
@@ -346,8 +413,17 @@ export const pagePublicationService = {
     }
   },
 
-  /** Freezes the draft and makes it the live revision now (the publish gate first). */
-  async publish(id: string, actor: Actor = SYSTEM_ACTOR): Promise<PageWithBlocks> {
+  /**
+   * Freezes the draft and makes it the live revision NOW (the publish gate first). BC-53 (UX-34),
+   * A-101: a stored start still in the future is replaced by now; the end is kept unless the
+   * request moves (`expiresAt`) or clears it (`null`); an end that has passed is refused (422
+   * PUBLISH_WINDOW_ENDED) - publishing would show nothing.
+   */
+  async publish(
+    id: string,
+    input: PagePublishInput = {},
+    actor: Actor = SYSTEM_ACTOR,
+  ): Promise<PageWithBlocks> {
     const now = clock.now();
 
     await runInTransaction(async (tx) => {
@@ -355,16 +431,20 @@ export const pagePublicationService = {
       if (!page) throw AppError.notFound('Page not found', { id });
 
       const to = targetOf(page, 'PUBLISH');
+      const expiresAt = input.expiresAt === undefined ? page.expiresAt : input.expiresAt;
+      assertWindowOpen(expiresAt, now);
       await this.assertPublishable(page, 'published');
 
       const { revision, snapshot } = await freeze(page, actor, 'published', tx);
+      const publishedAt = page.publishedAt && page.publishedAt <= now ? page.publishedAt : now;
       await move(
         page,
         to,
         {
           ...liveColumnsOf(revision, snapshot, now),
           ...NOT_SCHEDULED,
-          publishedAt: page.publishedAt ?? now,
+          publishedAt,
+          expiresAt,
           lastEditedById: actor.actorId,
         },
         tx,
@@ -381,12 +461,14 @@ export const pagePublicationService = {
           slug: snapshot.slug,
           status: to,
           revision: revision.version,
+          liveFrom: publishedAt.toISOString(),
+          liveUntil: expiresAt?.toISOString() ?? null,
           ...(page.liveSlug && page.liveSlug !== snapshot.slug
             ? { previousSlug: page.liveSlug }
             : {}),
         },
       });
-      await announce(tx, id, page.expiresAt, now);
+      await announce(tx, id, expiresAt, now);
     });
 
     await cmsCacheService.invalidatePages();
@@ -411,6 +493,7 @@ export const pagePublicationService = {
       if (!page) throw AppError.notFound('Page not found', { id });
 
       targetOf(page, 'SCHEDULE');
+      assertWindowOpen(expiresAt, now);
       await this.assertPublishable(page, 'scheduled');
 
       const { revision, snapshot } = await freeze(page, actor, 'scheduled', tx);
@@ -688,6 +771,7 @@ export const pagePublicationService = {
       if (hash) hashes.set(revision.id, hash);
     }
 
+    const now = clock.now();
     return pages.map((page) => {
       const baselineId = baselineIdOf(page);
       const baseline = baselineId ? hashes.get(baselineId) : undefined;
@@ -695,6 +779,7 @@ export const pagePublicationService = {
         baseline !== undefined && contentHash(toSnapshot(page)) !== baseline;
       return {
         ...page,
+        ...publicationOf(page, now),
         hasUnpublishedChanges,
         allowedActions: allowedActionsOf(page.status, hasUnpublishedChanges),
       };

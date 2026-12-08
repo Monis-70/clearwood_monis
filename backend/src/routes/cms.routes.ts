@@ -1,7 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { DEVICE_VISIBILITIES, PAGE_ACTIONS } from '@shared/enums';
+import { DEVICE_VISIBILITIES, PAGE_ACTIONS, PAGE_PUBLICATION_STATES } from '@shared/enums';
 import { publicImageDtoSchema } from '@shared/schemas/catalog';
 import { idParamSchema } from '@shared/schemas/common';
 import {
@@ -21,6 +21,7 @@ import {
   pageCreateSchema,
   pageDuplicateSchema,
   pageListQuerySchema,
+  pagePublishSchema,
   pageScheduleSchema,
   pageUpdateSchema,
 } from '@shared/schemas/cms';
@@ -110,6 +111,14 @@ const adminPageSchema = registry.register(
       allowedActions: z
         .array(z.enum(PAGE_ACTIONS))
         .describe('What the publication transition table allows from here (D3, D10)'),
+      state: z
+        .enum(PAGE_PUBLICATION_STATES)
+        .describe('What customers see of the page right now (BC-53)'),
+      liveFrom: z
+        .string()
+        .nullable()
+        .describe('When what customers see started (LIVE, ENDED) or starts (SCHEDULED)'),
+      liveUntil: z.string().nullable().describe('When it stops or stopped; null: no end'),
       blocks: z.array(anyObject),
     })
     .passthrough(),
@@ -323,7 +332,7 @@ for (const entry of [
 }
 
 for (const entry of [
-  { path: '/cms/pages/{id}/publish', summary: 'Admin: publish a page', body: undefined },
+  { path: '/cms/pages/{id}/publish', summary: 'Admin: publish a page', body: pagePublishSchema },
   { path: '/cms/pages/{id}/unpublish', summary: 'Admin: unpublish a page', body: undefined },
   { path: '/cms/pages/{id}/schedule', summary: 'Admin: schedule a page', body: pageScheduleSchema },
   {
@@ -362,8 +371,13 @@ for (const entry of [
     description:
       entry.path.endsWith('/publish') || entry.path.endsWith('/schedule')
         ? 'Freezes the draft into a revision (D3) - live now, or at `scheduledAt` (a live page ' +
-          'keeps showing what it showed until then). Refuses with 422 PAGE_NOT_PUBLISHABLE and ' +
-          'returns EVERY blocker at once, like the product publish gate.'
+          'keeps showing what it showed until then). Publish means live now (BC-53): a stored ' +
+          'start still in the future is replaced by now, and the end is kept unless `expiresAt` ' +
+          'moves it or clears it (`null`). An end that has already passed is 422 ' +
+          'PUBLISH_WINDOW_ENDED with `details` { field: "expiresAt", endedAt }. The answer says ' +
+          'the resulting `state` (LIVE, SCHEDULED, ENDED, NOT_LIVE), `liveFrom` and `liveUntil`. ' +
+          'Refuses with 422 PAGE_NOT_PUBLISHABLE and returns EVERY blocker at once, like the ' +
+          'product publish gate.'
         : entry.path.endsWith('/discard')
           ? 'Puts the revision the page was last published or scheduled as back into the draft ' +
             '(D3); the draft it replaces is kept as a revision, so restoring that undoes it. ' +
@@ -647,7 +661,7 @@ adminCmsRouter.post(
   '/cms/pages/:id/publish',
   ...adminGuard,
   requirePermission('cms.page.update'),
-  validate({ params: idParamSchema }),
+  validate({ params: idParamSchema, body: pagePublishSchema }),
   asyncHandler(adminPageController.publish),
 );
 
