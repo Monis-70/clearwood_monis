@@ -16,8 +16,9 @@ import { loginAttemptRepository } from '../../repositories/loginAttempt.reposito
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { verificationTokenRepository } from '../../repositories/otpChallenge.repository';
 import { AppError } from '../../utils/AppError';
+import { requestContext, type RequestContext } from '../../utils/requestContext';
 
-import { auditService, clientIp } from './audit.service';
+import { auditService } from './audit.service';
 import { cookieService } from './cookie.service';
 import { passwordService } from './password.service';
 import { rbacService } from './rbac.service';
@@ -27,19 +28,9 @@ const REALM: AuthRealm = 'ADMIN';
 const PRINCIPAL: PrincipalType = 'ADMIN_USER';
 const RESET_TTL_MS = 60 * 60 * 1000;
 
-export interface AuthRequestContext {
-  ip: string | null;
-  userAgent: string | null;
+/** Where a sign-in comes from (`requestContext`, A-023), and the name the client gave its device. */
+export interface AuthRequestContext extends RequestContext {
   deviceLabel?: string | null;
-  requestId?: string | null;
-}
-
-export function contextFromRequest(req: Request): AuthRequestContext {
-  return {
-    ip: clientIp(req),
-    userAgent: req.get('user-agent') ?? null,
-    requestId: req.requestId ?? null,
-  };
 }
 
 export function toAdminUserDto(user: AdminUserWithRoles): AdminUserDto {
@@ -82,7 +73,7 @@ async function countWrongCurrentPassword(
       new Date(Date.now() + env.LOGIN_LOCK_MINUTES * 60_000),
     );
   }
-  const context = contextFromRequest(req);
+  const context = requestContext(req);
   await loginAttemptRepository.record({
     realm: REALM,
     identifier: user.email,
@@ -137,7 +128,7 @@ export const adminAuthService = {
     res: Response,
     input: { email: string; password: string; deviceLabel?: string },
   ): Promise<AdminMeDto & { accessToken: string; expiresIn: number }> {
-    const context = { ...contextFromRequest(req), deviceLabel: input.deviceLabel ?? null };
+    const context = { ...requestContext(req), deviceLabel: input.deviceLabel ?? null };
     const user = await adminUserRepository.findByEmail(input.email);
 
     const fail = async (reason: string): Promise<never> => {
@@ -271,7 +262,7 @@ export const adminAuthService = {
     const presented = cookieToken ?? bodyToken;
     if (!presented) throw new AppError(401, 'NOT_AUTHENTICATED', 'No refresh token supplied');
 
-    const context = contextFromRequest(req);
+    const context = requestContext(req);
 
     let rotated;
     try {
@@ -433,7 +424,7 @@ export const adminAuthService = {
   /** Always resolves the same way so the endpoint cannot be used to enumerate accounts. */
   async forgotPassword(req: Request, email: string): Promise<void> {
     const user = await adminUserRepository.findByEmail(email);
-    const context = contextFromRequest(req);
+    const context = requestContext(req);
 
     if (!user || user.status === 'DISABLED') {
       logger.debug({ email }, 'password reset requested for an unknown admin account');

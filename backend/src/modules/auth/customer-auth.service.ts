@@ -21,9 +21,10 @@ import { loginAttemptRepository } from '../../repositories/loginAttempt.reposito
 import { verificationTokenRepository } from '../../repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { AppError } from '../../utils/AppError';
+import { requestContext } from '../../utils/requestContext';
 
-import { auditService, clientIp } from './audit.service';
-import { contextFromRequest, type AuthRequestContext } from './admin-auth.service';
+import { auditService } from './audit.service';
+import type { AuthRequestContext } from './admin-auth.service';
 import { cookieService } from './cookie.service';
 import { otpService } from './otp.service';
 import { passwordService } from './password.service';
@@ -79,7 +80,7 @@ async function countWrongCurrentPassword(req: Request, customer: Customer): Prom
       new Date(Date.now() + env.LOGIN_LOCK_MINUTES * 60_000),
     );
   }
-  const context = contextFromRequest(req);
+  const context = requestContext(req);
   await loginAttemptRepository.record({
     realm: REALM,
     identifier: (customer.email ?? customer.phone ?? customer.id).toLowerCase(),
@@ -184,14 +185,15 @@ async function settleProof(
     return { customer: updated, claimed: false };
   }
 
+  const { requestId, ip } = requestContext(req);
   const audit = {
     entity: 'Customer',
     entityId: customer.id,
     actorType: 'SYSTEM' as PrincipalType,
     realm: REALM,
     severity: 'CRITICAL' as const,
-    requestId: req.requestId,
-    ip: clientIp(req),
+    requestId,
+    ip,
   };
 
   if (isEmail ? customer.phoneVerifiedAt : customer.emailVerifiedAt) {
@@ -297,7 +299,8 @@ export const customerAuthService = {
       referralCode: newReferralCode(),
     });
 
-    const session = await establishSession(res, customer, contextFromRequest(req));
+    const context = requestContext(req);
+    const session = await establishSession(res, customer, context);
     const mergeReport = await adoptGuestCart(req, res, customer.id);
 
     void auditService.record({
@@ -308,8 +311,8 @@ export const customerAuthService = {
       actorId: customer.id,
       actorEmail: customer.email,
       realm: REALM,
-      requestId: req.requestId,
-      ip: clientIp(req),
+      requestId: context.requestId,
+      ip: context.ip,
     });
 
     return { customer: toCustomerDto(customer), ...session, mergeReport };
@@ -320,7 +323,7 @@ export const customerAuthService = {
     res: Response,
     input: { identifier: string; password: string; deviceLabel?: string },
   ): Promise<SignedIn> {
-    const context = { ...contextFromRequest(req), deviceLabel: input.deviceLabel ?? null };
+    const context = { ...requestContext(req), deviceLabel: input.deviceLabel ?? null };
     const customer = await customerRepository.findByIdentifier(input.identifier);
 
     const fail = async (reason: string): Promise<never> => {
@@ -394,7 +397,7 @@ export const customerAuthService = {
       purpose: input.purpose,
       principalType: existing ? PRINCIPAL : null,
       principalId: existing?.id ?? null,
-      ip: clientIp(req),
+      ip: requestContext(req).ip,
     });
 
     return issued;
@@ -451,7 +454,7 @@ export const customerAuthService = {
       isNewAccount = true;
     }
 
-    const context = { ...contextFromRequest(req), deviceLabel: input.deviceLabel ?? null };
+    const context = { ...requestContext(req), deviceLabel: input.deviceLabel ?? null };
     const session = await establishSession(res, customer, context);
     const mergeReport = await adoptGuestCart(req, res, customer.id);
 
@@ -504,9 +507,11 @@ export const customerAuthService = {
     const presented = cookieToken ?? bodyToken;
     if (!presented) throw new AppError(401, 'NOT_AUTHENTICATED', 'No refresh token supplied');
 
+    const context = requestContext(req);
+
     let rotated;
     try {
-      rotated = await tokenService.rotateRefreshToken(REALM, presented, contextFromRequest(req));
+      rotated = await tokenService.rotateRefreshToken(REALM, presented, context);
     } catch (error) {
       if (error instanceof AppError && error.code === 'TOKEN_REUSE') {
         void auditService.record({
@@ -516,8 +521,8 @@ export const customerAuthService = {
           actorType: PRINCIPAL,
           realm: REALM,
           severity: 'CRITICAL',
-          requestId: req.requestId,
-          ip: clientIp(req),
+          requestId: context.requestId,
+          ip: context.ip,
         });
         cookieService.clearAuthCookies(res, REALM);
       }

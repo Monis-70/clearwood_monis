@@ -20,6 +20,7 @@ import { categoryService } from '../../services/category.service';
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
+import type { RequestContext } from '../../utils/requestContext';
 
 /**
  * Enquiries: contract work, custom furniture, interiors, bulk orders - what a customer asks for
@@ -35,10 +36,9 @@ import { jsonColumn } from '../../utils/jsonColumn';
 type Details = Record<string, string | number | boolean>;
 const detailsColumn = jsonColumn<Details>(undefined, 'Enquiry.detailsJson');
 
-export interface EnquiryOrigin {
+/** Who sent it: the signed-in customer, and the address and User-Agent `requestContext` read. */
+export interface EnquiryOrigin extends Pick<RequestContext, 'ip' | 'userAgent'> {
   customerId: string | null;
-  ip: string | null;
-  userAgent: string | null;
 }
 
 function toSummary(
@@ -108,8 +108,8 @@ export const enquiryService = {
       customerId: origin.customerId,
       source: 'WEB',
       detailsJson: input.details ? detailsColumn.serialize(input.details) : null,
-      ip: origin.ip?.slice(0, 45) ?? null,
-      userAgent: origin.userAgent?.slice(0, 512) ?? null,
+      ip: origin.ip,
+      userAgent: origin.userAgent,
     });
 
     logger.info({ enquiryId: created.id, formKey: created.formKey }, 'enquiry received');

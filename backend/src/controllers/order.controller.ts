@@ -30,7 +30,11 @@ import { paymentReconciliationJob } from '../jobs/definitions';
 import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
 import { cartIdentity } from '../modules/cart/cartIdentity';
 import { cartService } from '../modules/cart/cart.service';
-import { checkoutService, type CheckoutOwner } from '../modules/orders/checkout.service';
+import {
+  checkoutService,
+  type CheckoutOwner,
+  type RequestMeta,
+} from '../modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../modules/orders/ledgerIntegrity.service';
 import { orderService } from '../modules/orders/order.service';
 import { webhookService } from '../modules/orders/webhook.service';
@@ -41,6 +45,7 @@ import { splitService } from '../modules/payments/split/split.service';
 import { orderRepository } from '../repositories/order.repository';
 import { webhookEventRepository } from '../repositories/payment.repository';
 import { AppError } from '../utils/AppError';
+import { requestContext } from '../utils/requestContext';
 import { created, ok, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
@@ -62,12 +67,10 @@ function ownerOf(req: Request, res?: Response): CheckoutOwner {
   return { customerId: owner.customerId, sessionId: owner.sessionId };
 }
 
-function metaOf(req: Request) {
-  return {
-    ip: req.ip ?? null,
-    userAgent: req.get('user-agent') ?? null,
-    referrer: req.get('referer') ?? null,
-  };
+/** A-023 - the caller's address, User-Agent and Referer, each fitting the order's columns. */
+function metaOf(req: Request): RequestMeta {
+  const { ip, userAgent, referrer } = requestContext(req);
+  return { ip, userAgent, referrer };
 }
 
 export const checkoutController = {

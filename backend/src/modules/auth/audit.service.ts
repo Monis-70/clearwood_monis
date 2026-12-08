@@ -11,6 +11,7 @@ import { auditLogRepository } from '../../repositories/auditLog.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
+import { requestContext } from '../../utils/requestContext';
 
 /**
  * Append-only trail. Writes are fire-and-forget: an audit failure is logged but must never break
@@ -53,10 +54,6 @@ const DEFAULT_SEVERITY: Partial<Record<AuditAction, AuditSeverity>> = {
   SESSION_REVOKED: 'NOTICE',
   EXPORT: 'NOTICE',
 };
-
-export function clientIp(req: Request): string | null {
-  return req.ip ?? req.socket.remoteAddress ?? null;
-}
 
 /** Shallow before/after diff — only the keys that actually changed reach `changesJson`. */
 export function diff(
@@ -102,6 +99,7 @@ function toRow(entry: AuditEntry): Prisma.AuditLogUncheckedCreateInput {
 /** Actor, realm, ip, user agent and traceId from the request; the entry's own values win. */
 function fromRequest(req: Request, entry: AuditEntry): AuditEntry {
   const auth = req.auth;
+  const context = requestContext(req);
 
   return {
     actorType: auth?.principalType ?? entry.actorType ?? 'SYSTEM',
@@ -109,9 +107,9 @@ function fromRequest(req: Request, entry: AuditEntry): AuditEntry {
     actorName: auth?.displayName ?? entry.actorName ?? null,
     actorEmail: auth?.email ?? entry.actorEmail ?? null,
     realm: auth?.realm ?? entry.realm ?? null,
-    requestId: req.requestId ?? null,
-    ip: clientIp(req),
-    userAgent: req.get('user-agent') ?? null,
+    requestId: context.requestId,
+    ip: context.ip,
+    userAgent: context.userAgent,
     ...entry,
   };
 }

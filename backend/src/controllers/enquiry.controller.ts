@@ -9,14 +9,16 @@ import type {
 
 import { auditService } from '../modules/auth/audit.service';
 import { enquiryService } from '../modules/leads/enquiry.service';
+import { requestContext } from '../utils/requestContext';
 import { ok, paginated } from '../utils/response';
 
 export const publicEnquiryController = {
   async submit(req: Request, res: Response): Promise<void> {
+    const { ip, userAgent } = requestContext(req);
     const receipt = await enquiryService.submit(req.body as EnquiryCreateInput, {
       customerId: req.auth?.realm === 'CUSTOMER' ? req.auth.principalId : null,
-      ip: req.ip ?? null,
-      userAgent: req.get('user-agent') ?? null,
+      ip,
+      userAgent,
     });
     ok(res, receipt, null, 201);
   },

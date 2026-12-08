@@ -32,6 +32,7 @@ import { suggestionService } from '../modules/storefront/suggestion.service';
 import { storefrontRepository } from '../repositories/storefront.repository';
 import { AppError } from '../utils/AppError';
 import { sendCacheHeaders } from '../utils/httpCache';
+import { requestContext } from '../utils/requestContext';
 import { ok, paginated } from '../utils/response';
 
 /** R1 — thin: already-validated input in, service out, one envelope. */
@@ -195,7 +196,7 @@ export const storefrontController = {
     ok(
       res,
       await storefrontFacade.search(query, identityOf(req), {
-        ip: req.ip,
+        ip: requestContext(req).ip ?? undefined,
         sessionId: query.sessionId,
       }),
     );

@@ -33,6 +33,12 @@ function cookiesOf(response: request.Response): string[] {
 export class Shopper {
   private cookies = '';
   private csrf = '';
+  /** Sent with every request, as a browser sends its own User-Agent and Referer. */
+  private readonly headers: Record<string, string>;
+
+  constructor(headers: Record<string, string> = {}) {
+    this.headers = headers;
+  }
 
   private remember(response: request.Response): void {
     const jar = cookiesOf(response);
@@ -47,7 +53,10 @@ export class Shopper {
   }
 
   async get(path: string): Promise<request.Response> {
-    const response = await request(app).get(`${API}${path}`).set('Cookie', this.cookies);
+    const response = await request(app)
+      .get(`${API}${path}`)
+      .set(this.headers)
+      .set('Cookie', this.cookies);
     this.remember(response);
     return response;
   }
@@ -57,6 +66,7 @@ export class Shopper {
 
     const response = await request(app)
       .post(`${API}${path}`)
+      .set(this.headers)
       .set('Cookie', this.cookies)
       .set('x-csrf-token', this.csrf)
       .send(body);
@@ -131,9 +141,15 @@ export interface PlacedOnlineOrder {
 
 /** Cart to a placed, unpaid online order, the way a shopper gets there. */
 export async function placeOnlineOrder(
-  options: { qty?: number; slug?: string; address?: Partial<typeof DEFAULT_ADDRESS> } = {},
+  options: {
+    qty?: number;
+    slug?: string;
+    address?: Partial<typeof DEFAULT_ADDRESS>;
+    /** The browser's own headers, sent with every request (A-023). */
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<PlacedOnlineOrder> {
-  const shopper = new Shopper();
+  const shopper = new Shopper(options.headers);
   const slug = options.slug ?? 'nilgiri-rocking-chair';
 
   const product = await prisma.product.findUniqueOrThrow({
