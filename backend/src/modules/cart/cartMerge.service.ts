@@ -224,16 +224,23 @@ export const cartMergeService = {
       return;
     }
 
+    // A-049 - judged against the lines that can still be bought, as every quote of the cart is.
+    const request = cartPricingService.sellableRequest(
+      merged,
+      await cartValidationService.factsFor(merged),
+      { includeCoupon: false },
+    );
+    if (request.items.length === 0) {
+      // Nothing that can be bought to judge a coupon by: the account's own stays as it is.
+      report.couponOutcome = customerCart.couponCode ? 'KEPT_CUSTOMER' : 'NONE';
+      return;
+    }
+
     for (const [index, code] of candidates.entries()) {
-      const result = await pricingFacade
-        .validateCoupon(
-          code,
-          cartPricingService.buildQuoteRequest(merged, { includeCoupon: false }),
-        )
-        .catch((error: unknown) => {
-          logger.warn({ err: error, code }, 'coupon revalidation failed during merge');
-          return null;
-        });
+      const result = await pricingFacade.validateCoupon(code, request).catch((error: unknown) => {
+        logger.warn({ err: error, code }, 'coupon revalidation failed during merge');
+        return null;
+      });
 
       if (result?.valid) {
         await cartRepository.touch(customerCart.id, { couponCode: result.code });

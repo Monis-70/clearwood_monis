@@ -27,6 +27,7 @@ import type { CartOwner } from './cartIdentity';
 import { cartIdentity, isGuestActivityStale } from './cartIdentity';
 import { cartPricingService, parseOptions } from './cartPricing.service';
 import { cartValidationService, type LineFacts } from './cartValidation.service';
+import { isLineSellable } from './lineFacts';
 import { buildLineKey, hashCustomization } from './lineKey';
 
 /**
@@ -298,14 +299,17 @@ export const cartService = {
    * never stored on the cart.
    */
   async applyCoupon(cart: CartWithItems, code: string): Promise<CartCouponDto> {
-    if (cartPricingService.activeItems(cart).length === 0) {
+    // A-049 - judged against the lines that can still be bought, as every quote of the cart is.
+    const request = cartPricingService.sellableRequest(
+      cart,
+      await cartValidationService.factsFor(cart),
+      { includeCoupon: false },
+    );
+    if (request.items.length === 0) {
       throw new AppError(422, 'CART_EMPTY', 'Add something to your cart before using a coupon');
     }
 
-    const result = await pricingFacade.validateCoupon(
-      code,
-      cartPricingService.buildQuoteRequest(cart, { includeCoupon: false }),
-    );
+    const result = await pricingFacade.validateCoupon(code, request);
 
     if (!result.valid) {
       return {
@@ -487,7 +491,10 @@ export const cartService = {
     options: { customerId?: string | null; coupon?: CartDto['coupon'] } = {},
   ): Promise<CartDto> {
     const facts = cartValidationService.factsFor(cart);
-    const quoted = cartPricingService.quote(cart, options);
+    const quoted = cartPricingService.quote(cart, {
+      ...(options.customerId === undefined ? {} : { customerId: options.customerId }),
+      facts,
+    });
     const [{ breakdown, byLineId, priceChanges }, validation, settings] = await Promise.all([
       quoted,
       // The same cart, the same quote: validation reads the one already in flight.
@@ -580,6 +587,7 @@ export const cartService = {
     const images = items.map(
       (item) => galleries.get(`${item.productId}:${item.variantId ?? ''}`)?.[0] ?? null,
     );
+    const now = new Date();
 
     return items.map((item, index) => {
       const product = productById.get(item.productId);
@@ -587,6 +595,8 @@ export const cartService = {
       const priced = byLineId.get(item.id);
       const fact = factsByLine.get(item.id);
       const media = images[index];
+      // A-049 - a line that can no longer be bought stays on the cart, priced at nothing.
+      const available = isLineSellable(item, product, variant, now);
 
       const options: CartLineOptionDto[] = parseOptions(item.selectedOptionsJson)
         .filter((valueId) => ownOptions.has(`${item.variantId ?? ''}:${valueId}`))
@@ -648,8 +658,12 @@ export const cartService = {
         lastUnitPricePaise: item.lastUnitPricePaise,
         addedAt: item.addedAt.toISOString(),
 
+        availability: available ? 'AVAILABLE' : 'UNAVAILABLE',
         availableQty: fact?.availableQty ?? 0,
-        inStock: fact ? fact.isMadeToOrder || fact.allowBackorder || fact.availableQty > 0 : false,
+        inStock:
+          available && fact
+            ? fact.isMadeToOrder || fact.allowBackorder || fact.availableQty > 0
+            : false,
         isMadeToOrder: fact?.isMadeToOrder ?? false,
         leadTimeDays: fact?.leadTimeDays ?? null,
         minOrderQty: fact?.minOrderQty ?? 1,

@@ -66,7 +66,8 @@ export interface LoadContextInput {
   explain?: boolean;
   /**
    * Public quote endpoints: a product the storefront cannot reach (draft, archived, hidden,
-   * scheduled, deleted) is "not found" rather than priced. Carts keep pricing their own lines.
+   * scheduled, deleted) is "not found" rather than priced. A cart never asks for a line that can
+   * no longer be bought: it leaves it out as UNAVAILABLE (A-049, cartPricing.service).
    */
   reachableOnly?: boolean;
 }

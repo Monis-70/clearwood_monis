@@ -7,6 +7,8 @@ import { cartRepository } from '../../repositories/cart.repository';
 import { pricingFacade, type QuoteInput } from '../pricing/pricing.facade';
 import type { BuyerContact } from '../pricing/buyer';
 
+import { activeLines, factsForLines, type CartLine, type LineFacts } from './lineFacts';
+
 /**
  * RULE 1 — the cart never stores authoritative money.
  *
@@ -19,6 +21,10 @@ import type { BuyerContact } from '../pricing/buyer';
  * The `added*`/`last*` columns on a line are historical snapshots. They are used to detect drift
  * and nothing else; `priceChanges[]` is how that drift reaches the shopper instead of being
  * silently papered over.
+ *
+ * A-049: only the lines that can still be bought reach the engine. A line whose product was trashed,
+ * archived, unpublished or hidden, or whose variant was deleted or switched off, is UNAVAILABLE: it
+ * stays on the cart for the shopper to remove, outside the totals, and never makes a quote fail.
  */
 
 export interface QuoteOutcome {
@@ -26,27 +32,39 @@ export interface QuoteOutcome {
   /** Cart item id -> breakdown line, so callers never zip by position themselves. */
   byLineId: Map<string, PriceBreakdown['lines'][number]>;
   priceChanges: PriceChangeDto[];
+  /** A-049 - the IN_CART lines the engine priced, in the breakdown's order. */
+  priced: CartLine[];
 }
+
+type RequestOptions = {
+  customerId?: string | null;
+  includeCoupon?: boolean;
+  contact?: BuyerContact | null;
+  codFeePaise?: number;
+};
 
 export const cartPricingService = {
   /** IN_CART lines only: a saved-for-later line is not part of the order. */
-  activeItems(cart: CartWithItems) {
-    return cart.items
-      .filter((item) => item.saveState === 'IN_CART')
-      .sort((a, b) => a.position - b.position || a.createdAt.getTime() - b.createdAt.getTime());
+  activeItems(cart: CartWithItems): CartLine[] {
+    return activeLines(cart);
+  },
+
+  /** A-049 - the active lines the engine may price: every one that can still be bought. */
+  sellableItems(cart: CartWithItems, facts: LineFacts[]): CartLine[] {
+    const sellable = new Set(facts.filter((fact) => fact.isSellable).map((fact) => fact.lineId));
+    return this.activeItems(cart).filter((item) => sellable.has(item.id));
+  },
+
+  /** The quote request for the lines that can still be bought (A-049). */
+  sellableRequest(cart: CartWithItems, facts: LineFacts[], options: RequestOptions = {}) {
+    return this.buildQuoteRequest(cart, this.sellableItems(cart, facts), options);
   },
 
   buildQuoteRequest(
     cart: CartWithItems,
-    options: {
-      customerId?: string | null;
-      includeCoupon?: boolean;
-      contact?: BuyerContact | null;
-      codFeePaise?: number;
-    } = {},
+    items: CartLine[],
+    options: RequestOptions = {},
   ): QuoteInput {
-    const items = this.activeItems(cart);
-
     return {
       items: items.map((item) => ({
         productId: item.productId,
@@ -81,15 +99,19 @@ export const cartPricingService = {
       contact?: BuyerContact | null;
       /** A cash-on-delivery order's fee (A-037); only checkout passes it. */
       codFeePaise?: number;
+      /** The lines' availability when the caller read it already (A-049). */
+      facts?: LineFacts[] | Promise<LineFacts[]>;
     } = {},
   ): Promise<QuoteOutcome> {
-    const items = this.activeItems(cart);
+    const active = this.activeItems(cart);
+    const facts = active.length === 0 ? [] : await (options.facts ?? factsForLines(active));
+    const items = this.sellableItems(cart, facts);
 
     if (items.length === 0) {
-      return { breakdown: emptyBreakdown(), byLineId: new Map(), priceChanges: [] };
+      return { breakdown: emptyBreakdown(), byLineId: new Map(), priceChanges: [], priced: [] };
     }
 
-    const breakdown = await pricingFacade.quoteCart(this.buildQuoteRequest(cart, options));
+    const breakdown = await pricingFacade.quoteCart(this.buildQuoteRequest(cart, items, options));
 
     const byLineId = new Map<string, PriceBreakdown['lines'][number]>();
     const priceChanges: PriceChangeDto[] = [];
@@ -122,7 +144,7 @@ export const cartPricingService = {
       });
     }
 
-    return { breakdown, byLineId, priceChanges };
+    return { breakdown, byLineId, priceChanges, priced: items };
   },
 
   async persistSnapshots(

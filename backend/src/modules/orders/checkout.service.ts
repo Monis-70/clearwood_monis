@@ -1776,6 +1776,16 @@ export const checkoutService = {
     const codIdentity = args.provider === 'COD' ? (args.codIdentity ?? null) : null;
 
     const items = cartPricingService.activeItems(cart);
+    // A-049 - a cart quote prices only the lines that can still be bought. Placement validated
+    // every line and compared this quote with the session's, so a line missing here means the cart
+    // changed under the placement: never price one line with another's figures.
+    if (breakdown.lines.length !== items.length) {
+      throw new AppError(409, 'PRICE_CHANGED', 'The price changed while you were checking out', {
+        previousTotalPaise: session.quotedTotalPaise,
+        currentTotalPaise: breakdown.grandTotalPaise,
+        breakdown,
+      });
+    }
     const byLineId = new Map(breakdown.lines.map((line, index) => [items[index]!.id, line]));
 
     const [snapshots, coupon, serviceability] = await Promise.all([

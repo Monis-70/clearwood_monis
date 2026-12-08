@@ -10,6 +10,7 @@ import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.s
 import { buildLineKey } from '../src/modules/cart/lineKey';
 import { passwordService } from '../src/modules/auth/password.service';
 import { productStatRepository } from '../src/repositories/searchAnalytics.repository';
+import { mark } from '../src/utils/uniqueMark';
 
 import { setStockForVariant } from './helpers/stock';
 
@@ -177,6 +178,56 @@ async function fixture(slug: string): Promise<ProductFixture> {
     variantB: (product.variants[1] ?? product.variants[0])!.id,
   };
 }
+
+/**
+ * A product of this test's own, two variants in stock, so a test may trash it or delete a variant
+ * without touching the seeded catalog the other tests share.
+ */
+async function disposableProduct(tag: string): Promise<ProductFixture> {
+  const unique = `${tag}-${Math.random().toString(36).slice(2, 8)}`;
+  const product = await prisma.product.create({
+    data: {
+      sku: `CART-${unique}`.toUpperCase(),
+      slug: `cart-${unique}`,
+      name: `Disposable ${unique}`,
+      status: 'ACTIVE',
+      visibility: 'PUBLIC',
+      basePricePaise: 12_500_00,
+      publishedAt: new Date(Date.now() - 86_400_000),
+    },
+  });
+  const variants: string[] = [];
+  for (const index of [0, 1]) {
+    const variant = await prisma.productVariant.create({
+      data: {
+        productId: product.id,
+        sku: `CART-${unique}-${index}`.toUpperCase(),
+        name: `Finish ${index + 1}`,
+        position: index,
+        isDefault: index === 0,
+        defaultMark: mark(index === 0),
+        stockQty: 0,
+      },
+    });
+    await setStockForVariant(variant.id, 10);
+    variants.push(variant.id);
+  }
+  return { id: product.id, slug: product.slug, variantA: variants[0]!, variantB: variants[1]! };
+}
+
+const CHECKOUT_BODY = {
+  contact: { email: 'a049.buyer@example.com', phone: '919810000149' },
+  shippingAddress: {
+    fullName: 'Gone Buyer',
+    phone: '919810000149',
+    line1: '49 Test Road',
+    city: 'Mumbai',
+    state: 'Maharashtra',
+    stateCode: 'MH',
+    pincode: '400001',
+  },
+  sameAsShipping: true,
+};
 
 let sofa: ProductFixture;
 let table: ProductFixture;
@@ -1153,5 +1204,208 @@ describe('a cart line carries only its variant’s options (A-006)', () => {
     } finally {
       await cleanup();
     }
+  }, 60_000);
+});
+
+/* ----------------------------- A-049: a trashed product or a deleted variant in a cart */
+
+describe('a line whose product or variant is gone (A-049)', () => {
+  type Line = {
+    id: string;
+    productId: string;
+    availability: string;
+    unitPricePaise: number;
+    totalPaise: number;
+  };
+  type Issue = { lineId: string | null; code: string; severity: string };
+
+  const lineOf = (cart: { lines: Line[] }, productId: string) =>
+    cart.lines.find((line) => line.productId === productId);
+
+  /** The engine's total for the sofa alone, as `/pricing/quote` prices it. */
+  async function sofaAloneTotal(): Promise<number> {
+    const quote = await request(app)
+      .post(`${API}/pricing/quote`)
+      .send({ items: [{ productId: sofa.id, variantId: sofa.variantA, qty: 1 }], channel: 'WEB' });
+    expect(quote.status).toBe(200);
+    expect(quote.body.data.grandTotalPaise).toBeGreaterThan(0);
+    return quote.body.data.grandTotalPaise as number;
+  }
+
+  it('keeps the cart, its badge, its writes and checkout answering after the product is trashed', async () => {
+    await setStockForVariant(sofa.variantA, 50);
+    const gone = await disposableProduct('trash');
+    const guest = new Guest();
+    expect(
+      (await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA })).status,
+    ).toBe(201);
+    expect(
+      (await guest.post('/cart/items', { productId: gone.id, variantId: gone.variantA })).status,
+    ).toBe(201);
+
+    const trashed = await as(catalogManager).delete(`${API}/admin/catalog/products/${gone.id}`);
+    expect(trashed.status, JSON.stringify(trashed.body)).toBe(200);
+
+    const read = await guest.get('/cart');
+    expect(read.status, JSON.stringify(read.body)).toBe(200);
+    const line = lineOf(read.body.data, gone.id)!;
+    expect(line).toMatchObject({ availability: 'UNAVAILABLE', unitPricePaise: 0, totalPaise: 0 });
+    expect(lineOf(read.body.data, sofa.id)).toMatchObject({ availability: 'AVAILABLE' });
+    expect(read.body.data.issues as Issue[]).toContainEqual(
+      expect.objectContaining({ lineId: line.id, code: 'UNAVAILABLE', severity: 'BLOCKING' }),
+    );
+    // Outside the totals: the cart costs what the sofa alone costs.
+    expect(read.body.data.breakdown.grandTotalPaise).toBe(await sofaAloneTotal());
+    expect(read.body.data.isCheckoutReady).toBe(false);
+
+    const badge = await guest.get('/cart/summary');
+    expect(badge.status, JSON.stringify(badge.body)).toBe(200);
+    expect(badge.body.data.grandTotalPaise).toBe(read.body.data.breakdown.grandTotalPaise);
+
+    const write = await guest.post('/cart/items', {
+      productId: table.id,
+      variantId: table.variantA,
+    });
+    expect(write.status, JSON.stringify(write.body)).toBe(201);
+    const coupon = await guest.post('/cart/coupon', { code: 'NOT-A-REAL-CODE' });
+    expect(coupon.status, JSON.stringify(coupon.body)).toBe(200);
+    expect(coupon.body.data.coupon.applied).toBe(false);
+
+    // The shopper must act: checkout names the line in the way.
+    const init = await guest.post('/checkout/init', CHECKOUT_BODY);
+    expect(init.status, JSON.stringify(init.body)).toBe(422);
+    expect(init.body.error.code).toBe('CART_NOT_CHECKOUT_READY');
+    expect(init.body.error.details.issues as Issue[]).toContainEqual(
+      expect.objectContaining({ lineId: line.id, code: 'UNAVAILABLE' }),
+    );
+
+    const removed = await guest.delete(`/cart/items/${line.id}`);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect(lineOf(removed.body.data, gone.id)).toBeUndefined();
+    expect(removed.body.data.lines).toHaveLength(2);
+  }, 60_000);
+
+  it('treats a deleted variant the same way, and the shopper can still change or remove it', async () => {
+    const gone = await disposableProduct('variant');
+    const guest = new Guest();
+    const added = await guest.post('/cart/items', {
+      productId: gone.id,
+      variantId: gone.variantB,
+    });
+    expect(added.status).toBe(201);
+    const lineId = (added.body.data.lines as Line[])[0]!.id;
+
+    const deleted = await as(catalogManager).delete(
+      `${API}/admin/catalog/products/${gone.id}/variants/${gone.variantB}`,
+    );
+    expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+
+    const read = await guest.get('/cart');
+    expect(read.status, JSON.stringify(read.body)).toBe(200);
+    expect(lineOf(read.body.data, gone.id)).toMatchObject({
+      id: lineId,
+      availability: 'UNAVAILABLE',
+      totalPaise: 0,
+    });
+    expect(read.body.data.breakdown.grandTotalPaise).toBe(0);
+    expect(read.body.data.issues as Issue[]).toContainEqual(
+      expect.objectContaining({ lineId, code: 'UNAVAILABLE' }),
+    );
+
+    const changed = await guest.patch(`/cart/items/${lineId}`, { qty: 2 });
+    expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+    const saved = await guest.post(`/cart/items/${lineId}/save-for-later`);
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect(saved.body.data.savedForLater).toEqual([
+      expect.objectContaining({ id: lineId, availability: 'UNAVAILABLE' }),
+    ]);
+    const removed = await guest.delete(`/cart/items/${lineId}`);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect(removed.body.data.savedForLater).toEqual([]);
+  });
+
+  it('keeps the account cart’s valid coupon through a merge, and shows support the gone line', async () => {
+    const code = `A049${Date.now().toString(36)}`.toUpperCase();
+    await prisma.coupon.create({
+      data: { code, name: 'A-049 merge', type: 'FIXED', valuePaise: 10_000, isStackable: true },
+    });
+    const session = await customer('cart.a049.merge@example.com');
+    const gone = await disposableProduct('merge');
+    await as(session)
+      .post(`${API}/cart/items`)
+      .send({ productId: sofa.id, variantId: sofa.variantA, qty: 1 });
+    await as(session)
+      .post(`${API}/cart/items`)
+      .send({ productId: gone.id, variantId: gone.variantA, qty: 1 });
+    const applied = await as(session).post(`${API}/cart/coupon`).send({ code });
+    expect(applied.body.data.coupon.applied).toBe(true);
+    const cartId = applied.body.data.id as string;
+
+    expect(
+      (await as(catalogManager).delete(`${API}/admin/catalog/products/${gone.id}`)).status,
+    ).toBe(200);
+
+    const guest = new Guest();
+    await guest.post('/cart/items', { productId: table.id, variantId: table.variantA, qty: 1 });
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${session.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', session.csrf)
+      .send({});
+    expect(merged.status, JSON.stringify(merged.body)).toBe(200);
+    expect(merged.body.data).toMatchObject({ merged: true, couponOutcome: 'KEPT_CUSTOMER' });
+    expect((await prisma.cart.findUniqueOrThrow({ where: { id: cartId } })).couponCode).toBe(code);
+
+    const detail = await as(orderManager).get(`${API}/admin/carts/${cartId}`);
+    expect(detail.status).toBe(200);
+    expect(detail.body.data.breakdown).not.toBeNull();
+    expect(detail.body.data.breakdown.grandTotalPaise).toBeGreaterThan(0);
+    expect((detail.body.data.lines as Line[]).map((line) => line.availability).sort()).toEqual([
+      'AVAILABLE',
+      'AVAILABLE',
+      'UNAVAILABLE',
+    ]);
+  }, 60_000);
+
+  it('refuses to move a gone line to the wishlist, or a gone item to the cart, with 422', async () => {
+    const session = await customer('cart.a049.moves@example.com');
+    const gone = await disposableProduct('moves');
+    const added = await as(session)
+      .post(`${API}/cart/items`)
+      .send({ productId: gone.id, variantId: gone.variantA });
+    const lineId = (added.body.data.lines as Line[])[0]!.id;
+    const listed = await as(session)
+      .post(`${API}/wishlists/${(await as(session).get(`${API}/wishlists`)).body.data[0].id}/items`)
+      .send({ productId: gone.id, variantId: gone.variantB });
+    expect(listed.status, JSON.stringify(listed.body)).toBe(201);
+    const list = listed.body.data as { id: string; items: { id: string }[] };
+
+    expect(
+      (await as(catalogManager).delete(`${API}/admin/catalog/products/${gone.id}`)).status,
+    ).toBe(200);
+
+    const toWishlist = await as(session)
+      .post(`${API}/cart/items/${lineId}/move-to-wishlist`)
+      .send({});
+    expect(toWishlist.status, JSON.stringify(toWishlist.body)).toBe(422);
+    expect(toWishlist.body.error).toMatchObject({
+      code: 'PRODUCT_UNAVAILABLE',
+      details: { productId: gone.id, lineId },
+    });
+
+    const toCart = await as(session)
+      .post(`${API}/wishlists/${list.id}/items/${list.items[0]!.id}/move-to-cart`)
+      .send({ qty: 1 });
+    expect(toCart.status, JSON.stringify(toCart.body)).toBe(422);
+    expect(toCart.body.error).toMatchObject({
+      code: 'PRODUCT_UNAVAILABLE',
+      details: { productId: gone.id, itemId: list.items[0]!.id },
+    });
+
+    // Both lists still read, the gone product shown as nothing to buy.
+    const lists = await as(session).get(`${API}/wishlists`);
+    expect(lists.status).toBe(200);
+    expect(lists.body.data[0].items[0]).toMatchObject({ productId: gone.id, product: null });
+    expect((await as(session).get(`${API}/cart`)).status).toBe(200);
   }, 60_000);
 });

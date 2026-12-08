@@ -423,7 +423,7 @@ describe('one visibility rule on every public path', () => {
     }
   });
 
-  it('refuses public quotes for unreachable products while carts keep pricing their lines', async () => {
+  it('refuses public quotes for unreachable products while internal callers still price them', async () => {
     for (const key of VIS) {
       const quote = await request(app)
         .post(`${API}/pricing/quote`)
@@ -431,7 +431,7 @@ describe('one visibility rule on every public path', () => {
       expect(quote.status, key).toBe(REACHABLE.includes(key) ? 200 : 404);
     }
 
-    // A cart line whose product was hidden after it was added is still priced (and flagged).
+    // Internal callers still get a price for it; a cart leaves such a line out as UNAVAILABLE (A-049).
     const internal = await pricingFacade.quoteCart({ items: [{ productId: vis.hid.id, qty: 1 }] });
     expect(internal.lines[0]!.unitPricePaise).toBe(10_000_00);
   });

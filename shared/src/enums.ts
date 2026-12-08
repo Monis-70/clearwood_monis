@@ -1432,6 +1432,16 @@ export type CartIssueSeverity = (typeof CART_ISSUE_SEVERITIES)[number];
 export const CartIssueSeverity = enumFrom(CART_ISSUE_SEVERITIES);
 export const isCartIssueSeverity = guard(CART_ISSUE_SEVERITIES);
 
+/**
+ * A-049: whether a cart line can still be bought. UNAVAILABLE - its product was trashed, archived,
+ * unpublished or hidden, or its variant deleted or switched off: the line stays for the shopper to
+ * remove, priced at nothing and outside the totals, and blocks checkout (issue `UNAVAILABLE`).
+ */
+export const CART_LINE_AVAILABILITIES = ['AVAILABLE', 'UNAVAILABLE'] as const;
+export type CartLineAvailability = (typeof CART_LINE_AVAILABILITIES)[number];
+export const CartLineAvailability = enumFrom(CART_LINE_AVAILABILITIES);
+export const isCartLineAvailability = guard(CART_LINE_AVAILABILITIES);
+
 export const SAVE_STATES = ['IN_CART', 'SAVED_FOR_LATER'] as const;
 export type SaveState = (typeof SAVE_STATES)[number];
 export const SaveState = enumFrom(SAVE_STATES);

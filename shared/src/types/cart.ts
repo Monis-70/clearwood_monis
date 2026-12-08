@@ -4,6 +4,7 @@ import type {
   CartEventType,
   CartIssueSeverity,
   CartItemState,
+  CartLineAvailability,
   CartStatus,
   CouponRejectionCode,
   MergeStrategy,
@@ -66,6 +67,12 @@ export interface CartLineDto {
   lastUnitPricePaise: number | null;
   addedAt: string;
 
+  /**
+   * A-049: UNAVAILABLE when the line can no longer be bought (its product trashed, archived,
+   * unpublished or hidden, its variant deleted or switched off). Its money fields are then 0, it is
+   * outside the totals, it blocks checkout, and the shopper can still remove it or save it for later.
+   */
+  availability: CartLineAvailability;
   availableQty: number;
   inStock: boolean;
   isMadeToOrder: boolean;

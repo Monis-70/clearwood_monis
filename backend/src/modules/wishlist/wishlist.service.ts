@@ -21,6 +21,7 @@ import { AppError } from '../../utils/AppError';
 import { isGuestActivityStale, type CartOwner } from '../cart/cartIdentity';
 import { cartService } from '../cart/cart.service';
 import { parseOptions } from '../cart/cartPricing.service';
+import { assertBuyable } from '../cart/lineFacts';
 import { publicImageService } from '../media/publicImage.service';
 import { toProductCard } from '../storefront/card.mapper';
 import { loadMerchandising } from '../storefront/merchandising';
@@ -202,6 +203,21 @@ export const wishlistService = {
     return this.toDto(await this.owned(owner, list.id));
   },
 
+  /** A cart line moving to a list: refused with 422 when its product can no longer be bought. */
+  async addFromCart(
+    owner: CartOwner,
+    id: string | null,
+    line: { id: string; productId: string; variantId: string | null },
+  ): Promise<WishlistDto> {
+    await assertBuyable(line, { lineId: line.id });
+    return this.addItem(owner, id, {
+      productId: line.productId,
+      variantId: line.variantId,
+      optionValueIds: [],
+      priority: 'NORMAL',
+    });
+  },
+
   async updateItem(
     owner: CartOwner,
     id: string,
@@ -243,6 +259,7 @@ export const wishlistService = {
     const list = await this.owned(owner, id);
     const item = await wishlistRepository.findItem(list.id, itemId);
     if (!item) throw AppError.notFound('That item is not on this list', { itemId });
+    await assertBuyable(item, { itemId: item.id });
 
     const cart = await cartService.getOrCreate(owner);
     await cartService.addItem(cart, {

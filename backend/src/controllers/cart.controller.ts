@@ -140,12 +140,7 @@ export const cartController = {
 
     const { wishlistId } = (req.body ?? {}) as { wishlistId?: string };
 
-    await wishlistService.addItem(owner, wishlistId ?? null, {
-      productId: item.productId,
-      variantId: item.variantId,
-      optionValueIds: [],
-      priority: 'NORMAL',
-    });
+    await wishlistService.addFromCart(owner, wishlistId ?? null, item);
 
     const updated = await cartService.removeItem(cart, lineId);
     await cartService.reload(cart.id);

@@ -4,13 +4,15 @@ import type { CartIssueDto, CartValidationDto } from '@shared/types/cart';
 import { env } from '../../config/env';
 import type { CartWithItems } from '../../repositories/cart.repository';
 import { cartRepository } from '../../repositories/cart.repository';
-import { isReachable } from '../../repositories/storefront.repository';
 import type { BuyerContact } from '../pricing/buyer';
 import { pricingContextLoader } from '../pricing/pricingContext.loader';
 import { pricingFacade } from '../pricing/pricing.facade';
 import { shippingService } from '../pricing/shipping.service';
 
 import { cartPricingService, type QuoteOutcome } from './cartPricing.service';
+import { activeLines, factsForLines, type LineFacts } from './lineFacts';
+
+export type { LineFacts } from './lineFacts';
 
 /**
  * Everything that can be wrong with a cart, in one pass.
@@ -24,21 +26,6 @@ import { cartPricingService, type QuoteOutcome } from './cartPricing.service';
  * shopper sees is the one the pricing engine produced.
  */
 
-export interface LineFacts {
-  lineId: string;
-  productId: string;
-  variantId: string | null;
-  qty: number;
-  availableQty: number;
-  allowBackorder: boolean;
-  isSellable: boolean;
-  isMadeToOrder: boolean;
-  leadTimeDays: number | null;
-  minOrderQty: number;
-  maxOrderQty: number | null;
-  productName: string;
-}
-
 function issue(
   code: CartIssueDto['code'],
   severity: CartIssueSeverity,
@@ -50,47 +37,8 @@ function issue(
 
 export const cartValidationService = {
   /** The availability read. Deliberately a read: nothing in Prompt 8 touches `reservedQty`. */
-  async factsFor(cart: CartWithItems): Promise<LineFacts[]> {
-    const items = cartPricingService.activeItems(cart);
-    if (items.length === 0) return [];
-
-    const products = await cartRepository.findProductFacts(items.map((item) => item.productId));
-    const productById = new Map(products.map((product) => [product.id, product]));
-
-    const variantIds = items
-      .map((item) => item.variantId)
-      .filter((id): id is string => id !== null);
-
-    const variants = await cartRepository.findVariantFacts(variantIds);
-    const variantById = new Map(variants.map((variant) => [variant.id, variant]));
-
-    const now = new Date();
-
-    return items.map((item) => {
-      const product = productById.get(item.productId);
-      const variant = item.variantId ? variantById.get(item.variantId) : undefined;
-
-      const productSellable = product !== undefined && isReachable(product, now);
-
-      const variantSellable =
-        item.variantId === null ||
-        (variant !== undefined && variant.isActive && variant.deletedAt === null);
-
-      return {
-        lineId: item.id,
-        productId: item.productId,
-        variantId: item.variantId,
-        qty: item.qty,
-        availableQty: variant ? Math.max(variant.stockQty - variant.reservedQty, 0) : 0,
-        allowBackorder: variant?.allowBackorder ?? false,
-        isSellable: productSellable && variantSellable,
-        isMadeToOrder: product?.isMadeToOrder ?? false,
-        leadTimeDays: variant?.leadTimeDays ?? product?.leadTimeDays ?? null,
-        minOrderQty: product?.minOrderQty ?? 1,
-        maxOrderQty: product?.maxOrderQty ?? null,
-        productName: product?.name ?? item.productNameSnapshot,
-      };
-    });
+  factsFor(cart: CartWithItems): Promise<LineFacts[]> {
+    return factsForLines(activeLines(cart));
   },
 
   async validate(
@@ -234,6 +182,7 @@ export const cartValidationService = {
         cartPricingService.quote(cart, {
           ...(options.customerId === undefined ? {} : { customerId: options.customerId }),
           ...(options.contact ? { contact: options.contact } : {}),
+          facts,
           persist: false,
         }));
 
@@ -251,15 +200,16 @@ export const cartValidationService = {
         );
       }
 
-      /* A coupon can become invalid after the cart changes; say so instead of dropping it silently. */
-      if (cart.couponCode) {
-        const result = await pricingFacade.validateCoupon(
-          cart.couponCode,
-          cartPricingService.buildQuoteRequest(cart, {
-            includeCoupon: false,
-            ...(options.contact ? { contact: options.contact } : {}),
-          }),
-        );
+      /*
+       * A coupon can become invalid after the cart changes; say so instead of dropping it silently.
+       * A-049: judged against the lines that can still be bought, as the quote is.
+       */
+      const request = cartPricingService.sellableRequest(cart, facts, {
+        includeCoupon: false,
+        ...(options.contact ? { contact: options.contact } : {}),
+      });
+      if (cart.couponCode && request.items.length > 0) {
+        const result = await pricingFacade.validateCoupon(cart.couponCode, request);
 
         if (!result.valid) {
           issues.push(
