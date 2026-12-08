@@ -29,15 +29,18 @@ export interface QuoteSeen {
   lastQuotedAt: Date;
 }
 
-/** A-097 - what a cart write's limits are decided on, per line. */
+/** A-097 - what a cart write's limits are decided on, per line (A-094: and its canonical key). */
 export interface LineRow {
   id: string;
   lineKey: string;
   productId: string;
+  variantId: string | null;
   qty: number;
   saveState: string;
   position: number;
   productNameSnapshot: string;
+  selectedOptionsJson: string | null;
+  customizationJson: string | null;
 }
 
 const ADMIN_SORTABLE = [
@@ -202,10 +205,13 @@ export const cartRepository = {
         id: true,
         lineKey: true,
         productId: true,
+        variantId: true,
         qty: true,
         saveState: true,
         position: true,
         productNameSnapshot: true,
+        selectedOptionsJson: true,
+        customizationJson: true,
       },
     });
   },

@@ -28,7 +28,7 @@ import { cartPricingService, parseOptions } from './cartPricing.service';
 import { cartValidationService, type LineFacts } from './cartValidation.service';
 import { assertVersion, writeCart } from './cartWriter';
 import { isLineSellable } from './lineFacts';
-import { buildLineKey, hashCustomization } from './lineKey';
+import { buildLineKey, canonicalKeyOf, hashCustomization } from './lineKey';
 
 /**
  * The cart.
@@ -133,7 +133,13 @@ export const cartService = {
     // limits are decided on the lines read under that claim.
     const lineId = await writeCart(cart.id, null, async (tx) => {
       const lines = await cartRepository.linesOf(cart.id, tx);
-      const existing = lines.find((line) => line.lineKey === resolved.lineKey);
+      // A-094 - a line stored before the hash read nested keys is the same line when its own
+      // customization canonically is this one: it is found, and moves to today's key.
+      const existing =
+        lines.find((line) => line.lineKey === resolved.lineKey) ??
+        lines.find(
+          (line) => line.customizationJson !== null && canonicalKeyOf(line) === resolved.lineKey,
+        );
       if (!existing && lines.length >= env.CART_MAX_LINES) throw tooManyLines();
 
       const room = roomFor(lines, product, existing?.id ?? null);
@@ -150,7 +156,14 @@ export const cartService = {
       const item = existing
         ? await cartRepository.updateItem(
             existing.id,
-            { qty, saveState: 'IN_CART', note: input.note ?? null },
+            {
+              qty,
+              saveState: 'IN_CART',
+              note: input.note ?? null,
+              ...(existing.lineKey === resolved.lineKey
+                ? {}
+                : { lineKey: resolved.lineKey, customizationHash: resolved.customizationHash }),
+            },
             tx,
           )
         : await cartRepository.createItem(

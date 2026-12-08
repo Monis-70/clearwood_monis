@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import request from 'supertest';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -7,7 +9,7 @@ import { prisma } from '../src/config/prisma';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { deliver } from '../src/events/outboxDelivery';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
-import { buildLineKey } from '../src/modules/cart/lineKey';
+import { buildLineKey, hashCustomization } from '../src/modules/cart/lineKey';
 import { passwordService } from '../src/modules/auth/password.service';
 import { cartRepository } from '../src/repositories/cart.repository';
 import { productStatRepository } from '../src/repositories/searchAnalytics.repository';
@@ -272,6 +274,27 @@ describe('lineKey', () => {
       buildLineKey({ productId: 'p1', variantId: 'v1', customizationHash: 'y' }),
     );
   });
+
+  it('hashes a customization by every key at every depth (A-094)', () => {
+    const narrow = hashCustomization({ dims: { width: 180 } });
+    expect(narrow).toMatch(/^[0-9a-f]{32}$/);
+    expect(narrow).not.toBe(hashCustomization({ dims: { width: 240 } }));
+    expect(hashCustomization({ a: [{ b: 1 }] })).not.toBe(hashCustomization({ a: [{ b: 2 }] }));
+    // Key order is not a difference, at any depth.
+    expect(hashCustomization({ x: 1, dims: { width: 180, depth: 90 } })).toBe(
+      hashCustomization({ dims: { depth: 90, width: 180 }, x: 1 }),
+    );
+  });
+
+  it('hashes a flat customization exactly as before, so a stored line keeps its key (A-094)', () => {
+    const flat = { fabric: 'linen', arms: ['left', 'right'], cushions: 3, piping: null };
+    const before = createHash('sha256')
+      .update(JSON.stringify(flat, Object.keys(flat).sort()))
+      .digest('hex')
+      .slice(0, 32);
+    expect(before).toMatch(/^[0-9a-f]{32}$/);
+    expect(hashCustomization(flat)).toBe(before);
+  });
 });
 
 /* -------------------------------------------------------------- guest cookie */
@@ -437,6 +460,82 @@ describe('cart lines', () => {
       productId: 'ckzzzzzzzzzzzzzzzzzzzzzzz',
     });
     expect([404, 422]).toContain(response.status);
+  });
+
+  it('keeps two made-to-order configurations on two lines (A-094)', async () => {
+    const guest = new Guest();
+    for (const width of [180, 240]) {
+      const added = await guest.post('/cart/items', {
+        productId: sofa.id,
+        variantId: sofa.variantA,
+        customization: { dims: { width, depth: 95 } },
+      });
+      expect(added.status, JSON.stringify(added.body)).toBe(201);
+    }
+
+    const lines = (await guest.get('/cart')).body.data.lines as { qty: number }[];
+    expect(lines.map((line) => line.qty)).toEqual([1, 1]);
+  });
+
+  it('tops up a line stored under the old key instead of splitting it (A-094)', async () => {
+    const customization = { dims: { width: 200, depth: 95 } };
+    const guest = new Guest();
+    const first = await guest.post('/cart/items', {
+      productId: table.id,
+      variantId: table.variantA,
+    });
+    const own = (
+      await prisma.variantAttributeValue.findMany({
+        where: { variantId: sofa.variantB },
+        select: { attributeValueId: true },
+      })
+    ).map((row) => row.attributeValueId);
+    // A line written before A-094: its key hashed the customization without its nested keys.
+    const before = createHash('sha256')
+      .update(JSON.stringify(customization, Object.keys(customization).sort()))
+      .digest('hex')
+      .slice(0, 32);
+    const legacy = await prisma.cartItem.create({
+      data: {
+        cartId: first.body.data.id as string,
+        lineKey: buildLineKey({
+          productId: sofa.id,
+          variantId: sofa.variantB,
+          optionValueIds: own,
+          customizationHash: before,
+        }),
+        productId: sofa.id,
+        variantId: sofa.variantB,
+        qty: 1,
+        selectedOptionsJson: JSON.stringify(own),
+        customizationJson: JSON.stringify(customization),
+        customizationHash: before,
+        productNameSnapshot: 'Legacy line',
+        skuSnapshot: 'LEGACY',
+        position: 5,
+      },
+    });
+
+    const again = await guest.post('/cart/items', {
+      productId: sofa.id,
+      variantId: sofa.variantB,
+      customization,
+    });
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    const sofaLines = (again.body.data.lines as { id: string; productId: string }[]).filter(
+      (line) => line.productId === sofa.id,
+    );
+    expect(sofaLines).toEqual([expect.objectContaining({ id: legacy.id, qty: 2 })]);
+    const stored = await prisma.cartItem.findUniqueOrThrow({ where: { id: legacy.id } });
+    expect(stored.customizationHash).toBe(hashCustomization(customization));
+    expect(stored.lineKey).toBe(
+      buildLineKey({
+        productId: sofa.id,
+        variantId: sofa.variantB,
+        optionValueIds: own,
+        customizationHash: hashCustomization(customization),
+      }),
+    );
   });
 });
 
@@ -950,6 +1049,66 @@ describe('merge on login', () => {
       where: { type: 'MERGED_IN', cart: { customerId: session.id } },
     });
     expect(events).toHaveLength(1);
+  });
+
+  it('merges a guest line stored under the old key into its twin (A-094)', async () => {
+    const customization = { dims: { width: 210, depth: 95 } };
+    const session = await customer(`cart.a094.${Date.now().toString(36)}@example.com`);
+    const own = (
+      await prisma.variantAttributeValue.findMany({
+        where: { variantId: sofa.variantB },
+        select: { attributeValueId: true },
+      })
+    ).map((row) => row.attributeValueId);
+    const mine = await as(session)
+      .post(`${API}/cart/items`)
+      .send({ productId: sofa.id, variantId: sofa.variantB, customization });
+    expect(mine.status, JSON.stringify(mine.body)).toBe(201);
+
+    const guest = new Guest();
+    const first = await guest.post('/cart/items', {
+      productId: table.id,
+      variantId: table.variantA,
+    });
+    // The guest's line was written before A-094: its key hashed the customization without its
+    // nested keys.
+    const before = createHash('sha256')
+      .update(JSON.stringify(customization, Object.keys(customization).sort()))
+      .digest('hex')
+      .slice(0, 32);
+    await prisma.cartItem.create({
+      data: {
+        cartId: first.body.data.id as string,
+        lineKey: buildLineKey({
+          productId: sofa.id,
+          variantId: sofa.variantB,
+          optionValueIds: own,
+          customizationHash: before,
+        }),
+        productId: sofa.id,
+        variantId: sofa.variantB,
+        qty: 1,
+        selectedOptionsJson: JSON.stringify(own),
+        customizationJson: JSON.stringify(customization),
+        customizationHash: before,
+        productNameSnapshot: 'Legacy line',
+        skuSnapshot: 'LEGACY',
+        position: 5,
+      },
+    });
+
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${session.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', session.csrf)
+      .send({});
+    expect(merged.status, JSON.stringify(merged.body)).toBe(200);
+
+    const lines = (await as(session).get(`${API}/cart`)).body.data.lines as {
+      productId: string;
+      qty: number;
+    }[];
+    expect(lines.filter((line) => line.productId === sofa.id).map((line) => line.qty)).toEqual([2]);
   });
 
   it('is a no-op the second time', async () => {

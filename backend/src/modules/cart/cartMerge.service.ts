@@ -22,6 +22,7 @@ import { cartService } from './cart.service';
 import { cartValidationService } from './cartValidation.service';
 import { writeCart, writeCartPair } from './cartWriter';
 import { isLineSellable } from './lineFacts';
+import { canonicalKeyOf, hashCustomization } from './lineKey';
 
 /**
  * Folding a guest's cart into their account at login.
@@ -126,7 +127,10 @@ export const cartMergeService = {
           continue;
         }
 
-        const match = lines.find((line) => line.lineKey === guestItem.lineKey);
+        // A-094 - matched by the key the formula gives today, so a line either cart stored under
+        // the key that dropped nested customization keys still meets its twin.
+        const key = canonicalKeyOf(guestItem);
+        const match = lines.find((line) => canonicalKeyOf(line) === key);
         // A-097 - every line counts toward the cap, as for any other write to the cart.
         if (!match && lines.length >= env.CART_MAX_LINES) {
           report.skipped.push({ lineKey: guestItem.lineKey, reason: 'CART_FULL' });
@@ -170,13 +174,16 @@ export const cartMergeService = {
         const created = await cartRepository.createItem(
           {
             cartId: customerCart.id,
-            lineKey: guestItem.lineKey,
+            lineKey: key,
             productId: guestItem.productId,
             variantId: guestItem.variantId,
             qty: finalQty,
             selectedOptionsJson: guestItem.selectedOptionsJson,
             customizationJson: guestItem.customizationJson,
-            customizationHash: guestItem.customizationHash,
+            customizationHash:
+              key === guestItem.lineKey
+                ? guestItem.customizationHash
+                : hashCustomization(JSON.parse(guestItem.customizationJson!)),
             saveState: guestItem.saveState,
             addedUnitPricePaise: guestItem.addedUnitPricePaise,
             addedTotalPaise: guestItem.addedTotalPaise,
@@ -195,10 +202,13 @@ export const cartMergeService = {
           id: created.id,
           lineKey: created.lineKey,
           productId: created.productId,
+          variantId: created.variantId,
           qty: created.qty,
           saveState: created.saveState,
           position: created.position,
           productNameSnapshot: created.productNameSnapshot,
+          selectedOptionsJson: created.selectedOptionsJson,
+          customizationJson: created.customizationJson,
         });
         report.added += 1;
       }
