@@ -170,6 +170,46 @@ describe('the contention register', () => {
         '(paymentStates.ts) or a claim - see PROJECT_CONTEXT §37.',
     ).toEqual([]);
   });
+
+  it('moves no parcel or return status with a plain update (A-041)', () => {
+    /*
+     * A parcel's and a return's status change only through their compare-and-set
+     * (`transitionStatus`, the return's completion claim), predicated on the status the move was
+     * decided from and written in one transaction with the timeline and audit rows: a stale writer
+     * matches nothing instead of moving a delivered parcel back or approving a rejected return.
+     */
+    const SCOPE =
+      /^(modules[\\/]fulfilment[\\/]|repositories[\\/](shipment|return)\.repository\.ts$)/;
+    const scoped = sources.filter((file) => SCOPE.test(file.path));
+    const offenders: string[] = [];
+
+    for (const file of scoped) {
+      const flat = file.text.replace(/\r?\n/g, ' ');
+      const viaRepository =
+        /\b((?:shipment|return)Repository)\.update\(\s*[\w.!?]+,\s*\{([^}]*)\}/g;
+      const viaClient =
+        /\b(?:prisma|tx)\.(shipment|returnRequest)\.update\(\s*\{\s*where:\s*\{[^}]*\},\s*data:\s*\{([^}]*)\}/g;
+
+      for (const match of [...flat.matchAll(viaRepository), ...flat.matchAll(viaClient)]) {
+        if (!/\bstatus\b/.test(match[2]!)) continue;
+        offenders.push(`${file.path}: ${match[0].slice(0, 90)}`);
+      }
+    }
+
+    // G1: the scope is the fulfilment code, and both compare-and-sets have callers in it.
+    expect(scoped.length).toBeGreaterThan(5);
+    expect(scoped.some((file) => file.text.includes('shipmentRepository.transitionStatus('))).toBe(
+      true,
+    );
+    expect(scoped.some((file) => file.text.includes('returnRepository.transitionStatus('))).toBe(
+      true,
+    );
+    expect(
+      offenders,
+      'A parcel or return status written by a plain update can move it backwards: use its ' +
+        '`transitionStatus` (the one writer) - see PROJECT_CONTEXT §37.',
+    ).toEqual([]);
+  });
 });
 
 /* ---------------------------------- A-164: payout edits claim the version they were made from */

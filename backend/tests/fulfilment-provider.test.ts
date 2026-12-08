@@ -580,8 +580,11 @@ describe('booking an AWB with the courier', () => {
     expect(booked.shippingCostPaise).toBeGreaterThan(0);
     expect(new Date(booked.estimatedDeliveryAt!).getTime()).toBeGreaterThan(Date.now());
 
-    const registered = booked.events.find((event) => event.status === 'READY');
-    expect(registered?.description).toMatch(/^Registered with /);
+    // The packing step (DRAFT -> READY) and the courier's registration are two entries now.
+    const registered = booked.events.find((event) =>
+      event.description.startsWith('Registered with '),
+    );
+    expect(registered?.status).toBe('READY');
     expect(registered?.isCustomerVisible).toBe(false);
     const assigned = booked.events.find((event) => event.status === 'AWB_ASSIGNED');
     expect(assigned?.description).toContain(booked.awbNumber!);

@@ -85,13 +85,17 @@ export const shipmentRepository = {
     }) as Promise<ShipmentWithDetail>;
   },
 
-  /** Compare-and-set on status: the loser of a race sees zero rows and reloads. */
+  /**
+   * A-041 - the one status write of a parcel: a compare-and-set on the status the move was decided
+   * from, in the caller's transaction. False when the parcel had moved on: nothing was written.
+   */
   async transitionStatus(
     id: string,
     fromStatus: string,
     data: Prisma.ShipmentUpdateManyMutationInput,
+    tx: Prisma.TransactionClient = prisma,
   ): Promise<boolean> {
-    const { count } = await prisma.shipment.updateMany({
+    const { count } = await tx.shipment.updateMany({
       where: { id, status: fromStatus },
       data: { ...data, version: { increment: 1 } },
     });
@@ -271,12 +275,12 @@ export const ndrRepository = {
     return tx.ndrRecord.create({ data });
   },
 
-  update(id: string, data: Prisma.NdrRecordUpdateInput) {
-    return prisma.ndrRecord.update({ where: { id }, data });
+  update(id: string, data: Prisma.NdrRecordUpdateInput, tx: Prisma.TransactionClient = prisma) {
+    return tx.ndrRecord.update({ where: { id }, data });
   },
 
-  openFor(shipmentId: string) {
-    return prisma.ndrRecord.findFirst({
+  openFor(shipmentId: string, tx: Prisma.TransactionClient = prisma) {
+    return tx.ndrRecord.findFirst({
       where: { shipmentId, status: { in: ['OPEN', 'ACTION_REQUESTED'] } },
       orderBy: { raisedAt: 'desc' },
     });

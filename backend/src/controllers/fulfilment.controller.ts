@@ -30,6 +30,7 @@ import { refundService } from '../modules/payments/refund/refund.service';
 import { orderRepository } from '../repositories/order.repository';
 import { shipmentRepository } from '../repositories/shipment.repository';
 import { AppError } from '../utils/AppError';
+import { requestContext, type RequestContext } from '../utils/requestContext';
 import { created, ok, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
@@ -38,20 +39,21 @@ interface Actor {
   actorType: 'ADMIN' | 'CUSTOMER' | 'SYSTEM';
   actorId: string | null;
   actorName: string | null;
+  /** UX-45 - the request a status change came from, for the audit row its transaction writes. */
+  actorEmail?: string | null;
+  request?: RequestContext | null;
 }
 
 /** Narrower, for services that only ever act on behalf of staff or the system. */
-type StaffActor = {
-  actorType: 'ADMIN' | 'SYSTEM';
-  actorId: string | null;
-  actorName: string | null;
-};
+type StaffActor = Actor & { actorType: 'ADMIN' | 'SYSTEM' };
 
 function adminActor(req: Request): StaffActor {
   return {
     actorType: 'ADMIN',
     actorId: req.auth?.principalId ?? null,
     actorName: req.auth?.displayName ?? null,
+    actorEmail: req.auth?.email ?? null,
+    request: requestContext(req),
   };
 }
 
@@ -64,6 +66,7 @@ function customerActor(req: Request): Actor {
     actorType: 'CUSTOMER',
     actorId: req.auth.principalId,
     actorName: req.auth.displayName ?? null,
+    request: requestContext(req),
   };
 }
 
@@ -134,18 +137,12 @@ export const adminShipmentController = {
 
   async assignAwb(req: Request, res: Response): Promise<void> {
     const { shipmentNumber } = req.params as { shipmentNumber: string };
+    // UX-45 - each status move writes its own audit row (the AWB in it), in its transaction.
     const shipment = await shipmentService.assignAwb(
       shipmentNumber,
       req.body as AssignAwbInput,
       adminActor(req),
     );
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Shipment',
-      entityId: shipment.id,
-      meta: { shipmentNumber, awbNumber: shipment.awbNumber },
-    });
 
     ok(res, shipmentService.toDto(shipment));
   },
@@ -181,13 +178,6 @@ export const adminShipmentController = {
       adminActor(req),
     );
 
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Shipment',
-      entityId: shipment.id,
-      meta: { shipmentNumber, status: body.status },
-    });
-
     ok(res, shipmentService.toDto(shipment));
   },
 
@@ -198,19 +188,12 @@ export const adminShipmentController = {
 
   async cancel(req: Request, res: Response): Promise<void> {
     const { shipmentNumber } = req.params as { shipmentNumber: string };
+    // UX-45 - the cancel's audit row (WARNING) is written with its status, in one transaction.
     const shipment = await shipmentService.cancel(
       shipmentNumber,
       req.body as ShipmentCancelInput,
       adminActor(req),
     );
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Shipment',
-      entityId: shipment.id,
-      severity: 'WARNING',
-      meta: { shipmentNumber, status: shipment.status },
-    });
 
     ok(res, shipmentService.toDto(shipment));
   },
@@ -254,18 +237,12 @@ export const adminReturnController = {
 
   async approve(req: Request, res: Response): Promise<void> {
     const { returnNumber } = req.params as { returnNumber: string };
+    // UX-45 - every step of a return writes its audit row in its own transaction.
     const request = await returnService.approve(
       returnNumber,
       req.body as ReturnApproveInput,
       adminActor(req),
     );
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'ReturnRequest',
-      entityId: request.id,
-      meta: { returnNumber, approvedAmountPaise: request.approvedAmountPaise },
-    });
 
     ok(res, returnService.toAdminDto(request));
   },
@@ -297,27 +274,12 @@ export const adminReturnController = {
       adminActor(req),
     );
 
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'ReturnRequest',
-      entityId: request.id,
-      meta: { returnNumber, status: request.status },
-    });
-
     ok(res, returnService.toAdminDto(request));
   },
 
   async complete(req: Request, res: Response): Promise<void> {
     const { returnNumber } = req.params as { returnNumber: string };
     const request = await returnService.complete(returnNumber, adminActor(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'ReturnRequest',
-      entityId: request.id,
-      severity: 'WARNING',
-      meta: { returnNumber, refundId: request.refundId },
-    });
 
     ok(res, returnService.toAdminDto(request));
   },

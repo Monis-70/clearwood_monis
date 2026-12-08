@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 
-import type { ShipmentStatus } from '@shared/enums';
+import type { ShipmentEventSource, ShipmentStatus } from '@shared/enums';
 import type {
   AssignAwbInput as AssignAwbBody,
   SchedulePickupInput,
@@ -17,12 +17,15 @@ import type { CreateShipmentOrderInput, ProviderAddress } from '../../drivers/sh
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
 import {
+  ndrRepository,
   pickupLocationRepository,
   shipmentEventRepository,
   shipmentRepository,
   type ShipmentWithDetail,
 } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
+import type { RequestContext } from '../../utils/requestContext';
+import { auditService } from '../auth/audit.service';
 import { notificationService } from '../notifications/notification.service';
 import { orderStateMachine } from '../orders/orderStateMachine';
 
@@ -31,6 +34,7 @@ import { providerGateway } from './providerGateway.service';
 import {
   assertTransition,
   cancelTargetFor,
+  canTransition,
   COD_MOVABLE_STATUSES,
   COD_VOID_STATUSES,
   deriveFulfilledQuantities,
@@ -68,11 +72,51 @@ const SHIPMENT_NOTIFICATIONS: Record<
  *    courier, cancelled, returned or lost (A-007, `planCod`).
  */
 
-interface Actor {
+/** Who moves a parcel, and the request it came from, for its timeline and its audit row (UX-45). */
+export interface Actor {
   actorType: 'ADMIN' | 'SYSTEM' | 'CUSTOMER';
   actorId?: string | null;
   actorName?: string | null;
+  actorEmail?: string | null;
+  request?: RequestContext | null;
 }
+
+/** Columns a move writes with the status - never the status itself, which only the move sets. */
+type ShipmentMoveData = Omit<Prisma.ShipmentUpdateManyMutationInput, 'status'> & {
+  status?: never;
+};
+
+/** One status move of a parcel, as the one writer (`shipmentService.move`) takes it (A-041). */
+export interface ShipmentMove {
+  actor: Actor;
+  /** The timeline entry the move writes. */
+  event: {
+    description: string;
+    isCustomerVisible: boolean;
+    location?: string | null;
+    source?: ShipmentEventSource;
+    providerStatus?: string | null;
+    providerStatusCode?: string | null;
+  };
+  /** When the step happened: a manual step's staff-entered moment; now otherwise. */
+  occurredAt?: Date;
+  /** Columns written with the status (the courier's AWB, a cancel's reason, …). */
+  data?: ShipmentMoveData;
+  /** What the audit row shows besides the status (the AWB, the courier, the reason). */
+  audit?: Record<string, unknown>;
+  /** Why an UNDELIVERED parcel opened its delivery problem. */
+  ndrReason?: string | null;
+  /** The parcel is handed to a courier now: it takes the cash still due on delivery (A-007). */
+  dispatching?: boolean;
+  /**
+   * What a move that lost a race does: staff are told (409 SHIPMENT_CHANGED, `refuse`); a courier
+   * update reads the parcel again and makes the move only if it still can (`reevaluate`).
+   */
+  onLostRace?: 'refuse' | 'reevaluate';
+}
+
+/** Moves the audit trail flags: a parcel stopped, or gone. */
+const WARNING_MOVES: ShipmentStatus[] = ['CANCELLATION_REQUESTED', 'CANCELLED', 'LOST'];
 
 /**
  * Order statuses from which it is legitimate to create a forward shipment. A-078 - refunds no
@@ -638,8 +682,10 @@ export const shipmentService = {
      * provider, can ever leave the building.
      */
     if (shipment.status === 'DRAFT') {
-      assertTransition(shipmentNumber, 'DRAFT', 'READY');
-      await shipmentRepository.update(shipment.id, { status: 'READY' });
+      await this.move(shipment, 'READY', {
+        actor,
+        event: { description: 'Packed and ready for the courier', isCustomerVisible: false },
+      });
     }
 
     // A-007 — the first parcel handed to a courier collects whatever is still due, decided before
@@ -657,24 +703,21 @@ export const shipmentService = {
      * reaches READY and can then only be CANCELLED — it could never be dispatched at all.
      */
     if (input.manualAwb) {
-      await shipmentRepository.update(shipment.id, {
-        status: 'AWB_ASSIGNED',
-        awbNumber: input.manualAwb,
-        providerCourierName: input.manualCourierName ?? null,
-        providerUpdatedAt: new Date(),
+      const courierName = input.manualCourierName ?? null;
+      return this.move(readied, 'AWB_ASSIGNED', {
+        actor,
+        data: {
+          awbNumber: input.manualAwb,
+          providerCourierName: courierName,
+          providerUpdatedAt: new Date(),
+        },
+        audit: { awbNumber: input.manualAwb, courierName },
+        event: {
+          description: `AWB ${input.manualAwb} recorded for ${courierName ?? 'manual dispatch'}`,
+          isCustomerVisible: true,
+        },
+        dispatching: true,
       });
-
-      await shipmentEventRepository.append({
-        shipmentId: shipment.id,
-        status: 'AWB_ASSIGNED',
-        description: `AWB ${input.manualAwb} recorded for ${input.manualCourierName ?? 'manual dispatch'}`,
-        source: actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM',
-        isCustomerVisible: true,
-      });
-
-      await this.syncOrderStatus(shipment.orderId, actor);
-
-      return this.getByNumber(shipmentNumber);
     }
 
     const order = await orderRepository.findById(shipment.orderId);
@@ -707,11 +750,11 @@ export const shipmentService = {
       providerOrderId = created.providerOrderId;
       providerShipmentId = created.providerShipmentId;
 
+      // The courier's references only: the parcel is READY already, and stays where it is.
       await shipmentRepository.update(shipment.id, {
         providerOrderId,
         providerShipmentId,
         providerCreatedAt: new Date(),
-        status: 'READY',
       });
 
       await shipmentEventRepository.append({
@@ -750,27 +793,23 @@ export const shipmentService = {
         }),
     );
 
-    await shipmentRepository.update(shipment.id, {
-      status: 'AWB_ASSIGNED',
-      awbNumber: awb.awbNumber,
-      providerCourierId: awb.courierId,
-      providerCourierName: awb.courierName,
-      shippingCostPaise: awb.chargePaise,
-      estimatedDeliveryAt: awb.estimatedDeliveryAt ? new Date(awb.estimatedDeliveryAt) : null,
-      providerUpdatedAt: new Date(),
+    return this.move(readied, 'AWB_ASSIGNED', {
+      actor,
+      data: {
+        awbNumber: awb.awbNumber,
+        providerCourierId: awb.courierId,
+        providerCourierName: awb.courierName,
+        shippingCostPaise: awb.chargePaise,
+        estimatedDeliveryAt: awb.estimatedDeliveryAt ? new Date(awb.estimatedDeliveryAt) : null,
+        providerUpdatedAt: new Date(),
+      },
+      audit: { awbNumber: awb.awbNumber, courierName: awb.courierName },
+      event: {
+        description: `AWB ${awb.awbNumber} assigned to ${awb.courierName ?? 'courier'}`,
+        isCustomerVisible: true,
+      },
+      dispatching: true,
     });
-
-    await shipmentEventRepository.append({
-      shipmentId: shipment.id,
-      status: 'AWB_ASSIGNED',
-      description: `AWB ${awb.awbNumber} assigned to ${awb.courierName ?? 'courier'}`,
-      source: actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM',
-      isCustomerVisible: true,
-    });
-
-    await this.syncOrderStatus(shipment.orderId, actor);
-
-    return this.getByNumber(shipmentNumber);
   },
 
   async schedulePickup(
@@ -805,25 +844,19 @@ export const shipmentService = {
         driver.schedulePickup(shipment.providerShipmentId!, input.pickupDate ?? undefined),
     );
 
-    await shipmentRepository.update(shipment.id, {
-      status: 'PICKUP_SCHEDULED',
-      pickupScheduledAt: pickup.scheduledAt ? new Date(pickup.scheduledAt) : new Date(),
-      pickupTokenNumber: pickup.tokenNumber,
+    return this.move(shipment, 'PICKUP_SCHEDULED', {
+      actor,
+      data: {
+        pickupScheduledAt: pickup.scheduledAt ? new Date(pickup.scheduledAt) : new Date(),
+        pickupTokenNumber: pickup.tokenNumber,
+      },
+      event: {
+        description: pickup.tokenNumber
+          ? `Pickup scheduled (token ${pickup.tokenNumber})`
+          : 'Pickup scheduled',
+        isCustomerVisible: true,
+      },
     });
-
-    await shipmentEventRepository.append({
-      shipmentId: shipment.id,
-      status: 'PICKUP_SCHEDULED',
-      description: pickup.tokenNumber
-        ? `Pickup scheduled (token ${pickup.tokenNumber})`
-        : 'Pickup scheduled',
-      source: actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM',
-      isCustomerVisible: true,
-    });
-
-    await this.syncOrderStatus(shipment.orderId, actor);
-
-    return this.getByNumber(shipmentNumber);
   },
 
   /* ------------------------------------------------------- cancellation */
@@ -894,35 +927,162 @@ export const shipmentService = {
       }
     }
 
-    await prisma.$transaction(async (tx) => {
-      await shipmentRepository.lockOrder(shipment.orderId, tx);
-      await shipmentRepository.update(
-        shipment.id,
-        {
-          status: target,
-          ...(target === 'CANCELLED' ? { cancelledAt: new Date() } : {}),
-          cancelReason: input.reason,
-        },
-        tx,
+    // A-007 - the move reallocates in its own transaction: a cancelled parcel's COD moves to an
+    // open parcel. A-041 - on the status the parcel was read in, so a cancel that waited on the
+    // courier cannot overwrite a pickup that landed meanwhile.
+    return this.move(shipment, target, {
+      actor,
+      data: { cancelReason: input.reason },
+      audit: { cancelReason: input.reason },
+      event: {
+        description:
+          target === 'CANCELLED'
+            ? `Shipment cancelled: ${input.reason}`
+            : `Cancellation requested with the courier: ${input.reason}${providerMessage ? ` (${providerMessage})` : ''}`,
+        isCustomerVisible: true,
+      },
+    });
+  },
+
+  /* ------------------------------------------------------ the one writer */
+
+  /**
+   * The one writer of a parcel's status (A-041, S1): a compare-and-set on the status the move was
+   * decided from, in ONE transaction that takes the order's row first (A-007: every change to an
+   * order's parcels queues on it) and writes, with the status, its timeline entry, its audit row
+   * (UX-45), its delivery problem and the cash-on-delivery allocation. A move that lost a race
+   * wrote nothing: staff get 409 SHIPMENT_CHANGED with what the parcel is now; a courier update
+   * reads it again and makes the move only if it still can. Asking for the status it already has
+   * writes nothing.
+   */
+  async move(
+    shipment: ShipmentWithDetail,
+    to: ShipmentStatus,
+    move: ShipmentMove,
+  ): Promise<ShipmentWithDetail> {
+    // Already there: nothing to write, but the order still follows its parcels.
+    if (shipment.status === to) {
+      await this.syncOrderStatus(shipment.orderId, move.actor);
+      return this.getByNumber(shipment.shipmentNumber);
+    }
+
+    let current = shipment;
+
+    for (let attempt = 1; ; attempt += 1) {
+      const from = current.status as ShipmentStatus;
+      assertTransition(current.shipmentNumber, from, to);
+
+      const parcel = current;
+      const won = await prisma.$transaction(async (tx) => {
+        await shipmentRepository.lockOrder(parcel.orderId, tx);
+        if (!(await this.moveIn(tx, parcel, to, move))) return false;
+        await this.allocateCod(parcel.orderId, tx, move.dispatching ? parcel.id : null);
+        return true;
+      });
+      if (won) break;
+
+      const actual = await this.getByNumber(current.shipmentNumber);
+      // Somebody made this very move first: that is the answer, not a conflict.
+      if (actual.status === to) return actual;
+
+      const reevaluate = move.onLostRace === 'reevaluate' && attempt < 3;
+      if (reevaluate && canTransition(actual.status as ShipmentStatus, to)) {
+        current = actual;
+        continue;
+      }
+      if (reevaluate) {
+        logger.warn(
+          { shipmentNumber: actual.shipmentNumber, from: actual.status, to },
+          'courier status ignored: the parcel moved on meanwhile',
+        );
+        return actual;
+      }
+
+      throw new AppError(
+        409,
+        'SHIPMENT_CHANGED',
+        `Shipment ${current.shipmentNumber} changed while you were working on it — reload and try again`,
+        { shipmentNumber: current.shipmentNumber, from, to, actual: actual.status },
       );
-      // A-007 — in the same transaction: a cancelled parcel's COD moves to an open parcel.
-      await this.allocateCod(shipment.orderId, tx);
+    }
+
+    await this.syncOrderStatus(current.orderId, move.actor);
+
+    return this.getByNumber(current.shipmentNumber);
+  },
+
+  /**
+   * The parcel's half of a move, inside the caller's transaction: false when the parcel no longer
+   * had the status `shipment` was read in, and then nothing is written.
+   */
+  async moveIn(
+    tx: Prisma.TransactionClient,
+    shipment: ShipmentWithDetail,
+    to: ShipmentStatus,
+    move: ShipmentMove,
+  ): Promise<boolean> {
+    const from = shipment.status as ShipmentStatus;
+    const now = new Date();
+
+    const moved = await shipmentRepository.transitionStatus(
+      shipment.id,
+      from,
+      {
+        ...move.data,
+        ...(to === 'PICKED_UP' && !shipment.shippedAt ? { shippedAt: now } : {}),
+        ...(to === 'DELIVERED' ? { deliveredAt: now } : {}),
+        ...(to === 'CANCELLED' ? { cancelledAt: now } : {}),
+        status: to,
+      },
+      tx,
+    );
+    if (!moved) return false;
+
+    await shipmentEventRepository.append(
+      {
+        shipmentId: shipment.id,
+        status: to,
+        description: move.event.description,
+        location: move.event.location ?? null,
+        providerStatus: move.event.providerStatus ?? null,
+        providerStatusCode: move.event.providerStatusCode ?? null,
+        source: move.event.source ?? (move.actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM'),
+        occurredAt: move.occurredAt ?? now,
+        isCustomerVisible: move.event.isCustomerVisible,
+      },
+      tx,
+    );
+
+    // An undelivered parcel is a customer problem that needs a decision: one open NDR per parcel,
+    // however many attempts fail.
+    if (to === 'UNDELIVERED') {
+      const open = await ndrRepository.openFor(shipment.id, tx);
+      if (open) {
+        await ndrRepository.update(open.id, { attemptCount: { increment: 1 } }, tx);
+      } else {
+        await ndrRepository.create(
+          {
+            shipmentId: shipment.id,
+            reason: move.ndrReason ?? 'Delivery attempt failed',
+            status: 'OPEN',
+            attemptCount: 1,
+          },
+          tx,
+        );
+      }
+    }
+
+    await auditService.recordStatusChangeIn(tx, {
+      entity: 'Shipment',
+      entityId: shipment.id,
+      from,
+      to,
+      actor: move.actor,
+      ...(move.audit ? { after: move.audit } : {}),
+      meta: { shipmentNumber: shipment.shipmentNumber, orderId: shipment.orderId },
+      ...(WARNING_MOVES.includes(to) ? { severity: 'WARNING' as const } : {}),
     });
-
-    await shipmentEventRepository.append({
-      shipmentId: shipment.id,
-      status: target,
-      description:
-        target === 'CANCELLED'
-          ? `Shipment cancelled: ${input.reason}`
-          : `Cancellation requested with the courier: ${input.reason}${providerMessage ? ` (${providerMessage})` : ''}`,
-      source: actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM',
-      isCustomerVisible: true,
-    });
-
-    await this.syncOrderStatus(shipment.orderId, actor);
-
-    return this.getByNumber(shipmentNumber);
+    return true;
   },
 
   /* -------------------------------------------------- derived order state */
@@ -996,6 +1156,8 @@ export const shipmentService = {
       actorType: actor.actorType,
       actorId: actor.actorId ?? null,
       actorName: actor.actorName ?? null,
+      actorEmail: actor.actorEmail ?? null,
+      request: actor.request ?? null,
       isCustomerVisible: true,
     });
 

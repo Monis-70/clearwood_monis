@@ -62,13 +62,18 @@ export const returnRepository = {
     }) as Promise<ReturnWithDetail>;
   },
 
-  /** Compare-and-set on status, so two admins cannot both approve the same return. */
+  /**
+   * A-041 - the one status write of a return: a compare-and-set on the status the move was decided
+   * from, in the caller's transaction, so two admins cannot both approve, or approve and reject,
+   * one return. False when it had moved on: nothing was written.
+   */
   async transitionStatus(
     id: string,
     fromStatus: string,
     data: Prisma.ReturnRequestUpdateManyMutationInput,
+    tx: Prisma.TransactionClient = prisma,
   ): Promise<boolean> {
-    const { count } = await prisma.returnRequest.updateMany({
+    const { count } = await tx.returnRequest.updateMany({
       where: { id, status: fromStatus },
       data: { ...data, version: { increment: 1 } },
     });
@@ -80,8 +85,12 @@ export const returnRepository = {
    * return untouched since `staleBefore` belonged to a request that died, and may be taken over;
    * every step after the claim is idempotent, so finishing its work again is safe.
    */
-  async claimCompletion(id: string, staleBefore: Date): Promise<boolean> {
-    const { count } = await prisma.returnRequest.updateMany({
+  async claimCompletion(
+    id: string,
+    staleBefore: Date,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const { count } = await tx.returnRequest.updateMany({
       where: {
         id,
         OR: [{ status: 'INSPECTED' }, { status: 'COMPLETING', updatedAt: { lt: staleBefore } }],
@@ -89,6 +98,19 @@ export const returnRepository = {
       data: { status: 'COMPLETING', updatedAt: new Date(), version: { increment: 1 } },
     });
     return count === 1;
+  },
+
+  /** Whether any return of the order is still open (not rejected, cancelled or completed). */
+  countOpen(orderId: string): Promise<number> {
+    return prisma.returnRequest.count({
+      where: { orderId, status: { notIn: ['REJECTED', 'CANCELLED', 'COMPLETED'] } },
+    });
+  },
+
+  /** The status a return has now, as the caller's transaction reads it. */
+  async statusOf(id: string, tx: Prisma.TransactionClient = prisma): Promise<string | null> {
+    const row = await tx.returnRequest.findUnique({ where: { id }, select: { status: true } });
+    return row?.status ?? null;
   },
 
   updateItem(

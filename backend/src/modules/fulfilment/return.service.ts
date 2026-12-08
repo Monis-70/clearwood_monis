@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import type { ReturnStatus } from '@shared/enums';
 import type {
   AdminReturnListQuery,
@@ -13,6 +15,8 @@ import { prisma } from '../../config/prisma';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { returnRepository, type ReturnWithDetail } from '../../repositories/return.repository';
 import { AppError } from '../../utils/AppError';
+import type { RequestContext } from '../../utils/requestContext';
+import { auditService } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import { orderStateMachine } from '../orders/orderStateMachine';
 import { refundService } from '../payments/refund/refund.service';
@@ -41,12 +45,61 @@ export { RETURN_TRANSITIONS };
  *     inspecting is what we found in the box.
  *  4. **Only RESELLABLE goods go back on sale**, and only through `inventory.service`. A scratched
  *     sofa put back into stock is a scratched sofa sold to somebody else.
+ *
+ * Every status write is a compare-and-set on the status the step was decided from, in one
+ * transaction with the step's other columns and its audit row (A-041, UX-45): of two admins
+ * approving and rejecting one return, one lands and the other is told (409 RETURN_CHANGED).
  */
 
 interface Actor {
   actorType: 'ADMIN' | 'CUSTOMER' | 'SYSTEM';
   actorId?: string | null;
   actorName?: string | null;
+  actorEmail?: string | null;
+  request?: RequestContext | null;
+}
+
+/** Columns a step writes with the status - never the status itself. */
+type ReturnStepData = Omit<Prisma.ReturnRequestUpdateManyMutationInput, 'status'> & {
+  status?: never;
+};
+
+/**
+ * One step of a return, in the caller's transaction: the compare-and-set on the status `request`
+ * was read in, then its audit row. A step that lost a race writes nothing and answers 409
+ * RETURN_CHANGED with what the return is now; the transaction rolls back with it.
+ */
+async function stepIn(
+  tx: Prisma.TransactionClient,
+  request: ReturnWithDetail,
+  to: ReturnStatus,
+  actor: Actor,
+  data: ReturnStepData = {},
+  audit: Record<string, unknown> = {},
+): Promise<void> {
+  const from = request.status as ReturnStatus;
+  assertTransition(request.returnNumber, from, to);
+
+  if (!(await returnRepository.transitionStatus(request.id, from, { ...data, status: to }, tx))) {
+    const actual = await returnRepository.statusOf(request.id, tx);
+    throw new AppError(
+      409,
+      'RETURN_CHANGED',
+      `Return ${request.returnNumber} changed while you were working on it — reload and try again`,
+      { returnNumber: request.returnNumber, from, to, actual },
+    );
+  }
+
+  await auditService.recordStatusChangeIn(tx, {
+    entity: 'ReturnRequest',
+    entityId: request.id,
+    from,
+    to,
+    actor,
+    after: audit,
+    meta: { returnNumber: request.returnNumber, orderId: request.orderId },
+    ...(to === 'REJECTED' || to === 'CANCELLED' ? { severity: 'WARNING' as const } : {}),
+  });
 }
 
 /** Statuses from which goods can legitimately be sent back. */
@@ -275,6 +328,9 @@ export const returnService = {
         note: `${returnNumber} raised`,
         actorType: actor.actorType,
         actorId: actor.actorId ?? null,
+        actorName: actor.actorName ?? null,
+        actorEmail: actor.actorEmail ?? null,
+        request: actor.request ?? null,
         isCustomerVisible: true,
       });
     }
@@ -301,53 +357,53 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'APPROVED');
 
-    const byId = new Map(request.items.map((item) => [item.id, item]));
     const approvals = input.items ?? [];
 
-    let approvedAmountPaise = 0;
+    // Validated and priced before anything is written: a half-approved return is worse than none.
+    const lines = request.items.map((item) => {
+      const override = approvals.find((entry) => entry.returnItemId === item.id);
+      const qtyApproved = override ? override.qtyApproved : item.qtyRequested;
 
-    await prisma.$transaction(async (tx) => {
-      for (const item of request.items) {
-        const override = approvals.find((entry) => entry.returnItemId === item.id);
-        const qtyApproved = override ? override.qtyApproved : item.qtyRequested;
-
-        if (qtyApproved > item.qtyRequested) {
-          throw new AppError(
-            422,
-            'RETURN_APPROVAL_INVALID',
-            'Cannot approve more units than were requested',
-            {
-              returnItemId: item.id,
-              requested: item.qtyRequested,
-              approved: qtyApproved,
-              // Only an approval the request sent can exceed what was requested.
-              field: `items.${approvals.indexOf(override!)}.qtyApproved`,
-            },
-          );
-        }
-
-        const perUnit =
-          item.qtyRequested > 0 ? Math.round(item.refundableAmountPaise / item.qtyRequested) : 0;
-
-        approvedAmountPaise += perUnit * qtyApproved;
-
-        await tx.returnItem.update({ where: { id: item.id }, data: { qtyApproved } });
+      if (qtyApproved > item.qtyRequested) {
+        throw new AppError(
+          422,
+          'RETURN_APPROVAL_INVALID',
+          'Cannot approve more units than were requested',
+          {
+            returnItemId: item.id,
+            requested: item.qtyRequested,
+            approved: qtyApproved,
+            // Only an approval the request sent can exceed what was requested.
+            field: `items.${approvals.indexOf(override!)}.qtyApproved`,
+          },
+        );
       }
 
-      await tx.returnRequest.update({
-        where: { id: request.id },
-        data: {
-          status: 'APPROVED',
+      const perUnit =
+        item.qtyRequested > 0 ? Math.round(item.refundableAmountPaise / item.qtyRequested) : 0;
+      return { item, qtyApproved, amountPaise: perUnit * qtyApproved };
+    });
+    const approvedAmountPaise = lines.reduce((total, line) => total + line.amountPaise, 0);
+
+    await prisma.$transaction(async (tx) => {
+      // The status first: of two decisions on one reading, only the one that lands writes lines.
+      await stepIn(
+        tx,
+        request,
+        'APPROVED',
+        actor,
+        {
           approvedAmountPaise,
           approvedById: actor.actorId ?? null,
           approvedAt: new Date(),
           internalNote: input.note ?? request.internalNote,
-          version: { increment: 1 },
         },
-      });
+        { approvedAmountPaise },
+      );
+      for (const { item, qtyApproved } of lines) {
+        await returnRepository.updateItem(item.id, { qtyApproved }, tx);
+      }
     });
-
-    void byId;
 
     logger.info({ returnNumber, approvedAmountPaise }, 'return approved');
 
@@ -362,11 +418,16 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'REJECTED');
 
-    await returnRepository.update(request.id, {
-      status: 'REJECTED',
-      rejectedReason: input.reason,
-      approvedById: actor.actorId ?? null,
-    });
+    await prisma.$transaction((tx) =>
+      stepIn(
+        tx,
+        request,
+        'REJECTED',
+        actor,
+        { rejectedReason: input.reason, approvedById: actor.actorId ?? null },
+        { rejectedReason: input.reason },
+      ),
+    );
 
     await this.restoreOrderStatus(request.orderId, actor);
 
@@ -378,12 +439,9 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'RECEIVED');
 
-    await returnRepository.update(request.id, {
-      status: 'RECEIVED',
-      receivedAt: new Date(),
-    });
-
-    void actor;
+    await prisma.$transaction((tx) =>
+      stepIn(tx, request, 'RECEIVED', actor, { receivedAt: new Date() }),
+    );
 
     return this.getByNumber(returnNumber);
   },
@@ -405,53 +463,48 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'INSPECTED');
 
+    // Every line is checked before anything is written.
+    const found = [...input.items.entries()].map(([index, entry]) => {
+      const item = request.items.find((candidate) => candidate.id === entry.returnItemId);
+
+      if (!item) {
+        throw new AppError(422, 'RETURN_ITEM_INVALID', 'That line is not on this return', {
+          returnItemId: entry.returnItemId,
+          field: `items.${index}.returnItemId`,
+        });
+      }
+
+      if (entry.qtyReceived > item.qtyApproved) {
+        throw new AppError(
+          422,
+          'RETURN_INSPECTION_INVALID',
+          'More units arrived than were approved',
+          {
+            returnItemId: item.id,
+            approved: item.qtyApproved,
+            received: entry.qtyReceived,
+            field: `items.${index}.qtyReceived`,
+          },
+        );
+      }
+      return { item, entry };
+    });
+
     await prisma.$transaction(async (tx) => {
-      for (const [index, entry] of input.items.entries()) {
-        const item = request.items.find((candidate) => candidate.id === entry.returnItemId);
-
-        if (!item) {
-          throw new AppError(422, 'RETURN_ITEM_INVALID', 'That line is not on this return', {
-            returnItemId: entry.returnItemId,
-            field: `items.${index}.returnItemId`,
-          });
-        }
-
-        if (entry.qtyReceived > item.qtyApproved) {
-          throw new AppError(
-            422,
-            'RETURN_INSPECTION_INVALID',
-            'More units arrived than were approved',
-            {
-              returnItemId: item.id,
-              approved: item.qtyApproved,
-              received: entry.qtyReceived,
-              field: `items.${index}.qtyReceived`,
-            },
-          );
-        }
-
-        await tx.returnItem.update({
-          where: { id: item.id },
-          data: {
+      await stepIn(tx, request, 'INSPECTED', actor, { inspectedAt: new Date() });
+      for (const { item, entry } of found) {
+        await returnRepository.updateItem(
+          item.id,
+          {
             qtyReceived: entry.qtyReceived,
             condition: entry.condition,
             inspectionNote: entry.note ?? null,
             restockRequested: entry.restock,
           },
-        });
+          tx,
+        );
       }
-
-      await tx.returnRequest.update({
-        where: { id: request.id },
-        data: {
-          status: 'INSPECTED',
-          inspectedAt: new Date(),
-          version: { increment: 1 },
-        },
-      });
     });
-
-    void actor;
 
     logger.info({ returnNumber }, 'return inspected');
 
@@ -487,7 +540,20 @@ export const returnService = {
     if (!order) throw AppError.notFound('Order not found');
 
     const staleBefore = new Date(Date.now() - COMPLETION_LEASE_MS);
-    if (!(await returnRepository.claimCompletion(request.id, staleBefore))) {
+    // The claim (INSPECTED, or a stale COMPLETING, -> COMPLETING) and its audit row commit together.
+    const claimedNow = await prisma.$transaction(async (tx) => {
+      if (!(await returnRepository.claimCompletion(request.id, staleBefore, tx))) return false;
+      await auditService.recordStatusChangeIn(tx, {
+        entity: 'ReturnRequest',
+        entityId: request.id,
+        from: status,
+        to: 'COMPLETING',
+        actor,
+        meta: { returnNumber, orderId: request.orderId },
+      });
+      return true;
+    });
+    if (!claimedNow) {
       throw new AppError(
         409,
         'RETURN_ALREADY_COMPLETING',
@@ -532,11 +598,23 @@ export const returnService = {
       }
     }
 
-    await returnRepository.update(claimed.id, {
-      status: 'COMPLETED',
-      completedAt: new Date(),
-      ...(refundId ? { refundId } : {}),
-    });
+    // COMPLETING -> COMPLETED on the claim this call holds; a completion another call finished in
+    // the meantime is the same answer.
+    try {
+      await prisma.$transaction((tx) =>
+        stepIn(
+          tx,
+          claimed,
+          'COMPLETED',
+          actor,
+          { completedAt: new Date(), ...(refundId ? { refundId } : {}) },
+          refundId ? { refundId } : {},
+        ),
+      );
+    } catch (error) {
+      if (!(error instanceof AppError && error.code === 'RETURN_CHANGED')) throw error;
+      if ((await returnRepository.statusOf(claimed.id)) !== 'COMPLETED') throw error;
+    }
 
     logger.info({ returnNumber, refundId }, 'return completed');
 
@@ -591,7 +669,7 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'CANCELLED');
 
-    await returnRepository.update(request.id, { status: 'CANCELLED' });
+    await prisma.$transaction((tx) => stepIn(tx, request, 'CANCELLED', actor));
     await this.restoreOrderStatus(request.orderId, actor);
 
     return this.getByNumber(returnNumber);
@@ -602,14 +680,7 @@ export const returnService = {
     const order = await orderRepository.findById(orderId);
     if (!order || order.status !== 'RETURN_REQUESTED') return;
 
-    const open = await prisma.returnRequest.count({
-      where: {
-        orderId,
-        status: { notIn: ['REJECTED', 'CANCELLED', 'COMPLETED'] },
-      },
-    });
-
-    if (open > 0) return;
+    if ((await returnRepository.countOpen(orderId)) > 0) return;
 
     if (!orderStateMachine.canTransition('RETURN_REQUESTED' as never, 'DELIVERED' as never)) return;
 
@@ -617,6 +688,9 @@ export const returnService = {
       note: 'No returns outstanding',
       actorType: actor.actorType,
       actorId: actor.actorId ?? null,
+      actorName: actor.actorName ?? null,
+      actorEmail: actor.actorEmail ?? null,
+      request: actor.request ?? null,
       isCustomerVisible: false,
     });
   },

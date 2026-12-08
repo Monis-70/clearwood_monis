@@ -4,7 +4,6 @@ import { logger } from '../../config/logger';
 import { redactedShippingJson, type ParsedShippingWebhook } from '../../drivers/shipping';
 import { webhookEventRepository } from '../../repositories/payment.repository';
 import {
-  ndrRepository,
   shipmentEventRepository,
   shipmentRepository,
   type ShipmentWithDetail,
@@ -12,8 +11,8 @@ import {
 import { AppError } from '../../utils/AppError';
 
 import { providerGateway } from './providerGateway.service';
-import { shipmentService } from './shipment.service';
-import { assertTransition, canTransition, mapProviderStatus } from './shipmentStateMachine';
+import { shipmentService, type Actor } from './shipment.service';
+import { canTransition, mapProviderStatus } from './shipmentStateMachine';
 
 /**
  * Tracking: turning what a courier says into what a customer sees.
@@ -279,28 +278,21 @@ export const trackingService = {
       return { changed: appended > 0, message: `ignored ${current} -> ${target}` };
     }
 
-    await shipmentRepository.update(shipment.id, {
-      ...baseUpdate,
-      status: target,
-      ...(target === 'PICKED_UP' && !shipment.shippedAt ? { shippedAt: new Date() } : {}),
-      ...(target === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
-      ...(target === 'CANCELLED' ? { cancelledAt: new Date() } : {}),
+    // The courier's own words first; the status through the one writer (A-041), which reads the
+    // parcel again and decides again when a staff move landed meanwhile.
+    await shipmentRepository.update(shipment.id, baseUpdate);
+    await shipmentService.move(shipment, target, {
+      actor: SYSTEM_ACTOR,
+      event: {
+        description: describe(target),
+        isCustomerVisible: true,
+        source,
+        providerStatus: update.providerStatus,
+        providerStatusCode: update.providerStatusCode,
+      },
+      ndrReason: update.providerStatus,
+      onLostRace: 'reevaluate',
     });
-
-    await shipmentEventRepository.append({
-      shipmentId: shipment.id,
-      status: target,
-      providerStatus: update.providerStatus,
-      providerStatusCode: update.providerStatusCode,
-      description: describe(target),
-      source,
-      isCustomerVisible: true,
-    });
-
-    // An undelivered parcel is a customer problem that needs a decision, so it opens an NDR.
-    if (target === 'UNDELIVERED') await this.openNdr(shipment, update.providerStatus);
-
-    await shipmentService.syncOrderStatus(shipment.orderId, SYSTEM_ACTOR);
 
     logger.info(
       { shipmentNumber: shipment.shipmentNumber, from: current, to: target, source },
@@ -308,23 +300,6 @@ export const trackingService = {
     );
 
     return { changed: true };
-  },
-
-  /** Raises an NDR unless one is already open, so three failed attempts do not become three NDRs. */
-  async openNdr(shipment: ShipmentWithDetail, reason: string | null): Promise<void> {
-    const open = await ndrRepository.openFor(shipment.id);
-
-    if (open) {
-      await ndrRepository.update(open.id, { attemptCount: { increment: 1 } });
-      return;
-    }
-
-    await ndrRepository.create({
-      shipmentId: shipment.id,
-      reason: reason ?? 'Delivery attempt failed',
-      status: 'OPEN',
-      attemptCount: 1,
-    });
   },
 
   /* -------------------------------------------------------------- polling */
@@ -404,8 +379,9 @@ export const trackingService = {
    * An admin moving a shipment by hand.
    *
    * Necessary for manual fulfilment (our own truck has no API) and as an escape hatch when a
-   * courier's feed is broken. It goes through the same state machine, so "by hand" does not mean
-   * "unchecked".
+   * courier's feed is broken. It goes through the same state machine and the same one writer
+   * (A-041), so "by hand" does not mean "unchecked": a move decided on a reading another move has
+   * overtaken answers 409 SHIPMENT_CHANGED.
    */
   async setStatus(
     shipmentNumber: string,
@@ -416,39 +392,20 @@ export const trackingService = {
       occurredAt?: Date;
       isCustomerVisible: boolean;
     },
-    actor: { actorType: 'ADMIN' | 'SYSTEM'; actorId?: string | null; actorName?: string | null },
+    actor: Actor,
   ): Promise<ShipmentWithDetail> {
     const shipment = await shipmentService.getByNumber(shipmentNumber);
-    const current = shipment.status as ShipmentStatus;
 
-    assertTransition(shipmentNumber, current, input.status);
-
-    await shipmentRepository.update(shipment.id, {
-      status: input.status,
-      ...(input.status === 'PICKED_UP' && !shipment.shippedAt ? { shippedAt: new Date() } : {}),
-      ...(input.status === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
-      ...(input.status === 'CANCELLED' ? { cancelledAt: new Date() } : {}),
+    return shipmentService.move(shipment, input.status, {
+      actor,
+      ...(input.occurredAt ? { occurredAt: input.occurredAt } : {}),
+      event: {
+        description: input.description ?? describe(input.status),
+        location: input.location ?? null,
+        isCustomerVisible: input.isCustomerVisible,
+      },
+      ndrReason: input.description ?? null,
     });
-
-    await shipmentEventRepository.append({
-      shipmentId: shipment.id,
-      status: input.status,
-      description: input.description ?? describe(input.status),
-      location: input.location ?? null,
-      source: actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM',
-      occurredAt: input.occurredAt ?? new Date(),
-      isCustomerVisible: input.isCustomerVisible,
-    });
-
-    if (input.status === 'UNDELIVERED') await this.openNdr(shipment, input.description ?? null);
-
-    await shipmentService.syncOrderStatus(shipment.orderId, {
-      actorType: actor.actorType,
-      actorId: actor.actorId ?? null,
-      actorName: actor.actorName ?? null,
-    });
-
-    return shipmentService.getByNumber(shipmentNumber);
   },
 };
 

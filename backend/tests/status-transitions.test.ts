@@ -1,15 +1,20 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
+import { returnService } from '../src/modules/fulfilment/return.service';
+import { shipmentService } from '../src/modules/fulfilment/shipment.service';
+import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { orderRepository } from '../src/repositories/order.repository';
+import { returnRepository } from '../src/repositories/return.repository';
 import {
   pickupLocationRepository,
+  shipmentRepository,
   shippingProviderRepository,
 } from '../src/repositories/shipment.repository';
 
@@ -262,5 +267,160 @@ describe('every order status change is an audit row of the order (UX-45, BC-54)'
       requestId,
       changes: { before: { status: 'CONFIRMED' }, after: { status: 'CANCELLED' } },
     });
+  });
+});
+
+/* ------------------------------- A-041: parcels and returns move by compare-and-set */
+
+const STAFF = { actorType: 'ADMIN' as const, actorId: null, actorName: 'Transitions test' };
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+/**
+ * Holds each of the first two reads of `repository.findByNumber` until both have happened, so two
+ * moves are decided from the same reading before either writes: the race is real every time.
+ */
+function bothReadFirst(repository: { findByNumber(number: string): Promise<unknown> }) {
+  const real = repository.findByNumber.bind(repository);
+  let arrived = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+
+  vi.spyOn(repository, 'findByNumber').mockImplementation(async (number: string) => {
+    const row = await real(number);
+    if (arrived < 2) {
+      arrived += 1;
+      if (arrived === 2) release();
+      await gate;
+    }
+    return row as never;
+  });
+}
+
+/** A paid order's parcel, hand-arranged, moved through `steps` by staff. */
+async function parcelThrough(
+  steps: ('PICKED_UP' | 'IN_TRANSIT' | 'OUT_FOR_DELIVERY' | 'DELIVERED')[],
+): Promise<{ shipmentNumber: string; orderId: string; orderNumber: string; itemId: string }> {
+  const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });
+  const shipment = await shipmentService.create(paid.orderNumber, { manual: true }, STAFF);
+  await shipmentService.assignAwb(
+    shipment.shipmentNumber,
+    { manualAwb: `A041-${Date.now()}`, manualCourierName: 'Own truck' },
+    STAFF,
+  );
+  for (const status of steps) {
+    await trackingService.setStatus(
+      shipment.shipmentNumber,
+      { status, isCustomerVisible: true },
+      STAFF,
+    );
+  }
+  return {
+    shipmentNumber: shipment.shipmentNumber,
+    orderId: paid.orderId,
+    orderNumber: paid.orderNumber,
+    itemId: paid.itemId,
+  };
+}
+
+describe('a parcel moves by compare-and-set on the status it was read in (A-041)', () => {
+  it('lets one of two moves decided on the same IN_TRANSIT reading land', async () => {
+    const { shipmentNumber } = await parcelThrough(['PICKED_UP', 'IN_TRANSIT']);
+    bothReadFirst(shipmentRepository);
+
+    const moves = await Promise.allSettled([
+      trackingService.setStatus(
+        shipmentNumber,
+        { status: 'DELIVERED', isCustomerVisible: true },
+        STAFF,
+      ),
+      trackingService.setStatus(
+        shipmentNumber,
+        { status: 'OUT_FOR_DELIVERY', isCustomerVisible: true },
+        STAFF,
+      ),
+    ]);
+    vi.restoreAllMocks();
+
+    const refused = moves.filter((move) => move.status === 'rejected');
+    expect(refused, 'exactly one of the two moves lands').toHaveLength(1);
+    expect((refused[0] as PromiseRejectedResult).reason).toMatchObject({
+      statusCode: 409,
+      code: 'SHIPMENT_CHANGED',
+      details: { from: 'IN_TRANSIT' },
+    });
+
+    const winner = moves[0]!.status === 'fulfilled' ? 'DELIVERED' : 'OUT_FOR_DELIVERY';
+    const parcel = await prisma.shipment.findUniqueOrThrow({
+      where: { shipmentNumber },
+      include: { events: true },
+    });
+    expect(parcel.status).toBe(winner);
+    // Only the winner's step is on the timeline.
+    expect(
+      parcel.events
+        .map((event) => event.status)
+        .filter((status) => status === 'DELIVERED' || status === 'OUT_FOR_DELIVERY'),
+    ).toEqual([winner]);
+  });
+
+  it('lists every status move of a parcel in its History, as its timeline shows (UX-45)', async () => {
+    const { shipmentNumber } = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED']);
+    const parcel = await prisma.shipment.findUniqueOrThrow({ where: { shipmentNumber } });
+
+    const rows = await prisma.auditLog.findMany({
+      where: { entity: 'Shipment', entityId: parcel.id },
+      orderBy: { createdAt: 'asc' },
+    });
+    const moves = rows
+      .map((row) => JSON.parse(row.changesJson ?? 'null') as { after?: { status?: string } } | null)
+      .map((changes) => changes?.after?.status)
+      .filter((status): status is string => status !== undefined);
+
+    // G1: a parcel packed, booked, collected, out and delivered.
+    expect([...moves].sort()).toEqual(
+      ['READY', 'AWB_ASSIGNED', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED'].sort(),
+    );
+  });
+});
+
+describe('a return moves by compare-and-set on the status it was read in (A-041)', () => {
+  it('lets one of approve and reject decided on the same REQUESTED reading land', async () => {
+    const delivered = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED']);
+    const raised = await returnService.create(
+      delivered.orderNumber,
+      {
+        reason: 'DEFECTIVE',
+        resolution: 'REFUND',
+        isExchange: false,
+        items: [{ orderItemId: delivered.itemId, qty: 1 }],
+      },
+      STAFF,
+    );
+    bothReadFirst(returnRepository);
+
+    const decisions = await Promise.allSettled([
+      returnService.approve(raised.returnNumber, { schedulePickup: false }, STAFF),
+      returnService.reject(raised.returnNumber, { reason: 'Outside the policy' }, STAFF),
+    ]);
+    vi.restoreAllMocks();
+
+    const refused = decisions.filter((decision) => decision.status === 'rejected');
+    expect(refused, 'exactly one decision lands').toHaveLength(1);
+    expect((refused[0] as PromiseRejectedResult).reason).toMatchObject({
+      statusCode: 409,
+      code: 'RETURN_CHANGED',
+      details: { from: 'REQUESTED' },
+    });
+
+    const winner = decisions[0]!.status === 'fulfilled' ? 'APPROVED' : 'REJECTED';
+    const row = await prisma.returnRequest.findUniqueOrThrow({ where: { id: raised.id } });
+    expect(row.status).toBe(winner);
+    expect(
+      await prisma.auditLog.count({ where: { entity: 'ReturnRequest', entityId: raised.id } }),
+      'one audit row: the move that landed',
+    ).toBe(1);
   });
 });
