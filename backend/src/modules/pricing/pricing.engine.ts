@@ -44,7 +44,8 @@ import { resolvePriceList, resolveTier } from './tier.resolver';
  *   7 unit price          floored at 0; line subtotal = unit x qty
  *   7 line discounts      auto rules, then the coupon
  *   8 cart level          cart discounts and coupons allocated back proportionally
- *   9 shipping            zone rate, free-above threshold, FREE_SHIPPING coupons
+ *   9 shipping            zone rate, free-above threshold, FREE_SHIPPING coupons; free delivery is a
+ *                         zero SHIPPING component (BC-44), a collection none
  *  9b COD fee             a COD order's fee (A-037), with delivery, after free shipping
  *  10 tax                 GST per line, inclusive or exclusive, CGST+SGST or IGST
  *  11 rounding            whole-rupee adjustment when enabled
@@ -688,6 +689,23 @@ export function calculate(
         sourceType: 'SHIPPING_RATE',
         sourceId: rate.id,
         meta: { zone: rate.zoneCode, method: rate.method, etaMinDays: rate.etaMinDays },
+      });
+    } else if (rate.method !== 'SELF_PICKUP') {
+      // BC-44: free delivery is said, as a zero-amount component of the same code, so a summary can
+      // show "Free" and why. A collection from the workshop is no delivery at all: nothing is said.
+      cartComponents.push({
+        code: `SHIP_${rate.method}`,
+        label: rate.name,
+        kind: 'SHIPPING',
+        amountPaise: 0,
+        sourceType: 'SHIPPING_RATE',
+        sourceId: rate.id,
+        meta: {
+          zone: rate.zoneCode,
+          method: rate.method,
+          etaMinDays: rate.etaMinDays,
+          free: qualifiesFree ? 'THRESHOLD' : couponGrantsFreeShipping ? 'COUPON' : 'RATE',
+        },
       });
     }
 

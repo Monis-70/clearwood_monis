@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import { allocateProportionally, gstFromInclusive, gstOnTaxable, splitPaise } from '@shared/money';
 import type {
+  PriceComponent,
   PriceRequest,
   PricingAdjustment,
   PricingContext,
@@ -813,6 +814,71 @@ describe('shipping', () => {
     const { breakdown } = calculate(ctx, request());
     expect(breakdown.shippingPaise).toBe(0);
     expect(breakdown.appliedCouponCode).toBe('FREESHIP');
+  });
+
+  /** BC-44 - the cart-level SHIPPING components of a breakdown. */
+  const delivery = (breakdown: { components: PriceComponent[] }) =>
+    breakdown.components.filter((component) => component.kind === 'SHIPPING');
+
+  it('says free delivery with a zero SHIPPING component, whatever made it free (BC-44)', () => {
+    const freeCoupon = {
+      id: 'c1',
+      code: 'FREESHIP',
+      name: 'Free delivery',
+      type: 'FREE_SHIPPING' as const,
+      valueBp: null,
+      valuePaise: null,
+      minSubtotalPaise: null,
+      maxDiscountPaise: null,
+      isStackable: true,
+      isAutoApply: false,
+      firstOrderOnly: false,
+      appliesTo: null,
+      termsText: null,
+    };
+    const cases = [
+      {
+        reason: 'THRESHOLD',
+        ctx: context({ shippingRates: [rate], lines: [line({ baseUnitPaise: 6_000_000 })] }),
+      },
+      { reason: 'COUPON', ctx: context({ shippingRates: [rate], coupon: freeCoupon }) },
+      { reason: 'RATE', ctx: context({ shippingRates: [{ ...rate, basePaise: 0 }] }) },
+    ];
+
+    for (const { reason, ctx } of cases) {
+      const { breakdown } = calculate(ctx, request());
+      expect(breakdown.shippingPaise, reason).toBe(0);
+      expect(delivery(breakdown), reason).toEqual([
+        {
+          code: 'SHIP_STANDARD',
+          label: 'Standard delivery',
+          kind: 'SHIPPING',
+          amountPaise: 0,
+          sourceType: 'SHIPPING_RATE',
+          sourceId: 'rate-1',
+          meta: { zone: 'METRO', method: 'STANDARD', etaMinDays: 2, free: reason },
+        },
+      ]);
+      // Saying it changes no money: the invariant and the total are as before.
+      expect(() => pricingEngine.assertInvariant(breakdown)).not.toThrow();
+    }
+
+    // G1: a charged delivery is one positive component, as before.
+    const charged = calculate(context({ shippingRates: [rate] }), request()).breakdown;
+    expect(delivery(charged).map((component) => component.amountPaise)).toEqual([49_900]);
+  });
+
+  it('says nothing about delivery when there is none: no rate, or a collection (BC-44)', () => {
+    const noRate = calculate(context({ shippingRates: [] }), request()).breakdown;
+    expect(delivery(noRate)).toEqual([]);
+
+    const pickup = { ...rate, id: 'pickup', method: 'SELF_PICKUP' as const, basePaise: 0 };
+    const collected = calculate(
+      context({ shippingRates: [pickup] }),
+      request(1, { shippingMethod: 'SELF_PICKUP' }),
+    ).breakdown;
+    expect(collected.shippingPaise).toBe(0);
+    expect(delivery(collected)).toEqual([]);
   });
 });
 

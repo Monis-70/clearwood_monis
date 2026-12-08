@@ -64,7 +64,11 @@ export interface LineBreakdown {
 export interface PriceBreakdown {
   currency: 'INR';
   lines: LineBreakdown[];
-  /** Cart-level components: cart discounts, coupon, shipping, rounding. */
+  /**
+   * Cart-level components: cart discounts, coupon, shipping, rounding. BC-44: free delivery is a
+   * zero-amount SHIPPING component (`SHIP_<method>`, `meta.free` THRESHOLD, COUPON or RATE); there
+   * is none when there is no delivery at all (no rate, or SELF_PICKUP).
+   */
   components: PriceComponent[];
   subtotalPaise: number;
   discountPaise: number;
