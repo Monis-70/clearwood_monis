@@ -68,3 +68,18 @@ Accept: application/json
 
 ### 14. Swagger UI (open in a browser): http://localhost:7180/docs
 GET {{baseUrl}}/docs/
+
+### 15. A body that says it is gzip but is not -> 400 MALFORMED_BODY (A-024; was a 500)
+POST {{baseUrl}}{{apiPrefix}}/version
+Content-Type: application/json
+Content-Encoding: gzip
+
+{"quantity":1}
+
+### 16. A content encoding the parsers do not accept -> 415 UNSUPPORTED_CONTENT_ENCODING (A-024)
+###     A charset other than UTF-8 answers 415 UNSUPPORTED_CHARSET the same way
+POST {{baseUrl}}{{apiPrefix}}/version
+Content-Type: application/json
+Content-Encoding: br
+
+{"quantity":1}

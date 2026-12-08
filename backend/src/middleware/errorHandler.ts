@@ -141,6 +141,87 @@ function fromPrismaKnownError(error: Prisma.PrismaClientKnownRequestError): Norm
   };
 }
 
+interface BodyRefusal {
+  statusCode: number;
+  code: string;
+  message: string;
+  details?: (error: Record<string, unknown>) => unknown;
+}
+
+/**
+ * Every way body-parser refuses a body, by the `type` it puts on the error. Each one is the client's
+ * doing, so each keeps its 4xx: before A-024 only the first two did, and the rest answered 500
+ * INTERNAL_SERVER_ERROR and were logged as server faults.
+ */
+const BODY_REFUSALS: Record<string, BodyRefusal> = {
+  'entity.parse.failed': {
+    statusCode: 400,
+    code: 'INVALID_JSON',
+    message: 'Request body is not valid JSON',
+  },
+  'entity.too.large': {
+    statusCode: 413,
+    code: 'PAYLOAD_TOO_LARGE',
+    message: 'Request body exceeds the 2mb limit',
+  },
+  'parameters.too.many': {
+    statusCode: 413,
+    code: 'PAYLOAD_TOO_LARGE',
+    message: 'Request body has too many fields',
+  },
+  'request.size.invalid': {
+    statusCode: 400,
+    code: 'MALFORMED_BODY',
+    message: 'Request body does not match its Content-Length',
+  },
+  'request.aborted': {
+    statusCode: 400,
+    code: 'REQUEST_ABORTED',
+    message: 'The request body was not received in full',
+  },
+  'encoding.unsupported': {
+    statusCode: 415,
+    code: 'UNSUPPORTED_CONTENT_ENCODING',
+    message: 'Send the request body uncompressed, or as gzip or deflate',
+    details: (error) => ({ encoding: error.encoding ?? null }),
+  },
+  'charset.unsupported': {
+    statusCode: 415,
+    code: 'UNSUPPORTED_CHARSET',
+    message: 'Send the request body as UTF-8',
+    details: (error) => ({ charset: error.charset ?? null }),
+  },
+};
+
+function fromBodyParserError(error: Record<string, unknown>): NormalisedError | null {
+  const refusal =
+    typeof error.type === 'string' && Object.hasOwn(BODY_REFUSALS, error.type)
+      ? BODY_REFUSALS[error.type]
+      : undefined;
+  if (refusal) {
+    return {
+      statusCode: refusal.statusCode,
+      code: refusal.code,
+      message: refusal.message,
+      details: refusal.details?.(error) ?? null,
+      isOperational: true,
+    };
+  }
+
+  // A compressed body that does not decode arrives as zlib's own error, which body-parser marks 400.
+  if (error.status === 400 && typeof error.code === 'string' && error.code.startsWith('Z_')) {
+    return {
+      statusCode: 400,
+      code: 'MALFORMED_BODY',
+      message: 'Request body could not be decompressed',
+      details: null,
+      isOperational: true,
+    };
+  }
+
+  return null;
+}
+
 function normalise(raw: unknown): NormalisedError {
   const error = toUploadError(raw);
 
@@ -176,26 +257,9 @@ function normalise(raw: unknown): NormalisedError {
     };
   }
 
-  if (typeof error === 'object' && error !== null && 'type' in error) {
-    const bodyParserType = (error as { type?: string }).type;
-    if (bodyParserType === 'entity.parse.failed') {
-      return {
-        statusCode: 400,
-        code: 'INVALID_JSON',
-        message: 'Request body is not valid JSON',
-        details: null,
-        isOperational: true,
-      };
-    }
-    if (bodyParserType === 'entity.too.large') {
-      return {
-        statusCode: 413,
-        code: 'PAYLOAD_TOO_LARGE',
-        message: 'Request body exceeds the 2mb limit',
-        details: null,
-        isOperational: true,
-      };
-    }
+  if (typeof error === 'object' && error !== null) {
+    const refused = fromBodyParserError(error as Record<string, unknown>);
+    if (refused) return refused;
   }
 
   return {

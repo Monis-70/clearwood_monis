@@ -274,4 +274,16 @@ describe('compressed request bodies (A-024)', () => {
     expect(answer.ms).toBeLessThan(1_000);
     await expectWorkerAlive();
   });
+
+  it('answers garbage straight after a gzip frame with 400 MALFORMED_BODY, promptly', async () => {
+    // No padding: the decoder reads the garbage as a second member and fails while parsing.
+    const body = Buffer.concat([frame, Buffer.alloc(64 * 1024, 0x58)]);
+
+    const answer = await send('POST', `${API}/not-a-route`, GZIP_JSON, body);
+
+    expect(answer.status).toBe(400);
+    expect(answer.body).toMatchObject({ success: false, error: { code: 'MALFORMED_BODY' } });
+    expect(answer.ms).toBeLessThan(1_000);
+    await expectWorkerAlive();
+  });
 });

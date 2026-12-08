@@ -45,6 +45,59 @@ describe('error envelope (R3 / R4)', () => {
     expect(response.body.error.code).toBe('INVALID_JSON');
   });
 
+  /**
+   * A-024 — every other way body-parser refuses a body is the client's doing too, yet each one
+   * used to fall through to 500 INTERNAL_SERVER_ERROR, logged as a server fault.
+   */
+  describe("a body the parsers refuse is the client's error, never a 500", () => {
+    it('answers a body that claims gzip but is not with 400 MALFORMED_BODY', async () => {
+      const response = await request(app)
+        .post('/api/v1/settings/public')
+        .set('Content-Type', 'application/json')
+        .set('Content-Encoding', 'gzip')
+        .send('{"quantity":1}');
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toMatchObject({ code: 'MALFORMED_BODY', details: null });
+    });
+
+    it('answers a content encoding the parsers do not speak with 415', async () => {
+      const response = await request(app)
+        .post('/api/v1/settings/public')
+        .set('Content-Type', 'application/json')
+        .set('Content-Encoding', 'br')
+        .send('{"quantity":1}');
+
+      expect(response.status).toBe(415);
+      expect(response.body.error).toMatchObject({
+        code: 'UNSUPPORTED_CONTENT_ENCODING',
+        details: { encoding: 'br' },
+      });
+    });
+
+    it('answers a JSON body in a charset other than UTF with 415', async () => {
+      const response = await request(app)
+        .post('/api/v1/settings/public')
+        .set('Content-Type', 'application/json; charset=latin1')
+        .send('{"quantity":1}');
+
+      expect(response.status).toBe(415);
+      expect(response.body.error).toMatchObject({
+        code: 'UNSUPPORTED_CHARSET',
+        details: { charset: 'latin1' },
+      });
+    });
+
+    it('answers a form with more fields than the parser takes with 413', async () => {
+      const fields = Array.from({ length: 1_001 }, (_, index) => `f${index}=1`).join('&');
+
+      const response = await request(app).post('/api/v1/settings/public').type('form').send(fields);
+
+      expect(response.status).toBe(413);
+      expect(response.body.error.code).toBe('PAYLOAD_TOO_LARGE');
+    });
+  });
+
   it('puts a traceId on every error response', async () => {
     const responses = await Promise.all([
       request(app).get('/nope'),

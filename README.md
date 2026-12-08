@@ -160,6 +160,7 @@ paise); the old `site.free_shipping_threshold` was retired (A-147).
 ```powershell
 curl http://localhost:7180/api/v1/nope                            # 404 NOT_FOUND
 curl "http://localhost:7180/api/v1/settings/public?group=NOT%20OK" # 422 VALIDATION_ERROR + details
+curl -X POST http://localhost:7180/api/v1/version -H "Content-Encoding: gzip" -d plain  # 400 MALFORMED_BODY
 ```
 
 ```jsonc
@@ -177,7 +178,8 @@ curl "http://localhost:7180/api/v1/settings/public?group=NOT%20OK" # 422 VALIDAT
 Every error carries a `traceId` that matches the `x-request-id` response header and the log line.
 
 A full request collection lives in [docs/api/00-foundation.http](docs/api/00-foundation.http)
-(VS Code REST Client) and covers CORS preflight, a blocked origin and malformed JSON as well.
+(VS Code REST Client) and covers CORS preflight, a blocked origin, malformed JSON and the bodies the
+parsers refuse (an undecodable or unsupported encoding: 400 or 415, never a 500) as well.
 
 ### 4. The browser
 
