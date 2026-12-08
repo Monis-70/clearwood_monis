@@ -2,7 +2,9 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 
 import type { PaymentDriver as PaymentDriverName } from '@shared/enums';
 
+import { env } from '../../config/env';
 import { AppError } from '../../utils/AppError';
+import { currentDeadline, pause } from '../../utils/deadline';
 
 import type {
   CreateOrderInput,
@@ -60,7 +62,13 @@ export type MockScenario =
   /** The refund call times out AFTER the provider received it. UNKNOWN: it may have succeeded. */
   | 'refund-timeout'
   /** A reversal times out ambiguously. */
-  | 'reversal-timeout';
+  | 'reversal-timeout'
+  /**
+   * A-132 - the provider never answers: every call waits until its budget or the request's
+   * deadline ends it, then fails as the live driver's would (UNKNOWN for a write, RETRYABLE for a
+   * read).
+   */
+  | 'unresponsive';
 
 interface MockOrderRecord {
   providerOrderId: string;
@@ -104,9 +112,14 @@ export class MockPaymentDriver implements PaymentDriver {
    * never confirm an order that nobody paid for.
    */
   private readonly refuseSignatures: boolean;
+  /** A-132 - one call's budget (`PAYMENT_PROVIDER_BUDGET_MS`), as the live driver has. */
+  private readonly defaultBudgetMs: number;
+  private budgetMs: number;
 
-  constructor(options: { refuseSignatures?: boolean } = {}) {
+  constructor(options: { refuseSignatures?: boolean; budgetMs?: number } = {}) {
     this.refuseSignatures = options.refuseSignatures ?? false;
+    this.defaultBudgetMs = options.budgetMs ?? env.PAYMENT_PROVIDER_BUDGET_MS;
+    this.budgetMs = this.defaultBudgetMs;
   }
 
   private scenario: MockScenario = 'success';
@@ -126,8 +139,45 @@ export class MockPaymentDriver implements PaymentDriver {
     this.scenario = scenario;
   }
 
+  /** Test seam (A-132): one call's budget; `null` puts back the configured one. */
+  setBudgetMs(budgetMs: number | null): void {
+    this.budgetMs = budgetMs ?? this.defaultBudgetMs;
+  }
+
+  /**
+   * A-132 - what reaching the provider costs a call: nothing, unless the request it runs in is out
+   * of time or gone (never sent: RETRYABLE), or the provider is `unresponsive` (the call waits for
+   * its budget or the request's deadline, then fails as the live driver's does).
+   */
+  private async network(operation: string, write: boolean): Promise<void> {
+    const deadline = currentDeadline();
+
+    if (this.scenario === 'unresponsive') {
+      const waitMs = Math.min(this.budgetMs, deadline?.remainingMs() ?? this.budgetMs);
+      await pause(waitMs, deadline?.signal);
+      throw new ProviderCallError(
+        write ? 'UNKNOWN' : 'RETRYABLE',
+        write
+          ? 'The payment provider did not confirm this request'
+          : 'The payment provider could not be read',
+        { details: { operation } },
+      );
+    }
+
+    if (deadline?.signal.aborted) {
+      throw new ProviderCallError(
+        'RETRYABLE',
+        'The payment provider could not be reached in time',
+        {
+          details: { operation },
+        },
+      );
+    }
+  }
+
   reset(): void {
     this.scenario = 'success';
+    this.budgetMs = this.defaultBudgetMs;
     this.providerReverses = false;
     this.transfersPending = false;
     this.permissiveRefunds = false;
@@ -193,6 +243,7 @@ export class MockPaymentDriver implements PaymentDriver {
   /* ------------------------------------------------------------- orders */
 
   async createOrder(input: CreateOrderInput): Promise<ProviderOrder> {
+    await this.network('createOrder', true);
     const scenario = this.scenarioForAmount(input.amountPaise);
     if (scenario === 'timeout') {
       throw new AppError(504, 'PAYMENT_PROVIDER_TIMEOUT', 'The payment provider did not respond');
@@ -214,12 +265,14 @@ export class MockPaymentDriver implements PaymentDriver {
   }
 
   async fetchOrder(providerOrderId: string): Promise<ProviderOrder> {
+    await this.network('fetchOrder', false);
     const record = this.orders.get(providerOrderId);
     if (!record) throw AppError.notFound('No such provider order', { providerOrderId });
     return { ...record, raw: this.orderEntity(record) };
   }
 
   async fetchOrderPayments(providerOrderId: string): Promise<ProviderPayment[]> {
+    await this.network('fetchOrderPayments', false);
     if (!this.orders.has(providerOrderId)) {
       throw AppError.notFound('No such provider order', { providerOrderId });
     }
@@ -301,6 +354,7 @@ export class MockPaymentDriver implements PaymentDriver {
   }
 
   async fetchPayment(providerPaymentId: string): Promise<ProviderPayment> {
+    await this.network('fetchPayment', false);
     const record = this.payments.get(providerPaymentId);
     if (!record) throw AppError.notFound('No such payment', { providerPaymentId });
     return this.toProviderPayment(record);
@@ -311,6 +365,7 @@ export class MockPaymentDriver implements PaymentDriver {
     amountPaise: number,
     currency = 'INR',
   ): Promise<ProviderPayment> {
+    await this.network('capturePayment', true);
     const record = this.payments.get(providerPaymentId);
     if (!record) throw AppError.notFound('No such payment', { providerPaymentId });
 
@@ -357,6 +412,7 @@ export class MockPaymentDriver implements PaymentDriver {
     providerPaymentId: string,
     requests: ProviderTransferRequest[],
   ): Promise<ProviderTransfer[]> {
+    await this.network('createTransfers', true);
     const record = this.payments.get(providerPaymentId);
     if (!record) throw AppError.notFound('No such payment', { providerPaymentId });
 
@@ -417,6 +473,7 @@ export class MockPaymentDriver implements PaymentDriver {
   }
 
   async fetchTransfers(providerPaymentId: string): Promise<ProviderTransfer[]> {
+    await this.network('fetchTransfers', false);
     return this.transfers.get(providerPaymentId) ?? [];
   }
 
@@ -425,6 +482,7 @@ export class MockPaymentDriver implements PaymentDriver {
     amountPaise: number,
     notes: Record<string, string> = {},
   ): Promise<ProviderReversal> {
+    await this.network('reverseTransfer', true);
     for (const list of this.transfers.values()) {
       const transfer = list.find((entry) => entry.providerTransferId === providerTransferId);
       if (!transfer) continue;
@@ -463,12 +521,14 @@ export class MockPaymentDriver implements PaymentDriver {
   }
 
   async fetchReversals(providerTransferId: string): Promise<ProviderReversal[]> {
+    await this.network('fetchReversals', false);
     return this.reversals.get(providerTransferId) ?? [];
   }
 
   /* ------------------------------------------------------------ refunds */
 
   async createRefund(providerPaymentId: string, input: CreateRefundInput): Promise<ProviderRefund> {
+    await this.network('createRefund', true);
     const record = this.payments.get(providerPaymentId);
     if (!record) throw AppError.notFound('No such payment', { providerPaymentId });
 
@@ -574,6 +634,7 @@ export class MockPaymentDriver implements PaymentDriver {
   }
 
   async fetchRefund(providerRefundId: string): Promise<ProviderRefund> {
+    await this.network('fetchRefund', false);
     const refund = this.refunds.get(providerRefundId);
     if (!refund) throw AppError.notFound('No such refund', { providerRefundId });
     return refund;
@@ -581,6 +642,7 @@ export class MockPaymentDriver implements PaymentDriver {
 
   /** H3 - lets a retry discover a refund the provider already holds for our client reference. */
   async fetchRefundsForPayment(providerPaymentId: string): Promise<ProviderRefund[]> {
+    await this.network('fetchRefundsForPayment', false);
     return [...this.refunds.values()].filter(
       (refund) => refund.providerPaymentId === providerPaymentId,
     );
@@ -589,6 +651,7 @@ export class MockPaymentDriver implements PaymentDriver {
   /* -------------------------------------------------------- settlements */
 
   async fetchSettlements(from: Date, to: Date): Promise<ProviderSettlement[]> {
+    await this.network('fetchSettlements', false);
     const captured = [...this.payments.values()].filter((entry) => entry.status === 'captured');
     if (captured.length === 0) return [];
 

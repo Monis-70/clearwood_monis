@@ -220,7 +220,9 @@ export class FakeRazorpay {
   }
 
   /** The live driver, pointed at this fake through `client()`. */
-  driver(options: { timeoutMs?: number; preConnectRetries?: number } = {}): RazorpayPaymentDriver {
+  driver(
+    options: { timeoutMs?: number; preConnectRetries?: number; budgetMs?: number } = {},
+  ): RazorpayPaymentDriver {
     return new RazorpayPaymentDriver(this.client(), {
       keyId: this.keyId,
       keySecret: this.keySecret,
@@ -228,6 +230,7 @@ export class FakeRazorpay {
       baseUrl: this.url,
       timeoutMs: options.timeoutMs ?? 5_000,
       preConnectRetries: options.preConnectRetries ?? 2,
+      ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
     });
   }
 

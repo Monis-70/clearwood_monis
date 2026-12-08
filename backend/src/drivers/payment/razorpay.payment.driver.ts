@@ -4,6 +4,7 @@ import type { PaymentDriver as PaymentDriverName } from '@shared/enums';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
+import { currentDeadline, pause, timeoutSignal, untilAborted } from '../../utils/deadline';
 
 import {
   isPreConnectError,
@@ -48,6 +49,11 @@ import type {
  *  4. **The key secret never escapes.** It is used to build an Authorization header and to sign,
  *     and it is never logged, never put in an error and never stored — responses go through
  *     `redactProviderPayload` before they are returned.
+ *  5. **A call is bounded (A-132).** Attempts and back-off together end within the call's budget
+ *     (`PAYMENT_PROVIDER_BUDGET_MS`) and within the deadline of the request it runs in, which also
+ *     ends it when the client goes away. Cut short after the request may have left, it is a
+ *     timeout like any other (UNKNOWN for a write, RETRYABLE for a read); before anything was
+ *     sent, RETRYABLE.
  *
  * The HTTP client is injected so tests can drive every branch without a network.
  */
@@ -61,31 +67,26 @@ export interface PaymentHttpClient {
     headers: Record<string, string>;
     body?: string;
     timeoutMs: number;
+    /** A-132 - ends the request early: the call's budget or the request's deadline ran out. */
+    signal?: AbortSignal;
   }): Promise<HttpResponse>;
 }
 
 /** The default client. `fetch` is global on Node 18+, so there is no dependency to add. */
 export const fetchHttpClient: PaymentHttpClient = {
-  async request({ method, url, headers, body, timeoutMs }) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+  async request({ method, url, headers, body, timeoutMs, signal }) {
+    const response = await fetch(url, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body }),
+      signal: timeoutSignal(timeoutMs, signal),
+    });
 
-    try {
-      const response = await fetch(url, {
-        method,
-        headers,
-        ...(body === undefined ? {} : { body }),
-        signal: controller.signal,
-      });
-
-      const text = await response.text();
-      return {
-        status: response.status,
-        body: text ? (JSON.parse(text) as unknown) : null,
-      };
-    } finally {
-      clearTimeout(timer);
-    }
+    const text = await response.text();
+    return {
+      status: response.status,
+      body: text ? (JSON.parse(text) as unknown) : null,
+    };
   },
 };
 
@@ -137,6 +138,7 @@ export class RazorpayPaymentDriver implements PaymentDriver {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly preConnectRetries: number;
+  private readonly budgetMs: number;
 
   constructor(
     private readonly http: PaymentHttpClient = fetchHttpClient,
@@ -149,6 +151,8 @@ export class RazorpayPaymentDriver implements PaymentDriver {
       timeoutMs?: number;
       /** Retries of a request whose connection was refused before it was sent (`PAYMENT_MAX_RETRIES`). */
       preConnectRetries?: number;
+      /** A-132 - one call, every attempt and back-off included (`PAYMENT_PROVIDER_BUDGET_MS`). */
+      budgetMs?: number;
     } = {},
   ) {
     // env already refuses to boot with PAYMENT_DRIVER=razorpay and any of these missing.
@@ -158,6 +162,7 @@ export class RazorpayPaymentDriver implements PaymentDriver {
     this.baseUrl = (options.baseUrl ?? env.RAZORPAY_API_BASE).replace(/\/+$/, '');
     this.timeoutMs = options.timeoutMs ?? env.PAYMENT_HTTP_TIMEOUT_MS;
     this.preConnectRetries = options.preConnectRetries ?? env.PAYMENT_MAX_RETRIES;
+    this.budgetMs = options.budgetMs ?? env.PAYMENT_PROVIDER_BUDGET_MS;
   }
 
   capabilities(): PaymentDriverCapabilities {
@@ -192,6 +197,11 @@ export class RazorpayPaymentDriver implements PaymentDriver {
    * follow an ambiguous attempt inside one call. A failed read is RETRYABLE (a read changes
    * nothing); a failed write is UNKNOWN unless Razorpay answered it with a 4xx (TERMINAL) - and a
    * 409 means an earlier request with the same key is still being processed, so it is UNKNOWN too.
+   *
+   * A-132 - the call ends by its budget, or the request's deadline when that comes first: each
+   * attempt's timeout is cut to what is left, and the request's signal (its deadline, or its client
+   * gone) ends an attempt in flight. Out of time before an attempt is sent - nothing has left in
+   * this call, since only refused connections loop - it is RETRYABLE.
    */
   private async call(
     method: 'GET' | 'POST',
@@ -214,20 +224,42 @@ export class RazorpayPaymentDriver implements PaymentDriver {
       headers['X-Refund-Idempotency'] = options.refundIdempotencyKey;
     }
 
+    const deadline = currentDeadline();
+    const endsAt = Math.min(Date.now() + this.budgetMs, deadline?.at ?? Number.POSITIVE_INFINITY);
+
     for (let attempt = 0; ; attempt += 1) {
+      const left = endsAt - Date.now();
+      if (left <= 0 || deadline?.signal.aborted) {
+        logger.warn(
+          { method, path, attempts: attempt, budgetMs: this.budgetMs },
+          'razorpay call out of time before it was sent',
+        );
+        throw new ProviderCallError(
+          'RETRYABLE',
+          'The payment provider could not be reached in time',
+          { details: { method, path } },
+        );
+      }
+
+      const timeoutMs = Math.min(this.timeoutMs, left);
+      const signal = timeoutSignal(timeoutMs, deadline?.signal);
       let response: HttpResponse;
       try {
-        response = await this.http.request({
-          method,
-          url,
-          headers,
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-          timeoutMs: this.timeoutMs,
-        });
+        response = await untilAborted(
+          this.http.request({
+            method,
+            url,
+            headers,
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+            timeoutMs,
+            signal,
+          }),
+          signal,
+        );
       } catch (error) {
         if (isPreConnectError(error)) {
           if (attempt < this.preConnectRetries) {
-            await this.backoff(attempt);
+            await this.backoff(attempt, endsAt, deadline?.signal);
             continue;
           }
           throw new ProviderCallError('RETRYABLE', 'The payment provider could not be reached', {
@@ -255,11 +287,14 @@ export class RazorpayPaymentDriver implements PaymentDriver {
     }
   }
 
-  /** Exponential with full jitter, so a provider blip does not turn into a thundering herd. */
-  private async backoff(attempt: number): Promise<void> {
+  /**
+   * Exponential with full jitter, so a provider blip does not turn into a thundering herd; never
+   * past the call's end, and cut short when the request's signal aborts.
+   */
+  private async backoff(attempt: number, endsAt: number, signal?: AbortSignal): Promise<void> {
     const ceiling = Math.min(500 * 2 ** attempt, 4_000);
-    const delay = Math.floor(Math.random() * ceiling);
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    const delay = Math.min(Math.floor(Math.random() * ceiling), endsAt - Date.now());
+    await pause(delay, signal);
   }
 
   private toProviderError(

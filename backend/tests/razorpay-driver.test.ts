@@ -6,6 +6,7 @@ import {
   refundIdempotencyKey,
   type RazorpayPaymentDriver,
 } from '../src/drivers/payment';
+import { ClientClosedError, openDeadline, withDeadline } from '../src/utils/deadline';
 
 import { FakeRazorpay } from './helpers/razorpayFake';
 
@@ -188,6 +189,108 @@ describe('every other write is sent once too (A-011)', () => {
         expect(Object.keys(call.headers)).not.toContain('x-refund-idempotency');
       }
     }
+  });
+});
+
+/**
+ * A-132 - one provider call, attempts and back-off included, ends within its budget
+ * (PAYMENT_PROVIDER_BUDGET_MS) and within the deadline of the request it runs in, whichever comes
+ * first. Cut short after the request may have left, a write is UNKNOWN (read back, never resent)
+ * and a read RETRYABLE, exactly as A-011 classifies a timeout; cut short before anything was sent,
+ * it is RETRYABLE.
+ */
+describe('a provider call ends within its budget and the request deadline (A-132)', () => {
+  const transfer = { account: 'acc_PartnerA0000001', amountPaise: 10_000, notes: {} };
+
+  async function elapsed<T>(work: () => Promise<T>): Promise<{ result: T; ms: number }> {
+    const started = Date.now();
+    const result = await work();
+    return { result, ms: Date.now() - started };
+  }
+
+  it('ends a write Razorpay never answers at the budget, as UNKNOWN, sent once', async () => {
+    const paid = await capturedPayment();
+    const before = fake.calls('POST', /\/transfers$/).length;
+    fake.inject({ method: 'POST', path: /\/transfers$/ }, { kind: 'delay', ms: 10_000 });
+    const budgeted = fake.driver({ timeoutMs: 5_000, budgetMs: 1_000 });
+
+    const { result: failure, ms } = await elapsed(() =>
+      failureOf(budgeted.createTransfers(paid.providerPaymentId, [transfer])),
+    );
+
+    expect(failure.outcome).toBe('UNKNOWN');
+    expect(ms).toBeGreaterThanOrEqual(900);
+    expect(ms).toBeLessThan(2_500);
+    expect(fake.calls('POST', /\/transfers$/).slice(before)).toHaveLength(1);
+  });
+
+  it('stops retrying a refused connection once the budget is spent', async () => {
+    const before = fake.calls('GET', /^\/v1\/payments\/pay_Refused/).length;
+    fake.inject(
+      { method: 'GET', path: /^\/v1\/payments\/pay_Refused/ },
+      { kind: 'reset-before-connect' },
+      50,
+    );
+    const budgeted = fake.driver({ timeoutMs: 5_000, preConnectRetries: 50, budgetMs: 2_000 });
+
+    const { result: failure, ms } = await elapsed(() =>
+      failureOf(budgeted.fetchPayment('pay_Refused000001')),
+    );
+
+    expect(failure.outcome).toBe('RETRYABLE');
+    expect(ms).toBeLessThan(4_500);
+    const tried = fake.calls('GET', /^\/v1\/payments\/pay_Refused/).slice(before).length;
+    expect(tried).toBeGreaterThanOrEqual(1);
+    expect(tried).toBeLessThan(51);
+  });
+
+  it("ends a call at the request's deadline when that comes first", async () => {
+    const paid = await capturedPayment();
+    const before = fake.calls('POST', /\/transfers$/).length;
+    fake.inject({ method: 'POST', path: /\/transfers$/ }, { kind: 'delay', ms: 10_000 });
+    const budgeted = fake.driver({ timeoutMs: 5_000, budgetMs: 8_000 });
+
+    const { result: failure, ms } = await elapsed(() =>
+      withDeadline(300, () =>
+        failureOf(budgeted.createTransfers(paid.providerPaymentId, [transfer])),
+      ),
+    );
+
+    expect(failure.outcome).toBe('UNKNOWN');
+    expect(ms).toBeLessThan(2_000);
+    expect(fake.calls('POST', /\/transfers$/).slice(before)).toHaveLength(1);
+  });
+
+  it('sends nothing once the deadline has passed, and says the provider can be asked again', async () => {
+    const paid = await capturedPayment();
+    const before = fake.requests.length;
+    const budgeted = fake.driver({ timeoutMs: 5_000, budgetMs: 8_000 });
+
+    const failure = await withDeadline(20, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return failureOf(budgeted.createTransfers(paid.providerPaymentId, [transfer]));
+    });
+
+    expect(failure.outcome).toBe('RETRYABLE');
+    expect(fake.requests.slice(before)).toHaveLength(0);
+  });
+
+  it('ends a write whose client went away as UNKNOWN', async () => {
+    const paid = await capturedPayment();
+    fake.inject({ method: 'POST', path: /\/transfers$/ }, { kind: 'delay', ms: 10_000 });
+    const budgeted = fake.driver({ timeoutMs: 5_000, budgetMs: 8_000 });
+    const request = openDeadline(10_000);
+
+    const { result: failure, ms } = await elapsed(async () => {
+      const pending = request.run(() =>
+        failureOf(budgeted.createTransfers(paid.providerPaymentId, [transfer])),
+      );
+      setTimeout(() => request.abort(new ClientClosedError()), 150);
+      return pending;
+    });
+
+    expect(failure.outcome).toBe('UNKNOWN');
+    expect(ms).toBeLessThan(2_000);
   });
 });
 

@@ -7,7 +7,11 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
-import type { MockPaymentDriver } from '../src/drivers/payment';
+import {
+  RazorpayPaymentDriver,
+  type MockPaymentDriver,
+  type PaymentHttpClient,
+} from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
 import { orderService } from '../src/modules/orders/order.service';
@@ -1061,6 +1065,88 @@ describe('placing an order', () => {
       [line.variantId, 2, 'RELEASED'],
     ]);
     expect((await variantRow(line.variantId)).reservedQty).toBe(before.reservedQty);
+  });
+
+  /**
+   * A-132 - Razorpay's own driver against a provider that never answers. Each attempt may wait 4 s
+   * (its timeout), but the whole call is capped by the provider budget, so the shopper hears within
+   * it - not after a proxy gave up - and the order lets go of its holds as for any failure.
+   */
+  it('fails a placement whose payment provider never answers within the provider budget (A-132)', async () => {
+    const { shopper, session, line } = await readySession('nilgiri-rocking-chair');
+    const before = await variantRow(line.variantId);
+
+    const neverAnswers: PaymentHttpClient = {
+      request: (init) =>
+        new Promise((_resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(Object.assign(new Error('timed out'), { name: 'AbortError' })),
+            init.timeoutMs,
+          );
+          init.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(init.signal!.reason);
+            },
+            { once: true },
+          );
+        }),
+    };
+    const live = new RazorpayPaymentDriver(neverAnswers, {
+      keyId: 'rzp_test_budgetProbe01',
+      keySecret: 'budget-probe-key-secret-0001',
+      webhookSecret: 'budget-probe-webhook-secret-0001',
+      baseUrl: 'http://razorpay.invalid',
+      timeoutMs: 4_000,
+      budgetMs: 1_000,
+    });
+    vi.spyOn(paymentDriver, 'createOrder').mockImplementation((input) => live.createOrder(input));
+
+    const started = Date.now();
+    const response = await place(shopper, session.id, 'RAZORPAY');
+    const elapsedMs = Date.now() - started;
+
+    expect(response.status, JSON.stringify(response.body)).toBe(502);
+    expect(response.body).toMatchObject({
+      success: false,
+      error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE', details: { outcome: 'UNKNOWN' } },
+    });
+    // It did wait for the provider, and no longer than the budget allows.
+    expect(elapsedMs).toBeGreaterThanOrEqual(900);
+    expect(elapsedMs).toBeLessThan(3_000);
+
+    const order = await prisma.order.findFirstOrThrow({ where: { cartId: session.cartId } });
+    expect(order).toMatchObject({ status: 'PAYMENT_FAILED', paymentStatus: 'FAILED' });
+    expect(
+      await prisma.stockReservation.count({ where: { orderId: order.id, status: 'RESERVED' } }),
+    ).toBe(0);
+    expect((await variantRow(line.variantId)).reservedQty).toBe(before.reservedQty);
+  });
+
+  it("bounds the mock's unresponsive provider the same way (A-132)", async () => {
+    const { shopper, session } = await readySession('taal-bar-stool');
+
+    mock.setScenario('unresponsive');
+    mock.setBudgetMs(800);
+    try {
+      const started = Date.now();
+      const response = await place(shopper, session.id, 'RAZORPAY');
+
+      expect(response.status, JSON.stringify(response.body)).toBe(502);
+      expect(response.body.error).toMatchObject({
+        code: 'PAYMENT_PROVIDER_UNAVAILABLE',
+        details: { outcome: 'UNKNOWN' },
+      });
+      expect(Date.now() - started).toBeGreaterThanOrEqual(700);
+      expect(Date.now() - started).toBeLessThan(3_000);
+      expect(
+        (await prisma.order.findFirstOrThrow({ where: { cartId: session.cartId } })).status,
+      ).toBe('PAYMENT_FAILED');
+    } finally {
+      mock.setScenario('success');
+      mock.setBudgetMs(null);
+    }
   });
 
   it('refuses cash on delivery at a pincode that does not offer it', async () => {

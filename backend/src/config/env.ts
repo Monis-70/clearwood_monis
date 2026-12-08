@@ -319,6 +319,12 @@ const envSchema = z
     /** One Razorpay request's budget; a request is sent once (A-011). */
     PAYMENT_HTTP_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
     /**
+     * A-132: the most one payment-provider call may take, every attempt and back-off included;
+     * inside a request the request's deadline (REQUEST_DEADLINE_MS) may end it sooner. Below that
+     * deadline, so a request has time left to record what its provider call did.
+     */
+    PAYMENT_PROVIDER_BUDGET_MS: z.coerce.number().int().min(1_000).max(55_000).default(20_000),
+    /**
      * Retries of a Razorpay request whose connection was refused before it was sent - the only
      * failure that is safe to repeat. Anything else is settled by reading Razorpay back (A-011).
      */
@@ -474,6 +480,15 @@ const envSchema = z
 
     if (value.CACHE_DRIVER === 'redis') {
       requireKey('REDIS_URL', value.REDIS_URL, 'when CACHE_DRIVER=redis');
+    }
+
+    // A-132: a provider call inside a request must end before the request does.
+    if (value.PAYMENT_PROVIDER_BUDGET_MS >= value.REQUEST_DEADLINE_MS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['PAYMENT_PROVIDER_BUDGET_MS'],
+        message: `must be below REQUEST_DEADLINE_MS (${value.REQUEST_DEADLINE_MS}), so a request has time to record what its provider call did`,
+      });
     }
 
     if (value.STOREFRONT_REVALIDATE_URL) {

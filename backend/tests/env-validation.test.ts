@@ -149,4 +149,16 @@ describe('the environment check at boot', () => {
     expect(report).toContain('Invalid environment configuration:');
     expect(report).toContain('REQUEST_DEADLINE_MS: Number must be less than or equal to 55000');
   });
+
+  it('refuses a provider budget the request deadline cannot hold (A-132)', async () => {
+    const report = await refusal({
+      REQUEST_DEADLINE_MS: '20000',
+      PAYMENT_PROVIDER_BUDGET_MS: '20000',
+    });
+
+    expect(report).toContain('Invalid environment configuration:');
+    expect(report).toContain(
+      'PAYMENT_PROVIDER_BUDGET_MS: must be below REQUEST_DEADLINE_MS (20000)',
+    );
+  });
 });
