@@ -155,6 +155,19 @@ X-CSRF-Token: {{csrf}}
 POST {{api}}/admin/media/{{mediaId}}/reprocess
 X-CSRF-Token: {{csrf}}
 
+### 20a. Replace the file of an asset: the same id, so every page and product using it shows the
+### new file. 200 with the asset on its new file (new URLs); the errors are listed under 4.
+POST {{api}}/admin/media/{{mediaId}}/replace
+X-CSRF-Token: {{csrf}}
+Content-Type: multipart/form-data; boundary=ClearWoodBoundary
+
+--ClearWoodBoundary
+Content-Disposition: form-data; name="files"; filename="sample.png"
+Content-Type: image/png
+
+< ./sample.png
+--ClearWoodBoundary--
+
 ### 21. Bulk move to trash
 POST {{api}}/admin/media/bulk-delete
 Content-Type: application/json

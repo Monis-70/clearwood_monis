@@ -15,7 +15,7 @@ const app = createApp();
  * The exact debt count (A-155). Documenting a route lowers it in the same change; adding a route
  * to the debt is a review failure. Prompt 15/16 owns taking it to zero.
  */
-const DEBT_CEILING = 135;
+const DEBT_CEILING = 133;
 
 /** The only routes outside the admin API that may stay undocumented: neither is an API call. */
 const UNDOCUMENTED_INFRA_ROUTES = ['GET /media-signed/*', 'GET /openapi.json'];
@@ -181,6 +181,8 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/media/upload',
       '/api/v1/admin/media/{id}',
       '/api/v1/admin/media/{id}/permanent',
+      '/api/v1/admin/media/{id}/replace',
+      '/api/v1/admin/media/{id}/reprocess',
       '/api/v1/admin/navigation',
       '/api/v1/admin/navigation/items/{id}',
       '/api/v1/admin/navigation/{key}',

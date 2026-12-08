@@ -252,6 +252,80 @@ registry.registerPath({
   },
 });
 
+const storageUnavailable = {
+  503: jsonContent(errorBodySchema, 'STORAGE_UNAVAILABLE: file storage failed; see Retry-After'),
+};
+
+registry.registerPath({
+  method: 'post',
+  path: adminPath('/media/{id}/replace'),
+  tags: ['Media'],
+  summary: 'Swap the file of an asset, keeping its id and so every reference to it',
+  description:
+    'multipart/form-data, field `files` (the first file is used; checked like an upload). All or ' +
+    'nothing (A-055 class): every new file goes under a new key while the asset keeps serving its ' +
+    'old ones, one transaction switches the asset and its renditions, then the old files go. 409 ' +
+    'MEDIA_CHANGED (details `id`, `name`) when another write switched the asset first - reload ' +
+    'it and try again; 409 MEDIA_UPLOAD_IN_PROGRESS (details `id`, `name`) while an upload is ' +
+    'still processing it. 422 MEDIA_UNPROCESSABLE (details `field` "files", `fileName`) for an ' +
+    'image no decoder can read. 503 STORAGE_UNAVAILABLE, with Retry-After, when file storage ' +
+    'fails. Whatever fails, the asset is left exactly as it was. Requires `media.asset.update`.',
+  request: {
+    params: idParamSchema,
+    body: {
+      content: {
+        'multipart/form-data': {
+          schema: z.object({ files: z.string().openapi({ format: 'binary' }) }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(mediaAssetSchema), 'The asset, on its new file'),
+    409: jsonContent(errorBodySchema, 'MEDIA_CHANGED, or MEDIA_UPLOAD_IN_PROGRESS'),
+    413: jsonContent(errorBodySchema, 'File too large'),
+    415: jsonContent(errorBodySchema, 'Unsupported file type'),
+    ...notFound,
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+    422: jsonContent(
+      errorBodySchema,
+      'Validation failed (no file), or MEDIA_UNPROCESSABLE: an image no decoder can read',
+    ),
+    ...storageUnavailable,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: adminPath('/media/{id}/reprocess'),
+  tags: ['Media'],
+  summary: 'Build the renditions of an asset again from its stored file',
+  description:
+    'After a rendition preset change, or to mend an asset whose renditions failed. All or ' +
+    'nothing, like a replace. 409 MEDIA_NOT_STORED (details `id`, `name`) for an upload whose file ' +
+    'was never stored - upload the file again; 409 MEDIA_CHANGED or MEDIA_UPLOAD_IN_PROGRESS as ' +
+    'for a replace. 422 MEDIA_UNPROCESSABLE (details `id`, `fileName`) when the stored file can no ' +
+    'longer be read - replace the file. 503 STORAGE_UNAVAILABLE, with Retry-After, when file ' +
+    'storage fails. Whatever fails, the asset is left exactly as it was. Requires ' +
+    '`media.asset.update`.',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(mediaAssetSchema), 'The asset, with renditions built again'),
+    409: jsonContent(
+      errorBodySchema,
+      'MEDIA_NOT_STORED, MEDIA_CHANGED, or MEDIA_UPLOAD_IN_PROGRESS',
+    ),
+    ...notFound,
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'MEDIA_UNPROCESSABLE: the stored file cannot be read'),
+    ...storageUnavailable,
+  },
+});
+
 registry.registerPath({
   method: 'delete',
   path: adminPath('/media/{id}/permanent'),
