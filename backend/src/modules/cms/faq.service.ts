@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import MarkdownIt from 'markdown-it';
 
 import type {
@@ -17,7 +18,7 @@ import { utf8ByteLength } from '@shared/schemas/common';
 import { prisma } from '../../config/prisma';
 import { TEXT_MAX_BYTES } from '../../db/columnSizes';
 import { catalogOutbox } from '../../events/catalogOutbox';
-import { runInTransaction, type OutboxTx } from '../../events/outbox';
+import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '../../events/outbox';
 import { faqRepository, helpRepository } from '../../repositories/faq.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
@@ -43,13 +44,23 @@ const idList = jsonColumn<string[]>(undefined, 'FAQ/help targets');
 function writeHelp<T>(
   aggregate: { type: 'HelpCategory' | 'HelpArticle'; id: string },
   write: (tx: OutboxTx) => Promise<T>,
+  options?: RunInTransactionOptions,
 ): Promise<T> {
   return runInTransaction(async (tx) => {
     const result = await write(tx);
     await catalogOutbox.content(tx, aggregate, 'help-write');
     return result;
-  });
+  }, options);
 }
+
+/**
+ * S3 - a write that locks a help category's row runs READ COMMITTED (A-204): what it reads after
+ * the lock is what committed before it, and a lock on an id that is not there takes no gap lock
+ * that a create beside it could deadlock on.
+ */
+const LOCKING: RunInTransactionOptions = {
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+};
 
 const MAX_HELP_DEPTH = 2;
 
@@ -282,23 +293,31 @@ export const helpService = {
     return roots;
   },
 
+  /**
+   * The parent is share-locked to the commit (S3): a delete of it waits for this one and then
+   * finds the new sub-category in its way; a parent deleted first is refused here (404).
+   */
   async createCategory(input: HelpCategoryCreateInput) {
-    const parent = input.parentId ? await helpRepository.findCategory(input.parentId) : null;
-
-    if (input.parentId && !parent) {
-      throw AppError.notFound('Parent help category not found', { parentId: input.parentId });
-    }
-
-    const depth = depthFor(parent?.depth ?? null);
-    if (depth > MAX_HELP_DEPTH) {
-      throw AppError.validation(`Help categories may nest ${MAX_HELP_DEPTH + 1} levels deep`, {
-        depth,
-        max: MAX_HELP_DEPTH,
-        field: 'parentId',
-      });
-    }
-
     const row = await runInTransaction(async (tx) => {
+      const parent = input.parentId
+        ? (await helpRepository.lockCategory(input.parentId, 'share', tx))
+          ? await helpRepository.findCategory(input.parentId, tx)
+          : null
+        : null;
+
+      if (input.parentId && !parent) {
+        throw AppError.notFound('Parent help category not found', { parentId: input.parentId });
+      }
+
+      const depth = depthFor(parent?.depth ?? null);
+      if (depth > MAX_HELP_DEPTH) {
+        throw AppError.validation(`Help categories may nest ${MAX_HELP_DEPTH + 1} levels deep`, {
+          depth,
+          max: MAX_HELP_DEPTH,
+          field: 'parentId',
+        });
+      }
+
       const created = await helpRepository.createCategory(
         {
           ...input,
@@ -312,7 +331,7 @@ export const helpService = {
       );
       await catalogOutbox.content(tx, { type: 'HelpCategory', id: created.id }, 'help-write');
       return created;
-    });
+    }, LOCKING);
 
     await cmsCacheService.invalidateHelp();
     return row;
@@ -354,31 +373,49 @@ export const helpService = {
     return helpRepository.findCategory(id);
   },
 
+  /**
+   * S3 - the category's row is locked first, and only then are its sub-categories and articles
+   * counted, in the same transaction as the delete: a sub-category or article put in it meanwhile
+   * either landed first and is named in the 409, or waits for the delete and is refused (404). No
+   * write lands in a deleted category.
+   */
   async removeCategory(id: string): Promise<void> {
-    const existing = await helpRepository.findCategory(id);
-    if (!existing) throw AppError.notFound('Help category not found', { id });
+    await writeHelp(
+      { type: 'HelpCategory', id },
+      async (tx) => {
+        if (!(await helpRepository.lockCategory(id, 'update', tx))) {
+          throw AppError.notFound('Help category not found', { id });
+        }
 
-    const children = await helpRepository.categoryChildren(id);
-    if (children.length > 0) {
-      throw new AppError(
-        409,
-        'HELP_CATEGORY_HAS_CHILDREN',
-        'Move or delete the sub-categories first',
-        {
-          children: children.length,
-        },
-      );
-    }
+        const children = await helpRepository.categoryChildren(id, tx);
+        const child = children[0];
+        if (child) {
+          throw new AppError(
+            409,
+            'HELP_CATEGORY_HAS_CHILDREN',
+            children.length === 1
+              ? `Move or delete the sub-category “${child.name}” first`
+              : `Move or delete its ${children.length} sub-categories first, starting with “${child.name}”`,
+            { children: children.length, conflictsWith: { id: child.id, name: child.name } },
+          );
+        }
 
-    const articles = await helpRepository.listArticles({ categoryId: id, includeDrafts: true });
-    if (articles.length > 0) {
-      throw new AppError(409, 'HELP_CATEGORY_HAS_ARTICLES', 'Move or delete the articles first', {
-        articles: articles.length,
-      });
-    }
+        const articles = await helpRepository.articlesIn(id, tx);
+        if (articles.first) {
+          const { first } = articles;
+          throw new AppError(
+            409,
+            'HELP_CATEGORY_HAS_ARTICLES',
+            articles.count === 1
+              ? `Move or delete the article “${first.title}” first`
+              : `Move or delete its ${articles.count} articles first, starting with “${first.title}”`,
+            { articles: articles.count, conflictsWith: { id: first.id, name: first.title } },
+          );
+        }
 
-    await writeHelp({ type: 'HelpCategory', id }, (tx) =>
-      helpRepository.softDeleteCategory(id, tx),
+        await helpRepository.softDeleteCategory(id, tx);
+      },
+      LOCKING,
     );
     await cmsCacheService.invalidateHelp();
   },
@@ -435,6 +472,12 @@ export const helpService = {
     const bodyHtml = await this.renderBody(rest.bodyMarkdown);
 
     const article = await runInTransaction(async (tx) => {
+      // S3 - share-locked to the commit: a delete of the category waits for this article and then
+      // finds it in its way; a category deleted since the check above is refused here.
+      if (!(await helpRepository.lockCategory(input.helpCategoryId, 'share', tx))) {
+        throw AppError.notFound('Help category not found', { id: input.helpCategoryId });
+      }
+
       const created = await helpRepository.createArticle(
         {
           ...rest,
@@ -449,7 +492,7 @@ export const helpService = {
       );
       await catalogOutbox.content(tx, { type: 'HelpArticle', id: created.id }, 'help-write');
       return created;
-    });
+    }, LOCKING);
 
     await cmsCacheService.invalidateHelp();
     return article;

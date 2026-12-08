@@ -410,14 +410,34 @@ describe('help categories', () => {
     const tree = async () => treeIds(data(await admin.get('/cms/help/categories')) as TreeNode[]);
     expect(await tree()).toEqual(expect.arrayContaining([root.id, child.id]));
 
-    expect(
-      refused(
-        await admin.delete(`/cms/help/categories/${root.id}`),
-        409,
-        'HELP_CATEGORY_HAS_CHILDREN',
-      ),
-    ).toEqual({ children: 1 });
+    // Refused, naming the sub-category in the way (S5).
+    const blocked = await admin.delete(`/cms/help/categories/${root.id}`);
+    expect(refused(blocked, 409, 'HELP_CATEGORY_HAS_CHILDREN')).toEqual({
+      children: 1,
+      conflictsWith: { id: child.id, name: 'Weekends' },
+    });
+    expect(blocked.body.error.message).toBe('Move or delete the sub-category “Weekends” first');
     expect(await tree()).toContain(root.id);
+
+    // With more than one, the first as staff order them is named and the rest are counted.
+    const holidays = data(
+      await admin.post('/cms/help/categories', {
+        name: 'Holidays',
+        slug: `cov-holidays-${TAG}`,
+        parentId: root.id,
+        position: 5,
+      }),
+      201,
+    );
+    const both = await admin.delete(`/cms/help/categories/${root.id}`);
+    expect(refused(both, 409, 'HELP_CATEGORY_HAS_CHILDREN')).toEqual({
+      children: 2,
+      conflictsWith: { id: child.id, name: 'Weekends' },
+    });
+    expect(both.body.error.message).toBe(
+      'Move or delete its 2 sub-categories first, starting with “Weekends”',
+    );
+    expect(data(await admin.delete(`/cms/help/categories/${holidays.id}`))).toBeNull();
 
     expect(data(await admin.delete(`/cms/help/categories/${child.id}`))).toBeNull();
     expect(data(await admin.delete(`/cms/help/categories/${root.id}`))).toBeNull();

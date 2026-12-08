@@ -94,6 +94,25 @@ export const helpRepository = {
     return client.helpCategory.findFirst({ where: { id, deletedAt: null } });
   },
 
+  /**
+   * S3 - locks a live category's row to the end of `tx`: `update` to delete it, `share` to put a
+   * sub-category or an article in it. The two wait for each other, so nothing lands in a category
+   * that is being deleted, and a delete sees what landed before it. False: missing or deleted.
+   */
+  async lockCategory(
+    id: string,
+    mode: 'update' | 'share',
+    tx: Prisma.TransactionClient,
+  ): Promise<boolean> {
+    const rows =
+      mode === 'update'
+        ? await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM HelpCategory WHERE id = ${id} AND deletedAt IS NULL FOR UPDATE`
+        : await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM HelpCategory WHERE id = ${id} AND deletedAt IS NULL FOR SHARE`;
+    return rows.length > 0;
+  },
+
   findCategoryBySlug(slug: string) {
     return prisma.helpCategory.findFirst({ where: { slug, deletedAt: null } });
   },
@@ -122,6 +141,24 @@ export const helpRepository = {
       where: { parentId, deletedAt: null },
       orderBy: { position: 'asc' },
     });
+  },
+
+  /** How many live articles a category holds, and the first as staff list them (to name it). */
+  async articlesIn(
+    categoryId: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<{ count: number; first: { id: string; title: string } | null }> {
+    const where = { helpCategoryId: categoryId, deletedAt: null };
+    const count = await client.helpArticle.count({ where });
+    const first =
+      count > 0
+        ? await client.helpArticle.findFirst({
+            where,
+            orderBy: [{ position: 'asc' }, { title: 'asc' }],
+            select: { id: true, title: true },
+          })
+        : null;
+    return { count, first };
   },
 
   findArticle(id: string) {

@@ -424,6 +424,21 @@ describe('admin CMS access control', () => {
 
     expect(response.status).toBe(409);
     expect(response.body.error.code).toBe('HELP_CATEGORY_HAS_ARTICLES');
+
+    // S5: it names the article in the way - the first as staff list them - and counts the rest.
+    const articles = await prisma.helpArticle.findMany({
+      where: { helpCategoryId: category.id, deletedAt: null },
+      orderBy: [{ position: 'asc' }, { title: 'asc' }],
+      select: { id: true, title: true },
+    });
+    expect(articles.length).toBeGreaterThan(1);
+    expect(response.body.error.details).toEqual({
+      articles: articles.length,
+      conflictsWith: { id: articles[0]!.id, name: articles[0]!.title },
+    });
+    expect(response.body.error.message).toBe(
+      `Move or delete its ${articles.length} articles first, starting with “${articles[0]!.title}”`,
+    );
   });
 });
 

@@ -1,12 +1,14 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 import { helpService } from '../src/modules/cms/faq.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
+import { helpRepository } from '../src/repositories/faq.repository';
 import { updateVersioned } from '../src/repositories/versioned';
+import { AppError } from '../src/utils/AppError';
 
 /**
  * Prompt B1 Task 4 - the two loose ends left by 10A.
@@ -565,5 +567,247 @@ describe('help categories can be re-parented', () => {
     expect(middle.body.data.path).toBe('b1-renamed-root/b1-renamed-child');
     expect((await row(leaf.id)).path).toBe('b1-renamed-root/b1-renamed-child/b1-rename-leaf');
     expect((await row(late.id)).path).toBe('b1-renamed-root/b1-rename-late');
+  });
+});
+
+/* -------------------------------- a help category deleted while it is filled */
+
+/**
+ * S3 - deleting a help category and putting a sub-category or an article in it, at the same time,
+ * through the service (what the routes call). One side is held part-way (a spy on the write it is
+ * about to make) while the other runs; the held one is let go only once the other has ended, or
+ * MySQL shows it waiting for a row lock, so the race is decided by the code, never by a timer.
+ * Whichever lands first, nothing ends up in a deleted category.
+ */
+describe('a help category deleted while something is put in it (S3)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const category = (slug: string, parentId?: string) =>
+    helpService.createCategory({ name: slug, slug, parentId, position: 0, isActive: true });
+
+  interface Refusal {
+    status: number;
+    code: string;
+    message: string;
+    details: unknown;
+  }
+  type Settled<T> = { value: T } | { refused: Refusal };
+
+  /** What a service call ended with: its value, or its refusal as the API answers it. */
+  async function settled<T>(pending: Promise<T>): Promise<Settled<T>> {
+    try {
+      return { value: await pending };
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      const { statusCode: status, code, message, details } = error;
+      return { refused: { status, code, message, details } };
+    }
+  }
+
+  function valueOf<T>(result: Settled<T>): T {
+    if ('refused' in result) throw new Error(`refused: ${JSON.stringify(result.refused)}`);
+    return result.value;
+  }
+
+  /** A write held part-way: `reached` once it got there, and it waits until `release()`. */
+  function hold() {
+    let reach!: () => void;
+    const reached = new Promise<void>((resolve) => (reach = resolve));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    return { reach, reached, release, released };
+  }
+
+  /** Holds the delete of help category `id` after its checks, before it deletes it. */
+  function holdDeleteOf(id: string) {
+    const held = hold();
+    type SoftDelete = typeof helpRepository.softDeleteCategory;
+    const softDelete: SoftDelete = helpRepository.softDeleteCategory.bind(helpRepository);
+    // Typed by Prisma's client, so stood in for as idempotency.test.ts does.
+    vi.spyOn(helpRepository, 'softDeleteCategory').mockImplementation((async (
+      ...args: Parameters<SoftDelete>
+    ) => {
+      if (args[0] === id) {
+        held.reach();
+        await held.released;
+      }
+      return softDelete(...args);
+    }) as unknown as SoftDelete);
+    return held;
+  }
+
+  /**
+   * Row-lock waits on this file's database right now. Read live from performance_schema:
+   * information_schema.INNODB_TRX is a cache that refreshes only after 100 ms without a reader,
+   * so polling it reads the same stale rows for ever.
+   */
+  async function lockWaits(): Promise<number> {
+    const rows = await prisma.$queryRaw<{ n: bigint }[]>`
+      SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w
+      JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+      WHERE l.OBJECT_SCHEMA = DATABASE()`;
+    return Number(rows[0]?.n ?? 0);
+  }
+
+  /**
+   * Lets the held write go once every racing call has ended or waits for a lock it holds - and
+   * always, even when that is not seen in time, so a held transaction never outlives the test.
+   */
+  async function raceAgainst(held: { release(): void }, racing: Promise<unknown>[]) {
+    let ended = 0;
+    for (const pending of racing) {
+      void pending.then(
+        () => (ended += 1),
+        () => (ended += 1),
+      );
+    }
+    try {
+      for (const stop = Date.now() + 3_000; ended + (await lockWaits()) < racing.length;) {
+        if (Date.now() > stop)
+          throw new Error('the racing calls neither ended nor waited for a lock');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      held.release();
+    }
+  }
+
+  /** Live sub-categories and articles left under a category that is deleted. */
+  async function orphansUnder(id: string): Promise<number> {
+    const deleted = await prisma.helpCategory.count({ where: { id, deletedAt: { not: null } } });
+    if (deleted === 0) return 0;
+    const [categories, articles] = await Promise.all([
+      prisma.helpCategory.count({ where: { parentId: id, deletedAt: null } }),
+      prisma.helpArticle.count({ where: { helpCategoryId: id, deletedAt: null } }),
+    ]);
+    return categories + articles;
+  }
+
+  it('refuses a sub-category and an article put in a category being deleted, after it is gone', async () => {
+    const doomed = await category('b1-race-doomed');
+    const held = holdDeleteOf(doomed.id);
+
+    // The delete has found the category empty, and is held before it deletes it.
+    const deleting = settled(helpService.removeCategory(doomed.id));
+    await held.reached;
+    const subCategory = settled(category('b1-race-late-sub', doomed.id));
+    const article = settled(
+      helpService.createArticle({
+        helpCategoryId: doomed.id,
+        slug: 'b1-race-late-article',
+        title: 'Late article',
+        bodyMarkdown: 'Put in a category that was being deleted.',
+        status: 'DRAFT',
+        position: 0,
+      }),
+    );
+    await raceAgainst(held, [subCategory, article]);
+
+    expect(await deleting).toEqual({ value: undefined });
+    expect(await subCategory).toEqual({
+      refused: {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: 'Parent help category not found',
+        details: { parentId: doomed.id },
+      },
+    });
+    expect(await article).toEqual({
+      refused: {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: 'Help category not found',
+        details: { id: doomed.id },
+      },
+    });
+    expect(await orphansUnder(doomed.id)).toBe(0);
+  });
+
+  it('refuses to delete a category a sub-category is being put in, and names it', async () => {
+    const parent = await category('b1-race-parent');
+    const held = hold();
+    type Create = typeof helpRepository.createCategory;
+    const create: Create = helpRepository.createCategory.bind(helpRepository);
+    vi.spyOn(helpRepository, 'createCategory').mockImplementation((async (
+      ...args: Parameters<Create>
+    ) => {
+      if (args[0].parentId === parent.id) {
+        held.reach();
+        await held.released;
+      }
+      return create(...args);
+    }) as unknown as Create);
+
+    // The sub-category's parent was found, and its write is held.
+    const creating = settled(
+      helpService.createCategory({
+        name: 'Weekend deliveries',
+        slug: 'b1-race-weekends',
+        parentId: parent.id,
+        position: 0,
+        isActive: true,
+      }),
+    );
+    await held.reached;
+    const deleting = settled(helpService.removeCategory(parent.id));
+    await raceAgainst(held, [deleting]);
+
+    const created = valueOf(await creating);
+    expect(created.parentId).toBe(parent.id);
+    expect(await deleting).toEqual({
+      refused: {
+        status: 409,
+        code: 'HELP_CATEGORY_HAS_CHILDREN',
+        message: 'Move or delete the sub-category “Weekend deliveries” first',
+        details: { children: 1, conflictsWith: { id: created.id, name: 'Weekend deliveries' } },
+      },
+    });
+    expect(await prisma.helpCategory.count({ where: { id: parent.id, deletedAt: null } })).toBe(1);
+    expect(await orphansUnder(parent.id)).toBe(0);
+  });
+
+  it('refuses to delete a category an article is being put in, and names it', async () => {
+    const shelf = await category('b1-race-shelf');
+    const held = hold();
+    type Create = typeof helpRepository.createArticle;
+    const create: Create = helpRepository.createArticle.bind(helpRepository);
+    vi.spyOn(helpRepository, 'createArticle').mockImplementation((async (
+      ...args: Parameters<Create>
+    ) => {
+      if (args[0].helpCategoryId === shelf.id) {
+        held.reach();
+        await held.released;
+      }
+      return create(...args);
+    }) as unknown as Create);
+
+    const creating = settled(
+      helpService.createArticle({
+        helpCategoryId: shelf.id,
+        slug: 'b1-race-oiling',
+        title: 'Oiling, step by step',
+        bodyMarkdown: 'Twice a year, with teak oil.',
+        status: 'DRAFT',
+        position: 0,
+      }),
+    );
+    await held.reached;
+    const deleting = settled(helpService.removeCategory(shelf.id));
+    await raceAgainst(held, [deleting]);
+
+    const created = valueOf(await creating);
+    expect(created.helpCategoryId).toBe(shelf.id);
+    expect(await deleting).toEqual({
+      refused: {
+        status: 409,
+        code: 'HELP_CATEGORY_HAS_ARTICLES',
+        message: 'Move or delete the article “Oiling, step by step” first',
+        details: { articles: 1, conflictsWith: { id: created.id, name: 'Oiling, step by step' } },
+      },
+    });
+    expect(await prisma.helpCategory.count({ where: { id: shelf.id, deletedAt: null } })).toBe(1);
+    expect(await orphansUnder(shelf.id)).toBe(0);
   });
 });
