@@ -598,6 +598,25 @@ describe('public tracking by AWB (BC-47)', () => {
     }
   });
 
+  it('answers the newer of two parcels docketed with one tracking number, every time', async () => {
+    const awb = `TWIN-${tag()}`;
+    const older = await parcelAt(awb, ['PICKED_UP', 'IN_TRANSIT']);
+    const newer = await parcelAt(awb, []);
+
+    // G1: two parcels really share the number, and they can be told apart by their status.
+    const shared = await prisma.shipment.findMany({
+      where: { awbNumber: awb },
+      select: { shipmentNumber: true, status: true },
+    });
+    expect(shared.map((row) => row.shipmentNumber).sort()).toEqual(
+      [older.shipmentNumber, newer.shipmentNumber].sort(),
+    );
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      expect((await track(awb)).data.status, `lookup ${attempt}`).toBe('AWB_ASSIGNED');
+    }
+  });
+
   it('never shows what staff typed: a manual description or location, an NDR note, a cancel reason', async () => {
     const run = tag();
     const typed = {

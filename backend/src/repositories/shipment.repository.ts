@@ -28,8 +28,16 @@ export const shipmentRepository = {
     return prisma.shipment.findUnique({ where: { shipmentNumber }, include: withDetail });
   },
 
+  /**
+   * The parcel a tracking number names. Two parcels can carry one number (a docket typed twice,
+   * two couriers' numbering): the newest answers, the same one every time.
+   */
   findByAwb(awbNumber: string): Promise<ShipmentWithDetail | null> {
-    return prisma.shipment.findFirst({ where: { awbNumber }, include: withDetail });
+    return prisma.shipment.findFirst({
+      where: { awbNumber },
+      include: withDetail,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
   },
 
   /**
