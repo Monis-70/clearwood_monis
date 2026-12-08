@@ -68,6 +68,23 @@ describe('error envelope (R3 / R4)', () => {
     expect(response.body.error.code).toBe('INVALID_JSON');
   });
 
+  /** BC-47 sibling: a malformed `%` escape in a path is the caller's input, as R2 says: 422. */
+  it('answers a path segment that is not valid percent-encoding with 422, never a 500', async () => {
+    for (const path of [
+      '/api/v1/track/shipments/%E0%A4%A',
+      '/api/v1/catalog/products/%E0%A4%A/price',
+      '/api/v1/shipping/serviceability/%ZZ',
+    ]) {
+      const response = await request(app).get(path);
+
+      expect(response.status, path).toBe(422);
+      expect(response.body.error, path).toMatchObject({
+        code: 'VALIDATION_ERROR',
+        details: [expect.objectContaining({ location: 'params', code: 'invalid_encoding' })],
+      });
+    }
+  });
+
   /**
    * A-024 — every other way body-parser refuses a body is the client's doing too, yet each one
    * used to fall through to 500 INTERNAL_SERVER_ERROR, logged as a server fault.

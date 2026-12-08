@@ -259,6 +259,25 @@ function normalise(raw: unknown): NormalisedError {
     if (refused) return refused;
   }
 
+  // Express could not decode a `%` escape in a path parameter and marked it 400: the caller's
+  // input, so 422 like any other invalid parameter (R2), never the 500 it fell through to.
+  if (error instanceof URIError && (error as { status?: unknown }).status === 400) {
+    return {
+      statusCode: 422,
+      code: 'VALIDATION_ERROR',
+      message: 'Request validation failed',
+      details: [
+        {
+          location: 'params',
+          path: '',
+          code: 'invalid_encoding',
+          message: 'A path segment is not valid percent-encoding',
+        },
+      ],
+      isOperational: true,
+    };
+  }
+
   return {
     statusCode: 500,
     code: 'INTERNAL_SERVER_ERROR',
