@@ -219,7 +219,13 @@ describe('every date a request schema accepts (S4, A-082 class)', () => {
     expect(read('2027-04-01T10:00:00+05:30')).toBe('2027-04-01T04:30:00.000Z');
     expect(read('2027-04-01'), `a day, as a ${edge}`).toBe(DAY[edge]);
 
-    for (const missing of ['2027-02-30', '2027-02-30T10:00', '2027-04-01T24:00']) {
+    for (const missing of [
+      '2027-02-30',
+      '2027-02-30T10:00',
+      '2027-04-01T24:00',
+      '2027-02-30T10:00:00Z',
+      '04/01/2027 10:00',
+    ]) {
       expect(leaf.schema.safeParse(missing).success, `${missing} is refused`).toBe(false);
     }
   });

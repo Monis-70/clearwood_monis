@@ -10,7 +10,9 @@ import { z } from 'zod';
  * zone. A UTC server, an IST laptop and a browser anywhere get the same answer.
  *
  * A date-only input (`YYYY-MM-DD`) means that IST calendar day, and a range is half-open: it
- * starts at 00:00 IST on `from` and ends just before 00:00 IST on the day after `to`.
+ * starts at 00:00 IST on `from` and ends just before 00:00 IST on the day after `to`. A date-time
+ * without a zone is IST wall-clock time. Only ISO 8601 is read, never a form the host's `Date`
+ * would read in its own zone, and a day or a time that does not exist is refused.
  */
 
 export const IST_OFFSET_MINUTES = 330;
@@ -19,7 +21,10 @@ const OFFSET_MS = IST_OFFSET_MINUTES * 60_000;
 const DAY_MS = 86_400_000;
 
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
-const LOCAL_DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
+const LOCAL_DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/;
+/** An ISO 8601 date-time that carries its own zone: `Z`, `+05:30` or `+0530`. */
+const ZONED_DATE_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))$/;
 
 /** 00:00 UTC on a calendar date, or NaN when the date does not exist (`2027-02-30`). */
 function utcMidnight(year: number, month: number, day: number): number {
@@ -30,6 +35,21 @@ function utcMidnight(year: number, month: number, day: number): number {
     date.getUTCDate() === day
     ? date.getTime()
     : Number.NaN;
+}
+
+/**
+ * The date and the wall-clock time a date-time pattern matched, as milliseconds read as if in UTC,
+ * or NaN when the day or the time does not exist (`2027-02-30`, `24:00`). A fraction finer than a
+ * millisecond is cut to the millisecond.
+ */
+function wallClockMs(match: RegExpExecArray): number {
+  const midnight = utcMidnight(Number(match[1]), Number(match[2]), Number(match[3]));
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6] ?? '0');
+  const millisecond = Number((match[7] ?? '0').slice(0, 3).padEnd(3, '0'));
+  if (Number.isNaN(midnight) || hour > 23 || minute > 59 || second > 59) return Number.NaN;
+  return midnight + ((hour * 60 + minute) * 60 + second) * 1_000 + millisecond;
 }
 
 function dateOnlyMidnight(value: unknown): number {
@@ -119,16 +139,28 @@ export function istLocalToInstant(value: string): Date | null {
   const match = LOCAL_DATE_TIME.exec(value);
   if (!match) return null;
 
-  const midnight = utcMidnight(Number(match[1]), Number(match[2]), Number(match[3]));
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6] ?? '0');
-  const millisecond = Number((match[7] ?? '0').padEnd(3, '0'));
-  if (Number.isNaN(midnight) || hour > 23 || minute > 59 || second > 59) return null;
+  const wall = wallClockMs(match);
+  return Number.isNaN(wall) ? null : new Date(wall - OFFSET_MS);
+}
 
-  return new Date(
-    midnight + ((hour * 60 + minute) * 60 + second) * 1_000 + millisecond - OFFSET_MS,
-  );
+/**
+ * An ISO 8601 date-time with its own zone (`2027-04-01T10:00:00Z`, `…+05:30`) as the instant it
+ * names, or null for anything else and for a day or a time that does not exist. Read here rather
+ * than by `Date`, which rolls `2027-02-30` into March and reads other forms in the host's zone.
+ */
+function zonedToInstant(value: string): Date | null {
+  const match = ZONED_DATE_TIME.exec(value);
+  if (!match) return null;
+
+  const wall = wallClockMs(match);
+  if (Number.isNaN(wall)) return null;
+  if (match[8]) return new Date(wall);
+
+  const hours = Number(match[10]);
+  const minutes = Number(match[11]);
+  if (hours > 23 || minutes > 59) return null;
+  const offset = (hours * 60 + minutes) * 60_000;
+  return new Date(match[9] === '-' ? wall + offset : wall - offset);
 }
 
 /* ---------------------------------------------------- range bounds and instants */
@@ -136,11 +168,12 @@ export function istLocalToInstant(value: string): Date | null {
 type Edge = 'start' | 'end' | 'endInclusive';
 
 /**
- * What a date or a time typed into a request means. A day or a time that does not exist is
- * refused, never rolled into the next one; a date-time without a zone is IST wall-clock time; a
- * value with its own zone, or a `Date`, is already an instant and passes unchanged. A date-only
- * day is its first moment for a `start`; for an end it keeps the whole IST day: the next day's
- * first moment for an exclusive `end`, its own last millisecond for an `endInclusive`.
+ * What a date or a time typed into a request means. Only ISO 8601 is read: a date-time without a
+ * zone is IST wall-clock time; a date-time with its own zone, or a `Date`, is already an instant;
+ * a day or a time that does not exist, and any other form (which `Date` would read in the server's
+ * zone), is refused. A date-only day is its first moment for a `start`; for an end it keeps the
+ * whole IST day: the next day's first moment for an exclusive `end`, its own last millisecond for
+ * an `endInclusive`.
  */
 function istReading(edge: Edge) {
   return (value: unknown): unknown => {
@@ -155,7 +188,7 @@ function istReading(edge: Edge) {
     }
     if (LOCAL_DATE_TIME.test(text)) return istLocalToInstant(text) ?? new Date(Number.NaN);
 
-    return text;
+    return zonedToInstant(text) ?? new Date(Number.NaN);
   };
 }
 

@@ -267,3 +267,59 @@ describe('instants and windows an admin enters (A-082 class)', () => {
     }
   });
 });
+
+describe('a date or a time is read only in ISO 8601 (A-082 class)', () => {
+  const schemas = {
+    istRangeStartSchema,
+    istRangeEndSchema,
+    istInstantSchema,
+    istWindowEndSchema,
+    istWindowEndInclusiveSchema,
+  };
+
+  it('reads a zone-less time with a fraction finer than milliseconds as IST', () => {
+    useZone('UTC');
+    for (const [name, schema] of Object.entries(schemas)) {
+      expect(schema.parse('2027-04-01T10:00:00.123456').toISOString(), name).toBe(
+        '2027-04-01T04:30:00.123Z',
+      );
+      expect(schema.parse('2027-04-01 10:00:00.000000').toISOString(), name).toBe(
+        '2027-04-01T04:30:00.000Z',
+      );
+    }
+  });
+
+  it('refuses a form the server would read in its own zone, and a zoned day that does not exist', () => {
+    useZone('UTC');
+    // G1: the host really reads these, so refusing them is this module's doing.
+    expect(new Date('04/01/2027 10:00').toISOString()).toBe('2027-04-01T10:00:00.000Z');
+    expect(new Date('2027-02-30T10:00:00Z').toISOString()).toBe('2027-03-02T10:00:00.000Z');
+
+    for (const [name, schema] of Object.entries(schemas)) {
+      for (const value of [
+        '04/01/2027 10:00',
+        'April 1, 2027 10:00',
+        '2027/04/01',
+        'Thu Apr 01 2027 10:00:00 GMT+0530',
+        '2027-02-30T10:00:00Z',
+        '2027-04-31T10:00:00+05:30',
+        '2027-04-01T24:00:00Z',
+        '2027-04-01T10:00:00+24:00',
+      ]) {
+        expect(schema.safeParse(value).success, `${name}: ${value}`).toBe(false);
+      }
+    }
+  });
+
+  it('reads every ISO 8601 instant by its own zone', () => {
+    for (const [name, schema] of Object.entries(schemas)) {
+      const read = (value: string) => schema.parse(value).toISOString();
+      expect(read('2027-04-01T10:00:00Z'), name).toBe('2027-04-01T10:00:00.000Z');
+      expect(read('2027-04-01t10:00:00z'), name).toBe('2027-04-01T10:00:00.000Z');
+      expect(read('2027-04-01T10:00:00.5+05:30'), name).toBe('2027-04-01T04:30:00.500Z');
+      expect(read('2027-04-01 10:00+0530'), name).toBe('2027-04-01T04:30:00.000Z');
+      expect(read('2027-03-31T23:00:00-02:00'), name).toBe('2027-04-01T01:00:00.000Z');
+      expect(read('2027-04-01T10:00:00.123456789Z'), name).toBe('2027-04-01T10:00:00.123Z');
+    }
+  });
+});
