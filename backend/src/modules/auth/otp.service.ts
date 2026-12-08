@@ -115,31 +115,33 @@ export const otpService = {
     const destination = input.destination.trim().toLowerCase();
     const channel = input.channel ?? this.channelFor(destination);
 
-    const latest = await otpChallengeRepository.findLatest(destination, input.purpose);
-    if (latest) {
-      const elapsed = (Date.now() - latest.lastSentAt.getTime()) / 1000;
-      if (elapsed < env.OTP_RESEND_COOLDOWN_SECONDS) {
-        throw new AppError(
-          429,
-          'OTP_RESEND_TOO_SOON',
-          `Please wait ${Math.ceil(env.OTP_RESEND_COOLDOWN_SECONDS - elapsed)}s before asking for another code`,
-          { resendAfterSeconds: Math.ceil(env.OTP_RESEND_COOLDOWN_SECONDS - elapsed) },
-        );
-      }
-    }
-
     const client = throttleClient(input.ip ?? undefined);
     const keys = guardKeys(destination, client.hash);
     await otpSendGuardRepository.ensure(keys, new Date());
 
     // A-020 (S3) - the budgets are claimed, not counted: the destination's and the client's guard
     // rows are locked first, so every other send for this number or address, or from this client,
-    // waits until this one has counted and written its code. READ COMMITTED lets the counts see the
-    // code a previous lock holder committed, and takes no gap locks: under REPEATABLE READ, sends
-    // for other numbers deadlocked on the gaps of the codes' indexes.
+    // waits until this one has decided and written its code - the resend cooldown included, so a
+    // number gets one code per purpose and cooldown however many ask at once. READ COMMITTED lets
+    // the reads see the code a previous lock holder committed, and takes no gap locks: under
+    // REPEATABLE READ, sends for other numbers deadlocked on the gaps of the codes' indexes.
     const code = await prisma.$transaction(
       async (tx) => {
         await otpSendGuardRepository.lockIn(tx, keys);
+
+        const latest = await otpChallengeRepository.findLatest(destination, input.purpose, tx);
+        if (latest) {
+          const elapsed = (Date.now() - latest.lastSentAt.getTime()) / 1000;
+          if (elapsed < env.OTP_RESEND_COOLDOWN_SECONDS) {
+            throw new AppError(
+              429,
+              'OTP_RESEND_TOO_SOON',
+              `Please wait ${Math.ceil(env.OTP_RESEND_COOLDOWN_SECONDS - elapsed)}s before asking for another code`,
+              { resendAfterSeconds: Math.ceil(env.OTP_RESEND_COOLDOWN_SECONDS - elapsed) },
+            );
+          }
+        }
+
         const hourAgo = new Date(Date.now() - HOUR_MS);
         const sent = await otpChallengeRepository.budgetCounts(
           destination,

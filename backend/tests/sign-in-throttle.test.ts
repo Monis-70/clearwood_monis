@@ -658,9 +658,9 @@ describe('one-time codes are budgeted per requester, with a high destination cei
   }, 60_000);
 
   /*
-   * S3 - a budget is decided under the lock of what it counts, so requests sent at once are
-   * counted one after another. They ask for different purposes, so the resend cooldown (one code
-   * per number and purpose) is never what stops them: only the budgets are measured.
+   * S3 - whether a code is sent is decided under the lock of what it counts, so requests sent at
+   * once are decided one after another. The budget tests ask for different purposes, so the
+   * resend cooldown (one code per number and purpose) is never what stops them.
    */
   describe('the budgets are claimed, not counted (A-020, S3)', () => {
     let nextAddress = 0;
@@ -740,6 +740,19 @@ describe('one-time codes are budgeted per requester, with a high destination cei
 
       expectNoInfrastructureFailures(result);
       expect([result.ok, result.refused, result.contended]).toEqual([20, 0, 0]);
+    }, 60_000);
+
+    it('holds the resend cooldown too: one code per number and purpose, however many clients ask at once', async () => {
+      const phone = freshPhone();
+      const send = vi.spyOn(otpSender, 'send');
+
+      const result = await runConcurrently(10, () => issue(phone, address()));
+
+      expectNoInfrastructureFailures(result);
+      expect([result.ok, result.refused, result.contended]).toEqual([1, 9, 0]);
+      expect(result.reasons).toEqual(['AppError OTP_RESEND_TOO_SOON']);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(await prisma.otpChallenge.count({ where: { destination: phone } })).toBe(1);
     }, 60_000);
   });
 });

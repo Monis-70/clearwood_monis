@@ -24,8 +24,12 @@ export const otpChallengeRepository = {
     });
   },
 
-  findLatest(destination: string, purpose: OtpPurpose): Promise<OtpChallenge | null> {
-    return prisma.otpChallenge.findFirst({
+  findLatest(
+    destination: string,
+    purpose: OtpPurpose,
+    db: Db = prisma,
+  ): Promise<OtpChallenge | null> {
+    return db.otpChallenge.findFirst({
       where: { destination, purpose },
       orderBy: [{ createdAt: 'desc' }],
     });
