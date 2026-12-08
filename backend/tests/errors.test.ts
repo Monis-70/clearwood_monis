@@ -35,6 +35,29 @@ describe('error envelope (R3 / R4)', () => {
     expect(response.body.error.details[0]).toMatchObject({ location: 'query', path: 'group' });
   });
 
+  it('says the limit a too-long or too-short value broke, so a client never hard-codes it (S5)', async () => {
+    const long = await request(app).get(`/api/v1/track/shipments/${'A'.repeat(61)}`);
+    expect(long.status).toBe(422);
+    expect(long.body.error.details[0]).toMatchObject({
+      location: 'params',
+      path: 'awb',
+      code: 'too_big',
+      type: 'string',
+      maximum: 60,
+      inclusive: true,
+    });
+
+    const short = await request(app).get('/api/v1/track/shipments/AB');
+    expect(short.status).toBe(422);
+    expect(short.body.error.details[0]).toMatchObject({
+      path: 'awb',
+      code: 'too_small',
+      type: 'string',
+      minimum: 3,
+      inclusive: true,
+    });
+  });
+
   it('returns 400 for a malformed JSON body', async () => {
     const response = await request(app)
       .post('/api/v1/settings/public')

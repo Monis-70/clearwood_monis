@@ -2,6 +2,7 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { ZodIssue, ZodTypeAny } from 'zod';
 
 import { AppError } from '../utils/AppError';
+import { validationIssue } from '../utils/validationIssue';
 
 export interface ValidationSchemas {
   body?: ZodTypeAny;
@@ -45,12 +46,7 @@ export function validate(schemas: ValidationSchemas): RequestHandler {
       next(
         AppError.validation(
           'Request validation failed',
-          issues.map((issue) => ({
-            location: issue.location,
-            path: issue.path.join('.'),
-            code: issue.code,
-            message: issue.message,
-          })),
+          issues.map((issue) => validationIssue(issue, issue.location)),
         ),
       );
       return;

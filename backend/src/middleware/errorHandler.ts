@@ -7,6 +7,7 @@ import type { ApiErrorBody } from '@shared/types/api';
 import { isProduction } from '../config/env';
 import { logger } from '../config/logger';
 import { AppError, isAppError } from '../utils/AppError';
+import { validationIssue } from '../utils/validationIssue';
 
 import { getRequestId } from './requestId';
 import { toUploadError } from './upload';
@@ -70,11 +71,7 @@ function fromZodError(error: ZodError): NormalisedError {
     statusCode: 422,
     code: 'VALIDATION_ERROR',
     message: 'Request validation failed',
-    details: error.issues.map((issue) => ({
-      path: issue.path.join('.'),
-      code: issue.code,
-      message: issue.message,
-    })),
+    details: error.issues.map((issue) => validationIssue(issue)),
     isOperational: true,
   };
 }

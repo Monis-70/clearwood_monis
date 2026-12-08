@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 
 import { logger } from '../src/config/logger';
 import { errorHandler } from '../src/middleware/errorHandler';
@@ -134,5 +135,25 @@ describe('the rest of the database errors say whose fault they are (A-053)', () 
     ).get('/boom');
 
     expect(response.body.error.details).toMatchObject({ field: 'code' });
+  });
+});
+
+describe('a ZodError a service throws says the limit it broke (S5)', () => {
+  it('answers 422 with the bound beside the path, like the validate middleware', async () => {
+    const parsed = z
+      .object({ items: z.array(z.string().max(5)).min(2) })
+      .safeParse({ items: ['toolongvalue'] });
+    expect(parsed.success).toBe(false);
+
+    const response = await request(appThrowing(parsed.error)).get('/boom');
+
+    expect(response.status).toBe(422);
+    expect(response.body.error.code).toBe('VALIDATION_ERROR');
+    expect(response.body.error.details).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'items.0', code: 'too_big', type: 'string', maximum: 5 }),
+        expect.objectContaining({ path: 'items', code: 'too_small', type: 'array', minimum: 2 }),
+      ]),
+    );
   });
 });
