@@ -1,12 +1,8 @@
 import type { CatalogSettingsUpdateInput } from '@shared/schemas/catalogAdmin';
 import type { AdminCatalogSettingsDto } from '@shared/types/catalogAdmin';
 
-import { logger } from '../../config/logger';
-import { storefrontRepository } from '../../repositories/storefront.repository';
-import { categoryCountsService } from '../../services/categoryCounts.service';
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
-import { collectionRulesService } from '../storefront/collectionRules.service';
 import { settingsService } from '../storefront/storefrontSettings.service';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -79,32 +75,32 @@ export const catalogSettingsService = {
     }
 
     // A-146: together, with the outbox row that drops the public settings and tells the storefront.
+    // F5: a moved new-arrival window changes what "new" means for every product, so rule
+    // categories' counts and automatic collections follow - committed here as outbox work and
+    // done after the answer (the counts at once, the collections by the evaluate-all job).
+    const arrivalsMoved =
+      input.newArrivalDays !== undefined && input.newArrivalDays !== before.newArrivalDays;
     await settingService.write(
       'catalog',
       writes.map(([field, value]) => {
         const { key, valueType, isPublic } = KEYS[field];
         return { key, value, valueType, group: 'catalog', isPublic };
       }),
+      [],
+      arrivalsMoved
+        ? [
+            {
+              topic: 'catalog.new-arrivals.changed',
+              aggregateType: 'AppSetting',
+              aggregateId: 'catalog',
+              payload: { newArrivalDays: input.newArrivalDays! },
+            },
+          ]
+        : [],
     );
     await catalogCacheService.invalidateStorefrontSettings();
     // Badges and the new-arrival window are judged on every card, CMS blocks included.
     await catalogCacheService.invalidateCategoryMerchandising();
-
-    if (input.newArrivalDays !== undefined && input.newArrivalDays !== before.newArrivalDays) {
-      // What "new" means moved: rule categories' counts and automatic collections follow now.
-      await categoryCountsService.recount();
-      for (const collection of await storefrontRepository.findAutomaticCollectionIds()) {
-        await collectionRulesService
-          .evaluate(collection.id, { quiet: true })
-          .catch((error: unknown) =>
-            logger.warn(
-              { err: error, collectionId: collection.id },
-              'collection re-evaluation failed',
-            ),
-          );
-      }
-      await catalogCacheService.invalidateSchedule();
-    }
 
     return current();
   },

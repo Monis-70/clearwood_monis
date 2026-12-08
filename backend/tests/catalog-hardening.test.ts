@@ -905,6 +905,8 @@ describe('the catalog clock', () => {
   it('ages a product out of the new-arrival window on time, counts included', async () => {
     const set = await api().put('/admin/catalog/settings').send({ newArrivalDays: 1 });
     expect(set.status, JSON.stringify(set.body)).toBe(200);
+    // F5: the window's recount follows the answer, as outbox work.
+    await settle();
     try {
       const root = await category('age-root');
       const shelf = await category('age-shelf', root);
@@ -937,6 +939,7 @@ describe('the catalog clock', () => {
     } finally {
       const reset = await api().put('/admin/catalog/settings').send({ newArrivalDays: 30 });
       expect(reset.status).toBe(200);
+      await settle();
     }
   }, 60_000);
 

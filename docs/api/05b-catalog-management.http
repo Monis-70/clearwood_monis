@@ -23,7 +23,12 @@ Content-Type: application/json
 ### 2. Catalog settings: page sizes, out-of-stock policy, new-arrival window, badge words
 GET {{api}}/admin/catalog/settings
 
-### 3. Shorten the new-arrival window and reword one badge (badges merge per code; null = off)
+### 3. Shorten the new-arrival window and reword one badge (badges merge per code; null = off).
+### F5: the answer comes at once. A window that moved changes what "new" means for every product,
+### so the work it calls for is committed with the setting as outbox work and done after the
+### answer: rule categories' counts at once, then every automatic collection evaluated again by a
+### `collections.evaluate-all` job the system queues (GET {{api}}/admin/jobs?kind=collections.evaluate-all
+### shows it; one job however many changes queue it while it waits or runs).
 PUT {{api}}/admin/catalog/settings
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}

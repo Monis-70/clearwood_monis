@@ -106,6 +106,12 @@ export interface OutboxPayloads {
    * The settings caches drop, then the storefront is told to read its settings again.
    */
   'settings.changed': { keys: string[] };
+  /**
+   * F5 - the new-arrival window (`catalog.new_arrival_days`) moved: what "new" means changed for
+   * every product without writing one. Rule categories' counts follow, and every automatic
+   * collection is evaluated again by the `collections.evaluate-all` job - never in the request.
+   */
+  'catalog.new-arrivals.changed': { newArrivalDays: number };
 }
 
 /**
@@ -410,6 +416,26 @@ export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPa
         await catalogCacheService.invalidatePricing();
       }
       storefrontRevalidator.request(['settings']);
+    },
+  },
+
+  /*
+   * A recount recomputes from the links and the job form answers the same work already queued or
+   * running with that job, so a repeated delivery queues nothing twice. The job module is loaded
+   * when needed: it reaches the job runner, which loads this file.
+   */
+  'catalog.new-arrivals.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle() {
+      await categoryCountsService.recount();
+      await catalogCacheService.invalidateSchedule();
+      const { adminJobService } = await import('../modules/jobs/adminJob.service');
+      await adminJobService.enqueue({
+        kind: 'collections.evaluate-all',
+        options: {},
+        requestedById: null,
+      });
     },
   },
 };

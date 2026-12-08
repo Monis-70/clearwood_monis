@@ -3,7 +3,7 @@ import type { AppSetting } from '@prisma/client';
 import type { JsonValue } from '@shared/types/api';
 
 import { cache } from '../container';
-import { outbox, runInTransaction } from '../events/outbox';
+import { outbox, runInTransaction, type OutboxEventInput } from '../events/outbox';
 import { settingRepository, type SettingRow } from '../repositories/setting.repository';
 import { jsonColumn } from '../utils/jsonColumn';
 
@@ -119,11 +119,13 @@ export const settingService = {
    *
    * `aggregate` names the settings screen that wrote them ('pricing', 'payment', ...), as staff
    * are shown it if the delivery dies. `remove`: optional settings cleared (their rows deleted).
+   * `follow`: further work the change calls for (F5), committed with it as outbox rows too.
    */
   async write(
     aggregate: string,
     rows: readonly SettingRow[],
     remove: readonly string[] = [],
+    follow: readonly OutboxEventInput[] = [],
   ): Promise<void> {
     if (rows.length === 0 && remove.length === 0) return;
     const keys = [...new Set([...rows.map((row) => row.key), ...remove])];
@@ -131,12 +133,16 @@ export const settingService = {
     await runInTransaction(async (tx) => {
       await settingRepository.upsertMany(rows, tx);
       await settingRepository.removeMany(remove, tx);
-      await outbox.enqueue(tx, {
-        topic: 'settings.changed',
-        aggregateType: 'AppSetting',
-        aggregateId: aggregate,
-        payload: { keys },
-      });
+      await outbox.enqueue(
+        tx,
+        {
+          topic: 'settings.changed',
+          aggregateType: 'AppSetting',
+          aggregateId: aggregate,
+          payload: { keys },
+        },
+        ...follow,
+      );
     });
 
     await this.invalidate();

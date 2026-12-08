@@ -2,16 +2,21 @@ import { randomUUID } from 'node:crypto';
 
 import type { Prisma } from '@prisma/client';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { outbox } from '../src/events/outbox';
+import { deliver, startOutboxDelivery } from '../src/events/outboxDelivery';
+import { adminJobRunner } from '../src/jobs/adminJobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
+import { collectionRulesService } from '../src/modules/storefront/collectionRules.service';
 import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
+import { categoryCountsService } from '../src/services/categoryCounts.service';
 import { mark } from '../src/utils/uniqueMark';
 
 import { uploadGalleryImages } from './helpers/galleryImages';
@@ -509,6 +514,8 @@ describe('rule categories and dynamic new arrivals', () => {
     const off = await as(catalogManager).put('/admin/catalog/settings').send({ newArrivalDays: 0 });
     expect(off.status, JSON.stringify(off.body)).toBe(200);
     expect(off.body.data.newArrivalDays).toBe(0);
+    // F5: the recount follows the answer, as outbox work.
+    await outbox.settled();
 
     try {
       // Only the admin's override is left; nobody flushed a cache by hand.
@@ -520,6 +527,7 @@ describe('rule categories and dynamic new arrivals', () => {
         .put('/admin/catalog/settings')
         .send({ newArrivalDays: 30 });
       expect(on.status).toBe(200);
+      await outbox.settled();
     }
 
     expect(slugsOf(await listing({ categorySlug: arrivals.slug }))).toEqual(
@@ -602,6 +610,62 @@ describe('catalog settings', () => {
       .put('/admin/catalog/settings')
       .send({ badges: { SHOUTING: { label: 'Hey', color: null } } });
     expect(unknownBadge.status).toBe(422);
+  });
+
+  it('answers a new-arrival window change at once; the outbox recounts and a job evaluates the automatic collections (F5)', async () => {
+    const recount = vi.spyOn(categoryCountsService, 'recount');
+    const evaluate = vi.spyOn(collectionRulesService, 'evaluate');
+    const evaluateAll = vi.spyOn(collectionRulesService, 'evaluateAll');
+
+    // As a process that answers and then stops: nothing is delivered after the commit.
+    outbox.setDeliverer(null);
+    try {
+      const changed = await as(catalogManager)
+        .put('/admin/catalog/settings')
+        .send({ newArrivalDays: 7 });
+      expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+      expect(changed.body.data.newArrivalDays).toBe(7);
+
+      // The request counted nothing and evaluated nothing...
+      expect(recount).not.toHaveBeenCalled();
+      expect(evaluate).not.toHaveBeenCalled();
+      expect(evaluateAll).not.toHaveBeenCalled();
+
+      // ...it committed that work with the setting.
+      const event = await prisma.outboxEvent.findFirstOrThrow({
+        where: { topic: 'catalog.new-arrivals.changed', status: 'PENDING' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(JSON.parse(event.payloadJson)).toEqual({ newArrivalDays: 7 });
+
+      // The drain recounts and queues the collections' evaluation as one job.
+      const run = await deliver({ owner: 'worker', ids: [event.id], includeWorkerOnly: true });
+      expect(run.delivered).toBe(1);
+      expect(recount).toHaveBeenCalled();
+      expect(evaluateAll).not.toHaveBeenCalled();
+      const job = await prisma.adminJob.findFirstOrThrow({
+        where: { kind: 'collections.evaluate-all', status: 'QUEUED', requestedById: null },
+        orderBy: { queuedAt: 'desc' },
+      });
+
+      // The job runner evaluates them.
+      for (let tick = 0; tick < 10; tick += 1) {
+        const { ran } = await adminJobRunner.tick(`f5-${tag}-${tick}`);
+        if (!ran || ran.id === job.id) break;
+      }
+      expect(await prisma.adminJob.findUniqueOrThrow({ where: { id: job.id } })).toMatchObject({
+        status: 'SUCCEEDED',
+      });
+      expect(evaluateAll).toHaveBeenCalled();
+    } finally {
+      startOutboxDelivery();
+      vi.restoreAllMocks();
+      const reset = await as(catalogManager)
+        .put('/admin/catalog/settings')
+        .send({ newArrivalDays: 30 });
+      expect(reset.status).toBe(200);
+      await outbox.settled();
+    }
   });
 });
 
