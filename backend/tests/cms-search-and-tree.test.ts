@@ -6,6 +6,7 @@ import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 import { helpService } from '../src/modules/cms/faq.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
+import { updateVersioned } from '../src/repositories/versioned';
 
 /**
  * Prompt B1 Task 4 - the two loose ends left by 10A.
@@ -495,6 +496,7 @@ describe('help categories can be re-parented', () => {
     expect(response.status, JSON.stringify(response.body)).toBe(409);
     expect(response.body.error).toMatchObject({
       code: 'STALE_RESOURCE',
+      message: 'This help category was changed by someone else — reload and try again',
       details: {
         entity: 'HelpCategory',
         id: child.id,
@@ -508,6 +510,20 @@ describe('help categories can be re-parented', () => {
       parentId: from.id,
       path: 'b1-stale-from/b1-stale-child',
       depth: 1,
+    });
+  });
+
+  // Reached when the record goes between the service's read and its versioned write.
+  it('names a help category in words when the record it would update is gone', async () => {
+    const id = 'cnosuchhelpcategory000000';
+
+    await expect(
+      updateVersioned(prisma.helpCategory, 'HelpCategory', id, 0, { name: 'Gone' }),
+    ).rejects.toMatchObject({
+      statusCode: 404,
+      code: 'NOT_FOUND',
+      message: 'Help category not found',
+      details: { id },
     });
   });
 

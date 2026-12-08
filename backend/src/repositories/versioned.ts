@@ -20,9 +20,46 @@ export function asVersioned(delegate: unknown): VersionedDelegate {
   return delegate as VersionedDelegate;
 }
 
+/**
+ * What staff call each record edited against its version, as a refusal names it: "This help
+ * category was changed by someone else", never the model's name run together. `details.entity`
+ * keeps the model's name. A record edited this way needs its name here: `entity` is typed by it.
+ */
+const ENTITY_NAMES = {
+  Announcement: 'announcement',
+  Attribute: 'attribute',
+  AttributeValue: 'attribute value',
+  Banner: 'banner',
+  Brand: 'brand',
+  Category: 'category',
+  Collection: 'collection',
+  Coupon: 'coupon',
+  Customer: 'customer',
+  CustomerGroup: 'customer group',
+  DiscountRule: 'discount rule',
+  Enquiry: 'enquiry',
+  Faq: 'FAQ',
+  FaqCategory: 'FAQ category',
+  HelpArticle: 'help article',
+  HelpCategory: 'help category',
+  Page: 'page',
+  PriceAdjustment: 'price adjustment',
+  PriceList: 'price list',
+  Product: 'product',
+  ShippingPincodeRange: 'pincode range',
+  ShippingRate: 'shipping rate',
+  ShippingZone: 'shipping zone',
+  StoreLocation: 'store',
+  Testimonial: 'testimonial',
+  TierPrice: 'tier price',
+  Variant: 'variant',
+} as const satisfies Record<string, string>;
+
+type VersionedEntity = keyof typeof ENTITY_NAMES;
+
 export async function updateVersioned(
   delegate: unknown,
-  entity: string,
+  entity: VersionedEntity,
   id: string,
   expectedVersion: number,
   data: Record<string, unknown>,
@@ -46,17 +83,20 @@ export async function updateVersioned(
  */
 export async function refuseVersionMiss(
   delegate: unknown,
-  entity: string,
+  entity: VersionedEntity,
   id: string,
   expectedVersion: number,
 ): Promise<never> {
+  const name: string = ENTITY_NAMES[entity];
   const current = await asVersioned(delegate).findUnique({ where: { id } });
-  if (!current) throw AppError.notFound(`${entity} not found`, { id });
+  if (!current) {
+    throw AppError.notFound(`${name.charAt(0).toUpperCase()}${name.slice(1)} not found`, { id });
+  }
 
   throw new AppError(
     409,
     'STALE_RESOURCE',
-    `This ${entity.toLowerCase()} was changed by someone else — reload and try again`,
+    `This ${name} was changed by someone else — reload and try again`,
     { entity, id, yourVersion: expectedVersion, currentVersion: current.version },
   );
 }

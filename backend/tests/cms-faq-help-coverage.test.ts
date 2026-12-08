@@ -122,17 +122,20 @@ describe('FAQ categories', () => {
     expect(await shown()).not.toContain(created.id);
     expect(await listed()).toContain(created.id);
 
-    // An edit made from the version before is refused, naming both versions.
-    expect(
-      refused(
-        await admin.patch(`/cms/faq-categories/${created.id}`, {
-          name: 'Stale',
-          version: created.version,
-        }),
-        409,
-        'STALE_RESOURCE',
-      ),
-    ).toMatchObject({ entity: 'FaqCategory', id: created.id, yourVersion: 0, currentVersion: 1 });
+    // An edit made from the version before is refused, naming both versions, and in words.
+    const stale = await admin.patch(`/cms/faq-categories/${created.id}`, {
+      name: 'Stale',
+      version: created.version,
+    });
+    expect(refused(stale, 409, 'STALE_RESOURCE')).toMatchObject({
+      entity: 'FaqCategory',
+      id: created.id,
+      yourVersion: 0,
+      currentVersion: 1,
+    });
+    expect(stale.body.error.message).toBe(
+      'This FAQ category was changed by someone else — reload and try again',
+    );
 
     expect(data(await admin.delete(`/cms/faq-categories/${created.id}`))).toBeNull();
     expect(await listed()).not.toContain(created.id);
@@ -211,20 +214,18 @@ describe('FAQs, as staff edit them', () => {
     expect(ids(data(await shop.get(here)))).not.toContain(created.id);
     expect(ids(data(await admin.get('/cms/faqs?visibility=CARE')))).toContain(created.id);
 
-    expect(
-      refused(
-        await admin.patch(`/cms/faqs/${created.id}`, {
-          question: 'Stale?',
-          version: created.version,
-        }),
-        409,
-        'STALE_RESOURCE',
-      ),
-    ).toMatchObject({
+    const stale = await admin.patch(`/cms/faqs/${created.id}`, {
+      question: 'Stale?',
+      version: created.version,
+    });
+    expect(refused(stale, 409, 'STALE_RESOURCE')).toMatchObject({
       entity: 'Faq',
       yourVersion: created.version,
       currentVersion: created.version + 2,
     });
+    expect(stale.body.error.message).toBe(
+      'This FAQ was changed by someone else — reload and try again',
+    );
   });
 
   it('deletes a FAQ: gone for staff and shoppers, and a vote for it is a 404', async () => {
