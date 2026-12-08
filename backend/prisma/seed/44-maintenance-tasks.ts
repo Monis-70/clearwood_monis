@@ -12,7 +12,7 @@ import { SEED_EPOCH } from './epoch';
  *
  * The codes live in `src/jobs/codes.ts`, which the test template's fingerprint does not read
  * (`prisma/` only): a new code is announced here too, so the template is seeded again with its
- * row. Latest: `outbox-drain` (A-129).
+ * row. Latest: `popularity-recompute` (A-187).
  */
 export async function seedMaintenanceTasks(): Promise<void> {
   const { count } = await prisma.maintenanceTask.createMany({

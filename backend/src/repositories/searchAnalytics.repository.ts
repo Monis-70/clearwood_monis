@@ -142,6 +142,15 @@ export const productStatRepository = {
     return prisma.productStat.findMany();
   },
 
+  /** A-187 - one page of stat rows after `afterProductId`, in productId order (its unique index). */
+  page(afterProductId: string | null, take: number) {
+    return prisma.productStat.findMany({
+      where: afterProductId ? { productId: { gt: afterProductId } } : {},
+      orderBy: { productId: 'asc' },
+      take,
+    });
+  },
+
   async setScore(productId: string, popularityScore: number, recomputedAt: Date): Promise<void> {
     await prisma.productStat.upsert({
       where: { productId },

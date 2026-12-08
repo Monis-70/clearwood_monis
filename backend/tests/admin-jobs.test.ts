@@ -17,6 +17,7 @@ import { adminJobService } from '../src/modules/jobs/adminJob.service';
 import { adminJobKind } from '../src/modules/jobs/adminJobKinds';
 import { collectionRulesService } from '../src/modules/storefront/collectionRules.service';
 import { adminJobRepository } from '../src/repositories/adminJob.repository';
+import { maintenanceTaskRepository } from '../src/repositories/maintenanceTask.repository';
 import { AppError } from '../src/utils/AppError';
 
 /**
@@ -571,4 +572,70 @@ describe('the job form (A-132, D12)', () => {
       errorsJson: JSON.stringify(['The job was given up: its worker stopped on every attempt']),
     });
   });
+});
+
+describe('scheduled jobs through the job form (A-187)', () => {
+  const POPULARITY = 'popularity.recompute';
+
+  /** Polls the job until `done` holds; the admin polls every 2 s, this every 100 ms. */
+  async function poll(session: Session, id: string, done: (job: { status: string }) => boolean) {
+    let job = (await as(session).get(`/jobs/${id}`)).body.data as { status: string };
+    for (let attempt = 0; attempt < 100 && !done(job); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      job = (await as(session).get(`/jobs/${id}`)).body.data as { status: string };
+    }
+    return job as Record<string, unknown> & { status: string };
+  }
+
+  it('recomputes popularity as a job, waiting while the worker holds its lease', async () => {
+    // Nothing else queued: the tick below runs this job.
+    for (let tick = 0; tick < 10 && (await adminJobRunner.tick(`pre-${tick}`)).ran; tick += 1);
+
+    const queued = await as(catalogManager).post({ kind: POPULARITY });
+    expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+    expect(queued.body.data).toMatchObject({ kind: POPULARITY, status: 'QUEUED', options: {} });
+    const id = queued.body.data.id as string;
+
+    // The worker's daily run is under way.
+    await maintenanceTaskRepository.ensure(JOB_CODES.popularityRecompute);
+    const now = new Date();
+    await prisma.maintenanceTask.update({
+      where: { name: JOB_CODES.popularityRecompute },
+      data: { leaseOwner: 'clearwood-worker', leaseExpiresAt: new Date(now.getTime() + 60_000) },
+    });
+
+    const tick = workerTick('worker-popularity');
+    const waiting = await poll(catalogManager, id, (job) => job.status === 'RUNNING');
+    expect(waiting.status).toBe('RUNNING');
+    // It waits; it does not fail.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect((await as(catalogManager).get(`/jobs/${id}`)).body.data.status).toBe('RUNNING');
+
+    await maintenanceTaskRepository.completeJob(JOB_CODES.popularityRecompute, 'clearwood-worker', {
+      completedAt: new Date(),
+      nextRunAt: new Date(Date.now() + 86_400_000),
+      durationMs: 1,
+      resultJson: '{}',
+    });
+    const run = await tick;
+
+    expect(run.result?.ran).toEqual({ id, kind: POPULARITY, outcome: 'SUCCEEDED' });
+    const finished = (await as(catalogManager).get(`/jobs/${id}`)).body.data;
+    expect(jobStatusDtoSchema.safeParse(finished).success).toBe(true);
+    expect(finished).toMatchObject({ status: 'SUCCEEDED', error: null });
+    expect(finished.result).toEqual({ updated: expect.any(Number) });
+    expect(finished.result.updated).toBeGreaterThan(0);
+    // It ran under the job's own lease, as the click and the worker do.
+    expect(
+      await prisma.maintenanceTask.findUniqueOrThrow({
+        where: { name: JOB_CODES.popularityRecompute },
+      }),
+    ).toMatchObject({ leaseOwner: null, lastResultJson: JSON.stringify(finished.result) });
+
+    // The kind needs the route's permission.
+    const refused = await as(contentManager).post({ kind: POPULARITY });
+    expect(refused.status).toBe(403);
+    expect(refused.body.error.details).toEqual({ required: ['catalog.product.update'] });
+    expect(JOB_KINDS).toContain(POPULARITY);
+  }, 60_000);
 });

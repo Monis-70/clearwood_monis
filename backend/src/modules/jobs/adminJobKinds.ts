@@ -7,13 +7,15 @@ import {
   evaluateAllJobOptionsSchema,
   importCommitJobOptionsSchema,
   mediaRenditionsBackfillJobOptionsSchema,
+  popularityRecomputeJobOptionsSchema,
   retentionPurgeJobOptionsSchema,
   searchReindexJobOptionsSchema,
 } from '@shared/schemas/jobs';
 import type { JobErrorDto } from '@shared/types/jobs';
 import type { CollectionEvaluationDto } from '@shared/types/storefront';
 
-import { runJob } from '../../jobs/jobRunner';
+import { PROCESS_OWNER, runJob, runJobWhenFree } from '../../jobs/jobRunner';
+import { popularityRecomputeJob } from '../../jobs/popularity.job';
 import type { AuthContext } from '../../types/express';
 import { AppError } from '../../utils/AppError';
 import { rbacService } from '../auth/rbac.service';
@@ -310,6 +312,27 @@ const mediaRenditionsBackfill: AnyAdminJobKind = define({
   },
 });
 
+/**
+ * A-187 - `POST /api/v1/admin/search/popularity/recompute`, as a job: the daily
+ * `popularity-recompute` job run now, under that job's own lease - while the worker's run holds it
+ * this waits, then runs. Its result is the route's answer, `{ updated }`.
+ */
+const popularityRecompute = define({
+  kind: 'popularity.recompute',
+  options: popularityRecomputeJobOptionsSchema,
+  required: ['catalog.product.update'],
+  auditSeverity: 'NOTICE',
+  // A worker's run to wait out, then this one: each at most the job's own timeout.
+  timeoutSeconds: popularityRecomputeJob.timeoutSeconds * 2 + 60,
+  async run(context): Promise<AdminJobOutcome> {
+    const result = await runJobWhenFree(popularityRecomputeJob, {
+      owner: `admin-job:${context.jobId}@${PROCESS_OWNER}`,
+      keepAlive: context.keepAlive,
+    });
+    return { result };
+  },
+});
+
 const KINDS: Record<JobKind, AnyAdminJobKind> = {
   'search.reindex': searchReindex,
   'catalog.import.commit': importCommit,
@@ -317,6 +340,7 @@ const KINDS: Record<JobKind, AnyAdminJobKind> = {
   'retention.purge': retentionPurge,
   'carts.cleanup': cartsCleanup,
   'media.renditions.backfill': mediaRenditionsBackfill,
+  'popularity.recompute': popularityRecompute,
 };
 
 /** The definition of `kind`, or null for a kind this release does not know. */

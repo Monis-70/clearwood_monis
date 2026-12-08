@@ -764,6 +764,9 @@ adminStorefrontRouter.get(
   asyncHandler(adminSearchController.analytics),
 );
 
+// DEPRECATED (A-187, D12): `POST /admin/jobs` with kind `popularity.recompute` replaces it; it keeps
+// its status code and shape until the admin's final pass (Phase 8). Beside a running recompute it
+// answers 409 POPULARITY_RECOMPUTE_RUNNING.
 adminStorefrontRouter.post(
   '/search/popularity/recompute',
   ...guard,

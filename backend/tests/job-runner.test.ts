@@ -6,7 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { logger } from '../src/config/logger';
 import { prisma, withConnectionLimit } from '../src/config/prisma';
-import { payment as paymentDriver } from '../src/container';
+import { cache, payment as paymentDriver } from '../src/container';
 import { ProviderCallError } from '../src/drivers/payment';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { outbox, runInTransaction } from '../src/events/outbox';
@@ -14,11 +14,13 @@ import { JOB_CODES } from '../src/jobs/codes';
 import {
   checkoutSessionExpiryJob,
   paymentReconciliationJob,
+  popularityRecomputeJob,
   refundVerificationJob,
   scheduledJobs,
 } from '../src/jobs/definitions';
 import { JobRunner, JobTimeoutError, runJob, type JobDefinition } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
+import { STOREFRONT_CACHE_PREFIXES } from '../src/modules/catalog-admin/catalogCache.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
 import { maintenanceTaskRepository } from '../src/repositories/maintenanceTask.repository';
@@ -40,10 +42,11 @@ const PASSWORD = 'Rosewood-Teak-2026';
 const TAG = randomBytes(4).toString('hex');
 
 let admin: { cookie: string; csrf: string };
+let catalogAdmin: { cookie: string; csrf: string };
 
-async function signIn(): Promise<{ cookie: string; csrf: string }> {
-  const email = `jobs.manager.${TAG}@clearwood.local`;
-  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'ORDER_MANAGER' } });
+async function signIn(roleCode = 'ORDER_MANAGER'): Promise<{ cookie: string; csrf: string }> {
+  const email = `jobs.${roleCode.toLowerCase()}.${TAG}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
   const user = await prisma.adminUser.create({
     data: {
       email,
@@ -92,6 +95,7 @@ function makeDue(name: string) {
 
 beforeAll(async () => {
   admin = await signIn();
+  catalogAdmin = await signIn('CATALOG_MANAGER');
   await setStockForProduct(SLUG, 50);
 });
 
@@ -386,6 +390,92 @@ describe('the job runner (A-028)', () => {
     });
     expect(ran.body.data.scanned).toBeLessThanOrEqual(paymentReconciliationJob.batchSize);
     expect(await taskRow(JOB_CODES.paymentReconciliation)).toMatchObject({ leaseOwner: null });
+  });
+
+  it('recomputes popularity daily on its lease, page by page, and drops the listings it sorted (A-187)', async () => {
+    const job = scheduledJobs().find((entry) => entry.code === JOB_CODES.popularityRecompute);
+    expect(job).toMatchObject({ intervalSeconds: 86_400 });
+    expect(job!.timeoutSeconds).toBeLessThan(job!.leaseSeconds);
+
+    const product = await prisma.product.findUniqueOrThrow({ where: { slug: SLUG } });
+    const counts = { viewCount7d: 40, cartAddCount: 6, purchaseCount: 3, wishlistCount: 2 };
+    await prisma.productStat.upsert({
+      where: { productId: product.id },
+      create: { productId: product.id, ...counts, popularityScore: 0, lastViewedAt: new Date() },
+      update: { ...counts, popularityScore: 0, lastViewedAt: new Date() },
+    });
+    const stats = await prisma.productStat.count();
+    const listing = `${STOREFRONT_CACHE_PREFIXES.listing}a187-probe`;
+    await cache.set(listing, { stale: true }, 300);
+    await makeDue(JOB_CODES.popularityRecompute);
+    const before = await taskRow(JOB_CODES.popularityRecompute);
+
+    // The worker's run, in pages of two stat rows: its keepAlive runs between every two pages.
+    const between = vi.fn(async () => undefined);
+    const run = await runJob(popularityRecomputeJob, {
+      owner: 'clearwood-worker',
+      batchSize: 2,
+      keepAlive: between,
+    });
+
+    expect(run.ran).toBe(true);
+    // G1: more than one page of rows.
+    expect(stats).toBeGreaterThan(4);
+    expect(run.result).toEqual({ updated: stats });
+    expect(between).toHaveBeenCalledTimes(Math.floor(stats / 2));
+
+    const stat = await prisma.productStat.findUniqueOrThrow({ where: { productId: product.id } });
+    expect(stat.popularityScore).toBeGreaterThan(40);
+    expect(stat.recomputedAt).not.toBeNull();
+    expect(await cache.get(listing)).toBeNull();
+
+    const after = await taskRow(JOB_CODES.popularityRecompute);
+    expect(after.runCount).toBe(before.runCount + 1);
+    expect(after).toMatchObject({ leaseOwner: null, lastError: null });
+    expect(JSON.parse(after.lastResultJson!)).toEqual({ updated: stats });
+    expect(after.nextRunAt!.getTime()).toBeGreaterThan(Date.now() + 86_000_000);
+  });
+
+  it("answers the admin's popularity click 409 beside a running recompute, and runs it once free (A-187)", async () => {
+    const click = () =>
+      request(app)
+        .post(`${API}/admin/search/popularity/recompute`)
+        .set('Cookie', catalogAdmin.cookie)
+        .set('X-CSRF-Token', catalogAdmin.csrf)
+        .send({});
+    await maintenanceTaskRepository.ensure(JOB_CODES.popularityRecompute);
+    await makeDue(JOB_CODES.popularityRecompute);
+    const now = new Date();
+    expect(
+      await maintenanceTaskRepository.tryAcquireJob(
+        JOB_CODES.popularityRecompute,
+        'clearwood-worker',
+        now,
+        new Date(now.getTime() + 60_000),
+        false,
+      ),
+    ).toBe(true);
+
+    const busy = await click();
+    expect(busy.status, JSON.stringify(busy.body)).toBe(409);
+    expect(busy.body.error).toMatchObject({
+      code: 'POPULARITY_RECOMPUTE_RUNNING',
+      message: 'Popularity scores are being recomputed right now. Try again in a few minutes.',
+    });
+
+    await maintenanceTaskRepository.completeJob(JOB_CODES.popularityRecompute, 'clearwood-worker', {
+      completedAt: new Date(),
+      nextRunAt: new Date(Date.now() + 86_400_000),
+      durationMs: 1,
+      resultJson: '{}',
+    });
+
+    // Same status and shape as before (D12): ignores the schedule, never a live lease.
+    const ran = await click();
+    expect(ran.status, JSON.stringify(ran.body)).toBe(200);
+    expect(ran.body.data).toEqual({ updated: expect.any(Number) });
+    expect(ran.body.data.updated).toBeGreaterThan(0);
+    expect(await taskRow(JOB_CODES.popularityRecompute)).toMatchObject({ leaseOwner: null });
   });
 
   it("gives the worker its own pool size in DATABASE_URL's connection_limit", () => {

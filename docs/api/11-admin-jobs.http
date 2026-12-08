@@ -119,6 +119,18 @@ X-CSRF-Token: {{csrf}}
 
 { "kind": "media.renditions.backfill", "options": { "dryRun": false } }
 
+### 4h. A-187: recompute the storefront's popularity scores now (needs catalog.product.update) -
+### the daily `popularity-recompute` job, run under that job's own lease: while the worker's run
+### holds it the job stays RUNNING and waits, then runs. `result` is `{ updated }`. It replaces the
+### synchronous POST {{admin}}/search/popularity/recompute, DEPRECATED (lead decision D12): that
+### route still answers 200 `{ updated }`, and 409 POPULARITY_RECOMPUTE_RUNNING beside a running
+### recompute, until the admin's final pass (Phase 8).
+POST {{admin}}/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "popularity.recompute" }
+
 ### 5. 422: an unknown kind, or an option the kind does not take
 POST {{admin}}/jobs
 Content-Type: application/json

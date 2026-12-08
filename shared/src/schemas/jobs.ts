@@ -24,6 +24,12 @@ export const searchReindexJobOptionsSchema = z
 export const evaluateAllJobOptionsSchema = z.object({}).strict();
 
 /**
+ * A-187 - `popularity.recompute`: what `POST /api/v1/admin/search/popularity/recompute` does, under
+ * the daily job's lease (a run already under way is waited for). No options.
+ */
+export const popularityRecomputeJobOptionsSchema = z.object({}).strict();
+
+/**
  * `catalog.import.commit`: what `POST /api/v1/admin/catalog/import/jobs/{id}/commit` does, for an
  * import that passed validation - the file it validated is kept, so nothing is attached again.
  */
@@ -94,6 +100,12 @@ export const adminJobCreateSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('media.renditions.backfill'),
       options: mediaRenditionsBackfillJobOptionsSchema.default({}),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('popularity.recompute'),
+      options: popularityRecomputeJobOptionsSchema.default({}),
     })
     .strict(),
 ]);

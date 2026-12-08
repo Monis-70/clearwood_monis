@@ -81,15 +81,20 @@ registry.registerPath({
     'writes nothing and reports in `result` how many renditions and roughly how many bytes a real ' +
     'run would write; FAILED with MEDIA_RENDITIONS_INCOMPLETE when it stopped at its time (run it ' +
     'again: done images are skipped) or MEDIA_RENDITIONS_FAILED naming the images it could not do ' +
-    'in `result.failed`. Answers 202 ' +
+    'in `result.failed`; `popularity.recompute` (no options; A-187) ' +
+    '`catalog.product.update`: the daily `popularity-recompute` job run now under its own lease - ' +
+    'while the worker\u2019s run holds it the job waits, then runs; `result` is `{ updated }`. ' +
+    'Answers 202 ' +
     'with the job at once; the job runner (the `admin-jobs` job, every 5 s) runs it. Poll ' +
     '`GET /admin/jobs/{id}` every 2 s while it is QUEUED or RUNNING. Asking again for the same work ' +
     'while it is queued or running answers that job (same id) instead of queueing another. CSRF; ' +
     'audited; optional `Idempotency-Key`. An unknown kind or an option the kind does not take is ' +
-    '422.\n\nIt replaces three synchronous routes, now **deprecated**: ' +
+    '422.\n\nIt replaces four synchronous routes, now **deprecated**: ' +
     '`POST /admin/catalog/import/jobs/{id}/commit` (kind `catalog.import.commit`), ' +
-    '`POST /admin/collections/evaluate-all` (kind `collections.evaluate-all`) and ' +
-    '`POST /admin/carts/cleanup` (kind `carts.cleanup`). They keep their ' +
+    '`POST /admin/collections/evaluate-all` (kind `collections.evaluate-all`), ' +
+    '`POST /admin/carts/cleanup` (kind `carts.cleanup`) and ' +
+    '`POST /admin/search/popularity/recompute` (kind `popularity.recompute`; 409 ' +
+    'POPULARITY_RECOMPUTE_RUNNING beside a running recompute). They keep their ' +
     "status codes and shapes until the admin's final pass (Phase 8), then go. " +
     '`POST /admin/search/reindex` stays: it queues a `search.reindex` job itself.',
   security: [{ adminCookie: [] }],

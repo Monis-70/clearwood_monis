@@ -20,6 +20,9 @@ import { ADMIN_JOB_MAX_TIMEOUT_SECONDS } from '../modules/jobs/adminJobKinds';
 import { ADMIN_JOB_LEASE_SECONDS, adminJobRunner, type AdminJobTick } from './adminJobRunner';
 import { JOB_CODES } from './codes';
 import type { JobDefinition } from './jobRunner';
+import { popularityRecomputeJob } from './popularity.job';
+
+export { popularityRecomputeJob };
 
 /**
  * A-028 - the jobs the clearwood-worker runs (D6), one MaintenanceTask row each. The same table is
@@ -151,7 +154,7 @@ export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
 export const adminJobsJob: JobDefinition<AdminJobTick> = {
   code: JOB_CODES.adminJobs,
   description:
-    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection, the retention purge, the cart clean-up.',
+    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection, the retention purge, the cart clean-up, the renditions backfill, recomputing popularity.',
   intervalSeconds: 5,
   jitterSeconds: 2,
   // Each AdminJob row's own lease; a run is bounded by its kind's timeout.
@@ -284,6 +287,7 @@ export function scheduledJobs(): JobDefinition<unknown, never>[] {
     retentionPurgeJob as JobDefinition<unknown, never>,
     stuckJobReaperJob as JobDefinition<unknown, never>,
     cartCleanupJob as JobDefinition<unknown, never>,
+    popularityRecomputeJob as JobDefinition<unknown, never>,
   ];
   if (env.LISTING_RECONCILE_INTERVAL_SECONDS > 0) {
     jobs.push(listingReconcileJob as JobDefinition<unknown, never>);

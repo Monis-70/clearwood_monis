@@ -20,6 +20,8 @@ import type {
   ViewBeaconInput,
 } from '@shared/schemas/storefront';
 
+import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
+import { popularityRecomputeJob } from '../jobs/popularity.job';
 import { collectionRulesService } from '../modules/storefront/collectionRules.service';
 import { optionAvailabilityService } from '../modules/storefront/optionAvailability.service';
 import { pdpService } from '../modules/storefront/pdp.service';
@@ -296,8 +298,27 @@ export const adminSearchController = {
     ok(res, await searchAdminService.documentFor(id));
   },
 
-  async popularity(_req: Request, res: Response): Promise<void> {
-    ok(res, await popularityService.recomputeScores());
+  /**
+   * @deprecated A-187 (lead decision D12): use `POST /api/v1/admin/jobs` with kind
+   * `popularity.recompute`. This synchronous route keeps its status code and shape until the
+   * admin's final pass (Phase 8).
+   *
+   * Runs under the `popularity-recompute` job's lease, the one the worker's daily run takes: a
+   * click beside a running recompute is 409 POPULARITY_RECOMPUTE_RUNNING, never a second run.
+   */
+  async popularity(req: Request, res: Response): Promise<void> {
+    const run = await runJob(popularityRecomputeJob, {
+      owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
+      force: true,
+    });
+    if (!run.ran || !run.result) {
+      throw new AppError(
+        409,
+        'POPULARITY_RECOMPUTE_RUNNING',
+        'Popularity scores are being recomputed right now. Try again in a few minutes.',
+      );
+    }
+    ok(res, run.result);
   },
 };
 

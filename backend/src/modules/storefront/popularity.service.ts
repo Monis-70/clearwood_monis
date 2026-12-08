@@ -19,6 +19,9 @@ const BOT_PATTERN =
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Stat rows per page when no job gives a batch size (the job's batch bounds every run). */
+const DEFAULT_BATCH = 500;
+
 export const popularityService = {
   isBot(userAgent: string | undefined): boolean {
     if (!userAgent || userAgent.trim().length === 0) return true;
@@ -48,38 +51,55 @@ export const popularityService = {
   /**
    * popularityScore = w1*views7d + w2*cartAdds + w3*purchases + w4*wishlists + a recency bonus.
    * Weights come from AppSettings (`search.popularity_weights`), never from a constant here.
+   *
+   * A-187 - the `popularity-recompute` job runs this daily (and the admin's click under the same
+   * lease): bounded, cursor-paged by productId in pages of `batchSize`, calling `keepAlive` between
+   * pages (which renews the job's lease and stops a run past its time).
    */
-  async recomputeScores(): Promise<{ updated: number }> {
+  async recomputeScores(
+    run: { batchSize?: number; keepAlive?: () => Promise<void> } = {},
+  ): Promise<{ updated: number }> {
+    const batchSize = Math.max(1, run.batchSize ?? DEFAULT_BATCH);
     const { popularityWeights: weights } = await settingsService.read();
 
     await productStatRepository.resetWindow(new Date(Date.now() - SEVEN_DAYS_MS));
 
-    const stats = await productStatRepository.findAll();
     const now = Date.now();
     const recomputedAt = new Date();
+    let updated = 0;
+    let after: string | null = null;
 
-    for (const stat of stats) {
-      const ageDays = stat.lastViewedAt
-        ? (now - stat.lastViewedAt.getTime()) / (24 * 60 * 60 * 1000)
-        : weights.recencyDays;
+    for (;;) {
+      const stats = await productStatRepository.page(after, batchSize);
 
-      const recency = Math.max(0, weights.recencyDays - ageDays);
+      for (const stat of stats) {
+        const ageDays = stat.lastViewedAt
+          ? (now - stat.lastViewedAt.getTime()) / (24 * 60 * 60 * 1000)
+          : weights.recencyDays;
 
-      const score = Math.round(
-        weights.views7d * stat.viewCount7d +
-          weights.cartAdds * stat.cartAddCount +
-          weights.purchases * stat.purchaseCount +
-          weights.wishlists * stat.wishlistCount +
-          recency,
-      );
+        const recency = Math.max(0, weights.recencyDays - ageDays);
 
-      await productStatRepository.setScore(stat.productId, score, recomputedAt);
-      await searchDocumentRepository.setPopularity(stat.productId, score);
+        const score = Math.round(
+          weights.views7d * stat.viewCount7d +
+            weights.cartAdds * stat.cartAddCount +
+            weights.purchases * stat.purchaseCount +
+            weights.wishlists * stat.wishlistCount +
+            recency,
+        );
+
+        await productStatRepository.setScore(stat.productId, score, recomputedAt);
+        await searchDocumentRepository.setPopularity(stat.productId, score);
+      }
+
+      updated += stats.length;
+      if (stats.length < batchSize) break;
+      after = stats[stats.length - 1]!.productId;
+      await run.keepAlive?.();
     }
 
     // POPULARITY is a sort key: grids cached under the old scores are in the wrong order.
     await cache.delByPrefix(STOREFRONT_CACHE_PREFIXES.listing);
-    return { updated: stats.length };
+    return { updated };
   },
 
   /** Seeds a stat row for every publishable product so the sort is never sparse. */

@@ -27,6 +27,8 @@ export const JOB_CODES = {
    * browser can open marked EXPIRED, and (S8) carts no one can open deleted past their retention.
    */
   cartCleanup: 'cart-cleanup',
+  /** A-187 - the storefront's popularity scores, daily; the admin's click runs under its lease. */
+  popularityRecompute: 'popularity-recompute',
 } as const;
 
 export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];

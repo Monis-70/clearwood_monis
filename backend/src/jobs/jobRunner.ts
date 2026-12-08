@@ -96,6 +96,8 @@ export function reportsNothing(result: unknown): boolean {
  * live lease. `preview` is a run that changes nothing (a dry run): it holds the lease like any
  * run, so it never runs beside one, and leaves the row's schedule and metric as the last real run
  * left them. The error of a failed run is rethrown for the caller (the scheduler logs it).
+ * `keepAlive`: the host's own, when the run happens inside work that holds a lease of its own (an
+ * admin job, A-187): it runs between the job's items too.
  */
 export async function runJob<TResult, TInput>(
   job: JobDefinition<TResult, TInput>,
@@ -206,6 +208,34 @@ export async function runJob<TResult, TInput>(
       );
     logger.error({ err: error, job: job.code, owner, durationMs }, 'job run failed');
     throw error;
+  }
+}
+
+/** How often work waiting for a job's lease tries again. */
+export const LEASE_WAIT_MS = 1_000;
+
+/**
+ * A-187, A-191 - a scheduled job run from inside other leased work (a job-form kind): under the
+ * job's own MaintenanceTask lease, ignoring its schedule (`force`), so it never runs beside the
+ * worker's scheduled run or a click. While another runner holds that lease it WAITS - calling the
+ * host's `keepAlive` (which renews the host's lease, and stops the wait at the host's time) - and
+ * runs as soon as the lease is free; the host's `keepAlive` also runs between the job's items.
+ */
+export async function runJobWhenFree<TResult, TInput>(
+  job: JobDefinition<TResult, TInput>,
+  host: { owner: string; keepAlive(): Promise<void> },
+  input?: TInput,
+): Promise<TResult> {
+  for (;;) {
+    const run = await runJob(job, {
+      owner: host.owner,
+      force: true,
+      keepAlive: host.keepAlive,
+      ...(input === undefined ? {} : { input }),
+    });
+    if (run.ran) return run.result as TResult;
+    await host.keepAlive();
+    await new Promise((resolve) => setTimeout(resolve, LEASE_WAIT_MS));
   }
 }
 
