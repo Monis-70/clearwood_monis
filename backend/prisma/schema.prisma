@@ -1518,6 +1518,40 @@ model AdminJob {
   @@index([queuedAt])
 }
 
+/// A-129 - the transactional outbox (SYSTEM_DESIGN §3). The work that follows a business write
+/// (search documents, cache drops, storefront revalidation, recounts, the ProductStat counters) is
+/// one row written in that write's transaction (`events/outbox.ts`), delivered after the commit by
+/// the API that wrote it (the fast path) or by the worker's `outbox-drain` job: claimed under a
+/// lease, acknowledged only by the claim that holds it, retried with back-off and, after
+/// OUTBOX_MAX_ATTEMPTS, DEAD on the attention queue. Not user data: no `deletedAt`.
+model OutboxEvent {
+  id             String    @id @default(cuid()) @db.VarChar(64)
+  /// `events/outboxTopics.ts` names every topic and its handler.
+  topic          String    @db.VarChar(64)
+  /// The record the write was about ('Product', 'Order' ...) and its id: what staff are shown.
+  aggregateType  String    @db.VarChar(40)
+  aggregateId    String    @db.VarChar(64)
+  /// D3 - JSON through `jsonColumn`.
+  payloadJson    String    @db.Text
+  /// A second enqueue with the same key is skipped; a counter's key names its source row.
+  dedupeKey      String    @unique @db.VarChar(191)
+  /// PENDING | DONE | DEAD (OUTBOX_STATUSES in shared/src/enums.ts)
+  status         String    @default("PENDING") @db.VarChar(16)
+  /// Claims so far; the claim counts it before the handler runs.
+  attempts       Int       @default(0)
+  nextAttemptAt  DateTime  @default(now())
+  /// The claim that holds the row: only its acknowledgement can settle it.
+  leaseOwner     String?   @db.VarChar(191)
+  leaseExpiresAt DateTime?
+  lastError      String?   @db.VarChar(1000)
+  deliveredAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@index([aggregateType, aggregateId])
+}
+
 /// Reindexing runs synchronously in chunks today; the row exists so Prompt 17 can move it to a
 /// queue without a migration.
 model SearchIndexJob {

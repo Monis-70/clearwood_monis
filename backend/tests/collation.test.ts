@@ -43,6 +43,8 @@ function opaqueCandidates(): string[] {
     'awbNumber',
     'activeOwnerKey',
     'idempotencyKey',
+    // A-129: the outbox's dedupe key names a source row or a generated id.
+    'dedupeKey',
     'twoFactorSecret',
     'passwordHash',
     'blurhash',

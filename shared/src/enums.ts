@@ -637,6 +637,17 @@ export type AuditActorType = (typeof AUDIT_ACTOR_TYPES)[number];
 export const AuditActorType = enumFrom(AUDIT_ACTOR_TYPES);
 export const isAuditActorType = guard(AUDIT_ACTOR_TYPES);
 
+/* -------------------------------------------------------- outbox (A-129) */
+
+/**
+ * A-129 - an `OutboxEvent` row: PENDING until a claim delivers it (DONE), or until it has failed on
+ * every attempt it had (DEAD, listed on the attention queue as OUTBOX_DEAD).
+ */
+export const OUTBOX_STATUSES = ['PENDING', 'DONE', 'DEAD'] as const;
+export type OutboxStatus = (typeof OUTBOX_STATUSES)[number];
+export const OutboxStatus = enumFrom(OUTBOX_STATUSES);
+export const isOutboxStatus = guard(OUTBOX_STATUSES);
+
 /* ------------------------------------------------------------ sort/order */
 
 export const SORT_ORDERS = ['asc', 'desc'] as const;

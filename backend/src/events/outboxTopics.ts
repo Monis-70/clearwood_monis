@@ -1,0 +1,271 @@
+import { catalogCacheService } from '../modules/catalog-admin/catalogCache.service';
+import { listingIndexService } from '../modules/storefront/listingIndex.service';
+import { listingReconciler } from '../modules/storefront/listingReconciler.service';
+import { searchIndexerService } from '../modules/storefront/searchIndexer.service';
+import { productStatRepository } from '../repositories/searchAnalytics.repository';
+import { storefrontRepository } from '../repositories/storefront.repository';
+import { categoryCountsService } from '../services/categoryCounts.service';
+
+import type { OutboxTx } from './outbox';
+
+/**
+ * A-129 - every outbox topic, its payload and its handler: what used to be the in-process catalog
+ * bus's listeners (`subscribers.ts`), one for one and with the same behaviour.
+ *
+ * `workerOnly`: catalogue-wide work (every product's document, the leased whole-index re-price) is
+ * delivered by the worker's `outbox-drain` job, never by the API's fast path.
+ *
+ * `transactional`: the handler runs INSIDE the transaction of the row's fenced acknowledgement, so
+ * its writes commit if and only if the row becomes DONE: exactly once by the row's dedupe key.
+ * Every other handler may run more than once (a lease that expired mid-run, an acknowledgement
+ * that failed after the work was done), so each is idempotent by nature; each says why.
+ */
+
+export interface OutboxPayloads {
+  /** A product write: its document, the storefront caches, and the counts it can move. */
+  'product.changed': { productId: string; reason: string };
+  /** A product left the catalog: its document must disappear, not just go cold. */
+  'product.removed': { productId: string };
+  /** Stock moved: `inStock` in the document, which the availability facet and filter read. */
+  'inventory.changed': { productId: string; variantId: string };
+  /** These products' catalog prices may have moved: re-priced and re-indexed now. */
+  'pricing.changed': { productIds: string[]; reason: string };
+  /** Any product's price may have moved: one leased, coalesced re-price of the whole index. */
+  'pricing.changed.all': { reason: string };
+  /** `categoryIds`: the nodes whose subtree changed ([] = no product's text changed). */
+  'category.changed': { categoryIds: string[]; reason: string };
+  /** Any category may have changed: every product document. */
+  'category.changed.all': { reason: string };
+  'collection.changed': { collectionId?: string; reason: string };
+  'brand.changed': { brandId: string; reason: string };
+  /**
+   * `attributeId`: that attribute's names or labels moved (its products are re-indexed);
+   * `textUnchanged`: groups, ordering, category mapping - nothing a product document shows.
+   */
+  'attribute.changed': { attributeId?: string; textUnchanged?: boolean; reason: string };
+  /** Any attribute may have changed: every product document. */
+  'attribute.changed.all': { reason: string };
+  /** A CMS page or help article was published, edited or withdrawn (Prompt B1 Task 4). */
+  'content.changed': { reason: string };
+  /** Prompt 8 - the counters Prompt 7 left at zero. */
+  'cart.item.added': { productId: string; variantId: string | null; qty: number };
+  'wishlist.item.added': { productId: string };
+  'wishlist.item.removed': { productId: string };
+  /** Prompt 9A - purchaseCount and the product's soldCount, per confirmed order line. */
+  'order.confirmed': { productId: string; variantId: string | null; qty: number };
+}
+
+export type OutboxTopic = keyof OutboxPayloads;
+
+interface AtLeastOnce<P> {
+  transactional: false;
+  workerOnly: boolean;
+  handle(payload: P): Promise<void>;
+}
+
+interface ExactlyOnce<P> {
+  transactional: true;
+  workerOnly: boolean;
+  handle(payload: P, tx: OutboxTx): Promise<void>;
+}
+
+export type OutboxTopicDefinition<P> = AtLeastOnce<P> | ExactlyOnce<P>;
+
+/** A name a product document shows changed: rebuild those documents (prices are reused). */
+async function reindexProductText(productIds: string[] | 'ALL'): Promise<void> {
+  const ids = productIds === 'ALL' ? await storefrontRepository.listIndexableIds() : productIds;
+  if (ids.length > 0) await searchIndexerService.indexProducts(ids);
+}
+
+/**
+ * Product writes that cannot move a category count: what a product relates to, its specs, its
+ * variants, and the batch fields no count reads. Anything else (status, visibility, publication,
+ * links, merchandising flags a rule category reads, deletion) recounts.
+ */
+const COUNT_NEUTRAL =
+  /^(relations|attribute-values|variant-.*|bulk-(assign_collection|set_tax_class|set_brand))$/;
+
+/*
+ * Idempotent by nature, for every at-least-once topic below: a search document is rebuilt from
+ * the rows as they are now, a cache drop and a revalidation request can be repeated, a recount
+ * recomputes from the links, and a re-price request only ever moves forward and coalesces.
+ */
+export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPayloads[K]> } = {
+  'product.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productId, reason }) {
+      await searchIndexerService.indexProduct(productId);
+      await catalogCacheService.invalidateStorefront();
+      if (!COUNT_NEUTRAL.test(reason)) await categoryCountsService.recount();
+    },
+  },
+
+  'product.removed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productId }) {
+      await searchIndexerService.removeProduct(productId);
+      await listingIndexService.remove(productId);
+      await catalogCacheService.invalidateStorefront();
+      await categoryCountsService.recount();
+    },
+  },
+
+  'inventory.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productId }) {
+      await searchIndexerService.indexProduct(productId, { reprice: false });
+      await catalogCacheService.invalidateStorefront();
+    },
+  },
+
+  'pricing.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productIds, reason }) {
+      await listingIndexService.refreshMany(productIds);
+      await searchIndexerService.indexProducts(productIds);
+      await catalogCacheService.invalidateStorefront();
+      // An imported product row may also have been filed, moved or re-published.
+      if (reason === 'import-product') await categoryCountsService.recount();
+    },
+  },
+
+  'pricing.changed.all': {
+    transactional: false,
+    workerOnly: true,
+    async handle() {
+      // It drops the storefront caches itself once the new prices are in.
+      await listingReconciler.requestRebuild();
+    },
+  },
+
+  'category.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ reason, categoryIds }) {
+      await searchIndexerService.indexCategories();
+      await catalogCacheService.invalidateStorefront();
+      // Product documents carry their categories' names and paths, and only live ones.
+      await reindexProductText(
+        await storefrontRepository.findProductIdsInCategorySubtrees(categoryIds),
+      );
+      // A move changes which products a CATEGORY rule reaches without writing any product row.
+      if (reason === 'tree') await listingReconciler.requestRebuildIfRulesRead('categoryId');
+      // Hiding, moving or deleting a node changes what a rule category's parent subtree holds.
+      await categoryCountsService.recount();
+    },
+  },
+
+  'category.changed.all': {
+    transactional: false,
+    workerOnly: true,
+    async handle({ reason }) {
+      await searchIndexerService.indexCategories();
+      await catalogCacheService.invalidateStorefront();
+      await reindexProductText('ALL');
+      if (reason === 'tree') await listingReconciler.requestRebuildIfRulesRead('categoryId');
+      await categoryCountsService.recount();
+    },
+  },
+
+  'collection.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle() {
+      await searchIndexerService.indexCollections();
+      await catalogCacheService.invalidateStorefront();
+      await listingReconciler.requestRebuildIfRulesRead('collectionId');
+    },
+  },
+
+  'brand.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ brandId }) {
+      await searchIndexerService.indexBrands();
+      await catalogCacheService.invalidateStorefront();
+      await reindexProductText(await storefrontRepository.findProductIdsByBrand(brandId));
+    },
+  },
+
+  'attribute.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ attributeId, textUnchanged }) {
+      await catalogCacheService.invalidateStorefront();
+      if (!textUnchanged && attributeId) {
+        await reindexProductText(await storefrontRepository.findProductIdsByAttribute(attributeId));
+      }
+      // Deleting a value drops it from every variant without writing a variant row.
+      await listingReconciler.requestRebuildIfRulesRead('attributeValueId');
+    },
+  },
+
+  'attribute.changed.all': {
+    transactional: false,
+    workerOnly: true,
+    async handle() {
+      await catalogCacheService.invalidateStorefront();
+      await reindexProductText('ALL');
+      await listingReconciler.requestRebuildIfRulesRead('attributeValueId');
+    },
+  },
+
+  'content.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle() {
+      // A published page or help article must be findable, and a withdrawn one must stop being.
+      await searchIndexerService.indexPages();
+      await searchIndexerService.indexHelpArticles();
+      await searchIndexerService.pruneContent();
+    },
+  },
+
+  'cart.item.added': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productId }) {
+      await productStatRepository.incrementCartAdd(productId);
+    },
+  },
+
+  'wishlist.item.added': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productId }) {
+      await productStatRepository.incrementWishlist(productId, 1);
+    },
+  },
+
+  'wishlist.item.removed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productId }) {
+      await productStatRepository.incrementWishlist(productId, -1);
+    },
+  },
+
+  'order.confirmed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productId, qty }) {
+      await productStatRepository.incrementPurchase(productId, qty);
+      await searchIndexerService.indexProduct(productId, { reprice: false });
+    },
+  },
+};
+
+/** The topics a deliverer may claim: all of them for the worker, the fast path's for the API. */
+export function deliverableTopics(includeWorkerOnly: boolean): OutboxTopic[] {
+  return (Object.keys(OUTBOX_TOPICS) as OutboxTopic[]).filter(
+    (topic) => includeWorkerOnly || !OUTBOX_TOPICS[topic].workerOnly,
+  );
+}
+
+export function isOutboxTopic(topic: string): topic is OutboxTopic {
+  return Object.prototype.hasOwnProperty.call(OUTBOX_TOPICS, topic);
+}

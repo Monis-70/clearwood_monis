@@ -75,6 +75,11 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
   { table: 'IdempotencyKey', column: 'key', why: 'caller-supplied replay key' },
   { table: 'Payment', column: 'idempotencyKey', why: 'payment replay key' },
   { table: 'ProviderOperation', column: 'idempotencyKey', why: 'provider replay key, unique' },
+  {
+    table: 'OutboxEvent',
+    column: 'dedupeKey',
+    why: 'outbox dedupe key naming a source row or a generated id, unique (A-129)',
+  },
 
   // --- opaque values we generate, where a case collision is a security defect ---
   {
@@ -178,5 +183,10 @@ export const CASE_INSENSITIVE_BY_DECISION: CaseSensitiveColumn[] = [
     table: 'ProviderOperation',
     column: 'providerCode',
     why: 'enum-like driver code we normalise ourselves',
+  },
+  {
+    table: 'ShipmentEvent',
+    column: 'dedupeKey',
+    why: 'unique per shipment only, built from its AWB, scan date, status code and position (or a lowercase digest): folding case cannot merge two scans of one shipment',
   },
 ];

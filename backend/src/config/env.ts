@@ -269,6 +269,20 @@ const envSchema = z
     LISTING_RECONCILE_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(60),
     LISTING_RECONCILE_LEASE_SECONDS: z.coerce.number().int().min(30).max(3_600).default(300),
 
+    /*
+     * A-129 - the transactional outbox (events/outbox.ts; not the development mail outbox of
+     * BC-28). A delivery holds its row for OUTBOX_LEASE_SECONDS; a failed one is retried after
+     * OUTBOX_RETRY_BASE_SECONDS doubling per attempt (with jitter) up to OUTBOX_RETRY_MAX_SECONDS,
+     * and after OUTBOX_MAX_ATTEMPTS claims the row is DEAD and on the attention queue. The API
+     * delivers what its own request wrote for at most OUTBOX_FAST_PATH_BUDGET_MS after the
+     * response (0: never; the worker's outbox-drain job delivers everything).
+     */
+    OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(50).default(8),
+    OUTBOX_RETRY_BASE_SECONDS: z.coerce.number().int().min(1).max(3_600).default(15),
+    OUTBOX_RETRY_MAX_SECONDS: z.coerce.number().int().min(1).max(86_400).default(1_800),
+    OUTBOX_LEASE_SECONDS: z.coerce.number().int().min(10).max(3_600).default(120),
+    OUTBOX_FAST_PATH_BUDGET_MS: z.coerce.number().int().min(0).max(60_000).default(3_000),
+
     // --- cart, wishlist, addresses (Prompt 8) ---
     CART_COOKIE_NAME: z.string().min(1).max(40).default('cw_cart'),
     CART_COOKIE_SECRET: z.string().min(8).default('dev_cart_secret_change_me'),
