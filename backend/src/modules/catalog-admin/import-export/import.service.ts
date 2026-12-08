@@ -324,6 +324,23 @@ async function liveId(
   return found.id;
 }
 
+/**
+ * A slug made from a cell. A text with no letter or digit makes none: the row is refused on
+ * `slug`, the column that fixes it, whether the text was the slug or the name it falls back to.
+ */
+function slugOf(value: string, from: 'slug' | 'name'): string {
+  try {
+    return slugify(value);
+  } catch {
+    throw new RowError(
+      'slug',
+      from === 'slug'
+        ? `"${value}" has no letter or digit to make a slug from`
+        : `the name "${value}" has no letter or digit to make a slug from; fill in slug`,
+    );
+  }
+}
+
 /** Validated exactly like the admin API; the first issue is reported against its CSV column. */
 function parseRow<S extends z.ZodTypeAny>(
   schema: S,
@@ -499,7 +516,11 @@ const writers: Record<ImportEntity, Writer> = {
       categoryIds = slugs.map((slug) => bySlug.get(slug)!);
     }
 
-    const slug = existing ? null : slugify(data.slug || data.name!);
+    const slug = existing
+      ? null
+      : data.slug
+        ? slugOf(data.slug, 'slug')
+        : slugOf(data.name!, 'name');
     if (slug && (await tx.product.findFirst({ where: { slug }, select: { id: true } }))) {
       throw new RowError('slug', `slug "${slug}" is already in use`);
     }
@@ -683,7 +704,7 @@ const writers: Record<ImportEntity, Writer> = {
     const c = cells(data);
     if (!data.slug) throw new RowError('slug', 'slug is required');
 
-    const slug = slugify(data.slug);
+    const slug = slugOf(data.slug, 'slug');
     const existing = await tx.category.findFirst({
       where: { slug },
       select: {

@@ -687,6 +687,40 @@ describe('reading an import file', () => {
     expect(firstFails.successRows).toBe(0);
     expect(await prisma.category.count({ where: { slug: { in: [`ix-rb-two-${tag}`] } } })).toBe(0);
   });
+
+  it('refuses a slug with no letter or digit in it on the slug column', async () => {
+    await expectRefusals(
+      'CATEGORY',
+      ['slug', 'name'],
+      [
+        {
+          cells: { slug: '!!!', name: 'IX Bangs' },
+          column: 'slug',
+          message: '"!!!" has no letter or digit to make a slug from',
+        },
+      ],
+      [{ slug: `ix-slug-ok-${tag}`, name: 'IX Slug OK' }],
+    );
+
+    // A product's slug falls back to its name: a name with nothing to make one from asks for it.
+    await expectRefusals(
+      'PRODUCT',
+      ['sku', 'slug', 'name'],
+      [
+        {
+          cells: { sku: `IX-SLUG-STARS-${TAG}`, slug: '***', name: 'IX Stars' },
+          column: 'slug',
+          message: '"***" has no letter or digit to make a slug from',
+        },
+        {
+          cells: { sku: `IX-SLUG-BANGS-${TAG}`, name: '!!' },
+          column: 'slug',
+          message: 'the name "!!" has no letter or digit to make a slug from; fill in slug',
+        },
+      ],
+      [{ sku: `IX-SLUG-FINE-${TAG}`, name: 'IX Slug Fine' }],
+    );
+  });
 });
 
 describe('PRODUCT import', () => {
