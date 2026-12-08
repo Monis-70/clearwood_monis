@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 
 import type { Category } from '@prisma/client';
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { outbox } from '../src/events/outbox';
+import { passwordService } from '../src/modules/auth/password.service';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
 import { categoryService } from '../src/services/category.service';
@@ -195,5 +197,92 @@ describe('computed in the refresh, never per request', () => {
 
     const after = await prisma.category.findUniqueOrThrow({ where: { id: B.id } });
     expect(after.listingCountCache).toBe(2);
+  });
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  // No recount a test's writes asked for may run into the next test.
+  await outbox.settled();
+});
+
+async function adminSession(): Promise<{ cookie: string; csrf: string }> {
+  const email = `lc.catalog.${tag}@clearwood.local`;
+  const password = 'Rosewood-Teak-2026';
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'CATALOG_MANAGER' } });
+  await prisma.adminUser.create({
+    data: {
+      email,
+      name: 'Counts admin',
+      status: 'ACTIVE',
+      passwordHash: await passwordService.hash(password),
+      roles: { create: { roleId: role.id } },
+    },
+  });
+  const login = await request(app).post(`${API}/admin/auth/login`).send({ email, password });
+  expect(login.status, JSON.stringify(login.body)).toBe(200);
+  const raw = login.headers['set-cookie'];
+  const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return {
+    cookie: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+    csrf:
+      cookies
+        .find((cookie) => cookie.startsWith('cw_adm_csrf='))
+        ?.split(';')[0]
+        ?.split('=')[1] ?? '',
+  };
+}
+
+describe('the admin tree rolls the counts up too (UX-54, BC-56)', () => {
+  it('answers each category its subtree count, right after concurrent membership writes', async () => {
+    const P = await category('ux54-root');
+    const Q = await category('ux54-q', P);
+    const Q1 = await category('ux54-q1', Q);
+    const S = await category('ux54-s', P);
+    const ids: string[] = [];
+    for (let index = 0; index < 6; index += 1) ids.push(await product(`ux54-${index}`, [S.id]));
+    const session = await adminSession();
+    /** As a client does: a write that met another one's lock is asked to retry (409 WRITE_CONFLICT). */
+    const fileUnder = async (id: string, categoryId: string) => {
+      for (let attempt = 1; ; attempt += 1) {
+        const answer = await request(app)
+          .put(`${API}/admin/catalog/products/${id}/categories`)
+          .set('Cookie', session.cookie)
+          .set('X-CSRF-Token', session.csrf)
+          .send({ primaryCategoryId: categoryId });
+        if (answer.status !== 409 || attempt === 5) return answer;
+        expect(answer.body.error.code).toBe('WRITE_CONFLICT');
+      }
+    };
+
+    // Six products filed at once: three into the grandchild, three left in S.
+    const moved = await Promise.all(
+      ids.map((id, index) => fileUnder(id, index % 2 === 0 ? Q1.id : S.id)),
+    );
+    for (const answer of moved) expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+    await outbox.settled();
+
+    const tree = await request(app)
+      .get(`${API}/admin/catalog/categories/tree`)
+      .set('Cookie', session.cookie);
+    expect(tree.status).toBe(200);
+    const byId = new Map(
+      (tree.body.data as { id: string; listingCount: number; productCountCache: number }[]).map(
+        (row) => [row.id, row],
+      ),
+    );
+
+    // A parent reads its whole subtree, not the 0 products linked to it directly.
+    expect(byId.get(P.id)).toMatchObject({ productCountCache: 0, listingCount: 6 });
+    expect(byId.get(Q.id)).toMatchObject({ productCountCache: 0, listingCount: 3 });
+    expect(byId.get(Q1.id)).toMatchObject({ productCountCache: 3, listingCount: 3 });
+    expect(byId.get(S.id)).toMatchObject({ productCountCache: 3, listingCount: 3 });
+    // The same number the storefront listing answers.
+    expect(byId.get(P.id)?.listingCount).toBe(await listingTotal(P.slug));
+
+    const detail = await request(app)
+      .get(`${API}/admin/catalog/categories/${Q.id}`)
+      .set('Cookie', session.cookie);
+    expect(detail.body.data).toMatchObject({ productCountCache: 0, listingCount: 3 });
   });
 });

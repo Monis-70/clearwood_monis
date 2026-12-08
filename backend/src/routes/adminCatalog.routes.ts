@@ -114,7 +114,18 @@ const adminCategorySchema = registry.register(
     kind: z.string(),
     isActive: z.boolean(),
     childCount: z.number().int(),
-    productCountCache: z.number().int(),
+    productCountCache: z
+      .number()
+      .int()
+      .describe('The live products linked to this category itself, its subcategories not counted'),
+    listingCount: z
+      .number()
+      .int()
+      .describe(
+        'UX-54: the distinct live products its storefront listing shows, live subcategories ' +
+          'included (the tree node listingCount); recomputed by the writes that move it and by ' +
+          'the listing reconciler, never per request',
+      ),
     version: z.number().int(),
   }),
 );

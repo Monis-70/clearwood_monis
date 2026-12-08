@@ -35,7 +35,14 @@ export interface AdminCategoryDto {
   seoDescription: string | null;
   seoKeywords: string | null;
   deleteStrategyNote: string | null;
+  /** The live products linked to this category itself (its subcategories are not counted). */
   productCountCache: number;
+  /**
+   * UX-54 (BC-56) - the distinct live products this category's storefront listing shows, its live
+   * subcategories included: the tree node's `listingCount`. Recomputed by the writes that move it
+   * and by the listing reconciler, never per request; 0 for a category not on the storefront.
+   */
+  listingCount?: number;
   childCount: number;
   version: number;
   createdAt: string;

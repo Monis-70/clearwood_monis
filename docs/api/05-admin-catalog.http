@@ -17,7 +17,9 @@ Content-Type: application/json
 ###
 @csrf = {{adminLogin.response.headers.$['set-cookie'][2]}}
 
-### 2. The admin tree (inactive rows included)
+### 2. The admin tree (inactive rows included). UX-54: `listingCount` is each category's rolled-up
+### count, its live subcategories included (what its storefront listing shows); `productCountCache`
+### stays the products linked to it directly, so a parent such as Sofas no longer reads 0.
 # @name tree
 GET {{api}}/admin/catalog/categories/tree
 

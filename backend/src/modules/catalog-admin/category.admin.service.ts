@@ -66,6 +66,8 @@ export async function toAdminDto(category: Category): Promise<AdminCategoryDto> 
     seoKeywords: category.seoKeywords,
     deleteStrategyNote: category.deleteStrategyNote,
     productCountCache: category.productCountCache,
+    // Until the first refresh after the column arrived, the direct count stands in (BC-12).
+    listingCount: category.listingCountCache ?? category.productCountCache,
     childCount: await categoryRepository.countChildren(category.id),
     version: category.version,
     createdAt: category.createdAt.toISOString(),
@@ -99,6 +101,7 @@ function dtoSync(category: Category, childCount: number): AdminCategoryDto {
     seoKeywords: category.seoKeywords,
     deleteStrategyNote: category.deleteStrategyNote,
     productCountCache: category.productCountCache,
+    listingCount: category.listingCountCache ?? category.productCountCache,
     childCount,
     version: category.version,
     createdAt: category.createdAt.toISOString(),
