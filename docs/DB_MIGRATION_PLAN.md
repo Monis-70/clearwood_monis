@@ -594,6 +594,21 @@ list).
   it again); an import whose commit was queued stays VALIDATED (commit it with its file through the
   synchronous route); files left in private `imports/` may be deleted.
 
+## 4y. `20261208125000_cod_confirmation_template` (production program Phases 4–5, AUDIT A-183)
+
+Data only: one `NotificationTemplate` row, `ORDER_CONFIRMED_COD` / `EMAIL` ("Order {{orderNumber}}
+is confirmed. You pay {{amountDue}} when it is delivered."), the confirmation a cash-on-delivery
+order gets instead of the payment one. It ships as a migration because a deploy runs migrations,
+never the seed; every install runs it before seeding, so the seed does not repeat it.
+
+- Create-only: `INSERT … SELECT … WHERE NOT EXISTS` on the unique (`event`, `channel`), so a row an
+  admin already wrote is never touched and a second run does nothing.
+- Online safety: one row; the previous release never sends the event, so it is inert until the new
+  code runs.
+- After deploying: nothing to run. The admin can reword it like any template.
+- Rollback: `DELETE FROM NotificationTemplate WHERE event = 'ORDER_CONFIRMED_COD'`; the previous
+  release sends COD orders no confirmation (as before).
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
