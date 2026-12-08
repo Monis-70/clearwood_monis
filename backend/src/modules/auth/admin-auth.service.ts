@@ -5,7 +5,7 @@ import type { Request, Response } from 'express';
 import type { AdminUserStatus, AuthRealm, PrincipalType } from '@shared/enums';
 import type { AdminMeDto, AdminUserDto, SessionDto } from '@shared/types/auth';
 
-import { env, isProduction } from '../../config/env';
+import { isProduction } from '../../config/env';
 import { logger } from '../../config/logger';
 import { mailer } from '../../container';
 import {
@@ -23,6 +23,7 @@ import { auditService } from './audit.service';
 import { cookieService } from './cookie.service';
 import { passwordService } from './password.service';
 import { rbacService } from './rbac.service';
+import { signInThrottleService, type SignInAttempt } from './signInThrottle.service';
 import { tokenService } from './token.service';
 
 const REALM: AuthRealm = 'ADMIN';
@@ -58,31 +59,25 @@ function newOpaqueToken(): string {
 }
 
 /**
- * A-019: a wrong current password on change-password counts toward the sign-in lock, so a hijacked
- * session guesses no faster than the sign-in form. The count is atomic and the lock is decided on
- * the counted total, so parallel guesses cannot step over the threshold or lift a lock.
+ * A-019, A-020: a wrong current password on change-password counts in the sign-in throttle of the
+ * account and this client, so a hijacked session guesses no faster than the sign-in form - and,
+ * like every sign-in failure, never ends a session or locks the account.
  */
 async function countWrongCurrentPassword(
   req: Request,
   user: { id: string; email: string },
+  attempt: SignInAttempt,
 ): Promise<void> {
-  const counted = await adminUserRepository.countFailedAttempt(user.id);
-  const lockedOut = counted.failedLoginCount >= env.LOGIN_MAX_ATTEMPTS;
-  if (lockedOut) {
-    await adminUserRepository.lockUntil(
-      user.id,
-      new Date(Date.now() + env.LOGIN_LOCK_MINUTES * 60_000),
-    );
-  }
   const context = requestContext(req);
   await loginAttemptRepository.record({
     realm: REALM,
     identifier: user.email,
     success: false,
-    reason: lockedOut ? 'CHANGE_PASSWORD_LOCKED_OUT' : 'CHANGE_PASSWORD_BAD_CURRENT',
+    reason: attempt.startedCooldown ? 'CHANGE_PASSWORD_COOLDOWN' : 'CHANGE_PASSWORD_BAD_CURRENT',
     ip: context.ip,
     userAgent: context.userAgent,
   });
+  await signInThrottleService.failed(req, attempt);
 }
 
 /**
@@ -132,6 +127,14 @@ export const adminAuthService = {
     const context = { ...requestContext(req), deviceLabel: input.deviceLabel ?? null };
     const user = await adminUserRepository.findByEmail(input.email);
 
+    // A-020: counted before anything is checked, per account and client; while this client cools
+    // down the attempt is refused (429 SIGN_IN_COOLDOWN), whether or not the account exists.
+    const attempt = await signInThrottleService.claim(req, {
+      realm: REALM,
+      accountId: user?.id ?? null,
+      identifier: input.email,
+    });
+
     const fail = async (reason: string): Promise<never> => {
       await loginAttemptRepository.record({
         realm: REALM,
@@ -153,6 +156,7 @@ export const adminAuthService = {
         userAgent: context.userAgent,
         meta: { reason },
       });
+      await signInThrottleService.failed(req, attempt);
       // Identical message for every failure — never reveal whether the account exists.
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Email or password is incorrect');
     };
@@ -162,13 +166,6 @@ export const adminAuthService = {
       return fail('NO_SUCH_ACCOUNT');
     }
 
-    if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
-      await passwordService.verifyDummy(input.password);
-      throw new AppError(401, 'ACCOUNT_LOCKED', 'Too many attempts — this account is locked', {
-        lockedUntil: user.lockedUntil.toISOString(),
-      });
-    }
-
     // ACTIVE only. INVITED has no usable password until the invite is accepted.
     if (user.status !== 'ACTIVE') {
       await passwordService.verifyDummy(input.password);
@@ -176,13 +173,7 @@ export const adminAuthService = {
     }
 
     if (!(await passwordService.verify(user.passwordHash, input.password))) {
-      const attempts = user.failedLoginCount + 1;
-      const locked =
-        attempts >= env.LOGIN_MAX_ATTEMPTS
-          ? new Date(Date.now() + env.LOGIN_LOCK_MINUTES * 60_000)
-          : null;
-      await adminUserRepository.registerFailedLogin(user.id, locked);
-      return fail(locked ? 'LOCKED_OUT' : 'BAD_PASSWORD');
+      return fail(attempt.startedCooldown ? 'COOLDOWN_STARTED' : 'BAD_PASSWORD');
     }
 
     /*
@@ -205,6 +196,7 @@ export const adminAuthService = {
     }
 
     const fresh = (await adminUserRepository.findById(user.id))!;
+    await signInThrottleService.succeeded(attempt);
     await adminUserRepository.registerSuccessfulLogin(user.id, context.ip);
     await loginAttemptRepository.record({
       realm: REALM,
@@ -382,12 +374,18 @@ export const adminAuthService = {
     const user = await adminUserRepository.findById(auth.principalId);
     if (!user) throw AppError.notFound('Account not found');
 
+    const attempt = await signInThrottleService.claim(req, {
+      realm: REALM,
+      accountId: user.id,
+      identifier: user.email,
+    });
     if (!(await passwordService.verify(user.passwordHash, input.currentPassword))) {
-      await countWrongCurrentPassword(req, user);
+      await countWrongCurrentPassword(req, user, attempt);
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Your current password is incorrect', {
         field: 'currentPassword',
       });
     }
+    await signInThrottleService.succeeded(attempt);
 
     // Clearing mustChangePassword while keeping the same secret would make the flag cosmetic.
     if (input.newPassword === input.currentPassword) {
@@ -410,6 +408,8 @@ export const adminAuthService = {
       failedLoginCount: 0,
       lockedUntil: null,
     });
+    // A-020: every count on the account was about the old password.
+    await signInThrottleService.clearAccount(REALM, user.id);
 
     // Every other device is signed out; the current session keeps working.
     await tokenService.revokeAllForPrincipal(
@@ -520,6 +520,8 @@ export const adminAuthService = {
 
     await verificationTokenRepository.consume(record.id);
     await tokenService.revokeAllForPrincipal(PRINCIPAL, user.id, 'PASSWORD_RESET');
+    // A-020: a new password lifts every sign-in cooldown on the account.
+    await signInThrottleService.clearAccount(REALM, user.id);
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_RESET',

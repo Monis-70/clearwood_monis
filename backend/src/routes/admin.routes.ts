@@ -174,6 +174,28 @@ const auditLogSchema = registry.register(
 
 const loginResponseSchema = adminMeSchema.extend({ tokens: tokensSchema });
 
+/**
+ * A-020 (lead decision D5): what a sign-in answers while this browser or network cools down on the
+ * account - the account itself is never locked, and no session ends.
+ */
+const signInCooldown = {
+  429: jsonContent(
+    errorBodySchema,
+    'SIGN_IN_COOLDOWN: this client is cooling down on the account - `Retry-After` and ' +
+      '`details { retryAfterSeconds, until }` say when to try again (`SignInCooldownDetails`). ' +
+      'RATE_LIMITED: a request limiter.',
+  ),
+};
+
+/** A-020 - the throttle, as each credential route's description gives it. */
+const THROTTLE_RULES =
+  'A-020: every attempt is counted, before it is checked, per account and client (an IPv4 ' +
+  'address, or an IPv6 /64). `LOGIN_MAX_ATTEMPTS` (5) failures cool THAT client down for ' +
+  '`LOGIN_COOLDOWN_SECONDS` (60): 429 SIGN_IN_COOLDOWN, the right password included; each later ' +
+  'cooldown is twice as long, at most `LOGIN_LOCK_MINUTES` (15); failures during one do not ' +
+  'extend it; `LOGIN_THROTTLE_DECAY_HOURS` (24) without a failure start afresh, and a success ' +
+  'or a new password does at once. Never an account-wide lock, and no session ends.';
+
 function path(suffix: string): string {
   return `${ADMIN_PREFIX}${suffix}`;
 }
@@ -185,12 +207,14 @@ registry.registerPath({
   summary: 'Sign in to the admin panel',
   description:
     'Sets cw_adm_at / cw_adm_rt (httpOnly) and cw_adm_csrf (readable) on the /api/v1/admin path. ' +
-    'Responses are identical for unknown accounts and wrong passwords.',
+    'Responses are identical for unknown accounts and wrong passwords, the cooldown included. ' +
+    THROTTLE_RULES,
   request: { body: { content: { 'application/json': { schema: adminLoginSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(loginResponseSchema), 'Signed in'),
     ...unauthorised,
     ...commonErrorResponses,
+    ...signInCooldown,
   },
 });
 
@@ -230,15 +254,18 @@ registry.registerPath({
   description:
     'Open while `mustChangePassword` is set, and clears it. Signs every other device out; this ' +
     'session keeps working. The new password must differ from the current one and can never be ' +
-    'the published placeholder (422). A-019: limited per account, and a wrong current password ' +
-    '(401 INVALID_CREDENTIALS) counts toward the sign-in lock - after `LOGIN_MAX_ATTEMPTS` of them ' +
-    'the account is locked for `LOGIN_LOCK_MINUTES` and every request answers 401 ACCOUNT_LOCKED; ' +
-    'the right password clears the count. Unknown body keys: 422.',
+    'the published placeholder (422). A-019: limited per account, and the current password is ' +
+    'checked like a sign-in: a wrong one (401 INVALID_CREDENTIALS) counts in the same throttle of ' +
+    'the account and this client, and after `LOGIN_MAX_ATTEMPTS` of them this client answers 429 ' +
+    'SIGN_IN_COOLDOWN here and at the sign-in form until the cooldown ends - the session itself ' +
+    'keeps working (A-020). A new password lifts every cooldown on the account. Unknown body keys: ' +
+    '422.',
   request: { body: { content: { 'application/json': { schema: changePasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ changed: z.literal(true) })), 'Changed'),
     ...unauthorised,
     ...commonErrorResponses,
+    ...signInCooldown,
   },
 });
 
@@ -263,9 +290,9 @@ registry.registerPath({
   tags: ['Admin auth'],
   summary: 'Choose a new password with an emailed reset or invitation token',
   description:
-    'Clears any sign-in lock and `mustChangePassword`, activates an invited account and signs ' +
-    'every session out. An unknown, used or expired token: 400 RESET_TOKEN_INVALID. A-019: ' +
-    'limited per client and token; unknown body keys: 422.',
+    'Clears any sign-in cooldown on the account (A-020) and `mustChangePassword`, activates an ' +
+    'invited account and signs every session out. An unknown, used or expired token: 400 ' +
+    'RESET_TOKEN_INVALID. A-019: limited per client and token; unknown body keys: 422.',
   request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),
@@ -340,8 +367,9 @@ registry.registerPath({
   description:
     'Requires `system.user.update` and holding every permission the target holds (so only a ' +
     'SUPER_ADMIN can set a SUPER_ADMIN\u2019s password). Not for your own account \u2014 use ' +
-    '/auth/change-password. Ends all of the target\u2019s sessions and requires them to choose a ' +
-    'new password at sign-in. Audited as CRITICAL.',
+    '/auth/change-password. Ends all of the target\u2019s sessions, lifts every sign-in cooldown ' +
+    'on the account (A-020) and requires them to choose a new password at sign-in. Audited as ' +
+    'CRITICAL.',
   request: {
     params: idParamSchema,
     body: jsonContent(adminPasswordSetSchema, 'The new password (password policy applies)'),

@@ -181,8 +181,17 @@ const envSchema = z
     CSRF_ENABLED: z.enum(['true', 'false']).default('true'),
 
     PASSWORD_MIN_LENGTH: z.coerce.number().int().min(8).max(128).default(10),
+    /**
+     * A-020 (lead decision D5) - sign-in throttling per account and client, never an account-wide
+     * lock: this many failures from one client start a cooldown for that client only...
+     */
     LOGIN_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(50).default(5),
+    /** ...the longest a cooldown lasts, however often it has doubled (minutes)... */
     LOGIN_LOCK_MINUTES: z.coerce.number().int().min(1).max(1440).default(15),
+    /** ...the first one (seconds); each later one is twice the one before... */
+    LOGIN_COOLDOWN_SECONDS: z.coerce.number().int().min(10).max(3_600).default(60),
+    /** ...and this long without a failure forgets the count and the doubling (hours). */
+    LOGIN_THROTTLE_DECAY_HOURS: z.coerce.number().int().min(1).max(720).default(24),
     AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(10),
     AUTH_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(60_000),
 
@@ -540,6 +549,15 @@ const envSchema = z
         code: z.ZodIssueCode.custom,
         path: ['PAYMENT_PROVIDER_BUDGET_MS'],
         message: `must be below REQUEST_DEADLINE_MS (${value.REQUEST_DEADLINE_MS}), so a request has time to record what its provider call did`,
+      });
+    }
+
+    // A-020: the first cooldown cannot be longer than the longest one.
+    if (value.LOGIN_COOLDOWN_SECONDS > value.LOGIN_LOCK_MINUTES * 60) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['LOGIN_COOLDOWN_SECONDS'],
+        message: `must be at most LOGIN_LOCK_MINUTES (${value.LOGIN_LOCK_MINUTES}) in seconds, the longest a sign-in cooldown lasts`,
       });
     }
 

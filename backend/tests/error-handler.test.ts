@@ -81,6 +81,18 @@ describe('database availability failures answer 503 with Retry-After (A-053)', (
     expect(response.status).toBe(503);
     expect(Number(response.headers['retry-after'])).toBeGreaterThan(0);
   });
+
+  it('sends the wait a 429 names as Retry-After, and none it does not name (A-020)', async () => {
+    const named = await request(
+      appThrowing(new AppError(429, 'SIGN_IN_COOLDOWN', 'Wait').retryAfter(89.2)),
+    ).get('/boom');
+    expect(named.status).toBe(429);
+    expect(named.headers['retry-after']).toBe('90');
+
+    const unnamed = await request(appThrowing(AppError.tooManyRequests())).get('/boom');
+    expect(unnamed.status).toBe(429);
+    expect(unnamed.headers['retry-after']).toBeUndefined();
+  });
 });
 
 describe('the rest of the database errors say whose fault they are (A-053)', () => {

@@ -10,6 +10,9 @@ import { passwordService } from '../src/modules/auth/password.service';
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 
 const app = createApp();
+/** The same API behind a proxy it trusts: `X-Forwarded-For` decides who the client is. */
+const proxied = createApp();
+proxied.set('trust proxy', ['loopback']);
 
 async function requestOtp(destination: string, purpose = 'LOGIN') {
   const payload = destination.includes('@') ? { email: destination } : { phone: destination };
@@ -101,10 +104,14 @@ describe('customer OTP flow', () => {
     expect(fifth.status).toBe(429);
     expect(fifth.body.error.code).toBe('OTP_ATTEMPTS_EXCEEDED');
 
+    // The code is burnt, and five failures cooled this client down on the account (A-020).
+    const challenge = await prisma.otpChallenge.findFirstOrThrow({ where: { destination } });
+    expect(challenge.consumedAt).not.toBeNull();
     const sixth = await request(app)
       .post('/api/v1/auth/otp/verify')
       .send({ destination, code: '000000', purpose: 'LOGIN' });
-    expect(sixth.status).toBe(400);
+    expect(sixth.status).toBe(429);
+    expect(sixth.body.error.code).toBe('SIGN_IN_COOLDOWN');
   });
 
   it('enforces the resend cooldown', async () => {
@@ -151,11 +158,19 @@ describe('customer OTP flow', () => {
 /* -------------------------------------------- A-002: guesses spent atomically */
 
 describe('one-time code guesses are spent atomically (A-002)', () => {
-  const verify = (destination: string, code: string) =>
-    request(app)
+  /**
+   * Every guess from a client of its own: one client is cooled down after five failures (A-020),
+   * and what is measured here is the code's own attempt count, whoever guesses.
+   */
+  let guesser = 0;
+  const verify = (destination: string, code: string) => {
+    guesser += 1;
+    return request(proxied)
       .post('/api/v1/auth/otp/verify')
+      .set('X-Forwarded-For', `198.51.100.${guesser % 250}`)
       .send({ destination, code, purpose: 'LOGIN' })
       .then((response) => response);
+  };
 
   const wrongFor = (code: string) => (code === '000000' ? '111111' : '000000');
 

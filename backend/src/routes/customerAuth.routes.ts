@@ -119,6 +119,30 @@ function path(suffix: string): string {
   return `${API_PREFIX}/auth${suffix}`;
 }
 
+/**
+ * A-020 (lead decision D5): what a sign-in answers while this browser or network cools down on the
+ * account - the account itself is never locked, and no session ends.
+ */
+const signInCooldown = {
+  429: jsonContent(
+    errorBodySchema,
+    'SIGN_IN_COOLDOWN: this client is cooling down on the account - `Retry-After` and ' +
+      '`details { retryAfterSeconds, until }` say when to try again (`SignInCooldownDetails`). ' +
+      'Other 429s: a request limiter (RATE_LIMITED) or the code endpoints\u2019 own budgets.',
+  ),
+};
+
+/** A-020 - the throttle, as each credential route's description gives it. */
+const THROTTLE_RULES =
+  'A-020: every attempt is counted, before it is checked, per account and client (an IPv4 ' +
+  'address, or an IPv6 /64); a password and a one-time code count in the same throttle, and the ' +
+  'email and the phone are one account. `LOGIN_MAX_ATTEMPTS` (5) failures cool THAT client down ' +
+  'for `LOGIN_COOLDOWN_SECONDS` (60): 429 SIGN_IN_COOLDOWN, the right credential included; each ' +
+  'later cooldown is twice as long, at most `LOGIN_LOCK_MINUTES` (15); failures during one do ' +
+  'not extend it; `LOGIN_THROTTLE_DECAY_HOURS` (24) without a failure start afresh, and a success ' +
+  'or a new password does at once. Never an account-wide lock, and no session ends; an ' +
+  'identifier no account has is slowed down exactly the same.';
+
 registry.registerPath({
   method: 'post',
   path: path('/login'),
@@ -126,12 +150,14 @@ registry.registerPath({
   summary: 'Sign in with email or phone plus password',
   description:
     'Sets cw_cus_at / cw_cus_rt (httpOnly) and cw_cus_csrf (readable) on `/`. A guest cart on the ' +
-    'cart cookie is merged into the account and the report answered as `mergeReport` (BC-26).',
+    'cart cookie is merged into the account and the report answered as `mergeReport` (BC-26). ' +
+    THROTTLE_RULES,
   request: { body: { content: { 'application/json': { schema: customerLoginSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(customerSignInSchema), 'Signed in'),
     ...unauthorised,
     ...commonErrorResponses,
+    ...signInCooldown,
   },
 });
 
@@ -185,11 +211,13 @@ registry.registerPath({
     'A CONTACT_CHANGE code never signs in (422). A-002: every guess spends one attempt before ' +
     'the code is compared, atomically, so guesses sent at once cannot share one; past the cap ' +
     '429 OTP_ATTEMPTS_EXCEEDED, and the right code sent twice at once signs in once. A guest ' +
-    'cart is merged as on login (`mergeReport`, BC-26).',
+    'cart is merged as on login (`mergeReport`, BC-26). ' +
+    THROTTLE_RULES,
   request: { body: { content: { 'application/json': { schema: otpVerifySchema } } } },
   responses: {
     200: jsonContent(successBodySchema(customerSignInSchema), 'Signed in'),
     ...commonErrorResponses,
+    ...signInCooldown,
   },
 });
 
@@ -250,15 +278,18 @@ registry.registerPath({
   tags: ['Customer auth'],
   summary: 'Change the signed-in customer’s password',
   description:
-    'Signs every other device out; this session keeps working. A-019: limited per account, and a ' +
-    'wrong current password (401 INVALID_CREDENTIALS) counts toward the sign-in lock - after ' +
-    '`LOGIN_MAX_ATTEMPTS` of them the account is locked for `LOGIN_LOCK_MINUTES` and every request ' +
-    'answers 401 ACCOUNT_LOCKED; the right password clears the count. Unknown body keys: 422.',
+    'Signs every other device out; this session keeps working. A-019: limited per account, and ' +
+    'the current password is checked like a sign-in: a wrong one (401 INVALID_CREDENTIALS) counts ' +
+    'in the same throttle of the account and this client, and after `LOGIN_MAX_ATTEMPTS` of them ' +
+    'this client answers 429 SIGN_IN_COOLDOWN here and at the sign-in form until the cooldown ' +
+    'ends - the session itself keeps working (A-020). A new password lifts every cooldown on the ' +
+    'account. Unknown body keys: 422.',
   request: { body: { content: { 'application/json': { schema: changePasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ changed: z.literal(true) })), 'Changed'),
     ...unauthorised,
     ...commonErrorResponses,
+    ...signInCooldown,
   },
 });
 
@@ -285,8 +316,9 @@ registry.registerPath({
   tags: ['Customer auth'],
   summary: 'Choose a new password with the emailed token',
   description:
-    'Clears any sign-in lock and signs every session out. An unknown, used or expired token: 400 ' +
-    'RESET_TOKEN_INVALID. A-019: limited per client and token; unknown body keys: 422.',
+    'Clears any sign-in cooldown on the account (A-020) and signs every session out. An unknown, ' +
+    'used or expired token: 400 RESET_TOKEN_INVALID. A-019: limited per client and token; unknown ' +
+    'body keys: 422.',
   request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),
@@ -431,10 +463,12 @@ registry.registerPath({
     '`password`, or a fresh one-time `code` requested with purpose `ACCOUNT_CLOSE` plus the ' +
     '`destination` `POST /auth/otp/request` answered (the account\u2019s own email or phone; ' +
     'codes are off in production while OTP_DRIVER=log: 404 CAPABILITY_OFF). A wrong password is ' +
-    '401 INVALID_CREDENTIALS and counts toward the sign-in lock; an account without a password ' +
+    '401 INVALID_CREDENTIALS and counts in the sign-in throttle of the account and this client ' +
+    '(429 SIGN_IN_COOLDOWN after `LOGIN_MAX_ATTEMPTS`, A-020); an account without a password ' +
     'must use a code (422). In one transaction: every session is revoked; the name, email, phone ' +
     'and password are erased and the account is CLOSED (the email and phone are free for a new ' +
-    'account); addresses, wishlists and recently viewed are removed; carts and checkout sessions ' +
+    'account); addresses, wishlists, recently viewed and sign-in cooldowns are removed; carts and ' +
+    'checkout sessions ' +
     'are unlinked and stripped of contact details; an audit row is written. Orders, their ' +
     'addresses and tax documents are kept as statutory records (GST), anonymised by the account ' +
     'they point to. The cookies are cleared and every token of the account stops working at ' +
@@ -446,6 +480,7 @@ registry.registerPath({
     400: jsonContent(errorBodySchema, 'OTP_INVALID'),
     ...unauthorised,
     ...commonErrorResponses,
+    ...signInCooldown,
     422: jsonContent(errorBodySchema, 'VALIDATION_ERROR (confirmation, destination, no password)'),
   },
 });

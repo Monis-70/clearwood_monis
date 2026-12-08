@@ -22,7 +22,8 @@ interface NormalisedError {
 
 /**
  * S5 / A-053: how long a client should wait before trying a request the server could not serve.
- * Every 503 carries it; an error may name its own (`retryAfterSeconds`).
+ * Every 503 carries it; an error may name its own (`retryAfterSeconds`), and a 429 that names one
+ * (a sign-in cooldown, A-020) carries it too.
  */
 const DEFAULT_RETRY_AFTER_SECONDS = 5;
 
@@ -335,13 +336,15 @@ export function errorHandler(
     return;
   }
 
-  if (normalised.statusCode === 503) {
+  if (normalised.statusCode === 503 || normalised.statusCode === 429) {
     const named = (error as { retryAfterSeconds?: unknown } | null)?.retryAfterSeconds;
     const seconds =
       typeof named === 'number' && Number.isInteger(named) && named > 0
         ? named
-        : DEFAULT_RETRY_AFTER_SECONDS;
-    res.setHeader('Retry-After', String(seconds));
+        : normalised.statusCode === 503
+          ? DEFAULT_RETRY_AFTER_SECONDS
+          : null;
+    if (seconds !== null) res.setHeader('Retry-After', String(seconds));
   }
 
   res.status(normalised.statusCode).json(body);

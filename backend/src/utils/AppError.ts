@@ -10,6 +10,8 @@ export class AppError extends Error {
   readonly details: unknown | null;
   /** `false` marks a bug rather than a handled business condition. */
   readonly isOperational: boolean;
+  /** S5 - how long to wait before trying again; the error handler sends it as `Retry-After`. */
+  retryAfterSeconds: number | null = null;
 
   constructor(
     statusCode: number,
@@ -25,6 +27,12 @@ export class AppError extends Error {
     this.details = details;
     this.isOperational = isOperational;
     Error.captureStackTrace?.(this, AppError);
+  }
+
+  /** Names the wait a 429 or a 503 answers with in `Retry-After` (whole seconds, at least 1). */
+  retryAfter(seconds: number): this {
+    this.retryAfterSeconds = Math.max(1, Math.ceil(seconds));
+    return this;
   }
 
   static badRequest(message: string, code = 'BAD_REQUEST', details: unknown = null): AppError {

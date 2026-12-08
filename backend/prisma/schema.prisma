@@ -1329,6 +1329,38 @@ model LoginAttempt {
   @@index([createdAt])
 }
 
+/// A-020 (lead decision D5) - sign-in throttling per account AND client, never an account-wide
+/// lock. One row per realm, account and client (the canonical limiter key: an IPv4 address, or an
+/// IPv6 /64). A password or one-time-code attempt is counted BEFORE it is checked, by one
+/// predicated UPDATE that refuses while `cooldownUntil` is in the future
+/// (signInThrottle.repository `claim`): the LOGIN_MAX_ATTEMPTS-th failure starts a cooldown of
+/// LOGIN_COOLDOWN_SECONDS doubled `level` times, at most LOGIN_LOCK_MINUTES; an ended cooldown
+/// restarts the count; LOGIN_THROTTLE_DECAY_HOURS without a failure forget the count and the
+/// level; a success deletes the row. An identifier no account has is throttled the same way under
+/// `accountKey` "~" and a digest of it, so the answers never tell whether an account exists.
+model SignInThrottle {
+  id            String    @id @default(cuid()) @db.VarChar(64)
+  /// AUTH_REALMS: ADMIN or CUSTOMER.
+  realm         String    @db.VarChar(16)
+  /// The AdminUser or Customer id, or "~" and a SHA-256 (hex) of an identifier no account has.
+  accountKey    String    @db.VarChar(64)
+  /// SHA-256 (hex) of the client key: fixed width whatever the address. utf8mb4_bin.
+  clientHash    String    @db.Char(64)
+  /// The client key in words, for staff: "203.0.113.7", "2001:db8:1:2::/64".
+  clientLabel   String    @db.VarChar(64)
+  /// Attempts counted since the last cooldown (at most LOGIN_MAX_ATTEMPTS).
+  failures      Int       @default(0)
+  /// Cooldowns served since the last success or decay; the next lasts 2^level times the first.
+  level         Int       @default(0)
+  cooldownUntil DateTime?
+  lastFailureAt DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([realm, accountKey, clientHash])
+  @@index([updatedAt])
+}
+
 // ===========================================================================
 // STOREFRONT SEARCH (Prompt 7)
 // One denormalised document per indexed entity. The SQL search driver scans this table only,

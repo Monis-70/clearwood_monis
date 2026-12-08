@@ -29,11 +29,10 @@ async function loadAdminContext(claims: AccessTokenClaims): Promise<AuthContext>
   if (!user) throw new AppError(401, 'TOKEN_INVALID', 'Account no longer exists');
 
   // ACTIVE only: DISABLED, SUSPENDED and a not-yet-accepted INVITED account all hold no session.
+  // A failed sign-in never ends or refuses one (A-020): only a staff block, a password change or
+  // logout-all do.
   if (user.status !== 'ACTIVE') {
     throw new AppError(401, 'ACCOUNT_DISABLED', 'This account is not active');
-  }
-  if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
-    throw new AppError(401, 'ACCOUNT_LOCKED', 'This account is temporarily locked');
   }
   if (claims.ver !== user.permissionVersion) {
     throw new AppError(401, 'TOKEN_EXPIRED', 'Your permissions changed — please sign in again');
@@ -60,11 +59,9 @@ async function loadCustomerContext(claims: AccessTokenClaims): Promise<AuthConte
   const customer = await customerRepository.findById(claims.sub);
   if (!customer) throw new AppError(401, 'TOKEN_INVALID', 'Account no longer exists');
 
+  // A failed sign-in never refuses a session (A-020); a block does.
   if (customer.status === 'BLOCKED') {
     throw new AppError(401, 'ACCOUNT_DISABLED', 'This account is not active');
-  }
-  if (customer.lockedUntil && customer.lockedUntil.getTime() > Date.now()) {
-    throw new AppError(401, 'ACCOUNT_LOCKED', 'This account is temporarily locked');
   }
 
   return {

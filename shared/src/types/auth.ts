@@ -201,3 +201,15 @@ export interface OtpRequestResponse {
   /** Development convenience only — never present when NODE_ENV=production. */
   devCode?: string;
 }
+
+/**
+ * A-020 (lead decision D5): the `details` of 429 SIGN_IN_COOLDOWN. A sign-in (both realms), a
+ * one-time-code sign-in and the password check of change-password and close-account answer it
+ * while this browser or network is cooling down on the account - never the account itself, which
+ * signs in as usual from anywhere else. `Retry-After` carries the same seconds.
+ */
+export interface SignInCooldownDetails {
+  retryAfterSeconds: number;
+  /** When the cooldown ends (ISO 8601). */
+  until: string;
+}

@@ -262,6 +262,14 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
   purged('OtpChallenge', 'RETENTION_TOKEN_DAYS (30) days after it expires'),
   purged('VerificationToken', 'RETENTION_TOKEN_DAYS (30) days after it expires'),
   purged('LoginAttempt', 'RETENTION_LOGIN_ATTEMPT_DAYS (90) days'),
+  {
+    model: 'SignInThrottle',
+    class: 'OPERATIONAL',
+    retention:
+      "a client's row goes when the account signs in from it, gets a new password or is cleared (A-020); TARGET: a row idle LOGIN_THROTTLE_DECAY_HOURS (24) hours with no cooldown running",
+    enforcedBy: `sign-in; TARGET: the ${PURGE_JOB} job`,
+    jobs: [PURGE_JOB],
+  },
   purged('SearchQueryLog', 'RETENTION_ANALYTICS_DAYS (180) days; the totals stay in ProductStat'),
   purged('ContentView', 'RETENTION_ANALYTICS_DAYS (180) days after its IST day'),
   purged('CartEvent', 'RETENTION_ANALYTICS_DAYS (180) days, or with its cart'),

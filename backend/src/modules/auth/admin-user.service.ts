@@ -24,6 +24,7 @@ import { toAdminUserDto } from './admin-auth.service';
 import { auditService } from './audit.service';
 import { passwordService } from './password.service';
 import { rbacService, SUPER_ADMIN_ROLE, type Privilege } from './rbac.service';
+import { signInThrottleService } from './signInThrottle.service';
 import { tokenService } from './token.service';
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -338,6 +339,8 @@ export const adminUserService = {
     await tokenService.revokeAllForPrincipal('ADMIN_USER', id, 'PASSWORD_SET_BY_ADMIN');
     await verificationTokenRepository.invalidateOutstanding('ADMIN_USER', id, 'PASSWORD_RESET');
     await verificationTokenRepository.invalidateOutstanding('ADMIN_USER', id, 'ADMIN_INVITE');
+    // A-020: a new password lifts every sign-in cooldown on the account.
+    await signInThrottleService.clearAccount('ADMIN', id);
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_RESET',

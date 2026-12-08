@@ -179,4 +179,13 @@ describe('the environment check at boot', () => {
       expect(report).toContain(line);
     }
   });
+
+  it('refuses a first sign-in cooldown longer than the longest one (A-020)', async () => {
+    const report = await refusal({ LOGIN_COOLDOWN_SECONDS: '120', LOGIN_LOCK_MINUTES: '1' });
+
+    expect(report).toContain('Invalid environment configuration:');
+    expect(report).toContain(
+      'LOGIN_COOLDOWN_SECONDS: must be at most LOGIN_LOCK_MINUTES (1) in seconds',
+    );
+  });
 });

@@ -44,6 +44,11 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
   { table: 'SplitAllocation', column: 'computedAtHash', why: 'split determinism digest' },
   { table: 'CodGuard', column: 'keyHash', why: 'digest of a key a COD cap counts, unique' },
   {
+    table: 'SignInThrottle',
+    column: 'clientHash',
+    why: 'digest of the client a sign-in throttle counts (A-020), part of a unique key',
+  },
+  {
     table: 'AdminJob',
     column: 'dedupeHash',
     why: 'digest of a job kind and its options, unique while the job is queued or running',

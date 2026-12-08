@@ -209,6 +209,17 @@ Content-Type: application/json
 
 { "email": "{{adminEmail}}", "password": "wrong-password-here" }
 
+### 17-throttle. A-020 — send 17 four more times: the fifth failure from THIS browser or network
+###     (an IPv4 address, an IPv6 /64) cools it down on the account. The next sign-in, the right
+###     password included, answers 429 SIGN_IN_COOLDOWN with `Retry-After` and
+###     `details { retryAfterSeconds, until }` - 60 s, then 2, 4, 8 and at most 15 minutes. The
+###     account is never locked: another browser signs in as usual, and the session from step 1
+###     keeps working (GET /admin/auth/me answers 200). An unknown address cools down the same.
+POST {{api}}/admin/auth/login
+Content-Type: application/json
+
+{ "email": "{{adminEmail}}", "password": "{{adminNewPassword}}" }
+
 ### 17a. AG-1 — the customer directory (order.customer.read). `q` matches from the start: an email
 ###      (with an @), a phone (digits, with or without 91) or a name; paginated, newest first
 ###      without `q`. Each shape uses an index (DB_MIGRATION_PLAN §4k).
@@ -411,9 +422,10 @@ Content-Type: application/json
 
 { "destination": "+91 98200 00777", "code": "000000", "purpose": "LOGIN" }
 
-### 28d. A-019 — change-password is limited per account, and a wrong current password counts toward
-### the sign-in lock: after the fifth (LOGIN_MAX_ATTEMPTS) the account is locked for
-### LOGIN_LOCK_MINUTES and every request answers 401 ACCOUNT_LOCKED. Uses the demo customer (24).
+### 28d. A-019, A-020 — change-password is limited per account, and the current password is checked
+### like a sign-in: a wrong one counts in the throttle of the account and this client. After the
+### fifth (LOGIN_MAX_ATTEMPTS) this client answers 429 SIGN_IN_COOLDOWN here and at the sign-in
+### form until the cooldown ends; the session itself keeps working. Uses the demo customer (24).
 ### Each wrong one is 401 INVALID_CREDENTIALS with details.field currentPassword; a weak new one is
 ### 422 VALIDATION_ERROR with details.field newPassword.
 POST {{api}}/auth/change-password

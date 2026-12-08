@@ -159,10 +159,10 @@ describe('POST /api/v1/admin/auth/login', () => {
   });
 });
 
-describe('progressive lockout', () => {
-  it('locks the account after five consecutive failures', async () => {
+describe('sign-in throttling (A-020)', () => {
+  it('cools this browser down after five consecutive failures, never the account', async () => {
     const email = 'lockout-test@clearwood.local';
-    await createAdmin(email, 'CATALOG_MANAGER');
+    const id = await createAdmin(email, 'CATALOG_MANAGER');
 
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const response = await request(app)
@@ -175,12 +175,18 @@ describe('progressive lockout', () => {
       .post('/api/v1/admin/auth/login')
       .send({ email, password: TEST_PASSWORD });
 
-    expect(sixth.status).toBe(401);
-    expect(sixth.body.error.code).toBe('ACCOUNT_LOCKED');
+    expect(sixth.status).toBe(429);
+    expect(sixth.body.error.code).toBe('SIGN_IN_COOLDOWN');
+    expect(Number(sixth.headers['retry-after'])).toBeGreaterThan(0);
+    expect(sixth.body.error.details.retryAfterSeconds).toBe(Number(sixth.headers['retry-after']));
 
     const user = await prisma.adminUser.findUniqueOrThrow({ where: { email } });
-    expect(user.failedLoginCount).toBeGreaterThanOrEqual(5);
-    expect(user.lockedUntil).not.toBeNull();
+    expect(user.lockedUntil).toBeNull();
+    const throttle = await prisma.signInThrottle.findFirstOrThrow({
+      where: { realm: 'ADMIN', accountKey: id },
+    });
+    expect(throttle).toMatchObject({ failures: 5, level: 1 });
+    expect(throttle.cooldownUntil).not.toBeNull();
 
     expect(
       await prisma.loginAttempt.count({ where: { identifier: email } }),

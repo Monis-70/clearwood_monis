@@ -31,7 +31,7 @@ import { routeChains } from './helpers/routes';
  *  - Sign-in and OTP verification also count per identifier alone, whatever the client.
  *  - IPv6 clients are one client per /64.
  *  - Change-password is limited per signed-in account, and a wrong current password counts toward
- *    the same lock as a wrong sign-in.
+ *    the same sign-in throttle (per account and client, A-020) as a wrong sign-in.
  *
  * The suite skips every limiter (`isTest`), so behaviour is proven on the real limiter factory
  * with its skip switched off, and wiring is proven on the real app's mounted route chains.
@@ -328,26 +328,30 @@ const realms = [
   {
     realm: 'CUSTOMER',
     path: '/auth/change-password',
+    me: '/auth/me',
     session: customerSession,
     signIn: (email: string) =>
       request(app).post(`${API}/auth/login`).send({ identifier: email, password: PASSWORD }),
-    failures: async (id: string) =>
-      (await prisma.customer.findUniqueOrThrow({ where: { id } })).failedLoginCount,
   },
   {
     realm: 'ADMIN',
     path: '/admin/auth/change-password',
+    me: '/admin/auth/me',
     session: adminSession,
     signIn: (email: string) =>
       request(app).post(`${API}/admin/auth/login`).send({ email, password: PASSWORD }),
-    failures: async (id: string) =>
-      (await prisma.adminUser.findUniqueOrThrow({ where: { id } })).failedLoginCount,
   },
 ] as const;
 
+/** A-020: the failures this test's client has counted against the account (its throttle row). */
+async function failures(realm: string, accountKey: string): Promise<number> {
+  const row = await prisma.signInThrottle.findFirst({ where: { realm, accountKey } });
+  return row?.failures ?? 0;
+}
+
 describe('a wrong current password on change-password', () => {
-  for (const { realm, path, session, signIn, failures } of realms) {
-    it(`counts toward the sign-in lock (${realm})`, async () => {
+  for (const { realm, path, me, session, signIn } of realms) {
+    it(`counts toward the sign-in throttle, and the session survives it (${realm})`, async () => {
       const { email, token } = await session();
       const change = (currentPassword: string) =>
         request(app)
@@ -361,14 +365,19 @@ describe('a wrong current password on change-password', () => {
         expect(wrong.body.error.code).toBe('INVALID_CREDENTIALS');
       }
 
-      // Locked: even the right password no longer changes anything, here or at the sign-in form.
-      const locked = await change(PASSWORD);
-      expect(locked.status).toBe(401);
-      expect(locked.body.error.code).toBe('ACCOUNT_LOCKED');
+      // This client cools down: even the right password is not checked, here or at the sign-in
+      // form (A-020)...
+      const cooling = await change(PASSWORD);
+      expect(cooling.status).toBe(429);
+      expect(cooling.body.error.code).toBe('SIGN_IN_COOLDOWN');
 
       const signedIn = await signIn(email);
-      expect(signedIn.status).toBe(401);
-      expect(signedIn.body.error.code).toBe('ACCOUNT_LOCKED');
+      expect(signedIn.status).toBe(429);
+      expect(signedIn.body.error.code).toBe('SIGN_IN_COOLDOWN');
+
+      // ...while the session itself keeps working: a failure never ends one.
+      const stillIn = await request(app).get(`${API}${me}`).set(bearer(token));
+      expect(stillIn.status, JSON.stringify(stillIn.body)).toBe(200);
 
       const recorded = await prisma.loginAttempt.findMany({
         where: { realm, identifier: email, reason: { startsWith: 'CHANGE_PASSWORD_' } },
@@ -376,9 +385,9 @@ describe('a wrong current password on change-password', () => {
       });
       expect(recorded).toHaveLength(env.LOGIN_MAX_ATTEMPTS);
       expect(recorded.every((attempt) => !attempt.success)).toBe(true);
-      expect(recorded.filter((attempt) => attempt.reason === 'CHANGE_PASSWORD_LOCKED_OUT')).toEqual(
-        [{ reason: 'CHANGE_PASSWORD_LOCKED_OUT', success: false }],
-      );
+      expect(recorded.filter((attempt) => attempt.reason === 'CHANGE_PASSWORD_COOLDOWN')).toEqual([
+        { reason: 'CHANGE_PASSWORD_COOLDOWN', success: false },
+      ]);
     });
 
     it(`is forgiven by the right one, as a sign-in forgives (${realm})`, async () => {
@@ -391,11 +400,11 @@ describe('a wrong current password on change-password', () => {
 
       expect((await change('Wrong-Guess-1-2026')).status).toBe(401);
       expect((await change('Wrong-Guess-2-2026')).status).toBe(401);
-      expect(await failures(id)).toBe(2);
+      expect(await failures(realm, id)).toBe(2);
 
       const changed = await change(PASSWORD);
       expect(changed.status, JSON.stringify(changed.body)).toBe(200);
-      expect(await failures(id)).toBe(0);
+      expect(await failures(realm, id)).toBe(0);
     });
   }
 });

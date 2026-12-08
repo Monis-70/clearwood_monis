@@ -82,26 +82,10 @@ export const adminUserRepository = {
     });
   },
 
-  registerFailedLogin(id: string, lockedUntil: Date | null): Promise<AdminUser> {
-    return prisma.adminUser.update({
-      where: { id },
-      data: { failedLoginCount: { increment: 1 }, lockedUntil },
-    });
-  },
-
   registerSuccessfulLogin(id: string, ip: string | null): Promise<AdminUser> {
     return prisma.adminUser.update({
       where: { id },
       data: { failedLoginCount: 0, lockedUntil: null, lastLoginAt: new Date(), lastLoginIp: ip },
     });
-  },
-
-  /** A-019: one more failure, leaving any lock alone; the caller locks on the counted total. */
-  countFailedAttempt(id: string): Promise<AdminUser> {
-    return prisma.adminUser.update({ where: { id }, data: { failedLoginCount: { increment: 1 } } });
-  },
-
-  lockUntil(id: string, lockedUntil: Date): Promise<AdminUser> {
-    return prisma.adminUser.update({ where: { id }, data: { lockedUntil } });
   },
 };

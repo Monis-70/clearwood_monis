@@ -29,6 +29,7 @@ import type { AuthRequestContext } from './admin-auth.service';
 import { cookieService } from './cookie.service';
 import { otpService } from './otp.service';
 import { passwordService } from './password.service';
+import { signInThrottleService, type SignInAttempt } from './signInThrottle.service';
 import { tokenService } from './token.service';
 
 const REALM: AuthRealm = 'CUSTOMER';
@@ -71,25 +72,52 @@ function newReferralCode(): string {
   return `CW${randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
-/** A-019: as the admin realm - a wrong current password counts toward the sign-in lock. */
-async function countWrongCurrentPassword(req: Request, customer: Customer): Promise<void> {
-  const counted = await customerRepository.countFailedAttempt(customer.id);
-  const lockedOut = counted.failedLoginCount >= env.LOGIN_MAX_ATTEMPTS;
-  if (lockedOut) {
-    await customerRepository.lockUntil(
-      customer.id,
-      new Date(Date.now() + env.LOGIN_LOCK_MINUTES * 60_000),
-    );
-  }
+/** The words a customer is identified by in the sign-in records. */
+function identifierOf(customer: Customer): string {
+  return (customer.email ?? customer.phone ?? customer.id).toLowerCase();
+}
+
+/**
+ * A-019, A-020: as the admin realm - a wrong current password counts in the sign-in throttle of the
+ * account and this client, and never ends a session or locks the account.
+ */
+async function countWrongCurrentPassword(
+  req: Request,
+  customer: Customer,
+  attempt: SignInAttempt,
+): Promise<void> {
   const context = requestContext(req);
   await loginAttemptRepository.record({
     realm: REALM,
-    identifier: (customer.email ?? customer.phone ?? customer.id).toLowerCase(),
+    identifier: identifierOf(customer),
     success: false,
-    reason: lockedOut ? 'CHANGE_PASSWORD_LOCKED_OUT' : 'CHANGE_PASSWORD_BAD_CURRENT',
+    reason: attempt.startedCooldown ? 'CHANGE_PASSWORD_COOLDOWN' : 'CHANGE_PASSWORD_BAD_CURRENT',
     ip: context.ip,
     userAgent: context.userAgent,
   });
+  await signInThrottleService.failed(req, attempt);
+}
+
+/**
+ * A-020: the password check of change-password and close-account, claimed like a sign-in. A wrong
+ * one names the request key it arrived in (`refusal.field`, UX-58).
+ */
+async function proveCurrentPassword(
+  req: Request,
+  customer: Customer & { passwordHash: string },
+  password: string,
+  refusal: { message: string; field: 'password' | 'currentPassword' },
+): Promise<void> {
+  const attempt = await signInThrottleService.claim(req, {
+    realm: REALM,
+    accountId: customer.id,
+    identifier: identifierOf(customer),
+  });
+  if (!(await passwordService.verify(customer.passwordHash, password))) {
+    await countWrongCurrentPassword(req, customer, attempt);
+    throw new AppError(401, 'INVALID_CREDENTIALS', refusal.message, { field: refusal.field });
+  }
+  await signInThrottleService.succeeded(attempt);
 }
 
 /** Refresh token -> httpOnly cookie only. It is never part of a response body. */
@@ -149,13 +177,13 @@ async function adoptGuestCart(
   }
 }
 
+function blocked(): AppError {
+  return new AppError(403, 'ACCOUNT_DISABLED', 'This account has been blocked');
+}
+
+/** A failed sign-in never locks an account (A-020): only a staff block keeps one out. */
 function assertUsable(customer: Customer): void {
-  if (customer.status === 'BLOCKED') {
-    throw new AppError(403, 'ACCOUNT_DISABLED', 'This account has been blocked');
-  }
-  if (customer.lockedUntil && customer.lockedUntil.getTime() > Date.now()) {
-    throw new AppError(401, 'ACCOUNT_LOCKED', 'Too many attempts — this account is locked');
-  }
+  if (customer.status === 'BLOCKED') throw blocked();
 }
 
 /**
@@ -332,6 +360,14 @@ export const customerAuthService = {
     const context = { ...requestContext(req), deviceLabel: input.deviceLabel ?? null };
     const customer = await customerRepository.findByIdentifier(input.identifier);
 
+    // A-020: counted before anything is checked, per account and client (the email and the phone
+    // are one account); refused while this client cools down, whether or not the account exists.
+    const attempt = await signInThrottleService.claim(req, {
+      realm: REALM,
+      accountId: customer?.id ?? null,
+      identifier: input.identifier,
+    });
+
     const fail = async (reason: string): Promise<never> => {
       await loginAttemptRepository.record({
         realm: REALM,
@@ -341,6 +377,7 @@ export const customerAuthService = {
         ip: context.ip,
         userAgent: context.userAgent,
       });
+      await signInThrottleService.failed(req, attempt);
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Those details did not match an account');
     };
 
@@ -349,18 +386,16 @@ export const customerAuthService = {
       return fail(customer ? 'NO_PASSWORD_SET' : 'NO_SUCH_ACCOUNT');
     }
 
-    assertUsable(customer);
-
-    if (!(await passwordService.verify(customer.passwordHash, input.password))) {
-      const attempts = customer.failedLoginCount + 1;
-      const locked =
-        attempts >= env.LOGIN_MAX_ATTEMPTS
-          ? new Date(Date.now() + env.LOGIN_LOCK_MINUTES * 60_000)
-          : null;
-      await customerRepository.registerFailedLogin(customer.id, locked);
-      return fail(locked ? 'LOCKED_OUT' : 'BAD_PASSWORD');
+    if (customer.status === 'BLOCKED') {
+      await signInThrottleService.failed(req, attempt);
+      throw blocked();
     }
 
+    if (!(await passwordService.verify(customer.passwordHash, input.password))) {
+      return fail(attempt.startedCooldown ? 'COOLDOWN_STARTED' : 'BAD_PASSWORD');
+    }
+
+    await signInThrottleService.succeeded(attempt);
     await customerRepository.registerSuccessfulLogin(customer.id);
     await loginAttemptRepository.record({
       realm: REALM,
@@ -434,10 +469,26 @@ export const customerAuthService = {
       );
     }
 
-    await otpService.verify(input.destination, input.code, input.purpose);
-
     const destination = input.destination.trim().toLowerCase();
     const isEmail = destination.includes('@');
+
+    // A-020: a code is a credential like a password - counted in the same throttle of the account
+    // (or of the destination, when no account has it yet) and this client, before it is compared.
+    // A wrong code still spends one of its own challenge's attempts as well (A-002).
+    const known = await customerRepository.findByIdentifier(destination);
+    const attempt = await signInThrottleService.claim(req, {
+      realm: REALM,
+      accountId: known?.id ?? null,
+      identifier: destination,
+    });
+    try {
+      await otpService.verify(input.destination, input.code, input.purpose);
+    } catch (error) {
+      await signInThrottleService.failed(req, attempt);
+      throw error;
+    }
+    await signInThrottleService.succeeded(attempt);
+
     let customer = await customerRepository.findByIdentifier(destination);
     let isNewAccount = false;
     let claimed = false;
@@ -685,12 +736,12 @@ export const customerAuthService = {
           field: 'password',
         });
       }
-      if (!(await passwordService.verify(customer.passwordHash, input.password))) {
-        await countWrongCurrentPassword(req, customer);
-        throw new AppError(401, 'INVALID_CREDENTIALS', 'That password is not right', {
-          field: 'password',
-        });
-      }
+      await proveCurrentPassword(
+        req,
+        { ...customer, passwordHash: customer.passwordHash },
+        input.password,
+        { message: 'That password is not right', field: 'password' },
+      );
       via = 'PASSWORD';
     } else {
       if (isProduction && env.OTP_DRIVER === 'log') {
@@ -800,12 +851,12 @@ export const customerAuthService = {
     if (!customer) throw AppError.notFound('Account not found');
 
     if (customer.passwordHash) {
-      if (!(await passwordService.verify(customer.passwordHash, input.currentPassword))) {
-        await countWrongCurrentPassword(req, customer);
-        throw new AppError(401, 'INVALID_CREDENTIALS', 'Your current password is incorrect', {
-          field: 'currentPassword',
-        });
-      }
+      await proveCurrentPassword(
+        req,
+        { ...customer, passwordHash: customer.passwordHash },
+        input.currentPassword,
+        { message: 'Your current password is incorrect', field: 'currentPassword' },
+      );
     }
 
     passwordService.assertPolicy(
@@ -820,6 +871,8 @@ export const customerAuthService = {
       failedLoginCount: 0,
       lockedUntil: null,
     });
+    // A-020: every count on the account was about the old password.
+    await signInThrottleService.clearAccount(REALM, customer.id);
     await tokenService.revokeAllForPrincipal(
       PRINCIPAL,
       customer.id,
@@ -893,6 +946,8 @@ export const customerAuthService = {
     });
     await verificationTokenRepository.consume(record.id);
     await tokenService.revokeAllForPrincipal(PRINCIPAL, customer.id, 'PASSWORD_RESET');
+    // A-020: a new password lifts every sign-in cooldown on the account.
+    await signInThrottleService.clearAccount(REALM, customer.id);
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_RESET',

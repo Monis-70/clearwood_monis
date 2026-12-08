@@ -33,27 +33,11 @@ export const customerRepository = {
     return prisma.customer.update({ where: { id }, data });
   },
 
-  registerFailedLogin(id: string, lockedUntil: Date | null): Promise<Customer> {
-    return prisma.customer.update({
-      where: { id },
-      data: { failedLoginCount: { increment: 1 }, lockedUntil },
-    });
-  },
-
   registerSuccessfulLogin(id: string): Promise<Customer> {
     return prisma.customer.update({
       where: { id },
       data: { failedLoginCount: 0, lockedUntil: null, lastLoginAt: new Date() },
     });
-  },
-
-  /** A-019: one more failure, leaving any lock alone; the caller locks on the counted total. */
-  countFailedAttempt(id: string): Promise<Customer> {
-    return prisma.customer.update({ where: { id }, data: { failedLoginCount: { increment: 1 } } });
-  },
-
-  lockUntil(id: string, lockedUntil: Date): Promise<Customer> {
-    return prisma.customer.update({ where: { id }, data: { lockedUntil } });
   },
 
   count(): Promise<number> {
@@ -89,6 +73,8 @@ export const customerRepository = {
       await tx.verificationToken.deleteMany({
         where: { principalType: 'CUSTOMER', principalId: id },
       });
+      // A-020: the addresses its sign-ins came from go with the account.
+      await tx.signInThrottle.deleteMany({ where: { realm: 'CUSTOMER', accountKey: id } });
       if (destinations.length > 0) {
         await tx.otpChallenge.deleteMany({ where: { destination: { in: destinations } } });
       }

@@ -1537,6 +1537,8 @@ export const AUDIT_ACTIONS = [
   'IMPORT',
   'PUBLISH',
   'UNPUBLISH',
+  /** A-020: a sign-in cooldown from its third level up, on one client of an account. */
+  'SIGN_IN_THROTTLED',
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 export const AuditAction = enumFrom(AUDIT_ACTIONS);

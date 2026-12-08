@@ -80,6 +80,12 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
       retentionRepository.loginAttempts(daysBefore(now, env.RETENTION_LOGIN_ATTEMPT_DAYS), limit),
   },
   {
+    // TODO (A-020): delete the throttles idle LOGIN_THROTTLE_DECAY_HOURS with no cooldown running;
+    // until then the table is listed and nothing in it is deleted.
+    name: 'SignInThrottle',
+    purge: () => Promise.resolve(0),
+  },
+  {
     name: 'SearchQueryLog',
     purge: (now, limit) =>
       retentionRepository.searchQueryLogs(daysBefore(now, env.RETENTION_ANALYTICS_DAYS), limit),

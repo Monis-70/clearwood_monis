@@ -87,6 +87,7 @@ const DEFAULT_SEVERITY: Partial<Record<AuditAction, AuditSeverity>> = {
   PASSWORD_RESET: 'NOTICE',
   SESSION_REVOKED: 'NOTICE',
   EXPORT: 'NOTICE',
+  SIGN_IN_THROTTLED: 'WARNING',
 };
 
 /** Shallow before/after diff — only the keys that actually changed reach `changesJson`. */

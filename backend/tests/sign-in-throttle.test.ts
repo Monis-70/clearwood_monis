@@ -1,0 +1,436 @@
+import { randomUUID } from 'node:crypto';
+
+import type { Request } from 'express';
+import request from 'supertest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { createApp } from '../src/app';
+import { env } from '../src/config/env';
+import { prisma } from '../src/config/prisma';
+import { mailer } from '../src/container';
+import { passwordService } from '../src/modules/auth/password.service';
+import { resetClock, setClock } from '../src/utils/clock';
+
+import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
+
+/**
+ * AUDIT A-020, lead decision D5 - sign-in throttling that can never lock the real owner out.
+ *
+ *  - A failed sign-in never ends or refuses a session; only a staff block, a password change or
+ *    logout-all do.
+ *  - Password sign-in (and one-time-code sign-in, and the password checks of change-password and
+ *    close-account) is throttled per account AND client - the canonical limiter key, an IPv4
+ *    address or an IPv6 /64. The attempt is counted before it is checked, by one statement.
+ *  - After LOGIN_MAX_ATTEMPTS (5) failures a cooldown of LOGIN_COOLDOWN_SECONDS (60); the next 5
+ *    give twice as long, up to LOGIN_LOCK_MINUTES (15); 24 hours without a failure forget the
+ *    level; a success forgets everything; failures during a cooldown do not extend it.
+ *  - During a cooldown: 429 SIGN_IN_COOLDOWN with Retry-After and `details { retryAfterSeconds,
+ *    until }`, whether or not the account exists.
+ *
+ * Every test moves the injectable clock (`utils/clock.ts`), never `Date`, and uses addresses of its
+ * own: the API below trusts its loopback proxy, so `X-Forwarded-For` decides who the client is.
+ */
+
+const app = createApp();
+const proxied = createApp();
+proxied.set('trust proxy', ['loopback']);
+
+const API = '/api/v1';
+const PASSWORD = 'Rosewood-Teak-2026';
+const WRONG = 'Wrong-Guess-Walnut-2026';
+const T0 = new Date('2027-02-01T06:30:00.000Z');
+
+let passwordHash = '';
+let nextClient = 1;
+
+/** A client nobody else in this file uses. */
+function client(): string {
+  nextClient += 1;
+  return `203.0.113.${nextClient}`;
+}
+
+beforeAll(async () => {
+  passwordHash = await passwordService.hash(PASSWORD);
+});
+
+afterEach(() => {
+  resetClock();
+  vi.restoreAllMocks();
+});
+
+const at = (instant: Date, plusMs = 0): Date => new Date(instant.getTime() + plusMs);
+
+async function adminAccount(): Promise<{ id: string; email: string }> {
+  const email = `throttle.${randomUUID().slice(0, 8)}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'CATALOG_MANAGER' } });
+  const user = await prisma.adminUser.create({
+    data: {
+      email,
+      name: 'Throttle Test',
+      passwordHash,
+      status: 'ACTIVE',
+      roles: { create: { roleId: role.id } },
+    },
+  });
+  return { id: user.id, email };
+}
+
+async function customerAccount(): Promise<{ id: string; email: string; phone: string }> {
+  const tag = randomUUID().slice(0, 8);
+  const phone = `9198${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+  const customer = await prisma.customer.create({
+    data: {
+      email: `throttle.${tag}@example.com`,
+      phone,
+      name: 'Throttle Shopper',
+      passwordHash,
+      status: 'ACTIVE',
+    },
+  });
+  return { id: customer.id, email: customer.email!, phone };
+}
+
+function adminSignIn(email: string, password: string, from: string) {
+  return request(proxied)
+    .post(`${API}/admin/auth/login`)
+    .set('X-Forwarded-For', from)
+    .send({ email, password });
+}
+
+function customerSignIn(identifier: string, password: string, from: string) {
+  return request(proxied)
+    .post(`${API}/auth/login`)
+    .set('X-Forwarded-For', from)
+    .send({ identifier, password });
+}
+
+function cookieOf(response: request.Response): string {
+  const raw = response.headers['set-cookie'];
+  const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return cookies.map((cookie) => cookie.split(';')[0]).join('; ');
+}
+
+/** Five wrong passwords from `from`: each a plain 401, the fifth starting a cooldown. */
+async function fiveWrong(email: string, from: string): Promise<void> {
+  for (let attempt = 1; attempt <= env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+    const response = await adminSignIn(email, WRONG, from);
+    expect(response.status, JSON.stringify(response.body)).toBe(401);
+    expect(response.body.error.code).toBe('INVALID_CREDENTIALS');
+  }
+}
+
+/** The cooldown a refused sign-in names: its seconds and its end. */
+function cooldownOf(response: request.Response): { seconds: number; until: Date } {
+  expect(response.status, JSON.stringify(response.body)).toBe(429);
+  expect(response.body.error.code).toBe('SIGN_IN_COOLDOWN');
+  const details = response.body.error.details as { retryAfterSeconds: number; until: string };
+  expect(response.headers['retry-after']).toBe(String(details.retryAfterSeconds));
+  return { seconds: details.retryAfterSeconds, until: new Date(details.until) };
+}
+
+/* ------------------------------------------------- the session survives (A-020's Test) */
+
+describe('a failed sign-in never ends a session (A-020)', () => {
+  it("keeps an admin signed in through an attacker's wrong passwords", async () => {
+    const owner = await adminAccount();
+    const ownerClient = client();
+    const signedIn = await adminSignIn(owner.email, PASSWORD, ownerClient);
+    expect(signedIn.status).toBe(200);
+
+    const attacker = client();
+    await fiveWrong(owner.email, attacker);
+    cooldownOf(await adminSignIn(owner.email, WRONG, attacker));
+
+    // The owner's open session keeps working, and their own browser still signs in.
+    const me = await request(app).get(`${API}/admin/auth/me`).set('Cookie', cookieOf(signedIn));
+    expect(me.status, JSON.stringify(me.body)).toBe(200);
+    expect((await adminSignIn(owner.email, PASSWORD, ownerClient)).status).toBe(200);
+
+    // Nothing account-wide was written.
+    const row = await prisma.adminUser.findUniqueOrThrow({ where: { id: owner.id } });
+    expect(row.lockedUntil).toBeNull();
+  });
+
+  it("keeps a customer signed in through an attacker's wrong passwords", async () => {
+    const owner = await customerAccount();
+    const ownerClient = client();
+    const signedIn = await customerSignIn(owner.email, PASSWORD, ownerClient);
+    expect(signedIn.status).toBe(200);
+
+    const attacker = client();
+    for (let attempt = 1; attempt <= env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+      expect((await customerSignIn(owner.email, WRONG, attacker)).status).toBe(401);
+    }
+    cooldownOf(await customerSignIn(owner.email, WRONG, attacker));
+
+    const me = await request(app)
+      .get(`${API}/auth/me`)
+      .set('Authorization', `Bearer ${signedIn.body.data.tokens.accessToken as string}`);
+    expect(me.status, JSON.stringify(me.body)).toBe(200);
+    expect((await customerSignIn(owner.email, PASSWORD, ownerClient)).status).toBe(200);
+  });
+});
+
+/* -------------------------------------------------- per account and client, growing cooldowns */
+
+describe('sign-in is throttled per account and client (A-020, D5)', () => {
+  it('answers 429 SIGN_IN_COOLDOWN after five failures; once it ends, one wrong then the right password signs in', async () => {
+    const { email } = await adminAccount();
+    const from = client();
+    setClock(T0);
+
+    await fiveWrong(email, from);
+    // The right password is not even checked during the cooldown.
+    const verify = vi.spyOn(passwordService, 'verify');
+    const refused = await adminSignIn(email, PASSWORD, from);
+    expect(cooldownOf(refused)).toEqual({
+      seconds: env.LOGIN_COOLDOWN_SECONDS,
+      until: at(T0, env.LOGIN_COOLDOWN_SECONDS * 1000),
+    });
+    expect(verify).not.toHaveBeenCalled();
+    expect(refused.body.error.message).toMatch(/try again in 1 minute/);
+
+    setClock(at(T0, env.LOGIN_COOLDOWN_SECONDS * 1000));
+    expect((await adminSignIn(email, WRONG, from)).status).toBe(401);
+    const signedIn = await adminSignIn(email, PASSWORD, from);
+    expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(200);
+
+    // A success forgets this client entirely.
+    expect(await prisma.signInThrottle.count({ where: { clientLabel: from } })).toBe(0);
+  });
+
+  it('doubles each cooldown up to LOGIN_LOCK_MINUTES', async () => {
+    const { email } = await adminAccount();
+    const from = client();
+    let now = T0;
+    const waits: number[] = [];
+
+    for (let round = 1; round <= 6; round += 1) {
+      setClock(now);
+      await fiveWrong(email, from);
+      const cooldown = cooldownOf(await adminSignIn(email, WRONG, from));
+      waits.push(cooldown.seconds);
+      now = cooldown.until;
+    }
+
+    expect(waits).toEqual([60, 120, 240, 480, 900, 900]);
+    expect(env.LOGIN_LOCK_MINUTES * 60).toBe(900);
+  });
+
+  it('forgets the count and the level after 24 hours without a failure', async () => {
+    const { email } = await adminAccount();
+    const [forgetting, remembering] = [client(), client()];
+    const day = env.LOGIN_THROTTLE_DECAY_HOURS * 3_600_000;
+
+    // Two cooldowns each (1 and 2 minutes), the last failures counted at `second`.
+    let second = T0;
+    for (const from of [forgetting, remembering]) {
+      setClock(T0);
+      await fiveWrong(email, from);
+      second = cooldownOf(await adminSignIn(email, WRONG, from)).until;
+      setClock(second);
+      await fiveWrong(email, from);
+      expect(cooldownOf(await adminSignIn(email, WRONG, from)).seconds).toBe(120);
+    }
+
+    // A day later the level is gone: the next cooldown is the first one again...
+    setClock(at(second, day));
+    await fiveWrong(email, forgetting);
+    expect(cooldownOf(await adminSignIn(email, WRONG, forgetting)).seconds).toBe(60);
+
+    // ...while a minute short of a day it is kept, and the third cooldown is four minutes.
+    setClock(at(second, day - 60_000));
+    await fiveWrong(email, remembering);
+    expect(cooldownOf(await adminSignIn(email, WRONG, remembering)).seconds).toBe(240);
+
+    // And a count that never reached a cooldown is forgotten too.
+    const third = client();
+    setClock(T0);
+    for (let attempt = 1; attempt < env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+      expect((await adminSignIn(email, WRONG, third)).status).toBe(401);
+    }
+    setClock(at(T0, day));
+    expect((await adminSignIn(email, WRONG, third)).status).toBe(401);
+    expect((await adminSignIn(email, WRONG, third)).status).toBe(401);
+  });
+
+  it('does not extend a cooldown for the failures made during it', async () => {
+    const { email } = await adminAccount();
+    const from = client();
+    setClock(T0);
+    await fiveWrong(email, from);
+    const { until } = cooldownOf(await adminSignIn(email, WRONG, from));
+
+    setClock(at(T0, 30_000));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const refused = cooldownOf(await adminSignIn(email, attempt % 2 ? PASSWORD : WRONG, from));
+      expect(refused).toEqual({ seconds: 30, until });
+    }
+
+    setClock(until);
+    expect((await adminSignIn(email, WRONG, from)).status).toBe(401);
+  });
+
+  it('leaves another browser or network alone, and counts an IPv6 /64 as one', async () => {
+    const { email } = await adminAccount();
+    const throttled = client();
+    setClock(T0);
+    await fiveWrong(email, throttled);
+    cooldownOf(await adminSignIn(email, WRONG, throttled));
+
+    const other = client();
+    expect((await adminSignIn(email, WRONG, other)).status).toBe(401);
+    expect((await adminSignIn(email, PASSWORD, other)).status).toBe(200);
+    cooldownOf(await adminSignIn(email, PASSWORD, throttled));
+
+    // Rotating addresses inside one /64 buys nothing; the next /64 is another client.
+    for (let attempt = 1; attempt <= env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+      expect((await adminSignIn(email, WRONG, `2001:db8:20:1::${attempt}`)).status).toBe(401);
+    }
+    cooldownOf(await adminSignIn(email, PASSWORD, '2001:db8:20:1:ffff:ffff:ffff:ffff'));
+    expect((await adminSignIn(email, PASSWORD, '2001:db8:20:2::1')).status).toBe(200);
+  });
+
+  it('slows an unknown account exactly like a real one, so the answer tells nothing', async () => {
+    const real = await adminAccount();
+    const unknown = `nobody.${randomUUID().slice(0, 8)}@clearwood.local`;
+    const from = client();
+    setClock(T0);
+
+    await fiveWrong(real.email, from);
+    await fiveWrong(unknown, from);
+    const refusedReal = await adminSignIn(real.email, WRONG, from);
+    const refusedUnknown = await adminSignIn(unknown, WRONG, from);
+
+    expect(cooldownOf(refusedUnknown)).toEqual(cooldownOf(refusedReal));
+    expect(refusedUnknown.body.error.message).toBe(refusedReal.body.error.message);
+    // The identifier is never stored in clear.
+    const rows = await prisma.signInThrottle.findMany({ where: { clientLabel: from } });
+    expect(rows).toHaveLength(2);
+    expect(JSON.stringify(rows)).not.toContain(unknown);
+  });
+});
+
+/* ------------------------------------------------------------- one statement decides */
+
+describe('the decision and the count are one statement (A-020, S3)', () => {
+  it('lets at most five of fifty parallel wrong passwords reach the password check', async () => {
+    const { id, email } = await adminAccount();
+    const from = client();
+    const verify = vi.spyOn(passwordService, 'verify');
+
+    const answers = await Promise.all(
+      Array.from({ length: 50 }, () => adminSignIn(email, WRONG, from)),
+    );
+
+    const statuses = answers.map((answer) => answer.status);
+    expect(statuses.filter((status) => status === 401)).toHaveLength(env.LOGIN_MAX_ATTEMPTS);
+    expect(statuses.filter((status) => status === 429)).toHaveLength(50 - env.LOGIN_MAX_ATTEMPTS);
+    expect(verify).toHaveBeenCalledTimes(env.LOGIN_MAX_ATTEMPTS);
+
+    const row = await prisma.signInThrottle.findFirstOrThrow({
+      where: { realm: 'ADMIN', accountKey: id, clientLabel: from },
+    });
+    expect(row).toMatchObject({ failures: env.LOGIN_MAX_ATTEMPTS, level: 1 });
+  }, 60_000);
+
+  it('measures the claim on MySQL: five admitted, the rest refused, nothing contended', async () => {
+    const { signInThrottleService } = await import('../src/modules/auth/signInThrottle.service');
+    const { id, email } = await adminAccount();
+    const req = { ip: client() } as unknown as Request;
+
+    const result = await runConcurrently(50, () =>
+      signInThrottleService.claim(req, { realm: 'ADMIN', accountId: id, identifier: email }),
+    );
+
+    expectNoInfrastructureFailures(result);
+    expect([result.ok, result.refused, result.contended]).toEqual([
+      env.LOGIN_MAX_ATTEMPTS,
+      50 - env.LOGIN_MAX_ATTEMPTS,
+      0,
+    ]);
+    expect(result.reasons).toEqual(['AppError SIGN_IN_COOLDOWN']);
+    // Exactly one of the admitted attempts started the cooldown.
+    expect(result.values.filter((attempt) => attempt.startedCooldown !== null)).toHaveLength(1);
+  }, 60_000);
+});
+
+/* --------------------------------------------------------------- the customer realm */
+
+describe('the customer realm (A-020)', () => {
+  it('throttles an account as one, whether the email or the phone is typed', async () => {
+    const { email, phone } = await customerAccount();
+    const from = client();
+    setClock(T0);
+
+    for (const identifier of [email, phone, email, ` ${phone} `, email.toUpperCase()]) {
+      expect((await customerSignIn(identifier, WRONG, from)).status).toBe(401);
+    }
+    cooldownOf(await customerSignIn(phone, PASSWORD, from));
+  });
+
+  it('counts a wrong one-time code in the same throttle, and still against its own code', async () => {
+    const { phone } = await customerAccount();
+    const from = client();
+    setClock(T0);
+
+    const issued = await request(proxied)
+      .post(`${API}/auth/otp/request`)
+      .set('X-Forwarded-For', from)
+      .send({ phone, purpose: 'LOGIN' });
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+    const code = issued.body.data.devCode as string;
+    const wrong = code === '000000' ? '111111' : '000000';
+
+    for (let attempt = 1; attempt < env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+      const guess = await request(proxied)
+        .post(`${API}/auth/otp/verify`)
+        .set('X-Forwarded-For', from)
+        .send({ destination: phone, code: wrong, purpose: 'LOGIN' });
+      expect(guess.status).toBe(400);
+      expect(guess.body.error.details.attemptsRemaining).toBe(env.OTP_MAX_ATTEMPTS - attempt);
+    }
+    // A wrong password is the fifth failure of the same account and client.
+    expect((await customerSignIn(phone, WRONG, from)).status).toBe(401);
+
+    const right = await request(proxied)
+      .post(`${API}/auth/otp/verify`)
+      .set('X-Forwarded-For', from)
+      .send({ destination: phone, code, purpose: 'LOGIN' });
+    cooldownOf(right);
+
+    // From another client the code still works: the cooldown is this client's, not the account's.
+    const elsewhere = await request(proxied)
+      .post(`${API}/auth/otp/verify`)
+      .set('X-Forwarded-For', client())
+      .send({ destination: phone, code, purpose: 'LOGIN' });
+    expect(elsewhere.status, JSON.stringify(elsewhere.body)).toBe(200);
+  });
+});
+
+/* ---------------------------------------------------------- a new password starts afresh */
+
+describe('a new password lifts every cooldown on the account (A-020)', () => {
+  it('signs in at once after a password reset, from the browser that was cooling down', async () => {
+    const { email } = await adminAccount();
+    const from = client();
+    setClock(T0);
+    await fiveWrong(email, from);
+    cooldownOf(await adminSignIn(email, PASSWORD, from));
+
+    const send = vi.spyOn(mailer, 'send');
+    const asked = await request(app).post(`${API}/admin/auth/forgot-password`).send({ email });
+    expect(asked.status).toBe(200);
+    const mail = send.mock.calls.map(([message]) => message).find((sent) => sent.to === email);
+    const token = mail?.devToken ?? '';
+    expect(token.length).toBeGreaterThan(20);
+
+    const reset = await request(app)
+      .post(`${API}/admin/auth/reset-password`)
+      .send({ token, newPassword: 'Sheesham-Mortise-2027' });
+    expect(reset.status, JSON.stringify(reset.body)).toBe(200);
+
+    const signedIn = await adminSignIn(email, 'Sheesham-Mortise-2027', from);
+    expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(200);
+  });
+});

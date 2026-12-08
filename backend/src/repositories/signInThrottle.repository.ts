@@ -1,0 +1,114 @@
+import type { SignInThrottle } from '@prisma/client';
+
+import { prisma } from '../config/prisma';
+
+/**
+ * R1 - `SignInThrottle` (A-020, lead decision D5): one row per realm, account and client.
+ *
+ * The decision whether an attempt may be checked and the count it adds are ONE statement: an
+ * UPDATE predicated on the row's own `cooldownUntil`, so fifty attempts sent at once from one
+ * client cannot all see "no cooldown" - MySQL hands the row to them one at a time, and those that
+ * arrive after the LOGIN_MAX_ATTEMPTS-th match nothing (PROJECT_CONTEXT §37). Times come from the
+ * caller (the injectable clock).
+ */
+
+export interface ThrottleKey {
+  realm: string;
+  accountKey: string;
+  clientHash: string;
+}
+
+/** What the environment decides, in milliseconds. */
+export interface ThrottleRules {
+  /** Failures that start a cooldown (LOGIN_MAX_ATTEMPTS). */
+  maxFailures: number;
+  /** The first cooldown; each later one doubles it. */
+  baseMs: number;
+  /** The longest a cooldown lasts. */
+  capMs: number;
+  /** How long without a failure forgets the count and the level. */
+  decayMs: number;
+}
+
+export type ThrottleState = Pick<
+  SignInThrottle,
+  'failures' | 'level' | 'cooldownUntil' | 'lastFailureAt'
+>;
+
+export interface ThrottleClaim {
+  /** True: this attempt was counted and may be checked. False: a cooldown is running. */
+  admitted: boolean;
+  /** The row as this claim left it (admitted) or found it (refused). */
+  state: ThrottleState;
+}
+
+/** Doubling past 2^30 changes nothing a cap can show, and keeps the shift inside 64 bits. */
+const MAX_DOUBLINGS = 30;
+
+export const signInThrottleRepository = {
+  /**
+   * Counts one attempt unless a cooldown is running, in one transaction that holds the row:
+   *
+   *  1. the row exists (an insert that changes nothing when it does);
+   *  2. ONE UPDATE, predicated on no cooldown running at `now`, that restarts the count when a
+   *     cooldown has ended or nothing failed for `decayMs` (the level too, in the second case),
+   *     adds this attempt, and starts the next cooldown when the count reaches `maxFailures` -
+   *     `baseMs` doubled once per level already served, at most `capMs`;
+   *  3. the row read back, as the UPDATE left it or as the cooldown that refused it.
+   *
+   * MySQL assigns left to right, each expression seeing the columns already assigned: `failures`
+   * first (old values), then `cooldownUntil` and `level` (the new `failures`, the old rest), then
+   * `lastFailureAt`.
+   */
+  async claim(
+    key: ThrottleKey,
+    clientLabel: string,
+    now: Date,
+    rules: ThrottleRules,
+  ): Promise<ThrottleClaim> {
+    const forgottenBefore = new Date(now.getTime() - rules.decayMs);
+
+    const [, admitted, state] = await prisma.$transaction([
+      prisma.$executeRaw`
+        INSERT INTO SignInThrottle
+          (id, realm, accountKey, clientHash, clientLabel, createdAt, updatedAt)
+        VALUES
+          (REPLACE(UUID(), '-', ''), ${key.realm}, ${key.accountKey}, ${key.clientHash},
+           ${clientLabel}, ${now}, ${now})
+        ON DUPLICATE KEY UPDATE id = id`,
+      prisma.$executeRaw`
+        UPDATE SignInThrottle
+        SET failures = IF(lastFailureAt IS NULL OR lastFailureAt <= ${forgottenBefore}
+              OR cooldownUntil IS NOT NULL, 0, failures) + 1,
+          cooldownUntil = IF(failures >= ${rules.maxFailures},
+            DATE_ADD(${now}, INTERVAL CAST(LEAST(${rules.capMs}, ${rules.baseMs} << LEAST(
+              IF(lastFailureAt IS NULL OR lastFailureAt <= ${forgottenBefore}, 0, level),
+              ${MAX_DOUBLINGS})) AS UNSIGNED) * 1000 MICROSECOND),
+            NULL),
+          level = IF(lastFailureAt IS NULL OR lastFailureAt <= ${forgottenBefore}, 0, level)
+            + IF(failures >= ${rules.maxFailures}, 1, 0),
+          lastFailureAt = ${now},
+          updatedAt = ${now}
+        WHERE realm = ${key.realm} AND accountKey = ${key.accountKey}
+          AND clientHash = ${key.clientHash}
+          AND (cooldownUntil IS NULL OR cooldownUntil <= ${now})`,
+      prisma.signInThrottle.findUniqueOrThrow({
+        where: { realm_accountKey_clientHash: key },
+        select: { failures: true, level: true, cooldownUntil: true, lastFailureAt: true },
+      }),
+    ]);
+
+    return { admitted: admitted === 1, state };
+  },
+
+  /** A success: this client starts afresh. */
+  async forget(key: ThrottleKey): Promise<void> {
+    await prisma.signInThrottle.deleteMany({ where: key });
+  },
+
+  /** Every client's row on the account (a new password, a super admin, the operator). */
+  async clearAccount(realm: string, accountKey: string): Promise<number> {
+    const { count } = await prisma.signInThrottle.deleteMany({ where: { realm, accountKey } });
+    return count;
+  },
+};
