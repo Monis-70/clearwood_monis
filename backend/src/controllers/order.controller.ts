@@ -457,10 +457,11 @@ export const adminPaymentController = {
    * H6 - everything no automated path can resolve.
    *
    * A refund held for verification is money whose fate we genuinely do not know, so it has to be
-   * somewhere a person looks rather than somewhere a sweep silently retries.
+   * somewhere a person looks rather than somewhere a sweep silently retries. Entries about people
+   * go only to staff who may read them (A-020).
    */
-  async attention(_req: Request, res: Response): Promise<void> {
-    ok(res, await paymentAdminService.needsAttention());
+  async attention(req: Request, res: Response): Promise<void> {
+    ok(res, await paymentAdminService.needsAttention(req.auth!));
   },
 
   async updateSettings(req: Request, res: Response): Promise<void> {

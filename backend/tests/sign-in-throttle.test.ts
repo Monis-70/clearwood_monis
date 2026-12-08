@@ -16,6 +16,7 @@ import { prisma } from '../src/config/prisma';
 import { mailer, otpSender } from '../src/container';
 import { otpService } from '../src/modules/auth/otp.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { signInThrottleRepository } from '../src/repositories/signInThrottle.repository';
 import { resetClock, setClock } from '../src/utils/clock';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
@@ -755,6 +756,99 @@ describe('one-time codes are budgeted per requester, with a high destination cei
       expect(await prisma.otpChallenge.count({ where: { destination: phone } })).toBe(1);
     }, 60_000);
   });
+});
+
+/* -------------------------------------- the attention queue, by what each viewer may read */
+
+describe('the attention queue lists an entry only to staff who may read its account (A-020)', () => {
+  interface Queue {
+    signIns: { realm: string; accountId: string }[];
+    oneTimeCodes: { destination: string }[];
+    total: number;
+    [kind: string]: unknown;
+  }
+
+  /** A role holding exactly `codes`. */
+  async function roleWith(codes: string[]): Promise<string> {
+    const code = `TEST_${randomUUID().slice(0, 8).toUpperCase()}`;
+    const permissions = await prisma.permission.findMany({ where: { code: { in: codes } } });
+    expect(permissions).toHaveLength(codes.length);
+    await prisma.role.create({
+      data: {
+        code,
+        name: code,
+        isSystem: false,
+        position: 90,
+        permissions: { create: permissions.map((permission) => ({ permissionId: permission.id })) },
+      },
+    });
+    return code;
+  }
+
+  async function queueOf(auth: { Authorization: string }): Promise<Queue> {
+    const response = await request(app).get(`${API}/admin/payments/attention`).set(auth);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    return response.body.data as Queue;
+  }
+
+  const ofRealm = (queue: Queue, realm: string) =>
+    queue.signIns.filter((entry) => entry.realm === realm);
+  /** Everything but the entries this rule is about. */
+  const rest = ({ signIns: _signIns, oneTimeCodes: _codes, total: _total, ...others }: Queue) =>
+    others;
+
+  it("lists an admin's alarm to system.user.read, a customer's and a number to order.customer.read", async () => {
+    const now = new Date();
+    const quietUntil = new Date(now.getTime() + env.LOGIN_ALARM_WINDOW_MINUTES * 60_000);
+    const admin = await adminAccount();
+    const shopper = await customerAccount();
+    const clients = env.LOGIN_ALARM_CLIENTS + 1;
+    expect(
+      await signInThrottleRepository.soundAlarm('ADMIN', admin.id, clients, now, quietUntil),
+    ).toBe(true);
+    expect(
+      await signInThrottleRepository.soundAlarm('CUSTOMER', shopper.id, clients, now, quietUntil),
+    ).toBe(true);
+    const phone = `91966${String(Date.now() % 1e5).padStart(5, '0')}001`;
+    for (let n = 1; n <= env.OTP_DESTINATION_MAX_PER_HOUR; n += 1) {
+      await otpService.issue({ destination: phone, purpose: 'LOGIN', ip: `192.0.2.${n}` });
+      await prisma.otpChallenge.updateMany({
+        where: { destination: phone },
+        data: { lastSentAt: new Date(Date.now() - 600_000) },
+      });
+    }
+
+    const all = await queueOf(await superAdmin());
+    const customers = await queueOf(await staff('ORDER_MANAGER'));
+    const users = await queueOf(
+      await staff(await roleWith(['order.refund.read', 'system.user.read'])),
+    );
+    const refundsOnly = await queueOf(await staff(await roleWith(['order.refund.read'])));
+
+    expect(ofRealm(all, 'ADMIN').map((entry) => entry.accountId)).toContain(admin.id);
+    expect(ofRealm(all, 'CUSTOMER').map((entry) => entry.accountId)).toContain(shopper.id);
+    expect(all.oneTimeCodes.map((entry) => entry.destination)).toContain(phone);
+
+    // order.customer.read, not system.user.read (the seeded ORDER_MANAGER): no admin account.
+    expect(ofRealm(customers, 'ADMIN')).toEqual([]);
+    expect(ofRealm(customers, 'CUSTOMER')).toEqual(ofRealm(all, 'CUSTOMER'));
+    expect(customers.oneTimeCodes).toEqual(all.oneTimeCodes);
+    expect(all.total - customers.total).toBe(ofRealm(all, 'ADMIN').length);
+
+    // system.user.read, not order.customer.read: admin accounts only.
+    expect(ofRealm(users, 'ADMIN')).toEqual(ofRealm(all, 'ADMIN'));
+    expect(ofRealm(users, 'CUSTOMER')).toEqual([]);
+    expect(users.oneTimeCodes).toEqual([]);
+    expect(all.total - users.total).toBe(ofRealm(all, 'CUSTOMER').length + all.oneTimeCodes.length);
+
+    // order.refund.read alone: neither, and the rest of the queue as everyone sees it.
+    expect(refundsOnly.signIns).toEqual([]);
+    expect(refundsOnly.oneTimeCodes).toEqual([]);
+    expect(all.total - refundsOnly.total).toBe(all.signIns.length + all.oneTimeCodes.length);
+    for (const viewer of [customers, users, refundsOnly]) {
+      expect(rest(viewer)).toEqual(rest(all));
+    }
+  }, 60_000);
 });
 
 /* ------------------------------------- staff see the throttles; a super admin clears them */

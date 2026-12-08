@@ -287,7 +287,10 @@ describe('H7 - UNKNOWN holds the capacity', () => {
     await expect(refundService.execute(refund.id)).rejects.toThrow();
     mock.setScenario('success');
 
-    const queue = await paymentAdminService.needsAttention();
+    const queue = await paymentAdminService.needsAttention({
+      isSuperAdmin: false,
+      permissions: ['order.refund.read'],
+    });
     const entry = queue.refunds.find((row) => row.id === refund.id);
 
     expect(entry).toBeDefined();

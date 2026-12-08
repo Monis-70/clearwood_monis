@@ -687,11 +687,17 @@ export interface PaymentAttentionDto {
   cod: PaymentAttentionCodDto[];
   /** A-129: background updates that failed on every attempt, newest first (at most 100). */
   outbox: PaymentAttentionOutboxDto[];
-  /** A-020: accounts failing to sign in from many clients. */
+  /**
+   * A-020: accounts failing to sign in from many clients - an admin account's only to staff
+   * holding `system.user.read`, a customer's only to staff holding `order.customer.read`.
+   */
   signIns: PaymentAttentionSignInDto[];
-  /** A-020: numbers and addresses at the hourly ceiling of one-time codes. */
+  /**
+   * A-020: numbers and addresses at the hourly ceiling of one-time codes - only to staff holding
+   * `order.customer.read` (a number or address is personal data).
+   */
   oneTimeCodes: PaymentAttentionOtpDto[];
-  /** Every entry above. */
+  /** Every entry above that this viewer sees. */
   total: number;
 }
 

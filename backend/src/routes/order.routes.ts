@@ -890,10 +890,12 @@ registry.registerPath({
     'order): accounts that saw failed sign-ins from more than `LOGIN_ALARM_CLIENTS` browsers or ' +
     'networks within `LOGIN_ALARM_WINDOW_MINUTES` (SIGN_IN_MANY_CLIENTS: `realm`, `accountId`, ' +
     '`account`, `clients`, `raisedAt`), listed for `LOGIN_THROTTLE_DECAY_HOURS` or until a super ' +
-    'admin clears the account\u2019s sign-in blocks; `oneTimeCodes` (A-020, no order): numbers ' +
-    'and addresses sent `OTP_DESTINATION_MAX_PER_HOUR` one-time codes in the last hour from ' +
-    'every client together (OTP_CEILING_REACHED: `destination`, `sent`, `ceiling`). `total` ' +
-    'counts every entry.',
+    'admin clears the account\u2019s sign-in blocks - an admin account\u2019s only to staff ' +
+    'holding `system.user.read`, a customer\u2019s only to staff holding `order.customer.read`; ' +
+    '`oneTimeCodes` (A-020, no order): numbers and addresses sent ' +
+    '`OTP_DESTINATION_MAX_PER_HOUR` one-time codes in the last hour from every client together ' +
+    '(OTP_CEILING_REACHED: `destination`, `sent`, `ceiling`), only to staff holding ' +
+    '`order.customer.read`. `total` counts every entry the caller sees.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

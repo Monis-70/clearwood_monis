@@ -359,15 +359,16 @@ export const signInThrottleService = {
   },
 
   /**
-   * SIGN_IN_MANY_CLIENTS entries of the attention queue: alarms sounded within
-   * LOGIN_THROTTLE_DECAY_HOURS, the latest first.
+   * SIGN_IN_MANY_CLIENTS entries of the attention queue: alarms of accounts in `realms` (those the
+   * viewer may read) sounded within LOGIN_THROTTLE_DECAY_HOURS, the latest first.
    */
-  async attention(): Promise<PaymentAttentionSignInDto[]> {
+  async attention(realms: readonly AuthRealm[]): Promise<PaymentAttentionSignInDto[]> {
+    if (realms.length === 0) return [];
     const since = new Date(clock.now().getTime() - env.LOGIN_THROTTLE_DECAY_HOURS * 3_600_000);
-    const alarms = await signInThrottleRepository.alarmsSince(since, ATTENTION_MAX);
+    const alarms = await signInThrottleRepository.alarmsSince(realms, since, ATTENTION_MAX);
 
     const names = new Map<string, string | null>();
-    for (const realm of ['ADMIN', 'CUSTOMER'] as const) {
+    for (const realm of realms) {
       const ids = alarms
         .filter((alarm) => alarm.realm === alarmRealm(realm))
         .map((alarm) => alarm.accountKey);

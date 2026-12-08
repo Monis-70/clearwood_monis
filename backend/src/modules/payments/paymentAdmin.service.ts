@@ -1,5 +1,6 @@
 import type { SplitAccount, SplitRule } from '@prisma/client';
 import type {
+  AuthRealm,
   OrderStatus,
   PaymentAttentionKind,
   PaymentStatus,
@@ -39,6 +40,7 @@ import {
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 import { otpService } from '../auth/otp.service';
+import { rbacService, type ResolvedPermissions } from '../auth/rbac.service';
 import { signInThrottleService } from '../auth/signInThrottle.service';
 import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
 
@@ -68,6 +70,22 @@ const FOLLOW_UP_ATTENTION_ATTEMPTS = 3;
 const OUTBOX_ATTENTION_LIMIT = 100;
 
 const DAY_MS = 24 * 60 * 60_000;
+
+/** Who is reading the attention queue: what they hold decides the entries about people (A-020). */
+export type AttentionViewer = Pick<ResolvedPermissions, 'permissions' | 'isSuperAdmin'>;
+
+/**
+ * A-020 - least privilege: an admin account's sign-in alarm is for staff who may read admin
+ * users, a customer's alarm and a number or address at the one-time code ceiling (personal data)
+ * for staff who may read customers.
+ */
+function attentionScope(viewer: AttentionViewer): { realms: AuthRealm[]; destinations: boolean } {
+  const customers = rbacService.can(viewer, 'order.customer.read');
+  const realms: AuthRealm[] = [];
+  if (rbacService.can(viewer, 'system.user.read')) realms.push('ADMIN');
+  if (customers) realms.push('CUSTOMER');
+  return { realms, destinations: customers };
+}
 
 function toAccountDto(row: SplitAccount): SplitAccountDto {
   return {
@@ -258,12 +276,14 @@ export const paymentAdminService = {
    * Route transfers refused or never answered, Razorpay events that ran out of attempts, orders
    * whose follow-up steps keep failing (A-029), cash on delivery not recorded (A-038) and
    * background updates that failed on every attempt (A-129); and, with no order, accounts failing
-   * to sign in from many clients and numbers at the ceiling of one-time codes (A-020).
+   * to sign in from many clients and numbers at the ceiling of one-time codes (A-020) - each only
+   * to a `viewer` who may read that account or customer, and `total` counts what the viewer sees.
    */
-  async needsAttention(): Promise<PaymentAttentionDto> {
+  async needsAttention(viewer: AttentionViewer): Promise<PaymentAttentionDto> {
     const now = Date.now();
     const cutoff = new Date(now - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
     const { codCollectionAlertDays } = await paymentSettingsService.read();
+    const scope = attentionScope(viewer);
 
     const [
       refunds,
@@ -294,9 +314,9 @@ export const paymentAdminService = {
       // A-129 - background updates that ran out of attempts.
       outboxRepository.dead(OUTBOX_ATTENTION_LIMIT),
       // A-020 (D5) - accounts failing to sign in from many clients, and numbers at the ceiling
-      // of one-time codes.
-      signInThrottleService.attention(),
-      otpService.attention(),
+      // of one-time codes: only those the viewer may read.
+      signInThrottleService.attention(scope.realms),
+      scope.destinations ? otpService.attention() : [],
     ]);
 
     const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {

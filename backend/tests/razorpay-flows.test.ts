@@ -21,6 +21,7 @@ import { WEBHOOK_LEASE_MS, webhookService } from '../src/modules/orders/webhook.
 import {
   DEFAULT_CAPTURE_WINDOW_MINUTES,
   paymentAdminService,
+  type AttentionViewer,
 } from '../src/modules/payments/paymentAdmin.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
@@ -47,6 +48,8 @@ let undo: () => void;
 
 const SLUG = 'nilgiri-rocking-chair';
 const ADMIN = { actorType: 'ADMIN' as const };
+/** Staff who may read the attention queue (`order.refund.read`), and nothing more. */
+const REFUND_READER: AttentionViewer = { isSuperAdmin: false, permissions: ['order.refund.read'] };
 
 beforeAll(async () => {
   await fake.start();
@@ -311,7 +314,7 @@ describe('a refund is booked only when Razorpay says processed (A-013)', () => {
       }),
     ).toEqual({ refundedQty: 0, refundedAmountPaise: 0 });
 
-    const queue = await paymentAdminService.needsAttention();
+    const queue = await paymentAdminService.needsAttention(REFUND_READER);
     const listed = queue.refunds.find((entry) => entry.id === refund.id);
     expect(listed).toMatchObject({ status: 'FAILED', canRetry: true });
     expect(listed!.reason).toContain('put back');
@@ -1461,7 +1464,7 @@ describe('the ledger, reconciliation and the attention queue see every money fai
     expect(refunds.map((row) => [row.amountPaise, row.status])).toEqual([
       [placed.amountPaise, 'REQUESTED'],
     ]);
-    const queue = await paymentAdminService.needsAttention();
+    const queue = await paymentAdminService.needsAttention(REFUND_READER);
     expect(queue.refunds).toContainEqual(
       expect.objectContaining({
         kind: 'CAPTURE_ON_CLOSED_ORDER',
@@ -1567,7 +1570,7 @@ describe('the ledger, reconciliation and the attention queue see every money fai
       capacityConfirmed: false,
     });
 
-    const queue = await paymentAdminService.needsAttention();
+    const queue = await paymentAdminService.needsAttention(REFUND_READER);
 
     expect(queue.transfers).toContainEqual(
       expect.objectContaining({

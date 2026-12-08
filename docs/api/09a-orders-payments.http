@@ -569,7 +569,11 @@ Content-Type: application/json
 ### `codCollectionAlertDays` (3) ago whose cash nobody recorded, and (A-129) `outbox`:
 ### OUTBOX_DEAD - background updates (search documents, cache drops, recounts, counters) that
 ### failed on every attempt (OUTBOX_MAX_ATTEMPTS), newest 100: `topic`, `aggregateType`,
-### `aggregateId`, `attempts`, `error`, `failedAt`; an order's counters carry its order.
+### `aggregateId`, `attempts`, `error`, `failedAt`; an order's counters carry its order. With no
+### order (A-020): `signIns` (SIGN_IN_MANY_CLIENTS) - an admin account's only for staff holding
+### system.user.read, a customer's only for staff holding order.customer.read - and
+### `oneTimeCodes` (OTP_CEILING_REACHED), only for staff holding order.customer.read. `total`
+### counts what the caller sees.
 GET {{api}}/admin/payments/attention
 
 ### ------------------------------------ cash on delivery money (A-038, D3)

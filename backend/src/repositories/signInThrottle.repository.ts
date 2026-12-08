@@ -234,14 +234,18 @@ export const signInThrottleRepository = {
     return sounded === 1;
   },
 
-  /** Accounts whose alarm sounded since `since`, the latest first (the attention queue). */
+  /**
+   * Accounts whose alarm sounded since `since` in `realms` (ADMIN, CUSTOMER), the latest first
+   * (the attention queue).
+   */
   alarmsSince(
+    realms: readonly string[],
     since: Date,
     take: number,
   ): Promise<Pick<SignInThrottle, 'realm' | 'accountKey' | 'failures' | 'lastFailureAt'>[]> {
     return prisma.signInThrottle.findMany({
       where: {
-        realm: { in: [alarmRealm('ADMIN'), alarmRealm('CUSTOMER')] },
+        realm: { in: realms.map(alarmRealm) },
         lastFailureAt: { gte: since },
       },
       select: { realm: true, accountKey: true, failures: true, lastFailureAt: true },
