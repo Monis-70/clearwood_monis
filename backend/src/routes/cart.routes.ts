@@ -149,10 +149,22 @@ export const cartMergeReportSchema = registry.register(
         lineKey: z.string(),
         requestedQty: z.number().int(),
         finalQty: z.number().int(),
-        reason: z.string(),
+        reason: z
+          .string()
+          .describe('The limit that lowered the line: STOCK (what is left) or MAX_ORDER_QTY'),
       }),
     ),
-    skipped: z.array(z.object({ lineKey: z.string(), reason: z.string() })),
+    skipped: z.array(
+      z.object({
+        lineKey: z.string(),
+        reason: z
+          .string()
+          .describe(
+            'Why the guest line was left out: PRODUCT_UNAVAILABLE, OUT_OF_STOCK (none left), ' +
+              'CART_FULL or MAX_ORDER_QTY (the account already holds the most it may)',
+          ),
+      }),
+    ),
     couponOutcome: z.enum(['KEPT_CUSTOMER', 'TOOK_GUEST', 'DROPPED', 'NONE']),
     couponReason: z.string().nullable(),
     wishlistItemsMoved: z.number().int(),

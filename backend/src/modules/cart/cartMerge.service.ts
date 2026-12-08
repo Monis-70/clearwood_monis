@@ -30,7 +30,8 @@ import { canonicalKeyOf, hashCustomization } from './lineKey';
  * Rules, in the order they are applied:
  *  - lines are matched by `lineKey`, so the same sofa in the same fabric is one line, not two;
  *  - SUM_QUANTITIES adds them and then clamps to maxOrderQty and to what is actually in stock,
- *    recording every clamp so the UI can say what happened;
+ *    recording every clamp, with the limit that made it, so the UI can say what happened; a line
+ *    with nothing in stock is left out (`skipped`, OUT_OF_STOCK);
  *  - the customer's coupon wins if it is still valid; otherwise the guest's is tried; otherwise the
  *    cart ends up with no coupon and a reason;
  *  - the most recently set pincode survives;
@@ -149,18 +150,27 @@ export const cartMergeService = {
           continue;
         }
 
-        const stockCeiling =
+        // Stock limits only a line kept in stock (not made to order, no backorder). With none left
+        // the guest's line is not merged, and the account's own line stays as it was.
+        const available =
           variant && !product.isMadeToOrder && !variant.allowBackorder
             ? Math.max(variant.stockQty - variant.reservedQty, 0)
-            : room.max;
-        const finalQty = Math.max(1, Math.min(requested, room.max, stockCeiling));
+            : null;
+        if (available === 0) {
+          report.skipped.push({ lineKey: guestItem.lineKey, reason: 'OUT_OF_STOCK' });
+          continue;
+        }
+
+        // A lowered line names the limit that lowered it: the stock left, or the most it may hold.
+        const byStock = available !== null && available < room.max;
+        const finalQty = Math.min(requested, byStock ? available : room.max);
 
         if (finalQty < requested) {
           report.clamped.push({
             lineKey: guestItem.lineKey,
             requestedQty: requested,
             finalQty,
-            reason: finalQty === stockCeiling ? 'STOCK' : 'MAX_ORDER_QTY',
+            reason: byStock ? 'STOCK' : 'MAX_ORDER_QTY',
           });
         }
 

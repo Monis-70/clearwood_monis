@@ -1212,6 +1212,76 @@ describe('merge on login', () => {
     expect((await as(session).get(`${API}/cart`)).body.data.coupon).toMatchObject({ code });
   });
 
+  it('leaves out a guest line with nothing in stock, and says it is out of stock', async () => {
+    const piece = await disposableProduct('merge-gone');
+    const session = await customer(`cart.merge.stock.${Date.now().toString(36)}@example.com`);
+    const guest = new Guest();
+    const added = await guest.post('/cart/items', {
+      productId: piece.id,
+      variantId: piece.variantA,
+      qty: 2,
+    });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    const lineKey = (added.body.data.lines as { lineKey: string }[])[0]!.lineKey;
+    await setStockForVariant(piece.variantA, 0);
+
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${session.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', session.csrf)
+      .send({});
+
+    expect(merged.status, JSON.stringify(merged.body)).toBe(200);
+    expect(merged.body.data).toMatchObject({
+      merged: true,
+      added: 0,
+      clamped: [],
+      skipped: [{ lineKey, reason: 'OUT_OF_STOCK' }],
+    });
+    const lines = (await as(session).get(`${API}/cart`)).body.data.lines as { productId: string }[];
+    expect(lines.filter((line) => line.productId === piece.id)).toEqual([]);
+  });
+
+  it('names the limit that lowered a merged line', async () => {
+    // A made-to-order piece has no stock to run out of: its maximum is what lowers it.
+    const madeToOrder = await disposableProduct('merge-mto', { maxOrderQty: 3 });
+    await prisma.product.update({ where: { id: madeToOrder.id }, data: { isMadeToOrder: true } });
+    const lastOne = await disposableProduct('merge-last');
+    const session = await customer(`cart.merge.limit.${Date.now().toString(36)}@example.com`);
+    const guest = new Guest();
+    const keys = new Map<string, string>();
+    for (const piece of [madeToOrder, lastOne]) {
+      const line = { productId: piece.id, variantId: piece.variantA, qty: 2 };
+      expect((await as(session).post(`${API}/cart/items`).send(line)).status).toBe(201);
+      const added = await guest.post('/cart/items', line);
+      const lines = added.body.data.lines as { productId: string; lineKey: string }[];
+      keys.set(piece.id, lines.find((entry) => entry.productId === piece.id)!.lineKey);
+    }
+    // One left in stock is what lowers the other.
+    await setStockForVariant(lastOne.variantA, 1);
+
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${session.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', session.csrf)
+      .send({});
+
+    expect(merged.status, JSON.stringify(merged.body)).toBe(200);
+    const clamped = merged.body.data.clamped as unknown[];
+    expect(clamped).toHaveLength(2);
+    expect(clamped).toEqual(
+      expect.arrayContaining([
+        {
+          lineKey: keys.get(madeToOrder.id),
+          requestedQty: 4,
+          finalQty: 3,
+          reason: 'MAX_ORDER_QTY',
+        },
+        { lineKey: keys.get(lastOne.id), requestedQty: 4, finalQty: 1, reason: 'STOCK' },
+      ]),
+    );
+  });
+
   it('is a no-op the second time', async () => {
     const session = await customer('cart.merge.idempotent@example.com');
     const guest = new Guest();
