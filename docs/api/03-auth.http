@@ -297,7 +297,9 @@ Content-Type: application/json
 ###      The number may be spelled any way: +91 98200 00777 finds 919820000777.
 GET {{api}}/dev/outbox?to=919820000777&limit=1
 
-### 20. Verify it — signs in, or creates the account when the number is new
+### 20. Verify it — signs in, or creates the account when the number is new. A-020: the number may
+### be typed with +, spaces, brackets or dashes (+91 98200 00777 is 919820000777); an address is
+### matched only as a plain ASCII email, so no spelling of either tells whether an account has it.
 # @name otpVerify
 POST {{api}}/auth/otp/verify
 Content-Type: application/json
@@ -324,7 +326,9 @@ Authorization: Bearer {{adminToken}}
 GET {{api}}/admin/catalog/categories
 Authorization: Bearer {{customerToken}}
 
-### 24. Password login for the seeded demo customer
+### 24. Password login for the seeded demo customer. The identifier is the email or the phone
+### number, normalised once like the code's destination (20): the account it names and the sign-in
+### throttle's key are the same either way (A-020).
 # @name customerLogin
 POST {{api}}/auth/login
 Content-Type: application/json

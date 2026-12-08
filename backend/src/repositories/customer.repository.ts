@@ -20,12 +20,6 @@ export const customerRepository = {
     return prisma.customer.findFirst({ where: { phone, ...notDeleted } });
   },
 
-  /** Email or phone — the caller does not need to know which the identifier is. */
-  findByIdentifier(identifier: string): Promise<Customer | null> {
-    const value = identifier.trim();
-    return value.includes('@') ? this.findByEmail(value) : this.findByPhone(value);
-  },
-
   create(data: Prisma.CustomerUncheckedCreateInput): Promise<Customer> {
     return prisma.customer.create({ data });
   },

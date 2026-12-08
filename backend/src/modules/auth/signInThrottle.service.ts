@@ -10,7 +10,7 @@ import type { PaymentAttentionSignInDto } from '@shared/types/order';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { clip } from '../../db/columnSizes';
-import { canonicalIdentifier, clientKey } from '../../middleware/rateLimitKeys';
+import { clientKey } from '../../middleware/rateLimitKeys';
 import { adminUserRepository } from '../../repositories/adminUser.repository';
 import { customerRepository } from '../../repositories/customer.repository';
 import type { PageResult } from '../../repositories/helpers';
@@ -38,7 +38,10 @@ import { auditService } from './audit.service';
  * super admin or the operator clears the account, its many-clients alarm included (`clearAccount`).
  *
  * An identifier no account has is throttled under a digest of it, exactly like a real account, so
- * the cooldown never tells whether an account exists (A-060).
+ * the cooldown never tells whether an account exists (A-060). That holds only while the account
+ * lookup and the claim see the same identifier: callers normalise it once (`signInIdentifier`, or
+ * the route's `emailSchema`) and pass that value to both, and nothing here normalises it again
+ * (V1).
  */
 
 /** From this level up a cooldown is audited and logged at error level (D5). */
@@ -52,10 +55,11 @@ const CLIENT_LABEL_MAX = 64;
 const PRINCIPAL: Record<AuthRealm, PrincipalType> = { ADMIN: 'ADMIN_USER', CUSTOMER: 'CUSTOMER' };
 const ENTITY: Record<AuthRealm, string> = { ADMIN: 'AdminUser', CUSTOMER: 'Customer' };
 
-/** Who is signing in: the account when one has the identifier, and what was typed. */
+/** Who is signing in: the account when one has the identifier, and the identifier. */
 export interface SignInSubject {
   realm: AuthRealm;
   accountId: string | null;
+  /** Normalised once by the caller: the very value the account was looked up by (V1). */
   identifier: string;
 }
 
@@ -81,8 +85,7 @@ export function throttleClient(ip: string | undefined): { hash: string; label: s
 /** The account's id, or "~" and a digest of the identifier when no account has it. */
 function accountKeyOf(subject: SignInSubject): string {
   if (subject.accountId) return subject.accountId;
-  const identifier = canonicalIdentifier(subject.identifier) ?? subject.identifier;
-  return `~${sha256(`${subject.realm}:${identifier}`).slice(0, 48)}`;
+  return `~${sha256(`${subject.realm}:${subject.identifier}`).slice(0, 48)}`;
 }
 
 function rules(): ThrottleRules {

@@ -141,7 +141,10 @@ const THROTTLE_RULES =
   'later cooldown is twice as long, at most `LOGIN_LOCK_MINUTES` (15); failures during one do ' +
   'not extend it; `LOGIN_THROTTLE_DECAY_HOURS` (24) without a failure start afresh, and a success ' +
   'or a new password does at once. Never an account-wide lock, and no session ends; an ' +
-  'identifier no account has is slowed down exactly the same.';
+  'identifier no account has is slowed down exactly the same. What is typed to sign in ' +
+  '(`identifier`, `destination`) is read once, for the account and the throttle alike: a number ' +
+  'with `+`, spaces, brackets or dashes is its digits; an address names an account only as a ' +
+  'plain ASCII email, so no spelling tells whether an account exists (A-020).';
 
 registry.registerPath({
   method: 'post',

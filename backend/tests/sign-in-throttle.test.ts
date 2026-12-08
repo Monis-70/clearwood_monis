@@ -430,6 +430,96 @@ describe('the customer realm (A-020)', () => {
   });
 });
 
+/* ----------------------------------- no spelling of an identifier tells whether it is taken */
+
+describe('no spelling of an identifier tells whether an account has it (A-020, V1)', () => {
+  const passwordTry = (identifier: string, from: string) => customerSignIn(identifier, WRONG, from);
+  const codeTry = (destination: string, from: string) =>
+    request(proxied)
+      .post(`${API}/auth/otp/verify`)
+      .set('X-Forwarded-For', from)
+      .send({ destination, code: '000000', purpose: 'LOGIN' });
+
+  /** LOGIN_MAX_ATTEMPTS tries as `first`, then one as `then`, from a client of their own. */
+  async function statuses(
+    attempt: (identifier: string, from: string) => Promise<request.Response>,
+    first: string,
+    then: string,
+  ): Promise<number[]> {
+    const from = client();
+    const seen: number[] = [];
+    for (let n = 0; n < env.LOGIN_MAX_ATTEMPTS; n += 1) {
+      seen.push((await attempt(first, from)).status);
+    }
+    seen.push((await attempt(then, from)).status);
+    return seen;
+  }
+
+  const times = (status: number, count = env.LOGIN_MAX_ATTEMPTS): number[] =>
+    Array<number>(count).fill(status);
+
+  // A wrong password answers 401, a wrong code 400, until the client's cooldown answers 429.
+  const ways = [
+    { by: 'a password', attempt: passwordTry, wrong: 401 },
+    { by: 'a one-time code', attempt: codeTry, wrong: 400 },
+  ] as const;
+
+  for (const { by, attempt, wrong } of ways) {
+    it(`answers ${by} for a number typed with + and then without it the same, whether an account has it or not`, async () => {
+      const { phone } = await customerAccount();
+      const nobody = `9195${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+      setClock(T0);
+
+      // One number however it is typed: the sixth try is refused, an account's or not.
+      for (const number of [phone, nobody]) {
+        expect(await statuses(attempt, `+${number}`, number), number).toEqual([
+          ...times(wrong),
+          429,
+        ]);
+      }
+    });
+
+    it(`answers ${by} for an address with an accent like one no account has, whether the plain one is taken or not`, async () => {
+      const taken = `alice.${randomUUID().slice(0, 8)}@example.com`;
+      await prisma.customer.create({
+        data: { email: taken, name: 'Alice Throttle', passwordHash, status: 'ACTIVE' },
+      });
+      const free = `alice.${randomUUID().slice(0, 8)}@example.com`;
+      setClock(T0);
+
+      // `á` is not `a` to the sign-in, though the database compares them as equal: an address with
+      // an accent is never looked up, so it never shares the plain address's cooldown.
+      for (const address of [taken, free]) {
+        const accented = `\u00e1${address.slice(1)}`;
+        expect(await statuses(attempt, address, accented), address).toEqual(
+          times(wrong, env.LOGIN_MAX_ATTEMPTS + 1),
+        );
+      }
+    });
+  }
+
+  it('signs a customer in by a number typed with +, a space and a dash, with a password or a code', async () => {
+    const { phone } = await customerAccount();
+    const typed = `+${phone.slice(0, 2)} ${phone.slice(2, 7)}-${phone.slice(7)}`;
+
+    const byPassword = await customerSignIn(typed, PASSWORD, client());
+    expect(byPassword.status, JSON.stringify(byPassword.body)).toBe(200);
+
+    const from = client();
+    const issued = await request(proxied)
+      .post(`${API}/auth/otp/request`)
+      .set('X-Forwarded-For', from)
+      .send({ phone, purpose: 'LOGIN' });
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+    const byCode = await request(proxied)
+      .post(`${API}/auth/otp/verify`)
+      .set('X-Forwarded-For', from)
+      .send({ destination: typed, code: issued.body.data.devCode, purpose: 'LOGIN' });
+    expect(byCode.status, JSON.stringify(byCode.body)).toBe(200);
+    expect(byCode.body.data.isNewAccount).toBe(false);
+  });
+});
+
 /* ---------------------------------------------------------- a new password starts afresh */
 
 describe('a new password lifts every cooldown on the account (A-020)', () => {

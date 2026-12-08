@@ -29,6 +29,7 @@ import type { AuthRequestContext } from './admin-auth.service';
 import { cookieService } from './cookie.service';
 import { otpService } from './otp.service';
 import { passwordService } from './password.service';
+import { signInIdentifier, type SignInIdentifier } from './signInIdentifier';
 import { signInThrottleService, type SignInAttempt } from './signInThrottle.service';
 import { tokenService } from './token.service';
 
@@ -75,6 +76,16 @@ function newReferralCode(): string {
 /** The words a customer is identified by in the sign-in records. */
 function identifierOf(customer: Customer): string {
   return (customer.email ?? customer.phone ?? customer.id).toLowerCase();
+}
+
+/**
+ * A-020 (V1): the customer an identifier names - looked up by exactly the value the throttle is
+ * claimed with, and not at all when it is neither a valid email nor a valid number.
+ */
+function findSignInAccount(who: SignInIdentifier): Promise<Customer | null> {
+  if (who.kind === 'EMAIL') return customerRepository.findByEmail(who.value);
+  if (who.kind === 'PHONE') return customerRepository.findByPhone(who.value);
+  return Promise.resolve(null);
 }
 
 /**
@@ -358,20 +369,22 @@ export const customerAuthService = {
     input: { identifier: string; password: string; deviceLabel?: string },
   ): Promise<SignedIn> {
     const context = { ...requestContext(req), deviceLabel: input.deviceLabel ?? null };
-    const customer = await customerRepository.findByIdentifier(input.identifier);
+    // A-020 (V1): normalised once - the lookup, the throttle and the journal use the same value.
+    const who = signInIdentifier(input.identifier);
+    const customer = await findSignInAccount(who);
 
     // A-020: counted before anything is checked, per account and client (the email and the phone
     // are one account); refused while this client cools down, whether or not the account exists.
     const attempt = await signInThrottleService.claim(req, {
       realm: REALM,
       accountId: customer?.id ?? null,
-      identifier: input.identifier,
+      identifier: who.value,
     });
 
     const fail = async (reason: string): Promise<never> => {
       await loginAttemptRepository.record({
         realm: REALM,
-        identifier: input.identifier.toLowerCase(),
+        identifier: who.value,
         success: false,
         reason,
         ip: context.ip,
@@ -399,7 +412,7 @@ export const customerAuthService = {
     await customerRepository.registerSuccessfulLogin(customer.id);
     await loginAttemptRepository.record({
       realm: REALM,
-      identifier: input.identifier.toLowerCase(),
+      identifier: who.value,
       success: true,
       ip: context.ip,
       userAgent: context.userAgent,
@@ -428,13 +441,13 @@ export const customerAuthService = {
     req: Request,
     input: { email?: string; phone?: string; purpose: OtpPurpose },
   ): Promise<OtpRequestResponse> {
-    const destination = (input.phone ?? input.email)!;
-    const existing = await customerRepository.findByIdentifier(destination);
+    const who = signInIdentifier((input.phone ?? input.email)!);
+    const existing = await findSignInAccount(who);
 
     if (existing) assertUsable(existing);
 
     const issued = await otpService.issue({
-      destination,
+      destination: who.value,
       purpose: input.purpose,
       principalType: existing ? PRINCIPAL : null,
       principalId: existing?.id ?? null,
@@ -469,27 +482,30 @@ export const customerAuthService = {
       );
     }
 
-    const destination = input.destination.trim().toLowerCase();
-    const isEmail = destination.includes('@');
+    // A-020 (V1): normalised once - the lookup, the throttle, the code and the journal use the same
+    // value, so a number typed with `+` or spaces finds its account and its code like the digits.
+    const who = signInIdentifier(input.destination);
+    const isEmail = who.kind === 'EMAIL';
 
     // A-020: a code is a credential like a password - counted in the same throttle of the account
     // (or of the destination, when no account has it yet) and this client, before it is compared.
     // A wrong code still spends one of its own challenge's attempts as well (A-002).
-    const known = await customerRepository.findByIdentifier(destination);
+    const known = await findSignInAccount(who);
     const attempt = await signInThrottleService.claim(req, {
       realm: REALM,
       accountId: known?.id ?? null,
-      identifier: destination,
+      identifier: who.value,
     });
     try {
-      await otpService.verify(input.destination, input.code, input.purpose);
+      await otpService.verify(who.value, input.code, input.purpose);
     } catch (error) {
       await signInThrottleService.failed(req, attempt);
       throw error;
     }
     await signInThrottleService.succeeded(attempt);
 
-    let customer = await customerRepository.findByIdentifier(destination);
+    // A code is only ever sent to a valid number or address, so `who.kind` is set from here on.
+    let customer = await findSignInAccount(who);
     let isNewAccount = false;
     let claimed = false;
 
@@ -501,8 +517,8 @@ export const customerAuthService = {
     if (!customer) {
       customer = await customerRepository.create({
         name: input.name ?? null,
-        email: isEmail ? destination : null,
-        phone: isEmail ? null : destination,
+        email: isEmail ? who.value : null,
+        phone: isEmail ? null : who.value,
         status: 'ACTIVE',
         emailVerifiedAt: isEmail ? new Date() : null,
         phoneVerifiedAt: isEmail ? null : new Date(),
@@ -517,7 +533,7 @@ export const customerAuthService = {
 
     await loginAttemptRepository.record({
       realm: REALM,
-      identifier: destination,
+      identifier: who.value,
       success: true,
       reason: 'OTP',
       ip: context.ip,
