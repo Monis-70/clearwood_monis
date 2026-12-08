@@ -161,4 +161,19 @@ describe('the environment check at boot', () => {
       'PAYMENT_PROVIDER_BUDGET_MS: must be below REQUEST_DEADLINE_MS (20000)',
     );
   });
+
+  it('refuses CSRF protection switched off, and the demo catalog, in production (S6)', async () => {
+    const report = await refusal({
+      NODE_ENV: 'production',
+      CSRF_ENABLED: 'false',
+      SEED_DEMO: 'true',
+    });
+
+    for (const line of [
+      'CSRF_ENABLED: must be true in production',
+      'SEED_DEMO: must be false in production (production is seeded structural only)',
+    ]) {
+      expect(report).toContain(line);
+    }
+  });
 });

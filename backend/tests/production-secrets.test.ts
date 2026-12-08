@@ -154,6 +154,25 @@ describe('production is a choice, never a default (A-022)', () => {
     }
   });
 
+  it('check:production refuses CSRF protection switched off, and the demo catalog (S6)', () => {
+    const unsafe = { CSRF_ENABLED: 'false', SEED_DEMO: 'true' };
+
+    // G1: the same environment passes with both left alone.
+    expect(findPlaceholderSecrets(real, placeholders)).toEqual([]);
+    expect(
+      findPlaceholderSecrets({ ...real, ...unsafe }, placeholders).sort((a, b) =>
+        a.key.localeCompare(b.key),
+      ),
+    ).toEqual([
+      { key: 'CSRF_ENABLED', reason: 'must be true in production' },
+      { key: 'SEED_DEMO', reason: 'must be false in production' },
+    ]);
+    // The local stack may run either way: preflight refuses them for production only.
+    expect(
+      findPreflightSecretProblems({ ...real, ...unsafe, NODE_ENV: 'development' }, placeholders),
+    ).toEqual([]);
+  });
+
   it('preflight refuses the development switches only for production', () => {
     const switches = { DEV_OUTBOX_ENABLED: 'true', JOBS_IN_PROCESS: 'true' };
 

@@ -689,6 +689,26 @@ const envSchema = z
           message: 'must be false in production',
         });
       }
+
+      // A-068 (S6): one env typo must not switch CSRF protection off. Also refused by
+      // productionSecrets (`npm run check:production`).
+      if (value.CSRF_ENABLED !== 'true') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['CSRF_ENABLED'],
+          message: 'must be true in production',
+        });
+      }
+
+      // S6: the demo steps write sample products, prices and pages and may reset their own rows;
+      // production is seeded structural only (infra/README.md). Also refused by productionSecrets.
+      if (value.SEED_DEMO === 'true') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['SEED_DEMO'],
+          message: 'must be false in production (production is seeded structural only)',
+        });
+      }
     }
   });
 

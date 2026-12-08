@@ -40,12 +40,19 @@ export const GUARDED_SECRETS = [
  */
 export const OPTIONAL_GUARDED_SECRETS = ['INTERNAL_SSR_TOKEN'] as const;
 
-/** Development switches production must never run with (BC-28: the outbox publishes tokens). */
+/**
+ * Development switches production must never run with (BC-28: the outbox publishes tokens;
+ * SEED_DEMO: production is seeded structural only).
+ */
 export const DEVELOPMENT_ONLY_FLAGS = [
   'DEV_OUTBOX_ENABLED',
   'JOBS_IN_PROCESS',
   'OTP_DEV_CODE_ENABLED',
+  'SEED_DEMO',
 ] as const;
+
+/** Protections production must never run without (A-068: one typo must not switch CSRF off). */
+export const PRODUCTION_REQUIRED_FLAGS = ['CSRF_ENABLED'] as const;
 
 /**
  * D4 (Phase 3) - Razorpay switched on (`RAZORPAY_ENABLED=true`) needs its key pair and its webhook
@@ -99,6 +106,7 @@ export interface SecretProblem {
     | 'too short to be a real secret'
     | 'not set'
     | 'must be false in production'
+    | 'must be true in production'
     | 'must be production';
 }
 
@@ -141,6 +149,14 @@ export function findPlaceholderSecrets(
     if (env[key] === 'true') problems.push({ key, reason: 'must be false in production' });
   }
 
+  // Unset keeps the protection's default (on); only an explicit other value is refused.
+  for (const key of PRODUCTION_REQUIRED_FLAGS) {
+    const value = env[key];
+    if (value !== undefined && value !== '' && value !== 'true') {
+      problems.push({ key, reason: 'must be true in production' });
+    }
+  }
+
   if (env.RAZORPAY_ENABLED === 'true') {
     for (const key of RAZORPAY_SECRETS) {
       const value = env[key];
@@ -170,8 +186,9 @@ export function findEnvironmentProblems(env: NodeJS.ProcessEnv): SecretProblem[]
 
 /**
  * What `npm run preflight` refuses: every placeholder or short secret whatever NODE_ENV says, and
- * the development switches only for production. The local stack runs with them on by design (the
- * development outbox, the jobs in the API), and its preflight must still pass.
+ * the development switches (and protections switched off) only for production. The local stack
+ * runs with them on by design (the development outbox, the jobs in the API), and its preflight
+ * must still pass.
  */
 export function findPreflightSecretProblems(
   env: NodeJS.ProcessEnv,
@@ -179,7 +196,10 @@ export function findPreflightSecretProblems(
 ): SecretProblem[] {
   const production = env.NODE_ENV === 'production';
   return findPlaceholderSecrets(env, placeholders).filter(
-    (problem) => production || problem.reason !== 'must be false in production',
+    (problem) =>
+      production ||
+      (problem.reason !== 'must be false in production' &&
+        problem.reason !== 'must be true in production'),
   );
 }
 
