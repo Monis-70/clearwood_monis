@@ -609,6 +609,35 @@ never the seed; every install runs it before seeding, so the seed does not repea
 - Rollback: `DELETE FROM NotificationTemplate WHERE event = 'ORDER_CONFIRMED_COD'`; the previous
   release sends COD orders no confirmation (as before).
 
+## 4z. `20261208130000_outbox` (production program Phases 4–5, AUDIT A-129, lead decision D4)
+
+Additive: the table `OutboxEvent`, one row per piece of work that follows a business write (a
+search document, a cache drop and storefront revalidation, a category recount, a ProductStat
+counter), written in that write's transaction and delivered after the commit:
+
+- `topic VARCHAR(64)`, `aggregateType VARCHAR(40)`, `aggregateId VARCHAR(64)`, `payloadJson TEXT`
+  (`jsonColumn`);
+- `dedupeKey VARCHAR(191)` unique, `utf8mb4_bin` (it names a source row or a generated key);
+- `workerOnly BOOLEAN` (the API's fast path never claims the row: a category move, a subtree above
+  50 categories, a write that rebuilds more than 100 products' documents or prices);
+- `status VARCHAR(16)` (PENDING, DONE, DEAD; `OUTBOX_STATUSES`), `attempts`, `nextAttemptAt`;
+- the lease (`leaseOwner`, `leaseExpiresAt`), `lastError VARCHAR(1000)`, `deliveredAt`;
+- indexes `(status, nextAttemptAt)` (the claim) and `(aggregateType, aggregateId)`.
+
+Notes:
+
+- Online safety: one new, empty table that the previous release neither reads nor writes. Until it
+  is reloaded, the previous release keeps announcing its writes on its in-process bus, as before.
+- Collation: `dedupeKey` is listed in `src/db/caseSensitiveColumns.ts`.
+- After deploying: keep `clearwood-worker` running. Its `outbox-drain` job delivers what no API
+  delivered after its response, the retries, and the worker-only rows; it creates its
+  `MaintenanceTask` row if the seed has not. Check `SELECT status, COUNT(*) FROM OutboxEvent GROUP BY
+status`: PENDING drains to about 0 within seconds; a DEAD row is listed under `outbox` on
+  `GET /api/v1/admin/payments/attention`. No data step.
+- Rollback: redeploy the previous release first. Drop the table only once no release writes it.
+  Rows still PENDING are then lost work: run a full search reindex (`POST /api/v1/admin/jobs
+{"kind":"search.reindex"}`) and let the listing reconciler rebuild prices.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
