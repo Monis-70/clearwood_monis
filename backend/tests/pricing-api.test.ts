@@ -1034,6 +1034,39 @@ describe('admin pricing CRUD and RBAC', () => {
       ['pricing.shipping_tax_class_code', 'GST_18'],
     ]);
   });
+
+  it('refuses to remove the tax class delivery is taxed at, and names the setting (F3)', async () => {
+    const code = `SHIPTAX_${Date.now().toString(36).toUpperCase()}`;
+    const created = await as(superAdmin)
+      .post('/api/v1/admin/catalog/tax-classes')
+      .send({ code, name: 'Delivery probe 12%', rateBp: 1200 });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const { id } = created.body.data as { id: string };
+
+    const moved = await as(superAdmin)
+      .put('/api/v1/admin/pricing/settings')
+      .send({ shippingTaxClassCode: code });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+
+    try {
+      const refused = await as(superAdmin).delete(`/api/v1/admin/catalog/tax-classes/${id}`);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.error).toMatchObject({
+        code: 'TAX_CLASS_IN_USE',
+        details: { id, code, name: 'Delivery probe 12%', field: 'shippingTaxClassCode' },
+      });
+      expect((await prisma.taxClass.findUniqueOrThrow({ where: { id } })).deletedAt).toBeNull();
+    } finally {
+      const back = await as(superAdmin)
+        .put('/api/v1/admin/pricing/settings')
+        .send({ shippingTaxClassCode: 'GST_18' });
+      expect(back.status).toBe(200);
+    }
+
+    // Once delivery is taxed at another class, it may go.
+    const removed = await as(superAdmin).delete(`/api/v1/admin/catalog/tax-classes/${id}`);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+  });
 });
 
 describe('generated coupon codes (A-182)', () => {

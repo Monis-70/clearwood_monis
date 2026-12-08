@@ -6,6 +6,7 @@ import type { ListQuery } from '@shared/schemas/common';
 import { prisma } from '../../config/prisma';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
+import { pricingContextLoader } from '../pricing/pricingContext.loader';
 
 import { catalogCacheService } from './catalogCache.service';
 
@@ -78,6 +79,17 @@ export const taxClassAdminService = {
         id,
         products,
       });
+    }
+
+    // F3 - delivery is taxed at one class, named by code in the pricing settings: removing it
+    // would leave that setting naming a class that is gone.
+    if (taxClass.code === (await pricingContextLoader.readShippingTaxClassCode())) {
+      throw new AppError(
+        409,
+        'TAX_CLASS_IN_USE',
+        'Delivery is taxed at this tax class. Choose another one for delivery in the pricing settings, then remove it.',
+        { id, code: taxClass.code, name: taxClass.name, field: 'shippingTaxClassCode' },
+      );
     }
 
     await prisma.taxClass.update({

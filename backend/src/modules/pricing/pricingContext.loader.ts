@@ -17,6 +17,7 @@ import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import { cache } from '../../container';
 import { notDeleted } from '../../repositories/helpers';
+import { settingRepository } from '../../repositories/setting.repository';
 import { reachableWhere } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
@@ -89,6 +90,7 @@ const SETTING_DEFAULTS: PricingSettings = {
 
 /** The class shipping is taxed at while the setting was never stored (the seed stores it). */
 const DEFAULT_SHIPPING_TAX_CLASS_CODE = 'GST_18';
+const SHIPPING_TAX_CLASS_KEY = 'pricing.shipping_tax_class_code';
 
 /** What the pricing settings rows hold: the engine's settings and the code the admin chose. */
 interface StoredSettings {
@@ -116,6 +118,15 @@ async function readAdminSettings(): Promise<PricingSettings> {
   return { ...stored.settings, shippingTaxClassCode: stored.shippingTaxClassCode };
 }
 
+/**
+ * F3 - the code of the class delivery is taxed at, read past the cache: a tax class write refused
+ * because of it must not act on a code another process changed a moment ago.
+ */
+async function readShippingTaxClassCode(): Promise<string> {
+  const stored = await settingRepository.findByKey(SHIPPING_TAX_CLASS_KEY);
+  return stored?.value ?? DEFAULT_SHIPPING_TAX_CLASS_CODE;
+}
+
 async function loadSettings(): Promise<StoredSettings> {
   const rows = await prisma.appSetting.findMany({ where: { group: 'pricing' } });
   const byKey = new Map(rows.map((row) => [row.key, row.value]));
@@ -130,10 +141,7 @@ async function loadSettings(): Promise<StoredSettings> {
   };
   const str = (key: string, fallback: string) => byKey.get(key) ?? fallback;
 
-  const shippingTaxClassCode = str(
-    'pricing.shipping_tax_class_code',
-    DEFAULT_SHIPPING_TAX_CLASS_CODE,
-  );
+  const shippingTaxClassCode = str(SHIPPING_TAX_CLASS_KEY, DEFAULT_SHIPPING_TAX_CLASS_CODE);
   const shippingTaxClass = await taxService.findByCode(shippingTaxClassCode);
 
   const settings: PricingSettings = {
@@ -273,6 +281,8 @@ export const pricingContextLoader = {
   readSettings,
 
   readAdminSettings,
+
+  readShippingTaxClassCode,
 
   /** Prompt 7 needs the group a request will be priced under before it asks for a quote. */
   resolveCustomerGroup,
