@@ -18,6 +18,7 @@ import { shipmentService } from '../src/modules/fulfilment/shipment.service';
 import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
+import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 import { returnRepository } from '../src/repositories/return.repository';
 import {
@@ -350,8 +351,9 @@ function bothReadFirst(repository: { findByNumber(number: string): Promise<unkno
 /** A paid order's parcel, hand-arranged, moved through `steps` by staff. */
 async function parcelThrough(
   steps: ShipmentStatus[],
+  qty = 2,
 ): Promise<{ shipmentNumber: string; orderId: string; orderNumber: string; itemId: string }> {
-  const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });
+  const paid = await placeAndPayOrder({ qty, slug: SLUG });
   const shipment = await shipmentService.create(paid.orderNumber, { manual: true }, STAFF);
   await shipmentService.assignAwb(
     shipment.shipmentNumber,
@@ -716,18 +718,17 @@ describe('a parcel is drafted under the order lock, once per click (A-042)', () 
 
 /* ------------------------- A-043: a parcel that came back or was lost leaves a way forward */
 
-describe('a parcel that came back or was lost leaves the order a way forward (A-043)', () => {
-  const orderOf = async (orderId: string) => {
-    const detail = await get(`/orders/${orderId}`);
-    expect(detail.status, JSON.stringify(detail.body)).toBe(200);
-    return {
-      status: detail.body.data.status as string,
-      actions: (detail.body.data.allowedActions as { action: string }[]).map(
-        (entry) => entry.action,
-      ),
-    };
+/** The order as the admin sees it: its status and the actions it lists (D10). */
+async function orderOf(orderId: string) {
+  const detail = await get(`/orders/${orderId}`);
+  expect(detail.status, JSON.stringify(detail.body)).toBe(200);
+  return {
+    status: detail.body.data.status as string,
+    actions: (detail.body.data.allowedActions as { action: string }[]).map((entry) => entry.action),
   };
+}
 
+describe('a parcel that came back or was lost leaves the order a way forward (A-043)', () => {
   /** Drafts the order's next parcel over the route, the way the admin panel does. */
   const reship = (orderNumber: string, tag: string) =>
     post(
@@ -834,6 +835,126 @@ describe('a parcel that came back or was lost leaves the order a way forward (A-
     const after = await orderOf(booked.orderId);
     expect(after.status).toBe('PROCESSING');
     expect(after.actions).toEqual(expect.arrayContaining(['SHIP', 'CANCEL']));
+  });
+});
+
+describe('a unit refunded on its way stays refunded when its parcel comes back, is stopped or is lost (A-043)', () => {
+  const ADMIN = { actorType: 'ADMIN' as const };
+
+  /** Staff refund `qty` units of the order's line; `execute` books it with the provider. */
+  async function refundUnits(
+    order: { orderNumber: string; itemId: string },
+    qty: number,
+    execute = true,
+  ) {
+    const refund = await refundService.request(
+      order.orderNumber,
+      {
+        lines: [{ orderItemId: order.itemId, qty }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: false,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+    await refundService.approve(refund.id, ADMIN);
+    if (execute) await refundService.execute(refund.id);
+    return refund;
+  }
+
+  async function moveThrough(shipmentNumber: string, steps: readonly ShipmentStatus[]) {
+    for (const status of steps) {
+      await trackingService.setStatus(shipmentNumber, { status, isCustomerVisible: true }, STAFF);
+    }
+  }
+
+  async function stillOwed(orderNumber: string): Promise<number> {
+    const listed = await get(`/orders/${enc(orderNumber)}/shipments`);
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    return (listed.body.data.remaining as { remaining: number }[]).reduce(
+      (total, line) => total + line.remaining,
+      0,
+    );
+  }
+
+  const draftAgain = (orderNumber: string, key: string) =>
+    post(
+      `/orders/${enc(orderNumber)}/shipments`,
+      { manual: true },
+      { 'Idempotency-Key': `r2-${key}-${orderNumber}` },
+    );
+
+  const ENDINGS: [ShipmentStatus, ShipmentStatus[], string][] = [
+    ['RTO_DELIVERED', ['RTO_INITIATED', 'RTO_DELIVERED'], 'PROCESSING'],
+    ['LOST', ['LOST'], 'SHIPPED'],
+    ['CANCELLED', ['CANCELLATION_REQUESTED', 'CANCELLED'], 'PROCESSING'],
+  ];
+
+  for (const [end, steps, orderStatus] of ENDINGS) {
+    it(`never offers to ship again a unit refunded on its way whose parcel ended ${end}`, async () => {
+      const order = await parcelThrough(['PICKED_UP', 'IN_TRANSIT'], 1);
+      await refundUnits(order, 1);
+      await moveThrough(order.shipmentNumber, steps);
+
+      expect(await stillOwed(order.orderNumber)).toBe(0);
+      const after = await orderOf(order.orderId);
+      expect(after.actions, 'goods paid back are not shipped').not.toContain('SHIP');
+      expect(after.status).toBe(orderStatus);
+
+      const drafted = await draftAgain(order.orderNumber, end);
+      expect(drafted.status, JSON.stringify(drafted.body)).toBe(422);
+      expect(drafted.body.error.code).toBe('SHIPMENT_EMPTY');
+      expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.orderId), {
+        mustInclude: ['shipped_within_ordered', 'fulfilled_matches_dispatched'],
+      });
+    });
+  }
+
+  it('still owes the unit not refunded when both units of a line came back', async () => {
+    const order = await parcelThrough(['PICKED_UP', 'IN_TRANSIT'], 2);
+    await refundUnits(order, 1);
+    await moveThrough(order.shipmentNumber, ['RTO_INITIATED', 'RTO_DELIVERED']);
+
+    expect(await stillOwed(order.orderNumber)).toBe(1);
+    expect((await orderOf(order.orderId)).actions).toContain('SHIP');
+
+    const again = await draftAgain(order.orderNumber, 'one');
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    expect(again.body.data.items).toEqual([expect.objectContaining({ qty: 1 })]);
+    expect((await draftAgain(order.orderNumber, 'two')).status).toBe(422);
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.orderId), {
+      mustInclude: ['shipped_within_ordered'],
+    });
+  });
+
+  it('owes the units again of a refund that failed, or was cancelled', async () => {
+    // Failed with the provider: approved while the parcel came back, then refused.
+    const failing = await parcelThrough(['PICKED_UP', 'IN_TRANSIT'], 1);
+    const refund = await refundUnits(failing, 1, false);
+    await moveThrough(failing.shipmentNumber, ['RTO_INITIATED', 'RTO_DELIVERED']);
+    expect(await stillOwed(failing.orderNumber), 'the approved refund holds the unit').toBe(0);
+
+    mock.setScenario('refund-failure');
+    try {
+      await expect(refundService.execute(refund.id)).rejects.toThrow();
+    } finally {
+      mock.setScenario('success');
+    }
+    expect((await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } })).status).toBe(
+      'FAILED',
+    );
+    expect(await stillOwed(failing.orderNumber)).toBe(1);
+    expect((await orderOf(failing.orderId)).actions).toContain('SHIP');
+
+    // Cancelled: no route cancels a refund yet; a cancelled one is not live, like a failed one.
+    const cancelled = await parcelThrough(['PICKED_UP', 'IN_TRANSIT'], 1);
+    const held = await refundUnits(cancelled, 1, false);
+    await moveThrough(cancelled.shipmentNumber, ['LOST']);
+    expect(await stillOwed(cancelled.orderNumber)).toBe(0);
+    await prisma.refund.update({ where: { id: held.id }, data: { status: 'CANCELLED' } });
+    expect(await stillOwed(cancelled.orderNumber)).toBe(1);
+    expect((await orderOf(cancelled.orderId)).actions).toContain('SHIP');
   });
 });
 

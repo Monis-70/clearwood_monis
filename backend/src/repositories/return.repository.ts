@@ -107,6 +107,15 @@ export const returnRepository = {
     });
   },
 
+  /** A-043 - the refunds the order's returns raised: their units came back to us. */
+  async refundIdsForOrder(orderId: string, tx: Prisma.TransactionClient): Promise<string[]> {
+    const rows = await tx.returnRequest.findMany({
+      where: { orderId, refundId: { not: null } },
+      select: { refundId: true },
+    });
+    return rows.flatMap((row) => (row.refundId ? [row.refundId] : []));
+  },
+
   /** The status a return has now, as the caller's transaction reads it. */
   async statusOf(id: string, tx: Prisma.TransactionClient = prisma): Promise<string | null> {
     const row = await tx.returnRequest.findUnique({ where: { id }, select: { status: true } });

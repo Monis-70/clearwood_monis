@@ -199,9 +199,11 @@ registry.registerPath({
   tags: ['Admin fulfilment'],
   summary: 'Admin: an order\u2019s shipments and what is still unshipped',
   description:
-    'Each `remaining[]` entry says, per line, what was ordered, `cancelled`, `withdrawn` (A-078: ' +
-    'units a live refund took off the shipping before a parcel carried them), `shipped` and ' +
-    '`remaining` (what may still go in a parcel).',
+    'Each `remaining[]` entry says, per line, what was ordered, `cancelled`, `withdrawn` (the ' +
+    'units live refunds took off the shipping: A-078, before a parcel carried them; A-043, ' +
+    'refunded while on a parcel that came back, was cancelled or was lost), `shipped` and ' +
+    '`remaining` (what may still go in a parcel). A refund that failed or was cancelled gives its ' +
+    'units back.',
   security: [{ adminBearer: [] }],
   request: orderNumberParam,
   responses: {

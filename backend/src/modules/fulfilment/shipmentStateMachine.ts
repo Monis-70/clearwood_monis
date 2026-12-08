@@ -318,8 +318,9 @@ const BOOKED_PARCEL_STATUSES: ShipmentStatus[] = ['READY', 'AWB_ASSIGNED', 'PICK
  * A-043 - two void parcels still say something. A LOST parcel's goods left us and never came back,
  * so the order stays SHIPPED until a replacement or a refund settles it (never back where a cancel
  * would put lost goods on sale). With nothing live and nothing lost - every parcel cancelled or
- * returned to us - an order still owed units is worked on again: PROCESSING, from which it ships
- * again or is cancelled. Returns null when the parcels imply nothing (none yet, or nothing owed),
+ * returned to us - the order is worked on again: PROCESSING, from which it ships again what is
+ * still owed or is cancelled; also when refunds took every unit off the shipping (A-043, a refund
+ * made while its units were on their way). Returns null when the order has no forward parcel yet,
  * leaving the order status untouched.
  */
 export function deriveOrderStatus(
@@ -343,9 +344,9 @@ export function deriveOrderStatus(
 
   if (BOOKED_PARCEL_STATUSES.some((status) => statuses.has(status))) return 'READY_TO_SHIP';
 
-  if (live.length > 0 || !allItemsShipped) return 'PROCESSING';
-
-  return null;
+  // Nothing with a courier or the customer: back to PROCESSING (A-043), whether units are still
+  // owed or refunds took every one of them off the shipping when their parcel came back.
+  return 'PROCESSING';
 }
 
 /**

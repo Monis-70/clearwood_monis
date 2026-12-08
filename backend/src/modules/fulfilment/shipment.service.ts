@@ -18,6 +18,7 @@ import type { CreateShipmentOrderInput, ProviderAddress } from '../../drivers/sh
 import { outbox, runInTransaction, type OutboxTx } from '../../events/outbox';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
+import { returnRepository } from '../../repositories/return.repository';
 import {
   ndrRepository,
   pickupLocationRepository,
@@ -418,8 +419,9 @@ export const shipmentService = {
    *
    * Derived every time rather than tracked in a column, because a counter that drifts is a counter
    * that eventually lets a customer be sent two of something. A-078 - units a live refund took off
-   * the shipping (`withdrawn`) are not owed either. Pass the transaction to read it under the
-   * order lock.
+   * the shipping (`withdrawn`: before a parcel carried them, or, A-043, paid back while on a parcel
+   * that came back, was cancelled or was lost - `withdrawRefundedIn`) are not owed either. Pass the
+   * transaction to read it under the order lock.
    */
   async remainingQuantities(
     order: Pick<OrderWithDetail, 'id' | 'items'>,
@@ -431,7 +433,7 @@ export const shipmentService = {
     return order.items.map((item) => {
       const already = shipped.get(item.id) ?? 0;
       const taken = withdrawn.get(item.id) ?? 0;
-      // Cancelled units were never going to move, nor units refunded before a parcel took them.
+      // Cancelled units were never going to move, nor units refunds took off the shipping.
       const shippable = Math.max(item.qty - item.cancelledQty - taken, 0);
 
       return {
@@ -1330,6 +1332,12 @@ export const shipmentService = {
       await ndrRepository.settleFor(shipment.id, to === 'DELIVERED' ? 'RESOLVED' : 'CLOSED', tx);
     }
 
+    // A-043 - goods a live refund already paid back stay off the shipping when their parcel came
+    // back, was cancelled or was lost: never owed again, whatever parcel goes next.
+    if (stepping && isVoid(to) && shipment.direction === 'FORWARD') {
+      await this.withdrawRefundedIn(tx, shipment);
+    }
+
     await auditService.recordStatusChangeIn(tx, {
       entity: 'Shipment',
       entityId: shipment.id,
@@ -1344,6 +1352,45 @@ export const shipmentService = {
   },
 
   /* -------------------------------------------------- derived order state */
+
+  /**
+   * A-043 - the move that voids a forward parcel (back with us, cancelled, lost) takes off the
+   * shipping, in its own transaction, the units it carried that live refunds already paid back:
+   * per line, the refunded units no live or delivered forward parcel still carries (a refund reads
+   * as covering what reached, or is reaching, the customer first), up to the units this parcel
+   * carried. Kept as the refunds' `withdrawnQty`, so a replacement parcel never makes them owed
+   * again; a refund that fails or is cancelled stops being live and gives them back.
+   */
+  async withdrawRefundedIn(
+    tx: Prisma.TransactionClient,
+    parcel: ShipmentWithDetail,
+  ): Promise<void> {
+    const refunds = await refundRepository.liveRefundUnitsByOrderItem(parcel.orderId, tx);
+    if (refunds.size === 0) return;
+    const parcelled = await shipmentRepository.forwardParcelledByOrderItem(parcel.orderId, tx);
+
+    const carried = new Map<string, number>();
+    for (const item of parcel.items) {
+      carried.set(item.orderItemId, (carried.get(item.orderItemId) ?? 0) + item.qty);
+    }
+
+    let returned: string[] | null = null;
+    for (const [orderItemId, units] of carried) {
+      const live = refunds.get(orderItemId);
+      if (!live) continue;
+      const uncovered = live.refunded - live.withdrawn - (parcelled.get(orderItemId) ?? 0);
+      const taken = Math.min(units, uncovered);
+      if (taken <= 0) continue;
+      // A return's refund is for goods that came back to us, never for this parcel's.
+      returned ??= await returnRepository.refundIdsForOrder(parcel.orderId, tx);
+      await refundRepository.withdrawUnitsIn(tx, {
+        orderId: parcel.orderId,
+        orderItemId,
+        units: taken,
+        exceptRefundIds: returned,
+      });
+    }
+  },
 
   /**
    * A-007 — writes `planCod` for every forward parcel of a COD order. The caller holds the order

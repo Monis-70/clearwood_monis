@@ -597,7 +597,8 @@ export const refundRepository = {
 
   /**
    * A-078 - the units of each line that live refunds (requested through processed) took off the
-   * shipping before a parcel carried them. A failed or rejected refund withdraws nothing.
+   * shipping before a parcel carried them, or (A-043) while on a parcel that came back, was
+   * cancelled or was lost. A failed or rejected refund withdraws nothing.
    */
   async withdrawnByOrderItem(
     orderId: string,
@@ -617,6 +618,64 @@ export const refundRepository = {
     });
 
     return new Map(rows.map((row) => [row.orderItemId, row._sum.withdrawnQty ?? 0]));
+  },
+
+  /**
+   * A-043 - per line, what live refunds (requested through processed) claim of the goods: the
+   * units they refund, and those they took off the shipping (`withdrawnQty`).
+   */
+  async liveRefundUnitsByOrderItem(
+    orderId: string,
+    tx: Prisma.TransactionClient,
+  ): Promise<Map<string, { refunded: number; withdrawn: number }>> {
+    const rows = await tx.refundItem.groupBy({
+      by: ['orderItemId'],
+      where: { refund: { orderId, status: { in: [...LIVE_REFUND_STATUSES] } } },
+      _sum: { qty: true, withdrawnQty: true },
+    });
+
+    return new Map(
+      rows.map((row) => [
+        row.orderItemId,
+        { refunded: row._sum.qty ?? 0, withdrawn: row._sum.withdrawnQty ?? 0 },
+      ]),
+    );
+  },
+
+  /**
+   * A-043 - takes `units` of a line off the shipping for the live refunds that paid them back,
+   * newest refund first, each up to the units it refunds; a return's refund (`exceptRefundIds`)
+   * takes none, its units came back. The only write of `withdrawnQty` after a refund is created,
+   * made by the move that voided the parcel, in its transaction (under the order's lock).
+   */
+  async withdrawUnitsIn(
+    tx: Prisma.TransactionClient,
+    line: { orderId: string; orderItemId: string; units: number; exceptRefundIds: string[] },
+  ): Promise<void> {
+    const items = await tx.refundItem.findMany({
+      where: {
+        orderItemId: line.orderItemId,
+        refund: {
+          orderId: line.orderId,
+          status: { in: [...LIVE_REFUND_STATUSES] },
+          ...(line.exceptRefundIds.length > 0 ? { id: { notIn: line.exceptRefundIds } } : {}),
+        },
+      },
+      orderBy: [{ refund: { createdAt: 'desc' } }, { id: 'desc' }],
+      select: { id: true, qty: true, withdrawnQty: true },
+    });
+
+    let left = line.units;
+    for (const item of items) {
+      if (left <= 0) break;
+      const taken = Math.min(item.qty - item.withdrawnQty, left);
+      if (taken <= 0) continue;
+      await tx.refundItem.update({
+        where: { id: item.id },
+        data: { withdrawnQty: { increment: taken } },
+      });
+      left -= taken;
+    }
   },
 
   /**
