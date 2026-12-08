@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { outbox } from '../src/events/outbox';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -933,5 +934,48 @@ describe('restoring a revision fills the draft through today\u2019s rules (A-074
       details: { entity: 'PageBlock', id: block.id, currentVersion: 1 },
     });
     expect(JSON.stringify((await draft(page.id)).blocks)).toContain('First editor');
+  });
+});
+
+/* ------------------------------------------------- D3: pruning keeps what is pointed at */
+
+describe('revision pruning never deletes the live or the scheduled revision (D3)', () => {
+  it('keeps both however many newer revisions push them out of the newest window', async () => {
+    const page = await publishedPage('Pinned live words');
+    const paragraph = (await draft(page.id)).blocks[0]!;
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>Pinned scheduled words</p>'),
+      }),
+    );
+    const at = new Date(Date.now() + HOUR);
+    expectOk(await as.post(`/cms/pages/${page.id}/schedule`, { scheduledAt: at.toISOString() }));
+    const pinned = await prisma.page.findUniqueOrThrow({ where: { id: page.id } });
+    const liveVersion = (
+      await prisma.pageRevision.findUniqueOrThrow({ where: { id: pinned.publishedRevisionId! } })
+    ).version;
+
+    // Each restore keeps the draft it replaces as a newer revision.
+    for (let round = 0; round < env.CMS_MAX_REVISIONS; round += 1) {
+      expectOk(await as.post(`/cms/pages/${page.id}/revisions/${liveVersion}/restore`));
+    }
+
+    const kept = await prisma.pageRevision.findMany({
+      where: { pageId: page.id },
+      select: { id: true },
+    });
+    const keptIds = kept.map((row) => row.id);
+    // G1: the window really was overrun, or keeping the two proves nothing.
+    expect(kept.length).toBe(env.CMS_MAX_REVISIONS + 2);
+    expect(keptIds).toContain(pinned.publishedRevisionId);
+    expect(keptIds).toContain(pinned.scheduledRevisionId);
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain(
+      'Pinned live words',
+    );
+
+    expect(await activate(page.id, new Date(at.getTime() + 1_000))).toBe(1);
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain(
+      'Pinned scheduled words',
+    );
   });
 });

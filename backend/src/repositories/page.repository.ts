@@ -116,6 +116,14 @@ export const pageRepository = {
     return count === 1;
   },
 
+  /** This page's revision pointers as they stand in the caller's transaction. */
+  pointersOf(id: string, tx: Prisma.TransactionClient) {
+    return tx.page.findUnique({
+      where: { id },
+      select: { publishedRevisionId: true, scheduledRevisionId: true },
+    });
+  },
+
   async list(query: PageListQuery): Promise<PageResult<PageWithBlocks>> {
     const where: Prisma.PageWhereInput = {
       deletedAt: null,
@@ -375,17 +383,29 @@ export const pageRevisionRepository = {
       .then((result) => (result._max.version ?? 0) + 1);
   },
 
-  /** Keeps the newest `keep` revisions; history is capped, not unbounded. */
-  async prune(pageId: string, keep: number, client: Client = prisma): Promise<number> {
+  /**
+   * Keeps the newest `keep` revisions and every revision in `pinned` (D3: the live and the
+   * scheduled one, whatever their age); history is capped, not unbounded.
+   */
+  async prune(
+    pageId: string,
+    keep: number,
+    pinned: (string | null)[],
+    client: Client = prisma,
+  ): Promise<number> {
     const survivors = await client.pageRevision.findMany({
       where: { pageId },
       orderBy: { version: 'desc' },
       take: keep,
       select: { id: true },
     });
+    const kept = [
+      ...survivors.map((row) => row.id),
+      ...pinned.filter((id): id is string => id !== null),
+    ];
 
     const { count } = await client.pageRevision.deleteMany({
-      where: { pageId, id: { notIn: survivors.map((row) => row.id) } },
+      where: { pageId, id: { notIn: kept } },
     });
 
     return count;

@@ -767,9 +767,18 @@ export const pagePublicationService = {
     return true;
   },
 
-  /** Keeps the newest CMS_MAX_REVISIONS revisions of a page; history is capped. */
+  /**
+   * Keeps the newest CMS_MAX_REVISIONS revisions of a page, and always the live and the scheduled
+   * one (D3): pruning must never take away what customers see or what is due to go live.
+   */
   async prune(pageId: string, tx: OutboxTx): Promise<void> {
-    const pruned = await pageRevisionRepository.prune(pageId, env.CMS_MAX_REVISIONS, tx);
+    const pointers = await pageRepository.pointersOf(pageId, tx);
+    const pruned = await pageRevisionRepository.prune(
+      pageId,
+      env.CMS_MAX_REVISIONS,
+      [pointers?.publishedRevisionId ?? null, pointers?.scheduledRevisionId ?? null],
+      tx,
+    );
     if (pruned > 0) logger.debug({ pageId, pruned }, 'cms: pruned old page revisions');
   },
 
