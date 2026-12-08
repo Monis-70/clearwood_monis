@@ -7,29 +7,20 @@
  * replaces it.
  */
 
-type Now = () => Date;
-
-const systemNow: Now = () => new Date();
-
-let current: Now = systemNow;
+let pinned: number | null = null;
 
 export const clock = {
   now(): Date {
-    return current();
+    return pinned === null ? new Date() : new Date(pinned);
   },
 };
 
-/** Tests only: pin the clock to an instant, or to a function of your own. */
-export function setClock(now: Date | Now): void {
-  if (typeof now === 'function') {
-    current = now;
-    return;
-  }
-  const pinned = now.getTime();
-  current = () => new Date(pinned);
+/** Tests only: stop the clock at an instant. */
+export function setClock(instant: Date): void {
+  pinned = instant.getTime();
 }
 
 /** Tests only: back to the system clock. */
 export function resetClock(): void {
-  current = systemNow;
+  pinned = null;
 }
