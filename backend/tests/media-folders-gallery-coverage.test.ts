@@ -310,6 +310,109 @@ describe('the media folder tree', () => {
     });
   });
 
+  /** Where folders are stored: what a refused move must leave exactly as it was. */
+  const placement = (...ids: string[]) =>
+    prisma.mediaFolder.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, parentId: true, path: true, depth: true },
+      orderBy: [{ depth: 'asc' }, { id: 'asc' }],
+    });
+
+  it('refuses a parent that is missing or deleted with 404 on parentId, and moves nothing', async () => {
+    const home = await folder('Cov Stay Home');
+    const movable = await folder('Cov Stay', home.id);
+    const inside = await folder('Cov Stay Inside', movable.id);
+    const gone = await folder('Cov Gone Parent');
+    await write('delete', `/media-folders/${gone.id}`).expect(200);
+    const before = await placement(movable.id, inside.id);
+    expect(before.map((row) => row.path)).toEqual([
+      `${home.slug}/${movable.slug}`,
+      `${home.slug}/${movable.slug}/${inside.slug}`,
+    ]);
+
+    for (const parentId of [UNKNOWN_ID, gone.id]) {
+      const refused = await write('patch', `/media-folders/${movable.id}`, { parentId });
+      expect(refused.status, parentId).toBe(404);
+      expect(refused.body.error).toMatchObject({
+        code: 'NOT_FOUND',
+        message: 'Parent folder not found',
+        details: { parentId, field: 'parentId' },
+      });
+      // The folder and its child are where they were.
+      expect(await placement(movable.id, inside.id), parentId).toEqual(before);
+    }
+
+    // A new folder under a deleted one is refused the same way.
+    const orphan = await write('post', '/media-folders', {
+      name: `Cov Orphan Two ${tag}`,
+      parentId: gone.id,
+    });
+    expect(orphan.status).toBe(404);
+    expect(orphan.body.error.details).toEqual({ parentId: gone.id, field: 'parentId' });
+  });
+
+  it('refuses a move past the depth cap or under its own subtree, and moves nothing', async () => {
+    const floor = `cov-floor-${tag}/f1-${tag}/f2-${tag}/f3-${tag}`;
+    const atThree = await mediaFolderService.resolveByPath(floor);
+    const atFour = await mediaFolderService.resolveByPath(`${floor}/f4-${tag}`);
+    expect([atThree.depth, atFour.depth]).toEqual([3, MAX_MEDIA_DEPTH]);
+    const top = await folder('Cov Cap Top');
+    const below = await folder('Cov Cap Below', top.id);
+    const lone = await folder('Cov Cap Lone');
+    const before = await placement(top.id, below.id, lone.id);
+    expect(before).toHaveLength(3);
+    expect(before.find((row) => row.id === below.id)).toEqual({
+      id: below.id,
+      parentId: top.id,
+      path: `${top.slug}/${below.slug}`,
+      depth: 1,
+    });
+
+    // Under a folder at depth 3 the top would sit at the cap, and its child past it.
+    const subtree = await write('patch', `/media-folders/${top.id}`, { parentId: atThree.id });
+    expect(subtree.status).toBe(422);
+    expect(subtree.body.error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      details: {
+        slug: below.slug,
+        depth: MAX_MEDIA_DEPTH + 1,
+        maxDepth: MAX_MEDIA_DEPTH,
+        field: 'parentId',
+      },
+    });
+    const alone = await write('patch', `/media-folders/${lone.id}`, { parentId: atFour.id });
+    expect(alone.status).toBe(422);
+    expect(alone.body.error.details).toMatchObject({
+      slug: lone.slug,
+      depth: MAX_MEDIA_DEPTH + 1,
+      field: 'parentId',
+    });
+    // Under its own child: a cycle.
+    const cycle = await write('patch', `/media-folders/${top.id}`, { parentId: below.id });
+    expect(cycle.status).toBe(409);
+    expect(cycle.body.error).toMatchObject({
+      code: 'MEDIA_FOLDER_CYCLE',
+      details: { field: 'parentId' },
+    });
+    expect(await placement(top.id, below.id, lone.id)).toEqual(before);
+
+    // One level higher the same subtree fits, and moves whole.
+    const moved = await write('patch', `/media-folders/${top.id}`, {
+      parentId: atThree.parentId,
+    });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    const twoUp = `cov-floor-${tag}/f1-${tag}/f2-${tag}`;
+    expect(await placement(top.id, below.id)).toEqual([
+      { id: top.id, parentId: atThree.parentId, path: `${twoUp}/${top.slug}`, depth: 3 },
+      {
+        id: below.id,
+        parentId: top.id,
+        path: `${twoUp}/${top.slug}/${below.slug}`,
+        depth: MAX_MEDIA_DEPTH,
+      },
+    ]);
+  });
+
   it('renames and repositions a folder in place, and reports its live assets', async () => {
     const parent = await folder('Cov Rename Parent');
     const target = await folder('Cov Rename', parent.id);

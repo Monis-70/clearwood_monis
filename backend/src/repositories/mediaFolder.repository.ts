@@ -4,9 +4,11 @@ import { prisma } from '../config/prisma';
 
 import { notDeleted } from './helpers';
 
+type Client = Prisma.TransactionClient | typeof prisma;
+
 export const mediaFolderRepository = {
-  findById(id: string): Promise<MediaFolder | null> {
-    return prisma.mediaFolder.findFirst({ where: { id, ...notDeleted } });
+  findById(id: string, client: Client = prisma): Promise<MediaFolder | null> {
+    return client.mediaFolder.findFirst({ where: { id, ...notDeleted } });
   },
 
   findBySlug(slug: string): Promise<MediaFolder | null> {
@@ -24,23 +26,54 @@ export const mediaFolderRepository = {
     });
   },
 
-  findChildren(parentId: string): Promise<MediaFolder[]> {
-    return prisma.mediaFolder.findMany({
+  findChildren(parentId: string, client: Client = prisma): Promise<MediaFolder[]> {
+    return client.mediaFolder.findMany({
       where: { parentId, ...notDeleted },
       orderBy: [{ position: 'asc' }, { name: 'asc' }],
     });
+  },
+
+  /** The deepest live folder below `path`, which a move of that subtree takes along. */
+  deepestDescendant(
+    path: string,
+    client: Client = prisma,
+  ): Promise<{ slug: string; depth: number } | null> {
+    return client.mediaFolder.findFirst({
+      where: { path: { startsWith: `${path}/` }, ...notDeleted },
+      orderBy: { depth: 'desc' },
+      select: { slug: true, depth: true },
+    });
+  },
+
+  /**
+   * Locks folders until the caller's transaction ends. Always in one order (by id), so two moves
+   * that lock the same two folders wait for each other instead of deadlocking.
+   */
+  async lock(ids: string[], client: Prisma.TransactionClient): Promise<void> {
+    for (const id of [...new Set(ids)].sort()) {
+      await client.$queryRaw`SELECT id FROM MediaFolder WHERE id = ${id} FOR UPDATE`;
+    }
   },
 
   create(data: Prisma.MediaFolderUncheckedCreateInput): Promise<MediaFolder> {
     return prisma.mediaFolder.create({ data });
   },
 
-  update(id: string, data: Prisma.MediaFolderUncheckedUpdateInput): Promise<MediaFolder> {
-    return prisma.mediaFolder.update({ where: { id }, data });
+  update(
+    id: string,
+    data: Prisma.MediaFolderUncheckedUpdateInput,
+    client: Client = prisma,
+  ): Promise<MediaFolder> {
+    return client.mediaFolder.update({ where: { id }, data });
   },
 
-  updatePathAndDepth(id: string, path: string, depth: number): Promise<MediaFolder> {
-    return prisma.mediaFolder.update({ where: { id }, data: { path, depth } });
+  updatePathAndDepth(
+    id: string,
+    path: string,
+    depth: number,
+    client: Client = prisma,
+  ): Promise<MediaFolder> {
+    return client.mediaFolder.update({ where: { id }, data: { path, depth } });
   },
 
   softDelete(id: string): Promise<MediaFolder> {

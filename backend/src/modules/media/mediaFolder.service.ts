@@ -1,7 +1,10 @@
+import type { Prisma } from '@prisma/client';
+
 import { MAX_MEDIA_DEPTH, SYSTEM_MEDIA_FOLDERS } from '@shared/constants';
 import type { MediaFolderCreateInput, MediaFolderUpdateInput } from '@shared/schemas/media';
 import type { MediaFolderDto } from '@shared/types/media';
 
+import { runInTransaction } from '../../events/outbox';
 import { mediaFolderRepository } from '../../repositories/mediaFolder.repository';
 import { AppError } from '../../utils/AppError';
 import {
@@ -23,11 +26,13 @@ const OPTIONS: MaterializedPathOptions = {
   cycleCode: 'MEDIA_FOLDER_CYCLE',
 };
 
-async function loadNode(id: string): Promise<PathNode | null> {
-  const row = await mediaFolderRepository.findById(id);
-  return row
-    ? { id: row.id, slug: row.slug, parentId: row.parentId, path: row.path, depth: row.depth }
-    : null;
+function loader(client?: Prisma.TransactionClient) {
+  return async (id: string): Promise<PathNode | null> => {
+    const row = await mediaFolderRepository.findById(id, client);
+    return row
+      ? { id: row.id, slug: row.slug, parentId: row.parentId, path: row.path, depth: row.depth }
+      : null;
+  };
 }
 
 function toDto(
@@ -116,7 +121,10 @@ export const mediaFolderService = {
   async create(input: MediaFolderCreateInput): Promise<MediaFolderDto> {
     const parent = input.parentId ? await mediaFolderRepository.findById(input.parentId) : null;
     if (input.parentId && !parent) {
-      throw AppError.notFound('Parent folder not found', { parentId: input.parentId });
+      throw AppError.notFound('Parent folder not found', {
+        parentId: input.parentId,
+        field: 'parentId',
+      });
     }
 
     const slug = await ensureUniqueSlug(mediaFolderRepository, input.slug ?? slugify(input.name));
@@ -136,25 +144,50 @@ export const mediaFolderService = {
     return toDto(row, 0);
   },
 
+  /**
+   * One transaction, under a lock on the folder and on the parent it moves under: every check reads
+   * what the lock holds still, and a refusal (404 parent, 409 cycle, 422 depth) leaves the folder
+   * and its subtree as they were.
+   */
   async update(id: string, input: MediaFolderUpdateInput): Promise<MediaFolderDto> {
-    const row = await mediaFolderRepository.findById(id);
-    if (!row) throw AppError.notFound('Media folder not found', { id });
+    const parentId = input.parentId === undefined ? undefined : (input.parentId ?? null);
 
-    if (row.isSystem && (input.name !== undefined || input.parentId !== undefined)) {
-      throw AppError.forbidden('A system folder cannot be renamed or moved', { slug: row.slug });
-    }
+    await runInTransaction(async (tx) => {
+      await mediaFolderRepository.lock(parentId ? [id, parentId] : [id], tx);
+      const row = await mediaFolderRepository.findById(id, tx);
+      if (!row) throw AppError.notFound('Media folder not found', { id });
 
-    if (input.parentId !== undefined) {
-      await assertNoCycle(id, input.parentId ?? null, loadNode, OPTIONS);
-    }
+      if (row.isSystem && (input.name !== undefined || parentId !== undefined)) {
+        throw AppError.forbidden('A system folder cannot be renamed or moved', { slug: row.slug });
+      }
 
-    await mediaFolderRepository.update(id, {
-      ...(input.name === undefined ? {} : { name: input.name }),
-      ...(input.parentId === undefined ? {} : { parentId: input.parentId ?? null }),
-      ...(input.position === undefined ? {} : { position: input.position }),
+      if (parentId !== undefined) {
+        // As a create does: a parent that is missing or deleted is named, never left to the
+        // foreign key (which a deleted folder would even satisfy).
+        const parent = parentId ? await mediaFolderRepository.findById(parentId, tx) : null;
+        if (parentId && !parent) {
+          throw AppError.notFound('Parent folder not found', { parentId, field: 'parentId' });
+        }
+        await assertNoCycle(id, parentId, loader(tx), OPTIONS);
+
+        // The deepest live folder of the subtree moves with it.
+        const depth = depthFor(parent?.depth ?? null);
+        assertDepthWithinCap(depth, row.slug, OPTIONS);
+        const deepest = await mediaFolderRepository.deepestDescendant(row.path, tx);
+        if (deepest) assertDepthWithinCap(deepest.depth + depth - row.depth, deepest.slug, OPTIONS);
+      }
+
+      await mediaFolderRepository.update(
+        id,
+        {
+          ...(input.name === undefined ? {} : { name: input.name }),
+          ...(parentId === undefined ? {} : { parentId }),
+          ...(input.position === undefined ? {} : { position: input.position }),
+        },
+        tx,
+      );
+      if (parentId !== undefined) await this.recomputeSubtree(id, tx);
     });
-
-    if (input.parentId !== undefined) await this.recomputeSubtree(id);
 
     return this.get(id);
   },
@@ -180,13 +213,14 @@ export const mediaFolderService = {
     await mediaFolderRepository.softDelete(id);
   },
 
-  recomputeSubtree(id: string): Promise<number> {
+  /** `client`: the move's own transaction, so the subtree is read as that write left it. */
+  recomputeSubtree(id: string, client?: Prisma.TransactionClient): Promise<number> {
     return recomputeSubtree(
       id,
       {
-        load: loadNode,
+        load: loader(client),
         async children(parentId) {
-          const rows = await mediaFolderRepository.findChildren(parentId);
+          const rows = await mediaFolderRepository.findChildren(parentId, client);
           return rows.map((child) => ({
             id: child.id,
             slug: child.slug,
@@ -196,7 +230,7 @@ export const mediaFolderService = {
           }));
         },
         save: (nodeId, path, depth) =>
-          mediaFolderRepository.updatePathAndDepth(nodeId, path, depth),
+          mediaFolderRepository.updatePathAndDepth(nodeId, path, depth, client),
       },
       OPTIONS,
     );
