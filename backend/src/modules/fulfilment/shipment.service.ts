@@ -417,8 +417,10 @@ export const shipmentService = {
   /**
    * The customer view, typed as the shared `ShipmentTrackingDto` (BC-34).
    *
-   * What it leaves out is the point: our cost, the COD float, internal notes, and any event an
-   * admin marked not-customer-visible.
+   * What it leaves out is the point: our cost, the COD float, internal notes, any event an admin
+   * marked not-customer-visible, and anything staff typed - the timeline says the same standard
+   * words as the public page (`publicTimeline`). Staff tell an owner something on the order, in a
+   * note marked for the customer, never on a parcel.
    */
   toCustomerDto(shipment: ShipmentWithDetail): ShipmentTrackingDto {
     return {
@@ -436,14 +438,7 @@ export const shipmentService = {
         productName: item.productName,
         variantName: item.variantName,
       })),
-      timeline: shipment.events
-        .filter((event) => event.isCustomerVisible)
-        .map((event) => ({
-          status: event.status as ShipmentStatus | null,
-          description: event.description,
-          location: event.location,
-          occurredAt: event.occurredAt.toISOString(),
-        })),
+      timeline: publicTimeline(shipment.events),
     };
   },
 

@@ -255,7 +255,12 @@ export interface ShipmentTrackingDto {
    */
   trackingUrl?: string | null;
   items: { qty: number; sku: string; productName: string; variantName: string | null }[];
-  /** The customer-visible events, oldest first. */
+  /**
+   * The customer-visible events, oldest first, in the same words as `PublicShipmentTrackingDto`:
+   * an entry staff or the system wrote says the standard words for its status and no `location` (a
+   * cancel reason, a manual description or place, an NDR note never appear); a courier's scan
+   * keeps the courier's own words and place.
+   */
   timeline: {
     status: ShipmentStatus | null;
     description: string;

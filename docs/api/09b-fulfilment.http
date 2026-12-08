@@ -191,7 +191,9 @@ Content-Type: application/json
 ### 13. One entry per parcel, exactly the shared `ShipmentTrackingDto`: shipmentNumber, status,
 ### courierName, awbNumber, estimatedDeliveryAt, shippedAt, deliveredAt, items[] (qty, sku,
 ### productName, variantName) and timeline[] (status, description, location, occurredAt), oldest
-### first and only the events marked customer-visible. Somebody else's order answers 404.
+### first and only the events marked customer-visible. As in step 11, an entry staff wrote says the
+### standard words for its status and no location; what staff mean the owner to read is a
+### customer-visible note on the order (GET /me/orders/{n}/timeline). Somebody else's order is 404.
 GET {{api}}/me/orders/{{myOrderNumber}}/shipments
 
 ### 14. Its tax documents, exactly the shared `OrderDocumentDto`: id, type, documentNumber,

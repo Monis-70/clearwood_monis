@@ -68,7 +68,7 @@ interface CustomerShipmentDto {
   awbNumber: string | null;
   shippedAt: string | null;
   items: { qty: number; sku: string; productName: string; variantName: string | null }[];
-  timeline: { status: string | null; description: string }[];
+  timeline: { status: string | null; description: string; location: string | null }[];
 }
 
 let admin: Session;
@@ -483,6 +483,86 @@ describe('what the customer sees of a shipment', () => {
     for (const secret of [`NOTE-${run}`, `DOCK-${run}`, 'codAmountPaise', 'shippingCostPaise']) {
       expect(body, secret).not.toContain(secret);
     }
+  });
+
+  it('never shows the owner what staff typed on a parcel; a courier scan and a note staff chose to share still reach them', async () => {
+    const run = tag();
+    const customer = await signInCustomer(`parcel.words.${run.toLowerCase()}@example.com`);
+    const order = await paidOrder(2);
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { customerId: customer.id, isGuest: false },
+    });
+    const typed = {
+      description: `DESC-${run} rerouted after a call with the buyer`,
+      location: `LOC-${run} Bhiwandi yard`,
+      reason: `REASON-${run} buyer refused to pay`,
+    };
+
+    // What staff mean the owner to read goes on the order, marked for the customer.
+    const told = `TOLD-${run} your table is being finished by hand this week`;
+    const noted = await post(`/orders/${order.orderId}/status`, {
+      status: 'PROCESSING',
+      note: told,
+      isCustomerVisible: true,
+    });
+    expect(noted.status, JSON.stringify(noted.body)).toBe(200);
+
+    // One parcel goes out with a manual status staff described; the other is cancelled.
+    const going = await draft(order, 1);
+    await docket(going, `OWN-${tag()}`, 'Own truck');
+    await moveTo(going, 'PICKED_UP');
+    await moveTo(going, 'IN_TRANSIT', { description: typed.description, location: typed.location });
+    const stopped = await draft(order, 1);
+    await docket(stopped, `OWN-${tag()}`, 'Own truck');
+    await moveTo(stopped, 'PICKED_UP');
+    const cancelled = await post(`/shipments/${enc(stopped)}/cancel`, { reason: typed.reason });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+
+    // A courier's own scan (Phase 10) on the parcel that is on its way.
+    const scan = { description: `Reached Pune hub ${tag()}`, location: 'Pune hub' };
+    const goingRow = await prisma.shipment.findUniqueOrThrow({ where: { shipmentNumber: going } });
+    await shipmentEventRepository.append({
+      shipmentId: goingRow.id,
+      status: 'IN_TRANSIT',
+      providerStatus: 'IN TRANSIT',
+      ...scan,
+      source: 'PROVIDER_POLL',
+      dedupeKey: `scan-${run}`,
+      isCustomerVisible: true,
+    });
+
+    const response = await request(app)
+      .get(`${API}/me/orders/${enc(order.orderNumber)}/shipments`)
+      .set('Cookie', customer.header);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    // Every word staff typed carries this run's tag: none of it may reach the owner's parcels.
+    expect(JSON.stringify(response.body)).not.toContain(run);
+
+    const timeline = (response.body.data as CustomerShipmentDto[]).flatMap(
+      (parcel) => parcel.timeline,
+    );
+    const said = (status: string) => timeline.filter((event) => event.status === status);
+    expect(said('IN_TRANSIT')).toEqual([
+      expect.objectContaining({ description: 'Your parcel is on its way.', location: null }),
+      expect.objectContaining(scan),
+    ]);
+    expect(said('CANCELLATION_REQUESTED')).toEqual([
+      expect.objectContaining({ description: 'This shipment is being cancelled.', location: null }),
+    ]);
+
+    // The note staff chose to share still reaches the owner, on the order's own timeline.
+    const orderTimeline = await request(app)
+      .get(`${API}/me/orders/${enc(order.orderNumber)}/timeline`)
+      .set('Cookie', customer.header);
+    expect(orderTimeline.status, JSON.stringify(orderTimeline.body)).toBe(200);
+    expect(orderTimeline.body.data).toEqual(
+      expect.arrayContaining([expect.objectContaining({ toStatus: 'PROCESSING', note: told })]),
+    );
+
+    // G1: the admin's own view keeps every word staff typed.
+    const internal = JSON.stringify([(await detail(going)).events, (await detail(stopped)).events]);
+    for (const words of Object.values(typed)) expect(internal, words).toContain(words);
   });
 
   it('answers 404 for the shipments of an order that belongs to someone else', async () => {

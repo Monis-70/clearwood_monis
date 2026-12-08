@@ -134,7 +134,10 @@ const shipmentTrackingSchema = registry.register(
           occurredAt: z.string(),
         }),
       )
-      .describe('The customer-visible events only, oldest first'),
+      .describe(
+        'The customer-visible events only, oldest first. An entry staff or the system wrote says ' +
+          'the standard words for its status and no location; a courier scan keeps its own.',
+      ),
   }),
 );
 
@@ -721,7 +724,12 @@ registry.registerPath({
   summary: 'The shipment timeline for one of my orders',
   description:
     'One entry per parcel, typed by the shared `ShipmentTrackingDto` (BC-34). `timeline` holds ' +
-    'only the events marked customer-visible; cost, COD float and internal notes never appear.',
+    'only the events marked customer-visible, in the words of public tracking: an entry staff or ' +
+    'the system wrote says the standard words for its status (IN_TRANSIT "Your parcel is on its ' +
+    'way.") and no `location`, so a cancel reason, a manual description or place and an NDR note ' +
+    'never reach the owner; a courier scan keeps the courier\u2019s own words and place. Cost, COD ' +
+    'float and internal notes never appear. Staff tell the customer something in a ' +
+    'customer-visible note on the order (`GET /me/orders/{orderNumber}/timeline`).',
   security: [{ customerBearer: [] }],
   request: orderNumberParam,
   responses: {

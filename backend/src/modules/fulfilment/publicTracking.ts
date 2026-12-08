@@ -4,12 +4,14 @@ import type { ShipmentStatus } from '@shared/enums';
 import type { PublicShipmentTrackingDto } from '@shared/types/fulfilment';
 
 /**
- * What anyone holding a tracking number reads of a parcel's timeline (BC-47).
+ * What a shopper reads of a parcel's timeline: anyone holding its tracking number (BC-47) and the
+ * order's owner (`GET /me/orders/{orderNumber}/shipments`) alike.
  *
  * Staff write free text on a shipment - a cancel reason, a manual status's description and place,
- * an NDR note - for each other and for the order's owner. None of it reaches the public page: an
- * entry staff or the system wrote answers the standard words for its status, and no place. A
- * courier's scans (Phase 10) keep the courier's own words and place.
+ * an NDR note - for each other. None of it reaches a shopper: an entry staff or the system wrote
+ * answers the standard words for its status, and no place. A courier's scans (Phase 10) keep the
+ * courier's own words and place. What staff mean a customer to read goes on the order, in a note
+ * marked for the customer.
  */
 export const PUBLIC_TRACKING_WORDS: Readonly<Record<ShipmentStatus, string>> = {
   DRAFT: 'Your order is being prepared for dispatch.',
@@ -37,7 +39,7 @@ type TimelineEvent = Pick<
   'status' | 'description' | 'location' | 'source' | 'occurredAt' | 'isCustomerVisible'
 >;
 
-/** The customer-visible events, oldest first, in the words the public page may show. */
+/** The customer-visible events, oldest first, in the words a shopper may read. */
 export function publicTimeline(events: TimelineEvent[]): PublicShipmentTrackingDto['timeline'] {
   return events
     .filter((event) => event.isCustomerVisible)
