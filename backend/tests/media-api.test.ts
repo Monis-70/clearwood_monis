@@ -13,6 +13,7 @@ import { env } from '../src/config/env';
 import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { storage } from '../src/container';
+import { StorageUnavailableError } from '../src/drivers/storage/storage.driver';
 import { adminJobsJob } from '../src/jobs/definitions';
 import { runJob } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -1060,6 +1061,26 @@ describe('replacing and reprocessing the file of an asset', () => {
     expect(after.row).toMatchObject({ status: 'READY', path: before.row.path });
     expect(after.keys).toEqual(before.keys);
     expect(after.files).toEqual(before.keys);
+  });
+
+  it('answers a replace that landed as done when its old files cannot be removed, leaving them to the garbage report (S5)', async () => {
+    const asset = await uploadAs('old-files-linger.png', '#5A2F6B');
+    const before = await stateOf(asset.id);
+    vi.spyOn(storage, 'deleteMany').mockRejectedValueOnce(
+      new StorageUnavailableError('deleteMany', new Error('EBUSY: resource busy or locked')),
+    );
+
+    const response = await replaceWith(asset.id, await png(900, 900, '#2F5A6B'), 'new-grain.png');
+    vi.restoreAllMocks();
+
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const after = await stateOf(asset.id);
+    expect(after.row).toMatchObject({ status: 'READY', originalName: 'new-grain.png' });
+    expect(after.row.path).not.toBe(before.row.path);
+    for (const url of urlsOf(response.body.data)) expect(await served(url), url).toBe(200);
+    // The old files stay behind as orphans (no row names them), which the garbage report lists.
+    expect(after.files).toEqual([...before.keys, ...after.keys].sort());
+    for (const key of before.keys) expect(after.keys).not.toContain(key);
   });
 });
 

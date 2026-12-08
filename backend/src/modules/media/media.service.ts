@@ -61,13 +61,26 @@ export function revisedFileName(fileName: string): string {
   return `r${randomBytes(4).toString('hex')}-${fileName}`;
 }
 
-/** Deletes the keys an asset no longer points at, never one it still uses. */
+/**
+ * Deletes the keys an asset no longer points at, never one it still uses. It runs after a switch
+ * has landed, so it never fails the caller: a file it could not remove is an orphan, which the
+ * media garbage report lists (S5 - the change was made, so it is not answered as a failure).
+ */
 async function deleteStaleKeys(id: string, oldKeys: string[]): Promise<void> {
-  const current = await mediaRepository.findById(id, true);
-  const inUse = new Set(
-    current ? [current.path, ...current.variants.map((variant) => variant.path)] : [],
-  );
-  await storage.deleteMany(oldKeys.filter((key) => !key.startsWith('pending/') && !inUse.has(key)));
+  try {
+    const current = await mediaRepository.findById(id, true);
+    const inUse = new Set(
+      current ? [current.path, ...current.variants.map((variant) => variant.path)] : [],
+    );
+    await storage.deleteMany(
+      oldKeys.filter((key) => !key.startsWith('pending/') && !inUse.has(key)),
+    );
+  } catch (error) {
+    logger.warn(
+      { err: error, mediaId: id, keys: oldKeys },
+      'could not remove the old files of a switched asset: the garbage report lists them',
+    );
+  }
 }
 
 const IMMUTABLE = 'public, max-age=31536000, immutable';
