@@ -7,10 +7,13 @@ import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
+import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { clip, COLUMN_SIZES, IP_MAX, REFERRER_MAX, USER_AGENT_MAX } from '../src/db/columnSizes';
-import { requestId } from '../src/middleware/requestId';
+import { requestId as assignRequestId } from '../src/middleware/requestId';
+import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { auditLogRepository } from '../src/repositories/auditLog.repository';
 import { requestContext, validIp } from '../src/utils/requestContext';
 
 import { placeOnlineOrder } from './helpers/paidOrder';
@@ -113,7 +116,7 @@ afterEach(() => {
 function echo(trust: false | string[]): Express {
   const server = express();
   server.set('trust proxy', trust);
-  server.use(requestId);
+  server.use(assignRequestId);
   server.get('/', (req, res) => {
     res.json(requestContext(req));
   });
@@ -368,6 +371,74 @@ describe('a User-Agent longer than its column (A-023)', () => {
       where: { action: 'DELETE', entity: 'Customer', entityId: customer.id },
     });
     expect(audited.userAgent).toBe(CLIPPED_UA);
+  });
+});
+
+describe('an audit row (A-023)', () => {
+  it('is kept when its fields are longer than their columns, each clipped to its own', async () => {
+    const requestId = `a023-fields-${randomUUID()}`;
+
+    await auditService.record({
+      action: 'UPDATE',
+      entity: `Entity${'e'.repeat(100)}`,
+      entityId: 'i'.repeat(100),
+      actorType: 'ADMIN_USER',
+      actorId: 'a'.repeat(100),
+      actorName: 'N'.repeat(300),
+      actorEmail: `${'m'.repeat(195)}@clearwood.local`,
+      realm: 'ADMIN',
+      requestId,
+      ip: '203.0.113.10',
+      userAgent: LONG_UA,
+      // Past the 65,535 bytes a TEXT column holds.
+      meta: { note: 'x'.repeat(70_000) },
+    });
+
+    const row = await prisma.auditLog.findFirstOrThrow({ where: { requestId } });
+    expect(row).toMatchObject({
+      action: 'UPDATE',
+      entity: `Entity${'e'.repeat(58)}`,
+      entityId: 'i'.repeat(64),
+      actorId: 'a'.repeat(64),
+      actorName: 'N'.repeat(255),
+      actorEmail: 'm'.repeat(191),
+      ip: '203.0.113.10',
+      userAgent: CLIPPED_UA,
+    });
+    const meta = JSON.parse(row.meta!) as { truncated: boolean; bytes: number };
+    expect(meta.truncated).toBe(true);
+    expect(meta.bytes).toBeGreaterThan(65_535);
+  });
+
+  it('when lost, is logged at error level with its request id, and the edit still answers 200', async () => {
+    const authorization = await catalogManager('ua.lost');
+    const brand = await newBrand(authorization, 'lost');
+    const requestId = `a023-lost-${randomUUID()}`;
+
+    const write = auditLogRepository.create.bind(auditLogRepository);
+    vi.spyOn(auditLogRepository, 'create').mockImplementation((data) =>
+      data.requestId === requestId
+        ? Promise.reject(new Error('audit store unavailable'))
+        : write(data),
+    );
+    const errors = vi.spyOn(logger, 'error');
+
+    const edited = await request(app)
+      .patch(`${API}/admin/catalog/brands/${brand.id}`)
+      .set('Authorization', authorization)
+      .set('X-Request-Id', requestId)
+      .send({ name: `A023 Lost ${TAG}`, version: brand.version });
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+
+    await vi.waitFor(
+      () =>
+        expect(errors).toHaveBeenCalledWith(
+          expect.objectContaining({ requestId }),
+          'audit write failed',
+        ),
+      WAIT,
+    );
+    expect(await prisma.auditLog.count({ where: { requestId } })).toBe(0);
   });
 });
 

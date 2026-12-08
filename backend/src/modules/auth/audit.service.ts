@@ -7,6 +7,7 @@ import type { AuditLogQuery } from '@shared/schemas/auth';
 import type { AuditLogDto } from '@shared/types/auth';
 
 import { logger } from '../../config/logger';
+import { clip, COLUMN_SIZES, TEXT_MAX_BYTES } from '../../db/columnSizes';
 import { auditLogRepository } from '../../repositories/auditLog.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
@@ -78,22 +79,31 @@ export function diff(
 
 /** The stored row for an entry: defaults, severity and the JSON columns applied. */
 function toRow(entry: AuditEntry): Prisma.AuditLogUncheckedCreateInput {
+  // A-023 - every field is clipped to its column: an overlong value must never cost the row.
+  const size = COLUMN_SIZES.AuditLog;
   return {
-    actorType: entry.actorType ?? 'SYSTEM',
-    actorId: entry.actorId ?? null,
-    actorName: entry.actorName ?? null,
-    actorEmail: entry.actorEmail ?? null,
-    realm: entry.realm ?? null,
-    action: entry.action,
-    entity: entry.entity,
-    entityId: entry.entityId ?? null,
-    severity: entry.severity ?? DEFAULT_SEVERITY[entry.action] ?? 'INFO',
-    requestId: entry.requestId ?? null,
-    meta: metaColumn.serialize(entry.meta ?? null),
+    actorType: clip(entry.actorType ?? 'SYSTEM', size.actorType),
+    actorId: clip(entry.actorId, size.actorId),
+    actorName: clip(entry.actorName, size.actorName),
+    actorEmail: clip(entry.actorEmail, size.actorEmail),
+    realm: clip(entry.realm, size.realm),
+    action: clip(entry.action, size.action),
+    entity: clip(entry.entity, size.entity),
+    entityId: clip(entry.entityId, size.entityId),
+    severity: clip(entry.severity ?? DEFAULT_SEVERITY[entry.action] ?? 'INFO', size.severity),
+    requestId: clip(entry.requestId, size.requestId),
+    meta: fitMeta(metaColumn.serialize(entry.meta ?? null)),
     changesJson: changesColumn.serialize(entry.changes ?? null),
-    ip: entry.ip ?? null,
-    userAgent: entry.userAgent ?? null,
+    ip: clip(entry.ip, size.ip),
+    userAgent: clip(entry.userAgent, size.userAgent),
   };
+}
+
+/** `meta` is a TEXT column: one too large for it is stored as a note of its size instead. */
+function fitMeta(json: string | null): string | null {
+  if (json === null) return null;
+  const bytes = Buffer.byteLength(json, 'utf8');
+  return bytes <= TEXT_MAX_BYTES ? json : metaColumn.serialize({ truncated: true, bytes });
 }
 
 /** Actor, realm, ip, user agent and traceId from the request; the entry's own values win. */
@@ -121,8 +131,13 @@ export const auditService = {
     try {
       await auditLogRepository.create(toRow(entry));
     } catch (error) {
+      // A-023 - alerting keys on this exact message; the request id finds the request it lost.
       logger.error(
-        { err: error, entry: { action: entry.action, entity: entry.entity } },
+        {
+          err: error,
+          requestId: entry.requestId ?? null,
+          entry: { action: entry.action, entity: entry.entity, entityId: entry.entityId ?? null },
+        },
         'audit write failed',
       );
     }

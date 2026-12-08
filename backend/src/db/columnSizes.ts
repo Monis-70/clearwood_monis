@@ -4,14 +4,27 @@
  *
  * MySQL's strict mode refuses a value longer than its column, so the write it rides on fails
  * (AUDIT A-023: a long User-Agent could not sign in or place an order, and lost every audit row it
- * touched). Whatever a request says about itself - its User-Agent, its Referer, its address - is
- * therefore clipped or validated against these sizes before it is written. Prisma cannot read a
- * size back from the schema, so they are repeated here, once: `tests/request-context.test.ts`
- * reads the schema and fails when a size here and the schema disagree, or when a request-context
- * column in the schema is missing from this list.
+ * touched). Whatever a request says about itself - its User-Agent, its Referer, its address - and
+ * every field of an audit row is therefore clipped or validated against these sizes before it is
+ * written. Prisma cannot read a size back from the schema, so they are repeated here, once:
+ * `tests/request-context.test.ts` reads the schema and fails when a size here and the schema
+ * disagree, or when a request-context column in the schema is missing from this list.
  */
 export const COLUMN_SIZES = {
-  AuditLog: { ip: 45, userAgent: 512 },
+  AuditLog: {
+    actorType: 64,
+    actorId: 64,
+    actorName: 255,
+    actorEmail: 191,
+    realm: 64,
+    action: 64,
+    entity: 64,
+    entityId: 64,
+    severity: 64,
+    requestId: 64,
+    ip: 45,
+    userAgent: 512,
+  },
   LoginAttempt: { ip: 191, userAgent: 512 },
   RefreshToken: { ip: 45, userAgent: 512 },
   AdminUser: { lastLoginIp: 45 },
@@ -20,6 +33,9 @@ export const COLUMN_SIZES = {
   Enquiry: { ip: 45, userAgent: 512 },
   SearchQueryLog: { ip: 45 },
 } as const;
+
+/** A MySQL `TEXT` column (`@db.Text`, such as `AuditLog.meta`) holds this many BYTES. */
+export const TEXT_MAX_BYTES = 65_535;
 
 const sizes = COLUMN_SIZES;
 
