@@ -940,6 +940,47 @@ describe('recently viewed', () => {
     );
     expect(await prisma.recentlyViewed.count({ where: { sessionId: guest.sessionId } })).toBe(0);
   });
+
+  it('keeps the later view of a product both viewed, counting every view, at sign-in', async () => {
+    const [guestLater, accountLater] = await products(2);
+    const { guest } = await guestWith('bindu-side-table');
+    const shopper = await customer('later-view');
+    const account = { customerId: shopper.id, sessionId: null, isNewSession: false };
+    const browser = { customerId: null, sessionId: guest.sessionId, isNewSession: false };
+    const later = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    // The account viewed one product first and the other last; the guest viewed each twice between.
+    await recentlyViewedService.record(account, guestLater!, null);
+    await later();
+    for (const product of [guestLater!, accountLater!, guestLater!, accountLater!]) {
+      await recentlyViewedService.record(browser, product, null);
+    }
+    await later();
+    await recentlyViewedService.record(account, accountLater!, null);
+    const view = (productId: string, owner: 'account' | 'guest') =>
+      prisma.recentlyViewed.findFirstOrThrow({
+        where:
+          owner === 'account'
+            ? { productId, customerId: shopper.id }
+            : { productId, sessionId: guest.sessionId },
+      });
+    const guestView = await view(guestLater!, 'guest');
+    const accountView = await view(accountLater!, 'account');
+
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${shopper.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', shopper.csrf)
+      .send({});
+    expect(merged.status).toBe(200);
+
+    const kept = await Promise.all([view(guestLater!, 'account'), view(accountLater!, 'account')]);
+    expect(kept.map((row) => [row.viewedAt.getTime(), row.viewCount])).toEqual([
+      [guestView.viewedAt.getTime(), 3],
+      [accountView.viewedAt.getTime(), 3],
+    ]);
+    expect(await prisma.recentlyViewed.count({ where: { sessionId: guest.sessionId } })).toBe(0);
+  });
 });
 
 /* ------------------------------------- A-169: recently viewed, recorded through the API */

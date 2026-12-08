@@ -13,6 +13,7 @@ import {
   wishlistRepository,
   type CartWithItems,
 } from '../../repositories/cart.repository';
+import { isUniqueViolation } from '../../utils/prismaErrors';
 import { pricingFacade } from '../pricing/pricing.facade';
 
 import { cartIdentity } from './cartIdentity';
@@ -382,11 +383,11 @@ export const cartMergeService = {
 
     for (const row of rows) {
       try {
-        await recentlyViewedRepository.reassign(row.id, customerId);
-        merged += 1;
-      } catch {
-        // The customer already viewed it; the newer row wins and the guest one is dropped.
-        await recentlyViewedRepository.deleteById(row.id).catch(() => undefined);
+        if (await recentlyViewedRepository.reassign(row.id, customerId)) merged += 1;
+      } catch (error) {
+        if (!isUniqueViolation(error, 'customerId_productId')) throw error;
+        // The account viewed it too: one row, at the later of the two views, counting both.
+        await recentlyViewedRepository.foldInto(row, customerId);
       }
     }
 

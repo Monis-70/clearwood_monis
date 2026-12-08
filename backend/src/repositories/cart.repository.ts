@@ -822,14 +822,55 @@ export const recentlyViewedRepository = {
     return prisma.recentlyViewed.findMany({ where: { sessionId } });
   },
 
-  async reassign(id: string, customerId: string): Promise<void> {
-    await prisma.recentlyViewed.update({
-      where: { id },
+  /**
+   * A guest's view moved to the account at sign-in. False when another merge took it first; a
+   * product the account viewed too is a unique clash (P2002), for `foldInto`.
+   */
+  async reassign(id: string, customerId: string): Promise<boolean> {
+    const { count } = await prisma.recentlyViewed.updateMany({
+      where: { id, customerId: null },
       data: { customerId, sessionId: null },
     });
+    return count > 0;
   },
 
-  async deleteById(id: string): Promise<void> {
-    await prisma.recentlyViewed.delete({ where: { id } });
+  /**
+   * A guest's view of a product the account viewed too, folded into the account's row: the later
+   * view (its time and variant) wins and the counts add up. The guest's row is deleted first, so
+   * of two merges at once only the one that deleted it folds it; the later time is a predicated
+   * write, so a view the account records meanwhile is never moved back.
+   */
+  async foldInto(guest: RecentlyViewed, customerId: string): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      const { count } = await tx.recentlyViewed.deleteMany({ where: { id: guest.id } });
+      if (count === 0) return;
+
+      const account = await tx.recentlyViewed.findUnique({
+        where: { customerId_productId: { customerId, productId: guest.productId } },
+      });
+      if (!account) {
+        // The account's row went meanwhile (its list cleared): the guest's view is the account's.
+        await tx.recentlyViewed.create({
+          data: {
+            customerId,
+            productId: guest.productId,
+            variantId: guest.variantId,
+            viewCount: guest.viewCount,
+            viewedAt: guest.viewedAt,
+            createdAt: guest.createdAt,
+          },
+        });
+        return;
+      }
+
+      await tx.recentlyViewed.update({
+        where: { id: account.id },
+        data: { viewCount: { increment: guest.viewCount } },
+      });
+      await tx.recentlyViewed.updateMany({
+        where: { id: account.id, viewedAt: { lt: guest.viewedAt } },
+        data: { viewedAt: guest.viewedAt, variantId: guest.variantId },
+      });
+    });
   },
 };
