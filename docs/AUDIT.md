@@ -2508,6 +2508,27 @@ and storefront at `8283cd0`:
 
 The guest COD caps (2, 2, 3, 5) were raised through the admin API for the Phase 3 run and put back.
 
+**Part A push (2026-12-09).** `4ef517f..` this commit (Part A, the Part A sweep, the early items of
+Parts C, D and H, and the coverage gate's tests). Gates at `b77905f`: typecheck, lint, format; the
+full suite with coverage and real Redis, 2,217 passed and 8 skipped in 145 files, 94.7 % of lines;
+every backend file Phases 4–5 touched at 85 % of lines or more but one, the Shiprocket driver (31.7 %,
+inert, its recorded fixtures are Phase 10's: A-091); `npm run check`, `check:stock`,
+`check:seed-dates`; `check:production` refusing a missing or development `NODE_ENV`, the development
+outbox, `JOBS_IN_PROCESS`, the echoed code, Razorpay without its secrets, a short secret, CSRF off and
+the demo seed; no migration drift. Before the push the coverage gate found 24 touched files below
+85 %: four helpers raised 23 with test-only commits, and in doing so found 13 bugs, now being fixed in
+their Parts (A-139 gained the dead code). Migrations `20261208110000_admin_jobs`,
+`20261208125000_cod_confirmation_template`, `20261208130000_outbox`,
+`20261208200000_retention_indexes` and `20261208210000_guest_wishlist_age_index` applied to
+`clearwood_local`; no post-deploy command; `npm run preflight` 12 of 12. The candidate `b77905f`
+served :7181 with its jobs (`check-local-api.ps1`: release and jobs OK). Both clients' `e2e:real`,
+the guest COD caps raised through the admin API and put back afterwards:
+
+| Client     | HEAD      | Result                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| admin      | `1518d5c` | passed with 2 classified failures (76 passed, 7 not run: the media file is serial). `cod-money.spec.ts:194` class (b): the attention queue's keys gained A-129's `outbox` (row `b275f69`); fails until the admin adopts it. `media.spec.ts:390` class (c): every answer was right (three 201 in 2.0 – 2.9 s, the fake file 415 in 45 ms) but the page's 5 s wait ended at "2 of 3 uploaded"; `media.spec.ts` then passed 15 of 15 alone |
+| storefront | `ced05ae` | passed with 1 classified failure (50 passed). `fidelity.spec.ts` class (b): its fake still lacks Phase 3's documented additions (`hasPassword`, `contactPhoneVerified`, `methods[].feePaise`, `grandTotalPaise`, `cancellableUntil`, `refund`); no Part A key differs                                                                                                                                                                   |
+
 **Checklist** (status: pending, in progress, or done with its commits):
 
 | Item | What                                                                                          | Status                                                                                                                       |
