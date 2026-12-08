@@ -89,7 +89,10 @@ export interface MediaDetailDto extends MediaAssetDto {
 
 export interface MediaUploadResultDto {
   media: MediaAssetDto;
-  /** True when the exact bytes already existed — nothing new was stored. */
+  /**
+   * True when the exact bytes already existed as a READY asset - nothing new was stored. Never true
+   * for an asset whose upload failed: the same bytes uploaded again are processed into it (A-055).
+   */
   deduplicated: boolean;
 }
 

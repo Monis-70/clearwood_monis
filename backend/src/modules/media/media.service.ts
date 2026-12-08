@@ -24,7 +24,7 @@ import type {
 import { avifEnabled, env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { storage } from '../../container';
-import { buildStorageKey, sha256 } from '../../drivers/storage';
+import { buildStorageKey, sha256, type PutResult } from '../../drivers/storage';
 import type { PageResult } from '../../repositories/helpers';
 import {
   mediaRepository,
@@ -33,10 +33,11 @@ import {
 } from '../../repositories/media.repository';
 import { productMediaRepository } from '../../repositories/productMedia.repository';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 
-import { imageProcessor, supportsRenditions } from './image.processor';
+import { imageProcessor, supportsRenditions, type ProcessedOriginal } from './image.processor';
 import { mediaFolderService } from './mediaFolder.service';
 import { mediaUsageService } from './media-usage.service';
 import { validateUpload } from './upload.validator';
@@ -66,6 +67,170 @@ async function deleteStaleKeys(id: string, oldKeys: string[]): Promise<void> {
     current ? [current.path, ...current.variants.map((variant) => variant.path)] : [],
   );
   await storage.deleteMany(oldKeys.filter((key) => !key.startsWith('pending/') && !inUse.has(key)));
+}
+
+const IMMUTABLE = 'public, max-age=31536000, immutable';
+
+/** The bytes of one attempt and where they go. */
+interface AttemptInput {
+  buffer: Buffer;
+  mimeType: string;
+  /** The name storage keys are built from (a revised one for new bytes on an existing asset). */
+  fileName: string;
+  folderPath: string;
+}
+
+/** Thrown inside an attempt whose row another writer moved on: it removed its own files. */
+class AttemptSuperseded extends Error {}
+
+/** Files an attempt wrote and no row records: removed, never failing the caller (gc lists any left). */
+async function removeFiles(keys: string[]): Promise<void> {
+  const removable = keys.filter((key) => !key.startsWith('pending/'));
+  if (removable.length === 0) return;
+  try {
+    await storage.deleteMany(removable);
+  } catch (error) {
+    logger.warn({ err: error, keys: removable }, 'could not remove the files of a failed attempt');
+  }
+}
+
+async function putOriginal(mediaId: string, input: AttemptInput, original: ProcessedOriginal) {
+  const key = buildStorageKey({
+    id: mediaId,
+    folderPath: input.folderPath,
+    originalName: input.fileName,
+    mimeType: input.mimeType,
+  });
+  return storage.put(key, original.buffer, {
+    contentType: input.mimeType,
+    cacheControl: IMMUTABLE,
+  });
+}
+
+function originalColumns(put: PutResult, original: ProcessedOriginal) {
+  return {
+    path: put.key,
+    url: put.url,
+    sizeBytes: put.size,
+    width: original.width || null,
+    height: original.height || null,
+    dominantColorHex: original.dominantColorHex,
+    blurhash: original.blurhash,
+    lqipDataUri: original.lqipDataUri,
+  };
+}
+
+/** Builds and stores every rendition, pushing each key to `written` as soon as it is stored. */
+async function putRenditions(
+  mediaId: string,
+  input: AttemptInput,
+  original: ProcessedOriginal,
+  written: string[],
+) {
+  const variants = [];
+  for (const rendition of await imageProcessor.buildRenditions(original, input.mimeType)) {
+    const put = await storage.put(
+      buildStorageKey({
+        id: mediaId,
+        folderPath: input.folderPath,
+        originalName: input.fileName,
+        mimeType: input.mimeType,
+        label: rendition.label,
+        extension: rendition.extension,
+      }),
+      rendition.buffer,
+      {
+        contentType: `image/${rendition.extension === 'jpg' ? 'jpeg' : rendition.extension}`,
+        cacheControl: IMMUTABLE,
+      },
+    );
+    written.push(put.key);
+    variants.push({
+      label: rendition.label,
+      path: put.key,
+      width: rendition.width,
+      height: rendition.height,
+      sizeBytes: put.size,
+      format: rendition.format,
+      isDefault: rendition.isDefault,
+      deviceTarget: rendition.deviceTarget,
+    });
+  }
+  return variants;
+}
+
+/** 409 for bytes another upload is processing: the asset in the way, and what to do. */
+function uploadInProgress(id: string, name: string): AppError {
+  return new AppError(
+    409,
+    'MEDIA_UPLOAD_IN_PROGRESS',
+    `This file is already being uploaded as "${name}". Wait a few minutes and look for it in the ` +
+      'library; if it is not there, upload it again.',
+    { id, name },
+  );
+}
+
+/** What staff read on the row of a failed upload: what went wrong, and what to do. */
+function uploadFailure(error: unknown, originalStored: boolean): string {
+  const cause = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+  return originalStored
+    ? `Building this file's sizes failed (${cause}). Upload the file again, or reprocess it.`
+    : `Storing this file failed (${cause}). Upload the file again.`;
+}
+
+/**
+ * A-055 - one upload attempt on a row it holds through its `pending/` key (`ownKey`): the original,
+ * then the renditions and READY in one transaction, each step landing only while the attempt still
+ * holds the row. On a failure every file it wrote is removed - except an original the row records,
+ * so a reprocess can rebuild from it - and the row is FAILED with the reason, never left PROCESSING
+ * for de-duplication to hand out; the error goes on to the caller. An attempt a later upload took
+ * the row from stops with 409, leaving the row to that upload.
+ */
+async function runUpload(
+  mediaId: string,
+  ownKey: string,
+  name: string,
+  input: AttemptInput,
+): Promise<void> {
+  const written: string[] = [];
+  let stored: string | null = null;
+
+  try {
+    const original = await imageProcessor.prepareOriginal(input.buffer, input.mimeType);
+    const put = await putOriginal(mediaId, input, original);
+    written.push(put.key);
+    if (!(await mediaRepository.recordOriginal(mediaId, ownKey, originalColumns(put, original)))) {
+      throw new AttemptSuperseded();
+    }
+    stored = put.key;
+
+    const variants = await putRenditions(mediaId, input, original, written);
+    const ready = await mediaRepository.completeProcessing(
+      mediaId,
+      { path: put.key, status: 'PROCESSING' },
+      { status: 'READY', isOptimized: supportsRenditions(input.mimeType), processingError: null },
+      variants,
+    );
+    if (!ready) throw new AttemptSuperseded();
+  } catch (error) {
+    if (error instanceof AttemptSuperseded) {
+      await removeFiles(written);
+      throw uploadInProgress(mediaId, name);
+    }
+
+    await removeFiles(written.filter((key) => key !== stored));
+    logger.error(
+      { err: error, mediaId },
+      'upload failed: its row is FAILED until the file is sent again',
+    );
+    await mediaRepository
+      .failProcessing(mediaId, stored ?? ownKey, uploadFailure(error, stored !== null))
+      .catch((failError: unknown) =>
+        // Left PROCESSING: the next upload of the file takes it over once it is stale.
+        logger.error({ err: failError, mediaId }, 'could not mark a failed upload FAILED'),
+      );
+    throw error;
+  }
 }
 
 export interface UploadInput {
@@ -259,6 +424,13 @@ export const mediaService = {
     };
   },
 
+  /**
+   * A-055 - the same bytes are stored once: a READY asset with them is answered as it is
+   * (`deduplicated: true`). One whose upload failed, or stopped and fell silent, is taken over -
+   * claimed by one predicated update, processed again under new keys and answered as a fresh
+   * upload of the same asset, so anything already pointing at it is mended too. One another upload
+   * is processing right now is 409 MEDIA_UPLOAD_IN_PROGRESS.
+   */
   async upload(input: UploadInput): Promise<MediaUploadResultDto> {
     const validated = await validateUpload({
       buffer: input.buffer,
@@ -268,45 +440,82 @@ export const mediaService = {
 
     const checksum = sha256(validated.buffer);
     const existing = await mediaRepository.findByChecksum(checksum);
-    if (existing) {
+    if (existing?.status === 'READY') {
       return { media: toMediaDto(existing), deduplicated: true };
     }
 
+    // A takeover keeps the row's folder unless this upload names one.
     const folder = input.folderId
       ? await mediaFolderService.get(input.folderId)
-      : await mediaFolderService.resolveByPath(input.folderPath ?? 'uploads');
+      : existing && !input.folderPath
+        ? null
+        : await mediaFolderService.resolveByPath(input.folderPath ?? 'uploads');
+    const folderPath = folder?.path ?? existing!.folder;
 
-    const created = await mediaRepository.create({
-      disk: storage.name,
-      // Replaced with the real key as soon as the asset is stored under its own id.
-      path: `pending/${checksum}`,
+    // The attempt's own key until its file is stored: a slower attempt can never write over it.
+    const ownKey = `pending/${checksum}/${randomBytes(6).toString('hex')}`;
+    const described = {
       kind: validated.kind,
-      status: 'PROCESSING',
-      source: input.source ?? 'ADMIN_UPLOAD',
       mimeType: validated.mimeType,
       originalName: validated.fileName,
       sizeBytes: validated.sizeBytes,
-      checksum,
-      checksumSha256: checksum,
-      altText: input.altText ?? null,
-      title: input.title ?? null,
-      tagsJson: tagsColumn.serialize(input.tags ?? []),
-      folder: folder.path,
-      folderId: folder.id,
+      source: input.source ?? 'ADMIN_UPLOAD',
       uploadedByType: input.uploadedByType ?? null,
       uploadedById: input.uploadedById ?? null,
-    });
+    };
 
-    await storeAsset(created.id, {
+    let mediaId: string;
+    let previousKeys: string[] = [];
+
+    if (existing) {
+      const staleBefore = new Date(clock.now().getTime() - env.MEDIA_UPLOAD_STALE_SECONDS * 1_000);
+      const claimed = await mediaRepository.claimForUpload(existing.id, staleBefore, {
+        ...described,
+        path: ownKey,
+        processingError: null,
+        isOptimized: false,
+        ...(folder ? { folder: folder.path, folderId: folder.id } : {}),
+        ...(input.altText === undefined ? {} : { altText: input.altText }),
+        ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.tags === undefined ? {} : { tagsJson: tagsColumn.serialize(input.tags) }),
+      });
+      if (!claimed) throw uploadInProgress(existing.id, existing.originalName);
+
+      mediaId = existing.id;
+      previousKeys = [existing.path, ...existing.variants.map((variant) => variant.path)];
+    } else {
+      const created = await mediaRepository.create({
+        ...described,
+        disk: storage.name,
+        path: ownKey,
+        status: 'PROCESSING',
+        checksum,
+        checksumSha256: checksum,
+        altText: input.altText ?? null,
+        title: input.title ?? null,
+        tagsJson: tagsColumn.serialize(input.tags ?? []),
+        folder: folder!.path,
+        folderId: folder!.id,
+      });
+      mediaId = created.id;
+    }
+
+    await runUpload(mediaId, ownKey, validated.fileName, {
       buffer: validated.buffer,
       mimeType: validated.mimeType,
-      kind: validated.kind,
-      fileName: validated.fileName,
-      folderPath: folder.path,
+      // New keys for a takeover, so nothing collides with what the failed attempt left.
+      fileName: existing ? revisedFileName(validated.fileName) : validated.fileName,
+      folderPath,
     });
 
-    const media = await mediaRepository.findById(created.id);
-    return { media: toMediaDto(media!, folder.path), deduplicated: false };
+    if (existing) {
+      await deleteStaleKeys(mediaId, previousKeys);
+      // Whatever already pointed at the failed asset shows it now.
+      await invalidateUsersOf([mediaId]);
+    }
+
+    const media = await mediaRepository.findById(mediaId);
+    return { media: toMediaDto(media!, folderPath), deduplicated: false };
   },
 
   async list(query: MediaListQuery): Promise<PageResult<MediaAssetDto>> {

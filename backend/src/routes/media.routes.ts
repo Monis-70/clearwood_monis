@@ -157,6 +157,11 @@ registry.registerPath({
   description:
     'multipart/form-data, field `files` (max MAX_UPLOAD_FILES). Types are identified by magic bytes, ' +
     'SVG is sanitised, identical bytes are de-duplicated and renditions are generated inline. ' +
+    'A-055: only a READY asset is answered as a duplicate (`deduplicated: true`); bytes whose ' +
+    'earlier upload failed (FAILED, or PROCESSING and silent for MEDIA_UPLOAD_STALE_SECONDS) are ' +
+    'processed again into the same asset (201, `deduplicated: false`). 409 ' +
+    'MEDIA_UPLOAD_IN_PROGRESS (details `id`, `name`) while another upload of the same bytes is ' +
+    'processing. A failed upload answers 5xx and leaves its asset FAILED with `processingError`. ' +
     'Requires `media.asset.upload`.',
   responses: {
     201: jsonContent(
@@ -167,6 +172,7 @@ registry.registerPath({
       ),
       'Uploaded',
     ),
+    409: jsonContent(errorBodySchema, 'Another upload of the same bytes is processing'),
     413: jsonContent(errorBodySchema, 'File too large'),
     415: jsonContent(errorBodySchema, 'Unsupported file type'),
     ...unauthorised,

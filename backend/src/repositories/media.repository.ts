@@ -139,12 +139,106 @@ export const mediaRepository = {
     return prisma.media.findFirst({ where: { disk, path } });
   },
 
-  /** De-duplication: the same bytes are only ever stored once. */
-  findByChecksum(checksum: string): Promise<MediaWithVariants | null> {
+  /**
+   * De-duplication (A-055): the asset these bytes already made. A READY one wins; otherwise the
+   * row last touched (FAILED or PROCESSING), which the upload takes over or waits for - never
+   * answered as an upload. Deleted rows are never returned.
+   */
+  async findByChecksum(checksum: string): Promise<MediaWithVariants | null> {
+    const ready = await prisma.media.findFirst({
+      where: { checksumSha256: checksum, status: 'READY', ...notDeleted },
+      include: withVariants,
+      orderBy: { createdAt: 'asc' },
+    });
+    if (ready) return ready;
+
     return prisma.media.findFirst({
       where: { checksumSha256: checksum, ...notDeleted },
       include: withVariants,
+      orderBy: { updatedAt: 'desc' },
     });
+  },
+
+  /*
+   * S1 - how a Media row's status moves (A-055). Each write below is one predicated UPDATE on the
+   * row's own columns, so of two writers exactly one lands:
+   *   PROCESSING -> READY | FAILED   an upload attempt ends (the stuck-job reaper, A-114, fails one
+   *                                  silent for REAPER_STALE_MINUTES)
+   *   FAILED -> PROCESSING           the same bytes uploaded again take the row over
+   *   PROCESSING -> PROCESSING       ... also once silent for MEDIA_UPLOAD_STALE_SECONDS
+   *   READY | FAILED -> READY        a replace or reprocess switches to its new files
+   * An upload attempt owns the row through its `pending/` key, then through its stored original's
+   * key: a slower attempt that was taken over matches nothing and cleans up after itself.
+   */
+
+  /**
+   * Claims a row the same bytes left FAILED, or PROCESSING and silent since `staleBefore`, for a new
+   * upload attempt whose `pending/` key is in `data.path`. False: another upload holds it.
+   */
+  async claimForUpload(
+    id: string,
+    staleBefore: Date,
+    data: Prisma.MediaUncheckedUpdateManyInput & { path: string },
+  ): Promise<boolean> {
+    const { count } = await prisma.media.updateMany({
+      where: {
+        id,
+        deletedAt: null,
+        OR: [{ status: 'FAILED' }, { status: 'PROCESSING', updatedAt: { lt: staleBefore } }],
+      },
+      data: { ...data, status: 'PROCESSING', updatedAt: new Date() },
+    });
+    return count === 1;
+  },
+
+  /** An attempt's original is stored: recorded only while the attempt (`ownKey`) holds the row. */
+  async recordOriginal(
+    id: string,
+    ownKey: string,
+    data: Prisma.MediaUncheckedUpdateManyInput,
+  ): Promise<boolean> {
+    const { count } = await prisma.media.updateMany({
+      where: { id, status: 'PROCESSING', path: ownKey },
+      data: { ...data, updatedAt: new Date() },
+    });
+    return count === 1;
+  },
+
+  /**
+   * The last step of an attempt: the row's new state and its renditions, in one transaction, only
+   * while the row is still at `expected` (the key and status the attempt worked from). False: a
+   * newer attempt or a replace moved the row on, and nothing was written.
+   */
+  completeProcessing(
+    id: string,
+    expected: { path: string; status: string },
+    data: Prisma.MediaUncheckedUpdateManyInput,
+    variants: Omit<Prisma.MediaVariantUncheckedCreateInput, 'mediaId'>[],
+  ): Promise<boolean> {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.media.updateMany({
+        where: { id, path: expected.path, status: expected.status },
+        data: { ...data, updatedAt: new Date() },
+      });
+      if (count !== 1) return false;
+
+      await tx.mediaVariant.deleteMany({ where: { mediaId: id } });
+      if (variants.length > 0) {
+        await tx.mediaVariant.createMany({
+          data: variants.map((variant) => ({ ...variant, mediaId: id })),
+        });
+      }
+      return true;
+    });
+  },
+
+  /** An upload attempt failed: FAILED with the reason, only while the attempt holds the row. */
+  async failProcessing(id: string, ownKey: string, processingError: string): Promise<boolean> {
+    const { count } = await prisma.media.updateMany({
+      where: { id, status: 'PROCESSING', path: ownKey },
+      data: { status: 'FAILED', processingError, updatedAt: new Date() },
+    });
+    return count === 1;
   },
 
   async list(query: MediaListQuery): Promise<PageResult<MediaWithVariants>> {

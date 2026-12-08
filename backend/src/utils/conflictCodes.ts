@@ -27,6 +27,8 @@ export const CONTENTION_CODES = [
   // A deadlock (P2034), or a one-time-code proof that found its account changed each time it read
   // it (A-212): nothing was written, and the same request may simply be retried.
   'WRITE_CONFLICT',
+  /** A-055: another upload of the same bytes holds the asset (claimed it first, or took it over). */
+  'MEDIA_UPLOAD_IN_PROGRESS',
 ] as const;
 
 export type ContentionCode = (typeof CONTENTION_CODES)[number];

@@ -5,7 +5,6 @@ import sharp from 'sharp';
 
 import { mediaService } from '../../src/container';
 import { mediaUsageService } from '../../src/modules/media/media-usage.service';
-import { mediaRepository } from '../../src/repositories/media.repository';
 
 import { log, prisma } from './context';
 
@@ -126,24 +125,15 @@ async function composePanel(spec: SeedMediaSpec, width: number, height: number):
 }
 
 /**
- * Idempotent: identical bytes short-circuit on the checksum, so a second `db:seed` run neither
- * re-uploads nor regenerates renditions, and any admin-edited altText/title survives.
+ * Idempotent: the upload answers identical bytes that are READY with that asset, so a second
+ * `db:seed` run neither re-uploads nor regenerates renditions, and any admin-edited altText/title
+ * survives; a seed asset whose upload failed is processed again (A-055), never handed out as is.
  */
 export async function ensureSeedMedia(spec: SeedMediaSpec): Promise<Media> {
   const width = spec.width ?? DEFAULT_WIDTH;
   const height = spec.height ?? DEFAULT_HEIGHT;
 
   const buffer = await composePanel(spec, width, height);
-  const checksum = createHash('sha256').update(buffer).digest('hex');
-
-  const existing = await mediaRepository.findByChecksum(checksum);
-  if (existing) {
-    // Re-seed of an unchanged asset: keep the row (and its renditions) exactly as they are.
-    if (existing.deletedAt) {
-      await prisma.media.update({ where: { id: existing.id }, data: { deletedAt: null } });
-    }
-    return prisma.media.findUniqueOrThrow({ where: { id: existing.id } });
-  }
 
   const result = await mediaService.upload({
     buffer,

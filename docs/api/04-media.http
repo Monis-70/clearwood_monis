@@ -45,7 +45,12 @@ Content-Type: image/png
 ###
 @mediaId = {{upload.response.body.data.uploaded[0].media.id}}
 
-### 4. Re-uploading the same bytes returns the existing asset with deduplicated: true.
+### 4. Re-uploading the same bytes returns the existing READY asset with deduplicated: true.
+### A-055: bytes whose earlier upload failed (the asset is FAILED, or PROCESSING and silent for
+### MEDIA_UPLOAD_STALE_SECONDS) are processed again INTO that asset: 201, deduplicated: false, the
+### same media id, READY. While another upload of the same bytes is still processing: 409
+### MEDIA_UPLOAD_IN_PROGRESS, details { id, name }. An upload that fails answers 5xx and leaves its
+### asset FAILED with `processingError`, never PROCESSING.
 
 ### 5. Browse the library (R5 pagination meta, filters, search)
 GET {{api}}/admin/media?page=1&limit=20&status=READY&sort=createdAt&order=desc

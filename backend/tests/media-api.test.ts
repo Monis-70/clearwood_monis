@@ -1,14 +1,15 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import sharp from 'sharp';
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { storage } from '../src/container';
 import { passwordService } from '../src/modules/auth/password.service';
+import { imageProcessor } from '../src/modules/media/image.processor';
 
 /**
  * Prompt 4 — the media HTTP surface: RBAC, the upload endpoint, dedup, usage-aware deletion,
@@ -273,6 +274,178 @@ describe('POST /api/v1/admin/media/upload', () => {
     expect(response.status).toBe(413);
     expect(response.body.error.code).toBe('FILE_TOO_LARGE');
     expect(response.body.error.details).toMatchObject({ field: 'files' });
+  });
+});
+
+describe('a failed upload never poisons de-duplication (A-055)', () => {
+  const uploadBytes = (bytes: Buffer, name: string) =>
+    request(app)
+      .post('/api/v1/admin/media/upload')
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach('files', bytes, name);
+  const checksumOf = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+  const rowsOf = (bytes: Buffer) =>
+    prisma.media.findMany({ where: { checksumSha256: checksumOf(bytes) } });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('answers the same bytes uploaded after a storage failure with a fresh, READY upload of the same asset', async () => {
+    const bytes = await png(1300, 900, '#7A3B2E');
+    vi.spyOn(storage, 'put').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+
+    const failed = await uploadBytes(bytes, 'kiln-dried-teak.png');
+    expect(failed.status).toBeGreaterThanOrEqual(500);
+    const [ghost] = await rowsOf(bytes);
+    expect(ghost).toBeDefined();
+
+    const retried = await uploadBytes(bytes, 'kiln-dried-teak.png');
+    expect(retried.status, JSON.stringify(retried.body)).toBe(201);
+    const uploaded = retried.body.data.uploaded[0];
+    expect(uploaded.deduplicated).toBe(false);
+    // The same asset, so anything that already points at it is mended too.
+    expect(uploaded.media).toMatchObject({ id: ghost!.id, status: 'READY', processingError: null });
+    expect(uploaded.media.path).not.toMatch(/^pending\//);
+    expect(uploaded.media.variants.length).toBeGreaterThan(0);
+    for (const url of [
+      uploaded.media.url,
+      ...uploaded.media.variants.map((v: { url: string }) => v.url),
+    ]) {
+      expect((await request(app).get(new URL(url).pathname)).status, url).toBe(200);
+    }
+    expect(await rowsOf(bytes)).toHaveLength(1);
+  });
+
+  it('marks the row FAILED, with the reason, when the upload fails before its file is stored', async () => {
+    const bytes = await png(1200, 800, '#2E5A7A');
+    vi.spyOn(storage, 'put').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+
+    expect((await uploadBytes(bytes, 'oak-panel.png')).status).toBeGreaterThanOrEqual(500);
+
+    const rows = await rowsOf(bytes);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'FAILED', processingError: expect.any(String) });
+    expect(rows[0]!.processingError!.length).toBeGreaterThan(10);
+  });
+
+  it('never answers a row whose renditions failed as an upload, and builds it again from the same bytes', async () => {
+    const bytes = await png(1400, 1000, '#5E7A2E');
+    const realPut = storage.put.bind(storage);
+    let puts = 0;
+    vi.spyOn(storage, 'put').mockImplementation(async (key, body, options) => {
+      puts += 1;
+      // The original is stored; the first rendition is not.
+      if (puts === 2) throw new Error('S3: SlowDown');
+      return realPut(key, body, options);
+    });
+
+    const first = await uploadBytes(bytes, 'jaali-screen.png');
+    const [row] = await rowsOf(bytes);
+    expect(row?.status).toBe('FAILED');
+    expect(first.status === 201 ? first.body.data.uploaded[0].media.status : 'FAILED').toBe(
+      'FAILED',
+    );
+    vi.restoreAllMocks();
+
+    const second = await uploadBytes(bytes, 'jaali-screen.png');
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    expect(second.body.data.uploaded[0]).toMatchObject({
+      deduplicated: false,
+      media: { id: row!.id, status: 'READY' },
+    });
+    expect(second.body.data.uploaded[0].media.variants.length).toBeGreaterThan(0);
+  });
+
+  it('takes over an upload a crash left PROCESSING once it has been silent past MEDIA_UPLOAD_STALE_SECONDS', async () => {
+    const bytes = await png(1100, 1100, '#7A2E6B');
+    const checksum = checksumOf(bytes);
+    // Two hours: past any window the setting allows (at most one hour).
+    const silentSince = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const stuck = await prisma.media.create({
+      data: {
+        disk: storage.name,
+        path: `pending/${checksum}`,
+        kind: 'IMAGE',
+        status: 'PROCESSING',
+        mimeType: 'image/png',
+        originalName: 'stuck.png',
+        sizeBytes: bytes.length,
+        checksum,
+        checksumSha256: checksum,
+        updatedAt: silentSince,
+      },
+    });
+
+    const response = await uploadBytes(bytes, 'stuck.png');
+
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    expect(response.body.data.uploaded[0]).toMatchObject({
+      deduplicated: false,
+      media: { id: stuck.id, status: 'READY' },
+    });
+  });
+
+  it('refuses the same bytes with 409 while another upload of them is still being processed', async () => {
+    const bytes = await png(1000, 700, '#2E7A6F');
+    const checksum = checksumOf(bytes);
+    const live = await prisma.media.create({
+      data: {
+        disk: storage.name,
+        path: `pending/${checksum}`,
+        kind: 'IMAGE',
+        status: 'PROCESSING',
+        mimeType: 'image/png',
+        originalName: 'still-going.png',
+        sizeBytes: bytes.length,
+        checksum,
+        checksumSha256: checksum,
+      },
+    });
+
+    const response = await uploadBytes(bytes, 'again.png');
+
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(response.body.error).toMatchObject({
+      code: 'MEDIA_UPLOAD_IN_PROGRESS',
+      details: { id: live.id, name: 'still-going.png' },
+    });
+    expect((await prisma.media.findUniqueOrThrow({ where: { id: live.id } })).status).toBe(
+      'PROCESSING',
+    );
+  });
+
+  it('lets one of two uploads at once take over a failed row, and refuses the other (real MySQL)', async () => {
+    const bytes = await png(1250, 850, '#6F2E7A');
+    vi.spyOn(storage, 'put').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+    await uploadBytes(bytes, 'twin.png');
+    vi.restoreAllMocks();
+    const [failed] = await rowsOf(bytes);
+    expect(failed?.status).toBe('FAILED');
+
+    // Each attempt pauses after claiming the row, so both are in flight at once.
+    const realPrepare = imageProcessor.prepareOriginal.bind(imageProcessor);
+    vi.spyOn(imageProcessor, 'prepareOriginal').mockImplementation(async (buffer, mime) => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return realPrepare(buffer, mime);
+    });
+
+    const answers = await Promise.all([
+      uploadBytes(bytes, 'twin-a.png'),
+      uploadBytes(bytes, 'twin-b.png'),
+    ]);
+
+    const statuses = answers.map((answer) => answer.status).sort();
+    expect(statuses, JSON.stringify(answers.map((answer) => answer.body))).toEqual([201, 409]);
+    const won = answers.find((answer) => answer.status === 201)!;
+    expect(won.body.data.uploaded[0]).toMatchObject({
+      deduplicated: false,
+      media: { id: failed!.id, status: 'READY' },
+    });
+    expect(answers.find((answer) => answer.status === 409)!.body.error.code).toBe(
+      'MEDIA_UPLOAD_IN_PROGRESS',
+    );
+    const rows = await rowsOf(bytes);
+    expect(rows.map((row) => row.status)).toEqual(['READY']);
   });
 });
 

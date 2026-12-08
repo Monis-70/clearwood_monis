@@ -271,6 +271,11 @@ const envSchema = z
       .pipe(z.array(z.string())),
     IMAGE_QUALITY: z.coerce.number().int().min(40).max(100).default(82),
     ENABLE_AVIF: z.enum(['true', 'false']).default('false'),
+    /**
+     * A-055: an upload that has shown no progress for this long was stopped (a crash, a restart);
+     * the same bytes uploaded again take its row over. Every live upload step writes far sooner.
+     */
+    MEDIA_UPLOAD_STALE_SECONDS: z.coerce.number().int().min(60).max(3_600).default(300),
     GENERATE_BLURHASH: z.enum(['true', 'false']).default('true'),
     MEDIA_SIGNED_URL_TTL: z.coerce.number().int().min(30).max(86_400).default(900),
     MEDIA_SIGNING_SECRET: z.string().min(8).default('dev_media_signing_secret_change_me'),
