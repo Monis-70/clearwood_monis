@@ -34,7 +34,8 @@ import { auditService } from './audit.service';
  * account. Every password or one-time-code check is claimed here first (`claim`): counted, by one
  * statement, before it is made, and refused with 429 SIGN_IN_COOLDOWN while that client is cooling
  * down. The rules are the repository's and the environment's (LOGIN_*); a success forgets the
- * client (`succeeded`), a new password forgets the account (`clearAccount`).
+ * client (`succeeded`), a new password forgets every client of the account (`forgetAccount`), and a
+ * super admin or the operator clears the account, its many-clients alarm included (`clearAccount`).
  *
  * An identifier no account has is throttled under a digest of it, exactly like a real account, so
  * the cooldown never tells whether an account exists (A-060).
