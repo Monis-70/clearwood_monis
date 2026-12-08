@@ -1263,6 +1263,101 @@ describe('a block edit moves the page and leaves its audit row, in one transacti
   });
 });
 
+/* --------------------- S1 sibling: a page's own writes commit with their audit row too */
+
+describe("a page's create, edit, duplicate and delete commit with their audit row (S1)", () => {
+  interface PageWrite {
+    action: 'CREATE' | 'UPDATE' | 'DELETE';
+    /** Sends the write against a fresh page, with a slug no page holds. */
+    send: (page: AdminPage, slug: string) => Promise<request.Response>;
+    /** The page row the write would leave, read straight from the database. */
+    effect: (page: AdminPage, slug: string) => Promise<unknown>;
+    auditedId: (page: AdminPage, answer: request.Response) => string;
+    meta: (page: AdminPage, slug: string) => Record<string, unknown>;
+  }
+
+  const writes: [string, PageWrite][] = [
+    [
+      'creating a page',
+      {
+        action: 'CREATE',
+        send: (_page, slug) => as.post('/cms/pages', { slug, title: 'Audited create' }),
+        effect: (_page, slug) => prisma.page.findFirst({ where: { slug }, select: { id: true } }),
+        auditedId: (_page, answer) => answer.body.data.id as string,
+        meta: (_page, slug) => ({ slug }),
+      },
+    ],
+    [
+      'editing a page',
+      {
+        action: 'UPDATE',
+        send: (page) =>
+          as.patch(`/cms/pages/${page.id}`, { title: `Edited ${TAG}`, version: page.version }),
+        effect: async (page) =>
+          (await prisma.page.findUniqueOrThrow({ where: { id: page.id } })).title ===
+          `Edited ${TAG}`
+            ? 'edited'
+            : null,
+        auditedId: (page) => page.id,
+        meta: (page) => ({ slug: page.slug }),
+      },
+    ],
+    [
+      'duplicating a page',
+      {
+        action: 'CREATE',
+        send: (page, slug) =>
+          as.post(`/cms/pages/${page.id}/duplicate`, { slug, title: 'Audited copy' }),
+        effect: (_page, slug) => prisma.page.findFirst({ where: { slug }, select: { id: true } }),
+        auditedId: (_page, answer) => answer.body.data.id as string,
+        meta: (page) => ({ duplicatedFrom: page.id }),
+      },
+    ],
+    [
+      'deleting a page',
+      {
+        action: 'DELETE',
+        send: (page) => as.delete(`/cms/pages/${page.id}`),
+        effect: async (page) =>
+          (await prisma.page.findUniqueOrThrow({ where: { id: page.id } })).deletedAt,
+        auditedId: (page) => page.id,
+        meta: (page) => ({ slug: page.slug }),
+      },
+    ],
+  ];
+
+  it.each(writes)(
+    '%s writes nothing when its audit row cannot be written',
+    async (_name, write) => {
+      sequence += 1;
+      const page = expectOk(
+        await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: 'Audit or nothing' }),
+        201,
+      ) as AdminPage;
+      sequence += 1;
+      const slug = `d3-${TAG}-${sequence}`;
+
+      vi.spyOn(auditLogRepository, 'create').mockRejectedValue(new Error('audit table offline'));
+      const refused = await write.send(page, slug);
+      vi.restoreAllMocks();
+
+      expect(refused.status).toBeGreaterThanOrEqual(500);
+      expect(await write.effect(page, slug)).toBeNull();
+
+      // Once the audit table is back, the same write lands with exactly one row naming the page.
+      const answer = await write.send(page, slug);
+      expect(answer.status, JSON.stringify(answer.body).slice(0, 400)).toBeLessThan(300);
+      expect(await write.effect(page, slug)).not.toBeNull();
+      const id = write.auditedId(page, answer);
+      const rows = await prisma.auditLog.findMany({
+        where: { entity: 'Page', entityId: id, action: write.action },
+      });
+      expect(rows).toHaveLength(1);
+      expect(JSON.parse(rows[0]!.meta ?? '{}')).toMatchObject(write.meta(page, slug));
+    },
+  );
+});
+
 /* -------------------------- D3 sibling: a lead form a page offers is the live page's */
 
 describe('an enquiry form offered by a page block is offered by the live page (D3)', () => {

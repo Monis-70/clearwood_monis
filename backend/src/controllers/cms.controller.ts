@@ -226,61 +226,27 @@ export const adminPageController = {
     ok(res, await adminPage(await pageService.get(id)));
   },
 
+  /** S1: each page write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
     const page = await pageService.create(req.body as PageCreateInput, actorOf(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Page',
-      entityId: page.id,
-      severity: 'NOTICE',
-      meta: { slug: page.slug },
-    });
-
     created(res, await adminPage(page));
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
     const page = await pageService.update(id, req.body as PageUpdateInput, actorOf(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Page',
-      entityId: id,
-      severity: 'NOTICE',
-      meta: { slug: page.slug },
-    });
-
     ok(res, await adminPage(page));
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await pageService.remove(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Page',
-      entityId: id,
-      severity: 'WARNING',
-    });
-
+    await pageService.remove(id, actorOf(req));
     noContent(res);
   },
 
   async duplicate(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
     const copy = await pageService.duplicate(id, req.body as PageDuplicateInput, actorOf(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Page',
-      entityId: copy.id,
-      severity: 'NOTICE',
-      meta: { duplicatedFrom: id },
-    });
-
     created(res, await adminPage(copy));
   },
 

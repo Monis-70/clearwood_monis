@@ -22,6 +22,7 @@ import {
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
+import type { AuditEntry } from '../auth/audit.service';
 import { slugRedirectService } from '../catalog-admin/slugRedirect.service';
 import { mediaUsageService } from '../media/media-usage.service';
 
@@ -64,6 +65,11 @@ function writePage<T>(pageId: string, write: (tx: OutboxTx) => Promise<T>): Prom
   });
 }
 
+/** S1: a page write's audit row, in the write's own transaction - no row, no write. */
+async function auditPage(tx: OutboxTx, actor: Actor, entry: AuditEntry): Promise<void> {
+  await auditLogRepository.create(auditRowFor(actor, entry), tx);
+}
+
 /**
  * Pages and blocks: the DRAFT (D3). What customers see is the page's live revision, which only
  * `pagePublicationService` (publish, schedule, unpublish) moves.
@@ -100,6 +106,13 @@ export const pageService = {
         },
         tx,
       );
+      await auditPage(tx, actor, {
+        action: 'CREATE',
+        entity: 'Page',
+        entityId: created.id,
+        severity: 'NOTICE',
+        meta: { slug: created.slug },
+      });
       await announcePage(tx, created.id);
       return created;
     });
@@ -124,6 +137,17 @@ export const pageService = {
         ...data,
         lastEditedById: actor.actorId,
       });
+      await auditPage(tx, actor, {
+        action: 'UPDATE',
+        entity: 'Page',
+        entityId: id,
+        severity: 'NOTICE',
+        meta: {
+          slug: data.slug ?? existing.slug,
+          title: data.title ?? existing.title,
+          fields: Object.keys(data),
+        },
+      });
     });
 
     const page = await this.get(id);
@@ -133,7 +157,7 @@ export const pageService = {
     return page;
   },
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, actor: Actor): Promise<void> {
     const page = await this.get(id);
 
     if (page.isSystem) {
@@ -145,7 +169,16 @@ export const pageService = {
       );
     }
 
-    await writePage(id, (tx) => pageRepository.softDelete(id, tx));
+    await writePage(id, async (tx) => {
+      await pageRepository.softDelete(id, tx);
+      await auditPage(tx, actor, {
+        action: 'DELETE',
+        entity: 'Page',
+        entityId: id,
+        severity: 'WARNING',
+        meta: { slug: page.slug, title: page.title },
+      });
+    });
     await mediaUsageService.detachEntity('CMS_PAGE', id);
     await cmsCacheService.invalidatePages();
   },
@@ -450,6 +483,13 @@ export const pageService = {
           tx,
         );
       }
+      await auditPage(tx, actor, {
+        action: 'CREATE',
+        entity: 'Page',
+        entityId: created.id,
+        severity: 'NOTICE',
+        meta: { slug: created.slug, duplicatedFrom: id },
+      });
       await announcePage(tx, created.id);
       return created;
     });
