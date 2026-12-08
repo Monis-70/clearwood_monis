@@ -241,7 +241,9 @@ export const SIGN_IN_THROTTLES_CLEAR =
   'A-020 (ADM-45): SUPER_ADMIN only (403 FORBIDDEN, `details.required: ["SUPER_ADMIN"]`); ' +
   'CSRF. Every browser or network cooling down on the account may sign in again at once, and ' +
   'its SIGN_IN_MANY_CLIENTS entry leaves the attention queue. Audited (SIGN_IN_THROTTLE_CLEARED, ' +
-  'with the clients). An unknown account: 404.';
+  'with the clients). An unknown account: 404. When no admin can sign in at all, the operator ' +
+  'runs `npm run auth:clear-lock -- --email <address>` (or `--phone`, `--realm customer`) on ' +
+  'the server.';
 
 function path(suffix: string): string {
   return `${ADMIN_PREFIX}${suffix}`;

@@ -1,4 +1,7 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 
 import type { Request } from 'express';
 import request from 'supertest';
@@ -727,4 +730,97 @@ describe("staff see an account's sign-in throttles, and a super admin clears the
     expect(after.body.data.lockedUntil).toBeNull();
     expect((await customerSignIn(email, PASSWORD, from)).status).toBe(200);
   });
+});
+
+/* ------------------------------------------- the operator, when no admin can sign in at all */
+
+describe('the operator clears a cooldown from the server (A-020)', () => {
+  const tsxCli = path.resolve(process.cwd(), '..', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+
+  /** Runs a backend script against this file's database, as `npm run <it>` would. */
+  function runScript(
+    script: string,
+    args: string[],
+  ): Promise<{ code: number | null; out: string; err: string }> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [tsxCli, path.join('scripts', script), ...args], {
+        cwd: process.cwd(),
+        env: { ...process.env, LOG_LEVEL: 'silent' },
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (chunk: Buffer) => (out += chunk.toString()));
+      child.stderr.on('data', (chunk: Buffer) => (err += chunk.toString()));
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, out, err }));
+    });
+  }
+
+  it('clears an admin by email with npm run auth:clear-lock, audited as SYSTEM with the operator', async () => {
+    const { id, email } = await adminAccount();
+    const from = client();
+    await fiveWrong(email, from);
+    cooldownOf(await adminSignIn(email, PASSWORD, from));
+
+    const run = await runScript('clear-sign-in-lock.ts', ['--email', ` ${email.toUpperCase()} `]);
+    expect(run.code, run.err).toBe(0);
+    expect(run.out).toContain(`${email}: cleared 1 sign-in cooldown`);
+
+    expect((await adminSignIn(email, PASSWORD, from)).status).toBe(200);
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { action: 'SIGN_IN_THROTTLE_CLEARED', entityId: id },
+    });
+    expect(audit).toMatchObject({ actorType: 'SYSTEM', entity: 'AdminUser', realm: 'ADMIN' });
+    expect(JSON.parse(audit.meta!)).toMatchObject({
+      cleared: 1,
+      clients: [from],
+      operator: os.userInfo().username,
+      via: 'npm run auth:clear-lock',
+    });
+  }, 120_000);
+
+  it('clears a customer by phone, and changes nothing for an account that does not exist', async () => {
+    const { phone } = await customerAccount();
+    const from = client();
+    for (let attempt = 1; attempt <= env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+      expect((await customerSignIn(phone, WRONG, from)).status).toBe(401);
+    }
+    cooldownOf(await customerSignIn(phone, PASSWORD, from));
+
+    const cleared = await runScript('clear-sign-in-lock.ts', ['--phone', phone]);
+    expect(cleared.code, cleared.err).toBe(0);
+    expect((await customerSignIn(phone, PASSWORD, from)).status).toBe(200);
+
+    const nobody = `nobody.${randomUUID().slice(0, 8)}@example.com`;
+    const missing = await runScript('clear-sign-in-lock.ts', [
+      '--email',
+      nobody,
+      '--realm',
+      'customer',
+    ]);
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain(`no customer account for ${nobody}`);
+
+    const wrongRealm = await runScript('clear-sign-in-lock.ts', [
+      '--phone',
+      phone,
+      '--realm',
+      'admin',
+    ]);
+    expect(wrongRealm.code).toBe(2);
+    expect(wrongRealm.err).toContain('admins sign in by email');
+  }, 120_000);
+
+  it('lifts the cooldowns when npm run admin:reset-password resets an admin', async () => {
+    const { email } = await adminAccount();
+    const from = client();
+    await fiveWrong(email, from);
+    cooldownOf(await adminSignIn(email, PASSWORD, from));
+
+    const reset = await runScript('reset-admin-password.ts', ['--email', email]);
+    expect(reset.code, reset.err).toBe(0);
+
+    const signedIn = await adminSignIn(email, env.ADMIN_SEED_PASSWORD, from);
+    expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(200);
+  }, 120_000);
 });

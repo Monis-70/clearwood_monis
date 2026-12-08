@@ -11,6 +11,8 @@ import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { clip } from '../../db/columnSizes';
 import { canonicalIdentifier, clientKey } from '../../middleware/rateLimitKeys';
+import { adminUserRepository } from '../../repositories/adminUser.repository';
+import { customerRepository } from '../../repositories/customer.repository';
 import type { PageResult } from '../../repositories/helpers';
 import {
   alarmRealm,
@@ -152,6 +154,26 @@ async function soundIfManyClients(req: Request, attempt: SignInAttempt): Promise
   });
 }
 
+/** Clears the account (its alarm too), and says which clients were cooling or counting. */
+async function clearWithClients(
+  realm: AuthRealm,
+  accountId: string,
+): Promise<{ cleared: number; clients: { clients: string[]; moreClients: number } }> {
+  const listed = await signInThrottleRepository.listForAccount(realm, accountId, {
+    page: 1,
+    limit: 100,
+    order: 'desc',
+  });
+  const cleared = await signInThrottleRepository.clearAccount(realm, accountId);
+  return {
+    cleared,
+    clients: {
+      clients: listed.items.map((row) => row.clientLabel),
+      moreClients: Math.max(0, listed.total - listed.items.length),
+    },
+  };
+}
+
 function alarmReason(name: string, clients: number): string {
   return (
     `Failed sign-ins to ${name} came from ${clients} different browsers or networks within ` +
@@ -261,23 +283,49 @@ export const signInThrottleService = {
    * its many-clients alarm - and the audit trail says who, and which clients.
    */
   async clearByStaff(req: Request, realm: AuthRealm, accountId: string): Promise<number> {
-    const clients = await signInThrottleRepository.listForAccount(realm, accountId, {
-      page: 1,
-      limit: 100,
-      order: 'desc',
-    });
-    const cleared = await signInThrottleRepository.clearAccount(realm, accountId);
+    const { cleared, clients } = await clearWithClients(realm, accountId);
     void auditService.recordFromRequest(req, {
       action: 'SIGN_IN_THROTTLE_CLEARED',
       entity: ENTITY[realm],
       entityId: accountId,
-      meta: {
-        cleared,
-        clients: clients.items.map((row) => row.clientLabel),
-        moreClients: Math.max(0, clients.total - clients.items.length),
-      },
+      meta: { cleared, ...clients },
     });
     return cleared;
+  },
+
+  /**
+   * `npm run auth:clear-lock` (D5): when no admin can sign in to clear it, the operator clears an
+   * account found by its email (either realm) or phone (a customer). Audited: actor SYSTEM, the
+   * operator's OS user in the meta. Null when no such account exists.
+   */
+  async clearForOperator(input: {
+    realm: AuthRealm;
+    email?: string;
+    phone?: string;
+    operator: string;
+  }): Promise<{ accountId: string; cleared: number } | null> {
+    const account =
+      input.realm === 'ADMIN'
+        ? input.email
+          ? await adminUserRepository.findByEmail(input.email)
+          : null
+        : input.email
+          ? await customerRepository.findByEmail(input.email)
+          : input.phone
+            ? await customerRepository.findByPhone(input.phone)
+            : null;
+    if (!account) return null;
+
+    const { cleared, clients } = await clearWithClients(input.realm, account.id);
+    await auditService.record({
+      action: 'SIGN_IN_THROTTLE_CLEARED',
+      entity: ENTITY[input.realm],
+      entityId: account.id,
+      actorType: 'SYSTEM',
+      realm: input.realm,
+      meta: { cleared, ...clients, operator: input.operator, via: 'npm run auth:clear-lock' },
+    });
+    return { accountId: account.id, cleared };
   },
 
   /** ADM-45: the account's sign-in throttles, one per browser or network (R5). */

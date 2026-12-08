@@ -11,6 +11,7 @@
 import { env } from '../src/config/env';
 import { disconnectPrisma, prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { signInThrottleService } from '../src/modules/auth/signInThrottle.service';
 
 function targetEmail(): string {
   const flag = process.argv.indexOf('--email');
@@ -55,6 +56,8 @@ async function main(): Promise<void> {
       data: { revokedAt: new Date(), revokedReason: 'ADMIN_PASSWORD_RESET_SCRIPT' },
     }),
   ]);
+  // A-020: a new password lifts every sign-in cooldown on the account, as every reset does.
+  await signInThrottleService.forgetAccount('ADMIN', account.id);
 
   console.log(
     `[admin] ${email} reset to ADMIN_SEED_PASSWORD — must change it at the next sign-in; every session was revoked`,
