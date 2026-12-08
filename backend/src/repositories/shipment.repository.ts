@@ -20,8 +20,8 @@ export type ShipmentWithDetail = Prisma.ShipmentGetPayload<{ include: typeof wit
 const SHIPMENT_SORTABLE = ['createdAt', 'shippedAt', 'deliveredAt', 'shipmentNumber'] as const;
 
 export const shipmentRepository = {
-  findById(id: string): Promise<ShipmentWithDetail | null> {
-    return prisma.shipment.findUnique({ where: { id }, include: withDetail });
+  findById(id: string, tx: Prisma.TransactionClient = prisma): Promise<ShipmentWithDetail | null> {
+    return tx.shipment.findUnique({ where: { id }, include: withDetail });
   },
 
   findByNumber(shipmentNumber: string): Promise<ShipmentWithDetail | null> {
@@ -319,6 +319,23 @@ export const ndrRepository = {
 
   update(id: string, data: Prisma.NdrRecordUpdateInput, tx: Prisma.TransactionClient = prisma) {
     return tx.ndrRecord.update({ where: { id }, data });
+  },
+
+  /**
+   * A-088 - records a decision on a delivery problem still waiting on one: a compare-and-set on
+   * its status (open, decided, or sent back) in the caller's transaction. Null when it was settled
+   * meanwhile (its parcel delivered, back with us, cancelled or lost): nothing was written.
+   */
+  async decideIn(
+    tx: Prisma.TransactionClient,
+    id: string,
+    data: Prisma.NdrRecordUpdateManyMutationInput,
+  ) {
+    const { count } = await tx.ndrRecord.updateMany({
+      where: { id, status: { in: ['OPEN', 'ACTION_REQUESTED', 'RTO'] } },
+      data,
+    });
+    return count === 1 ? tx.ndrRecord.findUniqueOrThrow({ where: { id } }) : null;
   },
 
   openFor(shipmentId: string, tx: Prisma.TransactionClient = prisma) {

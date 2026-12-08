@@ -406,7 +406,11 @@ registry.registerPath({
     'be UNDELIVERED, otherwise 422 NDR_NOT_ACTIONABLE with details { ndrId, shipmentNumber, ' +
     'shipmentStatus } and nothing is recorded or asked of the courier (A-088). An NDR is settled ' +
     'with its parcel: RESOLVED once the parcel is DELIVERED, CLOSED once it is back with us, ' +
-    'cancelled or lost; acting on a settled one is 409 NDR_ALREADY_RESOLVED.',
+    'cancelled or lost; acting on a settled one is 409 NDR_ALREADY_RESOLVED. The decision is ' +
+    'written under the order lock, by compare-and-set on the NDR, with the RETURN parcel moved to ' +
+    'RTO_INITIATED in the same transaction: a parcel that moved meanwhile answers 422 ' +
+    'NDR_NOT_ACTIONABLE and keeps its settled NDR. The courier is asked only after the decision ' +
+    'is written.',
   security: [{ adminBearer: [] }],
   request: {
     params: idParamSchema,

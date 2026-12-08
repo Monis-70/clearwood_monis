@@ -1,11 +1,12 @@
 import type { NdrActionInput, NdrListQuery } from '@shared/schemas/fulfilment';
 
 import { logger } from '../../config/logger';
+import { runInTransaction } from '../../events/outbox';
 import { ndrRepository, shipmentRepository } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
 
 import { providerGateway } from './providerGateway.service';
-import { trackingService } from './tracking.service';
+import { shipmentService } from './shipment.service';
 
 /**
  * NDR — a delivery that failed and now needs a decision.
@@ -21,6 +22,23 @@ interface Actor {
   actorType: 'ADMIN' | 'SYSTEM';
   actorId: string | null;
   actorName?: string | null;
+}
+
+/** A-088 - the refusal of a decision for a parcel no longer waiting on one. */
+function notActionable(
+  record: { id: string },
+  shipment: { shipmentNumber: string; status: string },
+): AppError {
+  return new AppError(
+    422,
+    'NDR_NOT_ACTIONABLE',
+    `Shipment ${shipment.shipmentNumber} is ${shipment.status}: its failed delivery is no longer waiting on a decision`,
+    {
+      ndrId: record.id,
+      shipmentNumber: shipment.shipmentNumber,
+      shipmentStatus: shipment.status,
+    },
+  );
 }
 
 export const ndrService = {
@@ -39,7 +57,12 @@ export const ndrService = {
    *
    * The local record is written even when the provider cannot act, because the decision itself is
    * the thing that must not be lost — a reattempt nobody booked is recoverable, a reattempt nobody
-   * remembers deciding is not.
+   * remembers deciding is not. A-088 - it is decided and written in one transaction that takes the
+   * order's lock first, like every move of its parcels: the parcel read again, still UNDELIVERED,
+   * the NDR written by compare-and-set on a status still waiting on an outcome, and for RETURN the
+   * parcel sent back with it. A parcel that moved meanwhile (delivered, lost, out again) is 422
+   * NDR_NOT_ACTIONABLE and nothing is written. The courier is asked only once the decision is
+   * written, outside the transaction, so a decision that lost its race asks the courier nothing.
    */
   async act(id: string, input: NdrActionInput, actor: Actor) {
     const record = await this.get(id);
@@ -54,18 +77,40 @@ export const ndrService = {
     // A-088 - a decision is for a parcel that failed delivery and still waits on one. Acted on
     // after the parcel moved on, RETURN would ask the courier to bring back a parcel it is
     // delivering or has delivered.
-    if (shipment.status !== 'UNDELIVERED') {
-      throw new AppError(
-        422,
-        'NDR_NOT_ACTIONABLE',
-        `Shipment ${shipment.shipmentNumber} is ${shipment.status}: its failed delivery is no longer waiting on a decision`,
-        {
-          ndrId: record.id,
-          shipmentNumber: shipment.shipmentNumber,
-          shipmentStatus: shipment.status,
-        },
-      );
-    }
+    if (shipment.status !== 'UNDELIVERED') throw notActionable(record, shipment);
+
+    const updated = await runInTransaction(async (tx) => {
+      await shipmentRepository.lockOrder(shipment.orderId, tx);
+      const parcel = await shipmentRepository.findById(shipment.id, tx);
+      if (!parcel || parcel.status !== 'UNDELIVERED')
+        throw notActionable(record, parcel ?? shipment);
+
+      const decided = await ndrRepository.decideIn(tx, record.id, {
+        // RETURN is the decision to send it back; everything else keeps the NDR open for an outcome.
+        status: input.action === 'RETURN' ? 'RTO' : 'ACTION_REQUESTED',
+        actionTaken: input.action,
+        actionNote: input.note ?? null,
+        actedById: actor.actorId,
+        actedAt: new Date(),
+      });
+      if (!decided) throw notActionable(record, parcel);
+
+      // RTO is a real movement of goods, so the parcel follows the decision, with it.
+      if (input.action === 'RETURN') {
+        const moved = await shipmentService.moveIn(tx, parcel, 'RTO_INITIATED', {
+          actor,
+          event: {
+            description: input.note ?? 'Return to origin requested',
+            isCustomerVisible: true,
+          },
+        });
+        if (!moved) throw notActionable(record, parcel);
+        await shipmentService.allocateCod(parcel.orderId, tx);
+        await shipmentService.followParcelsIn(tx, parcel.orderId, actor, parcel.id);
+      }
+
+      return decided;
+    });
 
     let providerAccepted = false;
 
@@ -103,33 +148,6 @@ export const ndrService = {
           );
         }
       }
-    }
-
-    const updated = await ndrRepository.update(record.id, {
-      // RETURN is the decision to send it back; everything else keeps the NDR open for an outcome.
-      status: input.action === 'RETURN' ? 'RTO' : 'ACTION_REQUESTED',
-      actionTaken: input.action,
-      actionNote: input.note ?? null,
-      actedById: actor.actorId,
-      actedAt: new Date(),
-    });
-
-    // RTO is a real movement of goods, so the shipment (UNDELIVERED, checked above) follows the
-    // decision.
-    if (input.action === 'RETURN') {
-      await trackingService
-        .setStatus(
-          shipment.shipmentNumber,
-          {
-            status: 'RTO_INITIATED',
-            description: input.note ?? 'Return to origin requested',
-            isCustomerVisible: true,
-          },
-          actor,
-        )
-        .catch((error: unknown) => {
-          logger.warn({ ndrId: record.id, err: error }, 'could not move the shipment to RTO');
-        });
     }
 
     logger.info(

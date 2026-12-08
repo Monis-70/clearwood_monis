@@ -248,7 +248,9 @@ Content-Type: application/json
 ### 21. Decide a failed delivery: only while its parcel is UNDELIVERED. Once the parcel moved on
 ### (out for delivery again, delivered, back with us) this is 422 NDR_NOT_ACTIONABLE and nothing is
 ### recorded or asked of the courier. An NDR settles with its parcel: RESOLVED when it is
-### delivered, CLOSED when it comes back, is cancelled or is lost.
+### delivered, CLOSED when it comes back, is cancelled or is lost. The decision is written under the
+### order's lock (RETURN moves the parcel to RTO_INITIATED with it), and only then is the courier
+### asked: a delivery that lands while it is being decided keeps the NDR RESOLVED and answers 422.
 POST {{api}}/admin/ndr/{{ndrId}}/action
 Content-Type: application/json
 

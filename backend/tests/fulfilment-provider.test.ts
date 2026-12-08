@@ -26,6 +26,7 @@ import {
   ndrRepository,
   pickupLocationRepository,
   providerOperationRepository,
+  shipmentRepository,
   shippingProviderRepository,
 } from '../src/repositories/shipment.repository';
 
@@ -1168,6 +1169,39 @@ describe('failed deliveries with the courier', () => {
     const records = await prisma.ndrRecord.findMany({ where: { shipmentId: parcel.id } });
     expect(records).toHaveLength(1);
     expect(records[0]!.attemptCount).toBe(2);
+  });
+
+  it('asks the courier nothing when the parcel was delivered while the decision was being made (A-088)', async () => {
+    const order = await paidOrder(1);
+    const parcel = await booked(order.orderNumber);
+    courier.advance(parcel.providerShipmentId, 'PICKED_UP');
+    courier.advance(parcel.providerShipmentId, 'UNDELIVERED');
+    await moveTo(parcel.shipmentNumber, 'PICKED_UP');
+    await moveTo(parcel.shipmentNumber, 'UNDELIVERED', 'Customer unavailable');
+    const ndr = await prisma.ndrRecord.findFirstOrThrow({ where: { shipmentId: parcel.id } });
+
+    const read = shipmentRepository.findById.bind(shipmentRepository);
+    vi.spyOn(shipmentRepository, 'findById').mockImplementationOnce(async (id: string) => {
+      const row = await read(id);
+      await moveTo(parcel.shipmentNumber, 'DELIVERED');
+      return row;
+    });
+
+    const acted = await post(`/ndr/${ndr.id}/action`, { action: 'RETURN' });
+    vi.restoreAllMocks();
+
+    expect(acted.status, JSON.stringify(acted.body)).toBe(422);
+    expect(acted.body.error.code).toBe('NDR_NOT_ACTIONABLE');
+    expect(
+      (await providerOperationRepository.listFor('NdrRecord', ndr.id)).map(
+        (entry) => entry.operation,
+      ),
+      'nothing was asked of the courier',
+    ).toEqual([]);
+    expect(await prisma.ndrRecord.findUniqueOrThrow({ where: { id: ndr.id } })).toMatchObject({
+      status: 'RESOLVED',
+      actionTaken: null,
+    });
   });
 
   it('records a courier-reported NDR once, however often it is polled', async () => {

@@ -1122,6 +1122,49 @@ describe('a delivery problem ends with its parcel, and is decided only while it 
       'the parcel is not sent back',
     ).toBe('OUT_FOR_DELIVERY');
   });
+
+  const LANDED_MEANWHILE = [
+    ['REATTEMPT', 'DELIVERED', 'RESOLVED'],
+    ['RETURN', 'LOST', 'CLOSED'],
+  ] as const;
+
+  for (const [action, end, settled] of LANDED_MEANWHILE) {
+    it(`keeps an NDR ${settled} when its parcel is ${end} while ${action} is being decided, and answers 422`, async () => {
+      const parcel = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY', 'UNDELIVERED']);
+      const ndr = await ndrOf(parcel.shipmentNumber);
+      const read = shipmentRepository.findById.bind(shipmentRepository);
+      // The decision reads the parcel UNDELIVERED; the courier's word lands before it is written.
+      vi.spyOn(shipmentRepository, 'findById').mockImplementationOnce(async (id: string) => {
+        const row = await read(id);
+        await trackingService.setStatus(
+          parcel.shipmentNumber,
+          { status: end, isCustomerVisible: true },
+          STAFF,
+        );
+        return row;
+      });
+
+      const decided = await post(`/ndr/${ndr.id}/action`, { action });
+      vi.restoreAllMocks();
+
+      expect(decided.status, JSON.stringify(decided.body)).toBe(422);
+      expect(decided.body.error).toMatchObject({
+        code: 'NDR_NOT_ACTIONABLE',
+        details: { shipmentNumber: parcel.shipmentNumber, shipmentStatus: end },
+      });
+      expect(await ndrOf(parcel.shipmentNumber)).toMatchObject({
+        status: settled,
+        actionTaken: null,
+      });
+      expect(
+        (
+          await prisma.shipment.findUniqueOrThrow({
+            where: { shipmentNumber: parcel.shipmentNumber },
+          })
+        ).status,
+      ).toBe(end);
+    });
+  }
 });
 
 /* -------------------------- A-090: a step is dated when it happened, read as IST */
