@@ -1,12 +1,24 @@
+import type * as cryptoModule from 'node:crypto';
+import { randomInt } from 'node:crypto';
+
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { passwordService } from '../src/modules/auth/password.service';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
+
+/**
+ * A-182: `randomInt` is node:crypto's own until a test makes it spell the codes it must draw.
+ */
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof cryptoModule>();
+  return { ...actual, randomInt: vi.fn(actual.randomInt) };
+});
 
 /**
  * Prompt 6 — the pricing API, coupon lifecycle, GST, shipping, RBAC and cache invalidation.
@@ -963,6 +975,106 @@ describe('admin pricing CRUD and RBAC', () => {
     expect(updated.body.data.minOrderValuePaise).toBe(100_000);
 
     await as(superAdmin).put('/api/v1/admin/pricing/settings').send({ minOrderValuePaise: 0 });
+  });
+});
+
+describe('generated coupon codes (A-182)', () => {
+  const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let realRandomInt: typeof randomInt;
+
+  beforeAll(async () => {
+    ({ randomInt: realRandomInt } = await vi.importActual<typeof cryptoModule>('node:crypto'));
+  });
+
+  afterEach(() => {
+    vi.mocked(randomInt).mockImplementation(realRandomInt);
+  });
+
+  /** A code suffix of the configured length, from the generator's alphabet. */
+  const spell = (head: string): string => head.padEnd(env.COUPON_CODE_LENGTH, '7');
+
+  /**
+   * `randomInt(ALPHABET.length)` answers these suffixes a character at a time, then node:crypto's
+   * own again: a batch's codes can only be these if every character came from node:crypto.
+   */
+  function drawSpelling(...suffixes: string[]): void {
+    const positions = suffixes.flatMap((suffix) => [...suffix].map((c) => ALPHABET.indexOf(c)));
+    // G1: a character outside the alphabet would spell nothing the generator can draw.
+    expect(positions).not.toContain(-1);
+    vi.mocked(randomInt).mockImplementation(((...args: unknown[]) => {
+      if (args.length === 1 && args[0] === ALPHABET.length && positions.length > 0) {
+        return positions.shift();
+      }
+      return (realRandomInt as (...rest: unknown[]) => unknown)(...args);
+    }) as typeof randomInt);
+  }
+
+  const bulk = (count: number) =>
+    as(superAdmin)
+      .post('/api/v1/admin/pricing/coupons/bulk-generate')
+      .send({ prefix: 'RNG', count, template: { name: 'Drawn', type: 'PERCENT', valueBp: 500 } });
+
+  const stored = (codes: string[]) => prisma.coupon.count({ where: { code: { in: codes } } });
+
+  it('spells every code of a batch with crypto.randomInt', async () => {
+    const codes = ['AB', 'CD', 'EF'].map((head) => `RNG${spell(head)}`);
+    drawSpelling(...codes.map((code) => code.slice(3)));
+
+    const response = await bulk(3);
+
+    expect(response.status).toBe(201);
+    expect(response.body.data.codes).toEqual(codes);
+    expect(await stored(codes)).toBe(3);
+  });
+
+  it('draws a code another coupon holds again, and answers the whole batch', async () => {
+    const [taken, fresh] = ['TK', 'FR'].map(spell);
+    const holder = await as(superAdmin)
+      .post('/api/v1/admin/pricing/coupons')
+      .send({ code: `RNG${taken}`, name: 'Held first', type: 'FIXED', valuePaise: 10_000 });
+    expect(holder.status).toBe(201);
+
+    drawSpelling(taken!, fresh!);
+    const response = await bulk(1);
+
+    expect(response.status).toBe(201);
+    expect(response.body.data.codes).toEqual([`RNG${fresh}`]);
+    const first = await prisma.coupon.findUniqueOrThrow({ where: { code: `RNG${taken}` } });
+    expect(first.name).toBe('Held first');
+  });
+
+  it('completes two batches that draw the same code at once (S3)', async () => {
+    const [shared, one, two, redrawn] = ['SH', 'NE', 'TW', 'RD'].map(spell);
+    // Each batch draws its codes as it starts: one gets [shared, one], the other [shared, two].
+    drawSpelling(shared!, one!, shared!, two!, redrawn!);
+
+    const [first, second] = await Promise.all([bulk(2), bulk(2)]);
+
+    expect([first.status, second.status]).toEqual([201, 201]);
+    const codes = [...first.body.data.codes, ...second.body.data.codes] as string[];
+    const expected = [shared, one, two, redrawn].map((suffix) => `RNG${suffix}`);
+    expect([...codes].sort()).toEqual([...expected].sort());
+    expect(await stored(codes)).toBe(4);
+  });
+
+  it('stores none of a batch whose code space is used up: 409 COUPON_CODES_EXHAUSTED', async () => {
+    const [kept, taken] = ['KP', 'TX'].map(spell);
+    const holder = await as(superAdmin)
+      .post('/api/v1/admin/pricing/coupons')
+      .send({ code: `RNG${taken}`, name: 'Held first', type: 'FIXED', valuePaise: 10_000 });
+    expect(holder.status).toBe(201);
+
+    // Every redraw of the second code lands on the held one again.
+    drawSpelling(kept!, ...Array<string>(10).fill(taken!));
+    const response = await bulk(2);
+
+    expect(response.status).toBe(409);
+    expect(response.body.error).toMatchObject({
+      code: 'COUPON_CODES_EXHAUSTED',
+      details: { field: 'prefix', prefix: 'RNG' },
+    });
+    // One transaction: the code it had already written is gone with the rest.
+    expect(await stored([`RNG${kept}`])).toBe(0);
   });
 });
 

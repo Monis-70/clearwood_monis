@@ -1,3 +1,5 @@
+import { randomInt } from 'node:crypto';
+
 import type {
   Coupon,
   CustomerGroup,
@@ -49,6 +51,7 @@ import {
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
+import { isUniqueViolation } from '../../utils/prismaErrors';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 
 import { pricingContextLoader } from './pricingContext.loader';
@@ -394,6 +397,34 @@ export const tierPriceService = {
 
 /* ---------------------------------------------------------------- coupons */
 
+/** A-182: what generated codes are written in - no 0/O or 1/I to misread off a voucher. */
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+/**
+ * A-182: draws one code of a batch may take before the batch gives up. With the default length a
+ * second clash is about one in 10^15; only a short COUPON_CODE_LENGTH whose space is nearly full
+ * of one prefix's codes ever reaches the limit.
+ */
+const CODE_ATTEMPTS = 5;
+/** Bounds the batch's one transaction (500 codes at most), below the request deadline. */
+const BATCH_TRANSACTION_MS = 20_000;
+
+/** Every character from the CSPRNG: holding one code of a batch tells nothing about the others. */
+function drawCouponCode(prefix: string): string {
+  let suffix = '';
+  for (let i = 0; i < env.COUPON_CODE_LENGTH; i += 1) {
+    suffix += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  }
+  return `${prefix}${suffix}`.toUpperCase();
+}
+
+/** A code for `slot` that no other slot of the batch holds. */
+function drawFor(codes: string[], slot: number, prefix: string): string {
+  for (;;) {
+    const code = drawCouponCode(prefix);
+    if (!codes.some((other, index) => index !== slot && other === code)) return code;
+  }
+}
+
 export const couponAdminService = {
   async list(query: CouponListQuery): Promise<PageResult<Coupon>> {
     const now = new Date();
@@ -484,41 +515,63 @@ export const couponAdminService = {
     await touchedCheckout();
   },
 
-  /** Generates unique single-use style codes from a template, e.g. DIWALI-7F3K9QX2. */
+  /**
+   * Generates unique single-use style codes from a template, e.g. DIWALI-7F3K9QX2.
+   *
+   * A-182: every character comes from `crypto.randomInt`, and the batch is ONE transaction - all
+   * its codes or none, so it never stops half-way. The unique index decides a clash, not a read
+   * before the insert: a code that is taken (by an older coupon, or by a batch committing beside
+   * this one) is drawn again, up to CODE_ATTEMPTS times; past that the batch answers 409
+   * `COUPON_CODES_EXHAUSTED` and stores nothing. The codes are drawn as the call starts and written
+   * in index order: a batch waiting on another's uncommitted code holds a gap lock below it, and
+   * the other's later codes all sort above it, so two batches queue instead of deadlocking.
+   */
   async bulkGenerate(input: CouponBulkGenerateInput): Promise<string[]> {
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     const codes: string[] = [];
+    while (codes.length < input.count) codes.push(drawFor(codes, codes.length, input.prefix));
+    codes.sort();
 
-    while (codes.length < input.count) {
-      let suffix = '';
-      for (let i = 0; i < env.COUPON_CODE_LENGTH; i += 1) {
-        suffix += alphabet[Math.floor(Math.random() * alphabet.length)];
-      }
-      const code = `${input.prefix}${suffix}`.toUpperCase();
+    const { appliesTo, ...template } = input.template;
+    const row = {
+      ...template,
+      valueBp: input.template.valueBp ?? null,
+      valuePaise: input.template.valuePaise ?? null,
+      minSubtotalPaise: input.template.minSubtotalPaise ?? null,
+      maxDiscountPaise: input.template.maxDiscountPaise ?? null,
+      usageLimit: input.template.usageLimit ?? null,
+      perCustomerLimit: input.template.perCustomerLimit ?? null,
+      startsAt: input.template.startsAt ?? null,
+      endsAt: input.template.endsAt ?? null,
+      appliesToJson: appliesToColumn.serialize(appliesTo ?? null),
+      description: input.template.description ?? null,
+      termsText: input.template.termsText ?? null,
+    };
 
-      if (codes.includes(code)) continue;
-      if ((await prisma.coupon.count({ where: { code } })) > 0) continue;
-
-      const { appliesTo, ...template } = input.template;
-      await prisma.coupon.create({
-        data: {
-          ...template,
-          code,
-          valueBp: input.template.valueBp ?? null,
-          valuePaise: input.template.valuePaise ?? null,
-          minSubtotalPaise: input.template.minSubtotalPaise ?? null,
-          maxDiscountPaise: input.template.maxDiscountPaise ?? null,
-          usageLimit: input.template.usageLimit ?? null,
-          perCustomerLimit: input.template.perCustomerLimit ?? null,
-          startsAt: input.template.startsAt ?? null,
-          endsAt: input.template.endsAt ?? null,
-          appliesToJson: appliesToColumn.serialize(appliesTo ?? null),
-          description: input.template.description ?? null,
-          termsText: input.template.termsText ?? null,
-        },
-      });
-      codes.push(code);
-    }
+    await prisma.$transaction(
+      async (tx) => {
+        for (let slot = 0; slot < codes.length; slot += 1) {
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              // One INSERT, no read-back; a clash fails this statement only, never the batch.
+              await tx.coupon.createMany({ data: [{ ...row, code: codes[slot]! }] });
+              break;
+            } catch (error) {
+              if (!isUniqueViolation(error, 'code')) throw error;
+              if (attempt === CODE_ATTEMPTS) {
+                throw new AppError(
+                  409,
+                  'COUPON_CODES_EXHAUSTED',
+                  'Too many codes like these are taken already - choose another prefix',
+                  { field: 'prefix', prefix: input.prefix },
+                );
+              }
+              codes[slot] = drawFor(codes, slot, input.prefix);
+            }
+          }
+        }
+      },
+      { timeout: BATCH_TRANSACTION_MS },
+    );
 
     await touchedCheckout();
     return codes;

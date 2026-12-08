@@ -195,3 +195,18 @@ X-CSRF-Token: {{csrf}}
 
 ### 24. Serviceability after the delete (matchedBy DEFAULT, unless another range holds it).
 GET {{api}}/shipping/serviceability/682030
+
+### ------------------------------------------------- coupon batches (A-182)
+### 25. Generate a batch of single-use codes (A-182) -> 201 { codes: ["DIWALI...", ...] }
+###     Every character comes from crypto.randomInt; the batch is one transaction, all or nothing.
+###     A code already taken is drawn again; if a code cannot be found after 5 draws the batch
+###     stores nothing and answers 409 COUPON_CODES_EXHAUSTED with details { field: "prefix" }.
+POST {{api}}/admin/pricing/coupons/bulk-generate
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{
+  "prefix": "DIWALI",
+  "count": 5,
+  "template": { "name": "Diwali single-use", "type": "PERCENT", "valueBp": 1000, "usageLimit": 1 }
+}
