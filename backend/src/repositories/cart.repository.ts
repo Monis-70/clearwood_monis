@@ -15,6 +15,20 @@ const withItems = {
 
 export type CartWithItems = Prisma.CartGetPayload<{ include: typeof withItems }>;
 
+/** A-095 - a line's snapshot: the price its next price change is measured from. */
+export interface SeenLine {
+  id: string;
+  lastUnitPricePaise: number;
+  lastTotalPaise: number;
+}
+
+/** A-095 - the cart's last quote, as the shopper was shown it after a write of theirs. */
+export interface QuoteSeen {
+  lastQuotedTotalPaise: number;
+  lastQuoteContextHash: string;
+  lastQuotedAt: Date;
+}
+
 const ADMIN_SORTABLE = [
   'lastActivityAt',
   'createdAt',
@@ -49,17 +63,41 @@ export const cartRepository = {
     });
   },
 
-  /** Compare-and-set on `version`; zero rows means somebody else moved first. */
-  async updateVersioned(
+  /**
+   * A-092 - the cart's one writer. In the caller's transaction it moves the version (and the
+   * activity clock) of an ACTIVE cart, at `expectedVersion` when the shopper named one (`If-Match`),
+   * and holds the row to the commit: every write to a cart's lines and fields queues here, so two
+   * never interleave (A-096) and a write from a stale version lands nowhere. False: another write
+   * moved the version first, or the cart was merged, converted or retired meanwhile.
+   */
+  async claim(
     id: string,
-    expectedVersion: number,
-    data: Prisma.CartUpdateInput,
+    expectedVersion: number | null,
+    tx: Prisma.TransactionClient,
   ): Promise<boolean> {
-    const { count } = await prisma.cart.updateMany({
-      where: { id, version: expectedVersion },
-      data: { ...data, version: { increment: 1 }, lastActivityAt: new Date() },
+    const { count } = await tx.cart.updateMany({
+      where: {
+        id,
+        status: 'ACTIVE',
+        ...(expectedVersion === null ? {} : { version: expectedVersion }),
+      },
+      data: { version: { increment: 1 }, lastActivityAt: new Date() },
     });
     return count > 0;
+  },
+
+  async currentVersion(id: string, client: Prisma.TransactionClient = prisma): Promise<number> {
+    const row = await client.cart.findUnique({ where: { id }, select: { version: true } });
+    return row?.version ?? 0;
+  },
+
+  /** A field of a cart the caller claimed (`claim`); the claim moved the version. */
+  async updateCart(
+    id: string,
+    data: Prisma.CartUpdateInput,
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    await tx.cart.update({ where: { id }, data });
   },
 
   async touch(id: string, data: Prisma.CartUpdateInput = {}): Promise<void> {
@@ -80,25 +118,25 @@ export const cartRepository = {
 
   /**
    * A-095 - the prices the shopper was shown after a write of theirs: the cart's last quote and the
-   * snapshot each line's next price change is measured from, together. `moveVersion` when the
-   * write was the acknowledgement itself (a change the shopper made, BC-24). The cart row first,
-   * then its lines: the order every cart write takes its locks in, so two never deadlock.
+   * snapshot each line's next price change is measured from, together. The cart row first, then
+   * its lines: the order every cart write takes its locks in, so two never deadlock.
    */
   async rememberQuote(
     cartId: string,
-    lines: { id: string; lastUnitPricePaise: number; lastTotalPaise: number }[],
-    quote: { lastQuotedTotalPaise: number; lastQuoteContextHash: string; lastQuotedAt: Date },
-    options: { moveVersion?: boolean } = {},
+    lines: SeenLine[],
+    quote: QuoteSeen,
+    client?: Prisma.TransactionClient,
   ): Promise<void> {
+    if (client) {
+      await client.cart.update({ where: { id: cartId }, data: quote });
+      for (const { id, ...data } of lines) {
+        await client.cartItem.updateMany({ where: { id, cartId }, data });
+      }
+      return;
+    }
+
     await prisma.$transaction([
-      prisma.cart.update({
-        where: { id: cartId },
-        data: {
-          ...quote,
-          lastActivityAt: new Date(),
-          ...(options.moveVersion ? { version: { increment: 1 } } : {}),
-        },
-      }),
+      prisma.cart.update({ where: { id: cartId }, data: { ...quote, lastActivityAt: new Date() } }),
       ...lines.map(({ id, ...data }) =>
         prisma.cartItem.updateMany({ where: { id, cartId }, data }),
       ),
@@ -117,6 +155,7 @@ export const cartRepository = {
     });
   },
 
+  /** The cart's counts, in the transaction of the write that changed its lines (after `claim`). */
   async recount(
     id: string,
     client: Prisma.TransactionClient = prisma,
@@ -131,22 +170,16 @@ export const cartRepository = {
       quantityTotal: items.reduce((total, item) => total + item.qty, 0),
     };
 
-    // Every item change ends here, so this is where the cart's version moves (BC-24).
-    await client.cart.update({ where: { id }, data: { ...counts, version: { increment: 1 } } });
+    await client.cart.update({ where: { id }, data: counts });
     return counts;
   },
 
-  findItem(cartId: string, lineId: string): Promise<CartItem | null> {
-    return prisma.cartItem.findFirst({ where: { id: lineId, cartId } });
-  },
-
-  /**
-   * A-096 - every write to a cart's lines queues on the cart row (held to the commit), so of two
-   * simultaneous adds the second sees the first's line and tops it up, instead of both racing the
-   * `(cartId, lineKey)` key into a duplicate or a deadlock.
-   */
-  async lockCart(id: string, tx: Prisma.TransactionClient): Promise<void> {
-    await tx.$queryRaw`SELECT id FROM Cart WHERE id = ${id} FOR UPDATE`;
+  findItem(
+    cartId: string,
+    lineId: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<CartItem | null> {
+    return client.cartItem.findFirst({ where: { id: lineId, cartId } });
   },
 
   findItemByKey(
@@ -158,10 +191,11 @@ export const cartRepository = {
   },
 
   /**
-   * The atomic add, in a transaction holding the cart row (`lockCart`, A-096): `upsert` on
+   * The atomic add, in a transaction that claimed the cart (`claim`, A-092/A-096): `upsert` on
    * `(cartId, lineKey)` plus an `increment` is what makes ten parallel adds of the same
    * configuration produce one line with qty 10 instead of ten lines. On MySQL Prisma emulates the
-   * upsert (a read, then an insert or an update), so the lock is what makes it one writer.
+   * upsert (a read, then an insert or an update), so the claim's row lock is what makes it one
+   * writer.
    */
   upsertItem(
     cartId: string,
@@ -187,37 +221,48 @@ export const cartRepository = {
       });
   },
 
-  updateItem(id: string, data: Prisma.CartItemUpdateInput): Promise<CartItem> {
-    return prisma.cartItem.update({ where: { id }, data });
+  updateItem(
+    id: string,
+    data: Prisma.CartItemUpdateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<CartItem> {
+    return client.cartItem.update({ where: { id }, data });
   },
 
-  /** Compare-and-set on qty so two tabs cannot silently lose one another's update. */
-  async updateItemQty(id: string, expectedQty: number, nextQty: number): Promise<boolean> {
-    const { count } = await prisma.cartItem.updateMany({
-      where: { id, qty: expectedQty },
-      data: { qty: nextQty },
-    });
-    return count > 0;
+  async removeItem(id: string, client: Prisma.TransactionClient = prisma): Promise<void> {
+    await client.cartItem.delete({ where: { id } });
   },
 
-  async removeItem(id: string): Promise<void> {
-    await prisma.cartItem.delete({ where: { id } });
+  /** A fix planned from an earlier read: a line another write removed meanwhile is left alone. */
+  async removeLine(cartId: string, lineId: string, tx: Prisma.TransactionClient): Promise<void> {
+    await tx.cartItem.deleteMany({ where: { id: lineId, cartId } });
   },
 
-  async removeAllItems(cartId: string): Promise<number> {
-    const { count } = await prisma.cartItem.deleteMany({ where: { cartId } });
+  async setLineQty(
+    cartId: string,
+    lineId: string,
+    qty: number,
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    await tx.cartItem.updateMany({ where: { id: lineId, cartId }, data: { qty } });
+  },
+
+  async removeAllItems(cartId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
+    const { count } = await client.cartItem.deleteMany({ where: { cartId } });
     return count;
   },
 
-  async reposition(cartId: string, items: { lineId: string; position: number }[]): Promise<number> {
-    await prisma.$transaction(
-      items.map((item) =>
-        prisma.cartItem.updateMany({
-          where: { id: item.lineId, cartId },
-          data: { position: item.position },
-        }),
-      ),
-    );
+  async reposition(
+    cartId: string,
+    items: { lineId: string; position: number }[],
+    tx: Prisma.TransactionClient,
+  ): Promise<number> {
+    for (const item of items) {
+      await tx.cartItem.updateMany({
+        where: { id: item.lineId, cartId },
+        data: { position: item.position },
+      });
+    }
     return items.length;
   },
 
@@ -366,8 +411,8 @@ export const cartRepository = {
 
   /* ------------------------------------------------------------ validation */
 
-  findProductFacts(ids: string[]) {
-    return prisma.product.findMany({
+  findProductFacts(ids: string[], client: Prisma.TransactionClient = prisma) {
+    return client.product.findMany({
       where: { id: { in: ids } },
       select: {
         id: true,
@@ -387,10 +432,10 @@ export const cartRepository = {
   },
 
   /** Availability is READ here and nowhere reserved: reservation belongs to Prompt 9. */
-  findVariantFacts(ids: string[]) {
+  findVariantFacts(ids: string[], client: Prisma.TransactionClient = prisma) {
     if (ids.length === 0) return Promise.resolve([]);
 
-    return prisma.productVariant.findMany({
+    return client.productVariant.findMany({
       where: { id: { in: ids } },
       select: {
         id: true,

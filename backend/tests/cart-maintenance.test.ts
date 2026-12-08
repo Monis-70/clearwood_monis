@@ -897,22 +897,28 @@ describe('recently viewed', () => {
 
 /* ------------------------------------------- the cart compare-and-set */
 
-describe('the cart compare-and-set no route uses yet', () => {
-  it('writes a cart only against the version it was given', async () => {
+describe('the cart compare-and-set every cart write claims (A-092)', () => {
+  it('claims a cart only at the version it was given, and only while it is active', async () => {
     const { cart } = await guestWith('atithi-visitor-chair');
     const before = await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } });
+    const claim = (version: number | null) =>
+      prisma.$transaction((tx) => cartRepository.claim(cart.id, version, tx));
 
-    expect(
-      await cartRepository.updateVersioned(cart.id, before.version, { pincode: '400001' }),
-    ).toBe(true);
+    expect(await claim(before.version)).toBe(true);
     const moved = await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } });
-    expect(moved).toMatchObject({ pincode: '400001', version: before.version + 1 });
+    expect(moved.version).toBe(before.version + 1);
 
     // A writer still holding the old version changes nothing.
-    expect(
-      await cartRepository.updateVersioned(cart.id, before.version, { pincode: '560001' }),
-    ).toBe(false);
-    const unchanged = await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } });
-    expect(unchanged).toMatchObject({ pincode: '400001', version: before.version + 1 });
+    expect(await claim(before.version)).toBe(false);
+    expect((await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } })).version).toBe(
+      before.version + 1,
+    );
+
+    // A cart that was merged, converted or retired is nobody's to write any more.
+    await cartRepository.setStatus(cart.id, 'ABANDONED');
+    expect(await claim(null)).toBe(false);
+    expect((await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } })).version).toBe(
+      before.version + 1,
+    );
   });
 });

@@ -73,7 +73,10 @@ const unauthorised = { 401: jsonContent(errorBodySchema, 'Not authenticated') };
 const forbidden = { 403: jsonContent(errorBodySchema, 'Missing permission or CSRF token') };
 const notFoundResponse = { 404: jsonContent(errorBodySchema, 'No such record') };
 
-/** BC-24: every cart write except add and validate accepts the version the shopper saw. */
+/**
+ * BC-24: every cart write except add and validate accepts the version the shopper saw. A-092: the
+ * write claims that version in its own transaction, so of two writes from one version one lands.
+ */
 const ifMatchHeaders = z.object({
   'If-Match': z
     .string()
@@ -225,7 +228,7 @@ registry.registerPath({
     200: jsonContent(successBodySchema(cartSchema), 'Cart'),
     409: jsonContent(
       errorBodySchema,
-      'CART_CONFLICT — the line changed in another tab, or the cart is newer than If-Match',
+      'CART_CONFLICT — the cart is newer than If-Match: another tab changed it first (A-092)',
     ),
     ...notFoundResponse,
     ...commonErrorResponses,

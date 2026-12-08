@@ -19,6 +19,7 @@ import { cartIdentity } from './cartIdentity';
 import { cartPricingService } from './cartPricing.service';
 import { cartService } from './cart.service';
 import { cartValidationService } from './cartValidation.service';
+import { writeCart } from './cartWriter';
 
 /**
  * Folding a guest's cart into their account at login.
@@ -91,7 +92,8 @@ export const cartMergeService = {
         incremented: report.incremented,
       });
 
-      await cartRepository.recount(customerCart.id);
+      // A-092 - the merged lines are a change to the account's cart: its version moves, once.
+      await writeCart(customerCart.id, null, (tx) => cartRepository.recount(customerCart.id, tx));
       report.merged = true;
     }
 

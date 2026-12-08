@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 
 import type { SaveState } from '@shared/enums';
 import type { CartAddItemInput, CartUpdateItemInput } from '@shared/schemas/cart';
@@ -13,7 +13,7 @@ import type {
 import type { LineBreakdown } from '@shared/types/pricing';
 
 import { env } from '../../config/env';
-import { outbox, runInTransaction } from '../../events/outbox';
+import { outbox } from '../../events/outbox';
 import { cartRepository, type CartWithItems } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
@@ -27,6 +27,7 @@ import type { CartOwner } from './cartIdentity';
 import { cartIdentity, isGuestActivityStale } from './cartIdentity';
 import { cartPricingService, parseOptions } from './cartPricing.service';
 import { cartValidationService, type LineFacts } from './cartValidation.service';
+import { assertVersion, writeCart } from './cartWriter';
 import { isLineSellable } from './lineFacts';
 import { buildLineKey, hashCustomization } from './lineKey';
 
@@ -142,62 +143,57 @@ export const cartService = {
 
     // A-129: the line, the cart's count, the add's event row and the counter it moves commit
     // together. Prompt 7 left ProductStat.cartAddCount at zero on purpose; this is where it starts
-    // moving, once per add: the counter's row is keyed on the event row. READ COMMITTED, as when
-    // these were separate statements: the recount reads every line committed by then.
-    const lineId = await runInTransaction(
-      async (tx) => {
-        // A-096 - one writer per cart: a simultaneous add of this line waits here, then tops it up.
-        await cartRepository.lockCart(cart.id, tx);
-        const existing = await cartRepository.findItemByKey(cart.id, resolved.lineKey, tx);
-        const position = existing?.position ?? (await cartRepository.maxPosition(cart.id, tx)) + 1;
+    // moving, once per add: the counter's row is keyed on the event row. A-092/A-096: on the cart's
+    // claim, so a simultaneous add of this line waits for this one, then tops it up.
+    const lineId = await writeCart(cart.id, null, async (tx) => {
+      const existing = await cartRepository.findItemByKey(cart.id, resolved.lineKey, tx);
+      const position = existing?.position ?? (await cartRepository.maxPosition(cart.id, tx)) + 1;
 
-        const item = await cartRepository.upsertItem(
-          cart.id,
-          resolved.lineKey,
-          {
-            productId: resolved.productId,
-            variantId: resolved.variantId,
-            qty,
-            selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
-            customizationJson: input.customization ? JSON.stringify(input.customization) : null,
-            customizationHash: resolved.customizationHash,
-            saveState: 'IN_CART',
-            addedUnitPricePaise: resolved.unitPricePaise,
-            addedTotalPaise: resolved.unitPricePaise * qty,
-            productNameSnapshot: resolved.productName,
-            variantNameSnapshot: resolved.variantName,
-            skuSnapshot: resolved.sku,
-            imageMediaIdSnapshot: resolved.imageMediaId,
-            note: input.note ?? null,
-            position,
-          } satisfies Omit<Prisma.CartItemUncheckedCreateInput, 'cartId' | 'lineKey'>,
+      const item = await cartRepository.upsertItem(
+        cart.id,
+        resolved.lineKey,
+        {
+          productId: resolved.productId,
+          variantId: resolved.variantId,
           qty,
-          ceiling,
-          tx,
-        );
+          selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
+          customizationJson: input.customization ? JSON.stringify(input.customization) : null,
+          customizationHash: resolved.customizationHash,
+          saveState: 'IN_CART',
+          addedUnitPricePaise: resolved.unitPricePaise,
+          addedTotalPaise: resolved.unitPricePaise * qty,
+          productNameSnapshot: resolved.productName,
+          variantNameSnapshot: resolved.variantName,
+          skuSnapshot: resolved.sku,
+          imageMediaIdSnapshot: resolved.imageMediaId,
+          note: input.note ?? null,
+          position,
+        } satisfies Omit<Prisma.CartItemUncheckedCreateInput, 'cartId' | 'lineKey'>,
+        qty,
+        ceiling,
+        tx,
+      );
 
-        await cartRepository.recount(cart.id, tx);
-        const eventId = await cartRepository.recordEvent(
-          cart.id,
-          existing ? 'ITEM_UPDATED' : 'ITEM_ADDED',
-          { lineKey: resolved.lineKey, productId: resolved.productId, qty: item.qty },
-          tx,
-        );
-        await outbox.enqueue(tx, {
-          topic: 'cart.item.added',
-          aggregateType: 'Cart',
-          aggregateId: cart.id,
-          payload: {
-            productId: resolved.productId,
-            variantId: resolved.variantId,
-            qty: input.qty,
-          },
-          dedupeKey: `cart.item.added:${eventId}`,
-        });
-        return item.id;
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-    );
+      await cartRepository.recount(cart.id, tx);
+      const eventId = await cartRepository.recordEvent(
+        cart.id,
+        existing ? 'ITEM_UPDATED' : 'ITEM_ADDED',
+        { lineKey: resolved.lineKey, productId: resolved.productId, qty: item.qty },
+        tx,
+      );
+      await outbox.enqueue(tx, {
+        topic: 'cart.item.added',
+        aggregateType: 'Cart',
+        aggregateId: cart.id,
+        payload: {
+          productId: resolved.productId,
+          variantId: resolved.variantId,
+          qty: input.qty,
+        },
+        dedupeKey: `cart.item.added:${eventId}`,
+      });
+      return item.id;
+    });
 
     return { cart: await this.reload(cart.id), lineId };
   },
@@ -206,53 +202,53 @@ export const cartService = {
     cart: CartWithItems,
     lineId: string,
     input: CartUpdateItemInput,
+    expectedVersion: number | null = null,
   ): Promise<CartWithItems> {
-    const item = await cartRepository.findItem(cart.id, lineId);
-    if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
+    if (input.qty === 0) return this.removeItem(cart, lineId, expectedVersion);
 
-    if (input.qty !== undefined && input.qty === 0) {
-      return this.removeItem(cart, lineId);
-    }
+    await writeCart(cart.id, expectedVersion, async (tx) => {
+      const item = await cartRepository.findItem(cart.id, lineId, tx);
+      if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
 
-    if (input.qty !== undefined) {
-      const facts = await cartRepository.findProductFacts([item.productId]);
-      const ceiling = Math.min(
-        facts[0]?.maxOrderQty ?? env.CART_MAX_QTY_PER_LINE,
-        env.CART_MAX_QTY_PER_LINE,
-      );
-      const next = Math.min(Math.max(input.qty, facts[0]?.minOrderQty ?? 1), ceiling);
-
-      /*
-       * Compare-and-set on the quantity we read: two tabs racing on the same line cannot lose an
-       * update, because the loser's WHERE matches zero rows and it is told to reload.
-       */
-      const won = await cartRepository.updateItemQty(item.id, item.qty, next);
-      if (!won) {
-        throw new AppError(409, 'CART_CONFLICT', 'This item changed in another tab — reload', {
-          lineId,
-        });
+      if (input.qty !== undefined) {
+        const facts = await cartRepository.findProductFacts([item.productId], tx);
+        const ceiling = Math.min(
+          facts[0]?.maxOrderQty ?? env.CART_MAX_QTY_PER_LINE,
+          env.CART_MAX_QTY_PER_LINE,
+        );
+        // On the claim: no other write changes this line meanwhile, so nothing can be lost.
+        const next = Math.min(Math.max(input.qty, facts[0]?.minOrderQty ?? 1), ceiling);
+        await cartRepository.updateItem(item.id, { qty: next }, tx);
       }
-    }
 
-    if (input.note !== undefined) {
-      await cartRepository.updateItem(item.id, { note: input.note ?? null });
-    }
+      if (input.note !== undefined) {
+        await cartRepository.updateItem(item.id, { note: input.note ?? null }, tx);
+      }
 
-    await cartRepository.recount(cart.id);
-    await cartRepository.recordEvent(cart.id, 'ITEM_UPDATED', { lineId, qty: input.qty });
+      await cartRepository.recount(cart.id, tx);
+      await cartRepository.recordEvent(cart.id, 'ITEM_UPDATED', { lineId, qty: input.qty }, tx);
+    });
 
     return this.reload(cart.id);
   },
 
-  async removeItem(cart: CartWithItems, lineId: string): Promise<CartWithItems> {
-    const item = await cartRepository.findItem(cart.id, lineId);
-    if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
+  async removeItem(
+    cart: CartWithItems,
+    lineId: string,
+    expectedVersion: number | null = null,
+  ): Promise<CartWithItems> {
+    await writeCart(cart.id, expectedVersion, async (tx) => {
+      const item = await cartRepository.findItem(cart.id, lineId, tx);
+      if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
 
-    await cartRepository.removeItem(item.id);
-    await cartRepository.recount(cart.id);
-    await cartRepository.recordEvent(cart.id, 'ITEM_REMOVED', {
-      lineKey: item.lineKey,
-      productId: item.productId,
+      await cartRepository.removeItem(item.id, tx);
+      await cartRepository.recount(cart.id, tx);
+      await cartRepository.recordEvent(
+        cart.id,
+        'ITEM_REMOVED',
+        { lineKey: item.lineKey, productId: item.productId },
+        tx,
+      );
     });
 
     return this.reload(cart.id);
@@ -262,26 +258,32 @@ export const cartService = {
     cart: CartWithItems,
     lineId: string,
     saveState: SaveState,
+    expectedVersion: number | null = null,
   ): Promise<CartWithItems> {
-    const item = await cartRepository.findItem(cart.id, lineId);
-    if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
+    await writeCart(cart.id, expectedVersion, async (tx) => {
+      const item = await cartRepository.findItem(cart.id, lineId, tx);
+      if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
 
-    await cartRepository.updateItem(item.id, { saveState });
-    await cartRepository.recount(cart.id);
-    await cartRepository.recordEvent(
-      cart.id,
-      saveState === 'SAVED_FOR_LATER' ? 'SAVED_FOR_LATER' : 'MOVED_TO_CART',
-      { lineId },
-    );
+      await cartRepository.updateItem(item.id, { saveState }, tx);
+      await cartRepository.recount(cart.id, tx);
+      await cartRepository.recordEvent(
+        cart.id,
+        saveState === 'SAVED_FOR_LATER' ? 'SAVED_FOR_LATER' : 'MOVED_TO_CART',
+        { lineId },
+        tx,
+      );
+    });
 
     return this.reload(cart.id);
   },
 
-  async clear(cart: CartWithItems): Promise<CartWithItems> {
-    const removed = await cartRepository.removeAllItems(cart.id);
-    await cartRepository.recount(cart.id);
-    await cartRepository.touch(cart.id, { couponCode: null });
-    await cartRepository.recordEvent(cart.id, 'CLEARED', { removed });
+  async clear(cart: CartWithItems, expectedVersion: number | null = null): Promise<CartWithItems> {
+    await writeCart(cart.id, expectedVersion, async (tx) => {
+      const removed = await cartRepository.removeAllItems(cart.id, tx);
+      await cartRepository.recount(cart.id, tx);
+      await cartRepository.updateCart(cart.id, { couponCode: null }, tx);
+      await cartRepository.recordEvent(cart.id, 'CLEARED', { removed }, tx);
+    });
 
     return this.reload(cart.id);
   },
@@ -289,15 +291,23 @@ export const cartService = {
   async reorder(
     cart: CartWithItems,
     items: { lineId: string; position: number }[],
+    expectedVersion: number | null = null,
   ): Promise<CartWithItems> {
-    await cartRepository.reposition(cart.id, items);
-    await cartRepository.touch(cart.id, { version: { increment: 1 } });
+    await writeCart(cart.id, expectedVersion, (tx) =>
+      cartRepository.reposition(cart.id, items, tx),
+    );
     return this.reload(cart.id);
   },
 
-  async setPincode(cart: CartWithItems, pincode: string): Promise<CartWithItems> {
-    await cartRepository.touch(cart.id, { pincode, version: { increment: 1 } });
-    await cartRepository.recordEvent(cart.id, 'PINCODE_SET', { pincode });
+  async setPincode(
+    cart: CartWithItems,
+    pincode: string,
+    expectedVersion: number | null = null,
+  ): Promise<CartWithItems> {
+    await writeCart(cart.id, expectedVersion, async (tx) => {
+      await cartRepository.updateCart(cart.id, { pincode }, tx);
+      await cartRepository.recordEvent(cart.id, 'PINCODE_SET', { pincode }, tx);
+    });
     return this.reload(cart.id);
   },
 
@@ -306,7 +316,11 @@ export const cartService = {
    * (`EXPIRED`, `MIN_SUBTOTAL_NOT_MET`, …) rather than a generic failure — and an invalid code is
    * never stored on the cart.
    */
-  async applyCoupon(cart: CartWithItems, code: string): Promise<CartCouponDto> {
+  async applyCoupon(
+    cart: CartWithItems,
+    code: string,
+    expectedVersion: number | null = null,
+  ): Promise<CartCouponDto> {
     // A-049 - judged against the lines that can still be bought, as every quote of the cart is.
     const request = cartPricingService.sellableRequest(
       cart,
@@ -320,6 +334,7 @@ export const cartService = {
     const result = await pricingFacade.validateCoupon(code, request);
 
     if (!result.valid) {
+      assertVersion(cart, expectedVersion);
       return {
         code: result.code,
         applied: false,
@@ -329,8 +344,10 @@ export const cartService = {
       };
     }
 
-    await cartRepository.touch(cart.id, { couponCode: result.code, version: { increment: 1 } });
-    await cartRepository.recordEvent(cart.id, 'COUPON_APPLIED', { code: result.code });
+    await writeCart(cart.id, expectedVersion, async (tx) => {
+      await cartRepository.updateCart(cart.id, { couponCode: result.code }, tx);
+      await cartRepository.recordEvent(cart.id, 'COUPON_APPLIED', { code: result.code }, tx);
+    });
 
     return {
       code: result.code,
@@ -341,30 +358,42 @@ export const cartService = {
     };
   },
 
-  async removeCoupon(cart: CartWithItems): Promise<CartWithItems> {
-    if (cart.couponCode) {
-      await cartRepository.touch(cart.id, { couponCode: null, version: { increment: 1 } });
-      await cartRepository.recordEvent(cart.id, 'COUPON_REMOVED', { code: cart.couponCode });
+  async removeCoupon(
+    cart: CartWithItems,
+    expectedVersion: number | null = null,
+  ): Promise<CartWithItems> {
+    const code = cart.couponCode;
+    if (!code) {
+      assertVersion(cart, expectedVersion);
+      return cart;
     }
+
+    await writeCart(cart.id, expectedVersion, async (tx) => {
+      await cartRepository.updateCart(cart.id, { couponCode: null }, tx);
+      await cartRepository.recordEvent(cart.id, 'COUPON_REMOVED', { code }, tx);
+    });
     return this.reload(cart.id);
   },
 
   /**
    * A-095 - the shopper has seen the new prices (all of them, or `lineIds`): they become the ones
-   * the next change is measured from, and leave `priceChanges`. Their own action, so the cart's
-   * version moves; a read never does this.
+   * the next change is measured from, and leave `priceChanges`. Their own action, so it claims the
+   * cart and the version moves; a read never does this.
    */
   async acknowledgePrices(
     cart: CartWithItems,
     lineIds: readonly string[] | undefined,
     customerId: string | null,
+    expectedVersion: number | null = null,
   ): Promise<CartWithItems> {
     const outcome = await cartPricingService.quote(cart, { customerId });
-    await cartRepository.rememberQuote(
-      cart.id,
-      cartPricingService.seenLines(outcome, lineIds ?? 'ALL'),
-      cartPricingService.quoteSeen(outcome),
-      { moveVersion: true },
+    await writeCart(cart.id, expectedVersion, (tx) =>
+      cartRepository.rememberQuote(
+        cart.id,
+        cartPricingService.seenLines(outcome, lineIds ?? 'ALL'),
+        cartPricingService.quoteSeen(outcome),
+        tx,
+      ),
     );
     return this.reload(cart.id);
   },

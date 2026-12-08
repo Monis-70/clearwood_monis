@@ -10,6 +10,7 @@ import { pricingFacade } from '../pricing/pricing.facade';
 import { shippingService } from '../pricing/shipping.service';
 
 import { cartPricingService, type QuoteOutcome } from './cartPricing.service';
+import { writeCart } from './cartWriter';
 import { activeLines, factsForLines, type LineFacts } from './lineFacts';
 
 export type { LineFacts } from './lineFacts';
@@ -56,6 +57,7 @@ export const cartValidationService = {
     const issues: CartIssueDto[] = [];
     const fixes: CartValidationDto['fixes'] = [];
     let droppedCoupon: string | null = null;
+    let rejectionCode: string | null = null;
 
     const facts = await (options.facts ?? this.factsFor(cart));
 
@@ -82,10 +84,7 @@ export const cartValidationService = {
 
       if (!fact.isSellable) {
         line('UNAVAILABLE', 'BLOCKING', `${fact.productName} is no longer available`);
-        if (options.autoFix) {
-          await cartRepository.removeItem(fact.lineId);
-          fixes.push({ lineId: fact.lineId, action: 'REMOVED' });
-        }
+        if (options.autoFix) fixes.push({ lineId: fact.lineId, action: 'REMOVED' });
         continue;
       }
 
@@ -102,10 +101,7 @@ export const cartValidationService = {
           line('OUT_OF_STOCK', 'BLOCKING', `${fact.productName} is out of stock`, {
             availableQty: 0,
           });
-          if (options.autoFix) {
-            await cartRepository.removeItem(fact.lineId);
-            fixes.push({ lineId: fact.lineId, action: 'REMOVED' });
-          }
+          if (options.autoFix) fixes.push({ lineId: fact.lineId, action: 'REMOVED' });
           continue;
         }
 
@@ -117,7 +113,6 @@ export const cartValidationService = {
             { availableQty: fact.availableQty, suggestedQty: fact.availableQty },
           );
           if (options.autoFix) {
-            await cartRepository.updateItem(fact.lineId, { qty: fact.availableQty });
             fixes.push({
               lineId: fact.lineId,
               action: 'CLAMPED',
@@ -137,7 +132,6 @@ export const cartValidationService = {
           { suggestedQty: fact.minOrderQty },
         );
         if (options.autoFix) {
-          await cartRepository.updateItem(fact.lineId, { qty: fact.minOrderQty });
           fixes.push({
             lineId: fact.lineId,
             action: 'CLAMPED',
@@ -161,7 +155,6 @@ export const cartValidationService = {
           },
         );
         if (options.autoFix) {
-          await cartRepository.updateItem(fact.lineId, { qty: ceiling });
           fixes.push({ lineId: fact.lineId, action: 'CLAMPED', fromQty: fact.qty, toQty: ceiling });
         }
       }
@@ -217,23 +210,39 @@ export const cartValidationService = {
             }),
           );
 
-          if (options.autoFix) {
-            await cartRepository.touch(cart.id, { couponCode: null, version: { increment: 1 } });
-            await cartRepository.recordEvent(cart.id, 'COUPON_DROPPED', {
-              code: cart.couponCode,
-              rejectionCode: result.rejectionCode,
-            });
-            droppedCoupon = cart.couponCode;
-          }
+          if (options.autoFix) droppedCoupon = cart.couponCode;
+          rejectionCode = result.rejectionCode ?? null;
         }
       }
     }
 
     const blockingCount = issues.filter((entry) => entry.severity === 'BLOCKING').length;
 
-    if (options.autoFix && fixes.length > 0) {
-      await cartRepository.recount(cart.id);
-      await cartRepository.recordEvent(cart.id, 'AUTO_FIXED', { fixes });
+    /*
+     * A-092 - the fixes are one write: on the cart's claim, so they never interleave with another
+     * write to it, and its version moves once. Each fix lands on the line it was planned for; a line
+     * another write removed meanwhile is simply not there any more.
+     */
+    if (fixes.length > 0 || droppedCoupon) {
+      await writeCart(cart.id, null, async (tx) => {
+        for (const fix of fixes) {
+          if (fix.action === 'REMOVED') await cartRepository.removeLine(cart.id, fix.lineId, tx);
+          else await cartRepository.setLineQty(cart.id, fix.lineId, fix.toQty!, tx);
+        }
+        if (droppedCoupon) {
+          await cartRepository.updateCart(cart.id, { couponCode: null }, tx);
+          await cartRepository.recordEvent(
+            cart.id,
+            'COUPON_DROPPED',
+            { code: droppedCoupon, rejectionCode },
+            tx,
+          );
+        }
+        if (fixes.length > 0) {
+          await cartRepository.recount(cart.id, tx);
+          await cartRepository.recordEvent(cart.id, 'AUTO_FIXED', { fixes }, tx);
+        }
+      });
     }
 
     return {

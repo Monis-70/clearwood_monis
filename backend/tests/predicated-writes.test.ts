@@ -8,6 +8,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { cartRepository } from '../src/repositories/cart.repository';
 import {
   splitAccountRepository,
   splitRuleRepository,
@@ -331,5 +332,88 @@ describe('two edits of one payout row from the same version: one lands (A-164)',
     expect(await prisma.splitRule.findUniqueOrThrow({ where: { id: rule.id } })).toMatchObject({
       version: rule.version + 1,
     });
+  });
+});
+
+/* ------------------------------ A-092: two cart writes from the same If-Match, one lands */
+
+describe('two cart writes from the same If-Match: one lands (A-092)', () => {
+  const app = createApp();
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** A guest cart with a sofa and a table: its cookie, its id, its version and its two lines. */
+  async function cartWithTwoLines() {
+    const products = await prisma.product.findMany({
+      where: { slug: { in: ['kabir-3-seater-fabric-sofa', 'banyan-live-edge-coffee-table'] } },
+      include: { variants: { where: { deletedAt: null }, orderBy: { sku: 'asc' }, take: 1 } },
+    });
+    expect(products).toHaveLength(2);
+
+    let cookie = '';
+    let cart: { id: string; version: number; lines: { id: string }[] } | null = null;
+    for (const product of products) {
+      const added = await request(app)
+        .post('/api/v1/cart/items')
+        .set('Cookie', cookie)
+        .send({ productId: product.id, variantId: product.variants[0]!.id });
+      expect(added.status, JSON.stringify(added.body)).toBe(201);
+      const raw = added.headers['set-cookie'];
+      const minted = (Array.isArray(raw) ? raw : raw ? [raw] : []).find((value) =>
+        value.startsWith('cw_cart='),
+      );
+      if (minted) cookie = minted.split(';')[0]!;
+      cart = added.body.data as typeof cart;
+    }
+    expect(cart!.lines).toHaveLength(2);
+    return { cookie, ...cart! };
+  }
+
+  /**
+   * Holds each of the next two reads of the guest's cart until both have happened, so both writes
+   * hold the same version before either writes: the race is real every time.
+   */
+  function bothReadTheCartFirst() {
+    const real = cartRepository.findActiveByOwnerKey.bind(cartRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+
+    vi.spyOn(cartRepository, 'findActiveByOwnerKey').mockImplementation(async (key: string) => {
+      const row = await real(key);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return row;
+    });
+  }
+
+  it('lets one of two simultaneous removals sent with the same If-Match through', async () => {
+    const cart = await cartWithTwoLines();
+
+    bothReadTheCartFirst();
+    const answers = await Promise.all(
+      cart.lines.map((line) =>
+        request(app)
+          .delete(`/api/v1/cart/items/${line.id}`)
+          .set('Cookie', cart.cookie)
+          .set('If-Match', String(cart.version)),
+      ),
+    );
+
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+    const refused = answers.find((answer) => answer.status === 409)!;
+    expect(refused.body.error.code).toBe('CART_CONFLICT');
+    const stored = await prisma.cart.findUniqueOrThrow({
+      where: { id: cart.id },
+      include: { items: true },
+    });
+    expect(stored.items).toHaveLength(1);
+    expect(refused.body.error.details.currentVersion).toBe(stored.version);
+    expect(stored.version).toBeGreaterThan(cart.version);
   });
 });
