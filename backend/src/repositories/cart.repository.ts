@@ -464,6 +464,15 @@ export const cartRepository = {
 
 /* --------------------------------------------------------------- wishlist */
 
+/**
+ * A-097's class (S3) - what a customer may keep only so many of (lists, addresses) is counted under
+ * a lock on the customer's row, held to the commit of the write that adds one: two such writes for
+ * the last place queue here, and the second counts what the first added.
+ */
+async function lockCustomerRow(customerId: string, tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM Customer WHERE id = ${customerId} FOR UPDATE`;
+}
+
 const withWishlistItems = {
   items: { orderBy: [{ position: 'asc' as const }, { addedAt: 'asc' as const }] },
 } satisfies Prisma.WishlistInclude;
@@ -589,9 +598,9 @@ export const wishlistRepository = {
     return client.wishlist.count({ where: { customerId, ...notDeleted } });
   },
 
-  /** A-097's class - a customer's list creates queue on the customer's row (held to the commit). */
-  async lockCustomer(customerId: string, tx: Prisma.TransactionClient): Promise<void> {
-    await tx.$queryRaw`SELECT id FROM Customer WHERE id = ${customerId} FOR UPDATE`;
+  /** A-097's class - a customer's list creates queue on the customer's row (`lockCustomerRow`). */
+  lockCustomer(customerId: string, tx: Prisma.TransactionClient): Promise<void> {
+    return lockCustomerRow(customerId, tx);
   },
 
   /* ----------------------------------------------------------------- admin */
@@ -651,12 +660,20 @@ export const addressRepository = {
     return prisma.address.findFirst({ where: { id, customerId, ...notDeleted } });
   },
 
-  count(customerId: string): Promise<number> {
-    return prisma.address.count({ where: { customerId, ...notDeleted } });
+  count(customerId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
+    return client.address.count({ where: { customerId, ...notDeleted } });
   },
 
-  create(data: Prisma.AddressUncheckedCreateInput): Promise<Address> {
-    return prisma.address.create({ data });
+  /** A-097's class - a customer's address saves queue on the customer's row (`lockCustomerRow`). */
+  lockCustomer(customerId: string, tx: Prisma.TransactionClient): Promise<void> {
+    return lockCustomerRow(customerId, tx);
+  },
+
+  create(
+    data: Prisma.AddressUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<Address> {
+    return client.address.create({ data });
   },
 
   async update(id: string, data: Prisma.AddressUpdateInput): Promise<Address> {

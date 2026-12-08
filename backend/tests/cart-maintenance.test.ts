@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
@@ -8,7 +8,7 @@ import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
 import { recentlyViewedService } from '../src/modules/cart/recentlyViewed.service';
-import { cartRepository } from '../src/repositories/cart.repository';
+import { addressRepository, cartRepository } from '../src/repositories/cart.repository';
 
 import { setStockForProduct } from './helpers/stock';
 
@@ -743,6 +743,53 @@ describe('the address book', () => {
 
     const row = await prisma.address.findUniqueOrThrow({ where: { id: address.id } });
     expect(row.line1).toBe('12 Brigade Road');
+  });
+
+  it('keeps the cap when two saves take the last place at the same moment (A-097)', async () => {
+    const shopper = await customer('last-address');
+    await prisma.address.createMany({
+      data: Array.from({ length: env.ADDRESS_MAX_PER_CUSTOMER - 1 }, (_, index) => ({
+        ...HOME,
+        customerId: shopper.id,
+        line1: `${index + 1} Lake View`,
+      })),
+    });
+
+    // Both saves count the addresses before either has added one. A save waiting on the other's
+    // lock never arrives here, so the hold also gives up after a moment.
+    const real = addressRepository.count.bind(addressRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+      setTimeout(resolve, 500);
+    });
+    vi.spyOn(addressRepository, 'count').mockImplementation(async (...args) => {
+      arrived += 1;
+      if (arrived === 2) release();
+      await gate;
+      return real(...args);
+    });
+
+    try {
+      const answers = await Promise.all(
+        ['Left wing', 'Right wing'].map((label) =>
+          as(shopper)
+            .post('/me/addresses')
+            .send({ ...HOME, label }),
+        ),
+      );
+      expect(answers.map((answer) => answer.status).sort()).toEqual([201, 422]);
+      expect(answers.find((answer) => answer.status === 422)!.body.error).toMatchObject({
+        code: 'ADDRESS_LIMIT_REACHED',
+        details: { limit: env.ADDRESS_MAX_PER_CUSTOMER, field: 'addresses' },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(await prisma.address.count({ where: { customerId: shopper.id, deletedAt: null } })).toBe(
+      env.ADDRESS_MAX_PER_CUSTOMER,
+    );
   });
 
   it('deletes an address and clears the customer’s default only when it pointed there', async () => {

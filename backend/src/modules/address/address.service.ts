@@ -1,3 +1,5 @@
+import { Prisma } from '@prisma/client';
+
 import { findIndianState } from '@shared/constants';
 import type { AddressCreateInput, AddressUpdateInput } from '@shared/schemas/cart';
 import type { AddressDto, PincodeLookupDto } from '@shared/types/cart';
@@ -5,6 +7,7 @@ import type { AddressType, AddressUsage } from '@shared/enums';
 
 import { env } from '../../config/env';
 import { cache } from '../../container';
+import { runInTransaction } from '../../events/outbox';
 import { addressRepository } from '../../repositories/cart.repository';
 import { AppError } from '../../utils/AppError';
 import { CART_CACHE_PREFIXES } from '../catalog-admin/catalogCache.service';
@@ -64,45 +67,63 @@ export const addressService = {
   },
 
   async create(customerId: string, input: AddressCreateInput): Promise<AddressDto> {
-    const count = await addressRepository.count(customerId);
-    if (count >= env.ADDRESS_MAX_PER_CUSTOMER) {
-      throw new AppError(
-        422,
-        'ADDRESS_LIMIT_REACHED',
-        `You can save at most ${env.ADDRESS_MAX_PER_CUSTOMER} addresses`,
-        { max: env.ADDRESS_MAX_PER_CUSTOMER },
-      );
-    }
+    // A-097's class (S3): the cap is counted under the customer's row lock, in the transaction that
+    // saves the address, so two saves for the last place never both land; and only the save that
+    // truly finds the book empty counts as the first.
+    const { created, first } = await runInTransaction(
+      async (tx) => {
+        await addressRepository.lockCustomer(customerId, tx);
+        const count = await addressRepository.count(customerId, tx);
+        if (count >= env.ADDRESS_MAX_PER_CUSTOMER) {
+          throw new AppError(
+            422,
+            'ADDRESS_LIMIT_REACHED',
+            `You can save at most ${env.ADDRESS_MAX_PER_CUSTOMER} addresses`,
+            {
+              max: env.ADDRESS_MAX_PER_CUSTOMER,
+              limit: env.ADDRESS_MAX_PER_CUSTOMER,
+              field: 'addresses',
+            },
+          );
+        }
 
-    const state = findIndianState(input.stateCode);
-    if (!state) throw AppError.validation('Unknown Indian state code', { field: 'stateCode' });
+        const state = findIndianState(input.stateCode);
+        if (!state) throw AppError.validation('Unknown Indian state code', { field: 'stateCode' });
 
-    const created = await addressRepository.create({
-      customerId,
-      label: input.label ?? null,
-      type: input.type,
-      usage: input.usage,
-      fullName: input.fullName,
-      phone: input.phone,
-      altPhone: input.altPhone ?? null,
-      line1: input.line1,
-      line2: input.line2 ?? null,
-      landmark: input.landmark ?? null,
-      city: input.city,
-      // The canonical name wins over whatever the form sent, so GST place-of-supply stays exact.
-      state: state.name,
-      stateCode: state.code,
-      pincode: input.pincode,
-      country: input.country,
-      deliveryInstructions: input.deliveryInstructions ?? null,
-      latitude: input.latitude ?? null,
-      longitude: input.longitude ?? null,
-      isDefaultShipping: false,
-      isDefaultBilling: false,
-    });
+        const address = await addressRepository.create(
+          {
+            customerId,
+            label: input.label ?? null,
+            type: input.type,
+            usage: input.usage,
+            fullName: input.fullName,
+            phone: input.phone,
+            altPhone: input.altPhone ?? null,
+            line1: input.line1,
+            line2: input.line2 ?? null,
+            landmark: input.landmark ?? null,
+            city: input.city,
+            // The canonical name wins over whatever the form sent, so GST place-of-supply stays
+            // exact.
+            state: state.name,
+            stateCode: state.code,
+            pincode: input.pincode,
+            country: input.country,
+            deliveryInstructions: input.deliveryInstructions ?? null,
+            latitude: input.latitude ?? null,
+            longitude: input.longitude ?? null,
+            isDefaultShipping: false,
+            isDefaultBilling: false,
+          },
+          tx,
+        );
+        return { created: address, first: count === 0 };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
 
     // The first address a customer saves becomes their default without being asked.
-    if (count === 0 || input.isDefaultShipping || input.isDefaultBilling) {
+    if (first || input.isDefaultShipping || input.isDefaultBilling) {
       const usage =
         input.isDefaultBilling && !input.isDefaultShipping
           ? 'BILLING'

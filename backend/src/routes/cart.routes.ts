@@ -681,8 +681,9 @@ registry.registerPath({
   tags: ['Address'],
   summary: 'Add an address',
   description:
-    'Supports `Idempotency-Key` (A-003). Past the per-customer limit 422 ADDRESS_LIMIT_REACHED ' +
-    '(`details.max`).',
+    'Supports `Idempotency-Key` (A-003). Past the per-customer limit (ADDRESS_MAX_PER_CUSTOMER) ' +
+    '422 ADDRESS_LIMIT_REACHED (`details { max, limit, field: "addresses" }`); of two saves for ' +
+    'the last place, one lands (A-097 class).',
   security: [{ customerCookie: [] }],
   request: { body: jsonContent(addressCreateSchema, 'Address') },
   responses: {
