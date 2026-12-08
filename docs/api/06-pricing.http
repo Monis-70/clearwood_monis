@@ -109,6 +109,14 @@ GET {{api}}/admin/pricing/explain/{{productId}}
 ### (the code the PUT takes), `shippingTaxRateBp` its rate.
 GET {{api}}/admin/pricing/settings
 
+### 13a. A tax class that does not exist is refused before anything is written: 422
+### TAX_CLASS_UNKNOWN, `details.field` shippingTaxClassCode.
+PUT {{api}}/admin/pricing/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "shippingTaxClassCode": "GST_99" }
+
 ### 14. Create a coupon
 # @name newCoupon
 POST {{api}}/admin/pricing/coupons

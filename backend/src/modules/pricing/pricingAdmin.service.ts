@@ -61,6 +61,7 @@ import { isUniqueViolation } from '../../utils/prismaErrors';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 
 import { pricingContextLoader } from './pricingContext.loader';
+import { taxService } from './tax.service';
 
 /**
  * Admin CRUD for everything the pricing engine reads. Every write invalidates the pricing cache
@@ -966,6 +967,20 @@ export const pricingSettingsService = {
   },
 
   async update(input: PricingSettingsUpdateInput): Promise<PricingSettings> {
+    // Checked before anything is written: a class that does not exist would tax shipping at a
+    // fallback rate no admin chose.
+    if (
+      input.shippingTaxClassCode !== undefined &&
+      !(await taxService.findByCode(input.shippingTaxClassCode))
+    ) {
+      throw new AppError(
+        422,
+        'TAX_CLASS_UNKNOWN',
+        'No tax class has that code. Choose one of the tax classes.',
+        { field: 'shippingTaxClassCode', code: input.shippingTaxClassCode },
+      );
+    }
+
     for (const [field, value] of Object.entries(input)) {
       if (value === undefined) continue;
       const mapping = SETTING_KEYS[field as keyof PricingSettingsUpdateInput];

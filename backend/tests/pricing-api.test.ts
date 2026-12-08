@@ -1005,6 +1005,29 @@ describe('admin pricing CRUD and RBAC', () => {
         .send({ shippingTaxClassCode: 'GST_18' });
     }
   });
+
+  it('refuses a shipping tax class that does not exist, and stores nothing (A-171 sibling)', async () => {
+    const refused = await as(superAdmin)
+      .put('/api/v1/admin/pricing/settings')
+      .send({ minOrderValuePaise: 70_000, shippingTaxClassCode: 'GST_99' });
+
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'TAX_CLASS_UNKNOWN',
+      details: { field: 'shippingTaxClassCode', code: 'GST_99' },
+    });
+
+    const stored = await prisma.appSetting.findMany({
+      where: {
+        key: { in: ['pricing.shipping_tax_class_code', 'pricing.min_order_value_paise'] },
+      },
+      orderBy: { key: 'asc' },
+    });
+    expect(stored.map((row) => [row.key, row.value])).toEqual([
+      ['pricing.min_order_value_paise', '0'],
+      ['pricing.shipping_tax_class_code', 'GST_18'],
+    ]);
+  });
 });
 
 describe('generated coupon codes (A-182)', () => {
