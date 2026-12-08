@@ -661,6 +661,20 @@ export interface PaymentAttentionSignInDto extends PaymentAttentionEntryBase {
   raisedAt: string;
 }
 
+/**
+ * A-020 (lead decision D5): OTP_CEILING_REACHED - a number or address sent the hourly ceiling of
+ * one-time codes (`OTP_DESTINATION_MAX_PER_HOUR`) in the last hour, from every client together;
+ * each requester also has budgets of its own, so this took several. Nobody can get a code for it
+ * until the hour has passed. Listed while it lasts; `orderId` and `orderNumber` are null.
+ */
+export interface PaymentAttentionOtpDto extends PaymentAttentionEntryBase {
+  /** The phone number (digits) or email address. */
+  destination: string;
+  /** Codes sent to it in the last hour. */
+  sent: number;
+  ceiling: number;
+}
+
 /** `GET /api/v1/admin/payments/attention` (BC-40). */
 export interface PaymentAttentionDto {
   refunds: PaymentAttentionRefundDto[];
@@ -675,6 +689,8 @@ export interface PaymentAttentionDto {
   outbox: PaymentAttentionOutboxDto[];
   /** A-020: accounts failing to sign in from many clients. */
   signIns: PaymentAttentionSignInDto[];
+  /** A-020: numbers and addresses at the hourly ceiling of one-time codes. */
+  oneTimeCodes: PaymentAttentionOtpDto[];
   /** Every entry above. */
   total: number;
 }

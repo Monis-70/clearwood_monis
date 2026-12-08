@@ -188,4 +188,20 @@ describe('the environment check at boot', () => {
       'LOGIN_COOLDOWN_SECONDS: must be at most LOGIN_LOCK_MINUTES (1) in seconds',
     );
   });
+
+  it('refuses a per-requester code budget above the ceilings it sits under (A-020)', async () => {
+    const report = await refusal({
+      OTP_MAX_PER_HOUR: '10',
+      OTP_CLIENT_MAX_PER_HOUR: '8',
+      OTP_DESTINATION_MAX_PER_HOUR: '6',
+    });
+
+    expect(report).toContain('Invalid environment configuration:');
+    expect(report).toContain(
+      'OTP_MAX_PER_HOUR: must be at most OTP_DESTINATION_MAX_PER_HOUR (6), the ceiling for one number or address',
+    );
+    expect(report).toContain(
+      'OTP_MAX_PER_HOUR: must be at most OTP_CLIENT_MAX_PER_HOUR (8), the budget of one client',
+    );
+  });
 });

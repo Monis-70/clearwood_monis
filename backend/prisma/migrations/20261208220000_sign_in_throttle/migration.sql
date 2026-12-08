@@ -1,7 +1,11 @@
 -- Phases 4-5 D1 (A-020, lead decision D5): sign-in throttling per account and client replaces the
--- account-wide lock (docs/DB_MIGRATION_PLAN.md, the sign-in throttle section). Additive: one new,
--- empty table that nothing before this release reads. Roll back with DROP TABLE. `clientHash` (a
--- digest of the client's limiter key) compares bytes, utf8mb4_bin, like every opaque value
+-- account-wide lock, and one-time codes are budgeted per requester (docs/DB_MIGRATION_PLAN.md,
+-- the sign-in throttle section). Additive: one new, empty table that nothing before this release
+-- reads, and one nullable column with its index on OtpChallenge (MySQL 8 adds the column in
+-- place, ALGORITHM=INSTANT, and builds the index online, LOCK=NONE; existing codes read NULL and
+-- count only toward the destination's budgets). Roll back with DROP TABLE, DROP INDEX and DROP
+-- COLUMN. `SignInThrottle.clientHash` and `OtpChallenge.clientHash` (digests of the client's
+-- limiter key) compare bytes, utf8mb4_bin, like every opaque value
 -- (src/db/caseSensitiveColumns.ts). The unique (realm, accountKey, clientHash) is the row the
 -- one-statement claim updates; `updatedAt` is what the retention purge reads.
 
@@ -23,3 +27,9 @@ CREATE TABLE `SignInThrottle` (
     UNIQUE INDEX `SignInThrottle_realm_accountKey_clientHash_key`(`realm`, `accountKey`, `clientHash`),
     PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+-- AlterTable
+ALTER TABLE `OtpChallenge` ADD COLUMN `clientHash` CHAR(64) COLLATE utf8mb4_bin NULL;
+
+-- CreateIndex
+CREATE INDEX `OtpChallenge_clientHash_createdAt_idx` ON `OtpChallenge`(`clientHash`, `createdAt`);

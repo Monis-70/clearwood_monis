@@ -23,6 +23,33 @@ export const otpChallengeRepository = {
     return prisma.otpChallenge.count({ where: { destination, createdAt: { gte: since } } });
   },
 
+  /** A-020: codes one client was sent since `since` - for one destination, or for all of them. */
+  countForClientSince(clientHash: string, since: Date, destination?: string): Promise<number> {
+    return prisma.otpChallenge.count({
+      where: { clientHash, createdAt: { gte: since }, ...(destination ? { destination } : {}) },
+    });
+  },
+
+  /**
+   * A-020: destinations sent at least `ceiling` codes since `since`, the busiest first. `expiresAt`
+   * is never before `createdAt`, so its index bounds the scan to codes of the last hour and later.
+   */
+  async busyDestinations(
+    since: Date,
+    ceiling: number,
+    take: number,
+  ): Promise<{ destination: string; sent: number }[]> {
+    const rows = await prisma.$queryRaw<{ destination: string; sent: bigint | number }[]>`
+      SELECT destination, COUNT(*) AS sent
+      FROM OtpChallenge
+      WHERE expiresAt >= ${since} AND createdAt >= ${since}
+      GROUP BY destination
+      HAVING COUNT(*) >= ${ceiling}
+      ORDER BY sent DESC, destination ASC
+      LIMIT ${take}`;
+    return rows.map((row) => ({ destination: row.destination, sent: Number(row.sent) }));
+  },
+
   create(data: Prisma.OtpChallengeUncheckedCreateInput): Promise<OtpChallenge> {
     return prisma.otpChallenge.create({ data });
   },

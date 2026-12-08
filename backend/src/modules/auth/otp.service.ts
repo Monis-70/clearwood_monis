@@ -1,15 +1,24 @@
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 
 import type { OtpChannel, OtpPurpose } from '@shared/enums';
+import type { PaymentAttentionOtpDto } from '@shared/types/order';
 
 import { env, otpDevCodeEnabled } from '../../config/env';
+import { logger } from '../../config/logger';
 import { otpSender } from '../../container';
 import { otpChallengeRepository } from '../../repositories/otpChallenge.repository';
 import { AppError } from '../../utils/AppError';
 
+import { throttleClient } from './signInThrottle.service';
+
 /**
  * Six-digit codes, hashed at rest, single-use, rate-limited on both send and verify.
  * Comparison is constant time so the code cannot be guessed digit by digit.
+ *
+ * A-020 (lead decision D5): sends are budgeted per REQUESTER - the client (an IPv4 address, or an
+ * IPv6 /64) for one destination and in all - so nobody can use up the codes of somebody else's
+ * number; the destination-wide ceiling is cost protection only, logged at error level and put on
+ * the attention queue when it is reached.
  */
 
 export interface OtpIssueResult {
@@ -39,9 +48,46 @@ function generateCode(length: number): string {
 /** A destination gets this many codes' worth of guesses per hour, however many codes it asks for. */
 const GUESS_BUDGET_CODES = 2;
 
+const HOUR_MS = 3_600_000;
+
+/** The most destinations the attention queue lists at once. */
+const ATTENTION_MAX = 100;
+
+function tooMany(): AppError {
+  return new AppError(429, 'OTP_RATE_LIMITED', 'Too many codes requested — try again later');
+}
+
 export const otpService = {
   channelFor(destination: string): OtpChannel {
     return destination.includes('@') ? 'EMAIL' : 'SMS';
+  },
+
+  /**
+   * A-020: OTP_CEILING_REACHED entries of the attention queue - every number or address sent
+   * OTP_DESTINATION_MAX_PER_HOUR codes or more in the last hour, the busiest first.
+   */
+  async attention(): Promise<PaymentAttentionOtpDto[]> {
+    const ceiling = env.OTP_DESTINATION_MAX_PER_HOUR;
+    const busy = await otpChallengeRepository.busyDestinations(
+      new Date(Date.now() - HOUR_MS),
+      ceiling,
+      ATTENTION_MAX,
+    );
+    return busy.map(({ destination, sent }) => ({
+      kind: 'OTP_CEILING_REACHED' as const,
+      orderId: null,
+      orderNumber: null,
+      reason:
+        `${sent} one-time codes were sent to ${destination} in the last hour, the most allowed ` +
+        `(${ceiling}): until the hour has passed nobody can get a code for it, its owner ` +
+        'included. Each person asking has a small budget of their own, so this took several ' +
+        'browsers or networks: someone may be sending codes to this number or address on ' +
+        'purpose. Nothing to do unless it keeps happening.',
+      canRetry: false,
+      destination,
+      sent,
+      ceiling,
+    }));
   },
 
   async issue(input: {
@@ -68,17 +114,38 @@ export const otpService = {
       }
     }
 
-    const hourAgo = new Date(Date.now() - 3_600_000);
+    const hourAgo = new Date(Date.now() - HOUR_MS);
+    const client = throttleClient(input.ip ?? undefined);
+
+    // A-020: the requester's own budgets, for this destination and in all...
+    const [byClientHere, byClient] = await Promise.all([
+      otpChallengeRepository.countForClientSince(client.hash, hourAgo, destination),
+      otpChallengeRepository.countForClientSince(client.hash, hourAgo),
+    ]);
+    if (byClientHere >= env.OTP_MAX_PER_HOUR || byClient >= env.OTP_CLIENT_MAX_PER_HOUR) {
+      throw tooMany();
+    }
+
+    // ...and the destination's ceiling, from every client together: cost protection only.
     const sentThisHour = await otpChallengeRepository.countSince(destination, hourAgo);
-    if (sentThisHour >= env.OTP_MAX_PER_HOUR) {
-      throw new AppError(429, 'OTP_RATE_LIMITED', 'Too many codes requested — try again later');
+    if (sentThisHour >= env.OTP_DESTINATION_MAX_PER_HOUR) {
+      logger.error(
+        {
+          channel,
+          sent: sentThisHour,
+          ceiling: env.OTP_DESTINATION_MAX_PER_HOUR,
+          client: client.label,
+        },
+        'one-time code ceiling reached',
+      );
+      throw tooMany();
     }
 
     // A-002 — a fresh code must not buy a fresh set of guesses: guesses are budgeted per
     // destination across every code sent to it in the hour.
     const guessed = await otpChallengeRepository.attemptsSince(destination, hourAgo);
     if (guessed >= env.OTP_MAX_ATTEMPTS * GUESS_BUDGET_CODES) {
-      throw new AppError(429, 'OTP_RATE_LIMITED', 'Too many codes requested — try again later');
+      throw tooMany();
     }
 
     await otpChallengeRepository.consumeOutstanding(destination, input.purpose);
@@ -97,6 +164,7 @@ export const otpService = {
       expiresAt,
       resendCount: sentThisHour,
       ip: input.ip ?? null,
+      clientHash: client.hash,
     });
 
     await otpSender.send({

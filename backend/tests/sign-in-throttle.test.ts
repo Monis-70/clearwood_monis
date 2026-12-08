@@ -542,3 +542,93 @@ describe('failures from many clients raise an alarm, never a lock (A-020, D5)', 
     expect(await prisma.auditLog.count({ where: { action: 'SIGN_IN_ALARM' } })).toBe(before + 1);
   });
 });
+
+/* ------------------------------------------------- one-time codes: per-requester budgets */
+
+describe('one-time codes are budgeted per requester, with a high destination ceiling (A-020)', () => {
+  let nextPhone = 0;
+  /** A number nobody else in this file asks codes for. */
+  const freshPhone = (): string => {
+    nextPhone += 1;
+    return `91977${String(Date.now() % 1e5).padStart(5, '0')}${String(nextPhone).padStart(3, '0')}`;
+  };
+
+  const ask = (phone: string, from: string) =>
+    request(proxied)
+      .post(`${API}/auth/otp/request`)
+      .set('X-Forwarded-For', from)
+      .send({ phone, purpose: 'LOGIN' });
+
+  /** The resend cooldown is real and per number: step past it as time would. */
+  const pastResend = (phone: string) =>
+    prisma.otpChallenge.updateMany({
+      where: { destination: phone },
+      data: { lastSentAt: new Date(Date.now() - 600_000) },
+    });
+
+  it('lets another client ask for a code after one client used up its budget for the number', async () => {
+    const phone = freshPhone();
+    const [spender, owner] = [client(), client()];
+
+    for (let sent = 1; sent <= env.OTP_MAX_PER_HOUR; sent += 1) {
+      expect((await ask(phone, spender)).status).toBe(200);
+      await pastResend(phone);
+    }
+    const refused = await ask(phone, spender);
+    expect(refused.status).toBe(429);
+    expect(refused.body.error.code).toBe('OTP_RATE_LIMITED');
+
+    const own = await ask(phone, owner);
+    expect(own.status, JSON.stringify(own.body)).toBe(200);
+  });
+
+  it('gives one client OTP_CLIENT_MAX_PER_HOUR codes an hour, whatever the numbers', async () => {
+    const from = client();
+    for (let sent = 1; sent <= env.OTP_CLIENT_MAX_PER_HOUR; sent += 1) {
+      const answer = await ask(freshPhone(), from);
+      expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+    }
+    const refused = await ask(freshPhone(), from);
+    expect(refused.status).toBe(429);
+    expect(refused.body.error.code).toBe('OTP_RATE_LIMITED');
+
+    expect((await ask(freshPhone(), client())).status).toBe(200);
+  }, 60_000);
+
+  it('stops at the destination ceiling, with an error log and an attention entry', async () => {
+    const auth = await superAdmin();
+    const phone = freshPhone();
+    const errorLog = vi.spyOn(logger, 'error');
+
+    let sent = 0;
+    while (sent < env.OTP_DESTINATION_MAX_PER_HOUR) {
+      const from = client();
+      for (let n = 0; n < env.OTP_MAX_PER_HOUR && sent < env.OTP_DESTINATION_MAX_PER_HOUR; n += 1) {
+        expect((await ask(phone, from)).status).toBe(200);
+        await pastResend(phone);
+        sent += 1;
+      }
+    }
+
+    const refused = await ask(phone, client());
+    expect(refused.status).toBe(429);
+    expect(refused.body.error.code).toBe('OTP_RATE_LIMITED');
+    expect(
+      errorLog.mock.calls.filter((call) => call[1] === 'one-time code ceiling reached'),
+    ).toHaveLength(1);
+
+    const queue = await request(app).get(`${API}/admin/payments/attention`).set(auth);
+    expect(queue.status, JSON.stringify(queue.body)).toBe(200);
+    const entry = (queue.body.data.oneTimeCodes as { destination: string }[]).find(
+      (candidate) => candidate.destination === phone,
+    );
+    expect(entry).toMatchObject({
+      kind: 'OTP_CEILING_REACHED',
+      sent: env.OTP_DESTINATION_MAX_PER_HOUR,
+      ceiling: env.OTP_DESTINATION_MAX_PER_HOUR,
+      orderId: null,
+      canRetry: false,
+    });
+    expect((entry as unknown as { reason: string }).reason).toContain(phone);
+  }, 60_000);
+});

@@ -38,6 +38,7 @@ import {
   webhookEventRepository,
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
+import { otpService } from '../auth/otp.service';
 import { signInThrottleService } from '../auth/signInThrottle.service';
 import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
 
@@ -257,7 +258,7 @@ export const paymentAdminService = {
    * Route transfers refused or never answered, Razorpay events that ran out of attempts, orders
    * whose follow-up steps keep failing (A-029), cash on delivery not recorded (A-038) and
    * background updates that failed on every attempt (A-129); and, with no order, accounts failing
-   * to sign in from many clients (A-020).
+   * to sign in from many clients and numbers at the ceiling of one-time codes (A-020).
    */
   async needsAttention(): Promise<PaymentAttentionDto> {
     const now = Date.now();
@@ -275,6 +276,7 @@ export const paymentAdminService = {
       uncollected,
       dead,
       signIns,
+      oneTimeCodes,
     ] = await Promise.all([
       refundRepository.needsAttention(cutoff),
       transferReversalRepository.needsAttention(),
@@ -291,8 +293,10 @@ export const paymentAdminService = {
       ),
       // A-129 - background updates that ran out of attempts.
       outboxRepository.dead(OUTBOX_ATTENTION_LIMIT),
-      // A-020 (D5) - accounts failing to sign in from many clients.
+      // A-020 (D5) - accounts failing to sign in from many clients, and numbers at the ceiling
+      // of one-time codes.
       signInThrottleService.attention(),
+      otpService.attention(),
     ]);
 
     const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {
@@ -459,6 +463,7 @@ export const paymentAdminService = {
         };
       }),
       signIns,
+      oneTimeCodes,
     };
 
     return {

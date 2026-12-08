@@ -297,6 +297,11 @@ export const PAYMENT_ATTENTION_KINDS = [
    * Nobody is locked out; each client is slowed down on its own.
    */
   'SIGN_IN_MANY_CLIENTS',
+  /**
+   * A-020 (D5): a number or address was sent the hourly ceiling of one-time codes
+   * (OTP_DESTINATION_MAX_PER_HOUR) from several clients; nobody can get a code for it this hour.
+   */
+  'OTP_CEILING_REACHED',
 ] as const;
 export type PaymentAttentionKind = (typeof PAYMENT_ATTENTION_KINDS)[number];
 export const PaymentAttentionKind = enumFrom(PAYMENT_ATTENTION_KINDS);

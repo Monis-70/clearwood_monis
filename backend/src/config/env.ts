@@ -206,7 +206,19 @@ const envSchema = z
     OTP_LENGTH: z.coerce.number().int().min(4).max(8).default(6),
     OTP_TTL_SECONDS: z.coerce.number().int().min(30).max(3600).default(300),
     OTP_RESEND_COOLDOWN_SECONDS: z.coerce.number().int().min(10).max(600).default(45),
+    /**
+     * A-020 (lead decision D5): codes are budgeted per REQUESTER, so nobody can use up another
+     * person's: this many an hour for one number or address from one client (an IPv4 address,
+     * or an IPv6 /64)...
+     */
     OTP_MAX_PER_HOUR: z.coerce.number().int().min(1).max(50).default(5),
+    /** ...this many an hour from one client, whatever the numbers and addresses... */
+    OTP_CLIENT_MAX_PER_HOUR: z.coerce.number().int().min(1).max(1_000).default(30),
+    /**
+     * ...and, from every client together, this many an hour for one number or address: cost
+     * protection only, high, logged at error level and put on the attention queue when reached.
+     */
+    OTP_DESTINATION_MAX_PER_HOUR: z.coerce.number().int().min(1).max(500).default(20),
     OTP_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
     SMS_API_KEY: z.string().min(1).optional(),
     SMS_SENDER_ID: z.string().min(1).optional(),
@@ -565,6 +577,22 @@ const envSchema = z
         code: z.ZodIssueCode.custom,
         path: ['LOGIN_COOLDOWN_SECONDS'],
         message: `must be at most LOGIN_LOCK_MINUTES (${value.LOGIN_LOCK_MINUTES}) in seconds, the longest a sign-in cooldown lasts`,
+      });
+    }
+
+    // A-020: a requester's budget for one number sits under both ceilings, or it means nothing.
+    if (value.OTP_MAX_PER_HOUR > value.OTP_DESTINATION_MAX_PER_HOUR) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['OTP_MAX_PER_HOUR'],
+        message: `must be at most OTP_DESTINATION_MAX_PER_HOUR (${value.OTP_DESTINATION_MAX_PER_HOUR}), the ceiling for one number or address`,
+      });
+    }
+    if (value.OTP_MAX_PER_HOUR > value.OTP_CLIENT_MAX_PER_HOUR) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['OTP_MAX_PER_HOUR'],
+        message: `must be at most OTP_CLIENT_MAX_PER_HOUR (${value.OTP_CLIENT_MAX_PER_HOUR}), the budget of one client`,
       });
     }
 

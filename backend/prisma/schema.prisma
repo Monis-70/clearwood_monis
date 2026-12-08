@@ -1289,11 +1289,15 @@ model OtpChallenge {
   lastSentAt    DateTime  @default(now())
   resendCount   Int       @default(0)
   ip            String?   @db.VarChar(45)
+  /// A-020 - SHA-256 (hex) of the requesting client's limiter key (an IPv4 address, or an IPv6
+  /// /64): codes are budgeted per requester. NULL on codes sent before it was kept. utf8mb4_bin.
+  clientHash    String?   @db.Char(64)
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
   @@index([destination, purpose])
   @@index([expiresAt])
+  @@index([clientHash, createdAt])
 }
 
 /// Single-use links: password reset, email verification, admin invite. Hashes only.

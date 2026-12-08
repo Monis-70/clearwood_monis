@@ -49,6 +49,11 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
     why: 'digest of the client a sign-in throttle counts (A-020), part of a unique key',
   },
   {
+    table: 'OtpChallenge',
+    column: 'clientHash',
+    why: 'digest of the client that asked for a code: its per-requester budget (A-020)',
+  },
+  {
     table: 'AdminJob',
     column: 'dedupeHash',
     why: 'digest of a job kind and its options, unique while the job is queued or running',
