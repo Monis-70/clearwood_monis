@@ -67,3 +67,56 @@ export function qtyLimit(product: ProductLimit, room: Room, inCart: number): App
     { limit: room.limit, field: 'qty', productId: product.id, inCart },
   );
 }
+
+type CustomizationUnit = 'bytes' | 'depth' | 'keys';
+
+const CUSTOMIZATION_LIMITS: Record<CustomizationUnit, () => { limit: number; message: string }> = {
+  bytes: () => ({
+    limit: env.CART_CUSTOMIZATION_MAX_BYTES,
+    message: `A customization can take at most ${env.CART_CUSTOMIZATION_MAX_BYTES} bytes`,
+  }),
+  depth: () => ({
+    limit: env.CART_CUSTOMIZATION_MAX_DEPTH,
+    message: `A customization can nest at most ${env.CART_CUSTOMIZATION_MAX_DEPTH} levels deep`,
+  }),
+  keys: () => ({
+    limit: env.CART_CUSTOMIZATION_MAX_KEYS,
+    message: `A customization can hold at most ${env.CART_CUSTOMIZATION_MAX_KEYS} keys`,
+  }),
+};
+
+function customizationTooLarge(unit: CustomizationUnit): AppError {
+  const { limit, message } = CUSTOMIZATION_LIMITS[unit]();
+  return new AppError(422, 'CUSTOMIZATION_TOO_LARGE', message, {
+    field: 'customization',
+    unit,
+    limit,
+  });
+}
+
+/**
+ * A-025 - a line's customization is stored as it arrives (and copied onto the order), so it is
+ * bounded before anything reads it, for a guest and a customer alike: its JSON in UTF-8 bytes, the
+ * objects and arrays nested inside each other, and the object keys at every depth.
+ */
+export function assertCustomizationBounded(customization: unknown): void {
+  if (customization === null || customization === undefined) return;
+
+  if (Buffer.byteLength(JSON.stringify(customization), 'utf8') > env.CART_CUSTOMIZATION_MAX_BYTES) {
+    throw customizationTooLarge('bytes');
+  }
+
+  let keys = 0;
+  const walk = (value: unknown, depth: number): void => {
+    if (value === null || typeof value !== 'object') return;
+    if (depth > env.CART_CUSTOMIZATION_MAX_DEPTH) throw customizationTooLarge('depth');
+
+    const children = Array.isArray(value) ? value : Object.values(value as object);
+    if (!Array.isArray(value)) {
+      keys += children.length;
+      if (keys > env.CART_CUSTOMIZATION_MAX_KEYS) throw customizationTooLarge('keys');
+    }
+    for (const child of children) walk(child, depth + 1);
+  };
+  walk(customization, 1);
+}

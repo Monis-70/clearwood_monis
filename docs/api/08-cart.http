@@ -62,6 +62,19 @@ Content-Type: application/json
   "qty": 1
 }
 
+### 5b. A-025 — a customization nested deeper than CART_CUSTOMIZATION_MAX_DEPTH (5) is 422
+### CUSTOMIZATION_TOO_LARGE, `details { field: "customization", unit: "depth", limit: 5 }`. So is
+### one past CART_CUSTOMIZATION_MAX_BYTES (UTF-8 bytes of its JSON, unit "bytes") or
+### CART_CUSTOMIZATION_MAX_KEYS (keys at every depth, unit "keys"); nothing is stored.
+POST {{api}}/cart/items
+Content-Type: application/json
+
+{
+  "productId": "{{productId}}",
+  "variantId": "{{beigeCotton}}",
+  "customization": { "a": { "b": { "c": { "d": { "e": { "f": 1 } } } } } }
+}
+
 ### 6. Read it back: two lines, a full PriceBreakdown, issues and priceChanges.
 ### A-049: a line whose product was trashed (or whose variant was deleted) stays, with
 ### `availability: "UNAVAILABLE"`, priced at 0, outside the totals and blocking checkout.

@@ -1938,3 +1938,89 @@ describe('cart limits, kept by the write that would break them (A-097)', () => {
     expect((await guest.post('/cart/validate')).status).toBe(200);
   });
 });
+
+/* ------------------------------------------------- A-025: a customization is bounded */
+
+describe('a customization is bounded, for guests and customers alike (A-025)', () => {
+  /** `levels` objects, each inside the one before. */
+  function nested(levels: number): Record<string, unknown> {
+    let value: Record<string, unknown> = { leaf: 1 };
+    for (let level = 1; level < levels; level += 1) value = { level: value };
+    return value;
+  }
+
+  /** `total` keys counted at every depth: two groups and the keys inside them. */
+  function keyed(total: number): Record<string, unknown> {
+    const inner = total - 2;
+    const group = (from: number, count: number) =>
+      Object.fromEntries(Array.from({ length: count }, (_, index) => [`k${from + index}`, 1]));
+    const front = Math.floor(inner / 2);
+    return { front: group(0, front), back: group(front, inner - front) };
+  }
+
+  const add = (customization: unknown) => ({
+    productId: sofa.id,
+    variantId: sofa.variantA,
+    customization,
+  });
+
+  it('refuses a 1 MB customization from a guest and stores nothing', async () => {
+    const guest = new Guest();
+    const refused = await guest.post('/cart/items', add({ engraving: 'x'.repeat(1_000_000) }));
+
+    expect(refused.status, JSON.stringify(refused.body).slice(0, 300)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'CUSTOMIZATION_TOO_LARGE',
+      details: { field: 'customization', unit: 'bytes', limit: env.CART_CUSTOMIZATION_MAX_BYTES },
+    });
+    expect((await guest.get('/cart')).body.data.lines).toEqual([]);
+  });
+
+  it('refuses a customization nested too deep, or with too many keys at any depth', async () => {
+    const guest = new Guest();
+    const deep = await guest.post('/cart/items', add(nested(env.CART_CUSTOMIZATION_MAX_DEPTH + 1)));
+    expect(deep.status, JSON.stringify(deep.body).slice(0, 300)).toBe(422);
+    expect(deep.body.error.details).toEqual({
+      field: 'customization',
+      unit: 'depth',
+      limit: env.CART_CUSTOMIZATION_MAX_DEPTH,
+    });
+
+    const wide = await guest.post('/cart/items', add(keyed(env.CART_CUSTOMIZATION_MAX_KEYS + 1)));
+    expect(wide.status, JSON.stringify(wide.body).slice(0, 300)).toBe(422);
+    expect(wide.body.error.details).toEqual({
+      field: 'customization',
+      unit: 'keys',
+      limit: env.CART_CUSTOMIZATION_MAX_KEYS,
+    });
+  });
+
+  it('measures a signed-in customer’s customization in bytes, not characters', async () => {
+    const session = await customer(`cart.a025.${Date.now().toString(36)}@example.com`);
+    // Fewer characters than the limit, more bytes: "é" is two bytes in UTF-8.
+    const engraving = 'é'.repeat(Math.floor(env.CART_CUSTOMIZATION_MAX_BYTES / 2) + 10);
+    expect(engraving.length).toBeLessThan(env.CART_CUSTOMIZATION_MAX_BYTES);
+
+    const refused = await as(session).post(`${API}/cart/items`).send(add({ engraving }));
+    expect(refused.status, JSON.stringify(refused.body).slice(0, 300)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'CUSTOMIZATION_TOO_LARGE',
+      details: { field: 'customization', unit: 'bytes' },
+    });
+  });
+
+  it('keeps a customization at every limit', async () => {
+    const guest = new Guest();
+    // {"e":"…"} is the text stored: eight bytes around the value.
+    const bytes = { e: 'x'.repeat(env.CART_CUSTOMIZATION_MAX_BYTES - 8) };
+    for (const customization of [
+      bytes,
+      nested(env.CART_CUSTOMIZATION_MAX_DEPTH),
+      keyed(env.CART_CUSTOMIZATION_MAX_KEYS),
+    ]) {
+      const kept = await guest.post('/cart/items', add(customization));
+      expect(kept.status, JSON.stringify(kept.body).slice(0, 300)).toBe(201);
+    }
+    expect((await guest.get('/cart')).body.data.lines).toHaveLength(3);
+  });
+});

@@ -215,7 +215,10 @@ registry.registerPath({
       'VARIANT_NOT_RESOLVABLE; CART_TOO_MANY_LINES (every line counts, saved ones too); ' +
         'CART_QTY_LIMIT (nothing more of this product fits: `details { limit, field, productId, ' +
         'inCart }`). A product’s maximum holds across its lines; a quantity over what fits is ' +
-        'lowered to it (A-097)',
+        'lowered to it (A-097). CUSTOMIZATION_TOO_LARGE: `customization` is past ' +
+        'CART_CUSTOMIZATION_MAX_BYTES (UTF-8 bytes of its JSON), _MAX_DEPTH (levels of nesting) or ' +
+        '_MAX_KEYS (keys at every depth), `details { field: "customization", unit: "bytes" | ' +
+        '"depth" | "keys", limit }` (A-025)',
     ),
   },
 });

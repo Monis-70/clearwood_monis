@@ -23,7 +23,7 @@ import { optionAvailabilityService } from '../storefront/optionAvailability.serv
 
 import type { CartOwner } from './cartIdentity';
 import { cartIdentity, isGuestActivityStale } from './cartIdentity';
-import { qtyLimit, roomFor, tooManyLines } from './cartLimits';
+import { assertCustomizationBounded, qtyLimit, roomFor, tooManyLines } from './cartLimits';
 import { cartPricingService, parseOptions } from './cartPricing.service';
 import { cartValidationService, type LineFacts } from './cartValidation.service';
 import { assertVersion, writeCart } from './cartWriter';
@@ -460,6 +460,8 @@ export const cartService = {
    * the wishlist and the cart), CATALOG_ONLY included, not only the search set.
    */
   async resolveLine(input: CartAddItemInput) {
+    assertCustomizationBounded(input.customization);
+
     const product = input.productId
       ? await storefrontRepository.findDetailById(input.productId)
       : await this.findBySlug(input.slug!);
