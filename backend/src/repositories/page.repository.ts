@@ -52,10 +52,11 @@ export interface LiveFilter {
  * - From its published revision: a live status, a published revision, inside its window; found
  *   by the live revision's slug, type and noIndex.
  * - From its rows: a page the previous release published or scheduled that has no revision
- *   pointer yet (neither the deploy snapshot, `npm run cms:snapshot-live`, nor a write has
- *   reached it), by that release's own rule (PUBLISHED from `publishedAt`, or at once; SCHEDULED
- *   from `publishedAt`), until `expiresAt`; found by its own slug, type and noIndex. Nothing a
- *   customer sees changes on deploy, whether or not the snapshot has run.
+ *   pointer yet (neither the deploy snapshot - the worker's `cms-snapshot-live` job or
+ *   `npm run cms:snapshot-live` - nor a write has reached it), by that release's own rule
+ *   (PUBLISHED from `publishedAt`, or at once; SCHEDULED from `publishedAt`), until `expiresAt`;
+ *   found by its own slug, type and noIndex. Nothing a customer sees changes on deploy, whether or
+ *   not the snapshot has run.
  */
 export function livePageWhere(now: Date, filter: LiveFilter = {}): Prisma.PageWhereInput {
   const { slug, type, indexable } = filter;

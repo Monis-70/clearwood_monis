@@ -29,6 +29,11 @@ export const JOB_CODES = {
   cartCleanup: 'cart-cleanup',
   /** A-187 - the storefront's popularity scores, daily; the admin's click runs under its lease. */
   popularityRecompute: 'popularity-recompute',
+  /**
+   * D3 (A-052) - gives each page the previous release published, scheduled or unpublished its
+   * live revision from its rows; idle once every page has one.
+   */
+  cmsSnapshotLive: 'cms-snapshot-live',
 } as const;
 
 export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];

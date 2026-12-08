@@ -762,6 +762,46 @@ describe('a page not yet given its revision is served from its rows (D3)', () =>
   });
 });
 
+/* -------------------------------------- D3: the cms-snapshot-live job settles them */
+
+describe('the cms-snapshot-live job gives such pages their revision without a person (D3)', () => {
+  it('settles a page the previous release published, then finds nothing and logs that at debug', async () => {
+    const { scheduledJobs } = await import('../src/jobs/definitions');
+    const { runJob } = await import('../src/jobs/jobRunner');
+    const job = scheduledJobs().find((entry) => entry.code === 'cms-snapshot-live');
+    expect(job, 'cms-snapshot-live is not offered').toBeDefined();
+
+    const words = `Settled by the job ${TAG}`;
+    const page = await legacyPage('PUBLISHED', words, new Date(Date.now() - HOUR));
+    const info = vi.spyOn(logger, 'info');
+    const debug = vi.spyOn(logger, 'debug');
+    const completed = (spy: typeof info) =>
+      spy.mock.calls.filter(
+        ([context, message]) =>
+          message === 'job run completed' &&
+          (context as { job?: string }).job === 'cms-snapshot-live',
+      ).length;
+
+    const first = await runJob(job!, { force: true });
+    expect(first.ran).toBe(true);
+    expect(first.result).toMatchObject({ failed: 0 });
+    expect((first.result as { live: number }).live).toBeGreaterThanOrEqual(1);
+    expect(await prisma.page.findUniqueOrThrow({ where: { id: page.id } })).toMatchObject({
+      publishedRevisionId: expect.any(String),
+      liveSlug: page.slug,
+    });
+    expect(completed(info)).toBe(1);
+    await catalogCacheService.invalidateCmsPages();
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain(words);
+
+    // Every page settled: the next run is one read that finds nothing, logged at debug.
+    const idle = await runJob(job!, { force: true });
+    expect(idle.result).toEqual({ visited: 0, live: 0, scheduled: 0, cleared: 0, failed: 0 });
+    expect(completed(debug)).toBe(1);
+    expect(completed(info)).toBe(1);
+  });
+});
+
 /* ------------------------------------- D3: unpublished changes and Discard changes */
 
 describe('a live page says it has unpublished changes, and they can be discarded (D3)', () => {

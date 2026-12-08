@@ -991,12 +991,16 @@ export const pagePublicationService = {
    * The deploy snapshot: every page the previous release published, scheduled or unpublished is
    * given the revision pointers this release reads, from its current rows (`settleLegacyPage`).
    * Until then such a page is served from its rows (`livePageWhere`), so nothing a customer sees
-   * changes on deploy whenever this runs. The seed and `npm run cms:snapshot-live` run it; a
-   * page's first write settles that page (`settleForWrite`). Idempotent: a settled page is not
-   * visited again, so a run with nothing to settle is one indexed read. Each page is isolated: one
-   * that cannot be settled is logged and counted, and stays served from its rows.
+   * changes on deploy whenever this runs. The seed and `npm run cms:snapshot-live` run it to the
+   * end; the worker's `cms-snapshot-live` job one bounded batch per run (`maxBatches`, with its
+   * `keepAlive` between pages); a page's first write settles that page (`settleForWrite`).
+   * Idempotent: a settled page is not visited again, so a run with nothing to settle is one
+   * indexed read. Each page is isolated: one that cannot be settled is logged and counted, and
+   * stays served from its rows.
    */
-  async snapshotLegacyPages(options: { batchSize?: number } = {}): Promise<{
+  async snapshotLegacyPages(
+    options: { batchSize?: number; maxBatches?: number; keepAlive?: () => Promise<void> } = {},
+  ): Promise<{
     visited: number;
     live: number;
     scheduled: number;
@@ -1004,12 +1008,15 @@ export const pagePublicationService = {
     failed: number;
   }> {
     const batchSize = Math.max(1, options.batchSize ?? 100);
+    const maxBatches = options.maxBatches ?? Number.POSITIVE_INFINITY;
     const outcome = { visited: 0, live: 0, scheduled: 0, cleared: 0, failed: 0 };
     let afterId: string | null = null;
 
-    for (;;) {
+    for (let batch = 0; batch < maxBatches; batch += 1) {
       const rows = await pageRepository.findPublicationDrift(afterId, batchSize);
       for (const row of rows) {
+        // A job's run stops here once its time is up (JobTimeoutError), never inside a page.
+        await options.keepAlive?.();
         outcome.visited += 1;
         try {
           const result = await this.settleLegacyPage(row.id);

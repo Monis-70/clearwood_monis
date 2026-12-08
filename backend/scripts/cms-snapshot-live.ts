@@ -1,8 +1,8 @@
 // D3 (A-052): gives every page the previous release published, scheduled or unpublished the
 // revision pointers this release reads, from its current rows, all at once. Nothing requires it:
 // until a page has its revision it is served from its rows, exactly as the previous release served
-// it, and the page's first write settles it too (docs/DB_MIGRATION_PLAN.md, the CMS publication
-// section).
+// it, and the worker's `cms-snapshot-live` job (the same snapshot, a batch an hour) or the page's
+// first write settles it (docs/DB_MIGRATION_PLAN.md, the CMS publication section).
 //
 //   npm run cms:snapshot-live --workspace backend
 //

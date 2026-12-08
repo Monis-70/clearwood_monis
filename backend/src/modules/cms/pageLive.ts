@@ -24,8 +24,8 @@ const warnedFromRows = new Set<string>();
 /**
  * D3 - a live page the previous release left without a revision pointer (the deploy snapshot has
  * not reached it yet) is shown from its rows, exactly as that release showed it. Logged once per
- * page at warn: the page's first write or `npm run cms:snapshot-live` gives it its revision, after
- * which it is served from that, unchanged.
+ * page at warn: the worker's `cms-snapshot-live` job, the page's first write or
+ * `npm run cms:snapshot-live` gives it its revision, after which it is served from that, unchanged.
  */
 function fromRows(page: PageWithBlocks): PageSnapshot {
   if (!warnedFromRows.has(page.id)) {

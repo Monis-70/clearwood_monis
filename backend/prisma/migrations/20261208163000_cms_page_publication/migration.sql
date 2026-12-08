@@ -11,9 +11,10 @@
 --   PageBlock.version                               optimistic locking for one block's edits
 --
 -- No data step here: a page with no revision pointer yet is served from its rows, exactly as the
--- previous release served it, until it is given its live revision: by its first write, or for
--- every page at once by `npm run cms:snapshot-live --workspace backend` (idempotent, batched; it
--- also takes up anything the previous release published meanwhile). Roll back with DROP INDEX and
+-- previous release served it, until it is given its live revision: by the worker's
+-- `cms-snapshot-live` job, by its first write, or for every page at once by
+-- `npm run cms:snapshot-live --workspace backend` (idempotent, batched; each also takes up anything
+-- the previous release published meanwhile). Roll back with DROP INDEX and
 -- DROP COLUMN, after publishing or discarding unpublished changes: the previous release reads the
 -- rows as the live page. `contentHash` (a digest) compares bytes, utf8mb4_bin, like every opaque
 -- value (src/db/caseSensitiveColumns.ts).

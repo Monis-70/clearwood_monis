@@ -5,6 +5,7 @@ import {
   type CartCleanupOptions,
   type CartCleanupRun,
 } from '../modules/cart/cartExpiry.service';
+import { pagePublicationService } from '../modules/cms/pagePublication.service';
 import { reaperService, type ReapRun } from '../modules/lifecycle/reaper.service';
 import { retentionService, type PurgeRun } from '../modules/lifecycle/retention.service';
 import { checkoutService } from '../modules/orders/checkout.service';
@@ -250,6 +251,37 @@ export const cartCleanupJob: JobDefinition<CartCleanupRun, CartCleanupJobInput> 
     }),
 };
 
+/**
+ * D3 (A-052) - a page the previous release published, scheduled or unpublished without a revision
+ * pointer is served from its rows until it is settled; this settles up to a batch of them per run
+ * (`npm run cms:snapshot-live` settles every one at once), so nothing has to be run by hand after
+ * a deploy. Its work is its first run, within the jitter of the worker's start; from then on a run
+ * is one indexed read that finds nothing, logged at debug. Hourly takes up anything the previous
+ * release published during a slow reload, after that first run.
+ */
+export const cmsSnapshotLiveJob: JobDefinition<{
+  visited: number;
+  live: number;
+  scheduled: number;
+  cleared: number;
+  failed: number;
+}> = {
+  code: JOB_CODES.cmsSnapshotLive,
+  description:
+    'Gives each page the previous release published, scheduled or unpublished its live revision from its rows; idle once every page has one.',
+  intervalSeconds: 3_600,
+  jitterSeconds: 120,
+  leaseSeconds: 120,
+  timeoutSeconds: 90,
+  batchSize: 100,
+  run: (context) =>
+    pagePublicationService.snapshotLegacyPages({
+      batchSize: context.batchSize,
+      maxBatches: 1,
+      keepAlive: context.keepAlive,
+    }),
+};
+
 /** Every job the runner offers; a listing interval of 0 switches that one off. */
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
@@ -264,6 +296,7 @@ export function scheduledJobs(): JobDefinition<unknown, never>[] {
     stuckJobReaperJob as JobDefinition<unknown, never>,
     cartCleanupJob as JobDefinition<unknown, never>,
     popularityRecomputeJob as JobDefinition<unknown, never>,
+    cmsSnapshotLiveJob as JobDefinition<unknown, never>,
   ];
   if (env.LISTING_RECONCILE_INTERVAL_SECONDS > 0) {
     jobs.push(listingReconcileJob as JobDefinition<unknown, never>);
