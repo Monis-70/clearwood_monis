@@ -358,6 +358,12 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/ndr/{id}/action`,
   tags: ['Admin fulfilment'],
   summary: 'Admin: reattempt delivery or send it back',
+  description:
+    'A decision for a parcel whose delivery failed and that still waits on one: the shipment must ' +
+    'be UNDELIVERED, otherwise 422 NDR_NOT_ACTIONABLE with details { ndrId, shipmentNumber, ' +
+    'shipmentStatus } and nothing is recorded or asked of the courier (A-088). An NDR is settled ' +
+    'with its parcel: RESOLVED once the parcel is DELIVERED, CLOSED once it is back with us, ' +
+    'cancelled or lost; acting on a settled one is 409 NDR_ALREADY_RESOLVED.',
   security: [{ adminBearer: [] }],
   request: {
     params: idParamSchema,

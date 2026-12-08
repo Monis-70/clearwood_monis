@@ -51,6 +51,22 @@ export const ndrService = {
     const shipment = await shipmentRepository.findById(record.shipmentId);
     if (!shipment) throw AppError.notFound('Shipment not found');
 
+    // A-088 - a decision is for a parcel that failed delivery and still waits on one. Acted on
+    // after the parcel moved on, RETURN would ask the courier to bring back a parcel it is
+    // delivering or has delivered.
+    if (shipment.status !== 'UNDELIVERED') {
+      throw new AppError(
+        422,
+        'NDR_NOT_ACTIONABLE',
+        `Shipment ${shipment.shipmentNumber} is ${shipment.status}: its failed delivery is no longer waiting on a decision`,
+        {
+          ndrId: record.id,
+          shipmentNumber: shipment.shipmentNumber,
+          shipmentStatus: shipment.status,
+        },
+      );
+    }
+
     let providerAccepted = false;
 
     if (shipment.awbNumber) {
@@ -98,8 +114,9 @@ export const ndrService = {
       actedAt: new Date(),
     });
 
-    // RTO is a real movement of goods, so the shipment follows the decision.
-    if (input.action === 'RETURN' && shipment.status !== 'RTO_INITIATED') {
+    // RTO is a real movement of goods, so the shipment (UNDELIVERED, checked above) follows the
+    // decision.
+    if (input.action === 'RETURN') {
       await trackingService
         .setStatus(
           shipment.shipmentNumber,
@@ -121,13 +138,5 @@ export const ndrService = {
     );
 
     return { ...updated, providerAccepted };
-  },
-
-  /** Closes an NDR that the courier resolved on its own (a later attempt succeeded). */
-  async resolve(shipmentId: string): Promise<void> {
-    const open = await ndrRepository.openFor(shipmentId);
-    if (!open) return;
-
-    await ndrRepository.update(open.id, { status: 'RESOLVED' });
   },
 };

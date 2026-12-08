@@ -41,6 +41,7 @@ import {
   deriveFulfilledQuantities,
   deriveFulfillmentStatus,
   deriveOrderStatus,
+  isTerminal,
   NOT_CANCELLABLE_STATUSES,
   shipmentAllowedActions,
 } from './shipmentStateMachine';
@@ -1099,6 +1100,12 @@ export const shipmentService = {
           tx,
         );
       }
+    }
+
+    // A-088 - a parcel at its end has no delivery problem left to decide: delivered after all, or
+    // closed with it (back with us, cancelled, lost).
+    if (isTerminal(to)) {
+      await ndrRepository.settleFor(shipment.id, to === 'DELIVERED' ? 'RESOLVED' : 'CLOSED', tx);
     }
 
     await auditService.recordStatusChangeIn(tx, {

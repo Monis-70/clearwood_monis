@@ -291,6 +291,22 @@ export const ndrRepository = {
     });
   },
 
+  /**
+   * A-088 - a parcel that reached its end settles every delivery problem still waiting on an
+   * outcome (open, decided, or sent back): RESOLVED when it was delivered after all, CLOSED
+   * otherwise.
+   */
+  settleFor(
+    shipmentId: string,
+    status: 'RESOLVED' | 'CLOSED',
+    tx: Prisma.TransactionClient = prisma,
+  ) {
+    return tx.ndrRecord.updateMany({
+      where: { shipmentId, status: { in: ['OPEN', 'ACTION_REQUESTED', 'RTO'] } },
+      data: { status },
+    });
+  },
+
   async list(query: NdrListQuery) {
     const where: Prisma.NdrRecordWhereInput = query.status ? { status: query.status } : {};
 

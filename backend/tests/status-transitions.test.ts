@@ -760,3 +760,67 @@ describe('a parcel out for delivery or after a failed attempt can be stopped (A-
     expect((await orderRepository.findById(parcel.orderId))!.status).toBe('SHIPPED');
   });
 });
+
+/* ------------------------------------- A-088: a delivery problem ends with its parcel */
+
+describe('a delivery problem ends with its parcel, and is decided only while it is one (A-088)', () => {
+  const ndrOf = (shipmentNumber: string) =>
+    prisma.ndrRecord.findFirstOrThrow({ where: { shipment: { shipmentNumber } } });
+
+  it('resolves the NDR when the reattempt delivers the parcel', async () => {
+    const parcel = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY', 'UNDELIVERED']);
+    const ndr = await ndrOf(parcel.shipmentNumber);
+    expect(ndr.status).toBe('OPEN');
+
+    const decided = await post(`/ndr/${ndr.id}/action`, { action: 'REATTEMPT' });
+    expect(decided.status, JSON.stringify(decided.body)).toBe(200);
+    for (const status of ['OUT_FOR_DELIVERY', 'DELIVERED'] as const) {
+      await trackingService.setStatus(
+        parcel.shipmentNumber,
+        { status, isCustomerVisible: true },
+        STAFF,
+      );
+    }
+
+    expect((await ndrOf(parcel.shipmentNumber)).status).toBe('RESOLVED');
+  });
+
+  it('closes the NDR of a parcel that came back to us', async () => {
+    const parcel = await parcelThrough([
+      'PICKED_UP',
+      'OUT_FOR_DELIVERY',
+      'UNDELIVERED',
+      'RTO_INITIATED',
+      'RTO_DELIVERED',
+    ]);
+
+    expect((await ndrOf(parcel.shipmentNumber)).status).toBe('CLOSED');
+  });
+
+  it('refuses a decision for a parcel no longer waiting on one, and asks nothing of anybody', async () => {
+    // The courier went out again on its own: the parcel is on its way, its NDR still open.
+    const parcel = await parcelThrough([
+      'PICKED_UP',
+      'OUT_FOR_DELIVERY',
+      'UNDELIVERED',
+      'OUT_FOR_DELIVERY',
+    ]);
+    const ndr = await ndrOf(parcel.shipmentNumber);
+
+    const refused = await post(`/ndr/${ndr.id}/action`, { action: 'RETURN' });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'NDR_NOT_ACTIONABLE',
+      details: { shipmentNumber: parcel.shipmentNumber, shipmentStatus: 'OUT_FOR_DELIVERY' },
+    });
+    expect((await ndrOf(parcel.shipmentNumber)).status, 'no decision recorded').toBe('OPEN');
+    expect(
+      (
+        await prisma.shipment.findUniqueOrThrow({
+          where: { shipmentNumber: parcel.shipmentNumber },
+        })
+      ).status,
+      'the parcel is not sent back',
+    ).toBe('OUT_FOR_DELIVERY');
+  });
+});

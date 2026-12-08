@@ -203,3 +203,16 @@ POST {{api}}/admin/shipments/{{outShipment}}/cancel
 Content-Type: application/json
 
 { "reason": "The customer asked us to stop it" }
+
+### ---------------------------------------------- failed deliveries (NDR, A-088)
+
+@ndrId = paste-an-ndr-id-from-GET-/admin/ndr
+
+### 21. Decide a failed delivery: only while its parcel is UNDELIVERED. Once the parcel moved on
+### (out for delivery again, delivered, back with us) this is 422 NDR_NOT_ACTIONABLE and nothing is
+### recorded or asked of the courier. An NDR settles with its parcel: RESOLVED when it is
+### delivered, CLOSED when it comes back, is cancelled or is lost.
+POST {{api}}/admin/ndr/{{ndrId}}/action
+Content-Type: application/json
+
+{ "action": "REATTEMPT" }
