@@ -503,6 +503,42 @@ describe('import / export', () => {
     expect(imported.status).toBe('DRAFT');
   });
 
+  it('refuses at the dry run a cell longer than the admin API takes (A-023 class)', async () => {
+    const header =
+      'sku,slug,name,productType,status,visibility,brandSlug,taxClassCode,basePriceRupees,compareAtPriceRupees,primaryCategorySlug,categorySlugs,shortDescription,description,warrantyMonths,weightGrams,lengthMm,widthMm,heightMm,seoTitle,seoDescription,searchKeywords';
+    const sku = `IMP-LONG-${Date.now()}`;
+    createdProductSkus.push(sku);
+    const cells: Record<string, string> = {
+      sku,
+      name: 'Imported Long Title',
+      productType: 'SIMPLE',
+      status: 'DRAFT',
+      visibility: 'PUBLIC',
+      basePriceRupees: '100',
+      // Product.seoTitle holds 255 and the admin API takes 180: this passed the dry run and
+      // failed only at commit, in the database's words and on no column.
+      seoTitle: 't'.repeat(256),
+    };
+    const csv = [
+      header,
+      header
+        .split(',')
+        .map((column) => cells[column] ?? '')
+        .join(','),
+    ].join('\n');
+
+    const dryRun = await post(superAdmin, '/api/v1/admin/catalog/import/PRODUCT')
+      .field('dryRun', 'true')
+      .attach('files', Buffer.from(csv), 'products.csv');
+
+    expect(dryRun.status, JSON.stringify(dryRun.body).slice(0, 500)).toBe(201);
+    expect(dryRun.body.data.status).toBe('FAILED_VALIDATION');
+    expect(dryRun.body.data.errors).toEqual([
+      expect.objectContaining({ row: 2, column: 'seoTitle' }),
+    ]);
+    expect(await prisma.product.count({ where: { sku } })).toBe(0);
+  });
+
   it('requires the entity-specific permission', async () => {
     const csv = [
       'variantSku,stockQty,reservedQty,lowStockThreshold,allowBackorder',

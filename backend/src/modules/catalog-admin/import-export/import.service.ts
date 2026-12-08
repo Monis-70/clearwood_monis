@@ -16,7 +16,10 @@ import type { Permission } from '@shared/enums';
 import { MAX_CATEGORY_DEPTH, PRICE_ADJUSTMENT_SCOPE_FK } from '@shared/schemas/catalog';
 import {
   attributeValueCreateSchema,
+  categoryCreateSchema,
   priceAdjustmentCreateSchema,
+  productCreateSchema,
+  variantCreateSchema,
   type ImportJobListQuery,
 } from '@shared/schemas/catalogAdmin';
 import type { ImportJobDto, ImportRowErrorDto } from '@shared/types/catalogAdmin';
@@ -324,6 +327,26 @@ function parseRow<S extends z.ZodTypeAny>(
 }
 
 /**
+ * The free-text cells a writer stores as they come, checked as the admin API checks the same field:
+ * above all their length, so a cell its column cannot hold fails the dry run on that column, never
+ * the commit in the database's words (the A-023 class).
+ */
+function checkText(
+  data: Record<string, string>,
+  shape: z.ZodRawShape,
+  columns: readonly string[],
+): void {
+  for (const column of columns) {
+    const value = data[column];
+    if (!value) continue;
+    const parsed = shape[column]!.safeParse(value);
+    if (!parsed.success) {
+      throw new RowError(column, `${column}: ${parsed.error.issues[0]!.message}`);
+    }
+  }
+}
+
+/**
  * `attributeCodes` / `attributeValueCodes` (pipe-separated, aligned - the export's format) as
  * option pairs. Both empty or both omitted: the variant's options are left as they are.
  */
@@ -392,6 +415,15 @@ const writers: Record<ImportEntity, Writer> = {
     if (!data.name && (!existing || c.has('name'))) {
       throw new RowError('name', 'name is required');
     }
+    checkText(data, productCreateSchema.shape, [
+      'sku',
+      'name',
+      'shortDescription',
+      'description',
+      'seoTitle',
+      'seoDescription',
+      'searchKeywords',
+    ]);
 
     const productType = c.oneOf('productType', PRODUCT_TYPES);
     const visibility = c.oneOf('visibility', VISIBILITIES);
@@ -546,6 +578,7 @@ const writers: Record<ImportEntity, Writer> = {
     if (existing?.deletedAt) {
       throw new RowError('sku', `"${data.sku}" belongs to a deleted variant`);
     }
+    checkText(data, variantCreateSchema.shape, ['sku', 'name', 'barcode']);
 
     const pricePaise = c.paise('priceRupees');
     const compareAtPricePaise = c.paise('compareAtPriceRupees');
@@ -657,6 +690,12 @@ const writers: Record<ImportEntity, Writer> = {
     if (!data.name && (!existing || c.has('name'))) {
       throw new RowError('name', 'name is required');
     }
+    checkText(data, categoryCreateSchema.shape, [
+      'name',
+      'shortDescription',
+      'seoTitle',
+      'seoDescription',
+    ]);
 
     const kind = c.oneOf('kind', CATEGORY_KINDS);
     const position = c.int('position');
