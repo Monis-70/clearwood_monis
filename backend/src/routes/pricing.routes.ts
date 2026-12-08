@@ -137,6 +137,14 @@ const priceBreakdownSchema = registry.register(
     roundingPaise: z.number().int(),
     grandTotalPaise: z.number().int(),
     appliedCouponCode: z.string().optional(),
+    appliedCouponAutomatic: z
+      .boolean()
+      .optional()
+      .describe(
+        'F1: true when `appliedCouponCode` is an automatic coupon: no code was entered, and of ' +
+          'the live automatic coupons this buyer may use it charges least. Absent otherwise; a ' +
+          'code the shopper enters takes its place',
+      ),
     appliedRuleIds: z
       .array(z.string())
       .describe(

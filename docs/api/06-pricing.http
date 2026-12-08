@@ -213,6 +213,38 @@ Idempotency-Key: coupon-create-http-001
 ###
 @couponId = {{newCoupon.response.body.data.id}}
 
+### 14b. F1 - an automatic coupon (`isAutoApply: true`) applies to a quote with no code entered,
+### checked like a typed code (active, inside its window, uses left, its customer group, first
+### order, once per buyer) and then judged on the cart (its lines, minimum spend, the stacking
+### rules). Of several, the one whose price charges least wins (a tie keeps the older); the
+### breakdown names it in `appliedCouponCode` with `appliedCouponAutomatic: true`, and the admin's
+### simulator traces the ones passed over. A code the shopper enters takes its place. Placing the
+### order claims its use like a typed code's; when another order took its last use at the same
+### moment, the placement answers 409 PRICE_CHANGED with the price without it.
+# @name autoCoupon
+POST {{api}}/admin/pricing/coupons
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{
+  "code": "HTTPAUTO10",
+  "name": "REST client demo — 10% off, automatically",
+  "type": "PERCENT",
+  "valueBp": 1000,
+  "isStackable": true,
+  "isAutoApply": true
+}
+
+###
+POST {{api}}/pricing/quote
+Content-Type: application/json
+
+{ "items": [{ "slug": "{{slug}}", "qty": 1 }] }
+
+###
+DELETE {{api}}/admin/pricing/coupons/{{autoCoupon.response.body.data.id}}
+X-CSRF-Token: {{csrf}}
+
 ### 15. Redemption list for that coupon
 GET {{api}}/admin/pricing/coupons/{{couponId}}/redemptions
 

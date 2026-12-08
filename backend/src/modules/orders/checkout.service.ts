@@ -140,6 +140,13 @@ const PLACEMENT_TX_TIMEOUT_MS = 15_000;
 /** The ids of the rules (and the coupon) an order's price applied, as the order froze them. */
 const appliedIdsColumn = jsonColumn<string[]>(undefined, 'Order.appliedRuleIdsJson');
 
+/** F1 - the reservation's refusals that mean an automatic coupon can no longer be had. */
+const AUTO_COUPON_REFUSALS = new Set([
+  'COUPON_EXHAUSTED',
+  'COUPON_NOT_ACTIVE',
+  'COUPON_NOT_ELIGIBLE',
+]);
+
 export interface CheckoutOwner {
   customerId: string | null;
   sessionId: string | null;
@@ -732,11 +739,16 @@ export const checkoutService = {
       settings,
       codIdentity: cod.identity,
     }).catch(async (error: unknown) => {
-      // F2 - an order placed at the same moment took the last use of a rule this one was priced
-      // with: this placement rolled back whole, and is priced again without it, as any other
-      // price change is (L1/L2). A fresh request scope, so the rules are read again rather than
-      // taken from this request's memo of them.
-      if (!(error instanceof AppError) || error.code !== DISCOUNT_RULE_USED_UP) throw error;
+      // F1, F2 - an automatic offer this placement was priced with is gone: another order placed
+      // at the same moment took a rule's or an automatic coupon's last use, or the buyer can no
+      // longer use that coupon. The shopper chose neither, so this is a price change like any
+      // other (L1/L2): the placement rolled back whole and is priced again without it, in a fresh
+      // request scope so the offers are read again rather than taken from this request's memo.
+      const offerGone =
+        error instanceof AppError &&
+        (error.code === DISCOUNT_RULE_USED_UP ||
+          (priced.appliedCouponAutomatic === true && AUTO_COUPON_REFUSALS.has(error.code)));
+      if (!offerGone) throw error;
       const current = await requestScope.run(() => this.quote(cart, owner.customerId, contact));
       throw new AppError(409, 'PRICE_CHANGED', 'The price changed while you were checking out', {
         previousTotalPaise: session.quotedTotalPaise,

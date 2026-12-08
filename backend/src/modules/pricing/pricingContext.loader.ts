@@ -1,7 +1,10 @@
+import type { Coupon } from '@prisma/client';
+
 import type { PricingChannel } from '@shared/enums';
 import type {
   PricingAdjustment,
   PricingContext,
+  PricingCoupon,
   PricingCustomerGroup,
   PricingLineContext,
   PricingPriceListItem,
@@ -523,13 +526,18 @@ export const pricingContextLoader = {
       ? await discountService.findCouponByCode(input.couponCode)
       : null;
 
-    const [autoCoupons, discountRules, isFirstOrder] = await Promise.all([
+    const [autoCouponRows, discountRules, isFirstOrder] = await Promise.all([
       /*
        * Keyed without `now`: the three quotes behind one page are milliseconds apart, and pricing
        * every line of a response against ONE rule set is more consistent than re-reading windows
-       * that could straddle a boundary mid-request.
+       * that could straddle a boundary mid-request. F1 - automatic coupons only when no code was
+       * entered: a code the shopper enters takes their place.
        */
-      requestScope.once('pricing:autoCoupons', () => discountService.autoApplyCoupons(input.now)),
+      input.couponCode
+        ? Promise.resolve([])
+        : requestScope.once('pricing:autoCouponRows', () =>
+            discountService.autoApplyCoupons(input.now),
+          ),
       requestScope.once('pricing:discountRules', () =>
         discountService.activeDiscountRules(input.now),
       ),
@@ -538,17 +546,21 @@ export const pricingContextLoader = {
 
     // A-004 — a coupon is priced only while it is usable NOW, not because a cart still holds it;
     // the cart-dependent conditions (minimum spend, stacking) are the engine's, at the coupon step.
-    const coupon =
-      found &&
-      !(await discountService.rejectionNow(found, {
+    const usableNow = async (candidate: Coupon) =>
+      !(await discountService.rejectionNow(candidate, {
         now: input.now,
         customerId,
         contact: buyerContact,
         customerGroupId: customerGroup?.id ?? null,
         isFirstOrder,
-      }))
-        ? found
-        : null;
+      }));
+
+    const coupon = found && (await usableNow(found)) ? found : null;
+    // F1 - an automatic coupon meets the same checks: used up, another group's, a repeat buyer's.
+    const autoCoupons: PricingCoupon[] = [];
+    for (const candidate of autoCouponRows) {
+      if (await usableNow(candidate)) autoCoupons.push(discountService.toPricingCoupon(candidate));
+    }
 
     return {
       settings,

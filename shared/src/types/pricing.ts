@@ -91,6 +91,12 @@ export interface PriceBreakdown {
   codFeePaise?: number;
   appliedCouponCode?: string;
   /**
+   * F1 - true when `appliedCouponCode` is an automatic coupon (`isAutoApply`): no code was entered,
+   * and of the live automatic coupons this buyer may use it is the one that charges least. Absent
+   * otherwise. A code the shopper enters takes its place.
+   */
+  appliedCouponAutomatic?: boolean;
+  /**
    * A-167 - the automatic discount rules, and the coupon, that changed this price: a discount
    * taken or delivery made free. A rule that did not match, or matched and gave nothing, is not
    * named.

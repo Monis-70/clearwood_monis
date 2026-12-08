@@ -2067,6 +2067,77 @@ describe('the uses of an automatic discount rule (F2)', () => {
   });
 });
 
+describe('an automatic coupon at checkout (F1)', () => {
+  it('claims its use with the order like a typed code; the race for its last use prices the loser again', async () => {
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: `AUTOLAST${TAG}`.toUpperCase(),
+        name: 'The last automatic use',
+        type: 'PERCENT',
+        valueBp: 1000,
+        usageLimit: 1,
+        isStackable: true,
+        isAutoApply: true,
+      },
+    });
+
+    try {
+      // Neither shopper entered a code: both checkouts were quoted with the automatic coupon.
+      const late = await readySession('vani-dining-bench');
+      const early = await readySession('sukhad-foam-mattress');
+      expect(late.session.breakdown.appliedCouponCode).toBe(coupon.code);
+      expect(early.session.breakdown.appliedCouponCode).toBe(coupon.code);
+
+      const realTakeHolds = checkoutService.takeHolds.bind(checkoutService);
+      let lateInside!: () => void;
+      const lateReached = new Promise<void>((resolve) => (lateInside = resolve));
+      let resume!: () => void;
+      const gate = new Promise<void>((resolve) => (resume = resolve));
+      vi.spyOn(checkoutService, 'takeHolds').mockImplementationOnce(async (...args) => {
+        lateInside();
+        await gate;
+        return realTakeHolds(...args);
+      });
+
+      const lateResponse = place(late.shopper, late.session.id, 'RAZORPAY');
+      await lateReached;
+      const earlyResponse = await place(early.shopper, early.session.id, 'RAZORPAY');
+      resume();
+      const lost = await lateResponse;
+
+      // The winner's order carries it and holds its one use, as a typed code's would.
+      expect(earlyResponse.status, JSON.stringify(earlyResponse.body)).toBe(201);
+      const won = await prisma.order.findUniqueOrThrow({
+        where: { id: earlyResponse.body.data.orderId },
+      });
+      expect(won.couponCode).toBe(coupon.code);
+      expect(won.discountPaise).toBeGreaterThan(0);
+      const redemptions = await prisma.couponRedemption.findMany({
+        where: { couponId: coupon.id },
+      });
+      expect(redemptions.map((row) => [row.orderId, row.status])).toStrictEqual([
+        [won.id, 'RESERVED'],
+      ]);
+      expect((await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } })).usedCount).toBe(
+        1,
+      );
+
+      // The shopper never chose it, so losing it is a price change, not a coupon refusal.
+      expect(lost.status, JSON.stringify(lost.body)).toBe(409);
+      expect(lost.body.error.code).toBe('PRICE_CHANGED');
+      expect(lost.body.error.details.breakdown.appliedCouponCode).toBeUndefined();
+      expect(lost.body.error.details.currentTotalPaise).toBeGreaterThan(
+        lost.body.error.details.previousTotalPaise,
+      );
+    } finally {
+      await prisma.coupon.update({
+        where: { id: coupon.id },
+        data: { isActive: false, deletedAt: new Date() },
+      });
+    }
+  });
+});
+
 describe('placing an order is one transaction (A-027)', () => {
   const heldOn = (variantId: string) =>
     prisma.stockReservation.count({ where: { variantId, status: 'RESERVED' } });

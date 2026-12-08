@@ -448,7 +448,62 @@ export function couponDiscountFor(coupon: PricingCoupon, eligibleSubtotalPaise: 
 
 /* -------------------------------------------------------------- the engine */
 
+/**
+ * F1 - with no code entered, the loader hands over the live automatic coupons this buyer may use
+ * (`autoCoupons`, already past the checks that do not depend on the cart). Each is tried through
+ * the whole pipeline, meeting the coupon step a typed code meets (its lines, its minimum spend, the
+ * stacking rules), and the one whose price charges least is applied - so a free-delivery
+ * threshold, or a free-delivery coupon, is weighed exactly. A tie keeps the earlier coupon (the
+ * loader's order); none that applies leaves the price without one.
+ */
 export function calculate(
+  context: PricingContext,
+  request: PriceRequest,
+  options: CalculateOptions = {},
+): CalculateResult {
+  if (context.coupon || context.autoCoupons.length === 0) {
+    return priceOnce(context, request, options);
+  }
+
+  const trial = { ...options, collectTrace: false };
+  let chosen: PricingCoupon | null = null;
+  let lowest = priceOnce(context, request, trial).breakdown.grandTotalPaise;
+  const passedOver: { coupon: PricingCoupon; reason: string }[] = [];
+
+  for (const candidate of context.autoCoupons) {
+    const { breakdown } = priceOnce({ ...context, coupon: candidate }, request, trial);
+    if (!breakdown.appliedCouponCode) {
+      passedOver.push({ coupon: candidate, reason: 'it does not apply to this cart' });
+    } else if (breakdown.grandTotalPaise < lowest) {
+      if (chosen)
+        passedOver.push({ coupon: chosen, reason: 'another automatic coupon saves more' });
+      chosen = candidate;
+      lowest = breakdown.grandTotalPaise;
+    } else {
+      passedOver.push({
+        coupon: candidate,
+        reason: chosen ? 'another automatic coupon saves more' : 'it saves nothing on this cart',
+      });
+    }
+  }
+
+  const result = priceOnce({ ...context, coupon: chosen }, request, options);
+  if (chosen) result.breakdown.appliedCouponAutomatic = true;
+  if (options.collectTrace) {
+    for (const { coupon, reason } of passedOver) {
+      result.trace.push({
+        step: 'coupon',
+        ruleId: coupon.id,
+        ruleName: `Coupon ${coupon.code} (automatic)`,
+        matched: false,
+        reason,
+      });
+    }
+  }
+  return result;
+}
+
+function priceOnce(
   context: PricingContext,
   request: PriceRequest,
   options: CalculateOptions = {},

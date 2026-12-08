@@ -81,8 +81,12 @@ export const discountService = {
     });
   },
 
-  async autoApplyCoupons(now: Date): Promise<PricingCoupon[]> {
-    const rows = await prisma.coupon.findMany({
+  /**
+   * F1 - the live automatic coupons, earliest first (the engine keeps the earlier one on a tie).
+   * The caller puts each through `rejectionNow`, as a typed code is.
+   */
+  async autoApplyCoupons(now: Date): Promise<Coupon[]> {
+    return prisma.coupon.findMany({
       where: {
         ...notDeleted,
         isActive: true,
@@ -92,9 +96,8 @@ export const discountService = {
           { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
         ],
       },
-      orderBy: { createdAt: 'asc' },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
-    return rows.map(toPricingCoupon);
   },
 
   async activeDiscountRules(now: Date): Promise<PricingDiscountRule[]> {

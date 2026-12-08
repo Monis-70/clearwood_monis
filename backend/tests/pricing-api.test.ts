@@ -1515,6 +1515,126 @@ describe('a pricing record that could never apply is refused (A-167 sibling)', (
   });
 });
 
+describe('automatic coupons (F1)', () => {
+  interface Quote {
+    subtotalPaise: number;
+    discountPaise: number;
+    grandTotalPaise: number;
+    appliedCouponCode?: string;
+    appliedCouponAutomatic?: boolean;
+    appliedRuleIds: string[];
+    lines: { components: { sourceId?: string; amountPaise: number }[] }[];
+  }
+
+  let sequence = 0;
+  const code = (prefix: string) => `${prefix}${Date.now().toString(36).toUpperCase()}${++sequence}`;
+
+  async function quote(couponCode?: string): Promise<Quote> {
+    const response = await request(app)
+      .post('/api/v1/pricing/quote')
+      .send({ items: [{ slug: demoSlug, qty: 1 }], pincode: '400001', couponCode });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    return response.body.data as Quote;
+  }
+
+  async function coupon(body: Record<string, unknown>): Promise<{ id: string; code: string }> {
+    const created = await as(superAdmin)
+      .post('/api/v1/admin/pricing/coupons')
+      .send({ name: 'F1 probe', isStackable: true, ...body });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    return created.body.data as { id: string; code: string };
+  }
+
+  const takenBy = (breakdown: Quote, id: string) =>
+    breakdown.lines
+      .flatMap((row) => row.components)
+      .filter((part) => part.sourceId === id)
+      .reduce((total, part) => total - part.amountPaise, 0);
+
+  const remove = (id: string) => as(superAdmin).delete(`/api/v1/admin/pricing/coupons/${id}`);
+
+  it('takes 10 % off a quote with no code, gives way to a code entered, and stops once used up', async () => {
+    const plain = await quote();
+    expect(plain.appliedCouponCode).toBeUndefined();
+
+    const auto = await coupon({
+      code: code('AUTOTEN'),
+      type: 'PERCENT',
+      valueBp: 1000,
+      isAutoApply: true,
+    });
+    const typed = await coupon({ code: code('TYPED'), type: 'FIXED', valuePaise: 10_000 });
+
+    try {
+      const discounted = await quote();
+      expect(discounted.appliedCouponCode).toBe(auto.code);
+      expect(discounted.appliedCouponAutomatic).toBe(true);
+      expect(discounted.appliedRuleIds).toContain(auto.id);
+      const eligible = plain.subtotalPaise - plain.discountPaise;
+      expect(eligible).toBeGreaterThan(0);
+      expect(takenBy(discounted, auto.id)).toBe(Math.round(eligible / 10));
+      expect(discounted.grandTotalPaise).toBeLessThan(plain.grandTotalPaise);
+
+      // A code the shopper enters takes its place.
+      const entered = await quote(typed.code);
+      expect(entered.appliedCouponCode).toBe(typed.code);
+      expect(entered.appliedCouponAutomatic).toBeUndefined();
+      expect(takenBy(entered, auto.id)).toBe(0);
+
+      // Used up, it is no longer offered.
+      await prisma.coupon.update({ where: { id: auto.id }, data: { usageLimit: 1, usedCount: 1 } });
+      const usedUp = await quote();
+      expect(usedUp.appliedCouponCode).toBeUndefined();
+      expect(usedUp.grandTotalPaise).toBe(plain.grandTotalPaise);
+    } finally {
+      await remove(auto.id);
+      await remove(typed.id);
+    }
+  });
+
+  it('applies the automatic coupon that charges least, and the simulator says which', async () => {
+    const plain = await quote();
+    const eligible = plain.subtotalPaise - plain.discountPaise;
+    // Created first, so it would win a tie: it must lose on what it saves.
+    const smaller = await coupon({
+      code: code('AUTOSMALL'),
+      type: 'PERCENT',
+      valueBp: 500,
+      isAutoApply: true,
+    });
+    const larger = await coupon({
+      code: code('AUTOLARGE'),
+      type: 'FIXED',
+      valuePaise: Math.round(eligible / 10),
+      isAutoApply: true,
+    });
+
+    try {
+      const best = await quote();
+      expect(best.appliedCouponCode).toBe(larger.code);
+      expect(takenBy(best, larger.id)).toBe(Math.round(eligible / 10));
+      expect(takenBy(best, smaller.id)).toBe(0);
+
+      const simulated = await as(superAdmin)
+        .post('/api/v1/admin/pricing/simulate')
+        .send({ items: [{ slug: demoSlug, qty: 1 }], pincode: '400001', includeTrace: true });
+      expect(simulated.status, JSON.stringify(simulated.body)).toBe(200);
+      expect(simulated.body.data.breakdown.appliedCouponCode).toBe(larger.code);
+      expect(simulated.body.data.trace).toContainEqual(
+        expect.objectContaining({
+          step: 'coupon',
+          ruleId: smaller.id,
+          matched: false,
+          reason: 'another automatic coupon saves more',
+        }),
+      );
+    } finally {
+      await remove(smaller.id);
+      await remove(larger.id);
+    }
+  });
+});
+
 describe('pricing rows name their product (UX-71, BC-62)', () => {
   interface Labelled {
     productId: string | null;
