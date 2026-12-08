@@ -286,6 +286,13 @@ export interface InventoryLedgerEntryDto {
   reason: InventoryReason;
   refType: string | null;
   refId: string | null;
+  /**
+   * UX-54 - the order the move is about, beside `refId`: an ORDER move's own order, a return's or
+   * a refund's (`refType` ReturnRequest, Refund) order; null for a move about no order. Answered
+   * by `GET /admin/catalog/variants/{id}/inventory`.
+   */
+  orderId?: string | null;
+  orderNumber?: string | null;
   note: string | null;
   actorType: string;
   actorId: string | null;

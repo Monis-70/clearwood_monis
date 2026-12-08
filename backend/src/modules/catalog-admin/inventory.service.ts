@@ -12,6 +12,7 @@ import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import { orderRepository } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
 
 import { isVariantAvailable } from './availability';
@@ -782,7 +783,20 @@ export const inventoryService = {
       prisma.inventoryLedger.count(args),
     ]);
 
-    return pageResult(items.map(toLedgerDto), total, query);
+    // UX-54: a move about an order (its own, or its return's or refund's) names the order.
+    const orders = await orderRepository.ordersForRefs(items);
+    return pageResult(
+      items.map((row) => {
+        const order = orders.get(`${row.refType}:${row.refId}`);
+        return {
+          ...toLedgerDto(row),
+          orderId: order?.orderId ?? null,
+          orderNumber: order?.orderNumber ?? null,
+        };
+      }),
+      total,
+      query,
+    );
   },
 
   async lowStock(query: LowStockQuery): Promise<PageResult<LowStockItemDto>> {

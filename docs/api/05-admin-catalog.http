@@ -194,7 +194,9 @@ X-CSRF-Token: {{csrf}}
 
 { "delta": -3, "expectedBalance": 999, "reason": "CORRECTION" }
 
-### 19. The ledger reads as a running balance
+### 19. The ledger reads as a running balance. UX-54: a move about an order names it beside `refId`
+### (`orderId`, `orderNumber`): an ORDER move's own order, a return's or a refund's order; null
+### otherwise.
 GET {{api}}/admin/catalog/variants/{{variantId}}/inventory?limit=20
 
 ### 20. Low stock report

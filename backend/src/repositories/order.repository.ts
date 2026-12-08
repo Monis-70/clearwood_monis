@@ -316,6 +316,59 @@ export const orderRepository = {
     return row !== null;
   },
 
+  /**
+   * UX-54 - the order behind each stock-move reference: an ORDER ref is the order itself, a
+   * ReturnRequest or Refund ref the order it belongs to. Keyed `refType:refId`; one query per kind
+   * of reference, however many moves.
+   */
+  async ordersForRefs(
+    refs: readonly { refType: string | null; refId: string | null }[],
+  ): Promise<Map<string, { orderId: string; orderNumber: string }>> {
+    const idsOf = (type: string) => [
+      ...new Set(refs.flatMap((ref) => (ref.refType === type && ref.refId ? [ref.refId] : []))),
+    ];
+    const [orders, returns, refunds] = await Promise.all([
+      idsOf('ORDER').length > 0
+        ? prisma.order.findMany({
+            where: { id: { in: idsOf('ORDER') } },
+            select: { id: true, orderNumber: true },
+          })
+        : Promise.resolve([]),
+      idsOf('ReturnRequest').length > 0
+        ? prisma.returnRequest.findMany({
+            where: { id: { in: idsOf('ReturnRequest') } },
+            select: { id: true, order: { select: { id: true, orderNumber: true } } },
+          })
+        : Promise.resolve([]),
+      idsOf('Refund').length > 0
+        ? prisma.refund.findMany({
+            where: { id: { in: idsOf('Refund') } },
+            select: { id: true, order: { select: { id: true, orderNumber: true } } },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    return new Map([
+      ...orders.map(
+        (row) => [`ORDER:${row.id}`, { orderId: row.id, orderNumber: row.orderNumber }] as const,
+      ),
+      ...returns.map(
+        (row) =>
+          [
+            `ReturnRequest:${row.id}`,
+            { orderId: row.order.id, orderNumber: row.order.orderNumber },
+          ] as const,
+      ),
+      ...refunds.map(
+        (row) =>
+          [
+            `Refund:${row.id}`,
+            { orderId: row.order.id, orderNumber: row.order.orderNumber },
+          ] as const,
+      ),
+    ]);
+  },
+
   async listForCustomer(
     customerId: string,
     query: MyOrderListQuery,

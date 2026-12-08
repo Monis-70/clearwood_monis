@@ -305,6 +305,63 @@ describe('reservations', () => {
     }
   });
 
+  it('names the order a stock move is about beside its id, through its return or refund too (UX-54)', async () => {
+    const variant = await freshVariant();
+    const [order, returned, refund] = await Promise.all([
+      prisma.order.findFirstOrThrow({ orderBy: { createdAt: 'asc' } }),
+      prisma.returnRequest.findFirstOrThrow({ include: { order: true } }),
+      prisma.refund.findFirstOrThrow({ include: { order: true } }),
+    ]);
+
+    await inventoryService.adjust(variant.id, { delta: 4, reason: 'PURCHASE' });
+    await inventoryService.adjust(variant.id, {
+      delta: -1,
+      reason: 'ORDER_FULFILLED',
+      refType: 'ORDER',
+      refId: order.id,
+    });
+    await inventoryService.adjust(variant.id, {
+      delta: 1,
+      reason: 'RETURN',
+      refType: 'ReturnRequest',
+      refId: returned.id,
+    });
+    await inventoryService.adjust(variant.id, {
+      delta: 1,
+      reason: 'CANCELLATION',
+      refType: 'Refund',
+      refId: refund.id,
+    });
+
+    const history = await request(app)
+      .get(`/api/v1/admin/catalog/variants/${variant.id}/inventory`)
+      .set('Cookie', superAdmin.header);
+    expect(history.status).toBe(200);
+
+    const byReason = new Map(
+      (
+        history.body.data as {
+          reason: string;
+          orderId: string | null;
+          orderNumber: string | null;
+        }[]
+      ).map((row) => [row.reason, { orderId: row.orderId, orderNumber: row.orderNumber }]),
+    );
+    expect(byReason.get('PURCHASE')).toEqual({ orderId: null, orderNumber: null });
+    expect(byReason.get('ORDER_FULFILLED')).toEqual({
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+    });
+    expect(byReason.get('RETURN')).toEqual({
+      orderId: returned.orderId,
+      orderNumber: returned.order.orderNumber,
+    });
+    expect(byReason.get('CANCELLATION')).toEqual({
+      orderId: refund.orderId,
+      orderNumber: refund.order.orderNumber,
+    });
+  });
+
   it('applies five identical keyed adjustments once when every key read beats every insert (A-003)', async () => {
     const variant = await freshVariant();
     const key = `adjust-race-${variant.id}`;
