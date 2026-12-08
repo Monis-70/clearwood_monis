@@ -165,6 +165,28 @@ describe('POST /api/v1/admin/media/upload', () => {
     expect(response.body.error.code).toBeTruthy();
   });
 
+  it('refuses a TIFF even when it arrives named and typed as a PNG (A-024)', async () => {
+    const tiff = await sharp({
+      create: { width: 1200, height: 900, channels: 3, background: '#5B4636' },
+    })
+      .tiff()
+      .toBuffer();
+    const before = await prisma.media.count();
+
+    const response = await request(app)
+      .post('/api/v1/admin/media/upload')
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach('files', tiff, { filename: 'scanned-swatch.png', contentType: 'image/png' });
+
+    expect(response.status).toBe(415);
+    expect(response.body.error).toMatchObject({
+      code: 'UNSUPPORTED_FILE_TYPE',
+      details: { fileName: 'scanned-swatch.png', declared: 'image/png' },
+    });
+    expect(await prisma.media.count()).toBe(before);
+  });
+
   it('requires the CSRF header', async () => {
     const response = await request(app)
       .post('/api/v1/admin/media/upload')

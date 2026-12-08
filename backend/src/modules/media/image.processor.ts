@@ -8,6 +8,19 @@ import { avifEnabled, blurhashEnabled, env } from '../../config/env';
 import { logger } from '../../config/logger';
 
 /**
+ * A-024 — libvips decodes far more than the upload validator accepts (TIFF, the VIPS format and
+ * whatever the next release adds; Ultra HDR arrived in 0.35), and advisories keep landing in those
+ * decoders. So every loader is blocked, process-wide and once, and only the families behind the
+ * accepted image types are let back in: JPEG (with its Ultra HDR gain-map flavour), PNG, WebP,
+ * GIF, HEIF for AVIF, and SVG. A type added to the validator needs its family added here.
+ */
+const ACCEPTED_LOADERS = ['Jpeg', 'Uhdr', 'Png', 'Webp', 'Gif', 'Nsgif', 'Heif', 'Svg'].map(
+  (family) => `VipsForeignLoad${family}`,
+);
+sharp.block({ operation: ['VipsForeignLoad'] });
+sharp.unblock({ operation: ACCEPTED_LOADERS });
+
+/**
  * sharp pipeline: auto-rotate from EXIF, then strip ALL metadata (privacy — location and camera
  * serials travel in photos), cap the original at MAX_IMAGE_DIMENSION, and derive the rendition
  * ladder from RENDITION_PRESETS. Renditions are never upscaled past the source.

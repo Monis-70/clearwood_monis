@@ -141,6 +141,49 @@ describe('image processing', () => {
   });
 });
 
+/**
+ * A-024 — libvips carries decoders the product never uses (TIFF, the VIPS format and more), and
+ * advisories keep landing in them. The upload validator refuses those types by their bytes; the
+ * pipeline refuses to decode them too, so a validator gap is not a path into a decoder.
+ */
+describe('image decoders (A-024)', () => {
+  const solid = (width: number, height: number) =>
+    sharp({ create: { width, height, channels: 3, background: '#B4613A' } });
+
+  it.each<[string, () => Promise<Buffer>]>([
+    ['image/jpeg', () => solid(96, 64).jpeg().toBuffer()],
+    ['image/png', () => solid(96, 64).png().toBuffer()],
+    ['image/webp', () => solid(96, 64).webp().toBuffer()],
+    ['image/avif', () => solid(96, 64).avif().toBuffer()],
+    ['image/gif', () => solid(96, 64).gif().toBuffer()],
+    [
+      'image/svg+xml',
+      async () =>
+        Buffer.from(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="64"><rect width="96" height="64"/></svg>',
+        ),
+    ],
+  ])('still decodes %s, which the upload validator accepts', async (mimeType, make) => {
+    const validated = await validateUpload({ buffer: await make(), originalName: 'swatch' });
+    expect(validated.mimeType).toBe(mimeType);
+
+    const original = await imageProcessor.prepareOriginal(validated.buffer, validated.mimeType);
+
+    expect({ width: original.width, height: original.height }).toEqual({ width: 96, height: 64 });
+  });
+
+  it('refuses to decode a TIFF, even one that reaches the pipeline as an allowed type', async () => {
+    const tiff = await solid(96, 64).tiff().toBuffer();
+    // G1: these really are TIFF bytes, so the refusals below are the pipeline's and not a fixture's.
+    expect(['II*\u0000', 'MM\u0000*']).toContain(tiff.subarray(0, 4).toString('latin1'));
+
+    await expect(imageProcessor.prepareOriginal(tiff, 'image/png')).rejects.toThrow(
+      /unsupported image format/i,
+    );
+    expect(await imageProcessor.probe(tiff)).toEqual({ width: null, height: null });
+  });
+});
+
 describe('storage keys and signed URLs', () => {
   it('builds a date-partitioned, collision-proof key', () => {
     const key = buildStorageKey({
