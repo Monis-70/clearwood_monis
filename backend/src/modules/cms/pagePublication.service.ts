@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 
 import type { PageScheduleInput } from '@shared/schemas/cms';
-import type { PageStatus } from '@shared/enums';
+import { PAGE_ACTIONS, type PageAction, type PageStatus } from '@shared/enums';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
@@ -9,6 +9,7 @@ import { catalogOutbox } from '../../events/catalogOutbox';
 import { outbox, runInTransaction, type OutboxTx } from '../../events/outbox';
 import { auditLogRepository } from '../../repositories/auditLog.repository';
 import {
+  pageBlockRepository,
   pageRepository,
   pageRevisionRepository,
   type PageRevisionRecord,
@@ -21,8 +22,16 @@ import type { AuditEntry } from '../auth/audit.service';
 
 import { blockValidator, type ValidatedBlock } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
+import { pageService } from './page.service';
 import { auditRowFor, SYSTEM_ACTOR, type Actor } from './pageAudit';
-import { contentHash, parseSnapshot, toSnapshot, type PageSnapshot } from './pageSnapshot';
+import {
+  blockRowsOf,
+  contentHash,
+  draftFieldsOf,
+  parseSnapshot,
+  toSnapshot,
+  type PageSnapshot,
+} from './pageSnapshot';
 
 /**
  * D3 (A-052) - page publication.
@@ -42,10 +51,13 @@ import { contentHash, parseSnapshot, toSnapshot, type PageSnapshot } from './pag
  * two writers to one page queue rather than interleave.
  */
 
-/** What staff (and the scheduled activation) can do to a page's publication. */
-export type PagePublicationAction = 'PUBLISH' | 'SCHEDULE' | 'UNPUBLISH' | 'ACTIVATE';
+/** What staff can do to a page's publication, and the system's own move (ACTIVATE). */
+export type PagePublicationAction = PageAction | 'ACTIVATE';
 
-/** S1 - the one transition table: the status each action moves a page to, from each status. */
+/**
+ * S1 - the one transition table: the status each action leaves a page in, from each status.
+ * DISCARD_CHANGES keeps the status: it puts the page's newest frozen revision back into the draft.
+ */
 export const PAGE_TRANSITIONS: Record<
   PageStatus,
   Partial<Record<PagePublicationAction, PageStatus>>
@@ -56,9 +68,15 @@ export const PAGE_TRANSITIONS: Record<
     PUBLISH: 'PUBLISHED',
     SCHEDULE: 'SCHEDULED',
     UNPUBLISH: 'DRAFT',
+    DISCARD_CHANGES: 'SCHEDULED',
     ACTIVATE: 'PUBLISHED',
   },
-  PUBLISHED: { PUBLISH: 'PUBLISHED', SCHEDULE: 'SCHEDULED', UNPUBLISH: 'DRAFT' },
+  PUBLISHED: {
+    PUBLISH: 'PUBLISHED',
+    SCHEDULE: 'SCHEDULED',
+    UNPUBLISH: 'DRAFT',
+    DISCARD_CHANGES: 'PUBLISHED',
+  },
   ARCHIVED: { PUBLISH: 'PUBLISHED', SCHEDULE: 'SCHEDULED' },
 };
 
@@ -66,7 +84,15 @@ const ACTION_WORDS: Record<PagePublicationAction, string> = {
   PUBLISH: 'published',
   SCHEDULE: 'scheduled',
   UNPUBLISH: 'unpublished',
+  DISCARD_CHANGES: 'reset to its published version',
   ACTIVATE: 'activated',
+};
+
+/** A page as the admin is shown it: the draft, and how it stands against what is live (D3). */
+export type PageView = PageWithBlocks & {
+  /** The draft differs from the revision it was last published or scheduled as. */
+  hasUnpublishedChanges: boolean;
+  allowedActions: PageAction[];
 };
 
 export interface PublishBlocker {
@@ -129,6 +155,28 @@ function targetOf(page: { id: string; status: string }, action: PagePublicationA
     );
   }
   return to;
+}
+
+/**
+ * The revision a page's draft is compared with (D3): the scheduled one while one waits (it is the
+ * newest frozen state), else the live one. None for a page that is not published or scheduled.
+ */
+function baselineIdOf(page: {
+  status: string;
+  publishedRevisionId: string | null;
+  scheduledRevisionId: string | null;
+}): string | null {
+  if (page.status !== 'PUBLISHED' && page.status !== 'SCHEDULED') return null;
+  return page.scheduledRevisionId ?? page.publishedRevisionId;
+}
+
+/** D10's pattern: what the transition table allows from this status, for staff. */
+function allowedActionsOf(status: string, hasUnpublishedChanges: boolean): PageAction[] {
+  const table = PAGE_TRANSITIONS[status as PageStatus] ?? {};
+  return PAGE_ACTIONS.filter(
+    (action) =>
+      table[action] !== undefined && (action !== 'DISCARD_CHANGES' || hasUnpublishedChanges),
+  );
 }
 
 /** S1 - the compare-and-set; a miss on a staff path is 409 with a stable code. */
@@ -424,6 +472,98 @@ export const pagePublicationService = {
 
     await cmsCacheService.invalidatePages();
     return this.reload(id);
+  },
+
+  /**
+   * Discard changes (D3): the page's newest frozen revision - the scheduled one, else the live
+   * one - goes back into the draft, fields and blocks (with their ids). The draft it replaces is
+   * kept as a revision first, so restoring that undoes the discard. Nothing to discard is the
+   * same answer again; a page that is not published or scheduled is refused (409).
+   */
+  async discard(id: string, actor: Actor = SYSTEM_ACTOR): Promise<PageWithBlocks> {
+    let discarded = false;
+
+    await runInTransaction(async (tx) => {
+      const page = await pageRepository.lockForWrite(id, tx);
+      if (!page) throw AppError.notFound('Page not found', { id });
+
+      const baselineId = baselineIdOf(page);
+      if (!baselineId || !PAGE_TRANSITIONS[page.status as PageStatus]?.DISCARD_CHANGES) {
+        throw new AppError(
+          409,
+          'NO_PUBLISHED_REVISION',
+          'This page is not published or scheduled, so there is no published version to go back to',
+          { id, status: page.status },
+        );
+      }
+
+      const revision = await pageRevisionRepository.findById(baselineId, tx);
+      const snapshot = revision ? parseSnapshot(revision.snapshotJson) : null;
+      if (!revision || !snapshot) {
+        throw new Error(`the revision ${baselineId} of page ${id} is unreadable`);
+      }
+      if (contentHash(toSnapshot(page)) === (revision.contentHash ?? contentHash(snapshot))) return;
+
+      const { revision: kept } = await freeze(page, actor, 'draft before discarding changes', tx);
+      await pageRepository.update(
+        id,
+        { ...draftFieldsOf(snapshot), version: { increment: 1 }, lastEditedById: actor.actorId },
+        tx,
+      );
+      await pageBlockRepository.replaceAll(id, blockRowsOf(snapshot, id, { keepIds: true }), tx);
+      await this.prune(id, tx);
+
+      await audit(tx, actor, {
+        action: 'UPDATE',
+        entity: 'Page',
+        entityId: id,
+        severity: 'NOTICE',
+        meta: {
+          change: 'CHANGES_DISCARDED',
+          slug: snapshot.slug,
+          title: snapshot.title,
+          revision: revision.version,
+          keptAsRevision: kept.version,
+        },
+      });
+      discarded = true;
+    });
+
+    const page = await this.reload(id);
+    if (discarded) await pageService.syncPageMedia(page);
+    return page;
+  },
+
+  /** The admin's view of pages: each draft against its newest frozen revision, in one query. */
+  async views(pages: PageWithBlocks[]): Promise<PageView[]> {
+    const ids = [...new Set(pages.map(baselineIdOf).filter((id): id is string => id !== null))];
+    const hashes = new Map<string, string>();
+    for (const revision of await pageRevisionRepository.findHashes(ids)) {
+      const hash =
+        revision.contentHash ??
+        (await pageRevisionRepository
+          .findById(revision.id)
+          .then((full) => (full ? parseSnapshot(full.snapshotJson) : null))
+          .then((snapshot) => (snapshot ? contentHash(snapshot) : null)));
+      if (hash) hashes.set(revision.id, hash);
+    }
+
+    return pages.map((page) => {
+      const baselineId = baselineIdOf(page);
+      const baseline = baselineId ? hashes.get(baselineId) : undefined;
+      const hasUnpublishedChanges =
+        baseline !== undefined && contentHash(toSnapshot(page)) !== baseline;
+      return {
+        ...page,
+        hasUnpublishedChanges,
+        allowedActions: allowedActionsOf(page.status, hasUnpublishedChanges),
+      };
+    });
+  },
+
+  async view(page: PageWithBlocks): Promise<PageView> {
+    const [view] = await this.views([page]);
+    return view!;
   },
 
   /**

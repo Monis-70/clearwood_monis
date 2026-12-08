@@ -339,6 +339,15 @@ export const pageRevisionRepository = {
     return client.pageRevision.findMany({ where: { id: { in: ids } }, select: revisionSelect });
   },
 
+  /** Only the content hashes (the admin's page list compares drafts against them). */
+  findHashes(ids: string[]): Promise<{ id: string; contentHash: string | null }[]> {
+    if (ids.length === 0) return Promise.resolve([]);
+    return prisma.pageRevision.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, contentHash: true },
+    });
+  },
+
   /** The newest revision the previous release wrote on publishing (no content hash; D3 deploy). */
   findLegacyPublish(pageId: string, client: Client = prisma) {
     return client.pageRevision.findFirst({

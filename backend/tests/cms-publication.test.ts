@@ -585,3 +585,129 @@ describe('the deploy snapshot gives the previous release pages their live revisi
     });
   });
 });
+
+/* ------------------------------------- D3: unpublished changes and Discard changes */
+
+describe('a live page says it has unpublished changes, and they can be discarded (D3)', () => {
+  it('reports hasUnpublishedChanges and the actions it allows, from draft to live and back', async () => {
+    sequence += 1;
+    const created = expectOk(
+      await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: 'Changes' }),
+      201,
+    );
+    expect(created).toMatchObject({
+      hasUnpublishedChanges: false,
+      allowedActions: ['PUBLISH', 'SCHEDULE'],
+    });
+
+    expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: text('<p>First words</p>'),
+      }),
+      201,
+    );
+    const published = expectOk(await as.post(`/cms/pages/${created.id}/publish`));
+    expect(published).toMatchObject({
+      hasUnpublishedChanges: false,
+      allowedActions: ['PUBLISH', 'SCHEDULE', 'UNPUBLISH'],
+    });
+
+    const edited = expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'SPACER',
+        config: BLOCK_REGISTRY.SPACER.defaultConfig,
+      }),
+      201,
+    );
+    expect(edited).toMatchObject({
+      hasUnpublishedChanges: true,
+      allowedActions: ['PUBLISH', 'SCHEDULE', 'UNPUBLISH', 'DISCARD_CHANGES'],
+    });
+    const listed = expectOk(await as.get(`/cms/pages?q=d3-${TAG}-${sequence}`)) as {
+      id: string;
+      hasUnpublishedChanges: boolean;
+    }[];
+    expect(listed.find((row) => row.id === created.id)?.hasUnpublishedChanges).toBe(true);
+
+    // Scheduled: the frozen revision is the one the draft is compared with.
+    const scheduled = expectOk(
+      await as.post(`/cms/pages/${created.id}/schedule`, {
+        scheduledAt: new Date(Date.now() + HOUR).toISOString(),
+      }),
+    );
+    expect(scheduled.hasUnpublishedChanges).toBe(false);
+  });
+
+  it('Discard changes puts the live revision back into the draft, and can itself be undone', async () => {
+    const page = await publishedPage('The published words');
+    const paragraph = (await draft(page.id)).blocks[0]!;
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>Words nobody will publish</p>'),
+      }),
+    );
+    expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks`, {
+        type: 'SPACER',
+        config: BLOCK_REGISTRY.SPACER.defaultConfig,
+      }),
+      201,
+    );
+    const renamed = expectOk(
+      await as.patch(`/cms/pages/${page.id}`, {
+        title: `Unpublished title ${TAG}`,
+        version: (await draft(page.id)).version,
+      }),
+    );
+
+    const discarded = expectOk(await as.post(`/cms/pages/${page.id}/discard`));
+    expect(discarded).toMatchObject({ title: page.title, hasUnpublishedChanges: false });
+    expect(discarded.blocks.map((block: { id: string }) => block.id)).toEqual([paragraph.id]);
+    expect(JSON.stringify(discarded.blocks)).toContain('The published words');
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain(
+      'The published words',
+    );
+
+    // An editor still holding the version from before the discard is told to reload.
+    const stale = await as.patch(`/cms/pages/${page.id}`, {
+      title: 'Stale',
+      version: renamed.version,
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error.code).toBe('STALE_RESOURCE');
+
+    // The discarded draft was kept as a revision, so restoring it undoes the discard.
+    const revisions = expectOk(await as.get(`/cms/pages/${page.id}/revisions`)) as {
+      version: number;
+      note: string;
+    }[];
+    expect(revisions[0]!.note).toBe('draft before discarding changes');
+
+    const rows = await prisma.auditLog.findMany({
+      where: { entity: 'Page', entityId: page.id, action: 'UPDATE' },
+    });
+    expect(rows.some((row) => JSON.parse(row.meta ?? '{}').change === 'CHANGES_DISCARDED')).toBe(
+      true,
+    );
+
+    // Nothing left to discard: the same answer again, not an error.
+    expect(expectOk(await as.post(`/cms/pages/${page.id}/discard`)).version).toBe(
+      discarded.version,
+    );
+  });
+
+  it('refuses to discard a page that has never been published', async () => {
+    sequence += 1;
+    const created = expectOk(
+      await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: 'Never live' }),
+      201,
+    );
+    const refused = await as.post(`/cms/pages/${created.id}/discard`);
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatchObject({
+      code: 'NO_PUBLISHED_REVISION',
+      details: { id: created.id },
+    });
+  });
+});

@@ -241,12 +241,27 @@ GET {{api}}/content/pages/monsoon-sale
 POST {{admin}}/cms/pages/{{pageId}}/publish
 X-CSRF-Token: {{csrf}}
 
-### 10. Rename it. The rename is in the draft: the live URL stays /monsoon-sale.
+### 9f. (D3) The admin page says whether its draft differs from what is live:
+### `hasUnpublishedChanges`, `liveSlug` and `allowedActions` (PUBLISH, SCHEDULE, UNPUBLISH,
+### DISCARD_CHANGES). Edit the draft, then read it: hasUnpublishedChanges is true.
 PATCH {{admin}}/cms/pages/{{pageId}}
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
 
-{ "slug": "monsoon-sale-2026", "version": 1 }
+{ "title": "Monsoon Sale (draft title)", "version": 0 }
+
+### 9g. Discard changes: the published revision goes back into the draft (the draft it replaces
+### is kept as a revision). A page never published answers 409 NO_PUBLISHED_REVISION.
+POST {{admin}}/cms/pages/{{pageId}}/discard
+X-CSRF-Token: {{csrf}}
+
+### 10. Rename it (the version from the last answer). The rename is in the draft: the live URL
+### stays /monsoon-sale.
+PATCH {{admin}}/cms/pages/{{pageId}}
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "slug": "monsoon-sale-2026", "version": 2 }
 
 ### 11. Still served at the live slug; the resolver still answers PAGE for it.
 GET {{api}}/catalog/resolve?path=/monsoon-sale

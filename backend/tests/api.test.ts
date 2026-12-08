@@ -148,6 +148,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/cms/pages/{id}/blocks',
       '/api/v1/admin/cms/pages/{id}/blocks/reorder',
       '/api/v1/admin/cms/pages/{id}/blocks/{blockId}',
+      '/api/v1/admin/cms/pages/{id}/discard',
       '/api/v1/admin/cms/pages/{id}/duplicate',
       '/api/v1/admin/cms/pages/{id}/preview',
       '/api/v1/admin/cms/pages/{id}/publish',

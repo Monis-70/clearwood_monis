@@ -1,7 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { DEVICE_VISIBILITIES } from '@shared/enums';
+import { DEVICE_VISIBILITIES, PAGE_ACTIONS } from '@shared/enums';
 import { publicImageDtoSchema } from '@shared/schemas/catalog';
 import { idParamSchema } from '@shared/schemas/common';
 import {
@@ -93,11 +93,23 @@ const adminPageSchema = registry.register(
   z
     .object({
       id: z.string(),
-      slug: z.string(),
+      slug: z.string().describe('The DRAFT slug (D3); the URL customers see is `liveSlug`'),
       title: z.string(),
       status: z.string().openapi({ example: 'PUBLISHED' }),
       isSystem: z.boolean(),
       version: z.number().int(),
+      liveSlug: z
+        .string()
+        .nullable()
+        .describe('The slug of the revision customers see now; null when nothing is live (D3)'),
+      hasUnpublishedChanges: z
+        .boolean()
+        .describe(
+          'The draft differs from the revision the page was last published or scheduled as (D3)',
+        ),
+      allowedActions: z
+        .array(z.enum(PAGE_ACTIONS))
+        .describe('What the publication transition table allows from here (D3, D10)'),
       blocks: z.array(anyObject),
     })
     .passthrough(),
@@ -307,6 +319,11 @@ for (const entry of [
   { path: '/cms/pages/{id}/unpublish', summary: 'Admin: unpublish a page', body: undefined },
   { path: '/cms/pages/{id}/schedule', summary: 'Admin: schedule a page', body: pageScheduleSchema },
   {
+    path: '/cms/pages/{id}/discard',
+    summary: 'Admin: discard the unpublished changes of a page',
+    body: undefined,
+  },
+  {
     path: '/cms/pages/{id}/duplicate',
     summary: 'Admin: duplicate a page',
     body: pageDuplicateSchema,
@@ -339,7 +356,12 @@ for (const entry of [
         ? 'Freezes the draft into a revision (D3) - live now, or at `scheduledAt` (a live page ' +
           'keeps showing what it showed until then). Refuses with 422 PAGE_NOT_PUBLISHABLE and ' +
           'returns EVERY blocker at once, like the product publish gate.'
-        : undefined,
+        : entry.path.endsWith('/discard')
+          ? 'Puts the revision the page was last published or scheduled as back into the draft ' +
+            '(D3); the draft it replaces is kept as a revision, so restoring that undoes it. ' +
+            'Nothing to discard answers the page unchanged; a page that is not published or ' +
+            'scheduled is 409 NO_PUBLISHED_REVISION.'
+          : undefined,
     security: [{ adminBearer: [] }],
     request: {
       params: idParamSchema,
@@ -619,6 +641,14 @@ adminCmsRouter.post(
   requirePermission('cms.page.update'),
   validate({ params: idParamSchema, body: pageScheduleSchema }),
   asyncHandler(adminPageController.schedule),
+);
+
+adminCmsRouter.post(
+  '/cms/pages/:id/discard',
+  ...adminGuard,
+  requirePermission('cms.page.update'),
+  validate({ params: idParamSchema }),
+  asyncHandler(adminPageController.discard),
 );
 
 adminCmsRouter.post(

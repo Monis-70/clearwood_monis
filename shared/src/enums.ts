@@ -1755,6 +1755,16 @@ export type PageStatus = (typeof PAGE_STATUSES)[number];
 export const PageStatus = enumFrom(PAGE_STATUSES);
 export const isPageStatus = guard(PAGE_STATUSES);
 
+/**
+ * D3: what staff can do to a page's publication right now - the admin page DTO's
+ * `allowedActions`, computed from the transition table the API enforces (D10's pattern).
+ * DISCARD_CHANGES puts the published (or scheduled) revision back into the draft.
+ */
+export const PAGE_ACTIONS = ['PUBLISH', 'SCHEDULE', 'UNPUBLISH', 'DISCARD_CHANGES'] as const;
+export type PageAction = (typeof PAGE_ACTIONS)[number];
+export const PageAction = enumFrom(PAGE_ACTIONS);
+export const isPageAction = guard(PAGE_ACTIONS);
+
 export const PAGE_TYPES = [
   'STANDARD',
   'LANDING',

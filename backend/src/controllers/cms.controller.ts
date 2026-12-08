@@ -26,7 +26,7 @@ import { env } from '../config/env';
 import { auditService } from '../modules/auth/audit.service';
 import { announcementService, bannerService } from '../modules/cms/banner.service';
 import { pageRendererService } from '../modules/cms/pageRenderer.service';
-import { pagePublicationService } from '../modules/cms/pagePublication.service';
+import { pagePublicationService, type PageView } from '../modules/cms/pagePublication.service';
 import { pageService, type Actor } from '../modules/cms/page.service';
 import { logger } from '../config/logger';
 import { AppError } from '../utils/AppError';
@@ -73,7 +73,12 @@ function withETag(req: Request, res: Response, body: unknown, choice: DeviceChoi
   });
 }
 
-function pageDto(page: Awaited<ReturnType<typeof pageService.get>>) {
+/**
+ * The admin page: its DRAFT fields and blocks, and how they stand against what customers see
+ * (D3): `liveSlug` (the URL live now, null when nothing is), `hasUnpublishedChanges` and the
+ * `allowedActions` the transition table gives (all additive).
+ */
+function pageDto(page: PageView) {
   return {
     id: page.id,
     slug: page.slug,
@@ -96,6 +101,9 @@ function pageDto(page: Awaited<ReturnType<typeof pageService.get>>) {
     viewCount: page.viewCount,
     version: page.version,
     updatedAt: page.updatedAt.toISOString(),
+    liveSlug: page.liveSlug,
+    hasUnpublishedChanges: page.hasUnpublishedChanges,
+    allowedActions: page.allowedActions,
     blocks: page.blocks.map((block) => ({
       id: block.id,
       type: block.type,
@@ -110,6 +118,11 @@ function pageDto(page: Awaited<ReturnType<typeof pageService.get>>) {
       cssClass: block.cssClass,
     })),
   };
+}
+
+/** The DTO of one page, with its publication facts. */
+async function adminPage(page: Awaited<ReturnType<typeof pageService.get>>) {
+  return pageDto(await pagePublicationService.view(page));
 }
 
 /* ----------------------------------------------------------------- public */
@@ -198,12 +211,12 @@ export const adminPageController = {
     const query = req.query as unknown as PageListQuery;
     const page = await pageService.list(query);
 
-    paginated(res, page.items.map(pageDto), page);
+    paginated(res, (await pagePublicationService.views(page.items)).map(pageDto), page);
   },
 
   async get(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    ok(res, pageDto(await pageService.get(id)));
+    ok(res, await adminPage(await pageService.get(id)));
   },
 
   async create(req: Request, res: Response): Promise<void> {
@@ -217,7 +230,7 @@ export const adminPageController = {
       meta: { slug: page.slug },
     });
 
-    created(res, pageDto(page));
+    created(res, await adminPage(page));
   },
 
   async update(req: Request, res: Response): Promise<void> {
@@ -232,7 +245,7 @@ export const adminPageController = {
       meta: { slug: page.slug },
     });
 
-    ok(res, pageDto(page));
+    ok(res, await adminPage(page));
   },
 
   async remove(req: Request, res: Response): Promise<void> {
@@ -261,24 +274,30 @@ export const adminPageController = {
       meta: { duplicatedFrom: id },
     });
 
-    created(res, pageDto(copy));
+    created(res, await adminPage(copy));
   },
 
   /** D3: the draft is frozen and made live; its audit row is written in the same transaction. */
   async publish(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    ok(res, pageDto(await pagePublicationService.publish(id, actorOf(req))));
+    ok(res, await adminPage(await pagePublicationService.publish(id, actorOf(req))));
   },
 
   async unpublish(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    ok(res, pageDto(await pagePublicationService.unpublish(id, actorOf(req))));
+    ok(res, await adminPage(await pagePublicationService.unpublish(id, actorOf(req))));
   },
 
   async schedule(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
     const input = req.body as PageScheduleInput;
-    ok(res, pageDto(await pagePublicationService.schedule(id, input, actorOf(req))));
+    ok(res, await adminPage(await pagePublicationService.schedule(id, input, actorOf(req))));
+  },
+
+  /** D3: the published (or scheduled) revision goes back into the draft. */
+  async discard(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as { id: string };
+    ok(res, await adminPage(await pagePublicationService.discard(id, actorOf(req))));
   },
 
   async preview(req: Request, res: Response): Promise<void> {
@@ -309,7 +328,7 @@ export const adminPageController = {
       meta: { action: 'add', type: (req.body as BlockCreateInput).type },
     });
 
-    created(res, pageDto(page));
+    created(res, await adminPage(page));
   },
 
   async updateBlock(req: Request, res: Response): Promise<void> {
@@ -323,7 +342,7 @@ export const adminPageController = {
       severity: 'NOTICE',
     });
 
-    ok(res, pageDto(page));
+    ok(res, await adminPage(page));
   },
 
   async removeBlock(req: Request, res: Response): Promise<void> {
@@ -337,7 +356,7 @@ export const adminPageController = {
       severity: 'NOTICE',
     });
 
-    ok(res, pageDto(page));
+    ok(res, await adminPage(page));
   },
 
   async reorderBlocks(req: Request, res: Response): Promise<void> {
@@ -352,7 +371,7 @@ export const adminPageController = {
       meta: { action: 'reorder' },
     });
 
-    ok(res, pageDto(page));
+    ok(res, await adminPage(page));
   },
 
   /* --------------------------------------------------------- revisions */
@@ -388,7 +407,7 @@ export const adminPageController = {
       meta: { restoredVersion: parsed },
     });
 
-    ok(res, pageDto(page));
+    ok(res, await adminPage(page));
   },
 
   /** The registry as JSON, so Prompt 15's builder is generated rather than hardcoded. */
