@@ -26,6 +26,8 @@ export interface OriginSettings {
   ADMIN_ORIGINS: readonly string[];
   WEB_ORIGINS: readonly string[];
   CORS_ORIGINS?: readonly string[] | undefined;
+  /** The admin session cookies' Domain; `localhost` sets none (`cookie.service`). */
+  ADMIN_COOKIE_DOMAIN?: string | undefined;
 }
 
 export interface OriginIssue {
@@ -86,6 +88,18 @@ function unique(values: readonly string[]): string[] {
   return [...new Set(values)];
 }
 
+/** Whether a cookie set with `Domain=domain` goes with requests to `origin` (RFC 6265 5.1.3). */
+export function cookieDomainCovers(domain: string, origin: string): boolean {
+  const scope = domain.trim().toLowerCase().replace(/^\./, '');
+  if (scope === '' || scope === 'localhost') return false;
+  try {
+    const host = new URL(origin).hostname.toLowerCase();
+    return host === scope || host.endsWith(`.${scope}`);
+  } catch {
+    return false;
+  }
+}
+
 /** Each realm's origins: its single key first, then its list. */
 export function realmOrigins(settings: OriginSettings): Record<AuthRealm, string[]> {
   return {
@@ -97,8 +111,10 @@ export function realmOrigins(settings: OriginSettings): Record<AuthRealm, string
 /**
  * What makes the origin keys contradict each other; `env.ts` refuses to boot on any of it, in
  * every environment: an entry that is not an exact origin (it would never match a browser's
- * `Origin`), an origin in both realms (the hole A-021 closes), and a `CORS_ORIGINS` entry no realm
- * lists (it would be refused on every route while its operator believes it allowed).
+ * `Origin`), an origin in both realms (the hole A-021 closes), a `CORS_ORIGINS` entry no realm
+ * lists (it would be refused on every route while its operator believes it allowed), and an admin
+ * cookie domain that covers a storefront origin: a page's request through its own host's `/api`
+ * proxy carries no `Origin`, so the cookie's scope is all that keeps the admin session off it.
  */
 export function findOriginConflicts(settings: OriginSettings): OriginIssue[] {
   const issues: OriginIssue[] = [];
@@ -134,6 +150,16 @@ export function findOriginConflicts(settings: OriginSettings): OriginIssue[] {
       issues.push({
         key: 'CORS_ORIGINS',
         message: `${origin} is neither an admin nor a storefront origin - add it to ADMIN_ORIGINS or WEB_ORIGINS`,
+      });
+    }
+  }
+
+  const adminCookieDomain = settings.ADMIN_COOKIE_DOMAIN ?? '';
+  for (const origin of realms.CUSTOMER) {
+    if (cookieDomainCovers(adminCookieDomain, origin)) {
+      issues.push({
+        key: 'ADMIN_COOKIE_DOMAIN',
+        message: `${adminCookieDomain} covers the storefront origin ${origin} - the admin's session cookies would go with its requests; use the admin's own host`,
       });
     }
   }

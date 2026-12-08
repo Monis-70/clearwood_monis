@@ -339,4 +339,31 @@ describe('each realm answers its own origins only (A-021)', () => {
       expect(report).toContain(line);
     }
   });
+
+  it("refuses an admin cookie domain that covers a storefront origin, and boots on the admin's own host", async () => {
+    // A same-origin request through the storefront host's /api proxy carries no Origin to refuse:
+    // only the admin session cookie's scope keeps it off that host.
+    const production = {
+      WEB_ORIGIN: 'https://www.clearwood.example',
+      WEB_ORIGINS: 'https://clearwood.example',
+      ADMIN_ORIGIN: 'https://admin.clearwood.example',
+      ADMIN_ORIGINS: '',
+      CORS_ORIGINS: '',
+    };
+
+    const report = await refusal({ ...production, ADMIN_COOKIE_DOMAIN: '.clearwood.example' });
+    for (const line of [
+      "ADMIN_COOKIE_DOMAIN: .clearwood.example covers the storefront origin https://www.clearwood.example - the admin's session cookies would go with its requests; use the admin's own host",
+      'ADMIN_COOKIE_DOMAIN: .clearwood.example covers the storefront origin https://clearwood.example',
+    ]) {
+      expect(report).toContain(line);
+    }
+
+    // G1: the same origins boot with the admin's own host as the cookie domain (a refusal would
+    // still throw through the stubbed process.exit).
+    Object.assign(process.env, { ...production, ADMIN_COOKIE_DOMAIN: 'admin.clearwood.example' });
+    vi.resetModules();
+    const { env } = await import('../src/config/env');
+    expect(env.ADMIN_COOKIE_DOMAIN).toBe('admin.clearwood.example');
+  });
 });

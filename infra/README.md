@@ -120,7 +120,8 @@ ADMIN_COOKIE_DOMAIN=admin.<domain>
 - Serve the admin with `/api` proxied on its own host, as planned: its CSRF cookie is host-only.
   Keep `ADMIN_COOKIE_DOMAIN` the admin's host, never the parent domain - a page's request through
   its own host's `/api` proxy carries no `Origin`, so the cookie's scope is what keeps the admin
-  session off the storefront's host.
+  session off the storefront's host. The API refuses to boot on one that covers a storefront
+  origin.
 
 So admin edits show on the storefront at once instead of after its 1-5 minute caches, set
 `STOREFRONT_REVALIDATE_URL=http://localhost:7190/_cw/revalidate` (the storefront's own port; nginx
