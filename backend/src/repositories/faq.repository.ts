@@ -101,8 +101,8 @@ export const helpRepository = {
     });
   },
 
-  findCategory(id: string) {
-    return prisma.helpCategory.findFirst({ where: { id, deletedAt: null } });
+  findCategory(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.helpCategory.findFirst({ where: { id, deletedAt: null } });
   },
 
   findCategoryBySlug(slug: string) {
@@ -116,16 +116,20 @@ export const helpRepository = {
     return client.helpCategory.create({ data });
   },
 
-  updateCategory(id: string, data: Prisma.HelpCategoryUncheckedUpdateInput) {
-    return prisma.helpCategory.update({ where: { id }, data });
+  updateCategory(
+    id: string,
+    data: Prisma.HelpCategoryUncheckedUpdateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.helpCategory.update({ where: { id }, data });
   },
 
   softDeleteCategory(id: string, client: Prisma.TransactionClient = prisma) {
     return client.helpCategory.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
-  categoryChildren(parentId: string) {
-    return prisma.helpCategory.findMany({
+  categoryChildren(parentId: string, client: Prisma.TransactionClient = prisma) {
+    return client.helpCategory.findMany({
       where: { parentId, deletedAt: null },
       orderBy: { position: 'asc' },
     });

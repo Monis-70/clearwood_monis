@@ -365,4 +365,189 @@ describe('help categories can be re-parented', () => {
       await prisma.helpCategory.deleteMany({ where: { id: { in: [child.id, parent.id] } } });
     }
   });
+
+  /*
+   * An edit, a move and a new slug are one transaction: a refusal leaves nothing of the edit
+   * behind, and a new slug rewrites every path below the node, as the category tree does.
+   */
+  const category = (slug: string, parentId?: string) =>
+    helpService.createCategory({ name: slug, slug, parentId, position: 0, isActive: true });
+
+  const patchCategory = (id: string, body: object) =>
+    request(app)
+      .patch(`${ADMIN_API}/cms/help/categories/${id}`)
+      .set('Cookie', superAdmin.header)
+      .set('X-CSRF-Token', superAdmin.csrf)
+      .send(body);
+
+  const row = (id: string) => prisma.helpCategory.findUniqueOrThrow({ where: { id } });
+
+  it('refuses a move it cannot make and saves none of the edit: no field, no version, no announcement', async () => {
+    const root = await category('b1-cap-root');
+    const mid = await category('b1-cap-mid', root.id);
+    const deep = await category('b1-cap-deep', mid.id);
+    const gone = await category('b1-cap-gone');
+    await helpService.removeCategory(gone.id);
+    const missing = 'cnosuchhelpcategory000000';
+
+    type Node = { id: string; slug: string };
+    const refusals: [
+      label: string,
+      parentOf: (mover: Node, child: Node) => string,
+      status: number,
+      code: string,
+      details: (mover: Node, child: Node) => Record<string, unknown>,
+    ][] = [
+      [
+        'past the depth cap',
+        () => deep.id,
+        422,
+        'VALIDATION_ERROR',
+        (mover) => ({ slug: mover.slug, depth: 3, maxDepth: 2, field: 'parentId' }),
+      ],
+      ['under a deleted category', () => gone.id, 404, 'NOT_FOUND', () => ({ parentId: gone.id })],
+      [
+        'under a category never made',
+        () => missing,
+        404,
+        'NOT_FOUND',
+        () => ({ parentId: missing }),
+      ],
+      [
+        'under its own sub-category',
+        (_mover, child) => child.id,
+        409,
+        'HELP_CATEGORY_CYCLE',
+        (mover, child) => ({ nodeId: mover.id, parentId: child.id, field: 'parentId' }),
+      ],
+      [
+        'under itself',
+        (mover) => mover.id,
+        409,
+        'HELP_CATEGORY_CYCLE',
+        (mover) => ({ nodeId: mover.id, field: 'parentId' }),
+      ],
+    ];
+
+    // A fresh category with a sub-category per refusal, so each answer stands on its own.
+    const seen: Record<string, unknown>[] = [];
+    const expected: Record<string, unknown>[] = [];
+    for (const [index, [label, parentOf, status, code, details]] of refusals.entries()) {
+      const mover = await category(`b1-cap-mover-${index}`);
+      const child = await category(`b1-cap-child-${index}`, mover.id);
+      const announced = () =>
+        prisma.outboxEvent.count({
+          where: { aggregateType: 'HelpCategory', aggregateId: mover.id },
+        });
+      const before = await announced();
+      // G1: its creation was announced, so a count that stays put is a real "nothing more".
+      expect(before, label).toBeGreaterThan(0);
+
+      const response = await patchCategory(mover.id, {
+        name: 'Renamed by a refused move',
+        parentId: parentOf(mover, child),
+        version: mover.version,
+      });
+      const [after, childAfter] = await Promise.all([row(mover.id), row(child.id)]);
+
+      seen.push({
+        label,
+        status: response.status,
+        code: response.body.error?.code,
+        details: response.body.error?.details,
+        name: after.name,
+        version: after.version,
+        parentId: after.parentId,
+        path: after.path,
+        depth: after.depth,
+        childPath: childAfter.path,
+        announced: (await announced()) - before,
+      });
+      expected.push({
+        label,
+        status,
+        code,
+        details: details(mover, child),
+        name: mover.name,
+        version: mover.version,
+        parentId: null,
+        path: mover.slug,
+        depth: 0,
+        childPath: `${mover.slug}/${child.slug}`,
+        announced: 0,
+      });
+    }
+
+    expect(seen).toEqual(expected);
+  });
+
+  it('refuses a stale version and moves nothing', async () => {
+    const from = await category('b1-stale-from');
+    const to = await category('b1-stale-to');
+    const child = await category('b1-stale-child', from.id);
+
+    // Somebody else saved it after this editor opened it.
+    const theirs = await patchCategory(child.id, { name: 'Theirs', version: child.version });
+    expect(theirs.status, JSON.stringify(theirs.body)).toBe(200);
+
+    const response = await patchCategory(child.id, { parentId: to.id, version: child.version });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(response.body.error).toMatchObject({
+      code: 'STALE_RESOURCE',
+      details: {
+        entity: 'HelpCategory',
+        id: child.id,
+        yourVersion: child.version,
+        currentVersion: child.version + 1,
+      },
+    });
+    expect(await row(child.id)).toMatchObject({
+      name: 'Theirs',
+      version: child.version + 1,
+      parentId: from.id,
+      path: 'b1-stale-from/b1-stale-child',
+      depth: 1,
+    });
+  });
+
+  it('rewrites the path of the category and of every descendant when its slug changes', async () => {
+    const root = await category('b1-rename-root');
+    const child = await category('b1-rename-child', root.id);
+    const leaf = await category('b1-rename-leaf', child.id);
+
+    const renamed = await patchCategory(root.id, {
+      slug: 'b1-renamed-root',
+      version: root.version,
+    });
+
+    expect(renamed.status, JSON.stringify(renamed.body)).toBe(200);
+    expect(renamed.body.data).toMatchObject({
+      slug: 'b1-renamed-root',
+      path: 'b1-renamed-root',
+      depth: 0,
+    });
+    expect(await row(child.id)).toMatchObject({
+      path: 'b1-renamed-root/b1-rename-child',
+      depth: 1,
+    });
+    expect(await row(leaf.id)).toMatchObject({
+      path: 'b1-renamed-root/b1-rename-child/b1-rename-leaf',
+      depth: 2,
+    });
+
+    // A sub-category made afterwards builds on the new path.
+    const late = await category('b1-rename-late', root.id);
+    expect(late.path).toBe('b1-renamed-root/b1-rename-late');
+
+    // A sub-category's new slug rewrites its own branch, and nothing beside it.
+    const middle = await patchCategory(child.id, {
+      slug: 'b1-renamed-child',
+      version: (await row(child.id)).version,
+    });
+    expect(middle.status, JSON.stringify(middle.body)).toBe(200);
+    expect(middle.body.data.path).toBe('b1-renamed-root/b1-renamed-child');
+    expect((await row(leaf.id)).path).toBe('b1-renamed-root/b1-renamed-child/b1-rename-leaf');
+    expect((await row(late.id)).path).toBe('b1-renamed-root/b1-rename-late');
+  });
 });

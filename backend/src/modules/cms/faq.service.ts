@@ -22,7 +22,13 @@ import { faqRepository, helpRepository } from '../../repositories/faq.repository
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
-import { buildPath, depthFor, recomputeSubtree } from '../../utils/materializedPath';
+import {
+  buildPath,
+  depthFor,
+  recomputeSubtree,
+  type PathNode,
+  type SubtreeAdapter,
+} from '../../utils/materializedPath';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { cmsCacheService } from './cmsCache.service';
@@ -54,27 +60,31 @@ const HELP_PATH_OPTIONS = {
   cycleCode: 'HELP_CATEGORY_CYCLE',
 };
 
-const helpPathAdapter = {
-  async load(id: string) {
-    const row = await helpRepository.findCategory(id);
-    return row
-      ? { id: row.id, slug: row.slug, parentId: row.parentId, path: row.path, depth: row.depth }
-      : null;
-  },
-  async children(parentId: string) {
-    const rows = await helpRepository.categoryChildren(parentId);
-    return rows.map((row) => ({
-      id: row.id,
-      slug: row.slug,
-      parentId: row.parentId,
-      path: row.path,
-      depth: row.depth,
-    }));
-  },
-  save(id: string, path: string, depth: number) {
-    return helpRepository.updateCategory(id, { path, depth });
-  },
-};
+const helpPathNode = (row: PathNode): PathNode => ({
+  id: row.id,
+  slug: row.slug,
+  parentId: row.parentId,
+  path: row.path,
+  depth: row.depth,
+});
+
+/**
+ * The help tree as the materialised-path algorithm walks it, inside `tx`: an edit's own
+ * transaction, so the walk reads the tree as the edit left it, and a refusal anywhere in it undoes
+ * the whole edit.
+ */
+function helpPathAdapter(tx: OutboxTx): SubtreeAdapter {
+  return {
+    async load(id) {
+      const row = await helpRepository.findCategory(id, tx);
+      return row ? helpPathNode(row) : null;
+    },
+    async children(parentId) {
+      return (await helpRepository.categoryChildren(parentId, tx)).map(helpPathNode);
+    },
+    save: (id, path, depth) => helpRepository.updateCategory(id, { path, depth }, tx),
+  };
+}
 
 /** `html: false` — markdown is admin input, so raw HTML in it goes through the sanitiser anyway. */
 const markdown = new MarkdownIt({ html: true, linkify: true, breaks: false });
@@ -308,38 +318,36 @@ export const helpService = {
     return row;
   },
 
+  /**
+   * One transaction, as the category tree's edit and move: the version predicate first, then the
+   * fields, the new parent and the path of the node and every descendant (moving a branch, or a
+   * new slug, rewrites them all), then the announcement - an article's document shows its
+   * category's name. Whatever refuses the edit - a stale version (409), a parent missing or
+   * deleted (404), a cycle (409), the depth cap (422) - rolls all of it back: nothing is saved,
+   * moved or announced.
+   */
   async updateCategory(id: string, input: HelpCategoryUpdateInput) {
     const existing = await helpRepository.findCategory(id);
     if (!existing) throw AppError.notFound('Help category not found', { id });
 
     const { version, parentId, ...data } = input;
-    const reparenting = parentId !== undefined && (parentId ?? null) !== existing.parentId;
+    const newParentId = parentId === undefined ? existing.parentId : (parentId ?? null);
+    const moving = newParentId !== existing.parentId;
+    const renaming = data.slug !== undefined && data.slug !== existing.slug;
 
-    if (reparenting) {
-      await helpRepository.updateCategory(id, { parentId: parentId ?? null });
-    }
+    await writeHelp({ type: 'HelpCategory', id }, async (tx) => {
+      await updateVersioned(tx.helpCategory, 'HelpCategory', id, version, data);
 
-    // An article's document shows its category's name: the rename and its announcement commit
-    // together (the path recompute below changes nothing a document shows).
-    await writeHelp({ type: 'HelpCategory', id }, (tx) =>
-      updateVersioned(tx.helpCategory, 'HelpCategory', id, version, data),
-    );
-
-    /*
-     * Moving a branch rewrites `path` and `depth` for the node AND every descendant. This is the
-     * same materialised-path recompute the category tree uses, rather than a second implementation
-     * that could disagree about depth caps or cycles.
-     */
-    if (reparenting) {
-      try {
-        await recomputeSubtree(id, helpPathAdapter, HELP_PATH_OPTIONS);
-      } catch (error) {
-        // Put the tree back before the error escapes: a rejected move must leave nothing moved.
-        await helpRepository.updateCategory(id, { parentId: existing.parentId });
-        await recomputeSubtree(id, helpPathAdapter, HELP_PATH_OPTIONS);
-        throw error;
+      if (moving) {
+        // Checked first: a parent that never existed would otherwise fail on its foreign key.
+        if (newParentId && !(await helpRepository.findCategory(newParentId, tx))) {
+          throw AppError.notFound('Parent help category not found', { parentId: newParentId });
+        }
+        await helpRepository.updateCategory(id, { parentId: newParentId }, tx);
       }
-    }
+
+      if (moving || renaming) await recomputeSubtree(id, helpPathAdapter(tx), HELP_PATH_OPTIONS);
+    });
 
     await cmsCacheService.invalidateHelp();
 
