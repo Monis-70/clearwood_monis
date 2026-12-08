@@ -13,9 +13,10 @@ import { rateLimitStore } from './rateLimitStore';
  * A credential limiter keys on the client (IPv4, or IPv6 by /64) and the CANONICAL identifier the
  * route acts on, read from the body AFTER validation (A-019): trimmed, lower-cased emails and
  * normalised phone numbers, so padding, case or formatting cannot buy a fresh allowance, and the
- * credential schemas are strict, so a decoy field is refused rather than keyed on. Sign-in and OTP
- * verification also keep one bucket per identifier alone, whatever the client. Identifiers and
- * tokens are digested: no key holds one in clear.
+ * credential schemas are strict, so a decoy field is refused rather than keyed on. OTP
+ * verification also keeps one bucket per destination alone, whatever the client; password sign-in
+ * does not, since a bucket per account from every client is a lever to keep its owner out (A-020).
+ * Identifiers and tokens are digested: no key holds one in clear.
  */
 
 export type RateLimitKeyMode = 'ip' | 'ip+identifier' | 'principal';
@@ -42,7 +43,10 @@ export interface AuthRateLimitOptions {
    */
   keyBy?: RateLimitKeyMode;
   identify?: Identify;
-  /** Also count per identifier alone, whatever the client (sign-in, OTP verification). */
+  /**
+   * Also count per identifier alone, whatever the client (OTP verification). Never on an account's
+   * sign-in: anyone could use it up and keep the owner out (A-020).
+   */
   identifierOnly?: boolean;
 }
 

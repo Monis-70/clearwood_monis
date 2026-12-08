@@ -498,10 +498,12 @@ export const adminRouter: Router = Router();
 /* ------------------------------------------------------------ public auth */
 
 // A-019: credential limiters key on the validated, canonical identifier (see customerAuth.routes).
+// A-020: per client and account only - one bucket per account from every client would let anyone
+// keep the owner out of every browser; the sign-in throttle and its alarm take that place.
 adminRouter.post(
   '/auth/login',
   validate({ body: adminLoginSchema }),
-  authRateLimit('admin-login', { identify: IDENTIFY.email, identifierOnly: true }),
+  authRateLimit('admin-login', { identify: IDENTIFY.email }),
   asyncHandler(adminAuthController.login),
 );
 

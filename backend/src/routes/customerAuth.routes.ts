@@ -494,8 +494,10 @@ export const customerAuthRouter: Router = Router();
 
 /*
  * A-019: a credential limiter keys on the canonical identifier the route acts on, so it runs AFTER
- * validation (strict schemas: a decoy field is a 422, never a fresh bucket). Sign-in and OTP
- * verification also count per identifier alone, whatever the client.
+ * validation (strict schemas: a decoy field is a 422, never a fresh bucket). OTP verification also
+ * counts per destination alone, whatever the client: a code has few guesses to protect. Password
+ * sign-in does not (A-020): one bucket per account from every client would let anyone keep the
+ * owner out of every browser; the sign-in throttle and its alarm take that place.
  */
 
 customerAuthRouter.post(
@@ -508,7 +510,7 @@ customerAuthRouter.post(
 customerAuthRouter.post(
   '/auth/login',
   validate({ body: customerLoginSchema }),
-  authRateLimit('customer-login', { identify: IDENTIFY.identifier, identifierOnly: true }),
+  authRateLimit('customer-login', { identify: IDENTIFY.identifier }),
   asyncHandler(customerAuthController.login),
 );
 

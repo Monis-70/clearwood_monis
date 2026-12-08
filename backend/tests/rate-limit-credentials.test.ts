@@ -28,7 +28,10 @@ import { routeChains } from './helpers/routes';
  *
  *  - Every credential limiter keys on the canonical identifier the route acts on, read after
  *    validation; the credential schemas are strict, so a decoy field is a 422, never a new bucket.
- *  - Sign-in and OTP verification also count per identifier alone, whatever the client.
+ *  - OTP verification also counts per destination alone, whatever the client. Password sign-in
+ *    does not (A-020, lead decision D5): a bucket per account, whatever the client, is a lever
+ *    anyone can pull to keep the owner out of every browser; the throttle per account and client
+ *    and the many-clients alarm take its place.
  *  - IPv6 clients are one client per /64.
  *  - Change-password is limited per signed-in account, and a wrong current password counts toward
  *    the same sign-in throttle (per account and client, A-020) as a wrong sign-in.
@@ -50,11 +53,8 @@ interface Expected {
 
 const LIMITED: Record<string, Expected> = {
   'POST /api/v1/auth/register': { bucket: 'customer-register', keyBy: 'ip+identifier' },
-  'POST /api/v1/auth/login': {
-    bucket: 'customer-login',
-    keyBy: 'ip+identifier',
-    identifierOnly: true,
-  },
+  // A-020: per client and account only - never one bucket per account from every client.
+  'POST /api/v1/auth/login': { bucket: 'customer-login', keyBy: 'ip+identifier' },
   'POST /api/v1/auth/otp/request': { bucket: 'customer-otp', keyBy: 'ip+identifier' },
   'POST /api/v1/auth/otp/verify': {
     bucket: 'customer-otp-verify',
@@ -67,11 +67,7 @@ const LIMITED: Record<string, Expected> = {
   'POST /api/v1/auth/email/verify': { bucket: 'customer-verify-email', keyBy: 'ip+identifier' },
   'POST /api/v1/auth/change-password': { bucket: 'customer-change-password', keyBy: 'principal' },
   'POST /api/v1/auth/me/close': { bucket: 'customer-close-account', keyBy: 'principal' },
-  'POST /api/v1/admin/auth/login': {
-    bucket: 'admin-login',
-    keyBy: 'ip+identifier',
-    identifierOnly: true,
-  },
+  'POST /api/v1/admin/auth/login': { bucket: 'admin-login', keyBy: 'ip+identifier' },
   'POST /api/v1/admin/auth/refresh': { bucket: 'admin-refresh', keyBy: 'ip' },
   'POST /api/v1/admin/auth/forgot-password': { bucket: 'admin-forgot', keyBy: 'ip+identifier' },
   'POST /api/v1/admin/auth/reset-password': { bucket: 'admin-reset', keyBy: 'ip+identifier' },
@@ -264,26 +260,31 @@ describe('the identifier-only bucket', () => {
     expect(other.status).toBe(200);
   });
 
-  it('stops the 11th sign-in to one account from 11 clients', async () => {
+  it('limits sign-in per client and account, never per account from every client (A-020)', async () => {
+    // The options the two sign-in routes mount (their wiring is asserted above).
     const server = limitedRoute(
       customerLoginSchema,
-      createAuthRateLimit(
-        `login-${randomUUID()}`,
-        { identify: IDENTIFY.identifier, identifierOnly: true },
-        tenPerMinute,
-      ),
+      createAuthRateLimit(`login-${randomUUID()}`, { identify: IDENTIFY.identifier }, tenPerMinute),
     );
-
-    const statuses: number[] = [];
-    for (let attempt = 1; attempt <= 11; attempt += 1) {
-      const response = await request(server)
+    const tryFrom = (client: string, attempt: number) =>
+      request(server)
         .post('/')
-        .set('X-Forwarded-For', `2001:db8:${attempt}::1`)
+        .set('X-Forwarded-For', client)
         .send({ identifier: '+91 98765 43210', password: `Guess-${attempt}` });
-      statuses.push(response.status);
+
+    // Eleven clients at one account: nobody can use up the owner's sign-in from elsewhere...
+    const spread: number[] = [];
+    for (let attempt = 1; attempt <= 11; attempt += 1) {
+      spread.push((await tryFrom(`2001:db8:${attempt}::1`, attempt)).status);
     }
-    expect(statuses.at(-1)).toBe(429);
-    expect(statuses.slice(0, 10).every((status) => status === 200)).toBe(true);
+    expect(spread).toEqual(Array<number>(11).fill(200));
+
+    // ...while one client is still limited on its own.
+    const one: number[] = [];
+    for (let attempt = 1; attempt <= 11; attempt += 1) {
+      one.push((await tryFrom('2001:db8:99::1', attempt)).status);
+    }
+    expect(one).toEqual([...Array<number>(10).fill(200), 429]);
   });
 });
 

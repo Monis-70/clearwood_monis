@@ -434,8 +434,10 @@ Content-Type: application/json
 { "destination": "919820000777", "code": "000000", "email": "decoy@example.com" }
 
 ### 28c. A-019 — limiters key on the canonical identifier: "+91 98200 00777" is the same bucket as
-### "919820000777". Sign-in and OTP verification also count per identifier from ANY client, so the
-### 11th try in a window answers 429 RATE_LIMITED (AUTH_RATE_LIMIT_MAX=10) wherever it comes from.
+### "919820000777". OTP verification also counts per destination from ANY client, so the 11th try
+### in a window answers 429 RATE_LIMITED (AUTH_RATE_LIMIT_MAX=10) wherever it comes from. Password
+### sign-in does not (A-020): it is limited per client and account, and slowed by the sign-in
+### throttle, so nobody elsewhere can use up the owner's sign-in.
 POST {{api}}/auth/otp/verify
 Content-Type: application/json
 
