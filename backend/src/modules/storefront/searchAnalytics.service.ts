@@ -1,3 +1,4 @@
+import { istDateString } from '@shared/time';
 import type { SearchAnalyticsDto } from '@shared/types/storefront';
 
 import { logger } from '../../config/logger';
@@ -88,9 +89,10 @@ export const searchAnalyticsService = {
       since,
     );
 
+    // Days as the admin reads them: the IST calendar day of each search.
     const byDate = new Map<string, { searches: number; zeroResults: number }>();
     for (const row of trendRows) {
-      const date = row.createdAt.toISOString().slice(0, 10);
+      const date = istDateString(row.createdAt);
       const entry = byDate.get(date) ?? { searches: 0, zeroResults: 0 };
       entry.searches += 1;
       if (!row.hasResults) entry.zeroResults += 1;

@@ -484,6 +484,29 @@ describe('admin search management', () => {
     expect(response.body.data.trend.length).toBeGreaterThan(0);
   });
 
+  it('counts the search trend by IST day (A-035 class)', async () => {
+    const query = `istday${Date.now()}`;
+    // 31 March 2027 14:00 IST, and 1 April 2027 00:30 IST (still 31 March in UTC).
+    await prisma.searchQueryLog.createMany({
+      data: [new Date('2027-03-31T08:30:00.000Z'), new Date('2027-03-31T19:00:00.000Z')].map(
+        (createdAt) => ({
+          rawQuery: query,
+          normalizedQuery: query,
+          resultCount: 1,
+          hasResults: true,
+          createdAt,
+        }),
+      ),
+    });
+
+    const response = await as(superAdmin).get(`${API}/admin/search/analytics?days=30&limit=10`);
+    const trend = response.body.data.trend as { date: string; searches: number }[];
+
+    expect(response.status).toBe(200);
+    expect(trend.find((day) => day.date === '2027-03-31')?.searches).toBe(1);
+    expect(trend.find((day) => day.date === '2027-04-01')?.searches).toBe(1);
+  });
+
   it('shows what was indexed for one product', async () => {
     const product = await prisma.product.findFirstOrThrow({ where: { slug: 'goli-pouffe' } });
     const response = await as(superAdmin).get(

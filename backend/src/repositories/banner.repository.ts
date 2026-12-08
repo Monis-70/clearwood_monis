@@ -1,6 +1,9 @@
 import type { Prisma } from '@prisma/client';
 
+import { istDateString } from '@shared/time';
+
 import { prisma } from '../config/prisma';
+import { clock } from '../utils/clock';
 
 import { pageResult, skipTake, type PageResult } from './helpers';
 
@@ -128,14 +131,13 @@ export const announcementRepository = {
   },
 };
 
-function dayKey(at = new Date()): string {
-  return at.toISOString().slice(0, 10);
-}
-
 export const contentViewRepository = {
-  /** Upsert on (entityType, entityId, dayKey) — a day's counter is one row, not one per hit. */
-  bump(entityType: string, entityId: string, at = new Date()) {
-    const key = dayKey(at);
+  /**
+   * Upsert on (entityType, entityId, dayKey) — a day's counter is one row, not one per hit. The
+   * day is the IST calendar day the admin reads the counts by.
+   */
+  bump(entityType: string, entityId: string, at = clock.now()) {
+    const key = istDateString(at);
 
     return prisma.contentView.upsert({
       where: { entityType_entityId_dayKey: { entityType, entityId, dayKey: key } },

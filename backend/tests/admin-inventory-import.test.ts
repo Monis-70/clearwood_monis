@@ -10,6 +10,7 @@ import {
 } from '../src/modules/catalog-admin/import-export/csv';
 import { inventoryService } from '../src/modules/catalog-admin/inventory.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { resetClock, setClock } from '../src/utils/clock';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 
@@ -374,6 +375,22 @@ describe('import / export', () => {
     const [header] = response.text.replace('\uFEFF', '').split('\r\n');
     expect(header).toContain('sku');
     expect(header).toContain('basePriceRupees');
+  });
+
+  it('names an export by the IST day it was taken on (A-035 class)', async () => {
+    // 1 April 2027, 00:30 IST: still 31 March in UTC.
+    setClock(new Date('2027-03-31T19:00:00.000Z'));
+    let response: request.Response;
+    try {
+      response = await request(app)
+        .get('/api/v1/admin/catalog/export/PRODUCT?limit=1')
+        .set('Cookie', superAdmin.header);
+    } finally {
+      resetClock();
+    }
+
+    expect(response.status).toBe(200);
+    expect(response.headers['content-disposition']).toContain('clearwood-product-2027-04-01.csv');
   });
 
   it('a dry run reports errors and writes nothing', async () => {

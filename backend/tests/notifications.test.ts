@@ -249,6 +249,19 @@ describe('seeded templates', () => {
       ).not.toThrow();
     }
   });
+
+  it('tells the customer the IST day the order was placed on (A-035 class)', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    // 1 April 2027, 00:30 IST: still 31 March in UTC.
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { placedAt: new Date('2027-03-31T19:00:00.000Z') },
+    });
+
+    const resolved = await orderContext(order.orderId);
+
+    expect(resolved?.context.placedAt).toBe('2027-04-01');
+  });
 });
 
 /* ------------------------------------------------- dispatch is best-effort */

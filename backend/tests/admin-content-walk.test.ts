@@ -6,6 +6,8 @@ import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { bannerService } from '../src/modules/cms/banner.service';
+import { resetClock, setClock } from '../src/utils/clock';
 
 /**
  * The admin's CMS and content screens end to end over HTTP: a page's whole life (blocks,
@@ -221,6 +223,29 @@ describe('banners and the announcement bar', () => {
 
     expectOk(await as.delete(`/cms/banners/${second.id}`));
     expect((await as.patch(`/cms/banners/${second.id}`, { version: 0 })).status).toBe(404);
+  });
+
+  it("counts a banner's views and clicks by IST day (A-035 class)", async () => {
+    const banner = expectOk(
+      await as.post('/cms/banners', { name: `Walk day ${tag}`, placement: 'CATEGORY_TOP' }),
+      201,
+    );
+    bannerIds.push(banner.id);
+
+    // 1 April 2027, 00:30 IST: still 31 March in UTC.
+    setClock(new Date('2027-03-31T19:00:00.000Z'));
+    try {
+      await bannerService.recordImpression(banner.id);
+      await bannerService.recordClick(banner.id);
+    } finally {
+      resetClock();
+    }
+
+    const stats = expectOk(await as.get(`/cms/banners/${banner.id}/stats`));
+    const days = (stats.daily as { entityType: string; dayKey: string; viewCount: number }[])
+      .map((row) => `${row.entityType} ${row.dayKey} ${row.viewCount}`)
+      .sort();
+    expect(days).toEqual(['BANNER_CLICK 2027-04-01 1', 'BANNER_IMPRESSION 2027-04-01 1']);
   });
 
   it('creates, edits and deletes an announcement', async () => {

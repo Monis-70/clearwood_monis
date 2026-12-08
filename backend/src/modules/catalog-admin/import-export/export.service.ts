@@ -2,10 +2,12 @@ import type { Response } from 'express';
 
 import type { ImportEntity } from '@shared/enums';
 import type { ExportQuery } from '@shared/schemas/catalogAdmin';
+import { istDateString } from '@shared/time';
 
 import { env } from '../../../config/env';
 import { prisma } from '../../../config/prisma';
 import { notDeleted } from '../../../repositories/helpers';
+import { clock } from '../../../utils/clock';
 
 import { csvRow, paiseToCsv } from './csv';
 
@@ -94,8 +96,9 @@ export const EXPORT_HEADERS: Record<ImportEntity, string[]> = {
   INVENTORY: ['variantSku', 'stockQty', 'reservedQty', 'lowStockThreshold', 'allowBackorder'],
 };
 
+/** The IST day the export was taken on, as the admin would write it. */
 function filename(entity: ImportEntity): string {
-  const stamp = new Date().toISOString().slice(0, 10);
+  const stamp = istDateString(clock.now());
   return `clearwood-${entity.toLowerCase().replace('_', '-')}-${stamp}.csv`;
 }
 

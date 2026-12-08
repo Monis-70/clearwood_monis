@@ -1,4 +1,5 @@
 import type { NotificationChannel, NotificationEvent } from '@shared/enums';
+import { istDateString } from '@shared/time';
 
 import { mailer } from '../../container';
 import { env } from '../../config/env';
@@ -69,7 +70,8 @@ export async function orderContext(orderId: string): Promise<{
       orderTotal: rupees(order.grandTotalPaise),
       paidAmount: rupees(order.paidPaise),
       itemCount: String(order.items.length),
-      placedAt: order.placedAt?.toISOString().slice(0, 10) ?? '',
+      // The day the customer placed it, as they would say it: the IST calendar day.
+      placedAt: order.placedAt ? istDateString(order.placedAt) : '',
       shippingCity: shipping?.city ?? '',
       shippingPincode: shipping?.pincode ?? '',
       supportEmail: env.MAIL_FROM,
