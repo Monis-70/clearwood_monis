@@ -1,15 +1,24 @@
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { privateStorage } from '../src/container';
+import { adminJobRunner } from '../src/jobs/adminJobRunner';
+import { adminJobsJob } from '../src/jobs/definitions';
+import { runJob } from '../src/jobs/jobRunner';
 import {
   csvToPaise,
   escapeCsvValue,
   paiseToCsv,
 } from '../src/modules/catalog-admin/import-export/csv';
+import {
+  importService,
+  keptImportFileKey,
+} from '../src/modules/catalog-admin/import-export/import.service';
 import { inventoryService } from '../src/modules/catalog-admin/inventory.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { adminJobRepository } from '../src/repositories/adminJob.repository';
 import { resetClock, setClock } from '../src/utils/clock';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
@@ -614,5 +623,168 @@ describe('import / export', () => {
       (await prisma.productVariant.findUniqueOrThrow({ where: { id: variant.id } })).stockQty,
     ).toBe(25);
     expect(await prisma.inventoryLedger.count({ where: { variantId: variant.id } })).toBe(1);
+  });
+});
+
+/**
+ * A-132 (D12) - an import that passed validation is committed by the job runner through the job
+ * form (`catalog.import.commit`): the request answers 202 at once and writes nothing; the validated
+ * bytes were kept, privately, so nothing is attached again. It refuses what the synchronous commit
+ * refuses, before anything is queued.
+ */
+describe('committing a validated import as a job (A-132)', () => {
+  const header =
+    'slug,name,parentSlug,kind,position,isActive,showInMenu,shortDescription,seoTitle,seoDescription';
+  let orderManager: Session;
+
+  beforeAll(async () => {
+    orderManager = await admin('inventory.orders@clearwood.local', 'ORDER_MANAGER');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function post(session: Session, url: string) {
+    return request(app).post(url).set('Cookie', session.header).set('X-CSRF-Token', session.csrf);
+  }
+
+  async function dryRun(rows: string[]): Promise<{ id: string; status: string }> {
+    const response = await post(superAdmin, '/api/v1/admin/catalog/import/CATEGORY')
+      .field('dryRun', 'true')
+      .attach('files', Buffer.from([header, ...rows].join('\n')), 'categories.csv');
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    return response.body.data as { id: string; status: string };
+  }
+
+  async function validated(slug: string): Promise<string> {
+    createdCategorySlugs.push(slug);
+    const job = await dryRun([`${slug},Job Category,,STANDARD,0,true,true,,,`]);
+    expect(job.status).toBe('VALIDATED');
+    return job.id;
+  }
+
+  const queue = (session: Session, importJobId: string) =>
+    post(session, '/api/v1/admin/jobs').send({
+      kind: 'catalog.import.commit',
+      options: { importJobId },
+    });
+
+  const jobOf = async (id: string) =>
+    (await request(app).get(`/api/v1/admin/jobs/${id}`).set('Cookie', superAdmin.header)).body.data;
+
+  it('commits the validated file in the job runner, with nothing attached again', async () => {
+    const slug = `import-job-${Date.now()}`;
+    const importJobId = await validated(slug);
+    // The bytes that passed are kept for it, privately.
+    expect(await privateStorage.exists(keptImportFileKey(importJobId))).toBe(true);
+
+    const queued = await queue(superAdmin, importJobId);
+    expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+    expect(queued.body.data).toMatchObject({
+      kind: 'catalog.import.commit',
+      status: 'QUEUED',
+      options: { importJobId },
+    });
+    // The request wrote nothing.
+    expect(await prisma.category.count({ where: { slug } })).toBe(0);
+    expect((await prisma.importJob.findUniqueOrThrow({ where: { id: importJobId } })).status).toBe(
+      'VALIDATED',
+    );
+
+    const run = await runJob(adminJobsJob, { owner: 'import-worker' });
+    expect(run.result?.ran).toEqual({
+      id: queued.body.data.id,
+      kind: 'catalog.import.commit',
+      outcome: 'SUCCEEDED',
+    });
+
+    expect(await jobOf(queued.body.data.id)).toMatchObject({
+      status: 'SUCCEEDED',
+      progress: { processed: 1, total: 1 },
+      error: null,
+      result: { id: importJobId, status: 'COMPLETED', successRows: 1, errorRows: 0 },
+    });
+    expect(await prisma.category.count({ where: { slug } })).toBe(1);
+    // Committed: the kept copy is gone.
+    expect(await privateStorage.exists(keptImportFileKey(importJobId))).toBe(false);
+  });
+
+  it('refuses what the synchronous commit refuses, before queueing anything', async () => {
+    const before = await prisma.adminJob.count();
+    const importJobId = await validated(`import-job-refused-${Date.now()}`);
+
+    // No import grant at all.
+    expect((await queue(contentManager, importJobId)).status).toBe(403);
+    // An inventory importer sees the kind, but may not commit categories.
+    const entity = await queue(orderManager, importJobId);
+    expect(entity.status).toBe(403);
+    expect(entity.body.error.details).toMatchObject({
+      entity: 'CATEGORY',
+      missing: expect.arrayContaining(['catalog.category.update']),
+    });
+
+    expect((await queue(superAdmin, 'cnosuchimportjob000000000')).status).toBe(404);
+
+    const refused = await dryRun([
+      `refused-${Date.now()},Refused,does-not-exist,STANDARD,0,true,true,,,`,
+    ]);
+    expect(refused.status).toBe('FAILED_VALIDATION');
+    const notValidated = await queue(superAdmin, refused.id);
+    expect(notValidated.status).toBe(409);
+    expect(notValidated.body.error.code).toBe('IMPORT_NOT_VALIDATED');
+
+    // A job validated before files were kept has nothing to commit from.
+    await privateStorage.delete(keptImportFileKey(importJobId));
+    const missing = await queue(superAdmin, importJobId);
+    expect(missing.status).toBe(409);
+    expect(missing.body.error).toMatchObject({
+      code: 'IMPORT_FILE_MISSING',
+      details: { id: importJobId, fileName: 'categories.csv' },
+    });
+
+    expect(await prisma.adminJob.count()).toBe(before);
+  });
+
+  it('resumes a commit whose worker died part-way, from the import it left IMPORTING', async () => {
+    const slug = `import-job-resumed-${Date.now()}`;
+    const importJobId = await validated(slug);
+    const queued = await queue(superAdmin, importJobId);
+    const jobId = queued.body.data.id as string;
+
+    // A worker took the job, started the import, and died: its lease ran out a second ago.
+    await adminJobRepository.claim(
+      jobId,
+      'catalog.import.commit',
+      'worker-that-died',
+      new Date(Date.now() - 61_000),
+      new Date(Date.now() - 1_000),
+    );
+    await prisma.importJob.update({ where: { id: importJobId }, data: { status: 'IMPORTING' } });
+
+    const tick = await adminJobRunner.tick('import-worker-2');
+    expect(tick.requeued).toBe(1);
+    expect(tick.ran).toEqual({ id: jobId, kind: 'catalog.import.commit', outcome: 'SUCCEEDED' });
+    expect((await prisma.importJob.findUniqueOrThrow({ where: { id: importJobId } })).status).toBe(
+      'COMPLETED',
+    );
+    expect(await prisma.category.count({ where: { slug } })).toBe(1);
+    expect((await prisma.adminJob.findUniqueOrThrow({ where: { id: jobId } })).attempts).toBe(2);
+  });
+
+  it('leaves an import FAILED, never IMPORTING, when its commit run fails', async () => {
+    const importJobId = await validated(`import-job-failed-${Date.now()}`);
+    const queued = await queue(superAdmin, importJobId);
+    vi.spyOn(importService, 'run').mockRejectedValueOnce(new Error('disk full'));
+
+    await runJob(adminJobsJob, { owner: 'import-worker-3' });
+
+    expect((await prisma.importJob.findUniqueOrThrow({ where: { id: importJobId } })).status).toBe(
+      'FAILED',
+    );
+    expect(await jobOf(queued.body.data.id)).toMatchObject({
+      status: 'FAILED',
+      error: { code: 'JOB_FAILED' },
+    });
   });
 });

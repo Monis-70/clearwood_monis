@@ -23,11 +23,23 @@ export const searchReindexJobOptionsSchema = z
 /** `collections.evaluate-all`: every AUTOMATIC collection, materialised again. No options. */
 export const evaluateAllJobOptionsSchema = z.object({}).strict();
 
+/**
+ * `catalog.import.commit`: what `POST /api/v1/admin/catalog/import/jobs/{id}/commit` does, for an
+ * import that passed validation - the file it validated is kept, so nothing is attached again.
+ */
+export const importCommitJobOptionsSchema = z.object({ importJobId: idSchema }).strict();
+
 export const adminJobCreateSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('search.reindex'),
       options: searchReindexJobOptionsSchema.default({}),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('catalog.import.commit'),
+      options: importCommitJobOptionsSchema,
     })
     .strict(),
   z

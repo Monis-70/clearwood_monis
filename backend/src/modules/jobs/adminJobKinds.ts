@@ -2,13 +2,18 @@ import type { Prisma } from '@prisma/client';
 import type { z } from 'zod';
 
 import type { AuditSeverity, JobKind, Permission } from '@shared/enums';
-import { evaluateAllJobOptionsSchema, searchReindexJobOptionsSchema } from '@shared/schemas/jobs';
+import {
+  evaluateAllJobOptionsSchema,
+  importCommitJobOptionsSchema,
+  searchReindexJobOptionsSchema,
+} from '@shared/schemas/jobs';
 import type { JobErrorDto } from '@shared/types/jobs';
 import type { CollectionEvaluationDto } from '@shared/types/storefront';
 
 import type { AuthContext } from '../../types/express';
 import { AppError } from '../../utils/AppError';
 import { rbacService } from '../auth/rbac.service';
+import { importService, mayImportAnything } from '../catalog-admin/import-export/import.service';
 import { collectionRulesService } from '../storefront/collectionRules.service';
 import { searchAdminService } from '../storefront/searchAdmin.service';
 
@@ -99,6 +104,36 @@ const searchReindex = define({
   abandoned: (jobId) => searchAdminService.abandonReindex(jobId),
 });
 
+/**
+ * `POST /api/v1/admin/catalog/import/jobs/{id}/commit`, as a job: an import that passed validation
+ * is committed from the file it validated, which was kept, so nothing is attached again. Visible to
+ * anyone who may import some entity; queuing it needs that import's own permissions, as the
+ * synchronous commit does. Rows refused end it FAILED, with the import job (and its row errors) as
+ * the result.
+ */
+const importCommit = define({
+  kind: 'catalog.import.commit',
+  options: importCommitJobOptionsSchema,
+  required: ['catalog.product.import'],
+  visibleTo: (auth) => mayImportAnything(auth.permissions),
+  authorise: (auth, options) =>
+    importService.assertCommittable(options.importJobId, auth.permissions),
+  auditSeverity: 'CRITICAL',
+  timeoutSeconds: 1_800,
+  async run(context, options): Promise<AdminJobOutcome> {
+    const imported = await importService.commitKept(options.importJobId, context);
+    if (imported.status === 'COMPLETED') return { result: imported };
+    return {
+      result: imported,
+      failure: {
+        code: 'IMPORT_ROWS_FAILED',
+        message: `${imported.errorRows} of ${imported.totalRows} rows were not imported; the result lists each with its reason.`,
+      },
+    };
+  },
+  abandoned: (_jobId, options) => importService.failImporting(options.importJobId),
+});
+
 /** `POST /api/v1/admin/collections/evaluate-all`, as a job. */
 const evaluateAllCollections = define({
   kind: 'collections.evaluate-all',
@@ -128,6 +163,7 @@ const evaluateAllCollections = define({
 
 const KINDS: Record<JobKind, AnyAdminJobKind> = {
   'search.reindex': searchReindex,
+  'catalog.import.commit': importCommit,
   'collections.evaluate-all': evaluateAllCollections,
 };
 

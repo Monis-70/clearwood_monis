@@ -39,6 +39,25 @@ GET {{admin}}/jobs/{{jobId}}
 ### 4. The jobs of the kinds you hold, newest first (R5 paging; filter by kind and status)
 GET {{admin}}/jobs?kind=collections.evaluate-all&status=SUCCEEDED&page=1&limit=20
 
+### 4a. Rebuild the search index for brands (needs catalog.product.update). The same as
+### POST {{admin}}/search/reindex?entityType=BRAND - both answer the one job, same id.
+POST {{admin}}/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "search.reindex", "options": { "entityType": "BRAND", "full": false } }
+
+### 4b. Commit an import that passed validation (POST {{admin}}/catalog/import/CATEGORY with
+### dryRun=true first; its id here). Nothing is attached: the validated file was kept. Needs the
+### import entity's permissions. 409 IMPORT_NOT_VALIDATED for a job that did not pass, 409
+### IMPORT_FILE_MISSING for one validated before files were kept (validate it again). When it ends,
+### `result` is the import job; FAILED with IMPORT_ROWS_FAILED lists each refused row there.
+POST {{admin}}/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "catalog.import.commit", "options": { "importJobId": "REPLACE_WITH_THE_IMPORT_JOB_ID" } }
+
 ### 5. 422: an unknown kind, or an option the kind does not take
 POST {{admin}}/jobs
 Content-Type: application/json

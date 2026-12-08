@@ -1711,7 +1711,11 @@ export const JobStatus = enumFrom(JOB_STATUSES);
 export const isJobStatus = guard(JOB_STATUSES);
 
 /** The long admin work the job runner does instead of a request (`POST /api/v1/admin/jobs`). */
-export const JOB_KINDS = ['search.reindex', 'collections.evaluate-all'] as const;
+export const JOB_KINDS = [
+  'search.reindex',
+  'catalog.import.commit',
+  'collections.evaluate-all',
+] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 export const JobKind = enumFrom(JOB_KINDS);
 export const isJobKind = guard(JOB_KINDS);

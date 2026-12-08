@@ -63,12 +63,15 @@ export function toJobStatusDto(row: AdminJob): JobStatusDto {
   };
 }
 
-/** The refusal a permission guard gives (requirePermission): audited, 403, naming what is needed. */
+/**
+ * The refusal a permission guard gives (requirePermission): audited, 403, naming what is needed.
+ * The audit row's `entityId` holds at most 64 characters; the whole list is in its `meta`.
+ */
 function refuse(req: Request, required: readonly Permission[]): AppError {
   void auditService.recordFromRequest(req, {
     action: 'PERMISSION_DENIED',
     entity: 'Permission',
-    entityId: required.join(','),
+    entityId: required.join(',').slice(0, 64),
     severity: auditService.severityForPermission(required[0] ?? ''),
     meta: { required, method: req.method, path: req.originalUrl, held: req.auth?.roles ?? [] },
   });

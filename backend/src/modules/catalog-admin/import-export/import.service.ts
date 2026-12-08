@@ -22,7 +22,10 @@ import {
 import type { ImportJobDto, ImportRowErrorDto } from '@shared/types/catalogAdmin';
 
 import { env } from '../../../config/env';
+import { logger } from '../../../config/logger';
 import { prisma } from '../../../config/prisma';
+import { privateStorage } from '../../../container';
+import { JobLeaseLostError } from '../../../jobs/jobRunner';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../../repositories/helpers';
 import type { RuleTarget } from '../../../repositories/priceSchedule.repository';
 import { categoryPathService } from '../../../services/categoryPath.service';
@@ -86,13 +89,35 @@ export function assertImportAllowed(entity: ImportEntity, granted: readonly stri
 
 /** Gate for routes that only learn the entity after a lookup: no import grant, no lookup. */
 export function assertAnyImportAllowed(granted: readonly string[]): void {
-  const allowed = Object.values(IMPORT_PERMISSIONS).some((required) =>
-    required.every((permission) => granted.includes(permission)),
-  );
-
-  if (!allowed) {
+  if (!mayImportAnything(granted)) {
     throw AppError.forbidden('Importing requires an import permission');
   }
+}
+
+/** Whether `granted` holds every permission of at least one importable entity. */
+export function mayImportAnything(granted: readonly string[]): boolean {
+  return Object.values(IMPORT_PERMISSIONS).some((required) =>
+    required.every((permission) => granted.includes(permission)),
+  );
+}
+
+/**
+ * A-132 - where the bytes that passed validation are kept, so the job form's commit
+ * (`catalog.import.commit`) commits exactly them with nothing attached again. Private storage:
+ * an import file is business data and never has a public URL. Removed once committed.
+ */
+export function keptImportFileKey(importJobId: string): string {
+  return `imports/${importJobId}.csv`;
+}
+
+/** What a commit run by the job runner may do between chunks. */
+export interface ImportRunHooks {
+  keepAlive?: () => Promise<void>;
+  progress?: (processed: number, total: number) => Promise<void>;
+  /** Before the job's final write: proves the runner still holds the job. */
+  assertLease?: () => Promise<void>;
+  /** A run taken over from a worker that died: the job it left IMPORTING may be committed. */
+  resume?: boolean;
 }
 
 interface ParsedRow {
@@ -1035,6 +1060,29 @@ async function announceImport(entity: ImportEntity, touched: Touched): Promise<v
   }
 }
 
+/**
+ * A-132 - keeps the validated bytes for the job form's commit. Never fails the validation it
+ * follows: a file that could not be kept is reported when the commit is asked for
+ * (IMPORT_FILE_MISSING), and the synchronous commit, which takes the file again, still works.
+ */
+async function keepValidatedFile(jobId: string, buffer: Buffer): Promise<void> {
+  try {
+    await privateStorage.put(keptImportFileKey(jobId), buffer, { contentType: 'text/csv' });
+  } catch (error) {
+    logger.warn({ err: error, importJobId: jobId }, 'could not keep a validated import file');
+  }
+}
+
+/** Committed: the kept copy goes (a commit after this attaches the file again, or validates anew). */
+async function forgetValidatedFile(jobId: string): Promise<void> {
+  try {
+    const key = keptImportFileKey(jobId);
+    if (await privateStorage.exists(key)) await privateStorage.delete(key);
+  } catch (error) {
+    logger.warn({ err: error, importJobId: jobId }, 'could not remove a kept import file');
+  }
+}
+
 export const importService = {
   assertImportAllowed,
   assertAnyImportAllowed,
@@ -1062,7 +1110,10 @@ export const importService = {
       },
     });
 
-    return this.run(job.id, rows, entity, dryRun);
+    const validated = await this.run(job.id, rows, entity, dryRun);
+    // A-132: the bytes that passed are kept, so the job form can commit exactly them later.
+    if (dryRun && validated.status === 'VALIDATED') await keepValidatedFile(job.id, file.buffer);
+    return validated;
   },
 
   async run(
@@ -1070,6 +1121,7 @@ export const importService = {
     rows: ParsedRow[],
     entity: ImportEntity,
     dryRun: boolean,
+    hooks: ImportRunHooks = {},
   ): Promise<ImportJobDto> {
     const writer = writers[entity];
     const errors: ImportRowErrorDto[] = [];
@@ -1085,6 +1137,10 @@ export const importService = {
         else if (outcome.error) errors.push(outcome.error);
         else errors.push({ row: chunk[index]!.row, column: null, message: 'Chunk rolled back' });
       }
+
+      // A-132: a commit the job runner runs reports how far it is and renews its lease here.
+      await hooks.progress?.(start + chunk.length, rows.length);
+      await hooks.keepAlive?.();
     }
 
     const status = dryRun
@@ -1095,6 +1151,7 @@ export const importService = {
         ? 'FAILED'
         : 'COMPLETED';
 
+    await hooks.assertLease?.();
     const job = await prisma.importJob.update({
       where: { id: jobId },
       data: {
@@ -1117,12 +1174,19 @@ export const importService = {
     return toDto(job);
   },
 
-  /** Re-runs a validated job for real. Re-running a completed job is a safe no-op upsert. */
-  async commit(jobId: string, buffer: Buffer): Promise<ImportJobDto> {
+  /**
+   * Re-runs a validated job for real. Re-running a completed job is a safe no-op upsert. A run the
+   * job runner took over from a worker that died (`hooks.resume`) may find it IMPORTING.
+   */
+  async commit(jobId: string, buffer: Buffer, hooks: ImportRunHooks = {}): Promise<ImportJobDto> {
     const job = await prisma.importJob.findUnique({ where: { id: jobId } });
     if (!job) throw AppError.notFound('Import job not found', { id: jobId });
 
-    if (job.status !== 'VALIDATED' && job.status !== 'COMPLETED') {
+    const committable =
+      job.status === 'VALIDATED' ||
+      job.status === 'COMPLETED' ||
+      (hooks.resume === true && job.status === 'IMPORTING');
+    if (!committable) {
       throw new AppError(
         409,
         'IMPORT_NOT_VALIDATED',
@@ -1149,7 +1213,86 @@ export const importService = {
       data: { status: 'IMPORTING', dryRun: false, startedAt: new Date() },
     });
 
-    return this.run(jobId, rows, entity, false);
+    const committed = await this.run(jobId, rows, entity, false, hooks);
+    // Committed: the kept copy of the validated file has done its work.
+    await forgetValidatedFile(jobId);
+    return committed;
+  },
+
+  /**
+   * A-132 - what `catalog.import.commit` needs before it is queued, as the synchronous commit
+   * checks it: an import grant, the job, its entity's permissions, a job that passed validation,
+   * and the validated file still kept (a job validated before files were kept is validated again).
+   */
+  async assertCommittable(jobId: string, granted: readonly string[]): Promise<void> {
+    assertAnyImportAllowed(granted);
+    const job = await prisma.importJob.findUnique({ where: { id: jobId } });
+    if (!job) {
+      throw AppError.notFound('Import job not found', { id: jobId, field: 'options.importJobId' });
+    }
+    assertImportAllowed(job.entity as ImportEntity, granted);
+
+    if (job.status !== 'VALIDATED' && job.status !== 'COMPLETED') {
+      throw new AppError(
+        409,
+        'IMPORT_NOT_VALIDATED',
+        'Only a job that passed validation can be committed',
+        { id: jobId, status: job.status, fileName: job.fileName },
+      );
+    }
+    if (!(await privateStorage.exists(keptImportFileKey(jobId)))) {
+      throw new AppError(
+        409,
+        'IMPORT_FILE_MISSING',
+        'The validated file is no longer kept. Validate it again, then commit it.',
+        { id: jobId, fileName: job.fileName },
+      );
+    }
+  },
+
+  /**
+   * A-132 - the commit the job runner runs (`catalog.import.commit`): the kept file, in chunks, the
+   * lease renewed and the progress written between them. A run that fails or times out leaves the
+   * job FAILED rather than IMPORTING for ever; a run that lost its lease leaves it to the runner
+   * that took it over.
+   */
+  async commitKept(
+    jobId: string,
+    run: {
+      attempt: number;
+      keepAlive: () => Promise<void>;
+      progress: (processed: number, total: number | null) => Promise<void>;
+      assertLease: () => Promise<void>;
+    },
+  ): Promise<ImportJobDto> {
+    try {
+      const key = keptImportFileKey(jobId);
+      if (!(await privateStorage.exists(key))) {
+        throw new AppError(
+          409,
+          'IMPORT_FILE_MISSING',
+          'The validated file is no longer kept. Validate it again, then commit it.',
+          { id: jobId },
+        );
+      }
+      return await this.commit(jobId, await privateStorage.get(key), {
+        keepAlive: run.keepAlive,
+        progress: run.progress,
+        assertLease: run.assertLease,
+        resume: run.attempt > 1,
+      });
+    } catch (error) {
+      if (!(error instanceof JobLeaseLostError)) await this.failImporting(jobId);
+      throw error;
+    }
+  },
+
+  /** An import a commit run left IMPORTING (it failed, or was given up) ends FAILED. */
+  async failImporting(jobId: string): Promise<void> {
+    await prisma.importJob.updateMany({
+      where: { id: jobId, status: 'IMPORTING' },
+      data: { status: 'FAILED', finishedAt: new Date() },
+    });
   },
 
   async get(id: string): Promise<ImportJobDto> {

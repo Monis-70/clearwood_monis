@@ -61,6 +61,9 @@ registry.registerPath({
   description:
     'A-132, lead decision D12. `{ kind, options }`; each kind needs the permission of the route it ' +
     'replaces - `search.reindex` (options `entityType`, `full`) `catalog.product.update`, ' +
+    '`catalog.import.commit` (options `importJobId`, an import that passed validation: the file ' +
+    'it validated is kept, so nothing is attached; the import entity\u2019s own permissions; 409 ' +
+    'IMPORT_NOT_VALIDATED, or IMPORT_FILE_MISSING for a job validated before files were kept), ' +
     '`collections.evaluate-all` (no options) `catalog.collection.update`. Answers 202 ' +
     'with the job at once; the job runner (the `admin-jobs` job, every 5 s) runs it. Poll ' +
     '`GET /admin/jobs/{id}` every 2 s while it is QUEUED or RUNNING. Asking again for the same work ' +
