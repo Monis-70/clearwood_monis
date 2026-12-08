@@ -1,5 +1,3 @@
-import type { ReconciliationReportDto } from '@shared/types/order';
-
 import { env } from '../config/env';
 import { deliver, type DeliveryRun } from '../events/outboxDelivery';
 import {
@@ -21,37 +19,15 @@ import { ADMIN_JOB_LEASE_SECONDS, adminJobRunner, type AdminJobTick } from './ad
 import { JOB_CODES } from './codes';
 import type { JobDefinition } from './jobRunner';
 import { popularityRecomputeJob } from './popularity.job';
+import { paymentReconciliationJob } from './reconciliation.job';
 
-export { popularityRecomputeJob };
+export { paymentReconciliationJob, popularityRecomputeJob };
 
 /**
  * A-028 - the jobs the clearwood-worker runs (D6), one MaintenanceTask row each. The same table is
  * in infra/README.md and SYSTEM_DESIGN §1; keep the three together. Intervals are seconds; every
  * run is bounded by its batch and stopped by its timeout, which is shorter than its lease.
  */
-
-/** Unpaid orders past their hold, asked about at Razorpay first (A-015); transfers; ledger report. */
-export const paymentReconciliationJob: JobDefinition<
-  ReconciliationReportDto,
-  { olderThanMinutes?: number }
-> = {
-  code: JOB_CODES.paymentReconciliation,
-  description:
-    'Asks Razorpay about unpaid orders past their hold and settles them; settles transfer legs and reversals; reports ledger anomalies.',
-  intervalSeconds: 300,
-  jitterSeconds: 30,
-  leaseSeconds: 600,
-  timeoutSeconds: 480,
-  batchSize: 100,
-  run: (context, input) =>
-    reconciliationService.run({
-      limit: context.batchSize,
-      ...(input?.olderThanMinutes === undefined
-        ? {}
-        : { olderThanMinutes: input.olderThanMinutes }),
-      keepAlive: context.keepAlive,
-    }),
-};
 
 /** Refunds and reversals Razorpay never answered, read back (H4, A-034). */
 export const refundVerificationJob: JobDefinition<{
@@ -154,7 +130,7 @@ export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
 export const adminJobsJob: JobDefinition<AdminJobTick> = {
   code: JOB_CODES.adminJobs,
   description:
-    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection, the retention purge, the cart clean-up, the renditions backfill, recomputing popularity.',
+    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection, the retention purge, the cart clean-up, the renditions backfill, recomputing popularity, reconciling payments.',
   intervalSeconds: 5,
   jitterSeconds: 2,
   // Each AdminJob row's own lease; a run is bounded by its kind's timeout.

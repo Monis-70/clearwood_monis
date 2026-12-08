@@ -844,8 +844,13 @@ registry.registerPath({
   method: 'post',
   path: `${ADMIN_PREFIX}/orders/reconcile`,
   tags: ['Payments'],
-  summary: 'Admin: run the reconciliation sweep',
+  summary: 'Admin: run the reconciliation sweep (deprecated: use the job form)',
+  deprecated: true,
   description:
+    '**Deprecated** (A-191, lead decision D12): use `POST /admin/jobs` with kind ' +
+    '`orders.reconcile` (the same options); the job\u2019s `result` is this report. Run inside a ' +
+    'request, a backlog reads Razorpay past the request deadline. This route keeps its 200, its ' +
+    "report and its 409 until the admin's final pass (Phase 8), then goes.\n\n" +
     'Asks Razorpay about each PENDING_PAYMENT order past its hold (oldest check first) and decides ' +
     'by the one confirmation policy (A-015): an order with a captured payment is confirmed; one ' +
     'with an authorised payment waits (in MANUAL capture mode the authorised payment is captured ' +
@@ -1276,6 +1281,8 @@ adminOrderRouter.get(
   asyncHandler(adminOrderController.list),
 );
 
+// DEPRECATED (A-191, D12): `POST /admin/jobs` with kind `orders.reconcile` replaces it; it keeps its
+// 200, its report and its 409 RECONCILIATION_RUNNING until the admin's final pass (Phase 8).
 adminOrderRouter.post(
   '/orders/reconcile',
   ...adminGuard,

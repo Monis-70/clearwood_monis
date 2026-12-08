@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { JOB_KINDS, JOB_STATUSES, SEARCH_ENTITY_TYPES } from '../enums';
 import { idSchema, listQuerySchema } from './common';
+import { reconcileSchema } from './order';
 
 /**
  * A-132 (lead decision D12) - the job form: `POST /api/v1/admin/jobs` queues long admin work for
@@ -28,6 +29,13 @@ export const evaluateAllJobOptionsSchema = z.object({}).strict();
  * the daily job's lease (a run already under way is waited for). No options.
  */
 export const popularityRecomputeJobOptionsSchema = z.object({}).strict();
+
+/**
+ * A-191 - `orders.reconcile`: what `POST /api/v1/admin/orders/reconcile` does (its options, the
+ * same body), under the payment-reconciliation job's lease: while the worker's run holds it the
+ * job waits. Its result is the `ReconciliationReportDto` the route answers.
+ */
+export const ordersReconcileJobOptionsSchema = reconcileSchema;
 
 /**
  * `catalog.import.commit`: what `POST /api/v1/admin/catalog/import/jobs/{id}/commit` does, for an
@@ -106,6 +114,12 @@ export const adminJobCreateSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('popularity.recompute'),
       options: popularityRecomputeJobOptionsSchema.default({}),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('orders.reconcile'),
+      options: ordersReconcileJobOptionsSchema.default({}),
     })
     .strict(),
 ]);

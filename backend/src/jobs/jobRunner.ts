@@ -224,16 +224,17 @@ export const LEASE_WAIT_MS = 1_000;
 export async function runJobWhenFree<TResult, TInput>(
   job: JobDefinition<TResult, TInput>,
   host: { owner: string; keepAlive(): Promise<void> },
-  input?: TInput,
+  run: { input?: TInput; batchSize?: number } = {},
 ): Promise<TResult> {
   for (;;) {
-    const run = await runJob(job, {
+    const attempt = await runJob(job, {
       owner: host.owner,
       force: true,
       keepAlive: host.keepAlive,
-      ...(input === undefined ? {} : { input }),
+      ...(run.input === undefined ? {} : { input: run.input }),
+      ...(run.batchSize === undefined ? {} : { batchSize: run.batchSize }),
     });
-    if (run.ran) return run.result as TResult;
+    if (attempt.ran) return attempt.result as TResult;
     await host.keepAlive();
     await new Promise((resolve) => setTimeout(resolve, LEASE_WAIT_MS));
   }

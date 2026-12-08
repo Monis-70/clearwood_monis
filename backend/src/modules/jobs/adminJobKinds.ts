@@ -7,6 +7,7 @@ import {
   evaluateAllJobOptionsSchema,
   importCommitJobOptionsSchema,
   mediaRenditionsBackfillJobOptionsSchema,
+  ordersReconcileJobOptionsSchema,
   popularityRecomputeJobOptionsSchema,
   retentionPurgeJobOptionsSchema,
   searchReindexJobOptionsSchema,
@@ -16,6 +17,7 @@ import type { CollectionEvaluationDto } from '@shared/types/storefront';
 
 import { PROCESS_OWNER, runJob, runJobWhenFree } from '../../jobs/jobRunner';
 import { popularityRecomputeJob } from '../../jobs/popularity.job';
+import { paymentReconciliationJob } from '../../jobs/reconciliation.job';
 import type { AuthContext } from '../../types/express';
 import { AppError } from '../../utils/AppError';
 import { rbacService } from '../auth/rbac.service';
@@ -333,6 +335,34 @@ const popularityRecompute = define({
   },
 });
 
+/**
+ * A-191 - `POST /api/v1/admin/orders/reconcile`, as a job: the payment-reconciliation run, now,
+ * under that job's own lease - while the worker's scheduled run holds it this waits, then runs -
+ * within the job's batch (`limit` cuts it further). Its result is the route's answer, the
+ * `ReconciliationReportDto`. Run in a request, a backlog read Razorpay past the request deadline.
+ */
+const ordersReconcile = define({
+  kind: 'orders.reconcile',
+  options: ordersReconcileJobOptionsSchema,
+  required: ['order.order.update'],
+  auditSeverity: 'NOTICE',
+  timeoutSeconds: paymentReconciliationJob.timeoutSeconds * 2 + 60,
+  async run(context, options): Promise<AdminJobOutcome> {
+    const result = await runJobWhenFree(
+      paymentReconciliationJob,
+      { owner: `admin-job:${context.jobId}@${PROCESS_OWNER}`, keepAlive: context.keepAlive },
+      {
+        input:
+          options.olderThanMinutes === undefined
+            ? {}
+            : { olderThanMinutes: options.olderThanMinutes },
+        ...(options.limit === undefined ? {} : { batchSize: options.limit }),
+      },
+    );
+    return { result };
+  },
+});
+
 const KINDS: Record<JobKind, AnyAdminJobKind> = {
   'search.reindex': searchReindex,
   'catalog.import.commit': importCommit,
@@ -341,6 +371,7 @@ const KINDS: Record<JobKind, AnyAdminJobKind> = {
   'carts.cleanup': cartsCleanup,
   'media.renditions.backfill': mediaRenditionsBackfill,
   'popularity.recompute': popularityRecompute,
+  'orders.reconcile': ordersReconcile,
 };
 
 /** The definition of `kind`, or null for a kind this release does not know. */

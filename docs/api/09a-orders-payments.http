@@ -584,6 +584,10 @@ Content-Type: application/json
 ### (`capturedWithoutTransfers`) and gets them from the worker when this server can make them
 ### (`transfersRepaired`); a payment with nothing to transfer is never listed or made due again
 ### (A-205 class); a step that fails is named in `stepsFailed` and the rest still run.
+### DEPRECATED (A-191, lead decision D12): queue it instead, POST {{api}}/admin/jobs with
+### { "kind": "orders.reconcile", "options": { the same body } } (11-admin-jobs.http step 4e); the
+### job's `result` is this report. This route keeps its 200, its report and its 409
+### RECONCILIATION_RUNNING until the admin's final pass (Phase 8).
 POST {{api}}/admin/orders/reconcile
 Content-Type: application/json
 

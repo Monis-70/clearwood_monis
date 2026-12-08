@@ -83,18 +83,22 @@ registry.registerPath({
     'again: done images are skipped) or MEDIA_RENDITIONS_FAILED naming the images it could not do ' +
     'in `result.failed`; `popularity.recompute` (no options; A-187) ' +
     '`catalog.product.update`: the daily `popularity-recompute` job run now under its own lease - ' +
-    'while the worker\u2019s run holds it the job waits, then runs; `result` is `{ updated }`. ' +
-    'Answers 202 ' +
+    'while the worker\u2019s run holds it the job waits, then runs; `result` is `{ updated }`; ' +
+    '`orders.reconcile` (options `olderThanMinutes`, `limit`; A-191) `order.order.update`: the ' +
+    'payment-reconciliation run now, under its lease and within its batch - the job waits ' +
+    'likewise; `result` is the `ReconciliationReportDto`. Answers 202 ' +
     'with the job at once; the job runner (the `admin-jobs` job, every 5 s) runs it. Poll ' +
     '`GET /admin/jobs/{id}` every 2 s while it is QUEUED or RUNNING. Asking again for the same work ' +
     'while it is queued or running answers that job (same id) instead of queueing another. CSRF; ' +
     'audited; optional `Idempotency-Key`. An unknown kind or an option the kind does not take is ' +
-    '422.\n\nIt replaces four synchronous routes, now **deprecated**: ' +
+    '422.\n\nIt replaces five synchronous routes, now **deprecated**: ' +
     '`POST /admin/catalog/import/jobs/{id}/commit` (kind `catalog.import.commit`), ' +
     '`POST /admin/collections/evaluate-all` (kind `collections.evaluate-all`), ' +
-    '`POST /admin/carts/cleanup` (kind `carts.cleanup`) and ' +
+    '`POST /admin/carts/cleanup` (kind `carts.cleanup`), ' +
     '`POST /admin/search/popularity/recompute` (kind `popularity.recompute`; 409 ' +
-    'POPULARITY_RECOMPUTE_RUNNING beside a running recompute). They keep their ' +
+    'POPULARITY_RECOMPUTE_RUNNING beside a running recompute) and ' +
+    '`POST /admin/orders/reconcile` (kind `orders.reconcile`; 409 RECONCILIATION_RUNNING beside a ' +
+    'running reconciliation). They keep their ' +
     "status codes and shapes until the admin's final pass (Phase 8), then go. " +
     '`POST /admin/search/reindex` stays: it queues a `search.reindex` job itself.',
   security: [{ adminCookie: [] }],

@@ -1877,6 +1877,7 @@ export const JOB_KINDS = [
   /** D9 (BC-46): renditions an image uploaded before a label existed lacks, from its original. */
   'media.renditions.backfill',
   'popularity.recompute',
+  'orders.reconcile',
 ] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 export const JobKind = enumFrom(JOB_KINDS);

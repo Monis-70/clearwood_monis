@@ -131,6 +131,19 @@ X-CSRF-Token: {{csrf}}
 
 { "kind": "popularity.recompute" }
 
+### 4i. A-191: reconcile payments now (needs order.order.update) - the `payment-reconciliation`
+### job, run under that job's own lease and within its batch (`limit` cuts it further; the same
+### options as the route): while the worker's run holds the lease the job stays RUNNING and waits,
+### then runs. `result` is the `ReconciliationReportDto`. It replaces the synchronous
+### POST {{api}}/admin/orders/reconcile, DEPRECATED (lead decision D12; 09a step 40): that route
+### still answers 200 with the report, and 409 RECONCILIATION_RUNNING beside a running
+### reconciliation, until the admin's final pass (Phase 8).
+POST {{admin}}/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "orders.reconcile", "options": { "olderThanMinutes": 0, "limit": 50 } }
+
 ### 5. 422: an unknown kind, or an option the kind does not take
 POST {{admin}}/jobs
 Content-Type: application/json

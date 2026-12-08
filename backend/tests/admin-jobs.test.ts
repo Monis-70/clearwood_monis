@@ -638,4 +638,78 @@ describe('scheduled jobs through the job form (A-187)', () => {
     expect(refused.body.error.details).toEqual({ required: ['catalog.product.update'] });
     expect(JOB_KINDS).toContain(POPULARITY);
   }, 60_000);
+
+  it('reconciles payments as a job: it waits beside a live reconciliation, and its result is the report (A-191)', async () => {
+    const RECONCILE = 'orders.reconcile';
+    const orderManager = await signIn('ORDER_MANAGER');
+    for (let tick = 0; tick < 10 && (await adminJobRunner.tick(`pre-r-${tick}`)).ran; tick += 1);
+
+    // The worker's scheduled reconciliation is under way.
+    await maintenanceTaskRepository.ensure(JOB_CODES.paymentReconciliation);
+    await prisma.maintenanceTask.update({
+      where: { name: JOB_CODES.paymentReconciliation },
+      data: { leaseOwner: 'clearwood-worker', leaseExpiresAt: new Date(Date.now() + 60_000) },
+    });
+
+    const queued = await as(orderManager).post({
+      kind: RECONCILE,
+      options: { olderThanMinutes: 0 },
+    });
+    expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+    expect(queued.body.data).toMatchObject({
+      kind: RECONCILE,
+      status: 'QUEUED',
+      options: { olderThanMinutes: 0 },
+    });
+    const id = queued.body.data.id as string;
+
+    const tick = workerTick('worker-reconcile');
+    expect((await poll(orderManager, id, (job) => job.status === 'RUNNING')).status).toBe(
+      'RUNNING',
+    );
+    // The synchronous route still answers 409 beside the live lease (D12)...
+    const busy = await request(app)
+      .post(`${API}/admin/orders/reconcile`)
+      .set('Cookie', orderManager.cookie)
+      .set('X-CSRF-Token', orderManager.csrf)
+      .send({});
+    expect(busy.status, JSON.stringify(busy.body)).toBe(409);
+    expect(busy.body.error.code).toBe('RECONCILIATION_RUNNING');
+    // ...while the job waits; it does not fail.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect((await as(orderManager).get(`/jobs/${id}`)).body.data.status).toBe('RUNNING');
+
+    await maintenanceTaskRepository.completeJob(
+      JOB_CODES.paymentReconciliation,
+      'clearwood-worker',
+      {
+        completedAt: new Date(),
+        nextRunAt: new Date(Date.now() + 300_000),
+        durationMs: 1,
+        resultJson: '{}',
+      },
+    );
+    const released = Date.now();
+    const run = await tick;
+
+    expect(run.result?.ran).toEqual({ id, kind: RECONCILE, outcome: 'SUCCEEDED' });
+    const finished = (await as(orderManager).get(`/jobs/${id}`)).body.data;
+    expect(jobStatusDtoSchema.safeParse(finished).success).toBe(true);
+    expect(finished).toMatchObject({ status: 'SUCCEEDED', error: null });
+    expect(finished.result).toMatchObject({
+      scanned: expect.any(Number),
+      waiting: expect.any(Number),
+      unreachable: expect.any(Number),
+    });
+    // It ran under the reconciliation's own lease once the worker freed it.
+    const task = await prisma.maintenanceTask.findUniqueOrThrow({
+      where: { name: JOB_CODES.paymentReconciliation },
+    });
+    expect(task.leaseOwner).toBeNull();
+    expect(task.lastCompletedAt!.getTime()).toBeGreaterThanOrEqual(released);
+
+    const refused = await as(catalogManager).post({ kind: RECONCILE });
+    expect(refused.status).toBe(403);
+    expect(refused.body.error.details).toEqual({ required: ['order.order.update'] });
+  }, 60_000);
 });

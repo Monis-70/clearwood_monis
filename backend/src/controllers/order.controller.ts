@@ -327,6 +327,12 @@ export const adminOrderController = {
     ok(res, await ledgerIntegrityService.verifyOrder(id));
   },
 
+  /**
+   * @deprecated A-191 (lead decision D12): use `POST /api/v1/admin/jobs` with kind
+   * `orders.reconcile` (the same options; the job's result is this report). This synchronous route
+   * keeps its 200, its report and its 409 RECONCILIATION_RUNNING until the admin's final pass
+   * (Phase 8): run inside a request, a backlog reads Razorpay past the request deadline.
+   */
   async reconcile(req: Request, res: Response): Promise<void> {
     const input = req.body as ReconcileInput;
 
