@@ -162,3 +162,7 @@ GET {{api}}/admin/reports?kind=SALES_SUMMARY&from=2026-04-01&to=2027-03-31
 
 ### 16. Only the totals of December, for a dashboard.
 GET {{api}}/admin/reports?kind=GST_HSN_SUMMARY&from=2026-12-01&to=2026-12-31&format=json
+
+### 17. The shipment queue for one day: `from` and `to` are IST calendar days here too, `to`
+### keeping the whole day (an ISO instant is used as given, and the end is exclusive).
+GET {{api}}/admin/shipments?from=2026-12-08&to=2026-12-08

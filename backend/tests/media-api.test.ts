@@ -106,6 +106,43 @@ describe('media RBAC (R10)', () => {
   });
 });
 
+describe('the library list', () => {
+  it('reads a date-only from and to as whole IST days, and stops before an instant to (A-082 class)', async () => {
+    const tag = `istwindow${Date.now()}`;
+    const upload = async (name: string, hex: string): Promise<string> => {
+      const response = await request(app)
+        .post('/api/v1/admin/media/upload')
+        .set('Cookie', catalogManager.header)
+        .set('X-CSRF-Token', catalogManager.csrf)
+        .attach('files', await png(320, 320, hex), name);
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      return response.body.data.uploaded[0].media.id as string;
+    };
+    // 31 March 2027 14:00 IST, and 1 April 2027 00:30 IST (still 31 March in UTC).
+    const april1Early = new Date('2027-03-31T19:00:00.000Z');
+    const march = await upload(`${tag}-march.png`, '#5B3A29');
+    const april = await upload(`${tag}-april.png`, '#29455B');
+    await prisma.media.update({
+      where: { id: march },
+      data: { createdAt: new Date('2027-03-31T08:30:00.000Z') },
+    });
+    await prisma.media.update({ where: { id: april }, data: { createdAt: april1Early } });
+
+    const listed = async (window: Record<string, string>) => {
+      const response = await request(app)
+        .get('/api/v1/admin/media')
+        .query({ search: tag, ...window })
+        .set('Cookie', catalogManager.header);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return (response.body.data as { id: string }[]).map((row) => row.id);
+    };
+
+    expect(await listed({ from: '2027-03-31', to: '2027-03-31' })).toEqual([march]);
+    expect(await listed({ from: '2027-04-01', to: '2027-04-01' })).toEqual([april]);
+    expect(await listed({ from: '2027-03-31', to: april1Early.toISOString() })).toEqual([march]);
+  });
+});
+
 describe('POST /api/v1/admin/media/upload', () => {
   it('stores the original, generates renditions and audits exactly one row', async () => {
     const before = await prisma.auditLog.count({ where: { entity: 'Media', action: 'CREATE' } });

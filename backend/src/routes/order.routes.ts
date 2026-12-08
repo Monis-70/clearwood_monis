@@ -44,6 +44,7 @@ import {
 import {
   commonErrorResponses,
   errorBodySchema,
+  IST_DATE_FILTERS,
   jsonContent,
   registry,
   successBodySchema,
@@ -510,6 +511,7 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/orders`,
   tags: ['Orders'],
   summary: 'Admin: browse orders',
+  description: `\`from\` and \`to\` filter on when the order was created. ${IST_DATE_FILTERS}`,
   request: { query: adminOrderListQuerySchema },
   responses: {
     200: jsonContent(successBodySchema(z.array(anyObject)), 'Orders'),

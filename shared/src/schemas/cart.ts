@@ -8,6 +8,7 @@ import {
   MERGE_STRATEGIES,
   WISHLIST_PRIORITIES,
 } from '../enums';
+import { istRangeStartSchema } from '../time';
 
 import { booleanQuerySchema, idSchema, listQuerySchema, slugSchema } from './common';
 import { phoneSchema } from './auth';
@@ -200,7 +201,8 @@ export const adminCartListQuerySchema = listQuerySchema.extend({
   hasCustomer: booleanQuerySchema.optional(),
   abandoned: booleanQuerySchema.optional(),
   valueMin: z.coerce.number().int().min(0).optional(),
-  updatedSince: z.coerce.date().optional(),
+  /** Active since 00:00 IST on a `YYYY-MM-DD` day, or since an instant. */
+  updatedSince: istRangeStartSchema.optional(),
   q: z.string().trim().min(1).max(80).optional(),
 });
 export type AdminCartListQuery = z.infer<typeof adminCartListQuerySchema>;

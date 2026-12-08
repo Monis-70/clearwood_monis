@@ -317,7 +317,7 @@ describe('the admin shipment queue', () => {
     expect((await queue({ courier: run, direction: 'REVERSE' })).meta.total).toBe(0);
     expect((await queue({ courier: run, providerCode: 'MOCK' })).meta.total).toBe(0);
 
-    // The creation window is inclusive at both ends, and nothing outside it is returned.
+    // The creation window is half-open: `from` is the first instant in, `to` the first one out.
     const created = await Promise.all(
       numbers.map(async (number) => new Date((await detail(number)).createdAt).getTime()),
     );
@@ -325,11 +325,31 @@ describe('the admin shipment queue', () => {
     const last = Math.max(...created);
     const iso = (ms: number) => new Date(ms).toISOString();
 
-    expect((await queue({ courier: run, from: iso(first), to: iso(last) })).numbers.sort()).toEqual(
-      [...numbers].sort(),
-    );
-    expect((await queue({ courier: run, to: iso(first - 1) })).meta.total).toBe(0);
+    expect(
+      (await queue({ courier: run, from: iso(first), to: iso(last + 1) })).numbers.sort(),
+    ).toEqual([...numbers].sort());
+    expect((await queue({ courier: run, to: iso(first) })).meta.total).toBe(0);
     expect((await queue({ courier: run, from: iso(last + 1) })).meta.total).toBe(0);
+  });
+
+  it('reads a date-only from and to as whole IST days (A-082 class)', async () => {
+    const order = await paidOrder(2);
+    const march = await draft(order, 1);
+    const april = await draft(order, 1);
+    // 31 March 2027 14:00 IST, and 1 April 2027 00:30 IST (still 31 March in UTC).
+    await prisma.shipment.update({
+      where: { shipmentNumber: march },
+      data: { createdAt: new Date('2027-03-31T08:30:00.000Z') },
+    });
+    await prisma.shipment.update({
+      where: { shipmentNumber: april },
+      data: { createdAt: new Date('2027-03-31T19:00:00.000Z') },
+    });
+    const window = (from: string, to: string) =>
+      queue({ orderNumber: order.orderNumber, from, to }).then((result) => result.numbers);
+
+    expect(await window('2027-03-31', '2027-03-31')).toEqual([march]);
+    expect(await window('2027-04-01', '2027-04-01')).toEqual([april]);
   });
 
   it('searches by shipment, AWB or order number, sorts and pages the result', async () => {

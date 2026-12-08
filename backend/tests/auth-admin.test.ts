@@ -499,6 +499,47 @@ describe('audit trail', () => {
     expect(response.body.meta.total).toBeGreaterThan(0);
     expect(response.body.data[0]).toMatchObject({ action: 'LOGIN' });
   });
+
+  it('reads a date-only from and to as whole IST days, and stops before an instant to (A-082 class)', async () => {
+    await createAdmin('audit-reader@clearwood.local', 'ADMIN');
+    const session = await loginAs('audit-reader@clearwood.local');
+    // 31 March 2027 14:00 IST, and 1 April 2027 00:30 IST (still 31 March in UTC).
+    const april1Early = new Date('2027-03-31T19:00:00.000Z');
+    const entity = `IstWindow${Date.now()}`;
+    await prisma.auditLog.createMany({
+      data: [
+        {
+          actorType: 'SYSTEM',
+          action: 'UPDATE',
+          entity,
+          entityId: 'march-31',
+          createdAt: new Date('2027-03-31T08:30:00.000Z'),
+        },
+        {
+          actorType: 'SYSTEM',
+          action: 'UPDATE',
+          entity,
+          entityId: 'april-1',
+          createdAt: april1Early,
+        },
+      ],
+    });
+
+    const listed = async (window: Record<string, string>) => {
+      const response = await request(app)
+        .get('/api/v1/admin/audit-logs')
+        .query({ entity, ...window })
+        .set('Authorization', `Bearer ${session.accessToken}`);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return (response.body.data as { entityId: string }[]).map((row) => row.entityId).sort();
+    };
+
+    expect(await listed({ from: '2027-03-31', to: '2027-03-31' })).toEqual(['march-31']);
+    expect(await listed({ from: '2027-04-01', to: '2027-04-01' })).toEqual(['april-1']);
+    expect(await listed({ from: '2027-03-31', to: april1Early.toISOString() })).toEqual([
+      'march-31',
+    ]);
+  });
 });
 
 describe('sessions', () => {

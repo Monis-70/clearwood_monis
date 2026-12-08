@@ -44,4 +44,10 @@ export const commonErrorResponses = {
   500: jsonContent(errorBodySchema, 'Unexpected error'),
 };
 
+/** S4 - how the date filters of a list read; added to the description of every such list. */
+export const IST_DATE_FILTERS =
+  'Date filters are IST calendar days: a `YYYY-MM-DD` start counts from 00:00 IST that day and a ' +
+  '`YYYY-MM-DD` end keeps that whole day, the end being exclusive (a half-open range). An ISO ' +
+  '8601 instant is used as given; a date-time without a zone is read as IST.';
+
 export { z };

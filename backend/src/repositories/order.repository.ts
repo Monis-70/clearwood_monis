@@ -336,7 +336,8 @@ export const orderRepository = {
         ? {
             createdAt: {
               ...(query.from ? { gte: query.from } : {}),
-              ...(query.to ? { lte: query.to } : {}),
+              // Half-open: `to` is the first instant left out (a date-only day ends there).
+              ...(query.to ? { lt: query.to } : {}),
             },
           }
         : {}),

@@ -38,6 +38,7 @@ import {
 import {
   commonErrorResponses,
   errorBodySchema,
+  IST_DATE_FILTERS,
   jsonContent,
   registry,
   successBodySchema,
@@ -160,6 +161,7 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/shipments`,
   tags: ['Admin fulfilment'],
   summary: 'Admin: list shipments',
+  description: `\`from\` and \`to\` filter on when the shipment was drafted. ${IST_DATE_FILTERS}`,
   security: [{ adminBearer: [] }],
   request: { query: adminShipmentListQuerySchema },
   responses: {

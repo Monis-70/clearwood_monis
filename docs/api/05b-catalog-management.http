@@ -45,8 +45,9 @@ X-CSRF-Token: {{csrf}}
 
 ### ------------------------------------------------------------ admin product table
 
-### 5. Compact rows, filtered server-side: publication state, merchandising, date range
-GET {{api}}/admin/catalog/products?publication=LIVE&customizable=true&isFeatured=true&createdFrom=2026-01-01&sort=createdAt&order=desc&limit=20
+### 5. Compact rows, filtered server-side: publication state, merchandising, date range. The dates
+### are IST calendar days: `createdFrom` from 00:00 IST, `createdTo` keeping its whole day.
+GET {{api}}/admin/catalog/products?publication=LIVE&customizable=true&isFeatured=true&createdFrom=2026-01-01&createdTo=2026-12-31&sort=createdAt&order=desc&limit=20
 
 # @name productPage
 GET {{api}}/admin/catalog/products?limit=1

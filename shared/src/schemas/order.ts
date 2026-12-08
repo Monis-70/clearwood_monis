@@ -11,6 +11,7 @@ import {
   SPLIT_SCOPES,
   WEBHOOK_STATUSES,
 } from '../enums';
+import { istRangeEndSchema, istRangeStartSchema } from '../time';
 
 import { otpCodeSchema } from './auth';
 import { addressCreateSchema, indianPhoneSchema } from './cart';
@@ -174,8 +175,9 @@ export const adminOrderListQuerySchema = listQuerySchema.extend({
   channel: z.string().trim().max(20).optional(),
   customerId: idSchema.optional(),
   couponCode: z.string().trim().max(40).optional(),
-  from: z.coerce.date().optional(),
-  to: z.coerce.date().optional(),
+  /** Created from 00:00 IST on a `YYYY-MM-DD` day, or an instant; `to` keeps its whole IST day. */
+  from: istRangeStartSchema.optional(),
+  to: istRangeEndSchema.optional(),
   amountMin: z.coerce.number().int().min(0).optional(),
   amountMax: z.coerce.number().int().min(0).optional(),
   hasFailedTransfer: booleanQuerySchema.optional(),

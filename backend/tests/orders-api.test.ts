@@ -2422,6 +2422,36 @@ describe('admin views', () => {
     expect(response.body.data).toHaveProperty('scanned');
     expect(response.body.data).toHaveProperty('orphanReservations');
   });
+
+  it('reads a date-only from and to as whole IST days, and stops before an instant to (A-082 class)', async () => {
+    const channel = `IST${Date.now().toString(36)}`.slice(0, 20);
+    // 31 March 2027 14:00 IST, and 1 April 2027 00:30 IST (still 31 March in UTC).
+    const april1Early = new Date('2027-03-31T19:00:00.000Z');
+    const march = await placeOrder();
+    const april = await placeOrder();
+    await prisma.order.update({
+      where: { id: march.orderId },
+      data: { channel, createdAt: new Date('2027-03-31T08:30:00.000Z') },
+    });
+    await prisma.order.update({
+      where: { id: april.orderId },
+      data: { channel, createdAt: april1Early },
+    });
+
+    const listed = async (window: Record<string, string>) => {
+      const response = await as(orderManager)
+        .get(`${API}/admin/orders`)
+        .query({ channel, ...window });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return (response.body.data as { orderNumber: string }[]).map((row) => row.orderNumber);
+    };
+
+    expect(await listed({ from: '2027-03-31', to: '2027-03-31' })).toEqual([march.orderNumber]);
+    expect(await listed({ from: '2027-04-01', to: '2027-04-01' })).toEqual([april.orderNumber]);
+    expect(await listed({ from: '2027-03-31', to: april1Early.toISOString() })).toEqual([
+      march.orderNumber,
+    ]);
+  });
 });
 
 /* --------------------------------------------------------------- secrets */

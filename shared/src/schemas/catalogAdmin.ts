@@ -14,6 +14,7 @@ import {
   RULE_MATCH_MODES,
   SLUG_ENTITY_TYPES,
 } from '../enums';
+import { istRangeEndSchema, istRangeStartSchema } from '../time';
 
 import {
   attributeDataTypeSchema,
@@ -287,9 +288,10 @@ export const productListQuerySchema = listQuerySchema.extend({
   completenessMax: z.coerce.number().int().min(0).max(100).optional(),
   completenessMin: z.coerce.number().int().min(0).max(100).optional(),
   hasMedia: booleanQuerySchema.optional(),
-  updatedSince: z.coerce.date().optional(),
-  createdFrom: z.coerce.date().optional(),
-  createdTo: z.coerce.date().optional(),
+  /** From 00:00 IST on a `YYYY-MM-DD` day, or an instant; `createdTo` keeps its whole IST day. */
+  updatedSince: istRangeStartSchema.optional(),
+  createdFrom: istRangeStartSchema.optional(),
+  createdTo: istRangeEndSchema.optional(),
   includeDeleted: booleanQuerySchema.default(false),
 });
 

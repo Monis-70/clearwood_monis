@@ -70,6 +70,7 @@ import {
 import {
   commonErrorResponses,
   errorBodySchema,
+  IST_DATE_FILTERS,
   jsonContent,
   registry,
   successBodySchema,
@@ -252,6 +253,7 @@ registry.registerPath({
   path: path('/catalog/products'),
   tags: ['Admin catalog'],
   summary: 'Search products with the full admin filter set',
+  description: `\`createdFrom\`, \`createdTo\` and \`updatedSince\` are date filters. ${IST_DATE_FILTERS}`,
   request: { query: productListQuerySchema },
   responses: {
     200: jsonContent(successBodySchema(z.array(z.record(z.any()))), 'Paginated products'),

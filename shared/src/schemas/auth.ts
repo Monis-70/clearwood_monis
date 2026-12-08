@@ -12,6 +12,7 @@ import {
   PERMISSION_CODES,
   PRINCIPAL_TYPES,
 } from '../enums';
+import { istRangeEndSchema, istRangeStartSchema } from '../time';
 
 import { booleanQuerySchema, idSchema, listQuerySchema } from './common';
 
@@ -255,8 +256,9 @@ export const auditLogQuerySchema = listQuerySchema.extend({
   entityId: idSchema.optional(),
   severity: auditSeveritySchema.optional(),
   realm: authRealmSchema.optional(),
-  from: z.coerce.date().optional(),
-  to: z.coerce.date().optional(),
+  /** Written from 00:00 IST on a `YYYY-MM-DD` day, or an instant; `to` keeps its whole IST day. */
+  from: istRangeStartSchema.optional(),
+  to: istRangeEndSchema.optional(),
 });
 export type AuditLogQuery = z.infer<typeof auditLogQuerySchema>;
 

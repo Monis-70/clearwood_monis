@@ -79,6 +79,11 @@ Authorization: Bearer {{adminToken}}
 GET {{api}}/admin/audit-logs?action=LOGIN&limit=5
 Authorization: Bearer {{adminToken}}
 
+### 8a. One day of it. `from` and `to` are IST calendar days: from 00:00 IST on `from` to the end
+### of `to` (the end is exclusive: an ISO instant there is the first moment left out).
+GET {{api}}/admin/audit-logs?from=2026-12-08&to=2026-12-08&limit=20
+Authorization: Bearer {{adminToken}}
+
 ### ------------------------------------------------------- 403 / RBAC PROOF ---
 
 ### 9. Create a CATALOG_MANAGER (system.user.create). Re-running returns 409 — that is fine.

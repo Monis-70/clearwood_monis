@@ -289,6 +289,9 @@ GET {{api}}/admin/carts?limit=20
 ### 33. Abandoned only — the recovery list.
 GET {{api}}/admin/carts?status=ABANDONED
 
+### 33a. Active since 00:00 IST on 8 December: a date-only `updatedSince` is an IST calendar day.
+GET {{api}}/admin/carts?updatedSince=2026-12-08
+
 ### 34. Lifecycle totals, abandonment rate and the most-abandoned products.
 GET {{api}}/admin/carts/stats
 

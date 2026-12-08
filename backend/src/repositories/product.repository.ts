@@ -284,7 +284,8 @@ export const productRepository = {
           ? {
               createdAt: {
                 ...(query.createdFrom ? { gte: query.createdFrom } : {}),
-                ...(query.createdTo ? { lte: query.createdTo } : {}),
+                // Half-open: `createdTo` is the first instant left out.
+                ...(query.createdTo ? { lt: query.createdTo } : {}),
               },
             }
           : {}),

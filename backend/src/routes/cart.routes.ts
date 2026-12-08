@@ -38,6 +38,7 @@ import {
 import {
   commonErrorResponses,
   errorBodySchema,
+  IST_DATE_FILTERS,
   jsonContent,
   registry,
   successBodySchema,
@@ -677,6 +678,7 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/carts`,
   tags: ['Cart'],
   summary: 'Admin: browse carts, including abandoned ones',
+  description: `\`updatedSince\` filters on the cart's last activity. ${IST_DATE_FILTERS}`,
   security: [{ adminCookie: [] }],
   request: { query: adminCartListQuerySchema },
   responses: {

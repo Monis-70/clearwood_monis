@@ -26,6 +26,7 @@ import {
 import {
   commonErrorResponses,
   errorBodySchema,
+  IST_DATE_FILTERS,
   jsonContent,
   registry,
   successBodySchema,
@@ -357,7 +358,7 @@ registry.registerPath({
   path: path('/audit-logs'),
   tags: ['Admin management'],
   summary: 'Search the audit trail',
-  description: 'Requires `system.audit.read`.',
+  description: `Requires \`system.audit.read\`. ${IST_DATE_FILTERS}`,
   request: { query: auditLogQuerySchema },
   responses: {
     200: jsonContent(successBodySchema(z.array(auditLogSchema)), 'Audit entries (paginated)'),

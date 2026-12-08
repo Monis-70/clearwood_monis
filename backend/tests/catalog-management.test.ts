@@ -721,6 +721,36 @@ describe('bulk actions', () => {
   });
 });
 
+/* ------------------------------------------------------- the admin list */
+
+describe('the admin product list', () => {
+  it('reads date-only created and updated bounds as whole IST days (A-082 class)', async () => {
+    const shelf = await category('ist-window');
+    // 31 March 2027 14:00 IST, and 1 April 2027 00:30 IST (still 31 March in UTC).
+    const marchAt = new Date('2027-03-31T08:30:00.000Z');
+    const aprilAt = new Date('2027-03-31T19:00:00.000Z');
+    const march = await product('ist-march', shelf.id, { createdAt: marchAt, updatedAt: marchAt });
+    const april = await product('ist-april', shelf.id, { createdAt: aprilAt, updatedAt: aprilAt });
+
+    const listed = async (window: Record<string, string>) => {
+      const response = await as(catalogManager)
+        .get('/admin/catalog/products')
+        .query({ categoryId: shelf.id, ...window });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return (response.body.data as { id: string }[]).map((row) => row.id).sort();
+    };
+
+    expect(await listed({ createdFrom: '2027-03-31', createdTo: '2027-03-31' })).toEqual([
+      march.id,
+    ]);
+    expect(await listed({ createdFrom: '2027-04-01', createdTo: '2027-04-01' })).toEqual([
+      april.id,
+    ]);
+    expect(await listed({ createdTo: aprilAt.toISOString() })).toEqual([march.id]);
+    expect(await listed({ updatedSince: '2027-04-01' })).toEqual([april.id]);
+  });
+});
+
 /* ------------------------------------------------------------------- import */
 
 describe('CSV import applies the admin API rules', () => {

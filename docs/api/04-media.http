@@ -48,6 +48,9 @@ Content-Type: image/png
 ### 5. Browse the library (R5 pagination meta, filters, search)
 GET {{api}}/admin/media?page=1&limit=20&status=READY&sort=createdAt&order=desc
 
+### 5a. Uploaded in December: `from` and `to` are IST calendar days, `to` keeping all of 31 December.
+GET {{api}}/admin/media?from=2026-12-01&to=2026-12-31
+
 ### 6. Search by name, alt text or tag
 GET {{api}}/admin/media?q=teak
 

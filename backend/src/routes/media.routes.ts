@@ -26,6 +26,7 @@ import {
 import {
   commonErrorResponses,
   errorBodySchema,
+  IST_DATE_FILTERS,
   jsonContent,
   registry,
   successBodySchema,
@@ -179,7 +180,7 @@ registry.registerPath({
   path: adminPath('/media'),
   tags: ['Media'],
   summary: 'Browse the media library',
-  description: 'Requires `media.asset.read`.',
+  description: `Requires \`media.asset.read\`. ${IST_DATE_FILTERS}`,
   request: { query: mediaListQuerySchema },
   responses: {
     200: jsonContent(successBodySchema(z.array(mediaAssetSchema)), 'Assets (paginated)'),

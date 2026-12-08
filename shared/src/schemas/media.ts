@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { MEDIA_SOURCES, MEDIA_STATUSES, MEDIA_USAGE_TYPES } from '../enums';
+import { istRangeEndSchema, istRangeStartSchema } from '../time';
 
 import { deviceTargetSchema, mediaKindSchema, mediaRoleSchema } from './catalog';
 import { booleanQuerySchema, idSchema, listQuerySchema, slugSchema } from './common';
@@ -37,8 +38,9 @@ export const mediaListQuerySchema = listQuerySchema.extend({
   search: z.string().trim().max(160).optional(),
   unusedOnly: booleanQuerySchema.default(false),
   includeDeleted: booleanQuerySchema.default(false),
-  from: z.coerce.date().optional(),
-  to: z.coerce.date().optional(),
+  /** Uploaded from 00:00 IST on a `YYYY-MM-DD` day, or an instant; `to` keeps its whole IST day. */
+  from: istRangeStartSchema.optional(),
+  to: istRangeEndSchema.optional(),
 });
 export type MediaListQuery = z.infer<typeof mediaListQuerySchema>;
 

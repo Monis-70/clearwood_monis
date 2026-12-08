@@ -222,6 +222,10 @@ Content-Type: application/json
 ### 16. The order, rendered from its FROZEN snapshot — never re-quoted.
 GET {{api}}/admin/orders/{{orderId}}
 
+### 16a. The orders created on one day: `from` and `to` are IST calendar days, `to` keeping the
+### whole day (an ISO instant is used as given, and the end is exclusive).
+GET {{api}}/admin/orders?from=2026-12-08&to=2026-12-08&limit=20
+
 ### 17. Does the money balance? Every check must be ok. Each says what it compares: `unit` is
 ### `money` (paise) or `count` (BC-42).
 GET {{api}}/admin/orders/{{orderId}}/ledger-check

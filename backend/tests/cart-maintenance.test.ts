@@ -668,6 +668,21 @@ describe('admin cart cleanup and list', () => {
     expect(recent.map((row) => row.id)).not.toContain(quiet.cart.id);
     expect(recent.every((row) => Date.parse(row.lastActivityAt) >= Date.parse(since))).toBe(true);
 
+    // A date-only `updatedSince` starts at 00:00 IST that day (A-082 class): activity at 00:30 IST
+    // on 1 April (still 31 March in UTC) is "since 1 April", activity at 14:00 IST on 31 March not.
+    await prisma.cart.update({
+      where: { id: cheap.cart.id },
+      data: { lastActivityAt: new Date('2027-03-31T08:30:00.000Z') },
+    });
+    await prisma.cart.update({
+      where: { id: dear.cart.id },
+      data: { lastActivityAt: new Date('2027-03-31T19:00:00.000Z') },
+    });
+    expect((await list('updatedSince=2027-04-01')).map((row) => row.id)).toEqual([dear.cart.id]);
+    expect((await list('updatedSince=2027-03-31')).map((row) => row.id).sort()).toEqual(
+      [cheap.cart.id, dear.cart.id].sort(),
+    );
+
     expect((await list(`q=${cheap.cart.id}`)).map((row) => row.id)).toStrictEqual([cheap.cart.id]);
     const byPincode = await list('q=411045');
     expect(byPincode.map((row) => row.id)).toContain(cheap.cart.id);

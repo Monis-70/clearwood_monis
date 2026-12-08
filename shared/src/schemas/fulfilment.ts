@@ -129,8 +129,9 @@ export const adminShipmentListQuerySchema = listQuerySchema.extend({
   courier: z.string().trim().max(80).optional(),
   orderNumber: z.string().trim().max(40).optional(),
   awb: z.string().trim().max(60).optional(),
-  from: z.coerce.date().optional(),
-  to: z.coerce.date().optional(),
+  /** Created from 00:00 IST on a `YYYY-MM-DD` day, or an instant; `to` keeps its whole IST day. */
+  from: istRangeStartSchema.optional(),
+  to: istRangeEndSchema.optional(),
   q: z.string().trim().min(1).max(80).optional(),
 });
 export type AdminShipmentListQuery = z.infer<typeof adminShipmentListQuerySchema>;
@@ -498,8 +499,8 @@ export type ShipmentReconcileInput = z.infer<typeof shipmentReconcileSchema>;
 
 export const shippingReportQuerySchema = z
   .object({
-    from: z.coerce.date().optional(),
-    to: z.coerce.date().optional(),
+    from: istRangeStartSchema.optional(),
+    to: istRangeEndSchema.optional(),
     format: z.enum(['json', 'csv']).default('json'),
   })
   .strict();
