@@ -92,6 +92,15 @@ export function canTransition(from: OrderStatus, to: OrderStatus): boolean {
   return ORDER_TRANSITIONS[from]?.includes(to) ?? false;
 }
 
+/**
+ * Extra columns a status change writes with it — cancelledAt, confirmedAt and friends. Never the
+ * status itself: only the table decides that (A-077), so a `status` key does not type-check, and
+ * one smuggled past the type is overwritten by the target the table checked.
+ */
+export type TransitionData = Omit<Prisma.OrderUpdateManyMutationInput, 'status'> & {
+  status?: never;
+};
+
 export interface TransitionContext {
   note?: string | null;
   actorType?: string;
@@ -99,8 +108,8 @@ export interface TransitionContext {
   actorName?: string | null;
   isCustomerVisible?: boolean;
   meta?: Record<string, unknown> | null;
-  /** Extra columns to write in the same update — cancelledAt, confirmedAt and friends. */
-  data?: Record<string, unknown>;
+  /** Extra columns to write in the same update (A-077: never `status`). */
+  data?: TransitionData;
   /** Set only by the COD path: confirming an order that is legitimately still unpaid. */
   unpaidConfirmation?: boolean;
   /**
@@ -185,11 +194,12 @@ export const orderStateMachine = {
       });
     }
 
+    // The status last (A-077): the extra columns can never replace the target the table checked.
     const write = (client: Prisma.TransactionClient) =>
       orderRepository.transitionStatus(
         order.id,
         from,
-        { status: to, ...(context.data ?? {}) },
+        { ...(context.data ?? {}), status: to },
         context.expect,
         client,
       );
