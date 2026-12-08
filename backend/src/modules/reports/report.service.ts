@@ -1,4 +1,5 @@
 import type { Permission } from '@shared/enums';
+import { istDateString } from '@shared/time';
 
 import { csvRow, paiseToCsv } from '../catalog-admin/import-export/csv';
 import { reportRepository, type ReportRange } from '../../repositories/report.repository';
@@ -15,6 +16,8 @@ import { reportRepository, type ReportRange } from '../../repositories/report.re
  *
  * Each report returns its rows AND the totals it computed, so a caller — and the test suite — can
  * reconcile the file against an independently derived figure rather than trusting the writer.
+ *
+ * Every day a report prints — a date column, the file name — is the IST calendar day (A-082).
  */
 
 export const REPORT_KINDS = [
@@ -53,7 +56,9 @@ function build(
   rows: unknown[][],
   totals: Record<string, number>,
 ): ReportResult {
-  const stamp = `${range.from.toISOString().slice(0, 10)}_${range.to.toISOString().slice(0, 10)}`;
+  // The first and the last IST day the half-open range covers (an empty range names its start).
+  const lastIncluded = range.to > range.from ? new Date(range.to.getTime() - 1) : range.from;
+  const stamp = `${istDateString(range.from)}_${istDateString(lastIncluded)}`;
 
   return {
     kind,
@@ -88,7 +93,7 @@ export const reportService = {
 
     const rows = orders.map((order) => [
       order.orderNumber,
-      order.placedAt?.toISOString().slice(0, 10) ?? '',
+      order.placedAt ? istDateString(order.placedAt) : '',
       order.status,
       order.paymentStatus,
       order.channel,
@@ -253,7 +258,7 @@ export const reportService = {
         transfer.account.key,
         transfer.account.name,
         transfer.payment.order?.orderNumber ?? '',
-        transfer.createdAt.toISOString().slice(0, 10),
+        istDateString(transfer.createdAt),
         transfer.status,
         transfer.settlementStatus ?? '',
         paiseToCsv(transfer.amountPaise),
@@ -303,8 +308,8 @@ export const reportService = {
     const rows = refunds.map((refund) => [
       refund.refundNumber,
       refund.order.orderNumber,
-      refund.createdAt.toISOString().slice(0, 10),
-      refund.processedAt?.toISOString().slice(0, 10) ?? '',
+      istDateString(refund.createdAt),
+      refund.processedAt ? istDateString(refund.processedAt) : '',
       refund.status,
       refund.reason,
       refund.speed,

@@ -8,18 +8,21 @@ import { prisma } from '../config/prisma';
  * denial of service you write yourself.
  */
 
+/** Half-open (A-082): `from` is the first instant counted, `to` the first one left out. */
 export interface ReportRange {
   from: Date;
   to: Date;
 }
 
+const within = ({ from, to }: ReportRange) => ({ gte: from, lt: to });
+
 /** Orders that count as revenue: money was actually captured. Drafts and failures are not sales. */
 const SOLD = { paymentStatus: { in: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] } };
 
 export const reportRepository = {
-  salesOrders({ from, to }: ReportRange) {
+  salesOrders(range: ReportRange) {
     return prisma.order.findMany({
-      where: { ...SOLD, placedAt: { gte: from, lte: to } },
+      where: { ...SOLD, placedAt: within(range) },
       select: {
         orderNumber: true,
         placedAt: true,
@@ -44,9 +47,9 @@ export const reportRepository = {
   },
 
   /** Per-line tax, for the HSN summary and for reconciling the order-level tax columns. */
-  soldItems({ from, to }: ReportRange) {
+  soldItems(range: ReportRange) {
     return prisma.orderItem.findMany({
-      where: { order: { ...SOLD, placedAt: { gte: from, lte: to } } },
+      where: { order: { ...SOLD, placedAt: within(range) } },
       select: {
         sku: true,
         productName: true,
@@ -65,9 +68,9 @@ export const reportRepository = {
     });
   },
 
-  transfers({ from, to }: ReportRange) {
+  transfers(range: ReportRange) {
     return prisma.paymentTransfer.findMany({
-      where: { createdAt: { gte: from, lte: to } },
+      where: { createdAt: within(range) },
       select: {
         id: true,
         amountPaise: true,
@@ -84,16 +87,16 @@ export const reportRepository = {
   },
 
   /** The reversal rows themselves, so a payout figure can be reconciled without trusting a counter. */
-  reversals({ from, to }: ReportRange) {
+  reversals(range: ReportRange) {
     return prisma.transferReversal.findMany({
-      where: { createdAt: { gte: from, lte: to }, status: 'PROCESSED' },
+      where: { createdAt: within(range), status: 'PROCESSED' },
       select: { amountPaise: true, paymentTransferId: true },
     });
   },
 
-  refunds({ from, to }: ReportRange) {
+  refunds(range: ReportRange) {
     return prisma.refund.findMany({
-      where: { createdAt: { gte: from, lte: to } },
+      where: { createdAt: within(range) },
       select: {
         refundNumber: true,
         amountPaise: true,
@@ -109,9 +112,9 @@ export const reportRepository = {
     });
   },
 
-  inventoryMovements({ from, to }: ReportRange) {
+  inventoryMovements(range: ReportRange) {
     return prisma.inventoryLedger.findMany({
-      where: { createdAt: { gte: from, lte: to } },
+      where: { createdAt: within(range) },
       select: {
         createdAt: true,
         delta: true,

@@ -149,3 +149,16 @@ GET {{api}}/me/orders/{{myOrderNumber}}/shipments
 ### totalPaise, taxPaise, sizeBytes, checksum, issuedAt. There is no URL in it: the PDF is
 ### GET /me/orders/{n}/invoice, behind the same sign-in.
 GET {{api}}/me/orders/{{myOrderNumber}}/documents
+
+### ------------------------------------------------ reports in IST days (A-082)
+### `from` and `to` are IST calendar days: a report runs from 00:00 IST on `from` to the end of
+### `to` (half-open: it stops just before 00:00 IST on the day after), and its date columns and file
+### name are IST days. A whole financial year fits the 366-day cap. Uses step 1's admin sign-in.
+
+### 15. Every sale of FY 2026-27, 1 April 2026 to 31 March 2027 in IST, as
+### `sales_summary_2026-04-01_2027-03-31.csv`. An order placed at 23:30 IST on 31 March is in it;
+### one placed at 00:30 IST on 1 April is not. `from=2027-02-30` is 422: that day does not exist.
+GET {{api}}/admin/reports?kind=SALES_SUMMARY&from=2026-04-01&to=2027-03-31
+
+### 16. Only the totals of December, for a dashboard.
+GET {{api}}/admin/reports?kind=GST_HSN_SUMMARY&from=2026-12-01&to=2026-12-31&format=json

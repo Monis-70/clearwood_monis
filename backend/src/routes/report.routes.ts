@@ -56,7 +56,10 @@ registry.registerPath({
   summary: 'Admin: generate an operational report',
   description:
     `One of ${REPORT_KINDS.join(', ')}. \`from\` and \`to\` are required and may not span more ` +
-    'than 366 days. `format=json` returns only the totals, which is what a dashboard wants; ' +
+    'than 366 days. They are IST calendar days (`YYYY-MM-DD`): the report covers 00:00 IST on ' +
+    '`from` up to the end of `to` (a half-open range), and its date columns and file name are ' +
+    'IST days; an ISO 8601 instant is taken as given, `to` being the first moment left out. ' +
+    '`format=json` returns only the totals, which is what a dashboard wants; ' +
     '`format=csv` (the default) streams the rows. Each kind needs the permission for its data: ' +
     Object.entries(REPORT_PERMISSIONS)
       .map(([kind, permission]) => `${kind} \u2192 \`${permission}\``)

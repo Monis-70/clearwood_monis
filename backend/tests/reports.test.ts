@@ -504,3 +504,116 @@ describe('the reports route', () => {
     expect(response.status).toBe(401);
   });
 });
+
+/* ------------------------------------------------ IST calendar days (A-082) */
+
+describe('a report range is whole IST days, half-open (A-082)', () => {
+  /** 31 March 2027, 14:00 IST. */
+  const MARCH_31_AFTERNOON = new Date('2027-03-31T08:30:00.000Z');
+  /** 1 April 2027, 00:30 IST: still 31 March in UTC. */
+  const APRIL_1_EARLY = new Date('2027-03-31T19:00:00.000Z');
+
+  let march: PaidOrderFixture;
+  let april: PaidOrderFixture;
+  let refundNumber: string;
+
+  const sales = (range: string) => get(superAdmin, `/reports?kind=SALES_SUMMARY&${range}`);
+  const rowOf = (csv: string, key: string) =>
+    dataRows(csv)
+      .find((row) => row.includes(key))
+      ?.split(',');
+
+  beforeAll(async () => {
+    march = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    april = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    await prisma.order.update({
+      where: { id: march.orderId },
+      data: { placedAt: MARCH_31_AFTERNOON },
+    });
+    await prisma.order.update({ where: { id: april.orderId }, data: { placedAt: APRIL_1_EARLY } });
+
+    const refund = await refundService.request(
+      april.orderNumber,
+      {
+        lines: [{ orderItemId: april.itemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      { actorType: 'ADMIN', actorId: null },
+    );
+    await refundService.approve(refund.id, { actorType: 'ADMIN' });
+    await refundService.execute(refund.id);
+    await prisma.refund.update({
+      where: { id: refund.id },
+      data: { createdAt: APRIL_1_EARLY, processedAt: new Date('2027-03-31T19:30:00.000Z') },
+    });
+    refundNumber = refund.refundNumber;
+  });
+
+  it('keeps an order placed 31 March 14:00 IST in the report to 2027-03-31, and not one placed 1 April 00:30 IST', async () => {
+    const response = await sales('from=2027-03-01&to=2027-03-31');
+
+    expect(response.status, response.text.slice(0, 300)).toBe(200);
+    expect(response.text).toContain(march.orderNumber);
+    expect(response.text).not.toContain(april.orderNumber);
+    expect(rowOf(response.text, march.orderNumber)?.[1]).toBe('2027-03-31');
+    expect(response.headers['content-disposition']).toContain(
+      'sales_summary_2027-03-01_2027-03-31.csv',
+    );
+  });
+
+  it('starts a day at 00:00 IST and prints the IST day the order was placed on', async () => {
+    const response = await sales('from=2027-04-01&to=2027-04-01');
+
+    expect(response.status).toBe(200);
+    expect(response.text).toContain(april.orderNumber);
+    expect(response.text).not.toContain(march.orderNumber);
+    expect(rowOf(response.text, april.orderNumber)?.[1]).toBe('2027-04-01');
+    expect(response.headers['content-disposition']).toContain(
+      'sales_summary_2027-04-01_2027-04-01.csv',
+    );
+  });
+
+  it('prints the IST days a refund was requested and processed on', async () => {
+    const response = await get(
+      superAdmin,
+      '/reports?kind=REFUND_SUMMARY&from=2027-04-01&to=2027-04-01',
+    );
+
+    expect(response.status).toBe(200);
+    const row = rowOf(response.text, refundNumber);
+    expect(row?.slice(0, 4)).toEqual([refundNumber, april.orderNumber, '2027-04-01', '2027-04-01']);
+  });
+
+  it('leaves out the record at an instant end, and names the file by the IST days covered', async () => {
+    const response = await sales(
+      `from=${APRIL_1_EARLY.toISOString()}&to=${encodeURIComponent('2027-04-02T00:00:00+05:30')}`,
+    );
+    const before = await sales(`from=2027-03-01&to=${APRIL_1_EARLY.toISOString()}`);
+
+    expect(response.text).toContain(april.orderNumber);
+    expect(response.headers['content-disposition']).toContain(
+      'sales_summary_2027-04-01_2027-04-01.csv',
+    );
+    expect(before.text).toContain(march.orderNumber);
+    expect(before.text).not.toContain(april.orderNumber);
+  });
+
+  it('refuses a day that does not exist', async () => {
+    const response = await sales('from=2027-02-30&to=2027-03-31');
+
+    expect(response.status).toBe(422);
+    expect(response.body.error.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('counts the 366-day cap in whole IST days: a leap financial year fits, one day more does not', async () => {
+    const year = await sales('from=2027-04-01&to=2028-03-31&format=json');
+    const longer = await sales('from=2027-04-01&to=2028-04-01&format=json');
+
+    expect(year.status, JSON.stringify(year.body)).toBe(200);
+    expect(year.body.data.totals.orders).toBeGreaterThan(0);
+    expect(longer.status).toBe(422);
+    expect(JSON.stringify(longer.body)).toContain('366');
+  });
+});

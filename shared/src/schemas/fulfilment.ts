@@ -17,6 +17,7 @@ import {
   SHIPMENT_STATUSES,
   SHIPPING_PROVIDER_DRIVERS,
 } from '../enums';
+import { istRangeEndSchema, istRangeStartSchema } from '../time';
 
 import { indianPhoneSchema, pincodeSchema, stateCodeSchema } from './cart';
 import { booleanQuerySchema, idSchema, listQuerySchema, paiseSchema } from './common';
@@ -460,12 +461,16 @@ export const REPORT_KINDS = [
  * The range is REQUIRED and capped. An unbounded aggregate over every order ever placed is a
  * denial of service the operator inflicts on themselves, usually by accident, usually at
  * month end.
+ *
+ * A-082 - `from` and `to` are IST calendar days (`YYYY-MM-DD`): the report covers 00:00 IST on
+ * `from` up to the end of `to`, a half-open range. An ISO 8601 instant is taken as given, and `to`
+ * is then the first moment left out. The cap counts the days the range covers.
  */
 export const reportQuerySchema = z
   .object({
     kind: z.enum(REPORT_KINDS),
-    from: z.coerce.date(),
-    to: z.coerce.date(),
+    from: istRangeStartSchema,
+    to: istRangeEndSchema,
     format: z.enum(['csv', 'json']).default('csv'),
   })
   .strict()
