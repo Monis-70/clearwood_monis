@@ -289,6 +289,46 @@ describe('a notification failure never fails the business operation', () => {
     expect(logs.find((log) => log.status === 'FAILED')!.error).toContain('forced');
   });
 
+  /**
+   * A-023's class: the rendered subject (a template up to 255 characters plus a customer's name)
+   * can outgrow the log's 255-character column. The log row was written first, so the insert
+   * failed, the catch-all returned null and the message was never sent at all.
+   */
+  it('sends a message whose subject outgrows its log column, logging the subject clipped', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const template = await prisma.notificationTemplate.findUniqueOrThrow({
+      where: { event_channel: { event: 'ORDER_DELIVERED', channel: 'EMAIL' } },
+    });
+    await prisma.notificationTemplate.update({
+      where: { id: template.id },
+      data: { subject: `${'Your ClearWood order has been delivered. '.repeat(5)}{{customerName}}` },
+    });
+    const send = vi.spyOn(mailer, 'send');
+
+    try {
+      const id = await notificationService.dispatch(
+        'ORDER_DELIVERED',
+        { orderId: order.orderId },
+        { customerName: 'N'.repeat(120) },
+      );
+
+      expect(id).not.toBeNull();
+      const subject = (send.mock.calls.at(-1)?.[0] as { subject: string } | undefined)?.subject;
+      expect(subject?.length).toBeGreaterThan(255);
+
+      const log = await prisma.notificationLog.findUniqueOrThrow({ where: { id: id! } });
+      expect(log.status).toBe('SENT');
+      expect(log.subject).toHaveLength(255);
+      expect(subject!.startsWith(log.subject!)).toBe(true);
+    } finally {
+      send.mockRestore();
+      await prisma.notificationTemplate.update({
+        where: { id: template.id },
+        data: { subject: template.subject },
+      });
+    }
+  });
+
   it('records an attempt for both ORDER_PLACED and ORDER_CONFIRMED', async () => {
     const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
 

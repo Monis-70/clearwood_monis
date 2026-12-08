@@ -3,6 +3,7 @@ import type { NotificationChannel, NotificationEvent } from '@shared/enums';
 import { mailer } from '../../container';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
+import { clip, COLUMN_SIZES } from '../../db/columnSizes';
 import { customerRepository } from '../../repositories/customer.repository';
 import { notificationRepository } from '../../repositories/document.repository';
 import { orderRepository } from '../../repositories/order.repository';
@@ -113,11 +114,12 @@ export const notificationService = {
       const body = renderTemplate(template.body, context, { event });
 
       // Logged BEFORE the send: a process that dies mid-send must still leave the attempt behind.
+      // The log keeps the subject clipped to its column (A-023's class); the message keeps it whole.
       const log = await notificationRepository.log({
         event,
         channel,
         recipient: maskRecipient(recipient),
-        subject,
+        subject: clip(subject, COLUMN_SIZES.NotificationLog.subject),
         status: 'QUEUED',
         ...target,
       });

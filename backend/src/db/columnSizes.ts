@@ -32,6 +32,7 @@ export const COLUMN_SIZES = {
   Order: { ipAddress: 45, userAgent: 512, referrer: 512 },
   Enquiry: { ip: 45, userAgent: 512 },
   SearchQueryLog: { rawQuery: 255, normalizedQuery: 191, ip: 45 },
+  NotificationLog: { subject: 255 },
 } as const;
 
 /** A MySQL `TEXT` column (`@db.Text`, such as `AuditLog.meta`) holds this many BYTES. */
