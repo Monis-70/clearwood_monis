@@ -405,6 +405,14 @@ describe('quoting couriers for an order', () => {
       code: 'SERVICEABILITY_DESTINATION_MISSING',
       details: { field: 'deliveryPincode' },
     });
+    // UX-58: a pickup point the request named and nobody configured is that field's refusal.
+    await expect(
+      shipmentService.serviceability({ deliveryPincode: '110001', pickupLocationCode: 'NOWHERE' }),
+    ).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'PICKUP_LOCATION_MISSING',
+      details: { field: 'pickupLocationCode' },
+    });
 
     const fastest = await shipmentService.serviceability(
       { deliveryPincode: '110001', weightGrams: 2_000 },

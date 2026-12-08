@@ -408,9 +408,16 @@ describe('refund preview over HTTP', () => {
 
   it('answers 422, never 500, for a refund the calculator refuses', async () => {
     const order = await shippableOrder(1);
+    const line = { orderItemId: order.itemId, qty: 1 };
 
-    // More units than remain, and no unit named while units remain.
-    for (const lines of [[{ orderItemId: order.itemId, qty: 2 }], []]) {
+    // More units than remain, a line listed twice, and no unit named while units remain - each
+    // naming the line and key it refuses (UX-58).
+    const refusals: Array<[(typeof line)[], string]> = [
+      [[{ ...line, qty: 2 }], 'lines.0.qty'],
+      [[line, line], 'lines.1.orderItemId'],
+      [[], 'lines'],
+    ];
+    for (const [lines, field] of refusals) {
       const response = await post(superAdmin, `/orders/${enc(order.orderNumber)}/refunds/preview`, {
         lines,
         reason: 'CUSTOMER_REQUEST',
@@ -420,6 +427,7 @@ describe('refund preview over HTTP', () => {
 
       expect(response.status, JSON.stringify(response.body)).toBe(422);
       expect(response.body.error.code).toBe('REFUND_CALCULATION_INVALID');
+      expect(response.body.error.details).toMatchObject({ field });
     }
   });
 

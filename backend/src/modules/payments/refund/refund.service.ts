@@ -312,7 +312,12 @@ function computeRefund(context: RefundOrderContext, input: RefundRequestInput): 
     });
   } catch (error) {
     if (error instanceof RefundCalculationError) {
-      throw new AppError(422, error.code, error.message, error.details);
+      // UX-58: a refusal of one requested line names it, as `lines.1.qty`.
+      const field = error.path ? ['lines', ...error.path].join('.') : undefined;
+      throw new AppError(422, error.code, error.message, {
+        ...error.details,
+        ...(field ? { field } : {}),
+      });
     }
     throw error;
   }

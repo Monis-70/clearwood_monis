@@ -530,6 +530,7 @@ export const shipmentService = {
         422,
         'PICKUP_LOCATION_MISSING',
         'No pickup location is configured to quote from',
+        query.pickupLocationCode ? { field: 'pickupLocationCode' } : null,
       );
     }
 

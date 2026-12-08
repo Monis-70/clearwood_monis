@@ -609,7 +609,8 @@ Idempotency-Key: credit-note-REPLACE_WITH_REFUND_ID
 
 ### 40f. Once every unit has gone back without the delivery (a return never includes it), the
 ### delivery charge and its tax go back alone: `lines` empty, `includeShipping` true. While a unit
-### remains, or once the delivery has gone back, it is 422 REFUND_CALCULATION_INVALID.
+### remains it is 422 REFUND_CALCULATION_INVALID with details.field lines (a refused line names itself,
+### as lines.0.qty); once the delivery has gone back too, the same code with no field.
 POST {{api}}/admin/orders/{{gstOrderNumber}}/refunds/preview
 Content-Type: application/json
 

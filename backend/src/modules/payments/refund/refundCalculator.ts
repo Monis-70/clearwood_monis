@@ -23,6 +23,11 @@ export class RefundCalculationError extends Error {
   constructor(
     message: string,
     readonly details: Record<string, unknown>,
+    /**
+     * Where in the requested lines the refusal points, as a Zod issue path does: `[]` is the list
+     * itself, `[1, 'qty']` the second line's quantity. Absent when the whole refund is refused.
+     */
+    readonly path?: ReadonlyArray<string | number>,
   ) {
     super(message);
     this.name = 'RefundCalculationError';
@@ -325,9 +330,11 @@ export function calculateRefund(
   // A-036 - with no units left on any line, what remains is the order's own: the shipping and the
   // rounding a cancellation still has to give back.
   if (requested.length === 0 && order.lines.some((line) => remainingQty(line) > 0)) {
-    throw new RefundCalculationError('A refund must include at least one line', {
-      orderId: order.orderId,
-    });
+    throw new RefundCalculationError(
+      'A refund must include at least one line',
+      { orderId: order.orderId },
+      [],
+    );
   }
 
   const inclusive = order.pricesIncludeTax ?? false;
@@ -335,26 +342,31 @@ export function calculateRefund(
   const seen = new Set<string>();
   const lines: RefundLineComputation[] = [];
 
-  for (const request of requested) {
+  for (const [index, request] of requested.entries()) {
     if (seen.has(request.orderItemId)) {
-      throw new RefundCalculationError('The same line was listed twice', {
-        orderItemId: request.orderItemId,
-      });
+      throw new RefundCalculationError(
+        'The same line was listed twice',
+        { orderItemId: request.orderItemId },
+        [index, 'orderItemId'],
+      );
     }
     seen.add(request.orderItemId);
 
     const line = byId.get(request.orderItemId);
     if (!line) {
-      throw new RefundCalculationError('That line is not on this order', {
-        orderItemId: request.orderItemId,
-      });
+      throw new RefundCalculationError(
+        'That line is not on this order',
+        { orderItemId: request.orderItemId },
+        [index, 'orderItemId'],
+      );
     }
 
     if (request.qty <= 0) {
-      throw new RefundCalculationError('A refund quantity must be at least one', {
-        orderItemId: request.orderItemId,
-        qty: request.qty,
-      });
+      throw new RefundCalculationError(
+        'A refund quantity must be at least one',
+        { orderItemId: request.orderItemId, qty: request.qty },
+        [index, 'qty'],
+      );
     }
 
     const available = remainingQty(line);
@@ -362,6 +374,7 @@ export function calculateRefund(
       throw new RefundCalculationError(
         `Only ${available} unit(s) of ${line.sku} can still be refunded`,
         { orderItemId: request.orderItemId, requested: request.qty, available },
+        [index, 'qty'],
       );
     }
 

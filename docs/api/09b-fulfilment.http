@@ -76,7 +76,8 @@ POST {{api}}/admin/returns/{{returnNumber}}/complete
 ### RETURN_TRANSITION_INVALID once it is COMPLETED - never a second restock or refund.
 POST {{api}}/admin/returns/{{returnNumber}}/complete
 
-### 10. A refund of a unit a refund still in flight already claims: 422 REFUND_CALCULATION_INVALID.
+### 10. A refund of a unit a refund still in flight already claims: 422 REFUND_CALCULATION_INVALID,
+### details.field lines.0.qty.
 POST {{api}}/admin/orders/{{paidOrderNumber}}/refunds
 Content-Type: application/json
 
