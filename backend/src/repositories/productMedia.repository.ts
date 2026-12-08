@@ -78,8 +78,8 @@ export const productMediaRepository = {
     return result.count;
   },
 
-  async maxPosition(productId: string): Promise<number> {
-    const row = await prisma.productMedia.aggregate({
+  async maxPosition(productId: string, client: Client = prisma): Promise<number> {
+    const row = await client.productMedia.aggregate({
       where: { productId },
       _max: { position: true },
     });

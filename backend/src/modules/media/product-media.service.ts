@@ -148,21 +148,19 @@ export const productMediaService = {
     });
     if (!product) throw AppError.notFound('Product not found', { productId });
 
-    // Items are written one by one, so every refusal is raised before the first write.
+    // All or nothing: every refusal is raised before the first write.
+    const assets: NonNullable<Awaited<ReturnType<typeof mediaRepository.findById>>>[] = [];
+    const listed = new Set<string>();
     for (const [index, item] of input.items.entries()) {
       const media = await mediaRepository.findById(item.mediaId);
-      if (media) {
-        assertKindFitsRole(media, item.role, `items.${index}.role`);
-        assertProductImageSize(media, `items.${index}.mediaId`);
+      if (!media) {
+        throw AppError.notFound('Media not found', {
+          mediaId: item.mediaId,
+          field: `items.${index}.mediaId`,
+        });
       }
-    }
-
-    let nextPosition = await productMediaRepository.maxPosition(productId);
-    const attached: ProductMediaItemDto[] = [];
-
-    for (const [index, item] of input.items.entries()) {
-      const media = await mediaRepository.findById(item.mediaId);
-      if (!media) throw AppError.notFound('Media not found', { mediaId: item.mediaId });
+      assertKindFitsRole(media, item.role, `items.${index}.role`);
+      assertProductImageSize(media, `items.${index}.mediaId`);
 
       if (item.attributeValueId) {
         await assertAttributeValueBelongs(
@@ -175,9 +173,21 @@ export const productMediaService = {
         await assertVariantBelongs(productId, item.variantId, `items.${index}.variantId`);
       }
 
-      nextPosition += 1;
-      const isPrimary = item.role === 'PRIMARY';
-      const row = await productRepository.withProductLock(productId, async (tx) => {
+      const key = [item.mediaId, item.attributeValueId ?? '', item.variantId ?? ''].join('|');
+      if (listed.has(key)) {
+        throw AppError.conflict('That image is listed twice for the same option and variant', {
+          mediaId: item.mediaId,
+          field: `items.${index}.mediaId`,
+        });
+      }
+      listed.add(key);
+      assets.push(media);
+    }
+
+    // One transaction under the product lock: the rows are written together or not at all, and
+    // an image attached meanwhile by another request is seen here.
+    const rows = await productRepository.withProductLock(productId, async (tx) => {
+      for (const [index, item] of input.items.entries()) {
         const existing = await productMediaRepository.findExisting(
           productId,
           item.mediaId,
@@ -191,36 +201,40 @@ export const productMediaService = {
             field: `items.${index}.mediaId`,
           });
         }
+      }
 
+      let nextPosition = await productMediaRepository.maxPosition(productId, tx);
+      const created: ProductMediaWithMedia[] = [];
+      for (const [index, item] of input.items.entries()) {
+        nextPosition += 1;
+        const isPrimary = item.role === 'PRIMARY';
         if (isPrimary) await productMediaRepository.demoteOtherPrimaries(productId, null, tx);
-        return productMediaRepository.create(
-          {
-            productId,
-            mediaId: item.mediaId,
-            role: item.role,
-            primaryMark: mark(isPrimary),
-            position: item.position ?? nextPosition,
-            altText: item.altText ?? media.altText ?? null,
-            deviceTarget: item.deviceTarget,
-            attributeValueId: item.attributeValueId ?? null,
-            variantId: item.variantId ?? null,
-          },
-          tx,
+        created.push(
+          await productMediaRepository.create(
+            {
+              productId,
+              mediaId: item.mediaId,
+              role: item.role,
+              primaryMark: mark(isPrimary),
+              position: item.position ?? nextPosition,
+              altText: item.altText ?? assets[index]!.altText ?? null,
+              deviceTarget: item.deviceTarget,
+              attributeValueId: item.attributeValueId ?? null,
+              variantId: item.variantId ?? null,
+            },
+            tx,
+          ),
         );
-      });
+      }
+      return created;
+    });
 
-      await mediaUsageService.attach({
-        mediaId: item.mediaId,
-        usageType: item.variantId ? 'PRODUCT_VARIANT' : 'PRODUCT',
-        entityId: item.variantId ?? productId,
-        field: 'gallery',
-      });
-
-      attached.push(toDto(row));
+    for (const row of rows) {
+      await mediaUsageService.attach(galleryUsage(productId, row.mediaId, row.variantId));
     }
 
     await invalidateGallery(productId);
-    return attached;
+    return rows.map(toDto);
   },
 
   async update(

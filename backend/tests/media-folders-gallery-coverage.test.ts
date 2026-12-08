@@ -776,4 +776,67 @@ describe("a product's gallery", () => {
     expect(await prisma.mediaUsage.count({ where: { mediaId: second.id } })).toBe(0);
     expect((await prisma.media.findUniqueOrThrow({ where: { id: second.id } })).usageCount).toBe(0);
   });
+
+  it('writes none of the images an attach lists when one of them is refused', async () => {
+    const [current] = await attached([{ mediaId: (await asset()).id, role: 'PRIMARY' }]);
+    const taken = await asset();
+    await attached([{ mediaId: taken.id }]);
+    const sheet = await asset({ kind: 'DOCUMENT' });
+    const fresh = await asset();
+    const before = await prisma.productMedia.count({ where: { productId } });
+
+    // The first image is valid each time; the second is refused, on the field it is refused for.
+    const refusals: [object, number, string, string][] = [
+      [
+        { mediaId: fresh.id, attributeValueId: UNKNOWN_ID },
+        422,
+        'VALIDATION_ERROR',
+        'attributeValueId',
+      ],
+      [
+        { mediaId: fresh.id, attributeValueId: largeId },
+        422,
+        'VALIDATION_ERROR',
+        'attributeValueId',
+      ],
+      [{ mediaId: fresh.id, variantId: otherVariantId }, 422, 'VALIDATION_ERROR', 'variantId'],
+      [{ mediaId: UNKNOWN_ID }, 404, 'NOT_FOUND', 'mediaId'],
+      [{ mediaId: sheet.id, role: 'PRIMARY' }, 422, 'MEDIA_KIND_NOT_ALLOWED', 'role'],
+      [{ mediaId: taken.id }, 409, 'CONFLICT', 'mediaId'],
+      [{ mediaId: fresh.id }, 409, 'CONFLICT', 'mediaId'],
+    ];
+    for (const [second, status, code, field] of refusals) {
+      const refused = await attach([{ mediaId: fresh.id, role: 'PRIMARY' }, second]);
+      expect(refused.status, JSON.stringify(second)).toBe(status);
+      expect(refused.body.error, JSON.stringify(second)).toMatchObject({
+        code,
+        details: { field: `items.1.${field}` },
+      });
+    }
+
+    // Not even the valid first image was written, and the current PRIMARY kept its role.
+    expect(await prisma.productMedia.count({ where: { productId } })).toBe(before);
+    expect(await prisma.productMedia.count({ where: { mediaId: fresh.id } })).toBe(0);
+    expect(await prisma.mediaUsage.count({ where: { mediaId: fresh.id } })).toBe(0);
+    expect((await prisma.productMedia.findUniqueOrThrow({ where: { id: current!.id } })).role).toBe(
+      'PRIMARY',
+    );
+
+    // The list without its refused image is written whole, in one go.
+    const accepted = await attached([
+      { mediaId: fresh.id, role: 'PRIMARY' },
+      { mediaId: fresh.id, variantId },
+    ]);
+    expect(accepted.map((item) => [item.mediaId, item.role, item.variantId])).toEqual([
+      [fresh.id, 'PRIMARY', null],
+      [fresh.id, 'GALLERY', variantId],
+    ]);
+    expect(accepted[1]!.position).toBe(accepted[0]!.position + 1);
+    expect((await prisma.productMedia.findUniqueOrThrow({ where: { id: current!.id } })).role).toBe(
+      'GALLERY',
+    );
+    expect(await usage(fresh.id, 'PRODUCT', productId)).toBe(1);
+    expect(await usage(fresh.id, 'PRODUCT_VARIANT', variantId)).toBe(1);
+    expect((await prisma.media.findUniqueOrThrow({ where: { id: fresh.id } })).usageCount).toBe(2);
+  });
 });
