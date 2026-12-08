@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import type { Customer } from '@prisma/client';
+import type { Customer, Prisma } from '@prisma/client';
 import type { Request, Response } from 'express';
 
 import type { AuthRealm, CustomerStatus, OtpPurpose, PrincipalType } from '@shared/enums';
@@ -22,6 +22,7 @@ import { verificationTokenRepository } from '../../repositories/otpChallenge.rep
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { AppError } from '../../utils/AppError';
 import { deviceLabelFrom } from '../../utils/deviceLabel';
+import { isUniqueViolation } from '../../utils/prismaErrors';
 import { requestContext } from '../../utils/requestContext';
 
 import { auditService } from './audit.service';
@@ -69,8 +70,30 @@ function newOpaqueToken(): string {
   return randomBytes(32).toString('base64url');
 }
 
+/** A-182: 64 random bits (`CW` and 16 hex digits); 32 made a clash likely by about 100,000 accounts. */
 function newReferralCode(): string {
-  return `CW${randomBytes(4).toString('hex').toUpperCase()}`;
+  return `CW${randomBytes(8).toString('hex').toUpperCase()}`;
+}
+
+/** A-182: draws of a referral code one sign-up may take before it gives up. */
+const REFERRAL_CODE_ATTEMPTS = 3;
+
+/**
+ * A-182: a new account with a fresh referral code. The unique index decides a clash, and a clash
+ * draws the code again instead of failing the sign-up.
+ */
+async function createCustomer(
+  data: Omit<Prisma.CustomerUncheckedCreateInput, 'referralCode'>,
+): Promise<Customer> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await customerRepository.create({ ...data, referralCode: newReferralCode() });
+    } catch (error) {
+      if (attempt === REFERRAL_CODE_ATTEMPTS || !isUniqueViolation(error, 'referralCode')) {
+        throw error;
+      }
+    }
+  }
 }
 
 /** The words a customer is identified by in the sign-in records. */
@@ -385,7 +408,7 @@ export const customerAuthService = {
 
     passwordService.assertPolicy(input.password, { email: input.email, phone: input.phone });
 
-    const customer = await customerRepository.create({
+    const customer = await createCustomer({
       name: input.name,
       email: input.email ?? null,
       phone: input.phone ?? null,
@@ -394,7 +417,6 @@ export const customerAuthService = {
       status: 'ACTIVE',
       marketingOptIn: input.marketingOptIn,
       acceptsWhatsapp: input.acceptsWhatsapp,
-      referralCode: newReferralCode(),
     });
 
     const context = requestContext(req);
@@ -564,14 +586,13 @@ export const customerAuthService = {
     let isNewAccount = false;
 
     if (!customer) {
-      customer = await customerRepository.create({
+      customer = await createCustomer({
         name: input.name ?? null,
         email: isEmail ? who.value : null,
         phone: isEmail ? null : who.value,
         status: 'ACTIVE',
         emailVerifiedAt: isEmail ? new Date() : null,
         phoneVerifiedAt: isEmail ? null : new Date(),
-        referralCode: newReferralCode(),
       });
       isNewAccount = true;
     }

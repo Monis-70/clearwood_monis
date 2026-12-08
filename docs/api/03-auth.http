@@ -304,6 +304,8 @@ GET {{api}}/dev/outbox?to=919820000777&limit=1
 ### and its phone are proven at the same moment, exactly one claims it (`claimed: true`, every other
 ### session ended); the other finds its identifier gone and gets an account of its own
 ### (`isNewAccount: true`). Proven by backend/tests/auth-customer.test.ts, not by hand.
+### A-182: a new account's customer.referralCode is CW and 16 hex digits - 64 random bits, drawn
+### again if another account holds them; registration (POST /auth/register) the same.
 # @name otpVerify
 POST {{api}}/auth/otp/verify
 Content-Type: application/json

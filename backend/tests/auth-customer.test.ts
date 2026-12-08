@@ -1,5 +1,8 @@
+import type * as cryptoModule from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+
 import request from 'supertest';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { prisma } from '../src/config/prisma';
 import { createApp } from '../src/app';
@@ -9,6 +12,12 @@ import { passwordService } from '../src/modules/auth/password.service';
 import { customerRepository } from '../src/repositories/customer.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
+
+/** A-182: `randomBytes` is node:crypto's own until a test chooses what a referral draw gets. */
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof cryptoModule>();
+  return { ...actual, randomBytes: vi.fn(actual.randomBytes) };
+});
 
 const app = createApp();
 /** The same API behind a proxy it trusts: `X-Forwarded-For` decides who the client is. */
@@ -790,5 +799,72 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
       expect(kept).toMatchObject({ email, phone: newPhone });
       expect(kept.phoneVerifiedAt).not.toBeNull();
     });
+  });
+});
+
+describe('referral codes (A-182)', () => {
+  let realRandomBytes: typeof randomBytes;
+
+  beforeAll(async () => {
+    ({ randomBytes: realRandomBytes } = await vi.importActual<typeof cryptoModule>('node:crypto'));
+  });
+
+  afterEach(() => {
+    vi.mocked(randomBytes).mockImplementation(realRandomBytes);
+  });
+
+  /** The next referral draws - 8 random bytes each - get these, in turn; nothing else changes. */
+  function referralDraws(...drawn: string[]): void {
+    const buffers = drawn.map((hex) => Buffer.from(hex, 'hex'));
+    vi.mocked(randomBytes).mockImplementation(((size: number, ...rest: unknown[]) => {
+      if (size === 8 && rest.length === 0 && buffers.length > 0) return buffers.shift();
+      return (realRandomBytes as (...args: unknown[]) => unknown)(size, ...rest);
+    }) as typeof randomBytes);
+  }
+
+  /** Another account already holds the code `hex` spells. */
+  async function heldBy(hex: string): Promise<void> {
+    await prisma.customer.create({
+      data: {
+        name: 'Referral Holder',
+        email: `referral.holder.${hex}@example.com`,
+        status: 'ACTIVE',
+        referralCode: `CW${hex.toUpperCase()}`,
+      },
+    });
+  }
+
+  it('gives a registration 64 random bits, drawn again when another account holds them', async () => {
+    await heldBy('a1b2c3d4e5f60718');
+    referralDraws('a1b2c3d4e5f60718', '0f1e2d3c4b5a6978');
+
+    const created = await request(app).post('/api/v1/auth/register').send({
+      name: 'Referral Newcomer',
+      email: 'referral.register@example.com',
+      password: 'Boucle-Linen-2026',
+    });
+
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.data.customer.referralCode).toBe('CW0F1E2D3C4B5A6978');
+  });
+
+  it('does the same for an account a one-time code creates', async () => {
+    const destination = '919820000177';
+    await clearChallenges(destination);
+    await prisma.customer.deleteMany({ where: { phone: destination } });
+    await heldBy('1122334455667788');
+    referralDraws('1122334455667788', '99aabbccddeeff00');
+
+    const issued = await requestOtp(destination);
+    const verified = await request(app).post('/api/v1/auth/otp/verify').send({
+      destination,
+      code: issued.body.data.devCode,
+      purpose: 'LOGIN',
+      name: 'Referral By Code',
+    });
+
+    expect(verified.status, JSON.stringify(verified.body)).toBe(200);
+    expect(verified.body.data.isNewAccount).toBe(true);
+    expect(verified.body.data.customer.referralCode).toBe('CW99AABBCCDDEEFF00');
   });
 });
