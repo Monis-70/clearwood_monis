@@ -434,6 +434,178 @@ describe('a parcel moves by compare-and-set on the status it was read in (A-041)
   });
 });
 
+describe('a docket and a pickup day come only from their own routes, and a move never drops its data (A-041)', () => {
+  /** A paid order's hand-arranged parcel, packed and not booked yet. */
+  async function packedParcel() {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const drafted = await shipmentService.create(paid.orderNumber, { manual: true }, STAFF);
+    await trackingService.setStatus(
+      drafted.shipmentNumber,
+      { status: 'READY', isCustomerVisible: false },
+      STAFF,
+    );
+    return drafted;
+  }
+
+  /** What the status route used to allow: a parcel at AWB_ASSIGNED with no docket on it. */
+  async function bookedWithoutDocket() {
+    const parcel = await packedParcel();
+    await prisma.shipment.update({ where: { id: parcel.id }, data: { status: 'AWB_ASSIGNED' } });
+    return parcel;
+  }
+
+  function offered(data: { allowedActions: { action: string; toStatuses?: string[] }[] }) {
+    return {
+      actions: data.allowedActions.map((entry) => entry.action),
+      toStatuses:
+        data.allowedActions.find((entry) => entry.action === 'CHANGE_STATUS')?.toStatuses ?? [],
+    };
+  }
+
+  const docket = (prefix: string) => `${prefix}-${Date.now().toString(36).toUpperCase()}`;
+
+  it('refuses AWB_ASSIGNED and PICKUP_SCHEDULED on the status route, and never offers them there', async () => {
+    const parcel = await packedParcel();
+    const path = `/shipments/${enc(parcel.shipmentNumber)}`;
+
+    const ready = await get(path);
+    expect(offered(ready.body.data).toStatuses).not.toContain('AWB_ASSIGNED');
+    expect(offered(ready.body.data).actions).toContain('ASSIGN_AWB');
+
+    const typed = await post(`${path}/status`, { status: 'AWB_ASSIGNED', isCustomerVisible: true });
+    expect(typed.status, JSON.stringify(typed.body)).toBe(422);
+    expect(typed.body.error).toMatchObject({
+      code: 'STATUS_REQUIRES_ACTION',
+      details: { from: 'READY', to: 'AWB_ASSIGNED', action: 'ASSIGN_AWB' },
+    });
+
+    const booked = await post(`${path}/awb`, {
+      manualAwb: docket('R1A'),
+      manualCourierName: 'Own truck',
+    });
+    expect(booked.status, JSON.stringify(booked.body)).toBe(200);
+    expect(offered(booked.body.data).toStatuses).not.toContain('PICKUP_SCHEDULED');
+    expect(offered(booked.body.data).actions).toContain('SCHEDULE_PICKUP');
+
+    const scheduled = await post(`${path}/status`, {
+      status: 'PICKUP_SCHEDULED',
+      isCustomerVisible: true,
+    });
+    expect(scheduled.status, JSON.stringify(scheduled.body)).toBe(422);
+    expect(scheduled.body.error).toMatchObject({
+      code: 'STATUS_REQUIRES_ACTION',
+      details: { from: 'AWB_ASSIGNED', to: 'PICKUP_SCHEDULED', action: 'SCHEDULE_PICKUP' },
+    });
+
+    const row = await prisma.shipment.findUniqueOrThrow({
+      where: { id: parcel.id },
+      include: { events: { orderBy: { occurredAt: 'asc' } } },
+    });
+    expect(row.status).toBe('AWB_ASSIGNED');
+    expect(row.events.map((event) => event.status)).toEqual(['DRAFT', 'READY', 'AWB_ASSIGNED']);
+  });
+
+  it("books a hand-arranged parcel's pickup day through the pickup route, and books it again", async () => {
+    const parcel = await packedParcel();
+    const path = `/shipments/${enc(parcel.shipmentNumber)}`;
+    expect(
+      (await post(`${path}/awb`, { manualAwb: docket('R1P'), manualCourierName: 'Own truck' }))
+        .status,
+    ).toBe(200);
+
+    const day = istDateString(new Date(Date.now() + 3 * 86_400_000));
+    const first = await post(`${path}/pickup`, { pickupDate: day });
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body.data).toMatchObject({
+      status: 'PICKUP_SCHEDULED',
+      pickupScheduledAt: istDayStart(day).toISOString(),
+    });
+
+    const later = istDateString(new Date(Date.now() + 5 * 86_400_000));
+    const again = await post(`${path}/pickup`, { pickupDate: later });
+    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(again.body.data.pickupScheduledAt).toBe(istDayStart(later).toISOString());
+    expect(
+      (await prisma.shipment.findUniqueOrThrow({ where: { id: parcel.id } })).pickupScheduledAt,
+    ).toEqual(istDayStart(later));
+  });
+
+  it('stores the docket the AWB route gives a parcel left at AWB_ASSIGNED without one', async () => {
+    const parcel = await bookedWithoutDocket();
+    const path = `/shipments/${enc(parcel.shipmentNumber)}`;
+    expect(offered((await get(path)).body.data).actions).toContain('ASSIGN_AWB');
+
+    const awb = docket('R1L');
+    const booked = await post(`${path}/awb`, { manualAwb: awb, manualCourierName: 'Own truck' });
+    expect(booked.status, JSON.stringify(booked.body)).toBe(200);
+    expect(booked.body.data).toMatchObject({
+      status: 'AWB_ASSIGNED',
+      awbNumber: awb,
+      courierName: 'Own truck',
+    });
+
+    const row = await prisma.shipment.findUniqueOrThrow({
+      where: { id: parcel.id },
+      include: { events: { orderBy: { occurredAt: 'asc' } } },
+    });
+    expect(row.awbNumber).toBe(awb);
+    expect(row.events.at(-1)).toMatchObject({
+      status: 'AWB_ASSIGNED',
+      description: `AWB ${awb} recorded for Own truck`,
+    });
+    const audits = await prisma.auditLog.findMany({
+      where: { entity: 'Shipment', entityId: parcel.id },
+    });
+    expect(
+      audits.some(
+        (audit) =>
+          (JSON.parse(audit.changesJson ?? '{}') as { after?: { awbNumber?: string } }).after
+            ?.awbNumber === awb,
+      ),
+      'the docket is in the parcel History',
+    ).toBe(true);
+  });
+
+  for (const start of ['READY', 'AWB_ASSIGNED without a docket'] as const) {
+    it(`gives one of two dockets typed at once for a parcel ${start} the parcel, and the other 409`, async () => {
+      const parcel = start === 'READY' ? await packedParcel() : await bookedWithoutDocket();
+      const path = `/shipments/${enc(parcel.shipmentNumber)}/awb`;
+      const dockets = [docket('R1X'), docket('R1Y')];
+      bothReadFirst(shipmentRepository);
+
+      const answers = await Promise.all(
+        dockets.map((manualAwb) => post(path, { manualAwb, manualCourierName: 'Own truck' })),
+      );
+      vi.restoreAllMocks();
+
+      expect(
+        answers.map((answer) => answer.status).sort(),
+        JSON.stringify(answers.map((a) => a.body)),
+      ).toEqual([200, 409]);
+      const won = answers.find((answer) => answer.status === 200)!;
+      const lost = answers.find((answer) => answer.status === 409)!;
+      const stored = won.body.data.awbNumber as string;
+      expect(dockets).toContain(stored);
+      expect(lost.body.error).toMatchObject({
+        code: 'AWB_ALREADY_ASSIGNED',
+        details: { shipmentNumber: parcel.shipmentNumber, awbNumber: stored },
+      });
+
+      const row = await prisma.shipment.findUniqueOrThrow({
+        where: { id: parcel.id },
+        include: { events: true },
+      });
+      expect(row.awbNumber).toBe(stored);
+      expect(
+        row.events
+          .filter((event) => event.description.startsWith('AWB '))
+          .map((e) => e.description),
+        'only the winner is on the timeline',
+      ).toEqual([`AWB ${stored} recorded for Own truck`]);
+    });
+  }
+});
+
 describe('a return moves by compare-and-set on the status it was read in (A-041)', () => {
   it('lets one of approve and reject decided on the same REQUESTED reading land', async () => {
     const delivered = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED']);

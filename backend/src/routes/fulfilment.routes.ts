@@ -273,6 +273,10 @@ registry.registerPath({
     'AWB_TAKEN while another live parcel of the same courier carries it (details { field: ' +
     "'manualAwb', awbNumber, courierName, shipmentNumber, orderNumber }). A parcel that has an AWB " +
     'answers the same AWB again as a repeat, and another one with 409 AWB_ALREADY_ASSIGNED. ' +
+    'AWB_ASSIGNED is set only here (A-041): a parcel left at AWB_ASSIGNED without a tracking ' +
+    'number takes it here, and of two dockets sent for one parcel at once one is stored and the ' +
+    "other answers 409 AWB_ALREADY_ASSIGNED (details { field: 'manualAwb', shipmentNumber, " +
+    'awbNumber }, the stored one). ' +
     'On a COD order the first parcel handed to a courier takes everything still due, before the ' +
     'courier is told the amount (A-007).',
   security: [{ adminBearer: [] }],
@@ -291,6 +295,14 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/shipments/{shipmentNumber}/pickup`,
   tags: ['Admin fulfilment'],
   summary: 'Admin: schedule a pickup',
+  description:
+    'PICKUP_SCHEDULED is set only here (A-041). A parcel registered with its courier books the ' +
+    "courier's pickup; a hand-arranged parcel (MANUAL) with its docket records the day by hand. " +
+    'Without either it answers 422 SHIPMENT_NOT_REGISTERED. Booking again from PICKUP_SCHEDULED ' +
+    'with another day moves the pickup: the new day and token are stored, with a timeline entry ' +
+    'and an audit row; the same booking again (same day, or none) is the courier call already ' +
+    'made and answers 409 PROVIDER_OPERATION_DUPLICATE. ' +
+    '`pickupDate`: a date-only day is 00:00 IST that day, a time without a zone is IST.',
   security: [{ adminBearer: [] }],
   request: {
     ...shipmentNumberParam,
@@ -315,7 +327,10 @@ registry.registerPath({
     'happened (A-090): the shippedAt, deliveredAt or cancelledAt of the parcel and its timeline take ' +
     'it, and the return window counts whole IST days from the delivery day. A date-only day is ' +
     '00:00 IST that day, a date-time without a zone is IST; a moment more than 5 minutes ahead ' +
-    'of the server answers 422 VALIDATION_ERROR naming `occurredAt`.',
+    'of the server answers 422 VALIDATION_ERROR naming `occurredAt`. AWB_ASSIGNED and ' +
+    'PICKUP_SCHEDULED are set only by their own routes (A-041): asked for here they answer 422 ' +
+    'STATUS_REQUIRES_ACTION with details { from, to, action: ASSIGN_AWB | SCHEDULE_PICKUP, use, ' +
+    'allowed }, and `allowedActions` never lists them under CHANGE_STATUS.',
   security: [{ adminBearer: [] }],
   request: {
     ...shipmentNumberParam,

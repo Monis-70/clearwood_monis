@@ -15,6 +15,7 @@ import {
   type ShipmentAction,
   type ShipmentStatus,
 } from '@shared/enums';
+import { istDateString } from '@shared/time';
 import type { OrderAllowedAction } from '@shared/types/order';
 import type { ReturnAllowedAction, ShipmentAllowedAction } from '@shared/types/fulfilment';
 
@@ -411,16 +412,19 @@ async function parcelIn(parcelOrder: OrderFixture, status: ShipmentStatus): Prom
     return shipmentNumber;
   }
   for (const step of path) {
+    // A-041 - a docket and a pickup day are set only by their own routes.
     const response =
       step === 'AWB_ASSIGNED'
         ? await post(`/shipments/${enc(shipmentNumber)}/awb`, {
             manualAwb: `D10S-${randomUUID().slice(0, 8)}`,
             manualCourierName: 'Own truck',
           })
-        : await post(`/shipments/${enc(shipmentNumber)}/status`, {
-            status: step,
-            isCustomerVisible: true,
-          });
+        : step === 'PICKUP_SCHEDULED'
+          ? await post(`/shipments/${enc(shipmentNumber)}/pickup`, {})
+          : await post(`/shipments/${enc(shipmentNumber)}/status`, {
+              status: step,
+              isCustomerVisible: true,
+            });
     expectOk(response, `${status} via ${step}`);
   }
   return shipmentNumber;
@@ -437,6 +441,11 @@ function attemptShipment(shipmentNumber: string, action: ShipmentAction, to?: Sh
       return post(`/shipments/${enc(shipmentNumber)}/awb`, {
         manualAwb: `D10N-${randomUUID().slice(0, 8)}`,
         manualCourierName: 'Own truck',
+      });
+    case 'SCHEDULE_PICKUP':
+      // A booking needs its day: the same booking again is the courier call already journalled.
+      return post(`/shipments/${enc(shipmentNumber)}/pickup`, {
+        pickupDate: istDateString(new Date(Date.now() + 2 * 86_400_000)),
       });
     case 'CANCEL':
       return post(`/shipments/${enc(shipmentNumber)}/cancel`, { reason: 'Customer asked to stop' });

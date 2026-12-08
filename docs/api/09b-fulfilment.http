@@ -82,6 +82,24 @@ Content-Type: application/json
 
 { "manualAwb": "DOCKET-A007-1", "manualCourierName": "Own truck" }
 
+### 6a. AWB_ASSIGNED and PICKUP_SCHEDULED are set only by their own routes (A-041): asked of the
+### status route, as here, they answer 422 STATUS_REQUIRES_ACTION with details { from, to, action
+### (ASSIGN_AWB or SCHEDULE_PICKUP), use, allowed }, and the parcel's `allowedActions` never list them
+### under CHANGE_STATUS. A docket sent twice at once for one parcel stores one: the other answers
+### 409 AWB_ALREADY_ASSIGNED naming the stored one.
+POST {{api}}/admin/shipments/{{s3.response.body.data.shipmentNumber}}/status
+Content-Type: application/json
+
+{ "status": "PICKUP_SCHEDULED", "isCustomerVisible": true }
+
+### 6b. Book the pickup instead (SCHEDULE_PICKUP in `allowedActions`): a hand-arranged parcel with
+### its docket records the day by hand (00:00 IST that day). Sent again with another day, it moves
+### the pickup: the new day is stored, with a timeline entry and an audit row.
+POST {{api}}/admin/shipments/{{s3.response.body.data.shipmentNumber}}/pickup
+Content-Type: application/json
+
+{ "pickupDate": "2026-12-12" }
+
 ### 7. The order's shipments: the live parcels' `codAmountPaise` add up to exactly what is due.
 GET {{api}}/admin/orders/{{orderNumber}}/shipments
 

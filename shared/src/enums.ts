@@ -396,11 +396,18 @@ export const isShipmentStatus = guard(SHIPMENT_STATUSES);
 /**
  * D10 (UX-03, BC-49): what an admin can do to a parcel now (`allowedActions` on the admin's
  * shipment), from the shipment table and the rules the service enforces. CHANGE_STATUS: `POST
- * /admin/shipments/{shipmentNumber}/status` (with `toStatuses`); ASSIGN_AWB: `POST
- * /admin/shipments/{shipmentNumber}/awb` (a parcel with no tracking number yet); CANCEL: `POST
- * /admin/shipments/{shipmentNumber}/cancel` (stopped, or a stop asked of the courier).
+ * /admin/shipments/{shipmentNumber}/status` (with `toStatuses`; never AWB_ASSIGNED or
+ * PICKUP_SCHEDULED, which only their own routes set, A-041); ASSIGN_AWB: `POST
+ * /admin/shipments/{shipmentNumber}/awb` (a parcel with no tracking number yet); SCHEDULE_PICKUP:
+ * `POST /admin/shipments/{shipmentNumber}/pickup` (a booked parcel, or one whose pickup day moves);
+ * CANCEL: `POST /admin/shipments/{shipmentNumber}/cancel` (stopped, or a stop asked of the courier).
  */
-export const SHIPMENT_ACTIONS = ['CHANGE_STATUS', 'ASSIGN_AWB', 'CANCEL'] as const;
+export const SHIPMENT_ACTIONS = [
+  'CHANGE_STATUS',
+  'ASSIGN_AWB',
+  'SCHEDULE_PICKUP',
+  'CANCEL',
+] as const;
 export type ShipmentAction = (typeof SHIPMENT_ACTIONS)[number];
 export const ShipmentAction = enumFrom(SHIPMENT_ACTIONS);
 export const isShipmentAction = guard(SHIPMENT_ACTIONS);

@@ -44,9 +44,11 @@ import {
   deriveFulfilledQuantities,
   deriveFulfillmentStatus,
   deriveOrderStatus,
+  HAND_ARRANGED_PROVIDER,
   isTerminal,
   isVoid,
   NOT_CANCELLABLE_STATUSES,
+  pickupReference,
   shipmentAllowedActions,
 } from './shipmentStateMachine';
 
@@ -146,6 +148,36 @@ export interface ShipmentMove {
    * live parcel carries). It throws to refuse, and then nothing is written.
    */
   guard?: (tx: Prisma.TransactionClient) => Promise<void>;
+  /**
+   * A-041 - columns the parcel must still hold, besides its status, for the write to land (a
+   * docket goes only on a parcel that has none). Not holding them is a lost race.
+   */
+  expect?: Prisma.ShipmentWhereInput;
+  /** A-041 - the request field a docket conflict names, when staff typed the docket. */
+  docketField?: 'manualAwb';
+}
+
+/** Stamps a move writes for itself: never part of what it asked the parcel to hold. */
+const BOOKKEEPING_COLUMNS = new Set(['providerUpdatedAt', 'providerCreatedAt', 'lastSyncedAt']);
+
+/**
+ * A-041 - the parcel holds every column the move wanted to write (its own stamps aside), so a move
+ * that found it already made is answered with it; anything else it wanted is a conflict.
+ */
+function storedAsWanted(actual: ShipmentWithDetail, data: ShipmentMoveData | undefined): boolean {
+  return Object.entries(data ?? {}).every(([column, wanted]) => {
+    if (wanted === undefined || BOOKKEEPING_COLUMNS.has(column)) return true;
+    const stored = (actual as Record<string, unknown>)[column];
+    if (wanted instanceof Date) {
+      return stored instanceof Date && stored.getTime() === wanted.getTime();
+    }
+    return stored === wanted;
+  });
+}
+
+/** A move with columns of its own to write (a docket, a pickup day, a reason). */
+function carriesData(move: ShipmentMove): boolean {
+  return Object.values(move.data ?? {}).some((value) => value !== undefined);
 }
 
 /** B4 (UX-46) - a docket somebody arranged by hand, and where the customer can follow it. */
@@ -506,7 +538,7 @@ export const shipmentService = {
     // `manual: true` records a shipment somebody arranged by hand, so it must not be pushed to a
     // courier API even when one is configured.
     const provider = await providerGateway.resolve(
-      input.manual ? 'MANUAL' : (input.providerCode ?? null),
+      input.manual ? HAND_ARRANGED_PROVIDER : (input.providerCode ?? null),
     );
 
     const pickup = input.pickupLocationCode
@@ -799,6 +831,9 @@ export const shipmentService = {
         ...this.manualBooking(docket, actor),
         // B4 - refused while another live parcel of the courier carries the docket.
         guard: (tx) => this.assertAwbFreeIn(tx, readied, { ...docket, field: 'manualAwb' }),
+        // A-041 - one docket per parcel: a second one typed at once is a conflict, not a rewrite.
+        expect: { awbNumber: null },
+        docketField: 'manualAwb',
         dispatching: true,
       });
     }
@@ -891,10 +926,16 @@ export const shipmentService = {
         description: `AWB ${awb.awbNumber} assigned to ${awb.courierName ?? 'courier'}`,
         isCustomerVisible: true,
       },
+      expect: { awbNumber: null },
       dispatching: true,
     });
   },
 
+  /**
+   * Books the courier's pickup. A-041 - a hand-arranged parcel with its docket records the day by
+   * hand (`pickupReference`; no courier API to ask), and booking again from PICKUP_SCHEDULED moves
+   * the day: the new day and token are written, with their timeline entry and audit row.
+   */
   async schedulePickup(
     shipmentNumber: string,
     input: SchedulePickupInput,
@@ -903,7 +944,8 @@ export const shipmentService = {
     const shipment = await this.getByNumber(shipmentNumber);
     assertTransition(shipmentNumber, shipment.status as ShipmentStatus, 'PICKUP_SCHEDULED');
 
-    if (!shipment.providerShipmentId) {
+    const reference = pickupReference(shipment);
+    if (!reference) {
       throw new AppError(
         422,
         'SHIPMENT_NOT_REGISTERED',
@@ -923,14 +965,15 @@ export const shipmentService = {
         // The pickup DAY, as India names it (S4).
         ...(input.pickupDate ? { salt: istDateString(input.pickupDate) } : {}),
       },
-      (driver) =>
-        driver.schedulePickup(shipment.providerShipmentId!, input.pickupDate ?? undefined),
+      (driver) => driver.schedulePickup(reference, input.pickupDate ?? undefined),
     );
 
+    const pickupScheduledAt = pickup.scheduledAt ? new Date(pickup.scheduledAt) : new Date();
     return this.move(shipment, 'PICKUP_SCHEDULED', {
       actor,
-      data: {
-        pickupScheduledAt: pickup.scheduledAt ? new Date(pickup.scheduledAt) : new Date(),
+      data: { pickupScheduledAt, pickupTokenNumber: pickup.tokenNumber },
+      audit: {
+        pickupScheduledAt: pickupScheduledAt.toISOString(),
         pickupTokenNumber: pickup.tokenNumber,
       },
       event: {
@@ -1134,14 +1177,17 @@ export const shipmentService = {
    * race wrote nothing: staff get 409 SHIPMENT_CHANGED with what the parcel is now; a courier
    * update reads it again and makes the move only if it still can. Asking for the status it
    * already has moves no parcel, but the order still follows its parcels (a repeat repairs).
+   * A-041 - a move that carries data (a docket, a pickup day) is written even on the status the
+   * parcel has, by compare-and-set on it; and a lost race is answered with the parcel only when it
+   * holds what this move wanted: another docket is 409 AWB_ALREADY_ASSIGNED.
    */
   async move(
     shipment: ShipmentWithDetail,
     to: ShipmentStatus,
     move: ShipmentMove,
   ): Promise<ShipmentWithDetail> {
-    // Already there: nothing to write, but the order still follows its parcels.
-    if (shipment.status === to) {
+    // Already there with nothing to write: no parcel moves, but the order still follows its parcels.
+    if (shipment.status === to && !carriesData(move)) {
       await this.syncOrderStatus(shipment.orderId, move.actor);
       return this.getByNumber(shipment.shipmentNumber);
     }
@@ -1164,8 +1210,30 @@ export const shipmentService = {
       if (won) break;
 
       const actual = await this.getByNumber(current.shipmentNumber);
-      // Somebody made this very move first: that is the answer, not a conflict.
-      if (actual.status === to) return actual;
+      // Somebody made this very move first: that is the answer, not a conflict - when the parcel
+      // holds what this move wanted (A-041). Another docket, day or reason is a conflict.
+      if (actual.status === to) {
+        if (storedAsWanted(actual, move.data)) return actual;
+        const docket = move.data?.awbNumber;
+        if (typeof docket === 'string' && actual.awbNumber !== docket) {
+          throw new AppError(
+            409,
+            'AWB_ALREADY_ASSIGNED',
+            `Shipment ${actual.shipmentNumber} already has tracking number ${actual.awbNumber}`,
+            {
+              ...(move.docketField ? { field: move.docketField } : {}),
+              shipmentNumber: actual.shipmentNumber,
+              awbNumber: actual.awbNumber,
+            },
+          );
+        }
+        throw new AppError(
+          409,
+          'SHIPMENT_CHANGED',
+          `Shipment ${current.shipmentNumber} changed while you were working on it — reload and try again`,
+          { shipmentNumber: current.shipmentNumber, from, to, actual: actual.status },
+        );
+      }
 
       const reevaluate = move.onLostRace === 'reevaluate' && attempt < 3;
       if (reevaluate && canTransition(actual.status as ShipmentStatus, to)) {
@@ -1204,18 +1272,21 @@ export const shipmentService = {
     const from = shipment.status as ShipmentStatus;
     // A-090 - a step is dated when it happened: a manual step's staff-entered moment, or now.
     const at = move.occurredAt ?? clock.now();
+    // A-041 - a move on the status the parcel has writes its data only: no step to date or count.
+    const stepping = from !== to;
 
     const moved = await shipmentRepository.transitionStatus(
       shipment.id,
       from,
       {
         ...move.data,
-        ...(to === 'PICKED_UP' && !shipment.shippedAt ? { shippedAt: at } : {}),
-        ...(to === 'DELIVERED' ? { deliveredAt: at } : {}),
-        ...(to === 'CANCELLED' ? { cancelledAt: at } : {}),
+        ...(stepping && to === 'PICKED_UP' && !shipment.shippedAt ? { shippedAt: at } : {}),
+        ...(stepping && to === 'DELIVERED' ? { deliveredAt: at } : {}),
+        ...(stepping && to === 'CANCELLED' ? { cancelledAt: at } : {}),
         status: to,
       },
       tx,
+      move.expect,
     );
     if (!moved) return false;
 
@@ -1236,7 +1307,7 @@ export const shipmentService = {
 
     // An undelivered parcel is a customer problem that needs a decision: one open NDR per parcel,
     // however many attempts fail.
-    if (to === 'UNDELIVERED') {
+    if (stepping && to === 'UNDELIVERED') {
       const open = await ndrRepository.openFor(shipment.id, tx);
       if (open) {
         await ndrRepository.update(open.id, { attemptCount: { increment: 1 } }, tx);

@@ -126,16 +126,18 @@ export const shipmentRepository = {
 
   /**
    * A-041 - the one status write of a parcel: a compare-and-set on the status the move was decided
-   * from, in the caller's transaction. False when the parcel had moved on: nothing was written.
+   * from (and on any column the move `expect`s still to hold), in the caller's transaction. False
+   * when the parcel had moved on: nothing was written.
    */
   async transitionStatus(
     id: string,
     fromStatus: string,
     data: Prisma.ShipmentUpdateManyMutationInput,
     tx: Prisma.TransactionClient = prisma,
+    expect: Prisma.ShipmentWhereInput = {},
   ): Promise<boolean> {
     const { count } = await tx.shipment.updateMany({
-      where: { id, status: fromStatus },
+      where: { ...expect, id, status: fromStatus },
       data: { ...data, version: { increment: 1 } },
     });
     return count === 1;

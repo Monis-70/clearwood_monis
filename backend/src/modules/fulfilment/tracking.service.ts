@@ -1,3 +1,4 @@
+import { API_PREFIX } from '@shared/constants';
 import type { ShipmentStatus, WebhookStatus } from '@shared/enums';
 
 import { logger } from '../../config/logger';
@@ -13,7 +14,18 @@ import { clock } from '../../utils/clock';
 
 import { providerGateway } from './providerGateway.service';
 import { shipmentService, type Actor } from './shipment.service';
-import { canTransition, mapProviderStatus } from './shipmentStateMachine';
+import {
+  canTransition,
+  mapProviderStatus,
+  ROUTE_ONLY_STATUSES,
+  statusRouteTargets,
+} from './shipmentStateMachine';
+
+/** A-041 - what the status route says when asked for a status only another route sets. */
+const ROUTE_ONLY_MESSAGES = {
+  ASSIGN_AWB: 'Book the tracking number with Assign AWB: the parcel is booked with its docket.',
+  SCHEDULE_PICKUP: 'Book the pickup with Schedule pickup: the parcel is booked with its day.',
+} as const;
 
 /**
  * Tracking: turning what a courier says into what a customer sees.
@@ -419,6 +431,20 @@ export const trackingService = {
     }
 
     const shipment = await shipmentService.getByNumber(shipmentNumber);
+
+    // A-041 - a docket and a pickup day are their own routes' to write: moved here, the parcel
+    // would say "booked" with nothing booked, and those routes would then store nothing.
+    const action = ROUTE_ONLY_STATUSES[input.status];
+    if (action) {
+      const from = shipment.status as ShipmentStatus;
+      throw new AppError(422, 'STATUS_REQUIRES_ACTION', ROUTE_ONLY_MESSAGES[action], {
+        from,
+        to: input.status,
+        action,
+        use: `POST ${API_PREFIX}/admin/shipments/${encodeURIComponent(shipment.shipmentNumber)}/${action === 'ASSIGN_AWB' ? 'awb' : 'pickup'}`,
+        allowed: statusRouteTargets(from),
+      });
+    }
 
     return shipmentService.move(shipment, input.status, {
       actor,

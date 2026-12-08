@@ -80,6 +80,7 @@ interface ShipmentDto {
   cancelledAt: string | null;
   cancelReason: string | null;
   events: EventDto[];
+  allowedActions?: { action: string; toStatuses?: string[] }[];
 }
 
 interface NdrDto {
@@ -564,6 +565,36 @@ describe('ranking courier quotes', () => {
 /* -------------------------------------------------------------------- AWB */
 
 describe('booking an AWB with the courier', () => {
+  it("keeps the courier's AWB, cost and ETA when its own update moved the parcel to AWB_ASSIGNED first (A-041)", async () => {
+    const order = await paidOrder(1);
+    const shipmentNumber = await draft(order.orderNumber);
+    await moveTo(shipmentNumber, 'READY');
+    // The courier's "AWB assigned" lands before our booking call returns.
+    await trackingService.applyUpdate(
+      await shipmentService.getByNumber(shipmentNumber),
+      { providerStatus: 'AWB ASSIGNED', providerStatusCode: null, scans: [] },
+      'PROVIDER_WEBHOOK',
+    );
+    const early = await detail(shipmentNumber);
+    expect(early).toMatchObject({ status: 'AWB_ASSIGNED', awbNumber: null });
+    expect(early.allowedActions?.map((entry) => entry.action)).toContain('ASSIGN_AWB');
+
+    const response = await post(`/shipments/${enc(shipmentNumber)}/awb`, { courierId: '22' });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const booked = response.body.data as ShipmentDto;
+    expect(booked.awbNumber).toMatch(/^MOCKAWB/);
+    expect(booked.courierName).toBe('Mock Surface');
+    expect(booked.shippingCostPaise).toBeGreaterThan(0);
+    expect(booked.estimatedDeliveryAt).not.toBeNull();
+
+    const row = await prisma.shipment.findUniqueOrThrow({ where: { shipmentNumber } });
+    expect(row).toMatchObject({ status: 'AWB_ASSIGNED', awbNumber: booked.awbNumber });
+    expect(
+      booked.events.filter((event) => event.description.includes(booked.awbNumber!)),
+      'the AWB is on the timeline',
+    ).toHaveLength(1);
+  });
+
   it('registers the parcel, books the chosen courier and journals both calls', async () => {
     const order = await paidOrder(2);
     const item = await prisma.orderItem.findFirstOrThrow({ where: { orderId: order.orderId } });
@@ -827,6 +858,44 @@ describe('scheduling a pickup with the courier', () => {
 
     const journal = await providerOperationRepository.listFor('Shipment', parcel.id);
     expect(journal.some((entry) => entry.operation === 'schedulePickup')).toBe(true);
+  });
+
+  it('books the pickup again from PICKUP_SCHEDULED: the new day is stored, timelined and audited (A-041)', async () => {
+    const order = await paidOrder(1);
+    const parcel = await booked(order.orderNumber);
+    const path = `/shipments/${enc(parcel.shipmentNumber)}/pickup`;
+
+    const first = await post(path, { pickupDate: '2031-01-15' });
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect((first.body.data as ShipmentDto).pickupScheduledAt).toBe(
+      istDayStart('2031-01-15').toISOString(),
+    );
+
+    const moved = await post(path, { pickupDate: '2031-01-17' });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect((moved.body.data as ShipmentDto).pickupScheduledAt).toBe(
+      istDayStart('2031-01-17').toISOString(),
+    );
+
+    const row = await prisma.shipment.findUniqueOrThrow({
+      where: { id: parcel.id },
+      include: { events: true },
+    });
+    expect(row.status).toBe('PICKUP_SCHEDULED');
+    expect(row.pickupScheduledAt).toEqual(istDayStart('2031-01-17'));
+    expect(row.events.filter((event) => event.status === 'PICKUP_SCHEDULED')).toHaveLength(2);
+
+    const audits = await prisma.auditLog.findMany({
+      where: { entity: 'Shipment', entityId: parcel.id },
+    });
+    expect(
+      audits.filter(
+        (audit) =>
+          (JSON.parse(audit.changesJson ?? '{}') as { after?: { status?: string } }).after
+            ?.status === 'PICKUP_SCHEDULED',
+      ),
+      'both bookings are in the parcel History',
+    ).toHaveLength(2);
   });
 
   it('refuses a pickup before the parcel is packed, or for a parcel the courier never registered', async () => {

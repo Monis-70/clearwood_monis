@@ -152,22 +152,69 @@ export const NOT_CANCELLABLE_STATUSES: ShipmentStatus[] = ['DELIVERED', 'RTO_DEL
 const AWB_ASSIGNABLE_STATUSES: ShipmentStatus[] = ['DRAFT', 'READY', 'AWB_ASSIGNED'];
 
 /**
+ * A-041 - statuses only their own route sets, because the status means nothing without what that
+ * route writes with it: the tracking number (`assignAwb`) and the pickup day (`schedulePickup`).
+ * The status route refuses them (422 STATUS_REQUIRES_ACTION) and never offers them.
+ */
+export const ROUTE_ONLY_STATUSES: Partial<
+  Record<ShipmentStatus, 'ASSIGN_AWB' | 'SCHEDULE_PICKUP'>
+> = {
+  AWB_ASSIGNED: 'ASSIGN_AWB',
+  PICKUP_SCHEDULED: 'SCHEDULE_PICKUP',
+};
+
+/** Where the status route (`trackingService.setStatus`) may move a parcel from `status`. */
+export function statusRouteTargets(status: ShipmentStatus): ShipmentStatus[] {
+  return (SHIPMENT_TRANSITIONS[status] ?? []).filter((to) => !ROUTE_ONLY_STATUSES[to]);
+}
+
+/** The provider a hand-arranged parcel is booked with (`create`'s `manual: true`): no courier API. */
+export const HAND_ARRANGED_PROVIDER = 'MANUAL';
+
+/** `schedulePickup` books from these: once the parcel is booked, and again to move the day. */
+const PICKUP_SCHEDULABLE_STATUSES: ShipmentStatus[] = ['AWB_ASSIGNED', 'PICKUP_SCHEDULED'];
+
+/**
+ * A-041 - what a pickup is booked against: the courier's registration of the parcel, or, for a
+ * hand-arranged parcel with its docket, the parcel itself (there is no courier API to register
+ * with; the day is recorded by hand). Null: nothing to book a pickup against yet.
+ */
+export function pickupReference(shipment: {
+  shipmentNumber: string;
+  providerCode: string;
+  providerShipmentId: string | null;
+  awbNumber: string | null;
+}): string | null {
+  if (shipment.providerShipmentId) return shipment.providerShipmentId;
+  return shipment.providerCode === HAND_ARRANGED_PROVIDER && shipment.awbNumber
+    ? shipment.shipmentNumber
+    : null;
+}
+
+/**
  * D10 - what the admin can do to this parcel now, read from this table and the rules the service
- * enforces: every status the status route may move it to, a tracking number while it has none,
- * and a cancel `cancel` would take.
+ * enforces: every status the status route may move it to, a tracking number while it has none, a
+ * pickup once it is booked, and a cancel `cancel` would take.
  */
 export function shipmentAllowedActions(shipment: {
+  shipmentNumber: string;
   status: string;
   awbNumber: string | null;
+  providerCode: string;
+  providerShipmentId: string | null;
 }): ShipmentAllowedAction[] {
   const status = shipment.status as ShipmentStatus;
   const actions: ShipmentAllowedAction[] = [];
 
-  const toStatuses = SHIPMENT_TRANSITIONS[status] ?? [];
-  if (toStatuses.length > 0) actions.push({ action: 'CHANGE_STATUS', toStatuses: [...toStatuses] });
+  const toStatuses = statusRouteTargets(status);
+  if (toStatuses.length > 0) actions.push({ action: 'CHANGE_STATUS', toStatuses });
 
   if (!shipment.awbNumber && AWB_ASSIGNABLE_STATUSES.includes(status)) {
     actions.push({ action: 'ASSIGN_AWB' });
+  }
+
+  if (PICKUP_SCHEDULABLE_STATUSES.includes(status) && pickupReference(shipment)) {
+    actions.push({ action: 'SCHEDULE_PICKUP' });
   }
 
   if (
