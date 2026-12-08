@@ -7,6 +7,7 @@ import type { AuthRealm, PrincipalType } from '@shared/enums';
 import { logger } from '../../config/logger';
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { AppError } from '../../utils/AppError';
+import { deviceLabelFrom } from '../../utils/deviceLabel';
 
 import { realmConfig, type RealmConfig } from './realm.config';
 
@@ -161,7 +162,8 @@ export const tokenService = {
       expiresAt,
       ip: context.ip ?? null,
       userAgent: context.userAgent ?? null,
-      deviceLabel: context.deviceLabel ?? null,
+      // UX-77 - a client that names no device gets one from its User-Agent ("Chrome on Windows").
+      deviceLabel: context.deviceLabel ?? deviceLabelFrom(context.userAgent),
     });
 
     return { token, familyId, expiresAt, id: row.id };

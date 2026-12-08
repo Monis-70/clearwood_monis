@@ -109,12 +109,21 @@ const adminSessionSchema = registry.register(
   z.object({
     id: z.string(),
     familyId: z.string(),
-    deviceLabel: z.string().nullable(),
+    deviceLabel: z
+      .string()
+      .nullable()
+      .describe(
+        'The device in words, e.g. "Chrome on Windows": the label the client sent at sign-in, or one ' +
+          'read from its User-Agent; null when neither says (UX-77).',
+      ),
     ip: z.string().nullable(),
     userAgent: z.string().nullable(),
-    createdAt: z.string(),
+    createdAt: z.string().describe('When the session signed in (A-178).'),
     expiresAt: z.string(),
-    lastUsedAt: z.string().nullable(),
+    lastUsedAt: z
+      .string()
+      .nullable()
+      .describe('Its latest renewal; null until it has renewed once (A-178).'),
     isCurrent: z.boolean(),
   }),
 );

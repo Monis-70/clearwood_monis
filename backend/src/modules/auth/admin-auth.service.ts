@@ -16,6 +16,7 @@ import { loginAttemptRepository } from '../../repositories/loginAttempt.reposito
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { verificationTokenRepository } from '../../repositories/otpChallenge.repository';
 import { AppError } from '../../utils/AppError';
+import { deviceLabelFrom } from '../../utils/deviceLabel';
 import { requestContext, type RequestContext } from '../../utils/requestContext';
 
 import { auditService } from './audit.service';
@@ -522,27 +523,34 @@ export const adminAuthService = {
     });
   },
 
+  /**
+   * A-178, BC-27: the admin's sessions read the way the customer's do - one per family, the oldest
+   * token on record its sign-in, the newest its latest renewal ("last used"; null until it renews),
+   * newest renewal first. A session signed in before devices were recorded is named from its
+   * User-Agent (UX-77).
+   */
   async listSessions(
     adminUserId: string,
     currentSessionId: string,
     includeExpired: boolean,
   ): Promise<SessionDto[]> {
-    const families = await refreshTokenRepository.listFamilies(
+    const sessions = await refreshTokenRepository.listSessions(
       PRINCIPAL,
       adminUserId,
       includeExpired,
     );
 
-    return families.map((row) => ({
-      id: row.familyId,
-      familyId: row.familyId,
-      deviceLabel: row.deviceLabel,
-      ip: row.ip,
-      userAgent: row.userAgent,
-      createdAt: row.createdAt.toISOString(),
-      expiresAt: row.expiresAt.toISOString(),
-      lastUsedAt: row.usedAt?.toISOString() ?? null,
-      isCurrent: row.familyId === currentSessionId,
+    return sessions.map(({ signIn, latest }) => ({
+      id: latest.familyId,
+      familyId: latest.familyId,
+      deviceLabel:
+        latest.deviceLabel ?? signIn.deviceLabel ?? deviceLabelFrom(latest.userAgent) ?? null,
+      ip: latest.ip,
+      userAgent: latest.userAgent,
+      createdAt: signIn.createdAt.toISOString(),
+      expiresAt: latest.expiresAt.toISOString(),
+      lastUsedAt: latest.id === signIn.id ? null : latest.createdAt.toISOString(),
+      isCurrent: latest.familyId === currentSessionId,
     }));
   },
 

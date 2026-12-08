@@ -623,6 +623,73 @@ describe('sessions', () => {
       await prisma.refreshToken.count({ where: { familyId: other.id, revokedAt: null } }),
     ).toBe(0);
   });
+
+  it('dates a session from its sign-in, shows its last renewal and its device; logout-all counts sessions (A-178, UX-77)', async () => {
+    const email = 'a178-sessions@clearwood.local';
+    await createAdmin(email, 'CATALOG_MANAGER');
+    const CHROME_ON_WINDOWS =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const SAFARI_ON_IPHONE =
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1';
+    const signIn = (userAgent: string) =>
+      request(app)
+        .post('/api/v1/admin/auth/login')
+        .set('User-Agent', userAgent)
+        .send({ email, password: TEST_PASSWORD });
+    const sessionIdOf = (accessToken: string): string =>
+      JSON.parse(Buffer.from(accessToken.split('.')[1]!, 'base64url').toString()).sid;
+
+    const desk = await signIn(CHROME_ON_WINDOWS);
+    const phone = await signIn(SAFARI_ON_IPHONE);
+    expect(desk.status).toBe(200);
+    expect(phone.status).toBe(200);
+    const deskSession = sessionIdOf(desk.body.data.tokens.accessToken);
+    const phoneToken: string = phone.body.data.tokens.accessToken;
+
+    // The desk signed in an hour ago and renews now.
+    const signedInAt = new Date(Date.now() - 3_600_000);
+    await prisma.refreshToken.updateMany({
+      where: { familyId: deskSession },
+      data: { createdAt: signedInAt },
+    });
+    const deskCookies = cookiesFrom(desk);
+    const renewal = await request(app)
+      .post('/api/v1/admin/auth/refresh')
+      .set('Cookie', cookieHeader(deskCookies))
+      .set('X-CSRF-Token', cookieValue(deskCookies, 'cw_adm_csrf') ?? '')
+      .set('User-Agent', CHROME_ON_WINDOWS);
+    expect(renewal.status, JSON.stringify(renewal.body)).toBe(200);
+    const renewedAt = (
+      await prisma.refreshToken.findFirstOrThrow({
+        where: { familyId: deskSession, parentId: { not: null } },
+      })
+    ).createdAt;
+
+    const list = await request(app).get('/api/v1/admin/auth/sessions').set(bearer(phoneToken));
+    expect(list.status).toBe(200);
+    const sessions = list.body.data as {
+      id: string;
+      createdAt: string;
+      lastUsedAt: string | null;
+      deviceLabel: string | null;
+      isCurrent: boolean;
+    }[];
+    expect(sessions).toHaveLength(2);
+
+    const deskRow = sessions.find((session) => session.id === deskSession)!;
+    expect(deskRow.createdAt).toBe(signedInAt.toISOString());
+    expect(deskRow.lastUsedAt).toBe(renewedAt.toISOString());
+    expect(deskRow.deviceLabel).toBe('Chrome on Windows');
+
+    const phoneRow = sessions.find((session) => session.isCurrent)!;
+    expect(phoneRow.lastUsedAt).toBeNull();
+    expect(phoneRow.deviceLabel).toBe('Safari on iPhone');
+
+    // Three tokens (two sign-ins and a renewal) are two sessions.
+    const ended = await request(app).post('/api/v1/admin/auth/logout-all').set(bearer(phoneToken));
+    expect(ended.status).toBe(200);
+    expect(ended.body.data.sessionsRevoked).toBe(2);
+  });
 });
 
 function bearer(accessToken: string): { Authorization: string } {

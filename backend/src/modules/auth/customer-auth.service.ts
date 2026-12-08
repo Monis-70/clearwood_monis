@@ -21,6 +21,7 @@ import { loginAttemptRepository } from '../../repositories/loginAttempt.reposito
 import { verificationTokenRepository } from '../../repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { AppError } from '../../utils/AppError';
+import { deviceLabelFrom } from '../../utils/deviceLabel';
 import { requestContext } from '../../utils/requestContext';
 
 import { auditService } from './audit.service';
@@ -604,7 +605,9 @@ export const customerAuthService = {
       items: page.map(({ signIn, latest }) => ({
         id: latest.familyId,
         familyId: latest.familyId,
-        deviceLabel: latest.deviceLabel,
+        // UX-77 - a session from before devices were recorded is named from its User-Agent.
+        deviceLabel:
+          latest.deviceLabel ?? signIn.deviceLabel ?? deviceLabelFrom(latest.userAgent) ?? null,
         ip: latest.ip,
         userAgent: latest.userAgent,
         createdAt: signIn.createdAt.toISOString(),

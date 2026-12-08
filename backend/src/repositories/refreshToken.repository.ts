@@ -52,46 +52,33 @@ export const refreshTokenRepository = {
     return result.count;
   },
 
+  /**
+   * Ends every session of the principal (but `exceptFamilyId`'s). Answers how many live sessions
+   * ended - families with an unexpired token - never how many token rows changed: a session that
+   * renewed twice is one session, not three (A-178).
+   */
   async revokeAllForPrincipal(
     principalType: PrincipalType,
     principalId: string,
     reason: string,
     exceptFamilyId?: string,
   ): Promise<number> {
-    const result = await prisma.refreshToken.updateMany({
-      where: {
-        principalType,
-        principalId,
-        revokedAt: null,
-        ...(exceptFamilyId ? { familyId: { not: exceptFamilyId } } : {}),
-      },
+    const where = {
+      principalType,
+      principalId,
+      revokedAt: null,
+      ...(exceptFamilyId ? { familyId: { not: exceptFamilyId } } : {}),
+    };
+    const live = await prisma.refreshToken.findMany({
+      where: { ...where, expiresAt: { gt: new Date() } },
+      select: { familyId: true },
+      distinct: ['familyId'],
+    });
+    await prisma.refreshToken.updateMany({
+      where,
       data: { revokedAt: new Date(), revokedReason: reason },
     });
-    return result.count;
-  },
-
-  /** One row per family: the newest token, which is what the session list shows. */
-  async listFamilies(
-    principalType: PrincipalType,
-    principalId: string,
-    includeExpired: boolean,
-  ): Promise<RefreshToken[]> {
-    const rows = await prisma.refreshToken.findMany({
-      where: {
-        principalType,
-        principalId,
-        revokedAt: null,
-        ...(includeExpired ? {} : { expiresAt: { gt: new Date() } }),
-      },
-      orderBy: [{ createdAt: 'desc' }],
-    });
-
-    const seen = new Set<string>();
-    return rows.filter((row) => {
-      if (seen.has(row.familyId)) return false;
-      seen.add(row.familyId);
-      return true;
-    });
+    return live.length;
   },
 
   findFamilyRoot(familyId: string): Promise<RefreshToken | null> {
