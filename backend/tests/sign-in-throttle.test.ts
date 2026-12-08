@@ -203,9 +203,10 @@ describe('sign-in is throttled per account and client (A-020, D5)', () => {
     expect(await prisma.signInThrottle.count({ where: { clientLabel: from } })).toBe(0);
   });
 
-  it('doubles each cooldown up to LOGIN_LOCK_MINUTES', async () => {
-    const { email } = await adminAccount();
+  it('doubles each cooldown up to LOGIN_LOCK_MINUTES, and audits and logs each from level 3', async () => {
+    const { id, email } = await adminAccount();
     const from = client();
+    const errorLog = vi.spyOn(logger, 'error');
     let now = T0;
     const waits: number[] = [];
 
@@ -219,6 +220,19 @@ describe('sign-in is throttled per account and client (A-020, D5)', () => {
 
     expect(waits).toEqual([60, 120, 240, 480, 900, 900]);
     expect(env.LOGIN_LOCK_MINUTES * 60).toBe(900);
+
+    // Levels 3, 4, 5 and 6: someone persisting on one client is for a person to see.
+    const logged = errorLog.mock.calls.filter((call) => call[1] === 'sign-in throttled');
+    expect(logged.map((call) => (call[0] as { level: number }).level)).toEqual([3, 4, 5, 6]);
+    const throttled = () =>
+      prisma.auditLog.count({ where: { action: 'SIGN_IN_THROTTLED', entityId: id } });
+    expect(await eventually(throttled, 4)).toBe(4);
+    const latest = await prisma.auditLog.findFirstOrThrow({
+      where: { action: 'SIGN_IN_THROTTLED', entityId: id },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(latest).toMatchObject({ entity: 'AdminUser', severity: 'WARNING', actorEmail: email });
+    expect(JSON.parse(latest.meta!)).toMatchObject({ client: from, knownAccount: true });
   });
 
   it('forgets the count and the level after 24 hours without a failure', async () => {
