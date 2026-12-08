@@ -197,6 +197,28 @@ describe('production is a choice, never a default (A-022)', () => {
       ).map((problem) => problem.key),
     ).toEqual(['JWT_ACCESS_SECRET']);
   });
+
+  it('check:production refuses the mock courier as the shipping driver; preflight only for production (A-089)', () => {
+    expect(findPlaceholderSecrets({ ...real, SHIPPING_DRIVER: 'mock' }, placeholders)).toEqual([
+      { key: 'SHIPPING_DRIVER', reason: 'must not be mock in production' },
+    ]);
+    // G1: the drivers a production server may run are accepted.
+    for (const driver of ['manual', 'shiprocket']) {
+      expect(findPlaceholderSecrets({ ...real, SHIPPING_DRIVER: driver }, placeholders)).toEqual(
+        [],
+      );
+    }
+
+    const mock = { ...real, SHIPPING_DRIVER: 'mock' };
+    expect(findPreflightSecretProblems({ ...mock, NODE_ENV: 'development' }, placeholders)).toEqual(
+      [],
+    );
+    expect(
+      findPreflightSecretProblems({ ...mock, NODE_ENV: 'production' }, placeholders).map(
+        (problem) => problem.key,
+      ),
+    ).toEqual(['SHIPPING_DRIVER']);
+  });
 });
 
 describe('Razorpay switched on needs its own keys and webhook secret (D4)', () => {

@@ -113,6 +113,7 @@ describe('the environment check at boot', () => {
       DEV_OUTBOX_ENABLED: 'true',
       JOBS_IN_PROCESS: 'true',
       OTP_DEV_CODE_ENABLED: 'true',
+      SHIPPING_DRIVER: 'mock',
     });
 
     for (const line of [
@@ -129,6 +130,8 @@ describe('the environment check at boot', () => {
       'DEV_OUTBOX_ENABLED: must be false in production',
       'JOBS_IN_PROCESS: must be false in production (the clearwood-worker runs the jobs)',
       'OTP_DEV_CODE_ENABLED: must be false in production',
+      // A-089: the mock courier moves no parcel; production must never offer it.
+      'SHIPPING_DRIVER: must not be mock in production',
     ]) {
       expect(report).toContain(line);
     }

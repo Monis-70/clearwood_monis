@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { ProviderFailureKind } from '@shared/enums';
 import type { ProviderCapabilities } from '@shared/types/fulfilment';
 
-import { shiprocketAllowed } from '../../config/env';
+import { isProduction, shiprocketAllowed } from '../../config/env';
 import { logger } from '../../config/logger';
 import {
   ProviderError,
@@ -50,6 +50,47 @@ function configOverrides(row: ProviderWithConfigs): Record<string, string> {
   return Object.fromEntries(row.configs.map((config) => [config.key, config.value]));
 }
 
+/**
+ * Why a provider row cannot carry a parcel on this server, or null when it can: switched off by the
+ * admin, Shiprocket on hold, or the demo courier in production.
+ */
+export function providerRefusal(row: {
+  code: string;
+  driver: string;
+  isActive: boolean;
+}): AppError | null {
+  if (!row.isActive) {
+    return new AppError(
+      422,
+      'SHIPPING_PROVIDER_DISABLED',
+      `Shipping provider ${row.code} is disabled`,
+    );
+  }
+
+  // Shiprocket is ON HOLD: switching its row on in the admin must not reach an unverified API.
+  if (row.driver === 'shiprocket' && !shiprocketAllowed) {
+    return new AppError(
+      422,
+      'SHIPPING_PROVIDER_DISABLED',
+      `Shipping provider ${row.code} is on hold in this environment`,
+      { provider: row.code, requires: ['SHIPROCKET_ENABLED', 'SHIPPING_PROVIDER_VERIFIED'] },
+    );
+  }
+
+  // A-089: the mock courier moves no parcel. A row an earlier seed left active in production (or an
+  // admin switched on) must not take a real order's.
+  if (row.driver === 'mock' && isProduction) {
+    return new AppError(
+      422,
+      'SHIPPING_PROVIDER_DISABLED',
+      `Shipping provider ${row.code} is a demo courier and never ships in production`,
+      { provider: row.code },
+    );
+  }
+
+  return null;
+}
+
 export const providerGateway = {
   /** Test seam and admin-edit hook: a credential change must not be served from cache. */
   invalidate(code?: string): void {
@@ -70,23 +111,8 @@ export const providerGateway = {
       );
     }
 
-    if (!row.isActive) {
-      throw new AppError(
-        422,
-        'SHIPPING_PROVIDER_DISABLED',
-        `Shipping provider ${row.code} is disabled`,
-      );
-    }
-
-    // Shiprocket is ON HOLD: switching its row on in the admin must not reach an unverified API.
-    if (row.driver === 'shiprocket' && !shiprocketAllowed) {
-      throw new AppError(
-        422,
-        'SHIPPING_PROVIDER_DISABLED',
-        `Shipping provider ${row.code} is on hold in this environment`,
-        { provider: row.code, requires: ['SHIPROCKET_ENABLED', 'SHIPPING_PROVIDER_VERIFIED'] },
-      );
-    }
+    const refusal = providerRefusal(row);
+    if (refusal) throw refusal;
 
     const cached = driverCache.get(row.code);
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) {

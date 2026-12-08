@@ -414,6 +414,7 @@ const envSchema = z
      *
      * `manual` is the default deliberately: it is the only mode whose behaviour is fully verified
      * end to end, and admin-driven fulfilment is what a furniture business actually starts with.
+     * `mock` is a demo courier that moves no parcel: production refuses to boot with it (A-089).
      */
     SHIPPING_DRIVER: z.enum(SHIPPING_PROVIDER_DRIVERS).default('manual'),
     /**
@@ -739,6 +740,15 @@ const envSchema = z
           code: z.ZodIssueCode.custom,
           path: ['SEED_DEMO'],
           message: 'must be false in production (production is seeded structural only)',
+        });
+      }
+
+      // A-089: the mock courier moves no parcel; also refused by productionSecrets.
+      if (value.SHIPPING_DRIVER === 'mock') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['SHIPPING_DRIVER'],
+          message: 'must not be mock in production',
         });
       }
     }

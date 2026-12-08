@@ -1,3 +1,5 @@
+import { isProduction } from '../../src/config/env';
+
 import { log, prisma } from './context';
 
 /**
@@ -5,7 +7,9 @@ import { log, prisma } from './context';
  *
  * `MANUAL` is the default on purpose: it is the only fully verified path, and a furniture business
  * genuinely starts by putting a sofa on its own truck. `MOCK` exists so the demo fulfilment below
- * can exercise a courier API end to end without an account anywhere.
+ * can exercise a courier API end to end without an account anywhere. It moves no parcel, so a
+ * production install gets it switched off (A-089) - and the provider gateway refuses it there
+ * whatever its row says.
  *
  * Shiprocket is seeded DISABLED with no credentials. Its client has never spoken to Shiprocket, so
  * a seeded-live provider would be an invitation to ship real orders through unverified code.
@@ -24,7 +28,7 @@ const PROVIDERS = [
     code: 'MOCK',
     name: 'Mock courier network (demo)',
     driver: 'mock',
-    isActive: true,
+    isActive: !isProduction,
     isDefault: false,
     notes: 'A complete offline courier simulator. Never contacts a network.',
   },

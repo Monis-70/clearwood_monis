@@ -53,6 +53,8 @@ export const DEVELOPMENT_ONLY_FLAGS = [
 
 /** Protections production must never run without (A-068: one typo must not switch CSRF off). */
 export const PRODUCTION_REQUIRED_FLAGS = ['CSRF_ENABLED'] as const;
+/** A-089: drivers production must never run with - the mock courier moves no parcel. */
+export const DEVELOPMENT_ONLY_DRIVERS = [{ key: 'SHIPPING_DRIVER', value: 'mock' }] as const;
 
 /**
  * D4 (Phase 3) - Razorpay switched on (`RAZORPAY_ENABLED=true`) needs its key pair and its webhook
@@ -107,6 +109,7 @@ export interface SecretProblem {
     | 'not set'
     | 'must be false in production'
     | 'must be true in production'
+    | 'must not be mock in production'
     | 'must be production';
 }
 
@@ -156,6 +159,9 @@ export function findPlaceholderSecrets(
       problems.push({ key, reason: 'must be true in production' });
     }
   }
+  for (const { key, value } of DEVELOPMENT_ONLY_DRIVERS) {
+    if (env[key] === value) problems.push({ key, reason: 'must not be mock in production' });
+  }
 
   if (env.RAZORPAY_ENABLED === 'true') {
     for (const key of RAZORPAY_SECRETS) {
@@ -186,9 +192,9 @@ export function findEnvironmentProblems(env: NodeJS.ProcessEnv): SecretProblem[]
 
 /**
  * What `npm run preflight` refuses: every placeholder or short secret whatever NODE_ENV says, and
- * the development switches (and protections switched off) only for production. The local stack
- * runs with them on by design (the development outbox, the jobs in the API), and its preflight
- * must still pass.
+ * the development switches, the development drivers and protections switched off only for
+ * production. The local stack runs with them on by design (the development outbox, the jobs in the
+ * API), and its preflight must still pass.
  */
 export function findPreflightSecretProblems(
   env: NodeJS.ProcessEnv,
@@ -199,7 +205,8 @@ export function findPreflightSecretProblems(
     (problem) =>
       production ||
       (problem.reason !== 'must be false in production' &&
-        problem.reason !== 'must be true in production'),
+        problem.reason !== 'must be true in production' &&
+        problem.reason !== 'must not be mock in production'),
   );
 }
 
