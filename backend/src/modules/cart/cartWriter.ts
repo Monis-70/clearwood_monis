@@ -35,6 +35,30 @@ export function cartConflict(currentVersion: number): AppError {
   });
 }
 
+/**
+ * A-093 - the sign-in merge moves one cart's lines into another in ONE transaction: it first takes
+ * the source (ACTIVE to MERGED, a predicated write), then claims the target as any cart write does,
+ * both rows held to the commit and always in that order. False, with nothing written, when another
+ * merge took the source first; a failure part-way leaves the source ACTIVE and nothing moved.
+ */
+export function writeCartPair(
+  sourceId: string,
+  targetId: string,
+  work: (tx: OutboxTx) => Promise<void>,
+): Promise<boolean> {
+  return runInTransaction(
+    async (tx) => {
+      if (!(await cartRepository.retireInto(sourceId, targetId, tx))) return false;
+      if (!(await cartRepository.claim(targetId, null, tx))) {
+        throw cartConflict(await cartRepository.currentVersion(targetId, tx));
+      }
+      await work(tx);
+      return true;
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+  );
+}
+
 /** A request that turns out to write nothing still answers a stale `If-Match` as a write would. */
 export function assertVersion(cart: { version: number }, expectedVersion: number | null): void {
   if (expectedVersion !== null && expectedVersion !== cart.version) {

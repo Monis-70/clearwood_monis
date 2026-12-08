@@ -915,7 +915,10 @@ describe('the cart compare-and-set every cart write claims (A-092)', () => {
     );
 
     // A cart that was merged, converted or retired is nobody's to write any more.
-    await cartRepository.setStatus(cart.id, 'ABANDONED');
+    await prisma.cart.update({
+      where: { id: cart.id },
+      data: { status: 'ABANDONED', activeOwnerKey: null },
+    });
     expect(await claim(null)).toBe(false);
     expect((await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } })).version).toBe(
       before.version + 1,

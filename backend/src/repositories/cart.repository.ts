@@ -102,6 +102,26 @@ export const cartRepository = {
     return row?.version ?? 0;
   },
 
+  /**
+   * A-093 - the source of a merge, taken in the merge's transaction: ACTIVE to MERGED (releasing
+   * its owner key) only while still ACTIVE, so of two merges of one guest cart one takes it.
+   */
+  async retireInto(id: string, intoId: string, tx: Prisma.TransactionClient): Promise<boolean> {
+    const { count } = await tx.cart.updateMany({
+      where: { id, status: 'ACTIVE' },
+      data: { status: 'MERGED', activeOwnerKey: null, mergedIntoCartId: intoId },
+    });
+    return count > 0;
+  },
+
+  /** Every line of a cart, whole, read in the caller's transaction. */
+  itemsOf(cartId: string, tx: Prisma.TransactionClient): Promise<CartItem[]> {
+    return tx.cartItem.findMany({
+      where: { cartId },
+      orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+    });
+  },
+
   /** A field of a cart the caller claimed (`claim`); the claim moved the version. */
   async updateCart(
     id: string,
@@ -109,13 +129,6 @@ export const cartRepository = {
     tx: Prisma.TransactionClient,
   ): Promise<void> {
     await tx.cart.update({ where: { id }, data });
-  },
-
-  async touch(id: string, data: Prisma.CartUpdateInput = {}): Promise<void> {
-    await prisma.cart.update({
-      where: { id },
-      data: { ...data, lastActivityAt: new Date() },
-    });
   },
 
   /**
@@ -152,18 +165,6 @@ export const cartRepository = {
         prisma.cartItem.updateMany({ where: { id, cartId }, data }),
       ),
     ]);
-  },
-
-  async setStatus(
-    id: string,
-    status: CartStatus,
-    extra: Prisma.CartUpdateInput = {},
-  ): Promise<void> {
-    await prisma.cart.update({
-      where: { id },
-      // Releasing `activeOwnerKey` is what lets the owner start a new cart afterwards.
-      data: { status, activeOwnerKey: null, ...extra },
-    });
   },
 
   /** The cart's counts, in the transaction of the write that changed its lines (after `claim`). */
@@ -213,45 +214,6 @@ export const cartRepository = {
     return tx.cartItem.create({ data });
   },
 
-  findItemByKey(
-    cartId: string,
-    lineKey: string,
-    client: Prisma.TransactionClient = prisma,
-  ): Promise<CartItem | null> {
-    return client.cartItem.findUnique({ where: { cartId_lineKey: { cartId, lineKey } } });
-  },
-
-  /**
-   * The atomic add, in a transaction that claimed the cart (`claim`, A-092/A-096): `upsert` on
-   * `(cartId, lineKey)` plus an `increment` is what makes ten parallel adds of the same
-   * configuration produce one line with qty 10 instead of ten lines. On MySQL Prisma emulates the
-   * upsert (a read, then an insert or an update), so the claim's row lock is what makes it one
-   * writer.
-   */
-  upsertItem(
-    cartId: string,
-    lineKey: string,
-    create: Omit<Prisma.CartItemUncheckedCreateInput, 'cartId' | 'lineKey'>,
-    incrementBy: number,
-    maxQty: number,
-    client: Prisma.TransactionClient = prisma,
-  ): Promise<CartItem> {
-    return client.cartItem
-      .upsert({
-        where: { cartId_lineKey: { cartId, lineKey } },
-        create: { cartId, lineKey, ...create },
-        update: {
-          qty: { increment: incrementBy },
-          saveState: 'IN_CART',
-          ...(create.note === undefined ? {} : { note: create.note }),
-        },
-      })
-      .then(async (item) => {
-        if (item.qty <= maxQty) return item;
-        return client.cartItem.update({ where: { id: item.id }, data: { qty: maxQty } });
-      });
-  },
-
   updateItem(
     id: string,
     data: Prisma.CartItemUpdateInput,
@@ -295,15 +257,6 @@ export const cartRepository = {
       });
     }
     return items.length;
-  },
-
-  async maxPosition(cartId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
-    const row = await client.cartItem.findFirst({
-      where: { cartId },
-      orderBy: { position: 'desc' },
-      select: { position: true },
-    });
-    return row?.position ?? -1;
   },
 
   /* --------------------------------------------------------------- events */

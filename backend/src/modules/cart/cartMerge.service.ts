@@ -16,10 +16,12 @@ import {
 import { pricingFacade } from '../pricing/pricing.facade';
 
 import { cartIdentity } from './cartIdentity';
+import { roomFor } from './cartLimits';
 import { cartPricingService } from './cartPricing.service';
 import { cartService } from './cart.service';
 import { cartValidationService } from './cartValidation.service';
-import { writeCart } from './cartWriter';
+import { writeCart, writeCartPair } from './cartWriter';
+import { isLineSellable } from './lineFacts';
 
 /**
  * Folding a guest's cart into their account at login.
@@ -74,27 +76,10 @@ export const cartMergeService = {
       guestCartId: guestCart?.id ?? null,
     };
 
-    if (guestCart) {
-      await this.mergeLines(guestCart, customerCart, strategy, report);
-      await this.mergeCoupon(guestCart, customerCart, report);
-
-      if (guestCart.pincode && guestCart.lastActivityAt >= customerCart.lastActivityAt) {
-        await cartRepository.touch(customerCart.id, { pincode: guestCart.pincode });
-      }
-
-      await cartRepository.setStatus(guestCart.id, 'MERGED', {
-        mergedIntoCartId: customerCart.id,
-      });
-      await cartRepository.recordEvent(guestCart.id, 'MERGED_OUT', { into: customerCart.id });
-      await cartRepository.recordEvent(customerCart.id, 'MERGED_IN', {
-        from: guestCart.id,
-        added: report.added,
-        incremented: report.incremented,
-      });
-
-      // A-092 - the merged lines are a change to the account's cart: its version moves, once.
-      await writeCart(customerCart.id, null, (tx) => cartRepository.recount(customerCart.id, tx));
+    if (guestCart && (await this.mergeLines(guestCart, customerCart, strategy, report))) {
       report.merged = true;
+      // Only the merge that took the guest cart judges its coupon, once its lines are in.
+      await this.mergeCoupon(guestCart, customerCart, report);
     }
 
     report.wishlistItemsMoved = await this.mergeWishlists(sessionId, customerId);
@@ -103,97 +88,135 @@ export const cartMergeService = {
     return report;
   },
 
+  /**
+   * A-093 - the guest cart's lines move in ONE transaction that first takes the guest cart (ACTIVE
+   * to MERGED, a predicated write) and then claims the account's cart (cartWriter's claim): of two
+   * merges at once (two tabs, a doubled sign-in) one takes it and the other changes nothing, and a
+   * failure part-way leaves the guest cart ACTIVE with nothing moved, for the next sign-in to
+   * merge. The lines are read under both locks. False when another merge took the guest cart.
+   */
   async mergeLines(
     guestCart: CartWithItems,
     customerCart: CartWithItems,
     strategy: MergeStrategy,
     report: CartMergeReportDto,
-  ): Promise<void> {
-    const existing = new Map(customerCart.items.map((item) => [item.lineKey, item]));
+  ): Promise<boolean> {
+    return writeCartPair(guestCart.id, customerCart.id, async (tx) => {
+      const guestLines = await cartRepository.itemsOf(guestCart.id, tx);
+      const lines = await cartRepository.linesOf(customerCart.id, tx);
 
-    const facts = await cartValidationService.factsFor(guestCart);
-    const productFacts = await cartRepository.findProductFacts(
-      guestCart.items.map((item) => item.productId),
-    );
-    const productById = new Map(productFacts.map((product) => [product.id, product]));
+      const [products, variants] = await Promise.all([
+        cartRepository.findProductFacts([...new Set(guestLines.map((item) => item.productId))], tx),
+        cartRepository.findVariantFacts(
+          [...new Set(guestLines.map((item) => item.variantId))].filter(
+            (id): id is string => id !== null,
+          ),
+          tx,
+        ),
+      ]);
+      const productById = new Map(products.map((product) => [product.id, product]));
+      const variantById = new Map(variants.map((variant) => [variant.id, variant]));
 
-    const availability = new Map(
-      facts.map((fact) => [
-        fact.lineId,
-        { available: fact.availableQty, backorder: fact.allowBackorder, mto: fact.isMadeToOrder },
-      ]),
-    );
+      for (const guestItem of guestLines) {
+        const product = productById.get(guestItem.productId);
+        const variant = guestItem.variantId ? variantById.get(guestItem.variantId) : undefined;
 
-    for (const guestItem of guestCart.items) {
-      const product = productById.get(guestItem.productId);
+        if (!product || !isLineSellable(guestItem, product, variant)) {
+          report.skipped.push({ lineKey: guestItem.lineKey, reason: 'PRODUCT_UNAVAILABLE' });
+          continue;
+        }
 
-      if (!product || product.deletedAt !== null || product.status !== 'ACTIVE') {
-        report.skipped.push({ lineKey: guestItem.lineKey, reason: 'PRODUCT_UNAVAILABLE' });
-        continue;
-      }
+        const match = lines.find((line) => line.lineKey === guestItem.lineKey);
+        // A-097 - every line counts toward the cap, as for any other write to the cart.
+        if (!match && lines.length >= env.CART_MAX_LINES) {
+          report.skipped.push({ lineKey: guestItem.lineKey, reason: 'CART_FULL' });
+          continue;
+        }
 
-      const match = existing.get(guestItem.lineKey);
-      const requested = this.combine(strategy, match?.qty ?? 0, guestItem.qty);
+        const requested = this.combine(strategy, match?.qty ?? 0, guestItem.qty);
+        const inCart = (match?.saveState ?? guestItem.saveState) === 'IN_CART';
+        const room = roomFor(
+          inCart ? lines : [],
+          { id: product.id, name: product.name, maxOrderQty: product.maxOrderQty },
+          match?.id ?? null,
+        );
+        if (room.max < 1) {
+          report.skipped.push({ lineKey: guestItem.lineKey, reason: 'MAX_ORDER_QTY' });
+          continue;
+        }
 
-      const ceiling = Math.min(
-        product.maxOrderQty ?? env.CART_MAX_QTY_PER_LINE,
-        env.CART_MAX_QTY_PER_LINE,
-      );
-      const stock = availability.get(guestItem.id);
-      const stockCeiling =
-        stock && !stock.mto && !stock.backorder ? Math.max(stock.available, 0) : ceiling;
+        const stockCeiling =
+          variant && !product.isMadeToOrder && !variant.allowBackorder
+            ? Math.max(variant.stockQty - variant.reservedQty, 0)
+            : room.max;
+        const finalQty = Math.max(1, Math.min(requested, room.max, stockCeiling));
 
-      const finalQty = Math.max(1, Math.min(requested, ceiling, stockCeiling));
+        if (finalQty < requested) {
+          report.clamped.push({
+            lineKey: guestItem.lineKey,
+            requestedQty: requested,
+            finalQty,
+            reason: finalQty === stockCeiling ? 'STOCK' : 'MAX_ORDER_QTY',
+          });
+        }
 
-      if (finalQty < requested) {
-        report.clamped.push({
-          lineKey: guestItem.lineKey,
-          requestedQty: requested,
-          finalQty,
-          reason: finalQty === stockCeiling ? 'STOCK' : 'MAX_ORDER_QTY',
+        if (match) {
+          await cartRepository.updateItem(match.id, { qty: finalQty }, tx);
+          match.qty = finalQty;
+          report.incremented += 1;
+          continue;
+        }
+
+        const created = await cartRepository.createItem(
+          {
+            cartId: customerCart.id,
+            lineKey: guestItem.lineKey,
+            productId: guestItem.productId,
+            variantId: guestItem.variantId,
+            qty: finalQty,
+            selectedOptionsJson: guestItem.selectedOptionsJson,
+            customizationJson: guestItem.customizationJson,
+            customizationHash: guestItem.customizationHash,
+            saveState: guestItem.saveState,
+            addedUnitPricePaise: guestItem.addedUnitPricePaise,
+            addedTotalPaise: guestItem.addedTotalPaise,
+            lastUnitPricePaise: guestItem.lastUnitPricePaise,
+            lastTotalPaise: guestItem.lastTotalPaise,
+            productNameSnapshot: guestItem.productNameSnapshot,
+            variantNameSnapshot: guestItem.variantNameSnapshot,
+            skuSnapshot: guestItem.skuSnapshot,
+            imageMediaIdSnapshot: guestItem.imageMediaIdSnapshot,
+            note: guestItem.note,
+            position: Math.max(-1, ...lines.map((line) => line.position)) + 1,
+          },
+          tx,
+        );
+        lines.push({
+          id: created.id,
+          lineKey: created.lineKey,
+          productId: created.productId,
+          qty: created.qty,
+          saveState: created.saveState,
+          position: created.position,
+          productNameSnapshot: created.productNameSnapshot,
         });
+        report.added += 1;
       }
 
-      if (match) {
-        await cartRepository.updateItem(match.id, { qty: finalQty });
-        report.incremented += 1;
-        continue;
+      // The most recently set pincode survives.
+      if (guestCart.pincode && guestCart.lastActivityAt >= customerCart.lastActivityAt) {
+        await cartRepository.updateCart(customerCart.id, { pincode: guestCart.pincode }, tx);
       }
 
-      const position = (await cartRepository.maxPosition(customerCart.id)) + 1;
-
-      await cartRepository.upsertItem(
+      await cartRepository.recordEvent(guestCart.id, 'MERGED_OUT', { into: customerCart.id }, tx);
+      await cartRepository.recordEvent(
         customerCart.id,
-        guestItem.lineKey,
-        {
-          productId: guestItem.productId,
-          variantId: guestItem.variantId,
-          qty: finalQty,
-          selectedOptionsJson: guestItem.selectedOptionsJson,
-          customizationJson: guestItem.customizationJson,
-          customizationHash: guestItem.customizationHash,
-          saveState: guestItem.saveState,
-          addedUnitPricePaise: guestItem.addedUnitPricePaise,
-          addedTotalPaise: guestItem.addedTotalPaise,
-          productNameSnapshot: guestItem.productNameSnapshot,
-          variantNameSnapshot: guestItem.variantNameSnapshot,
-          skuSnapshot: guestItem.skuSnapshot,
-          imageMediaIdSnapshot: guestItem.imageMediaIdSnapshot,
-          note: guestItem.note,
-          position,
-        },
-        0,
-        ceiling,
+        'MERGED_IN',
+        { from: guestCart.id, added: report.added, incremented: report.incremented },
+        tx,
       );
-
-      // `upsertItem` increments by 0 on a fresh row, so set the merged quantity explicitly.
-      const created = await cartRepository.findItemByKey(customerCart.id, guestItem.lineKey);
-      if (created && created.qty !== finalQty) {
-        await cartRepository.updateItem(created.id, { qty: finalQty });
-      }
-
-      report.added += 1;
-    }
+      await cartRepository.recount(customerCart.id, tx);
+    });
   },
 
   combine(strategy: MergeStrategy, customerQty: number, guestQty: number): number {
@@ -245,7 +268,12 @@ export const cartMergeService = {
       });
 
       if (result?.valid) {
-        await cartRepository.touch(customerCart.id, { couponCode: result.code });
+        // A-092 - a change to the account's cart is a claimed write; an unchanged code is none.
+        if (result.code !== merged.couponCode) {
+          await writeCart(customerCart.id, null, (tx) =>
+            cartRepository.updateCart(customerCart.id, { couponCode: result.code }, tx),
+          );
+        }
         report.couponOutcome = index === 0 ? 'KEPT_CUSTOMER' : 'TOOK_GUEST';
         report.couponReason = null;
         return;
@@ -258,9 +286,14 @@ export const cartMergeService = {
     }
 
     if (report.couponOutcome === 'DROPPED') {
-      await cartRepository.touch(customerCart.id, { couponCode: null });
-      await cartRepository.recordEvent(customerCart.id, 'COUPON_DROPPED', {
-        reason: report.couponReason,
+      const event = { reason: report.couponReason };
+      if (!merged.couponCode) {
+        await cartRepository.recordEvent(customerCart.id, 'COUPON_DROPPED', event);
+        return;
+      }
+      await writeCart(customerCart.id, null, async (tx) => {
+        await cartRepository.updateCart(customerCart.id, { couponCode: null }, tx);
+        await cartRepository.recordEvent(customerCart.id, 'COUPON_DROPPED', event, tx);
       });
     }
   },

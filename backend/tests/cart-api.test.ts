@@ -899,6 +899,59 @@ describe('merge on login', () => {
     expect(await prisma.cartItem.count({ where: { cartId: guestCart.id } })).toBeGreaterThan(0);
   });
 
+  it('merges a guest cart once when two sign-ins merge it at the same moment (A-093)', async () => {
+    const session = await customer(`cart.a093.${Date.now().toString(36)}@example.com`);
+    await as(session)
+      .post(`${API}/cart/items`)
+      .send({ productId: sofa.id, variantId: sofa.variantA, qty: 1 });
+    const guest = new Guest();
+    await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA, qty: 1 });
+
+    // Both merges read the guest cart before either writes: the race is real every time.
+    const real = cartRepository.findActiveByOwnerKey.bind(cartRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(cartRepository, 'findActiveByOwnerKey').mockImplementation(async (key: string) => {
+      const row = await real(key);
+      if (key.startsWith('s:') && arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return row;
+    });
+
+    try {
+      const answers = await Promise.all(
+        [1, 2].map(() =>
+          request(app)
+            .post(`${API}/cart/merge`)
+            .set('Cookie', `${session.header}; ${guest.cookie}`)
+            .set('X-CSRF-Token', session.csrf)
+            .send({}),
+        ),
+      );
+      expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
+      expect(answers.map((answer) => answer.body.data.merged as boolean).sort()).toEqual([
+        false,
+        true,
+      ]);
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    const lines = (await as(session).get(`${API}/cart`)).body.data.lines as {
+      productId: string;
+      qty: number;
+    }[];
+    expect(lines.map((line) => [line.productId, line.qty])).toEqual([[sofa.id, 2]]);
+    const events = await prisma.cartEvent.findMany({
+      where: { type: 'MERGED_IN', cart: { customerId: session.id } },
+    });
+    expect(events).toHaveLength(1);
+  });
+
   it('is a no-op the second time', async () => {
     const session = await customer('cart.merge.idempotent@example.com');
     const guest = new Guest();
