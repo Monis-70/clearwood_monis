@@ -229,12 +229,17 @@ describe('drafting a shipment', () => {
     expect(foreign.status).toBe(422);
     expect(foreign.body).toMatchObject({
       success: false,
-      error: { code: 'SHIPMENT_ITEM_INVALID', details: { orderItemId: other.itemId } },
+      error: {
+        code: 'SHIPMENT_ITEM_INVALID',
+        // UX-58: the first line refused, by its place in `items`.
+        details: { orderItemId: other.itemId, field: 'items.0.orderItemId' },
+      },
     });
 
     const nowhere = await post(url, { manual: true, pickupLocationCode: 'NOWHERE' });
     expect(nowhere.status).toBe(422);
     expect(nowhere.body.error.code).toBe('PICKUP_LOCATION_MISSING');
+    expect(nowhere.body.error.details).toMatchObject({ field: 'pickupLocationCode' });
 
     // Neither refusal drafted anything.
     expect(await prisma.shipment.count({ where: { orderId: order.orderId } })).toBe(0);

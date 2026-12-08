@@ -540,6 +540,8 @@ export const orderService = {
             ? `POST ${API_PREFIX}/admin/orders/${encodeURIComponent(order.orderNumber)}/refunds`
             : `POST ${API_PREFIX}/admin/orders/${order.id}/cancel`,
         allowed,
+        // UX-58: the status asked for is never settable here, whatever the order's state.
+        field: 'status',
       });
     }
 

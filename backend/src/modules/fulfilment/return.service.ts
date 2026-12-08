@@ -220,13 +220,14 @@ export const returnService = {
     const itemsById = new Map(order.items.map((item) => [item.id, item]));
 
     // Validate everything before writing: a half-accepted return is worse than a rejected one.
-    const lines = input.items.map((line) => {
+    const lines = input.items.map((line, index) => {
       const entry = byItem.get(line.orderItemId);
       const source = itemsById.get(line.orderItemId);
 
       if (!entry || !source) {
         throw new AppError(422, 'RETURN_ITEM_INVALID', 'That line is not on this order', {
           orderItemId: line.orderItemId,
+          field: `items.${index}.orderItemId`,
         });
       }
 
@@ -235,7 +236,12 @@ export const returnService = {
           422,
           'RETURN_OVER_QUANTITY',
           `Only ${entry.remaining} of ${entry.sku} can still be returned`,
-          { orderItemId: line.orderItemId, requested: line.qty, remaining: entry.remaining },
+          {
+            orderItemId: line.orderItemId,
+            requested: line.qty,
+            remaining: entry.remaining,
+            field: `items.${index}.qty`,
+          },
         );
       }
 
@@ -328,7 +334,13 @@ export const returnService = {
             422,
             'RETURN_APPROVAL_INVALID',
             'Cannot approve more units than were requested',
-            { returnItemId: item.id, requested: item.qtyRequested, approved: qtyApproved },
+            {
+              returnItemId: item.id,
+              requested: item.qtyRequested,
+              approved: qtyApproved,
+              // Only an approval the request sent can exceed what was requested.
+              field: `items.${approvals.indexOf(override!)}.qtyApproved`,
+            },
           );
         }
 
@@ -412,12 +424,13 @@ export const returnService = {
     assertTransition(returnNumber, request.status as ReturnStatus, 'INSPECTED');
 
     await prisma.$transaction(async (tx) => {
-      for (const entry of input.items) {
+      for (const [index, entry] of input.items.entries()) {
         const item = request.items.find((candidate) => candidate.id === entry.returnItemId);
 
         if (!item) {
           throw new AppError(422, 'RETURN_ITEM_INVALID', 'That line is not on this return', {
             returnItemId: entry.returnItemId,
+            field: `items.${index}.returnItemId`,
           });
         }
 
@@ -426,7 +439,12 @@ export const returnService = {
             422,
             'RETURN_INSPECTION_INVALID',
             'More units arrived than were approved',
-            { returnItemId: item.id, approved: item.qtyApproved, received: entry.qtyReceived },
+            {
+              returnItemId: item.id,
+              approved: item.qtyApproved,
+              received: entry.qtyReceived,
+              field: `items.${index}.qtyReceived`,
+            },
           );
         }
 

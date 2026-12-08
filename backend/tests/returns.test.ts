@@ -110,6 +110,11 @@ describe('raising a return', () => {
     const order = await deliveredOrder(2);
 
     await expect(raiseReturn(order, 5)).rejects.toThrow(/can still be returned/);
+    // UX-58: the refusal names the quantity of the line, by its place in `items`.
+    await expect(raiseReturn(order, 5)).rejects.toMatchObject({
+      code: 'RETURN_OVER_QUANTITY',
+      details: { field: 'items.0.qty' },
+    });
   });
 
   it('will not let the same unit come back twice', async () => {

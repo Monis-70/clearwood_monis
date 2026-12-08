@@ -240,6 +240,7 @@ describe('shipping an order over HTTP', () => {
 
     expect(response.status).toBe(422);
     expect(response.body.error.code).toBe('SHIPMENT_OVER_QUANTITY');
+    expect(response.body.error.details).toMatchObject({ field: 'items.0.qty' });
   });
 
   it('reports what is still unshipped', async () => {
@@ -1253,7 +1254,7 @@ describe('the cash collected on delivery is recorded once, and a COD refund is p
     expect(otherSum.status, JSON.stringify(otherSum.body)).toBe(422);
     expect(otherSum.body.error).toMatchObject({
       code: 'COD_AMOUNT_MISMATCH',
-      details: { duePaise: delivered.duePaise },
+      details: { duePaise: delivered.duePaise, field: 'amountPaise' },
     });
 
     const denied = await collect(readOnly, delivered.id);

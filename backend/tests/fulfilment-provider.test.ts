@@ -403,6 +403,7 @@ describe('quoting couriers for an order', () => {
     await expect(shipmentService.serviceability({ weightGrams: 2_000 })).rejects.toMatchObject({
       statusCode: 422,
       code: 'SERVICEABILITY_DESTINATION_MISSING',
+      details: { field: 'deliveryPincode' },
     });
 
     const fastest = await shipmentService.serviceability(

@@ -834,7 +834,11 @@ describe('opening a checkout', () => {
     expect(init.status).toBe(422);
     expect(init.body).toMatchObject({
       success: false,
-      error: { code: 'NOT_SERVICEABLE', details: { pincode: UNSERVED.pincode } },
+      error: {
+        code: 'NOT_SERVICEABLE',
+        // UX-58: the inline address's pincode is the field the shopper changes.
+        details: { pincode: UNSERVED.pincode, field: 'shippingAddress.pincode' },
+      },
     });
     expect(await prisma.checkoutSession.count({ where: { cartId: added.body.data.id } })).toBe(0);
     const cart = await prisma.cart.findUniqueOrThrow({ where: { id: added.body.data.id } });
@@ -893,7 +897,7 @@ describe('opening a checkout', () => {
     expect(patched.status).toBe(422);
     expect(patched.body.error).toMatchObject({
       code: 'NOT_SERVICEABLE',
-      details: { pincode: UNSERVED.pincode },
+      details: { pincode: UNSERVED.pincode, field: 'shippingAddress.pincode' },
     });
 
     const read = await shopper.get(`/checkout/${session.id}`);
@@ -1637,6 +1641,8 @@ describe('the admin payment settings are in effect (A-037)', () => {
     const placed = await place(shopper, session.id, 'COD');
     expect(placed.status, JSON.stringify(placed.body)).toBe(422);
     expect(placed.body.error.code).toBe('COD_UNAVAILABLE');
+    // UX-58: the method the shopper chose is the field to change.
+    expect(placed.body.error.details).toMatchObject({ field: 'paymentProvider' });
     expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
 
     const publicAfter = await request(app)
@@ -1659,7 +1665,7 @@ describe('the admin payment settings are in effect (A-037)', () => {
     expect(tooLarge.status, JSON.stringify(tooLarge.body)).toBe(422);
     expect(tooLarge.body.error).toMatchObject({
       code: 'COD_LIMIT_EXCEEDED',
-      details: { maxPaise: total - 100, amountPaise: total },
+      details: { maxPaise: total - 100, amountPaise: total, field: 'paymentProvider' },
     });
 
     expect((await settings({ codMaxOrderPaise: total, methodsEnabled: ['COD'] })).status).toBe(200);
@@ -1673,6 +1679,7 @@ describe('the admin payment settings are in effect (A-037)', () => {
     const online = await place(shopper, session.id, 'RAZORPAY');
     expect(online.status, JSON.stringify(online.body)).toBe(422);
     expect(online.body.error.code).toBe('ONLINE_PAYMENT_UNAVAILABLE');
+    expect(online.body.error.details).toMatchObject({ field: 'paymentProvider' });
     expect(await prisma.order.count({ where: { cartId: session.cartId } })).toBe(0);
 
     // At exactly the limit, cash on delivery is offered and places.

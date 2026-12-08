@@ -88,7 +88,8 @@ Content-Type: application/json
 { "customerNote": "Please call before delivery" }
 
 ### 5c. BC-33 — moving the checkout to an address the shop does not deliver to is refused at once:
-### 422 NOT_SERVICEABLE with `details.pincode`, and the session keeps its address. (Mark 682999 as
+### 422 NOT_SERVICEABLE with `details.pincode` and `details.field` (shippingAddress.pincode, or
+### shippingAddressId for a saved address), and the session keeps its address. (Mark 682999 as
 ### not delivered to first: POST {{api}}/admin/pricing/shipping-pincodes with isServiceable false.)
 ### Init, for its part, validates the cart against the address's pincode, not the one the cart's
 ### delivery check last remembered.
@@ -305,8 +306,9 @@ Content-Type: application/json
 
 ### 26b. A-037 - every payment setting is in effect, read where it acts (never the env): switch
 ### cash on delivery off and the next GET /checkout/{id} lists COD with unavailableCode DISABLED,
-### and placing with COD answers 422 COD_UNAVAILABLE. `availability` says what this server can
-### do whatever is chosen (online payments, the Route split).
+### and placing with COD answers 422 COD_UNAVAILABLE (details.field paymentProvider, as every refusal
+### of the chosen method). `availability` says what this server can do whatever is chosen (online
+### payments, the Route split).
 PUT {{api}}/admin/payments/settings
 Content-Type: application/json
 
@@ -466,7 +468,8 @@ Content-Type: application/json
 ### 34b. The generic status change never ends an order (A-030). Asking it for CANCELLED (or
 ### EXPIRED, PAYMENT_FAILED, REFUNDED, PARTIALLY_REFUNDED) answers 422 STATUS_REQUIRES_ACTION:
 ### details.action is CANCEL or REFUND, details.use names the route that also moves the stock and
-### the money, and details.allowed lists what this endpoint can set (here PROCESSING, READY_TO_SHIP).
+### the money, details.allowed lists what this endpoint can set (here PROCESSING, READY_TO_SHIP) and
+### details.field is status.
 POST {{api}}/admin/orders/{{codPlaced.response.body.data.orderId}}/status
 Content-Type: application/json
 
@@ -552,7 +555,7 @@ GET {{api}}/admin/payments/attention
 ### answer. One transaction: the COD payment PENDING -> CAPTURED and the order's paidPaise = the
 ### amount due (duePaise 0, paymentStatus CAPTURED); no status, stock or transfer moves. 409
 ### NOT_A_COD_ORDER, COD_ALREADY_COLLECTED, COD_NOT_COLLECTABLE (not out for delivery yet); 422
-### COD_AMOUNT_MISMATCH when amountPaise is sent and is not the amount due.
+### COD_AMOUNT_MISMATCH (details.field amountPaise) when amountPaise is sent and is not the amount due.
 POST {{api}}/admin/orders/REPLACE_WITH_COD_ORDER_ID/cod-collected
 Content-Type: application/json
 Idempotency-Key: cod-collected-REPLACE_WITH_COD_ORDER_ID

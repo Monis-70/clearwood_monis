@@ -118,7 +118,9 @@ export const paymentAdminService = {
   async createAccount(input: SplitAccountCreateInput): Promise<SplitAccountDto> {
     const existing = await splitAccountRepository.findByKey(input.key);
     if (existing) {
-      throw AppError.conflict(`A split account with the key ${input.key} already exists`);
+      throw AppError.conflict(`A split account with the key ${input.key} already exists`, {
+        field: 'key',
+      });
     }
 
     const created = await splitAccountRepository.create(input);
@@ -167,8 +169,11 @@ export const paymentAdminService = {
     await splitService.assertSingleRemainder(input.mode, input.isActive);
 
     const existing = await splitRuleRepository.findByCode(input.code);
-    if (existing)
-      throw AppError.conflict(`A split rule with the code ${input.code} already exists`);
+    if (existing) {
+      throw AppError.conflict(`A split rule with the code ${input.code} already exists`, {
+        field: 'code',
+      });
+    }
 
     return toRuleDto(
       await splitRuleRepository.create({
@@ -227,10 +232,16 @@ export const paymentAdminService = {
   async assertRecipientExists(key: string): Promise<void> {
     const account = await splitAccountRepository.findByKey(key);
     if (!account) {
-      throw AppError.validation(`There is no split account with the key ${key}`, { key });
+      throw AppError.validation(`There is no split account with the key ${key}`, {
+        key,
+        field: 'recipientKey',
+      });
     }
     if (!account.isActive) {
-      throw AppError.validation(`The split account ${key} is inactive`, { key });
+      throw AppError.validation(`The split account ${key} is inactive`, {
+        key,
+        field: 'recipientKey',
+      });
     }
   },
 

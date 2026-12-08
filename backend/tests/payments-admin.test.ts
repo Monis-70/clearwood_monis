@@ -206,7 +206,9 @@ describe('split accounts', () => {
       providerAccountId: `acc_test_other_${TAG}`,
     });
 
-    expect(errorOf(second, 409, 'CONFLICT').message).toContain(first.key);
+    const conflict = errorOf(second, 409, 'CONFLICT');
+    expect(conflict.message).toContain(first.key);
+    expect(conflict.details).toMatchObject({ field: 'key' });
     expect(await prisma.splitAccount.count({ where: { key: first.key } })).toBe(1);
   });
 
@@ -390,7 +392,11 @@ describe('split rules', () => {
     const unknown = await as(superAdmin).patch(`/split-rules/${rule.id}`, {
       recipientKey: nobody,
     });
-    expect(errorOf(unknown, 422, 'VALIDATION_ERROR').details).toEqual({ key: nobody });
+    // UX-58: the refusal names the field the request sent.
+    expect(errorOf(unknown, 422, 'VALIDATION_ERROR').details).toEqual({
+      key: nobody,
+      field: 'recipientKey',
+    });
 
     const dormant = await createAccount('dormant', { isActive: false });
     expect(dormant.isActive).toBe(false);

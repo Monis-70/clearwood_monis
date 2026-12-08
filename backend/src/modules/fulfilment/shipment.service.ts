@@ -358,13 +358,16 @@ export const shipmentService = {
         .map((entry) => ({ orderItemId: entry.orderItemId, qty: entry.remaining }));
 
     // Validate the whole request before writing anything: a half-accepted shipment is worse than a
-    // rejected one.
-    const lines = requested.map((line) => {
+    // rejected one. A refusal names the line the request sent (UX-58); derived lines are not sent.
+    const at = (index: number, key: 'orderItemId' | 'qty') =>
+      input.items ? { field: `items.${index}.${key}` } : {};
+    const lines = requested.map((line, index) => {
       const entry = byItem.get(line.orderItemId);
 
       if (!entry) {
         throw new AppError(422, 'SHIPMENT_ITEM_INVALID', 'That line is not on this order', {
           orderItemId: line.orderItemId,
+          ...at(index, 'orderItemId'),
         });
       }
 
@@ -373,11 +376,16 @@ export const shipmentService = {
           422,
           'SHIPMENT_OVER_QUANTITY',
           `Only ${entry.remaining} of ${entry.sku} is left to ship`,
-          { orderItemId: line.orderItemId, requested: line.qty, remaining: entry.remaining },
+          {
+            orderItemId: line.orderItemId,
+            requested: line.qty,
+            remaining: entry.remaining,
+            ...at(index, 'qty'),
+          },
         );
       }
 
-      return { line, entry };
+      return { line, entry, index };
     });
 
     if (lines.length === 0) {
@@ -399,6 +407,7 @@ export const shipmentService = {
         422,
         'PICKUP_LOCATION_MISSING',
         'No pickup location is configured to ship from',
+        input.pickupLocationCode ? { field: 'pickupLocationCode' } : null,
       );
     }
 
@@ -429,14 +438,19 @@ export const shipmentService = {
       const locked = new Map(
         (await this.remainingQuantities(order, tx)).map((entry) => [entry.orderItemId, entry]),
       );
-      for (const { line, entry } of lines) {
+      for (const { line, entry, index } of lines) {
         const left = locked.get(line.orderItemId)?.remaining ?? 0;
         if (line.qty > left) {
           throw new AppError(
             422,
             'SHIPMENT_OVER_QUANTITY',
             `Only ${left} of ${entry.sku} is left to ship`,
-            { orderItemId: line.orderItemId, requested: line.qty, remaining: left },
+            {
+              orderItemId: line.orderItemId,
+              requested: line.qty,
+              remaining: left,
+              ...at(index, 'qty'),
+            },
           );
         }
       }
@@ -549,6 +563,7 @@ export const shipmentService = {
         422,
         'SERVICEABILITY_DESTINATION_MISSING',
         'A delivery pincode is required to quote a courier',
+        { field: 'deliveryPincode' },
       );
     }
 

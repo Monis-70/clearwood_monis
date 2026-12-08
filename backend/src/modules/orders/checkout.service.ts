@@ -259,7 +259,10 @@ export const checkoutService = {
     }
 
     // The shipping pincode decides both the delivery promise and whether COD is on the table.
-    const serviceability = await this.assertServiceable(addresses.shipping.pincode);
+    const serviceability = await this.assertServiceable(
+      addresses.shipping.pincode,
+      input.shippingAddressId ? 'shippingAddressId' : 'shippingAddress.pincode',
+    );
 
     if (cart.pincode !== addresses.shipping.pincode) {
       await cartService.setPincode(cart, addresses.shipping.pincode);
@@ -389,7 +392,10 @@ export const checkoutService = {
 
     // BC-33: a new delivery address is refused here, as init refuses it, not first at place.
     if (resolved && resolved.shipping.pincode !== current.shipping?.pincode) {
-      await this.assertServiceable(resolved.shipping.pincode);
+      await this.assertServiceable(
+        resolved.shipping.pincode,
+        input.shippingAddressId ? 'shippingAddressId' : 'shippingAddress.pincode',
+      );
     }
 
     const data: Prisma.CheckoutSessionUpdateInput = {
@@ -1313,7 +1319,9 @@ export const checkoutService = {
 
     if (input.shippingAddressId) {
       if (!owner.customerId) {
-        throw new AppError(401, 'AUTH_REQUIRED', 'Sign in to use a saved address');
+        throw new AppError(401, 'AUTH_REQUIRED', 'Sign in to use a saved address', {
+          field: 'shippingAddressId',
+        });
       }
       const row = await addressRepository.findOwned(owner.customerId, input.shippingAddressId);
       if (!row) throw AppError.notFound('That address is not in your address book');
@@ -1325,7 +1333,9 @@ export const checkoutService = {
     }
 
     if (!shipping) {
-      throw new AppError(422, 'ADDRESS_REQUIRED', 'A shipping address is needed to check out');
+      throw new AppError(422, 'ADDRESS_REQUIRED', 'A shipping address is needed to check out', {
+        field: 'shippingAddressId',
+      });
     }
 
     let billing: OrderAddressDto = { ...shipping, type: 'BILLING' };
@@ -1334,7 +1344,9 @@ export const checkoutService = {
     if (!input.sameAsShipping) {
       if (input.billingAddressId) {
         if (!owner.customerId) {
-          throw new AppError(401, 'AUTH_REQUIRED', 'Sign in to use a saved address');
+          throw new AppError(401, 'AUTH_REQUIRED', 'Sign in to use a saved address', {
+            field: 'billingAddressId',
+          });
         }
         const row = await addressRepository.findOwned(owner.customerId, input.billingAddressId);
         if (!row) throw AppError.notFound('That address is not in your address book');
@@ -1350,12 +1362,19 @@ export const checkoutService = {
     return { shipping, billing, shippingAddressId, billingAddressId };
   },
 
-  /** The delivery promise for a pincode; 422 NOT_SERVICEABLE when the shop does not deliver there. */
-  async assertServiceable(pincode: string) {
+  /**
+   * The delivery promise for a pincode; 422 NOT_SERVICEABLE when the shop does not deliver there.
+   * `field` is where the address came from: a saved one, or the pincode of an inline one.
+   */
+  async assertServiceable(
+    pincode: string,
+    field: 'shippingAddressId' | 'shippingAddress.pincode' = 'shippingAddress.pincode',
+  ) {
     const serviceability = await shippingService.serviceability(pincode);
     if (!serviceability.isServiceable) {
       throw new AppError(422, 'NOT_SERVICEABLE', 'We do not deliver to that pincode yet', {
         pincode,
+        field,
       });
     }
     return serviceability;
@@ -1442,6 +1461,8 @@ export const checkoutService = {
     settings: PaymentSettingsDto,
     gates: CodGates = NO_GATES,
   ): Promise<void> {
+    // Every refusal below is about the method the shopper chose (UX-58).
+    const field = 'paymentProvider';
     if (provider !== 'COD') {
       const refusal = this.onlineRefusal(settings);
       if (refusal?.[0] === 'ONLINE_UNAVAILABLE') {
@@ -1449,6 +1470,7 @@ export const checkoutService = {
           422,
           'ONLINE_PAYMENT_UNAVAILABLE',
           'Online payment is not available yet — please choose cash on delivery',
+          { field },
         );
       }
       if (refusal) {
@@ -1456,7 +1478,7 @@ export const checkoutService = {
           422,
           'ONLINE_PAYMENT_UNAVAILABLE',
           'Online payment is switched off right now — choose another way to pay',
-          { unavailableCode: refusal[0] },
+          { unavailableCode: refusal[0], field },
         );
       }
       return;
@@ -1468,28 +1490,31 @@ export const checkoutService = {
       case 'DISABLED':
         throw new AppError(422, 'COD_UNAVAILABLE', 'Cash on delivery is switched off', {
           unavailableCode: refusal[0],
+          field,
         });
       case 'PINCODE':
         throw new AppError(
           422,
           'COD_UNAVAILABLE',
           'Cash on delivery is not offered at that pincode',
-          { unavailableCode: refusal[0] },
+          { unavailableCode: refusal[0], field },
         );
       case 'LIMIT':
         throw new AppError(
           422,
           'COD_LIMIT_EXCEEDED',
           'This order is too large for cash on delivery',
-          { maxPaise: settings.codMaxOrderPaise, amountPaise },
+          { maxPaise: settings.codMaxOrderPaise, amountPaise, field },
         );
       case 'OPEN_ORDER_LIMIT':
         throw new AppError(422, 'COD_UNAVAILABLE', OPEN_ORDER_LIMIT_MESSAGE, {
           unavailableCode: refusal[0],
+          field,
         });
       default:
         throw new AppError(422, 'COD_UNAVAILABLE', contactCodeMessage(gates.phoneMissing), {
           unavailableCode: refusal[0],
+          field,
         });
     }
   },
@@ -1799,6 +1824,7 @@ export const checkoutService = {
             logger.info({ sessionId: session.id, cap: reached }, 'COD refused: open-order cap');
             throw new AppError(422, 'COD_UNAVAILABLE', OPEN_ORDER_LIMIT_MESSAGE, {
               unavailableCode: 'OPEN_ORDER_LIMIT',
+              field: 'paymentProvider',
             });
           }
         }

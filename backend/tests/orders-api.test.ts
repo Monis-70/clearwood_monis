@@ -2195,6 +2195,8 @@ describe('the admin status endpoint leaves cancel, refund and expiry to their ow
       action: 'CANCEL',
       use: `POST /api/v1/admin/orders/${order.orderId}/cancel`,
       allowed: ['PROCESSING', 'READY_TO_SHIP'],
+      // UX-58: the status chosen is the field refused.
+      field: 'status',
     });
     expect((await statusOf(order.orderId)).status).toBe('CONFIRMED');
     expect(
@@ -2246,6 +2248,7 @@ describe('the admin status endpoint leaves cancel, refund and expiry to their ow
         action: 'CANCEL',
         use: `POST /api/v1/admin/orders/${order.orderId}/cancel`,
         allowed: ['CONFIRMED'],
+        field: 'status',
       });
     }
 

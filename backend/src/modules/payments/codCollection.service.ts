@@ -82,7 +82,7 @@ export const codCollectionService = {
         'COD_AMOUNT_MISMATCH',
         `The cash collected is the amount due, ${formatINR(order.duePaise)}. If the crew collected ` +
           'a different sum, settle it with the customer first: only the amount due can be recorded.',
-        { duePaise: order.duePaise, amountPaise: input.amountPaise },
+        { duePaise: order.duePaise, amountPaise: input.amountPaise, field: 'amountPaise' },
       );
     }
 
