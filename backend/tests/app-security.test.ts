@@ -159,6 +159,22 @@ describe('each realm answers its own origins only (A-021)', () => {
     expect(preflight.headers['access-control-allow-origin']).toBeUndefined();
   });
 
+  it('reads the route as Express routes it: in any case, with a trailing slash', async () => {
+    for (const route of ['/API/V1/ADMIN/AUTH/ME', `${API}/Admin/auth/me/`]) {
+      // G1: Express routes this spelling to the admin's /auth/me.
+      const direct = await request(app).get(route).set('Cookie', adminCookie);
+      expect(direct.status, route).toBe(200);
+      expect(direct.body.data.user.email).toBe(email);
+
+      const fromStorefront = await request(app)
+        .get(route)
+        .set('Cookie', adminCookie)
+        .set('Origin', webOrigin);
+      expectEnvelopeError(fromStorefront, 403, 'CORS_ORIGIN_NOT_ALLOWED');
+      expect(fromStorefront.headers['access-control-allow-origin']).toBeUndefined();
+    }
+  });
+
   it("refuses the admin's origin on a shopper's route, but answers the storefront reads the admin makes", async () => {
     const signIn = await request(app)
       .post(`${API}/auth/login`)

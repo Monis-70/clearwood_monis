@@ -152,6 +152,18 @@ describe('production is a choice, never a default (A-022)', () => {
       { key: 'ADMIN_ORIGINS', reason: 'must list exact origins, never *' },
       { key: 'CORS_ORIGINS', reason: 'must be https in production' },
     ]);
+
+    // Every spelling of this machine is local: IPv6 loopback, a *.localhost name, 127.0.0.0/8.
+    for (const origin of ['https://[::1]:3000', 'https://admin.localhost', 'https://127.1.2.3']) {
+      expect(
+        findEnvironmentProblems({
+          NODE_ENV: 'production',
+          ...PUBLIC_ORIGINS,
+          ADMIN_ORIGIN: origin,
+        }),
+        origin,
+      ).toEqual([{ key: 'ADMIN_ORIGIN', reason: 'must not be a local address in production' }]);
+    }
   });
 
   it('echoes an OTP code only when its own switch is on, and never in production', () => {
