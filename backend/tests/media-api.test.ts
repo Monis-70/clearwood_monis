@@ -321,16 +321,22 @@ describe('a failed upload never poisons de-duplication (A-055)', () => {
     expect(await rowsOf(bytes)).toHaveLength(1);
   });
 
-  it('marks the row FAILED, with the reason, when the upload fails before its file is stored', async () => {
+  it('marks the row FAILED, with the next step, when the upload fails before its file is stored', async () => {
     const bytes = await png(1200, 800, '#2E5A7A');
-    vi.spyOn(storage, 'put').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+    const serverPath = 'C:\\srv\\clearwood\\storage\\uploads\\uploads\\2026\\12\\oak-panel.png';
+    vi.spyOn(storage, 'put').mockRejectedValueOnce(
+      new Error(`ENOSPC: no space left on device, open '${serverPath}'`),
+    );
 
     expect((await uploadBytes(bytes, 'oak-panel.png')).status).toBeGreaterThanOrEqual(500);
 
     const rows = await rowsOf(bytes);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ status: 'FAILED', processingError: expect.any(String) });
-    expect(rows[0]!.processingError!.length).toBeGreaterThan(10);
+    // What staff read: what to do. The server's own error text (a path here) stays in the log.
+    expect(rows[0]).toMatchObject({
+      status: 'FAILED',
+      processingError: 'Storing this file failed. Upload the file again.',
+    });
   });
 
   it('never answers a row whose renditions failed as an upload, and builds it again from the same bytes', async () => {
@@ -347,6 +353,9 @@ describe('a failed upload never poisons de-duplication (A-055)', () => {
     const first = await uploadBytes(bytes, 'jaali-screen.png');
     const [row] = await rowsOf(bytes);
     expect(row?.status).toBe('FAILED');
+    expect(row?.processingError).toBe(
+      "Building this file's sizes failed. Upload the file again, or reprocess it.",
+    );
     expect(first.status === 201 ? first.body.data.uploaded[0].media.status : 'FAILED').toBe(
       'FAILED',
     );

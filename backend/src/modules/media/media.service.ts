@@ -176,12 +176,14 @@ function uploadInProgress(id: string, name: string): AppError {
   );
 }
 
-/** What staff read on the row of a failed upload: what went wrong, and what to do. */
-function uploadFailure(error: unknown, originalStored: boolean): string {
-  const cause = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+/**
+ * What staff read on the row of a failed upload: what to do next. The cause (a driver's message,
+ * which can name a server path) goes to the log, never into the row a client reads.
+ */
+function uploadFailure(originalStored: boolean): string {
   return originalStored
-    ? `Building this file's sizes failed (${cause}). Upload the file again, or reprocess it.`
-    : `Storing this file failed (${cause}). Upload the file again.`;
+    ? "Building this file's sizes failed. Upload the file again, or reprocess it."
+    : 'Storing this file failed. Upload the file again.';
 }
 
 /**
@@ -230,7 +232,7 @@ async function runUpload(
       'upload failed: its row is FAILED until the file is sent again',
     );
     await mediaRepository
-      .failProcessing(mediaId, stored ?? ownKey, uploadFailure(error, stored !== null))
+      .failProcessing(mediaId, stored ?? ownKey, uploadFailure(stored !== null))
       .catch((failError: unknown) =>
         // Left PROCESSING: the next upload of the file takes it over once it is stale.
         logger.error({ err: failError, mediaId }, 'could not mark a failed upload FAILED'),
