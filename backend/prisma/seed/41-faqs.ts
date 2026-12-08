@@ -1,4 +1,4 @@
-import { log, prisma } from './context';
+import { log, prisma, seedOnce } from './context';
 
 /**
  * Six FAQ categories and the questions a furniture shop is actually asked.
@@ -272,45 +272,40 @@ const FAQS: Record<string, FaqSeed[]> = {
   ],
 };
 
+/**
+ * The starter FAQ is written ONCE, categories and questions together (A-121). A question has no
+ * stable key - its text is editable and a delete is soft - so a missing one cannot be told apart
+ * from one an admin rewrote or removed; `seed.faqs` records that the starter set was written, and
+ * from then on every category and question is the admin's.
+ */
 export async function seedFaqs(): Promise<void> {
   let categories = 0;
   let questions = 0;
 
-  for (const category of CATEGORIES) {
-    const row = await prisma.faqCategory.upsert({
-      where: { slug: category.slug },
-      create: { ...category, isActive: true },
-      // R8 — an admin's edited name and description survive; only structure is re-asserted.
-      update: { position: category.position },
-    });
+  const outcome = await seedOnce({
+    marker: 'seed.faqs',
+    hasRows: async () => (await prisma.faqCategory.count()) + (await prisma.faq.count()) > 0,
+    write: async () => {
+      for (const category of CATEGORIES) {
+        const row = await prisma.faqCategory.create({ data: { ...category, isActive: true } });
+        categories += 1;
 
-    categories += 1;
+        for (const [index, faq] of (FAQS[category.slug] ?? []).entries()) {
+          await prisma.faq.create({
+            data: {
+              faqCategoryId: row.id,
+              question: faq.question,
+              answer: faq.answer,
+              visibility: faq.visibility,
+              position: index,
+              isActive: true,
+            },
+          });
+          questions += 1;
+        }
+      }
+    },
+  });
 
-    const entries = FAQS[category.slug] ?? [];
-
-    for (const [index, faq] of entries.entries()) {
-      const existing = await prisma.faq.findFirst({
-        where: { question: faq.question, deletedAt: null },
-        select: { id: true },
-      });
-
-      if (existing) continue;
-
-      await prisma.faq.create({
-        data: {
-          faqCategoryId: row.id,
-          question: faq.question,
-          answer: faq.answer,
-          visibility: faq.visibility,
-          position: index,
-          isActive: true,
-        },
-      });
-
-      questions += 1;
-    }
-  }
-
-  const total = Object.values(FAQS).reduce((sum, list) => sum + list.length, 0);
-  log('faqs', `${categories} categories, ${total} questions (${questions} created)`);
+  log('faqs', `starter set ${outcome}: ${categories} categories, ${questions} questions created`);
 }

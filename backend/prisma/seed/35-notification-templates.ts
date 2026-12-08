@@ -147,7 +147,7 @@ export async function seedNotificationTemplates(): Promise<void> {
         body: template.body,
         isActive: true,
       },
-      // R8 - an admin's edited wording survives a re-seed. Only activation is re-asserted.
+      // R8, A-121 - CREATE-ONLY: an admin's wording and on/off switch survive a re-seed.
       update: {},
     });
   }

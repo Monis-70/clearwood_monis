@@ -6,9 +6,10 @@ import { log, prisma } from './context';
 
 /**
  * The fixed top-level folders of the media library. They are flagged `isSystem`, which the
- * MediaFolder service refuses to rename or delete — every other folder is admin-managed.
+ * MediaFolder service refuses to rename, move or delete — every other folder is admin-managed.
  *
  * Structural, not demo data: it runs regardless of SEED_DEMO so uploads always have a home.
+ * CREATE-ONLY (A-121): a folder already at a system path keeps the position an admin gave it.
  */
 export async function seedMediaFolders(): Promise<void> {
   let created = 0;
@@ -16,15 +17,7 @@ export async function seedMediaFolders(): Promise<void> {
   for (const [index, name] of SYSTEM_MEDIA_FOLDERS.entries()) {
     const slug = slugify(name);
     const existing = await prisma.mediaFolder.findFirst({ where: { path: slug } });
-
-    if (existing) {
-      // Keep structure in sync, leave the (admin-editable) display name alone.
-      await prisma.mediaFolder.update({
-        where: { id: existing.id },
-        data: { depth: 0, parentId: null, position: index, isSystem: true, deletedAt: null },
-      });
-      continue;
-    }
+    if (existing) continue;
 
     await prisma.mediaFolder.create({
       data: {

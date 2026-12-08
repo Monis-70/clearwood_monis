@@ -3,7 +3,7 @@ import MarkdownIt from 'markdown-it';
 import { sanitizeRichHtml, toPlainText } from '../../src/modules/cms/htmlSanitizer';
 
 import { SEED_EPOCH } from './epoch';
-import { log, prisma } from './context';
+import { log, prisma, seedOnce } from './context';
 
 /**
  * The help centre: five categories and the articles support actually sends people to.
@@ -277,50 +277,54 @@ email address and your past orders will be attached to it.
   },
 ];
 
+/**
+ * The starter help centre is written ONCE, categories and articles together (A-121): slugs are
+ * editable and deletes soft, so a missing row cannot be told apart from one an admin renamed or
+ * removed. `seed.help_center` records it; from then on the help centre is the admin's.
+ */
 export async function seedHelpCenter(): Promise<void> {
-  const categoryIds = new Map<string, string>();
-
-  for (const category of CATEGORIES) {
-    const row = await prisma.helpCategory.upsert({
-      where: { slug: category.slug },
-      create: { ...category, path: category.slug, depth: 0, isActive: true },
-      update: { position: category.position },
-    });
-
-    categoryIds.set(category.slug, row.id);
-  }
-
   let created = 0;
 
-  for (const [index, article] of ARTICLES.entries()) {
-    const existing = await prisma.helpArticle.findUnique({ where: { slug: article.slug } });
-    if (existing) continue;
+  const outcome = await seedOnce({
+    marker: 'seed.help_center',
+    hasRows: async () =>
+      (await prisma.helpCategory.count()) + (await prisma.helpArticle.count()) > 0,
+    write: async () => {
+      const categoryIds = new Map<string, string>();
+      for (const category of CATEGORIES) {
+        const row = await prisma.helpCategory.create({
+          data: { ...category, path: category.slug, depth: 0, isActive: true },
+        });
+        categoryIds.set(category.slug, row.id);
+      }
 
-    const body = article.body.trim();
-    // Rendered and sanitised here, exactly as helpService.renderBody does at write time.
-    const bodyHtml = sanitizeRichHtml(markdown.render(body), { allowIframes: false });
+      for (const [index, article] of ARTICLES.entries()) {
+        const body = article.body.trim();
+        // Rendered and sanitised here, exactly as helpService.renderBody does at write time.
+        const bodyHtml = sanitizeRichHtml(markdown.render(body), { allowIframes: false });
 
-    await prisma.helpArticle.create({
-      data: {
-        helpCategoryId: categoryIds.get(article.categorySlug)!,
-        slug: article.slug,
-        title: article.title,
-        excerpt: toPlainText(bodyHtml, 220),
-        bodyMarkdown: body,
-        bodyHtml,
-        status: 'PUBLISHED',
-        publishedAt: SEED_EPOCH,
-        position: index,
-        seoTitle: article.title,
-        seoDescription: toPlainText(bodyHtml, 160),
-      },
-    });
-
-    created += 1;
-  }
+        await prisma.helpArticle.create({
+          data: {
+            helpCategoryId: categoryIds.get(article.categorySlug)!,
+            slug: article.slug,
+            title: article.title,
+            excerpt: toPlainText(bodyHtml, 220),
+            bodyMarkdown: body,
+            bodyHtml,
+            status: 'PUBLISHED',
+            publishedAt: SEED_EPOCH,
+            position: index,
+            seoTitle: article.title,
+            seoDescription: toPlainText(bodyHtml, 160),
+          },
+        });
+        created += 1;
+      }
+    },
+  });
 
   log(
     'help-center',
-    `${CATEGORIES.length} categories, ${ARTICLES.length} articles (${created} created)`,
+    `starter set ${outcome}: ${CATEGORIES.length} categories, ${created} articles created`,
   );
 }

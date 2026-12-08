@@ -263,13 +263,16 @@ export async function seedPages(): Promise<void> {
   let created = 0;
 
   for (const entry of PAGES) {
+    // CREATE-ONLY (A-121): an existing page - its copy, blocks and flags - is the admin's.
     const existing = await prisma.page.findUnique({ where: { slug: entry.slug } });
+    if (existing) continue;
 
-    if (existing) {
-      // R8 — the admin's edited copy survives. Only the system flag is re-asserted.
-      await prisma.page.update({ where: { id: existing.id }, data: { isSystem: true } });
-      continue;
-    }
+    // One the admin renamed is found through its slug redirect, so the old slug does not return.
+    const renamed = await prisma.slugRedirect.findFirst({
+      where: { entityType: 'PAGE', fromSlug: entry.slug },
+      select: { id: true },
+    });
+    if (renamed) continue;
 
     const page = await prisma.page.create({
       data: {

@@ -56,10 +56,12 @@ import { backfillProductMediaUsage, purgeLegacySvgSeedMedia } from './seed/media
  * covers the catalog (tax classes, attributes, categories, collections, navigation, customer
  * groups, brands, synonyms), every setting (value and metadata), and the money and logistics
  * configuration (split accounts and rules, shipping zones, pincodes, ranges and rates, providers,
- * the pickup location; AUDIT A-008). Families the admin API hard-deletes or lets the admin re-key
- * are written once and remembered by a private `seed.*` marker setting. Nothing is resynced: the
- * one row that was, `address.indian_states`, is no longer written (A-185: nothing read it - the
- * states are `INDIAN_STATES` in shared/, which the server and both clients use).
+ * the pickup location; AUDIT A-008), the roles, the system media folders and pages, and the CMS
+ * content (FAQ, help centre, testimonials, stores; A-121). Families the admin API hard-deletes or
+ * lets the admin re-key, rename or rewrite are written once and remembered by a private `seed.*`
+ * marker setting. Nothing is resynced: the one row that was, `address.indian_states`, is no longer
+ * written (A-185: nothing read it - the states are `INDIAN_STATES` in shared/, which the server and
+ * both clients use).
  * The demo steps (SEED_DEMO, development only) may reset their own demo rows.
  */
 

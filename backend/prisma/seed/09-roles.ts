@@ -4,6 +4,8 @@ import { log, prisma } from './context';
 /**
  * Idempotent in the way that matters for a live system: newly introduced permissions are ADDED to
  * a role, but a grant an admin deliberately revoked in the UI is never silently restored.
+ *
+ * CREATE-ONLY (A-121): an existing role's name, description and position are the admin's.
  */
 export async function seedRoles(): Promise<void> {
   const permissionIds = new Map(
@@ -18,7 +20,7 @@ export async function seedRoles(): Promise<void> {
   for (const role of ROLES) {
     const row = await prisma.role.upsert({
       where: { code: role.code },
-      update: { isSystem: true, position: role.position },
+      update: {},
       create: {
         code: role.code,
         name: role.name,

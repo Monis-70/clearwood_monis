@@ -1,5 +1,5 @@
 import { SEED_EPOCH } from './epoch';
-import { log, prisma } from './context';
+import { log, prisma, seedOnce } from './context';
 
 /** Customer quotes and the three showrooms, for the TESTIMONIALS and STORE_LOCATOR blocks. */
 
@@ -122,51 +122,59 @@ const STORES = [
   },
 ];
 
+/**
+ * Written ONCE each (A-121): an author, a quote and a store's slug are editable and deletes are
+ * soft, so a missing row cannot be told apart from one an admin changed or removed.
+ * `seed.testimonials` and `seed.stores` record the starter sets; from then on they are the admin's.
+ */
 export async function seedTestimonialsAndStores(): Promise<void> {
   let quotes = 0;
+  let stores = 0;
 
-  for (const [index, entry] of TESTIMONIALS.entries()) {
-    const existing = await prisma.testimonial.findFirst({
-      where: { authorName: entry.authorName, deletedAt: null },
-      select: { id: true },
-    });
+  const testimonials = await seedOnce({
+    marker: 'seed.testimonials',
+    hasRows: async () => (await prisma.testimonial.count()) > 0,
+    write: async () => {
+      for (const [index, entry] of TESTIMONIALS.entries()) {
+        await prisma.testimonial.create({
+          data: {
+            authorName: entry.authorName,
+            authorLocation: entry.authorLocation,
+            authorRole: 'authorRole' in entry ? (entry.authorRole ?? null) : null,
+            quote: entry.quote,
+            ratingBp: entry.ratingBp,
+            isFeatured: entry.isFeatured,
+            position: index,
+            isActive: true,
+            capturedAt: SEED_EPOCH,
+          },
+        });
+        quotes += 1;
+      }
+    },
+  });
 
-    if (existing) continue;
-
-    await prisma.testimonial.create({
-      data: {
-        authorName: entry.authorName,
-        authorLocation: entry.authorLocation,
-        authorRole: 'authorRole' in entry ? (entry.authorRole ?? null) : null,
-        quote: entry.quote,
-        ratingBp: entry.ratingBp,
-        isFeatured: entry.isFeatured,
-        position: index,
-        isActive: true,
-        capturedAt: SEED_EPOCH,
-      },
-    });
-
-    quotes += 1;
-  }
-
-  for (const store of STORES) {
-    await prisma.storeLocation.upsert({
-      where: { slug: store.slug },
-      create: {
-        ...store,
-        addressLine2: 'addressLine2' in store ? (store.addressLine2 ?? null) : null,
-        email: 'care@clearwood.in',
-        openingHoursJson: JSON.stringify(HOURS),
-        isActive: true,
-      },
-      // R8 — edited addresses and hours survive a re-seed.
-      update: { position: store.position, isFlagship: store.isFlagship },
-    });
-  }
+  const showrooms = await seedOnce({
+    marker: 'seed.stores',
+    hasRows: async () => (await prisma.storeLocation.count()) > 0,
+    write: async () => {
+      for (const store of STORES) {
+        await prisma.storeLocation.create({
+          data: {
+            ...store,
+            addressLine2: 'addressLine2' in store ? (store.addressLine2 ?? null) : null,
+            email: 'care@clearwood.in',
+            openingHoursJson: JSON.stringify(HOURS),
+            isActive: true,
+          },
+        });
+        stores += 1;
+      }
+    },
+  });
 
   log(
     'testimonials-stores',
-    `${TESTIMONIALS.length} testimonials (${quotes} created), ${STORES.length} stores`,
+    `testimonials ${testimonials} (${quotes} created), stores ${showrooms} (${stores} created)`,
   );
 }

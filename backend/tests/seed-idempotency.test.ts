@@ -328,6 +328,139 @@ async function retuneMoneyAndLogistics(): Promise<MoneySnapshot> {
   };
 }
 
+/**
+ * A-121 - presentation an admin sets on rows every install gets, outside the demo data: positions,
+ * flags, labels and copy, and rows an admin renamed or deleted (CMS deletes are soft; slugs, names,
+ * questions and authors are editable).
+ */
+const PRESENTATION_EDITS = {
+  role: 'CONTENT_MANAGER',
+  mediaFolder: 'products',
+  faqCategory: 'made-to-order',
+  editedFaq: {
+    from: 'Do you supply offices and hotels?',
+    to: 'Do you furnish offices and hotels?',
+  },
+  deletedFaq: 'Can we visit the workshop?',
+  helpCategory: 'help-delivery',
+  renamedArticle: { from: 'finding-your-orders', to: 'orders-and-invoices' },
+  renamedTestimonial: { from: 'Ananya Rao', to: 'Ananya R.' },
+  deletedTestimonial: 'Vikram Shetty',
+  repositionedStore: 'chennai-nungambakkam',
+  formerFlagship: 'bengaluru-peenya',
+  renamedStore: { from: 'bengaluru-indiranagar', to: 'bengaluru-100-feet-road' },
+  renamedPage: { from: 'care-guide', to: 'wood-care' },
+} as const;
+
+interface PresentationSnapshot {
+  /** What the seed wrote, so each edit is proven to move a value away from it (G1). */
+  seeded: {
+    rolePosition: number;
+    folderPosition: number;
+    faqCategoryPosition: number;
+    helpCategoryPosition: number;
+    storePosition: number;
+    storeFlagship: boolean;
+  };
+}
+let presentation: PresentationSnapshot;
+
+async function retunePresentation(): Promise<PresentationSnapshot> {
+  const edits = PRESENTATION_EDITS;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: edits.role } });
+  await prisma.role.update({ where: { id: role.id }, data: { position: REORDERED_POSITION } });
+  const folder = await prisma.mediaFolder.findFirstOrThrow({ where: { path: edits.mediaFolder } });
+  await prisma.mediaFolder.update({
+    where: { id: folder.id },
+    data: { position: REORDERED_POSITION },
+  });
+
+  const faqCategory = await prisma.faqCategory.findUniqueOrThrow({
+    where: { slug: edits.faqCategory },
+  });
+  await prisma.faqCategory.update({
+    where: { id: faqCategory.id },
+    data: { position: REORDERED_POSITION },
+  });
+  const editedFaq = await prisma.faq.findFirstOrThrow({
+    where: { question: edits.editedFaq.from },
+  });
+  await prisma.faq.update({ where: { id: editedFaq.id }, data: { question: edits.editedFaq.to } });
+  const deletedFaq = await prisma.faq.findFirstOrThrow({ where: { question: edits.deletedFaq } });
+  await prisma.faq.update({
+    where: { id: deletedFaq.id },
+    data: { deletedAt: new Date(), isActive: false },
+  });
+
+  const helpCategory = await prisma.helpCategory.findUniqueOrThrow({
+    where: { slug: edits.helpCategory },
+  });
+  await prisma.helpCategory.update({
+    where: { id: helpCategory.id },
+    data: { position: REORDERED_POSITION },
+  });
+  await prisma.helpArticle.update({
+    where: { slug: edits.renamedArticle.from },
+    data: { slug: edits.renamedArticle.to },
+  });
+
+  const renamedTestimonial = await prisma.testimonial.findFirstOrThrow({
+    where: { authorName: edits.renamedTestimonial.from },
+  });
+  await prisma.testimonial.update({
+    where: { id: renamedTestimonial.id },
+    data: { authorName: edits.renamedTestimonial.to },
+  });
+  const deletedTestimonial = await prisma.testimonial.findFirstOrThrow({
+    where: { authorName: edits.deletedTestimonial },
+  });
+  await prisma.testimonial.update({
+    where: { id: deletedTestimonial.id },
+    data: { deletedAt: new Date(), isActive: false },
+  });
+
+  const store = await prisma.storeLocation.findUniqueOrThrow({
+    where: { slug: edits.repositionedStore },
+  });
+  await prisma.storeLocation.update({
+    where: { id: store.id },
+    data: { position: REORDERED_POSITION, isFlagship: true },
+  });
+  await prisma.storeLocation.update({
+    where: { slug: edits.formerFlagship },
+    data: { isFlagship: false },
+  });
+  await prisma.storeLocation.update({
+    where: { slug: edits.renamedStore.from },
+    data: { slug: edits.renamedStore.to },
+  });
+
+  // A page rename records its redirect, as the page service does.
+  const page = await prisma.page.update({
+    where: { slug: edits.renamedPage.from },
+    data: { slug: edits.renamedPage.to },
+  });
+  await prisma.slugRedirect.create({
+    data: {
+      entityType: 'PAGE',
+      fromSlug: edits.renamedPage.from,
+      toSlug: edits.renamedPage.to,
+      entityId: page.id,
+    },
+  });
+
+  return {
+    seeded: {
+      rolePosition: role.position,
+      folderPosition: folder.position,
+      faqCategoryPosition: faqCategory.position,
+      helpCategoryPosition: helpCategory.position,
+      storePosition: store.position,
+      storeFlagship: store.isFlagship,
+    },
+  };
+}
+
 async function bootstrapAdmin(): Promise<BootstrapSnapshot> {
   const row = await prisma.adminUser.findUniqueOrThrow({
     where: { email: BOOTSTRAP_EMAIL },
@@ -421,6 +554,8 @@ describe('seed idempotency', () => {
       splitRule: before.splitRule - 1,
       shippingPincode: before.shippingPincode - 1,
     };
+
+    presentation = await retunePresentation();
 
     runSeed();
   }, 180_000);
@@ -623,6 +758,72 @@ describe('seed idempotency', () => {
     expect(
       await prisma.pickupLocation.findUniqueOrThrow({ where: { code: MONEY_EDITS.pickup } }),
     ).toMatchObject({ name: 'Panvel warehouse', phone: '919820000099', pincode: '410206' });
+  });
+
+  it('keeps the positions and flags an admin set on seeded roles, folders, FAQ and help categories and stores (A-121)', async () => {
+    // G1: every edit moved the value away from what the seed writes, so "kept" proves something.
+    const { seeded } = presentation;
+    for (const position of [
+      seeded.rolePosition,
+      seeded.folderPosition,
+      seeded.faqCategoryPosition,
+      seeded.helpCategoryPosition,
+      seeded.storePosition,
+    ]) {
+      expect(position).not.toBe(REORDERED_POSITION);
+    }
+    expect(seeded.storeFlagship).toBe(false);
+
+    const edits = PRESENTATION_EDITS;
+    expect((await prisma.role.findUniqueOrThrow({ where: { code: edits.role } })).position).toBe(
+      REORDERED_POSITION,
+    );
+    expect(
+      (await prisma.mediaFolder.findFirstOrThrow({ where: { path: edits.mediaFolder } })).position,
+    ).toBe(REORDERED_POSITION);
+    expect(
+      (await prisma.faqCategory.findUniqueOrThrow({ where: { slug: edits.faqCategory } })).position,
+    ).toBe(REORDERED_POSITION);
+    expect(
+      (await prisma.helpCategory.findUniqueOrThrow({ where: { slug: edits.helpCategory } }))
+        .position,
+    ).toBe(REORDERED_POSITION);
+    expect(
+      await prisma.storeLocation.findUniqueOrThrow({ where: { slug: edits.repositionedStore } }),
+    ).toMatchObject({ position: REORDERED_POSITION, isFlagship: true });
+    expect(
+      (await prisma.storeLocation.findUniqueOrThrow({ where: { slug: edits.formerFlagship } }))
+        .isFlagship,
+    ).toBe(false);
+  });
+
+  it('never brings back a seeded FAQ, article, testimonial, store or page an admin edited, renamed or deleted (A-121)', async () => {
+    const edits = PRESENTATION_EDITS;
+
+    expect(await prisma.faq.count({ where: { question: edits.editedFaq.to } })).toBe(1);
+    expect(await prisma.faq.count({ where: { question: edits.editedFaq.from } })).toBe(0);
+    expect(await prisma.faq.count({ where: { question: edits.deletedFaq } })).toBe(1);
+    expect(await prisma.faq.count({ where: { question: edits.deletedFaq, deletedAt: null } })).toBe(
+      0,
+    );
+
+    expect(await prisma.helpArticle.count({ where: { slug: edits.renamedArticle.to } })).toBe(1);
+    expect(await prisma.helpArticle.count({ where: { slug: edits.renamedArticle.from } })).toBe(0);
+
+    const { from, to } = edits.renamedTestimonial;
+    expect(await prisma.testimonial.count({ where: { authorName: to } })).toBe(1);
+    expect(await prisma.testimonial.count({ where: { authorName: from } })).toBe(0);
+    expect(
+      await prisma.testimonial.count({
+        where: { authorName: edits.deletedTestimonial, deletedAt: null },
+      }),
+    ).toBe(0);
+
+    expect(await prisma.storeLocation.count({ where: { slug: edits.renamedStore.to } })).toBe(1);
+    expect(await prisma.storeLocation.count({ where: { slug: edits.renamedStore.from } })).toBe(0);
+
+    expect(await prisma.page.count({ where: { slug: edits.renamedPage.to } })).toBe(1);
+    expect(await prisma.page.count({ where: { slug: edits.renamedPage.from } })).toBe(0);
   });
 
   it('still gives the untouched site map its seeded shape', async () => {
