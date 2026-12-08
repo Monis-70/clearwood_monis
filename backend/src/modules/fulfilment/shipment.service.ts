@@ -10,7 +10,11 @@ import type {
   ShipmentCreateInput,
 } from '@shared/schemas/fulfilment';
 import { istDateString } from '@shared/time';
-import type { CourierOptionDto, ShipmentTrackingDto } from '@shared/types/fulfilment';
+import type {
+  CourierOptionDto,
+  PublicShipmentTrackingDto,
+  ShipmentTrackingDto,
+} from '@shared/types/fulfilment';
 
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
@@ -442,23 +446,35 @@ export const shipmentService = {
     };
   },
 
-  /** Public AWB lookup: the timeline and nothing that identifies the buyer. */
-  toPublicTrackingDto(shipment: ShipmentWithDetail) {
+  /**
+   * Public AWB lookup (BC-47): the shared `PublicShipmentTrackingDto` - the parcel's progress and
+   * nothing that identifies the buyer: no shipment or order number, no items, no address, no name,
+   * no amount.
+   */
+  toPublicTrackingDto(shipment: ShipmentWithDetail, awbNumber: string): PublicShipmentTrackingDto {
     return {
-      awbNumber: shipment.awbNumber,
-      status: shipment.status,
+      awbNumber: shipment.awbNumber ?? awbNumber,
+      status: shipment.status as ShipmentStatus,
       courierName: shipment.providerCourierName,
       estimatedDeliveryAt: shipment.estimatedDeliveryAt?.toISOString() ?? null,
       deliveredAt: shipment.deliveredAt?.toISOString() ?? null,
       timeline: shipment.events
         .filter((event) => event.isCustomerVisible)
         .map((event) => ({
-          status: event.status,
+          status: event.status as ShipmentStatus | null,
           description: event.description,
           location: event.location,
           occurredAt: event.occurredAt.toISOString(),
         })),
     };
+  },
+
+  /** Anyone holding a tracking number: 404 for one we do not know. */
+  async trackByAwb(awbNumber: string): Promise<PublicShipmentTrackingDto> {
+    const shipment = await shipmentRepository.findByAwb(awbNumber);
+    if (!shipment) throw AppError.notFound('No shipment with that tracking number');
+
+    return this.toPublicTrackingDto(shipment, awbNumber);
   },
 
   /* ------------------------------------------------------------ reading */

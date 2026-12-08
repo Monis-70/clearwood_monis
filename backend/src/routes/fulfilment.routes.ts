@@ -8,8 +8,10 @@ import {
   adminReturnListQuerySchema,
   adminShipmentListQuerySchema,
   assignAwbSchema,
+  awbParamSchema,
   ndrActionSchema,
   ndrListQuerySchema,
+  publicShipmentTrackingDtoSchema,
   refundApproveSchema,
   refundExecuteSchema,
   refundPreviewSchema,
@@ -777,6 +779,20 @@ registry.registerPath({
   },
 });
 
+/* BC-47: exactly the shared `PublicShipmentTrackingDto`, by the shared schema. */
+const publicShipmentTrackingSchema = registry.register(
+  'PublicShipmentTracking',
+  publicShipmentTrackingDtoSchema.openapi({
+    description:
+      'BC-47: `PublicShipmentTrackingDto` in @shared/types/fulfilment. The parcel\u2019s progress ' +
+      'and nothing that identifies the buyer: no shipment or order number, no items, no address, ' +
+      'no name, no amount. `status` is any shipment status, the end states included: DELIVERED ' +
+      '(`deliveredAt` set), RTO_INITIATED (coming back to us), RTO_DELIVERED (back with us), ' +
+      'LOST, CANCELLATION_REQUESTED and CANCELLED. `timeline` holds the customer-visible events, ' +
+      'oldest first.',
+  }),
+);
+
 registry.registerPath({
   method: 'get',
   path: `${API_PREFIX}/track/shipments/{awb}`,
@@ -785,11 +801,14 @@ registry.registerPath({
   description:
     'The timeline only \u2014 no address, no total, nothing that identifies the buyer. Limited ' +
     'per client like order tracking (BC-32): past AUTH_RATE_LIMIT_MAX in a window, 429 ' +
-    'RATE_LIMITED with draft-7 `RateLimit` and `RateLimit-Policy` headers.',
-  request: { params: z.object({ awb: z.string() }) },
+    'RATE_LIMITED with draft-7 `RateLimit` and `RateLimit-Policy` headers; the limiter counts ' +
+    'first. A tracking number outside 3 to 60 characters is 422 VALIDATION_ERROR (`details[]` ' +
+    'names `params` `awb`); one nobody shipped under is 404.',
+  request: { params: awbParamSchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(anyObject), 'Tracking timeline'),
+    200: jsonContent(successBodySchema(publicShipmentTrackingSchema), 'Tracking timeline'),
+    404: jsonContent(errorBodySchema, 'No shipment with that tracking number'),
     429: jsonContent(errorBodySchema, 'RATE_LIMITED'),
   },
 });
@@ -1063,6 +1082,6 @@ fulfilmentRouter.get(
   '/track/shipments/:awb',
   // BC-32: tracking numbers must not be enumerable at the global rate.
   authRateLimit('shipment-track', { keyBy: 'ip' }),
-  validate({ params: z.object({ awb: z.string().trim().min(3).max(60) }) }),
+  validate({ params: awbParamSchema }),
   asyncHandler(customerFulfilmentController.trackByAwb),
 );

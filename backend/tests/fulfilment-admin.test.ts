@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
+import type { z } from 'zod';
+
+import { publicShipmentTrackingDtoSchema } from '@shared/schemas/fulfilment';
+import type { PublicShipmentTrackingDto } from '@shared/types/fulfilment';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
@@ -497,6 +501,144 @@ describe('what the customer sees of a shipment', () => {
 
     expect(response.status).toBe(404);
     expect(response.body).toMatchObject({ success: false, error: { code: 'NOT_FOUND' } });
+  });
+});
+
+/* ------------------------------------------ public tracking by AWB (BC-47) */
+
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+describe('public tracking by AWB (BC-47)', () => {
+  /** What identifies the buyer or the order: none of it may reach the public page. */
+  async function buyerFacts(order: PaidOrderFixture, shipmentNumber: string): Promise<string[]> {
+    const placed = await prisma.order.findUniqueOrThrow({
+      where: { id: order.orderId },
+      include: { items: true, addresses: true },
+    });
+    return [
+      shipmentNumber,
+      placed.orderNumber,
+      ...placed.items.flatMap((item) => [item.sku, item.productName]),
+      ...placed.addresses.flatMap((address) => [
+        address.fullName,
+        address.phone,
+        address.line1,
+        address.pincode,
+      ]),
+      ...[placed.guestEmail, placed.guestPhone, placed.guestName].filter(
+        (fact): fact is string => fact !== null,
+      ),
+    ].filter((fact) => fact.length >= 4);
+  }
+
+  /** A manual parcel docketed as `awb` and moved through `statuses`. */
+  async function parcelAt(awb: string, statuses: string[]) {
+    const order = await paidOrder(1);
+    const shipmentNumber = await draft(order, 1);
+    await docket(shipmentNumber, awb, 'Own truck');
+    for (const status of statuses) await moveTo(shipmentNumber, status);
+    return { order, shipmentNumber };
+  }
+
+  async function track(awb: string) {
+    const response = await request(app).get(`${API}/track/shipments/${enc(awb)}`);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    return response.body as { data: PublicShipmentTrackingDto };
+  }
+
+  it.each([
+    ['on its way', ['PICKED_UP', 'IN_TRANSIT'], 'IN_TRANSIT'],
+    ['delivery attempted', ['PICKED_UP', 'OUT_FOR_DELIVERY', 'UNDELIVERED'], 'UNDELIVERED'],
+    ['delivered', ['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED'], 'DELIVERED'],
+    ['coming back to us', ['PICKED_UP', 'IN_TRANSIT', 'RTO_INITIATED'], 'RTO_INITIATED'],
+    [
+      'back with us',
+      ['PICKED_UP', 'IN_TRANSIT', 'RTO_INITIATED', 'RTO_DELIVERED'],
+      'RTO_DELIVERED',
+    ],
+    ['lost', ['PICKED_UP', 'LOST'], 'LOST'],
+  ])(
+    'answers the shared shape for a parcel %s, and nothing about the buyer',
+    async (_, statuses, status) => {
+      const awb = `PUB-${tag()}`;
+      const { order, shipmentNumber } = await parcelAt(awb, statuses);
+
+      const body = await track(awb);
+      const tracking = publicShipmentTrackingDtoSchema.parse(body.data);
+
+      expect(tracking).toMatchObject({ awbNumber: awb, status, courierName: 'Own truck' });
+      expect(tracking.timeline.map((event) => event.status)).toEqual(
+        expect.arrayContaining(['AWB_ASSIGNED', status]),
+      );
+      expect(tracking.deliveredAt !== null).toBe(status === 'DELIVERED');
+
+      const facts = await buyerFacts(order, shipmentNumber);
+      // G1: there is something to leak.
+      expect(facts.length).toBeGreaterThan(4);
+      const text = JSON.stringify(body);
+      for (const fact of facts) expect(text, fact).not.toContain(fact);
+    },
+  );
+
+  it('answers the shared shape for a cancelled parcel, before and after the courier had it', async () => {
+    for (const [statuses, status] of [
+      [[], 'CANCELLED'],
+      [['PICKED_UP'], 'CANCELLATION_REQUESTED'],
+    ] as const) {
+      const awb = `PUB-${tag()}`;
+      const { shipmentNumber } = await parcelAt(awb, [...statuses]);
+      const cancelled = await post(`/shipments/${enc(shipmentNumber)}/cancel`, {
+        reason: 'Customer asked us to hold it',
+      });
+      expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+
+      const tracking = publicShipmentTrackingDtoSchema.parse((await track(awb)).data);
+      expect(tracking).toMatchObject({ awbNumber: awb, status, deliveredAt: null });
+    }
+  });
+
+  it('refuses a tracking number its rule refuses with 422, and an unknown one with 404', async () => {
+    for (const awb of ['ab', 'x'.repeat(61)]) {
+      const refused = await request(app).get(`${API}/track/shipments/${awb}`);
+      expect(refused.status, awb).toBe(422);
+      expect(refused.body.error).toMatchObject({
+        code: 'VALIDATION_ERROR',
+        details: [expect.objectContaining({ location: 'params', path: 'awb' })],
+      });
+    }
+
+    const unknown = await request(app).get(`${API}/track/shipments/NOPE-${tag()}`);
+    expect(unknown.status).toBe(404);
+  });
+
+  it('is documented by the shared schema, named in OpenAPI', async () => {
+    // The shared schema and the shared type say the same thing: this line does not compile else.
+    const sameShape: Same<
+      z.infer<typeof publicShipmentTrackingDtoSchema>,
+      PublicShipmentTrackingDto
+    > = true;
+    expect(sameShape).toBe(true);
+
+    const document = (await request(app).get('/openapi.json')).body as {
+      paths: Record<string, Record<string, unknown>>;
+      components: { schemas: Record<string, { required?: string[]; properties?: object }> };
+    };
+
+    const route = JSON.stringify(document.paths['/api/v1/track/shipments/{awb}']?.get);
+    expect(route).toContain('#/components/schemas/PublicShipmentTracking');
+
+    const schema = document.components.schemas.PublicShipmentTracking;
+    expect(Object.keys(schema?.properties ?? {}).sort()).toEqual([
+      'awbNumber',
+      'courierName',
+      'deliveredAt',
+      'estimatedDeliveryAt',
+      'status',
+      'timeline',
+    ]);
+    expect([...(schema?.required ?? [])].sort()).toEqual(
+      Object.keys(schema?.properties ?? {}).sort(),
+    );
   });
 });
 

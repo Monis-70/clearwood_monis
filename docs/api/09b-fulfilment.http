@@ -166,6 +166,9 @@ Idempotency-Key: draft-two-line-rest-0001
 ### ------------------------------------------------- public tracking (BC-32)
 
 ### 11. Step 6's docket: anyone with an AWB sees the timeline - no address, no total, nothing that names the buyer.
+### BC-47: exactly the shared `PublicShipmentTrackingDto`: awbNumber, status, courierName,
+### estimatedDeliveryAt, deliveredAt, timeline[] (status, description, location, occurredAt).
+### A number outside 3 to 60 characters is 422 VALIDATION_ERROR; an unknown one 404.
 ### It is limited per client like order tracking: the 11th lookup in a minute (AUTH_RATE_LIMIT_MAX,
 ### any AWB) is 429 RATE_LIMITED with draft-7 `RateLimit` and `RateLimit-Policy` headers.
 GET {{api}}/track/shipments/DOCKET-A007-1

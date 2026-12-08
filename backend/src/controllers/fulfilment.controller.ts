@@ -4,6 +4,7 @@ import type {
   AdminReturnListQuery,
   AdminShipmentListQuery,
   AssignAwbInput,
+  AwbParam,
   NdrActionInput,
   NdrListQuery,
   RefundPreviewInput,
@@ -31,7 +32,6 @@ import { trackingService } from '../modules/fulfilment/tracking.service';
 import { orderService } from '../modules/orders/order.service';
 import { refundService } from '../modules/payments/refund/refund.service';
 import { orderRepository } from '../repositories/order.repository';
-import { shipmentRepository } from '../repositories/shipment.repository';
 import { AppError } from '../utils/AppError';
 import { requestContext, type RequestContext } from '../utils/requestContext';
 import { created, ok, paginated } from '../utils/response';
@@ -456,15 +456,12 @@ export const customerFulfilmentController = {
   /**
    * Public tracking by AWB, for the link in a delivery email.
    *
-   * Returns the timeline and nothing else — no addresses, no totals, no customer identity.
+   * BC-47: the shared `PublicShipmentTrackingDto` and nothing else - no addresses, no totals, no
+   * customer identity.
    */
   async trackByAwb(req: Request, res: Response): Promise<void> {
-    const { awb } = req.params as { awb: string };
-    const shipment = await shipmentRepository.findByAwb(awb);
-
-    if (!shipment) throw AppError.notFound('No shipment with that tracking number');
-
-    ok(res, shipmentService.toPublicTrackingDto(shipment));
+    const { awb } = req.params as unknown as AwbParam;
+    ok(res, await shipmentService.trackByAwb(awb));
   },
 };
 

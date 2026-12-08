@@ -264,6 +264,30 @@ export interface ShipmentTrackingDto {
   }[];
 }
 
+/**
+ * BC-47 - exactly what `GET /track/shipments/{awb}` answers anyone holding the tracking number
+ * (`publicShipmentTrackingDtoSchema` in @shared/schemas/fulfilment): the parcel's progress and
+ * nothing that identifies the buyer - no shipment or order number, no items, no address, no name,
+ * no amount. `status` is any shipment status: on its way, delivered, coming back to us
+ * (RTO_INITIATED), back with us (RTO_DELIVERED), lost, or cancelled (CANCELLATION_REQUESTED,
+ * CANCELLED).
+ */
+export interface PublicShipmentTrackingDto {
+  awbNumber: string;
+  status: ShipmentStatus;
+  courierName: string | null;
+  estimatedDeliveryAt: string | null;
+  /** Set once the parcel was delivered. */
+  deliveredAt: string | null;
+  /** The customer-visible events, oldest first. */
+  timeline: {
+    status: ShipmentStatus | null;
+    description: string;
+    location: string | null;
+    occurredAt: string;
+  }[];
+}
+
 /* --------------------------------------------------------------------- NDR */
 
 export interface NdrRecordDto {

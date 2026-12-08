@@ -225,6 +225,36 @@ export const shipmentNumberParamSchema = z.object({
 });
 export type ShipmentNumberParam = z.infer<typeof shipmentNumberParamSchema>;
 
+/** `GET /track/shipments/{awb}`: a tracking number as a courier writes it, 3 to 60 characters. */
+export const awbParamSchema = z.object({ awb: z.string().trim().min(3).max(60) });
+export type AwbParam = z.infer<typeof awbParamSchema>;
+
+const isoInstantSchema = z.string().datetime();
+
+/**
+ * BC-47 - `PublicShipmentTrackingDto` (`@shared/types/fulfilment`), what anyone holding a tracking
+ * number is answered. Strict: nothing that identifies the buyer may appear in it.
+ */
+export const publicShipmentTrackingDtoSchema = z
+  .object({
+    awbNumber: z.string(),
+    status: z.enum(SHIPMENT_STATUSES),
+    courierName: z.string().nullable(),
+    estimatedDeliveryAt: isoInstantSchema.nullable(),
+    deliveredAt: isoInstantSchema.nullable(),
+    timeline: z.array(
+      z
+        .object({
+          status: z.enum(SHIPMENT_STATUSES).nullable(),
+          description: z.string(),
+          location: z.string().nullable(),
+          occurredAt: isoInstantSchema,
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+
 /* --------------------------------------------------------------------- NDR */
 
 export const ndrListQuerySchema = listQuerySchema.extend({
