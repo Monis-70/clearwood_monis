@@ -1,4 +1,5 @@
 import { categoryRepository } from '../repositories/category.repository';
+import { storefrontRepository } from '../repositories/storefront.repository';
 
 import { outbox, type OutboxTx } from './outbox';
 
@@ -22,6 +23,13 @@ export interface Aggregate {
  * reaching more is delivered by the worker.
  */
 export const CATEGORY_FAST_PATH_LIMIT = 50;
+
+/**
+ * The most products whose documents or prices the API rebuilds itself after a response (S7); an
+ * announcement reaching more (a brand, an attribute, a price change, a category subtree) is
+ * delivered by the worker.
+ */
+export const PRODUCT_FAST_PATH_LIMIT = 100;
 
 /** Products per row (`pricing.changed`, `wishlist.changed`): bounded handler work, and a payload
  * its column holds. */
@@ -68,8 +76,8 @@ export const catalogOutbox = {
 
   /**
    * Prices may have moved. `productIds`: exactly these are re-priced and re-indexed (none: nothing
-   * to announce); omitted: any product may have moved, so the whole index is re-priced once, by the
-   * worker.
+   * to announce; more than PRODUCT_FAST_PATH_LIMIT: by the worker, S7); omitted: any product may
+   * have moved, so the whole index is re-priced once, by the worker.
    */
   async pricing(
     tx: OutboxTx,
@@ -88,6 +96,7 @@ export const catalogOutbox = {
     }
     const ids = [...new Set(productIds)];
     if (ids.length === 0) return;
+    const workerOnly = ids.length > PRODUCT_FAST_PATH_LIMIT;
     await outbox.enqueue(
       tx,
       ...chunks(ids, PRODUCTS_PER_ROW).map((part) => ({
@@ -95,6 +104,7 @@ export const catalogOutbox = {
         aggregateType: aggregate.type,
         aggregateId: aggregate.id,
         payload: { productIds: part, reason },
+        workerOnly,
       })),
     );
   },
@@ -106,8 +116,9 @@ export const catalogOutbox = {
    * have, so every product's (by the worker).
    *
    * S7: the API's fast path never runs a long handler. A write that `moved` a node (a new parent),
-   * or whose nodes' subtrees hold more than CATEGORY_FAST_PATH_LIMIT categories, is decided here to
-   * be the worker's: its row is written worker-only.
+   * or whose nodes' subtrees hold more than CATEGORY_FAST_PATH_LIMIT categories or more than
+   * PRODUCT_FAST_PATH_LIMIT product links, is decided here to be the worker's: its row is written
+   * worker-only.
    */
   async category(
     tx: OutboxTx,
@@ -129,7 +140,8 @@ export const catalogOutbox = {
     const workerOnly =
       options.moved === true ||
       ids.length > CATEGORY_FAST_PATH_LIMIT ||
-      (await categoryRepository.countSubtrees(ids, tx)) > CATEGORY_FAST_PATH_LIMIT;
+      (await categoryRepository.countSubtrees(ids, tx)) > CATEGORY_FAST_PATH_LIMIT ||
+      (await categoryRepository.countProductLinksInSubtrees(ids, tx)) > PRODUCT_FAST_PATH_LIMIT;
     await outbox.enqueue(tx, {
       topic: 'category.changed',
       aggregateType: aggregate.type,
@@ -141,8 +153,9 @@ export const catalogOutbox = {
 
   /**
    * An attribute write. An attribute id: its names or labels may have changed (its products are
-   * re-indexed); 'structure': groups, ordering or category mapping, no product text; omitted:
-   * anything may have changed (every product's document, by the worker).
+   * re-indexed; more than PRODUCT_FAST_PATH_LIMIT of them by the worker, S7); 'structure': groups,
+   * ordering or category mapping, no product text; omitted: anything may have changed (every
+   * product's document, by the worker).
    */
   async attributes(
     tx: OutboxTx,
@@ -158,14 +171,26 @@ export const catalogOutbox = {
       });
       return;
     }
+    if (affects === 'structure') {
+      await outbox.enqueue(tx, {
+        topic: 'attribute.changed',
+        aggregateType: aggregate.type,
+        aggregateId: aggregate.id,
+        payload: { textUnchanged: true, reason: 'attribute-write' },
+      });
+      return;
+    }
+    const reached = await storefrontRepository.findProductIdsByAttribute(
+      affects,
+      tx,
+      PRODUCT_FAST_PATH_LIMIT + 1,
+    );
     await outbox.enqueue(tx, {
       topic: 'attribute.changed',
       aggregateType: aggregate.type,
       aggregateId: aggregate.id,
-      payload:
-        affects === 'structure'
-          ? { textUnchanged: true, reason: 'attribute-write' }
-          : { attributeId: affects, reason: 'attribute-write' },
+      payload: { attributeId: affects, reason: 'attribute-write' },
+      workerOnly: reached.length > PRODUCT_FAST_PATH_LIMIT,
     });
   },
 
@@ -182,13 +207,18 @@ export const catalogOutbox = {
     });
   },
 
-  /** A brand was created, renamed or removed: its documents and its products'. */
+  /**
+   * A brand was created, renamed or removed: its documents and its products' (more than
+   * PRODUCT_FAST_PATH_LIMIT products: by the worker, S7).
+   */
   async brand(tx: OutboxTx, brandId: string, reason: string): Promise<void> {
+    const products = await storefrontRepository.countProductsByBrand(brandId, tx);
     await outbox.enqueue(tx, {
       topic: 'brand.changed',
       aggregateType: 'Brand',
       aggregateId: brandId,
       payload: { brandId, reason },
+      workerOnly: products > PRODUCT_FAST_PATH_LIMIT,
     });
   },
 

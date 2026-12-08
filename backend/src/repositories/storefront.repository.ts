@@ -319,18 +319,35 @@ export const storefrontRepository = {
     return rows.map((row) => row.id);
   },
 
-  /** Products describing themselves with this attribute, as a spec or as a variant option. */
-  async findProductIdsByAttribute(attributeId: string): Promise<string[]> {
+  /** A-129 - how many products a brand's re-index rebuilds (`findProductIdsByBrand`). */
+  countProductsByBrand(
+    brandId: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<number> {
+    return client.product.count({ where: { brandId, ...notDeleted } });
+  },
+
+  /**
+   * Products describing themselves with this attribute, as a spec or as a variant option. `take`
+   * caps each of the two reads (A-129: enough to tell whether there are more than a bound).
+   */
+  async findProductIdsByAttribute(
+    attributeId: string,
+    client: Prisma.TransactionClient = prisma,
+    take?: number,
+  ): Promise<string[]> {
     const [specs, options] = await Promise.all([
-      prisma.productAttributeValue.findMany({
+      client.productAttributeValue.findMany({
         where: { attributeId },
         select: { productId: true },
         distinct: ['productId'],
+        ...(take === undefined ? {} : { take }),
       }),
-      prisma.productVariant.findMany({
+      client.productVariant.findMany({
         where: { attributeValues: { some: { attributeId } } },
         select: { productId: true },
         distinct: ['productId'],
+        ...(take === undefined ? {} : { take }),
       }),
     ]);
     return [...new Set([...specs, ...options].map((row) => row.productId))];

@@ -11,7 +11,11 @@ import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { search } from '../src/container';
 import { catalogEvents } from '../src/events/catalogEvents';
-import { CATEGORY_FAST_PATH_LIMIT } from '../src/events/catalogOutbox';
+import {
+  CATEGORY_FAST_PATH_LIMIT,
+  PRODUCT_FAST_PATH_LIMIT,
+  catalogOutbox,
+} from '../src/events/catalogOutbox';
 import { outbox, runInTransaction, type OutboxEventInput } from '../src/events/outbox';
 import { deliver, retryDelayMs, startOutboxDelivery } from '../src/events/outboxDelivery';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -642,6 +646,111 @@ describe('the fast path never runs a long category handler (A-129)', () => {
       workerOnly: false,
       status: 'DONE',
       attempts: 1,
+    });
+  });
+});
+
+describe('the fast path never re-indexes many products (A-129)', () => {
+  let made = 0;
+
+  /** `count` products written straight to MySQL, with `data` in common. */
+  async function products(count: number, data: { brandId?: string } = {}): Promise<string[]> {
+    const skus = Array.from({ length: count }, () => {
+      made += 1;
+      return `OUTBOX-${TAG}-${made}`;
+    });
+    await prisma.product.createMany({
+      data: skus.map((sku) => ({ sku, slug: sku.toLowerCase(), name: `Outbox ${sku}`, ...data })),
+    });
+    const rows = await prisma.product.findMany({
+      where: { sku: { in: skus } },
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
+  }
+
+  function announced(aggregateType: string, aggregateId: string) {
+    return prisma.outboxEvent.findFirstOrThrow({
+      where: { aggregateType, aggregateId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  it('leaves a brand rename that re-indexes more products than the bound to the worker', async () => {
+    const brand = await prisma.brand.create({
+      data: { name: `Outbox brand ${TAG}`, slug: `outbox-brand-${TAG}` },
+      select: { id: true, version: true },
+    });
+    await products(PRODUCT_FAST_PATH_LIMIT + 1, { brandId: brand.id });
+
+    expectOk(
+      await admin.patch(`/catalog/brands/${brand.id}`, {
+        name: `Outbox brand renamed ${TAG}`,
+        version: brand.version,
+      }),
+    );
+    await catalogEvents.settled();
+
+    expect(await announced('Brand', brand.id)).toMatchObject({
+      topic: 'brand.changed',
+      workerOnly: true,
+      status: 'PENDING',
+      attempts: 0,
+    });
+  });
+
+  it('leaves an attribute rename that re-indexes more products than the bound to the worker', async () => {
+    const attribute = await prisma.attribute.create({
+      data: { code: `OUTBOX_${TAG.toUpperCase()}`, name: `Outbox ${TAG}`, inputType: 'TEXT' },
+      select: { id: true, version: true },
+    });
+    const ids = await products(PRODUCT_FAST_PATH_LIMIT + 1);
+    await prisma.productAttributeValue.createMany({
+      data: ids.map((productId) => ({ productId, attributeId: attribute.id, valueText: 'oak' })),
+    });
+
+    expectOk(
+      await admin.patch(`/catalog/attributes/${attribute.id}`, {
+        name: `Outbox renamed ${TAG}`,
+        version: attribute.version,
+      }),
+    );
+    await catalogEvents.settled();
+
+    expect(await announced('Attribute', attribute.id)).toMatchObject({
+      topic: 'attribute.changed',
+      workerOnly: true,
+      status: 'PENDING',
+      attempts: 0,
+    });
+  });
+
+  it('writes a price change worker-only once it reaches more products than the bound', async () => {
+    const reach = (count: number) =>
+      Array.from({ length: count }, (_, n) => `outbox-${TAG}-product-${n}`);
+    await runInTransaction(
+      async (tx) => {
+        await catalogOutbox.pricing(
+          tx,
+          { type: 'PriceList', id: `many-${TAG}` },
+          reach(PRODUCT_FAST_PATH_LIMIT + 1),
+        );
+        await catalogOutbox.pricing(
+          tx,
+          { type: 'PriceList', id: `few-${TAG}` },
+          reach(PRODUCT_FAST_PATH_LIMIT),
+        );
+      },
+      { deliverAfterCommit: false },
+    );
+
+    expect(await announced('PriceList', `many-${TAG}`)).toMatchObject({
+      topic: 'pricing.changed',
+      workerOnly: true,
+    });
+    expect(await announced('PriceList', `few-${TAG}`)).toMatchObject({
+      topic: 'pricing.changed',
+      workerOnly: false,
     });
   });
 });

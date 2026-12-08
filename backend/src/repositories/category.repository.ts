@@ -27,6 +27,20 @@ function where(filter: CategoryFilter = {}): Prisma.CategoryWhereInput {
   };
 }
 
+/** The nodes and every descendant of them, through the materialised path (none: matches none). */
+async function subtreesOf(
+  ids: string[],
+  client: Prisma.TransactionClient,
+): Promise<Prisma.CategoryWhereInput> {
+  const roots = await client.category.findMany({
+    where: { id: { in: ids } },
+    select: { path: true },
+  });
+  return {
+    OR: roots.flatMap(({ path }) => [{ path }, { path: { startsWith: `${path}/` } }]),
+  };
+}
+
 /** R1 — the only layer allowed to talk to Prisma. */
 export const categoryRepository = {
   findById(id: string, client: Prisma.TransactionClient = prisma): Promise<Category | null> {
@@ -261,16 +275,19 @@ export const categoryRepository = {
    */
   async countSubtrees(ids: string[], client: Prisma.TransactionClient = prisma): Promise<number> {
     if (ids.length === 0) return 0;
-    const roots = await client.category.findMany({
-      where: { id: { in: ids } },
-      select: { path: true },
-    });
-    if (roots.length === 0) return 0;
-    return client.category.count({
-      where: {
-        OR: roots.flatMap(({ path }) => [{ path }, { path: { startsWith: `${path}/` } }]),
-      },
-    });
+    return client.category.count({ where: await subtreesOf(ids, client) });
+  },
+
+  /**
+   * A-129 - how many product links the subtrees of these nodes hold (a product linked twice counts
+   * twice): an upper bound on the products a re-index of them rebuilds.
+   */
+  async countProductLinksInSubtrees(
+    ids: string[],
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<number> {
+    if (ids.length === 0) return 0;
+    return client.productCategory.count({ where: { category: await subtreesOf(ids, client) } });
   },
 
   countProducts(categoryId: string): Promise<number> {
