@@ -138,13 +138,14 @@ function rangeBound(edge: 'start' | 'end') {
     if (typeof value !== 'string') return value;
     const text = value.trim();
 
+    // A day or a time that does not exist is refused, never rolled into the next one.
     if (DATE_ONLY.test(text)) {
-      // A day that does not exist is refused, never rolled into the next month.
       if (!isDateOnly(text)) return new Date(Number.NaN);
       return edge === 'start' ? istDayStart(text) : istNextDayStart(text);
     }
+    if (LOCAL_DATE_TIME.test(text)) return istLocalToInstant(text) ?? new Date(Number.NaN);
 
-    return istLocalToInstant(text) ?? text;
+    return text;
   };
 }
 

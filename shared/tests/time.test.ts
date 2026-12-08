@@ -196,6 +196,8 @@ describe('range bounds in a query', () => {
   it('refuses a day that does not exist and anything that is not a date', () => {
     expect(range.safeParse({ from: '2027-02-30' }).success).toBe(false);
     expect(range.safeParse({ to: '2027-02-30' }).success).toBe(false);
+    expect(range.safeParse({ from: '2027-02-30T10:00' }).success).toBe(false);
+    expect(range.safeParse({ to: '2027-03-31 24:00' }).success).toBe(false);
     expect(range.safeParse({ to: 'soon' }).success).toBe(false);
   });
 });
