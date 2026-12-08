@@ -289,13 +289,21 @@ export const productMediaService = {
     productId: string,
     input: ProductMediaReorderInput,
   ): Promise<ProductMediaItemDto[]> {
-    for (const item of input.items) {
-      const row = await productMediaRepository.findById(item.id);
-      if (!row || row.productId !== productId) {
-        throw AppError.notFound('Gallery item not found', { id: item.id });
+    await productRepository.withProductLock(productId, async (tx) => {
+      // Every item is checked before the first one moves: a refused list moves nothing.
+      const own = new Set(await productMediaRepository.idsForProduct(productId, tx));
+      for (const [index, item] of input.items.entries()) {
+        if (!own.has(item.id)) {
+          throw AppError.notFound('Gallery item not found', {
+            id: item.id,
+            field: `items.${index}.id`,
+          });
+        }
       }
-      await productMediaRepository.setPosition(item.id, item.position);
-    }
+      for (const item of input.items) {
+        await productMediaRepository.setPosition(item.id, item.position, tx);
+      }
+    });
 
     await invalidateGallery(productId);
     return this.list(productId);

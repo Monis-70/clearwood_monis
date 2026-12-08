@@ -86,8 +86,17 @@ export const productMediaRepository = {
     return row._max.position ?? 0;
   },
 
-  setPosition(id: string, position: number): Promise<ProductMedia> {
-    return prisma.productMedia.update({ where: { id }, data: { position } });
+  setPosition(id: string, position: number, client: Client = prisma): Promise<ProductMedia> {
+    return client.productMedia.update({ where: { id }, data: { position } });
+  },
+
+  /** The ids of a product's gallery rows, and nothing else. */
+  async idsForProduct(productId: string, client: Client = prisma): Promise<string[]> {
+    const rows = await client.productMedia.findMany({
+      where: { productId },
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
   },
 
   countForProduct(productId: string): Promise<number> {

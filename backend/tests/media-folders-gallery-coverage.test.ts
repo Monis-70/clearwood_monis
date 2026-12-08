@@ -839,4 +839,46 @@ describe("a product's gallery", () => {
     expect(await usage(fresh.id, 'PRODUCT_VARIANT', variantId)).toBe(1);
     expect((await prisma.media.findUniqueOrThrow({ where: { id: fresh.id } })).usageCount).toBe(2);
   });
+
+  it('moves none of the items a reorder lists when one of them is refused', async () => {
+    const [left] = await attached([{ mediaId: (await asset()).id, position: 12 }]);
+    const [right] = await attached([{ mediaId: (await asset()).id, position: 13 }]);
+    const [foreign] = (await attach([{ mediaId: (await asset()).id }], otherProductId).expect(201))
+      .body.data as GalleryItem[];
+
+    const refusals: request.Response[] = [];
+    for (const id of [UNKNOWN_ID, foreign!.id]) {
+      const refused = await write('patch', `/products/${productId}/media/reorder`, {
+        items: [
+          { id: left!.id, position: 40 },
+          { id: right!.id, position: 41 },
+          { id, position: 42 },
+        ],
+      });
+      expect(refused.status).toBe(404);
+      refusals.push(refused);
+    }
+
+    // Nothing moved: not the two items listed before the refused one, nor the other product's.
+    const ours = (await gallery()).filter((item) => [left!.id, right!.id].includes(item.id));
+    expect(ours.map((item) => [item.id, item.position])).toEqual([
+      [left!.id, 12],
+      [right!.id, 13],
+    ]);
+    expect(
+      (await prisma.productMedia.findUniqueOrThrow({ where: { id: foreign!.id } })).position,
+    ).toBe(foreign!.position);
+
+    // Each refusal names the item it is about.
+    expect(refusals.map((refused) => refused.body.error)).toEqual([
+      expect.objectContaining({
+        code: 'NOT_FOUND',
+        details: { id: UNKNOWN_ID, field: 'items.2.id' },
+      }),
+      expect.objectContaining({
+        code: 'NOT_FOUND',
+        details: { id: foreign!.id, field: 'items.2.id' },
+      }),
+    ]);
+  });
 });
