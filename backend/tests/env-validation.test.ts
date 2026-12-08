@@ -142,4 +142,11 @@ describe('the environment check at boot', () => {
       'NODE_ENV: required - set it to production, development or test; nothing defaults it',
     );
   });
+
+  it('refuses a request deadline the proxy would outlast (A-132)', async () => {
+    const report = await refusal({ REQUEST_DEADLINE_MS: '60000' });
+
+    expect(report).toContain('Invalid environment configuration:');
+    expect(report).toContain('REQUEST_DEADLINE_MS: Number must be less than or equal to 55000');
+  });
 });

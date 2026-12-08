@@ -112,6 +112,12 @@ const envSchema = z
       }),
     API_PORT: z.coerce.number().int().min(1).max(65535).default(7180),
     API_PREFIX: z.string().startsWith('/').default('/api/v1'),
+    /**
+     * A-132 (S7): how long a request may take before its outbound calls are cut short (its
+     * signal aborts; `utils/deadline.ts`). Comfortably under nginx's 60 s `proxy_read_timeout`,
+     * so the proxy never gives up on a request that is still working for the client.
+     */
+    REQUEST_DEADLINE_MS: z.coerce.number().int().min(1_000).max(55_000).default(25_000),
     WEB_ORIGIN: z.string().url().default('http://localhost:7181'),
     ADMIN_ORIGIN: z.string().url().default('http://localhost:7182'),
     CORS_ORIGINS: z

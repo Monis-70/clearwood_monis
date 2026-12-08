@@ -36,6 +36,14 @@ import type { CourierOptionDto, ProviderCapabilities } from '@shared/types/fulfi
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
+import {
+  attemptSignal,
+  currentDeadline,
+  pause,
+  remainingMs,
+  timeoutSignal,
+  untilAborted,
+} from '../../utils/deadline';
 
 import type {
   AssignAwbInput,
@@ -100,27 +108,22 @@ export interface ShippingHttpClient {
     headers: Record<string, string>;
     body?: string;
     timeoutMs: number;
+    /** A-132 - ends the request early: the caller's deadline passed, or its client went away. */
+    signal?: AbortSignal;
   }): Promise<ShippingHttpResponse>;
 }
 
 export const fetchShippingHttpClient: ShippingHttpClient = {
-  async request({ method, url, headers, body, timeoutMs }) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+  async request({ method, url, headers, body, timeoutMs, signal }) {
+    const response = await fetch(url, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body }),
+      signal: timeoutSignal(timeoutMs, signal),
+    });
 
-    try {
-      const response = await fetch(url, {
-        method,
-        headers,
-        ...(body === undefined ? {} : { body }),
-        signal: controller.signal,
-      });
-
-      const text = await response.text();
-      return { status: response.status, body: text ? safeJson(text) : null };
-    } finally {
-      clearTimeout(timer);
-    }
+    const text = await response.text();
+    return { status: response.status, body: text ? safeJson(text) : null };
   },
 };
 
@@ -227,12 +230,14 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
     if (this.pendingLogin) return this.pendingLogin;
 
     this.pendingLogin = (async () => {
+      const bounds = attemptSignal(env.SHIPROCKET_TIMEOUT_MS);
       const response = await this.http.request({
         method: 'POST',
         url: `${this.baseUrl}${PATHS.login}`,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ email: this.email, password: this.password }),
-        timeoutMs: env.SHIPROCKET_TIMEOUT_MS,
+        timeoutMs: bounds.timeoutMs,
+        signal: bounds.signal,
       });
 
       if (response.status < 200 || response.status >= 300) {
@@ -298,9 +303,10 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
     });
   }
 
+  /** Exponential, cut to what the caller's deadline leaves (A-132). */
   private async backoff(attempt: number): Promise<void> {
-    const delay = env.SHIPPING_RETRY_BACKOFF_MS * 2 ** attempt;
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    const delay = Math.min(env.SHIPPING_RETRY_BACKOFF_MS * 2 ** attempt, remainingMs());
+    await pause(delay, currentDeadline()?.signal);
   }
 
   private async call(
@@ -323,8 +329,19 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
     const url = `${this.baseUrl}${path}${query}`;
     let refreshed = false;
     let lastError: ProviderError | null = null;
+    let attempts = 0;
 
     for (let attempt = 0; attempt <= env.SHIPPING_MAX_RETRIES; attempt += 1) {
+      // A-132: once the caller's deadline has passed (or its client left), nothing more is sent.
+      const deadline = currentDeadline();
+      if (deadline && (deadline.signal.aborted || deadline.remainingMs() <= 0)) {
+        lastError ??= new ProviderError('TIMEOUT', 'Shiprocket did not respond in time', {
+          providerCode: this.providerCode,
+        });
+        break;
+      }
+      attempts += 1;
+
       try {
         const token = await this.authenticate();
 
@@ -334,13 +351,18 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
         };
         if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
-        const response = await this.http.request({
-          method,
-          url,
-          headers,
-          ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
-          timeoutMs: env.SHIPROCKET_TIMEOUT_MS,
-        });
+        const bounds = attemptSignal(env.SHIPROCKET_TIMEOUT_MS);
+        const response = await untilAborted(
+          this.http.request({
+            method,
+            url,
+            headers,
+            ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+            timeoutMs: bounds.timeoutMs,
+            signal: bounds.signal,
+          }),
+          bounds.signal,
+        );
 
         if (response.status >= 200 && response.status < 300) return asRecord(response.body);
 
@@ -361,8 +383,9 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
           if (!error.retryable) throw error;
           lastError = error;
         } else {
-          // AbortController aborts and DNS/socket failures land here.
-          const aborted = (error as { name?: string }).name === 'AbortError';
+          // Timeouts, the caller's deadline, a client gone, DNS and socket failures land here.
+          const name = (error as { name?: string }).name;
+          const aborted = name === 'AbortError' || name === 'TimeoutError';
           lastError = new ProviderError(
             aborted ? 'TIMEOUT' : 'TRANSPORT',
             aborted ? 'Shiprocket did not respond in time' : 'Could not reach Shiprocket',
@@ -375,7 +398,7 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
     }
 
     logger.error(
-      { path, method, operation: options.operation, attempts: env.SHIPPING_MAX_RETRIES + 1 },
+      { path, method, operation: options.operation, attempts },
       'shiprocket call failed after retries',
     );
 

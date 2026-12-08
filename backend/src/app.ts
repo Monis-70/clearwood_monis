@@ -20,6 +20,7 @@ import {
   httpLogger,
   notFound,
   queryCount,
+  requestDeadline,
   requestId,
   requestScopeContext,
 } from './middleware';
@@ -77,6 +78,8 @@ export function createApp(): Express {
   app.set('trust proxy', env.TRUST_PROXY);
 
   app.use(requestId);
+  // A-132: every request has a deadline its outbound calls take (and lose when the client goes).
+  app.use(requestDeadline);
   app.use(requestScopeContext);
   app.use(queryCount);
   app.use(httpLogger);

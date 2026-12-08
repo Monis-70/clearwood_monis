@@ -1,5 +1,6 @@
 import { env } from '../config/env';
 import { logger } from '../config/logger';
+import { attemptSignal, outsideDeadline } from '../utils/deadline';
 
 /**
  * Tells the storefront which of its cached reads an admin write made stale, so the next shopper
@@ -8,6 +9,10 @@ import { logger } from '../config/logger';
  * Fire-and-forget by design: tags requested within `delayMs` of each other go out as ONE request,
  * a failure is logged and dropped (the TTLs still bound staleness), and nothing here can fail or
  * slow down the admin write that triggered it.
+ *
+ * A-132: the call is bounded by its timeout and by the deadline of whoever awaits it (`flush()`
+ * inside a request). The batched send is scheduled outside any request's deadline: it serves every
+ * request that asked within the window, so no single one of them may cut it short.
  */
 
 export const STOREFRONT_CACHE_TAGS = ['catalog', 'nav', 'cms', 'settings'] as const;
@@ -45,7 +50,7 @@ export function createStorefrontRevalidator(
         method: 'POST',
         headers: { 'content-type': 'application/json', [SECRET_HEADER]: secret! },
         body: JSON.stringify({ tags }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: attemptSignal(timeoutMs).signal,
       });
       if (!response.ok) {
         logger.warn({ status: response.status, tags }, 'storefront revalidation refused');
@@ -77,7 +82,7 @@ export function createStorefrontRevalidator(
       if (!enabled) return;
       for (const tag of tags) pending.add(tag);
       if (pending.size === 0 || timer) return;
-      timer = setTimeout(() => void drain(), delayMs);
+      timer = outsideDeadline(() => setTimeout(() => void drain(), delayMs));
       timer.unref();
     },
 
