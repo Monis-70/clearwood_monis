@@ -426,3 +426,44 @@ describe('admin CMS access control', () => {
     expect(response.body.error.code).toBe('HELP_CATEGORY_HAS_ARTICLES');
   });
 });
+
+/* ------------------------------------------------ admin list filters (R2) */
+
+describe('the admin lists check their filters (R2, A-073 class)', () => {
+  /** Each filter that cannot be read is refused with 422 naming its key, before any query runs. */
+  async function expectRefused(path: string, refusals: [query: string, key: string][]) {
+    for (const [query, key] of refusals) {
+      const refused = await get(contentManager, `${path}?${query}`);
+      expect(refused.status, `${path}?${query}: ${JSON.stringify(refused.body)}`).toBe(422);
+      expect(refused.body.error.code).toBe('VALIDATION_ERROR');
+      expect(refused.body.error.details).toEqual([
+        expect.objectContaining({ location: 'query', path: key }),
+      ]);
+    }
+  }
+
+  it('narrows help articles by category and status, and refuses a filter it cannot read', async () => {
+    const category = await prisma.helpCategory.findFirstOrThrow({
+      where: { slug: 'help-delivery' },
+    });
+
+    const narrowed = await get(
+      contentManager,
+      `/cms/help/articles?categoryId=${category.id}&status=PUBLISHED`,
+    );
+    expect(narrowed.status, JSON.stringify(narrowed.body)).toBe(200);
+    // G1: the seeded category holds published articles, so "every one matches" is not vacuous.
+    expect(narrowed.body.data.length).toBeGreaterThanOrEqual(4);
+    for (const article of narrowed.body.data as { helpCategoryId: string; status: string }[]) {
+      expect(article).toMatchObject({ helpCategoryId: category.id, status: 'PUBLISHED' });
+    }
+
+    await expectRefused('/cms/help/articles', [
+      ['status=LIVE', 'status'],
+      ['status=', 'status'],
+      ['categoryId[gt]=a', 'categoryId'],
+      [`categoryId=${'c'.repeat(65)}`, 'categoryId'],
+      ['categoryId=not%20an%20id', 'categoryId'],
+    ]);
+  });
+});

@@ -8,6 +8,7 @@ import type {
   FaqPublicQuery,
   FaqUpdateInput,
   HelpArticleCreateInput,
+  HelpArticleListQuery,
   HelpArticleUpdateInput,
   HelpCategoryCreateInput,
   HelpCategoryUpdateInput,
@@ -213,7 +214,7 @@ export const adminHelpController = {
   },
 
   async listArticles(req: Request, res: Response): Promise<void> {
-    const query = req.query as { categoryId?: string; status?: string };
+    const query = req.query as unknown as HelpArticleListQuery;
     ok(res, await helpService.listArticles({ ...query, includeDrafts: true }));
   },
 

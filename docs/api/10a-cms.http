@@ -290,8 +290,12 @@ GET {{admin}}/cms/banners/REPLACE_WITH_BANNER_ID/stats
 ### FAQs.
 GET {{admin}}/cms/faqs
 
-### Help articles.
+### Help articles, drafts included.
 GET {{admin}}/cms/help/articles
+
+### Narrowed by category (its id) and status: DRAFT, PUBLISHED or ARCHIVED. Any other value, or a
+### category that is not an id, answers 422 VALIDATION_ERROR naming the key.
+GET {{admin}}/cms/help/articles?categoryId=REPLACE_WITH_HELP_CATEGORY_ID&status=DRAFT
 
 ### Content settings.
 GET {{admin}}/content/settings

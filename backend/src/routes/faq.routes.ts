@@ -12,6 +12,7 @@ import {
   faqPublicQuerySchema,
   faqUpdateSchema,
   helpArticleCreateSchema,
+  helpArticleListQuerySchema,
   helpArticleUpdateSchema,
   helpCategoryCreateSchema,
   helpCategoryUpdateSchema,
@@ -181,7 +182,12 @@ for (const entry of [
     summary: 'Admin: create a help category',
     body: helpCategoryCreateSchema,
   },
-  { method: 'get' as const, path: '/cms/help/articles', summary: 'Admin: list help articles' },
+  {
+    method: 'get' as const,
+    path: '/cms/help/articles',
+    summary: 'Admin: list help articles',
+    query: helpArticleListQuerySchema,
+  },
   {
     method: 'post' as const,
     path: '/cms/help/articles',
@@ -196,6 +202,7 @@ for (const entry of [
     summary: entry.summary,
     security: [{ adminBearer: [] }],
     request: {
+      ...('query' in entry && entry.query ? { query: entry.query } : {}),
       ...('body' in entry && entry.body ? { body: jsonContent(entry.body, 'Payload') } : {}),
     },
     responses: {
@@ -423,6 +430,7 @@ adminFaqRouter.get(
   '/cms/help/articles',
   authenticate('ADMIN'),
   requirePermission('cms.page.read'),
+  validate({ query: helpArticleListQuerySchema }),
   asyncHandler(adminHelpController.listArticles),
 );
 

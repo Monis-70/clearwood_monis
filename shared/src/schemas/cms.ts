@@ -13,7 +13,7 @@ import {
   PAGE_TYPES,
 } from '../enums';
 import { istInstantSchema, istWindowEndSchema } from '../time';
-import { booleanQuerySchema, fitsTextColumn, listQuerySchema } from './common';
+import { booleanQuerySchema, fitsTextColumn, idSchema, listQuerySchema } from './common';
 import { leadFormKeySchema } from './catalogAdmin';
 
 /* ------------------------------------------------------------------ pages */
@@ -344,6 +344,13 @@ export const helpArticleUpdateSchema = helpArticleCreateSchema
   .extend({ version: z.number().int().min(0) })
   .strict();
 export type HelpArticleUpdateInput = z.infer<typeof helpArticleUpdateSchema>;
+
+/** `GET /admin/cms/help/articles`: every article, drafts too, narrowed by these (A-073 class). */
+export const helpArticleListQuerySchema = z.object({
+  categoryId: idSchema.optional(),
+  status: z.enum(CONTENT_STATUSES).optional(),
+});
+export type HelpArticleListQuery = z.infer<typeof helpArticleListQuerySchema>;
 
 /* --------------------------------------------------------- testimonials */
 
