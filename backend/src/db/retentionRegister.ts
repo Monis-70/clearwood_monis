@@ -260,24 +260,16 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     'RETENTION_TOKEN_DAYS (30) days after it expires; a session still alive keeps its sign-in row',
   ),
   purged('OtpChallenge', 'RETENTION_TOKEN_DAYS (30) days after it expires'),
-  {
-    model: 'OtpSendGuard',
-    class: 'OPERATIONAL',
-    retention:
-      'a lock row holding nothing (A-020, S3); TARGET: a day after a one-time code send last locked it',
-    enforcedBy: `TARGET: the ${PURGE_JOB} job`,
-    jobs: [PURGE_JOB],
-  },
+  purged(
+    'OtpSendGuard',
+    'a day (OTP_SEND_GUARD_KEEP_MS) after a one-time code send last locked it: a lock row that holds nothing (A-020, S3)',
+  ),
   purged('VerificationToken', 'RETENTION_TOKEN_DAYS (30) days after it expires'),
   purged('LoginAttempt', 'RETENTION_LOGIN_ATTEMPT_DAYS (90) days'),
-  {
-    model: 'SignInThrottle',
-    class: 'OPERATIONAL',
-    retention:
-      "a client's row goes when the account signs in from it, gets a new password or is cleared (A-020); TARGET: a row idle LOGIN_THROTTLE_DECAY_HOURS (24) hours with no cooldown running",
-    enforcedBy: `sign-in; TARGET: the ${PURGE_JOB} job`,
-    jobs: [PURGE_JOB],
-  },
+  purged(
+    'SignInThrottle',
+    "LOGIN_THROTTLE_DECAY_HOURS (24) hours after its last attempt (LOGIN_ALARM_WINDOW_MINUTES if that is longer), never while its cooldown runs: a client's row, an unknown identifier's and an account's alarm alike, so an alarm stays its 24 hours on the attention queue; a success, a new password or a super admin's clear deletes rows at once (A-020)",
+  ),
   purged('SearchQueryLog', 'RETENTION_ANALYTICS_DAYS (180) days; the totals stay in ProductStat'),
   purged('ContentView', 'RETENTION_ANALYTICS_DAYS (180) days after its IST day'),
   purged('CartEvent', 'RETENTION_ANALYTICS_DAYS (180) days, or with its cart'),

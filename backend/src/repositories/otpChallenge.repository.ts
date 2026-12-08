@@ -143,6 +143,17 @@ export const otpChallengeRepository = {
 };
 
 /**
+ * A-020 (S3), A-114 - how long a guard row is kept after a send last locked it. The row holds
+ * nothing but a lock: the hourly budgets count the codes of the last hour and the resend cooldown
+ * (at most OTP_RESEND_COOLDOWN_SECONDS, 10 minutes) reads the latest code, both in OtpChallenge
+ * and never here; and `ensure` writes a purged row back, marked used, before the send locks it,
+ * while the purge's delete checks the age again. So the row need only outlive the moment between
+ * a send's `ensure` and its lock; a day is far longer than any window a lock serialises, and keeps
+ * the table to the numbers, addresses and clients of the last day.
+ */
+export const OTP_SEND_GUARD_KEEP_MS = 24 * 60 * 60_000;
+
+/**
  * A-020 (S3) - the rows sending a one-time code locks: one per destination and one per client
  * asking, named only by a SHA-256 of it, so the budgets of the last hour are counted one send
  * after another (the A-026 `codGuardRepository` pattern).
@@ -150,8 +161,8 @@ export const otpChallengeRepository = {
 export const otpSendGuardRepository = {
   /**
    * Every key has its row before a transaction locks it, marked used by the same statement, so a
-   * purge of rows unused for a day never takes the row of a send in flight. Keys in order: two
-   * sends never take each other's rows the other way round.
+   * purge of rows unused for OTP_SEND_GUARD_KEEP_MS never takes the row of a send in flight. Keys
+   * in order: two sends never take each other's rows the other way round.
    */
   async ensure(keyHashes: readonly string[], now: Date): Promise<void> {
     if (keyHashes.length === 0) return;

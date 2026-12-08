@@ -235,8 +235,9 @@ export const signInThrottlesClearedSchema = z.object({
 export const SIGN_IN_THROTTLES_LIST =
   'A-020 (ADM-45): one entry per browser or network that failed to sign in to the account ' +
   '(an IPv4 address, or an IPv6 /64) - the account itself is never locked. Paginated (R5), the ' +
-  'latest failure first unless `sort` (lastFailureAt, cooldownUntil, level). An unknown ' +
-  'account: 404.';
+  'latest failure first unless `sort` (lastFailureAt, cooldownUntil, level). An entry idle ' +
+  '`LOGIN_THROTTLE_DECAY_HOURS` with no cooldown running is deleted by the hourly retention ' +
+  'purge. An unknown account: 404.';
 export const SIGN_IN_THROTTLES_CLEAR =
   'A-020 (ADM-45): SUPER_ADMIN only (403 FORBIDDEN, `details.required: ["SUPER_ADMIN"]`); ' +
   'CSRF. Every browser or network cooling down on the account may sign in again at once, and ' +

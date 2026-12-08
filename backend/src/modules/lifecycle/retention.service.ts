@@ -9,6 +9,7 @@ import {
   type PurgeCursor,
   type PurgedPage,
 } from '../../repositories/lifecycle.repository';
+import { OTP_SEND_GUARD_KEEP_MS } from '../../repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { clock } from '../../utils/clock';
 import { guestSessionsIdleBefore } from '../cart/cartIdentity';
@@ -36,6 +37,8 @@ export type { PurgeCursor, PurgedPage };
  */
 
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
 
 /** Batches one table takes before the next has its turn. */
 const BATCHES_PER_TURN = 10;
@@ -70,10 +73,10 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
       retentionRepository.otpChallenges(daysBefore(now, env.RETENTION_TOKEN_DAYS), limit),
   },
   {
-    // TODO (A-020): delete the guard rows no send has locked for a day; until then the table is
-    // listed and nothing in it is deleted.
+    // A-020 (S3): a lock row that holds nothing, kept a day after a send last locked it.
     name: 'OtpSendGuard',
-    purge: () => Promise.resolve(0),
+    purge: (now, limit) =>
+      retentionRepository.otpSendGuards(new Date(now.getTime() - OTP_SEND_GUARD_KEEP_MS), limit),
   },
   {
     name: 'VerificationToken',
@@ -86,10 +89,23 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
       retentionRepository.loginAttempts(daysBefore(now, env.RETENTION_LOGIN_ATTEMPT_DAYS), limit),
   },
   {
-    // TODO (A-020): delete the throttles idle LOGIN_THROTTLE_DECAY_HOURS with no cooldown running;
-    // until then the table is listed and nothing in it is deleted.
+    // A-020: idle past LOGIN_THROTTLE_DECAY_HOURS, after which a sign-in forgets its count and
+    // level anyway (or past LOGIN_ALARM_WINDOW_MINUTES when that is longer, so an alarm still
+    // counts every client that failed within its window), and no cooldown - for an alarm, no
+    // quiet window - running. An alarm so stays its 24 hours on the attention queue.
     name: 'SignInThrottle',
-    purge: () => Promise.resolve(0),
+    purge: (now, limit) =>
+      retentionRepository.signInThrottles(
+        new Date(
+          now.getTime() -
+            Math.max(
+              env.LOGIN_THROTTLE_DECAY_HOURS * HOUR_MS,
+              env.LOGIN_ALARM_WINDOW_MINUTES * MINUTE_MS,
+            ),
+        ),
+        now,
+        limit,
+      ),
   },
   {
     name: 'SearchQueryLog',

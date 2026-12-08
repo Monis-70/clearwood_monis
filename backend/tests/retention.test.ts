@@ -34,6 +34,7 @@ import {
 import { codLimits, guardKeysOf } from '../src/modules/orders/codLimits';
 import { searchAdminService } from '../src/modules/storefront/searchAdmin.service';
 import { idempotencyKeyRepository } from '../src/repositories/idempotencyKey.repository';
+import { otpSendGuardRepository } from '../src/repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
 /**
@@ -45,6 +46,7 @@ import { refreshTokenRepository } from '../src/repositories/refreshToken.reposit
 
 const TAG = randomBytes(4).toString('hex');
 const MINUTE = 60_000;
+const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const PASSWORD = 'Rosewood-Teak-2026';
 
@@ -517,6 +519,52 @@ async function seedEveryTable(): Promise<{
     (await outboxEvent('PENDING', { due: ago(400 * DAY) })).id,
   );
 
+  // A-020: a sign-in throttle goes once idle LOGIN_THROTTLE_DECAY_HOURS (24) with no cooldown
+  // running - a client's row, the row of an identifier no account has and an account's alarm
+  // alike. A client still cooling down, a recent row and an alarm inside its 24 hours on the
+  // attention queue (its quiet window over or not) stay.
+  const throttle = (kind: 'client' | 'unknown' | 'alarm', at: Date, cooldownUntil: Date | null) =>
+    prisma.signInThrottle.create({
+      data: {
+        realm: kind === 'alarm' ? 'CUSTOMER:ALARM' : 'CUSTOMER',
+        accountKey: kind === 'unknown' ? `~${digest().slice(0, 48)}` : `retention-${unique()}`,
+        clientHash: kind === 'alarm' ? '*' : digest(),
+        clientLabel: kind === 'alarm' ? 'many clients' : '203.0.113.9',
+        failures: 5,
+        level: 1,
+        cooldownUntil,
+        lastFailureAt: at,
+        createdAt: at,
+        updatedAt: at,
+      },
+    });
+  const decay = env.LOGIN_THROTTLE_DECAY_HOURS * HOUR;
+  const alarmWindow = env.LOGIN_ALARM_WINDOW_MINUTES * MINUTE;
+  const idleSince = ago(decay + MINUTE);
+  const lately = ago(decay - MINUTE);
+  add(
+    expired,
+    'SignInThrottle',
+    (await throttle('client', idleSince, new Date(idleSince.getTime() + MINUTE))).id,
+    (await throttle('unknown', idleSince, null)).id,
+    (await throttle('alarm', idleSince, new Date(idleSince.getTime() + alarmWindow))).id,
+  );
+  add(
+    kept,
+    'SignInThrottle',
+    // Its last failure is a day old, but the cooldown it started still runs.
+    (await throttle('client', idleSince, ahead(MINUTE))).id,
+    (await throttle('client', lately, null)).id,
+    (await throttle('alarm', lately, new Date(lately.getTime() + alarmWindow))).id,
+    (await throttle('alarm', ago(MINUTE), ahead(alarmWindow - MINUTE))).id,
+  );
+
+  // A-020 (S3): a one-time code send's guard row goes a day after a send last locked it.
+  const sendGuard = (updatedAt: Date) =>
+    prisma.otpSendGuard.create({ data: { keyHash: digest(), updatedAt } });
+  add(expired, 'OtpSendGuard', (await sendGuard(ago(DAY + MINUTE))).id);
+  add(kept, 'OtpSendGuard', (await sendGuard(ago(DAY - MINUTE))).id);
+
   return { expired, kept };
 }
 
@@ -691,6 +739,18 @@ describe('the retention purge (A-114)', () => {
     await purge();
 
     expect(await prisma.codGuard.findUnique({ where: { id: guard.id } })).not.toBeNull();
+  });
+
+  it('never purges the guard row of a one-time code send that is about to lock it (A-020)', async () => {
+    const keyHash = digest();
+    // A guard no send has locked for two days: past its retention until a send uses it again.
+    const guard = await prisma.otpSendGuard.create({ data: { keyHash, updatedAt: ago(2 * DAY) } });
+
+    // A send makes sure of its rows, marking them used, before its transaction locks them.
+    await otpSendGuardRepository.ensure([keyHash], new Date());
+    await purge();
+
+    expect(await prisma.otpSendGuard.findUnique({ where: { id: guard.id } })).not.toBeNull();
   });
 });
 

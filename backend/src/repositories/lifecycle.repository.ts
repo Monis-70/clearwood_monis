@@ -309,6 +309,50 @@ export const retentionRepository = {
     );
   },
 
+  /**
+   * A-020's sign-in throttles idle since `idleBefore` with no cooldown running at `now`: a client's
+   * row, the row of an identifier no account has and an account's alarm (whose `cooldownUntil` is
+   * the end of its quiet window) alike; through `SignInThrottle_updatedAt_idx`. The delete checks
+   * both again, so a row a sign-in counted or cooled down since it was read stays.
+   */
+  async signInThrottles(idleBefore: Date, now: Date, limit: number): Promise<number> {
+    const idle = {
+      updatedAt: { lt: idleBefore },
+      OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: now } }],
+    } satisfies Prisma.SignInThrottleWhereInput;
+    const rows = await prisma.signInThrottle.findMany({
+      where: idle,
+      select: { id: true },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+    });
+    return deleteIds(
+      rows.map((row) => row.id),
+      (ids) => prisma.signInThrottle.deleteMany({ where: { id: { in: ids }, ...idle } }),
+    );
+  },
+
+  /**
+   * A-020 (S3)'s one-time code guard rows no send has locked since `unusedSince`. The delete checks
+   * `updatedAt` again, and a send marks its rows used before it locks them
+   * (`otpSendGuardRepository.ensure`), so a row a send is about to lock is never taken.
+   */
+  async otpSendGuards(unusedSince: Date, limit: number): Promise<number> {
+    const rows = await prisma.otpSendGuard.findMany({
+      where: { updatedAt: { lt: unusedSince } },
+      select: { id: true },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+    });
+    return deleteIds(
+      rows.map((row) => row.id),
+      (ids) =>
+        prisma.otpSendGuard.deleteMany({
+          where: { id: { in: ids }, updatedAt: { lt: unusedSince } },
+        }),
+    );
+  },
+
   /** Imports that finished before `finishedBefore`; through `createdAt` (a job starts before it ends). */
   async importJobs(finishedBefore: Date, limit: number): Promise<number> {
     const finished = {
