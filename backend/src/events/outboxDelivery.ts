@@ -197,7 +197,8 @@ export async function deliver(options: DeliverOptions): Promise<DeliveryRun> {
 
   let stopped = false;
   while (!stopped && run.claimed < limit && !outOfTime()) {
-    const token = `${options.owner}:${randomUUID().slice(0, 13)}`;
+    // Bounded: the lease column holds 191 characters, whatever a host calls itself.
+    const token = `${options.owner.slice(0, 170)}:${randomUUID().slice(0, 13)}`;
     const claimedAt = now();
     const chunk = Math.min(CLAIM_CHUNK, limit - run.claimed);
     const taken = await outboxRepository

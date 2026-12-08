@@ -28,6 +28,7 @@ import type {
 
 import { env } from '../../config/env';
 import { orderRepository, stockReservationRepository } from '../../repositories/order.repository';
+import { outboxRepository } from '../../repositories/outbox.repository';
 import {
   paymentTransferRepository,
   refundRepository,
@@ -60,6 +61,9 @@ const TRANSFER_SILENCE_MS = 60 * 60_000;
 
 /** A-040 - follow-up steps failing this many times in a row are for a person (A-029). */
 const FOLLOW_UP_ATTENTION_ATTEMPTS = 3;
+
+/** A-129 - the newest DEAD outbox events listed (S7: a bounded read whatever piled up). */
+const OUTBOX_ATTENTION_LIMIT = 100;
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -238,15 +242,16 @@ export const paymentAdminService = {
    * PENDING_VERIFICATION is the important entry: it means a provider call may or may not have moved
    * a customer's money, and no sweep is allowed to guess. Everything here waits for a person.
    * Every entry carries its order (BC-41) and a `kind` (A-040): refunds, reversals, stock (A-010),
-   * Route transfers refused or never answered, Razorpay events that ran out of attempts, and
-   * orders whose follow-up steps keep failing (A-029).
+   * Route transfers refused or never answered, Razorpay events that ran out of attempts, orders
+   * whose follow-up steps keep failing (A-029), cash on delivery not recorded (A-038) and
+   * background updates that failed on every attempt (A-129).
    */
   async needsAttention(): Promise<PaymentAttentionDto> {
     const now = Date.now();
     const cutoff = new Date(now - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
     const { codCollectionAlertDays } = await paymentSettingsService.read();
 
-    const [refunds, reversals, unsold, unrecorded, legs, events, followUps, uncollected] =
+    const [refunds, reversals, unsold, unrecorded, legs, events, followUps, uncollected, dead] =
       await Promise.all([
         refundRepository.needsAttention(cutoff),
         transferReversalRepository.needsAttention(),
@@ -261,6 +266,8 @@ export const paymentAdminService = {
           new Date(now - codCollectionAlertDays * DAY_MS),
           COD_COLLECTABLE_STATUSES,
         ),
+        // A-129 - background updates that ran out of attempts.
+        outboxRepository.dead(OUTBOX_ATTENTION_LIMIT),
       ]);
 
     const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {
@@ -296,11 +303,12 @@ export const paymentAdminService = {
       return refund.errorDescription ?? 'The provider rejected this refund.';
     };
 
-    const eventOrders = await orderRepository.numbersFor(
-      events.flatMap((event) =>
+    const eventOrders = await orderRepository.numbersFor([
+      ...events.flatMap((event) =>
         event.relatedEntityType === 'Order' && event.relatedEntityId ? [event.relatedEntityId] : [],
       ),
-    );
+      ...dead.flatMap((row) => (row.aggregateType === 'Order' ? [row.aggregateId] : [])),
+    ]);
 
     const queue: Omit<PaymentAttentionDto, 'total'> = {
       refunds: refunds.map((refund) => ({
@@ -405,6 +413,23 @@ export const paymentAdminService = {
           deliveredAt: deliveredAt.toISOString(),
           daysSinceDelivery: days,
           reason: `Delivered ${days} days ago, and the ${formatINR(order.duePaise)} collected on delivery is not recorded. Get the cash from the crew or courier, then record it with "COD collected".`,
+          canRetry: false,
+        };
+      }),
+      outbox: dead.map((row) => {
+        const orderId = row.aggregateType === 'Order' ? row.aggregateId : null;
+        return {
+          kind: 'OUTBOX_DEAD' as const,
+          orderId,
+          orderNumber: orderId ? (eventOrders.get(orderId) ?? null) : null,
+          id: row.id,
+          topic: row.topic,
+          aggregateType: row.aggregateType,
+          aggregateId: row.aggregateId,
+          attempts: row.attempts,
+          error: row.lastError,
+          failedAt: row.nextAttemptAt.toISOString(),
+          reason: `A background update failed after ${row.attempts} tries: ${row.topic} for ${row.aggregateType} ${row.aggregateId}. The search index or the storefront may be stale until it is retried. Pass the error on to the technical team; for a catalogue or content record, saving it again also sends a fresh update.`,
           canRetry: false,
         };
       }),

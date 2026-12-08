@@ -608,6 +608,25 @@ export interface PaymentAttentionCodDto extends PaymentAttentionEntryBase {
   daysSinceDelivery: number;
 }
 
+/**
+ * A-129: OUTBOX_DEAD - a background update that failed on every attempt it had, so the search
+ * index or the storefront may be stale. `orderId`/`orderNumber` are set when it was about an
+ * order (a confirmed order's counters), null otherwise.
+ */
+export interface PaymentAttentionOutboxDto extends PaymentAttentionEntryBase {
+  id: string;
+  /** What the update was: 'product.changed', 'content.changed', 'order.confirmed' ... */
+  topic: string;
+  /** The record it was about: 'Product', 'Page', 'Order' ... and its id. */
+  aggregateType: string;
+  aggregateId: string;
+  attempts: number;
+  /** The last failure, as the delivery recorded it. */
+  error: string | null;
+  /** When its last attempt failed (ISO). */
+  failedAt: string;
+}
+
 /** `GET /api/v1/admin/payments/attention` (BC-40). */
 export interface PaymentAttentionDto {
   refunds: PaymentAttentionRefundDto[];
@@ -618,6 +637,8 @@ export interface PaymentAttentionDto {
   orders: PaymentAttentionOrderDto[];
   /** A-038: delivered cash-on-delivery orders whose cash is not recorded. */
   cod: PaymentAttentionCodDto[];
+  /** A-129: background updates that failed on every attempt, newest first (at most 100). */
+  outbox: PaymentAttentionOutboxDto[];
   /** Every entry above. */
   total: number;
 }

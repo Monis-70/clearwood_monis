@@ -7,6 +7,8 @@ import { createApp } from '../src/app';
 import { prisma, withConnectionLimit } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import { ProviderCallError } from '../src/drivers/payment';
+import { catalogEvents } from '../src/events/catalogEvents';
+import { outbox, runInTransaction } from '../src/events/outbox';
 import { JOB_CODES } from '../src/jobs/codes';
 import {
   checkoutSessionExpiryJob,
@@ -17,6 +19,7 @@ import {
 import { JobRunner, JobTimeoutError, runJob, type JobDefinition } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
+import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
 import { maintenanceTaskRepository } from '../src/repositories/maintenanceTask.repository';
 
 import { Shopper, placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
@@ -119,6 +122,55 @@ describe('the job runner (A-028)', () => {
     for (const job of offered.filter((entry) => !entry.selfLeased)) {
       expect(job.timeoutSeconds, job.code).toBeLessThan(job.leaseSeconds);
     }
+  });
+
+  it('drains with outbox-drain what no process delivered after its commit, worker-only topics included (A-129)', async () => {
+    const job = scheduledJobs().find((entry) => entry.code === JOB_CODES.outboxDrain);
+    expect(job, 'outbox-drain is not offered').toBeDefined();
+
+    // What earlier writes (and the seed) left waiting is not this test's to count.
+    await catalogEvents.settled();
+    await prisma.outboxEvent.deleteMany({ where: { status: 'PENDING' } });
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug: SLUG },
+      select: { id: true },
+    });
+    const rebuild = vi.spyOn(listingReconciler, 'requestRebuild').mockResolvedValue();
+    // Committed and never handed to a delivery: a crash right after the commit.
+    const ids = await runInTransaction(
+      (tx) =>
+        outbox.enqueue(
+          tx,
+          {
+            topic: 'pricing.changed.all',
+            aggregateType: 'PriceList',
+            aggregateId: `pl-${TAG}`,
+            payload: { reason: 'pricing-write' },
+          },
+          {
+            topic: 'product.reindex',
+            aggregateType: 'Product',
+            aggregateId: product.id,
+            payload: { productId: product.id, reason: 'job-runner-test' },
+          },
+        ),
+      { deliverAfterCommit: false },
+    );
+
+    const run = await runJob(job!, { force: true });
+
+    expect(run.ran).toBe(true);
+    expect(run.result).toMatchObject({ claimed: 2, delivered: 2, retried: 0, dead: 0 });
+    expect(rebuild).toHaveBeenCalledTimes(1);
+    const rows = await prisma.outboxEvent.findMany({
+      where: { id: { in: ids } },
+      select: { status: true, attempts: true },
+    });
+    expect(rows).toEqual([
+      { status: 'DONE', attempts: 1 },
+      { status: 'DONE', attempts: 1 },
+    ]);
+    expect(await taskRow(JOB_CODES.outboxDrain)).toMatchObject({ leaseOwner: null });
   });
 
   it('ends a checkout session past its expiry when checkout-session-expiry runs', async () => {

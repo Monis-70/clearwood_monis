@@ -828,7 +828,10 @@ registry.registerPath({
     'answered or refused; `stock` (A-010): holds a confirmed order never took off stock and holds ' +
     'marked consumed with no ledger row; `transfers` Razorpay refused, or sent with no answer for ' +
     'an hour (A-040); `webhooks` that failed on every attempt (A-033); `orders` whose follow-up ' +
-    'steps keep failing (A-029). `total` counts every entry.',
+    'steps keep failing (A-029); `outbox` (A-129, OUTBOX_DEAD): background updates - search ' +
+    'documents, cache drops, recounts, counters - that failed on every attempt, newest 100, with ' +
+    '`topic`, `aggregateType`, `aggregateId`, `attempts`, `error`, `failedAt`. `total` counts ' +
+    'every entry.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

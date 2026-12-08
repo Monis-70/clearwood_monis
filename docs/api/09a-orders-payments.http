@@ -536,9 +536,12 @@ Content-Type: application/json
 ### 40a. Everything about money that needs a person (BC-40): `PaymentAttentionDto` in
 ### @shared/types/order. Every entry carries `kind`, its order (`orderId`, `orderNumber`; BC-41),
 ### `reason` (staff words) and `canRetry`: refunds, reversals, stock, transfers refused or never
-### answered, Razorpay events out of attempts, orders whose follow-up steps keep failing, and (A-038)
+### answered, Razorpay events out of attempts, orders whose follow-up steps keep failing, (A-038)
 ### `cod`: COD_UNCOLLECTED - cash-on-delivery orders delivered more than the settings'
-### `codCollectionAlertDays` (3) ago whose cash nobody recorded.
+### `codCollectionAlertDays` (3) ago whose cash nobody recorded, and (A-129) `outbox`:
+### OUTBOX_DEAD - background updates (search documents, cache drops, recounts, counters) that
+### failed on every attempt (OUTBOX_MAX_ATTEMPTS), newest 100: `topic`, `aggregateType`,
+### `aggregateId`, `attempts`, `error`, `failedAt`; an order's counters carry its order.
 GET {{api}}/admin/payments/attention
 
 ### ------------------------------------ cash on delivery money (A-038, D3)

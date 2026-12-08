@@ -323,6 +323,7 @@ line (`job run completed` / `job run failed`).
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | --------------------- | --------------------- | ----- |
 | `webhook-processing`      | processes stored Razorpay events: new ones, FAILED ones due a retry, and ones whose processor stopped, each on its own lease (A-033)                                                                                                                      | 10 s + 0–5 s   | 300 s                 | 240 s                 | 50    |
 | `order-follow-up`         | what follows a confirmation, online or cash on delivery: holds become the sale, the Route transfers, the confirmation email of a paid order; re-run after a failure (A-029)                                                                               | 15 s + 0–5 s   | 300 s                 | 240 s                 | 50    |
+| `outbox-drain`            | delivers due outbox events (A-129): the search documents, cache drops, recounts and counters that follow a write, retries whose back-off passed and worker-only (catalogue-wide) updates; DEAD after `OUTBOX_MAX_ATTEMPTS`                                | 5 s + 0–2 s    | 120 s                 | 90 s                  | 100   |
 | `payment-reconciliation`  | asks Razorpay about unpaid orders past their hold before releasing anything (A-015); settles transfer legs and reversals; asks for a cancelled order's refund its cancel never got to; gives back holds closed orders still keep; ledger report           | 300 s + 0–30 s | 600 s                 | 480 s                 | 100   |
 | `refund-verification`     | reads back refunds and reversals Razorpay never answered (H4, A-034)                                                                                                                                                                                      | 120 s + 0–15 s | 300 s                 | 240 s                 | 100   |
 | `checkout-session-expiry` | ends checkout sessions past their expiry (orders are never expired on the clock alone)                                                                                                                                                                    | 300 s + 0–30 s | 120 s                 | 60 s                  | 1000  |
@@ -350,6 +351,14 @@ paid orders stay confirmed and wait for both. A confirmation only a webhook brin
 `GET /api/v1/admin/webhooks?status=FAILED` lists events that ran out of attempts; replay them once
 the cause is fixed.
 
+**Search, caches and counters lean on the worker too (A-129).** What follows a write - its search
+documents, cache drops, recounts and ProductStat counters - is an outbox row committed with it. The
+API delivers what its own requests wrote right after answering; a delivery that failed (retried
+after a back-off), a catalogue-wide update (a price list, a customer group, every product's
+document) and anything a crash or deploy interrupted wait for `outbox-drain`: with the worker
+stopped they wait, stored and never lost. An event that fails `OUTBOX_MAX_ATTEMPTS` times goes
+DEAD: logged at error and listed under `outbox` in `GET /api/v1/admin/payments/attention`.
+
 ```bash
 pm2 logs clearwood-worker --lines 50     # one "job run completed" line per run
 ```
@@ -361,6 +370,7 @@ same lease, so an overlap with a slow run (or with a worker) is harmless:
 # crontab -e (as the deploy user)
 * * * * * cd /srv/clearwood/backend && npm run job -- webhook-processing >> /var/log/clearwood/jobs.log 2>&1
 * * * * * cd /srv/clearwood/backend && npm run job -- order-follow-up >> /var/log/clearwood/jobs.log 2>&1
+* * * * * cd /srv/clearwood/backend && npm run job -- outbox-drain >> /var/log/clearwood/jobs.log 2>&1
 */5 * * * * cd /srv/clearwood/backend && npm run job -- payment-reconciliation >> /var/log/clearwood/jobs.log 2>&1
 */2 * * * * cd /srv/clearwood/backend && npm run job -- refund-verification >> /var/log/clearwood/jobs.log 2>&1
 */5 * * * * cd /srv/clearwood/backend && npm run job -- checkout-session-expiry >> /var/log/clearwood/jobs.log 2>&1

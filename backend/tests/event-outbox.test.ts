@@ -17,6 +17,7 @@ import { passwordService } from '../src/modules/auth/password.service';
 import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
 import { outboxRepository } from '../src/repositories/outbox.repository';
+import { productStatRepository } from '../src/repositories/searchAnalytics.repository';
 
 /**
  * A-129 - the transactional outbox: a row written with the business write, delivered after the
@@ -37,6 +38,8 @@ const PASSWORD = 'Walnut-Rosewood-2031';
 let token = '';
 
 const admin = {
+  get: (url: string) =>
+    request(app).get(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`),
   post: (url: string, body: object = {}) =>
     request(app).post(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
 };
@@ -487,5 +490,71 @@ describe('a page publish whose search update fails once (A-129)', () => {
 
     expect(run.delivered).toBeGreaterThanOrEqual(1);
     expect(await searchable(page)).toBe(true);
+  });
+});
+
+describe('a DEAD row on the attention queue (A-129)', () => {
+  it('lists it with its topic, its record, its order and what to do', async () => {
+    const page = await newPage();
+    const order = await prisma.order.findFirstOrThrow({
+      select: { id: true, orderNumber: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const product = await prisma.product.findFirstOrThrow({
+      where: { deletedAt: null },
+      select: { id: true },
+    });
+    const [pageRow, orderRow] = await enqueueOnly(contentEvent(page.id), {
+      topic: 'order.confirmed',
+      aggregateType: 'Order',
+      aggregateId: order.id,
+      payload: { productId: product.id, variantId: null, qty: 1 },
+      dedupeKey: `order.confirmed:attention-${TAG}`,
+    });
+    vi.spyOn(searchIndexerService, 'indexPages').mockRejectedValue(new Error('index offline'));
+    vi.spyOn(productStatRepository, 'incrementPurchase').mockRejectedValue(
+      new Error('stats unavailable'),
+    );
+
+    let clock = Date.now();
+    for (let attempt = 1; attempt <= env.OUTBOX_MAX_ATTEMPTS; attempt += 1) {
+      await deliver({ owner: 'worker', includeWorkerOnly: true, now: () => new Date(clock) });
+      clock += env.OUTBOX_RETRY_MAX_SECONDS * 1_000 + 1_000;
+    }
+    expect((await row(pageRow!)).status).toBe('DEAD');
+    expect((await row(orderRow!)).status).toBe('DEAD');
+
+    const attention = expectOk(await admin.get('/payments/attention'));
+    const entries = attention.outbox as Record<string, unknown>[];
+    expect(entries, 'the attention queue lists no outbox entries').toEqual(expect.any(Array));
+
+    expect(entries).toContainEqual({
+      kind: 'OUTBOX_DEAD',
+      id: pageRow,
+      orderId: null,
+      orderNumber: null,
+      topic: 'content.changed',
+      aggregateType: 'Page',
+      aggregateId: page.id,
+      attempts: env.OUTBOX_MAX_ATTEMPTS,
+      error: expect.stringContaining('index offline'),
+      failedAt: expect.any(String),
+      reason: expect.stringContaining(
+        `A background update failed after ${env.OUTBOX_MAX_ATTEMPTS} tries: content.changed for Page ${page.id}. The search index or the storefront may be stale until it is retried.`,
+      ),
+      canRetry: false,
+    });
+    // BC-41: an entry about an order carries it.
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        kind: 'OUTBOX_DEAD',
+        id: orderRow,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        topic: 'order.confirmed',
+        error: expect.stringContaining('stats unavailable'),
+      }),
+    );
+    expect(attention.total).toBeGreaterThanOrEqual(2);
   });
 });

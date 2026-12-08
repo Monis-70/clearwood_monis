@@ -287,6 +287,11 @@ export const PAYMENT_ATTENTION_KINDS = [
   'FOLLOW_UP_FAILING',
   /** A delivered cash-on-delivery order whose cash was never recorded as collected (A-038). */
   'COD_UNCOLLECTED',
+  /**
+   * A background update (an outbox event: a search document, a cache drop, a recount, a counter)
+   * that failed on every attempt it had (A-129).
+   */
+  'OUTBOX_DEAD',
 ] as const;
 export type PaymentAttentionKind = (typeof PAYMENT_ATTENTION_KINDS)[number];
 export const PaymentAttentionKind = enumFrom(PAYMENT_ATTENTION_KINDS);

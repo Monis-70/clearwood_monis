@@ -170,4 +170,25 @@ export const outboxRepository = {
     });
     return count;
   },
+
+  /**
+   * The newest DEAD rows, for the attention queue. A DEAD row's `nextAttemptAt` is when its last
+   * attempt failed, so the claim's (status, nextAttemptAt) index serves this read as well.
+   */
+  dead(limit: number) {
+    return prisma.outboxEvent.findMany({
+      where: { status: 'DEAD' },
+      orderBy: [{ nextAttemptAt: 'desc' }, { id: 'desc' }],
+      take: limit,
+      select: {
+        id: true,
+        topic: true,
+        aggregateType: true,
+        aggregateId: true,
+        attempts: true,
+        lastError: true,
+        nextAttemptAt: true,
+      },
+    });
+  },
 };

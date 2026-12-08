@@ -1,6 +1,7 @@
 import type { ReconciliationReportDto } from '@shared/types/order';
 
 import { env } from '../config/env';
+import { deliver, type DeliveryRun } from '../events/outboxDelivery';
 import { checkoutService } from '../modules/orders/checkout.service';
 import { orderFollowUpService, type FollowUpRun } from '../modules/orders/orderFollowUp.service';
 import { reconciliationService } from '../modules/orders/reconciliation.service';
@@ -154,11 +155,38 @@ export const adminJobsJob: JobDefinition<AdminJobTick> = {
   run: (context) => adminJobRunner.tick(context.owner),
 };
 
+/**
+ * A-129 - the outbox's drain (SYSTEM_DESIGN §3): every outbox event that is due - one no process
+ * delivered after its commit (a crash, a deploy), a failed one whose back-off has passed, a
+ * worker-only topic, one whose deliverer died holding it - through the one leased delivery path
+ * the API's fast path uses too. Each event on its own lease; one that fails OUTBOX_MAX_ATTEMPTS
+ * times goes DEAD (logged at error, on the attention queue). The interval bounds how long a
+ * worker-only update (a catalogue-wide re-index or re-price) waits.
+ */
+export const outboxDrainJob: JobDefinition<DeliveryRun> = {
+  code: JOB_CODES.outboxDrain,
+  description:
+    'Delivers due outbox events: the search documents, cache drops, recounts and counters that follow a write.',
+  intervalSeconds: 5,
+  jitterSeconds: 2,
+  leaseSeconds: 120,
+  timeoutSeconds: 90,
+  batchSize: 100,
+  run: (context) =>
+    deliver({
+      owner: `drain:${context.owner}`,
+      limit: context.batchSize,
+      includeWorkerOnly: true,
+      keepAlive: context.keepAlive,
+    }),
+};
+
 /** Every job the runner offers; a listing interval of 0 switches that one off. */
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
     webhookProcessingJob as JobDefinition<unknown, never>,
     orderFollowUpJob as JobDefinition<unknown, never>,
+    outboxDrainJob as JobDefinition<unknown, never>,
     paymentReconciliationJob as JobDefinition<unknown, never>,
     refundVerificationJob as JobDefinition<unknown, never>,
     checkoutSessionExpiryJob as JobDefinition<unknown, never>,

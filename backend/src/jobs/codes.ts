@@ -16,6 +16,8 @@ export const JOB_CODES = {
    * runner's metric.
    */
   adminJobs: 'admin-jobs',
+  /** A-129 - the outbox's drain: every due outbox event, worker-only topics and retries included. */
+  outboxDrain: 'outbox-drain',
 } as const;
 
 export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];
