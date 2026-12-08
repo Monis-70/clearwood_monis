@@ -884,7 +884,16 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     for (const [name, browser] of Object.entries(guests)) {
       const first = browser.take(await request(app).get('/api/v1/wishlists'), 0);
       expect(first.status).toBe(200);
-      lists[name] = (first.body as { data: { id: string }[] }).data[0]!.id;
+      // A-201: the first visit's read sets the cookie and stores nothing; a save keeps the list.
+      const kept = browser.take(
+        await request(app)
+          .post('/api/v1/wishlists')
+          .set('Cookie', browser.cookie)
+          .send({ name: 'Kept on day zero' }),
+        0,
+      );
+      expect(kept.status).toBe(201);
+      lists[name] = (kept.body as { data: { id: string } }).data.id;
       await viewed({ sessionId: browser.sessionId }, new Date());
       await age(browser.sessionId, 20);
     }
@@ -1042,11 +1051,16 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
   });
 
   it('counts a visit that slides the cookie and stores nothing as activity, written at most once a day', async () => {
-    // A first visit stores the default list and sets the cookie.
+    // A first visit sets the cookie; a save stores the list (A-201: the read stores none).
     const first = await request(app).get('/api/v1/wishlists');
     expect(first.status).toBe(200);
     const { cookie, sessionId } = guestCookieOf(first);
-    const listId = (first.body as { data: { id: string }[] }).data[0]!.id;
+    const kept = await request(app)
+      .post('/api/v1/wishlists')
+      .set('Cookie', cookie)
+      .send({ name: 'Visited' });
+    expect(kept.status).toBe(201);
+    const listId = (kept.body as { data: { id: string } }).data.id;
     const listUpdatedAt = async () =>
       (await prisma.wishlist.findUniqueOrThrow({ where: { id: listId } })).updatedAt;
 

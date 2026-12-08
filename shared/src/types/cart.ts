@@ -213,6 +213,7 @@ export interface WishlistItemDto {
 }
 
 export interface WishlistDto {
+  /** A-201: `DEFAULT_WISHLIST_ID` for a default list nothing has been saved to yet. */
   id: string;
   name: string;
   isDefault: boolean;

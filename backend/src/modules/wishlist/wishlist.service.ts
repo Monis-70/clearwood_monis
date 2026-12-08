@@ -1,7 +1,8 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 
 import { Prisma } from '@prisma/client';
 
+import { DEFAULT_WISHLIST_ID } from '@shared/constants';
 import type {
   WishlistAddItemInput,
   WishlistCreateInput,
@@ -18,7 +19,7 @@ import { runInTransaction, type RunInTransactionOptions } from '../../events/out
 import { wishlistRepository, type WishlistWithItems } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
-import { isGuestActivityStale, type CartOwner } from '../cart/cartIdentity';
+import { cartIdentity, isGuestActivityStale, type CartOwner } from '../cart/cartIdentity';
 import { cartService } from '../cart/cart.service';
 import { parseOptions } from '../cart/cartPricing.service';
 import { assertBuyable } from '../cart/lineFacts';
@@ -48,23 +49,85 @@ async function takeOff(listId: string, item: { id: string; productId: string }):
   }, READ_COMMITTED);
 }
 
-export const wishlistService = {
-  async defaultList(owner: CartOwner): Promise<WishlistWithItems> {
-    const lists = await wishlistRepository.findForOwner(owner);
-    const existing = lists.find((list) => list.isDefault) ?? lists[0];
-    if (existing) return existing;
+const DEFAULT_LIST_NAME = 'My Wishlist';
 
-    return wishlistRepository.create({
-      customerId: owner.customerId,
-      sessionId: owner.sessionId,
-      name: 'My Wishlist',
-      isDefault: true,
-    });
+function ownsList(
+  owner: CartOwner,
+  list: { customerId: string | null; sessionId: string | null },
+): boolean {
+  return owner.customerId
+    ? list.customerId === owner.customerId
+    : Boolean(owner.sessionId) && list.sessionId === owner.sessionId;
+}
+
+/**
+ * A-201 - the id an owner's default list is created under: the owner's own, so of two first saves
+ * at the same moment one inserts the list and the other collides with it and uses it. Keyed with
+ * the cookie secret, so the id says nothing about its owner.
+ */
+function defaultListId(owner: CartOwner): string {
+  const digest = createHmac('sha256', env.CART_COOKIE_SECRET)
+    .update(`wishlist-default:${cartIdentity.ownerKey(owner)}`)
+    .digest('hex');
+  return `w${digest.slice(0, 40)}`;
+}
+
+function isDuplicateKey(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+}
+
+/** A-201 - what an owner with no list is shown: the default list its first save will create. */
+function emptyDefault(): WishlistDto {
+  return {
+    id: DEFAULT_WISHLIST_ID,
+    name: DEFAULT_LIST_NAME,
+    isDefault: true,
+    isPublic: false,
+    shareToken: null,
+    itemCount: 0,
+    items: [],
+    version: 0,
+  };
+}
+
+export const wishlistService = {
+  /** The owner's default list as stored (the one flagged default, else its oldest), or null. */
+  async storedDefault(owner: CartOwner): Promise<WishlistWithItems | null> {
+    if (!owner.customerId && !owner.sessionId) return null;
+    const lists = await wishlistRepository.findForOwner(owner);
+    return lists.find((list) => list.isDefault) ?? lists[0] ?? null;
   },
 
+  /** The owner's default list, created when it has none: only a write that stores calls this. */
+  async defaultList(owner: CartOwner): Promise<WishlistWithItems> {
+    const existing = await this.storedDefault(owner);
+    if (existing) return existing;
+
+    const data = {
+      customerId: owner.customerId,
+      sessionId: owner.sessionId,
+      name: DEFAULT_LIST_NAME,
+      isDefault: true,
+    };
+    const id = defaultListId(owner);
+    try {
+      return await wishlistRepository.create({ id, ...data });
+    } catch (error) {
+      if (!isDuplicateKey(error)) throw error;
+    }
+
+    // A simultaneous first save created it. Otherwise the id is a list this owner no longer has
+    // (a guest list folded into an account at sign-in), and this one takes a fresh id.
+    const created = await wishlistRepository.findById(id);
+    if (created && ownsList(owner, created)) return created;
+    return wishlistRepository.create(data);
+  },
+
+  /** A-201 - a read stores nothing: an owner with no list is shown the empty default list. */
   async list(owner: CartOwner): Promise<WishlistDto[]> {
-    const lists = await wishlistRepository.findForOwner(owner);
-    if (lists.length === 0) return [await this.toDto(await this.defaultList(owner))];
+    const lists =
+      owner.customerId || owner.sessionId ? await wishlistRepository.findForOwner(owner) : [];
+    if (lists.length === 0) return [emptyDefault()];
 
     // A-114 - reading the lists slides a guest's cookie (the controller), so the read is the
     // session's activity too, recorded at most once a step (cart.service `markGuestActive`).
@@ -100,23 +163,28 @@ export const wishlistService = {
     return this.toDto(created);
   },
 
-  /** Ownership is checked here, never assumed from the id the client sent. */
+  /**
+   * Ownership is checked here, never assumed from the id the client sent. A-201: `default` names
+   * the owner's default list once it is stored.
+   */
   async owned(owner: CartOwner, id: string): Promise<WishlistWithItems> {
-    const list = await wishlistRepository.findById(id);
-
-    const isOwner =
-      list !== null &&
-      (owner.customerId
-        ? list.customerId === owner.customerId
-        : Boolean(owner.sessionId) && list.sessionId === owner.sessionId);
+    const list =
+      id === DEFAULT_WISHLIST_ID
+        ? await this.storedDefault(owner)
+        : await wishlistRepository.findById(id);
 
     // 404 rather than 403: a wrong id must not confirm that the list exists.
-    if (!isOwner) throw AppError.notFound('Wishlist not found', { id });
+    if (!list || !ownsList(owner, list)) throw AppError.notFound('Wishlist not found', { id });
     return list;
   },
 
+  /** A write that stores something: `default` is created now when the owner has none (A-201). */
+  async ownedForWrite(owner: CartOwner, id: string): Promise<WishlistWithItems> {
+    return id === DEFAULT_WISHLIST_ID ? this.defaultList(owner) : this.owned(owner, id);
+  },
+
   async update(owner: CartOwner, id: string, input: WishlistUpdateInput): Promise<WishlistDto> {
-    const list = await this.owned(owner, id);
+    const list = await this.ownedForWrite(owner, id);
 
     if (list.version !== input.version) {
       throw new AppError(409, 'STALE_RESOURCE', 'This list changed elsewhere — reload', {
@@ -125,28 +193,29 @@ export const wishlistService = {
       });
     }
 
-    await wishlistRepository.update(id, {
+    await wishlistRepository.update(list.id, {
       ...(input.name === undefined ? {} : { name: input.name }),
       ...(input.isPublic === undefined ? {} : { isPublic: input.isPublic }),
       version: { increment: 1 },
     });
 
-    return this.toDto(await this.owned(owner, id));
+    return this.toDto(await this.owned(owner, list.id));
   },
 
   async remove(owner: CartOwner, id: string): Promise<void> {
-    const list = await this.owned(owner, id);
-    if (list.isDefault) {
+    // A-201 - the alias names the default list, stored or not: never deleted.
+    const list = id === DEFAULT_WISHLIST_ID ? null : await this.owned(owner, id);
+    if (!list || list.isDefault) {
       throw new AppError(422, 'WISHLIST_DEFAULT', 'The default list cannot be deleted');
     }
     // A-129: a deleted list's items stop counting, with the delete (read after it, so an item
     // saved meanwhile is counted off too).
     await runInTransaction(async (tx) => {
-      await wishlistRepository.softDelete(id, tx);
+      await wishlistRepository.softDelete(list.id, tx);
       await catalogOutbox.wishlistCounts(
         tx,
-        { type: 'Wishlist', id },
-        await wishlistRepository.productIdsOn(id, tx),
+        { type: 'Wishlist', id: list.id },
+        await wishlistRepository.productIdsOn(list.id, tx),
       );
     }, READ_COMMITTED);
   },
@@ -156,7 +225,7 @@ export const wishlistService = {
     id: string | null,
     input: WishlistAddItemInput,
   ): Promise<WishlistDto> {
-    const list = id ? await this.owned(owner, id) : await this.defaultList(owner);
+    const list = id ? await this.ownedForWrite(owner, id) : await this.defaultList(owner);
 
     if (list.itemCount >= env.WISHLIST_MAX_ITEMS) {
       throw new AppError(
@@ -289,16 +358,20 @@ export const wishlistService = {
   /* ------------------------------------------------------------- sharing */
 
   async share(owner: CartOwner, id: string): Promise<{ shareToken: string }> {
-    const list = await this.owned(owner, id);
+    const list = await this.ownedForWrite(owner, id);
     const shareToken = list.shareToken ?? randomBytes(16).toString('base64url');
 
-    await wishlistRepository.update(id, { shareToken, isPublic: true, version: { increment: 1 } });
+    await wishlistRepository.update(list.id, {
+      shareToken,
+      isPublic: true,
+      version: { increment: 1 },
+    });
     return { shareToken };
   },
 
   async revokeShare(owner: CartOwner, id: string): Promise<void> {
-    await this.owned(owner, id);
-    await wishlistRepository.update(id, {
+    const list = await this.owned(owner, id);
+    await wishlistRepository.update(list.id, {
       shareToken: null,
       isPublic: false,
       version: { increment: 1 },

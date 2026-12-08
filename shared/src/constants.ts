@@ -255,6 +255,13 @@ export function findIndianState(codeOrName: string): IndianState | undefined {
 export const INDIAN_PHONE_PATTERN = /^(?:\+?91[-\s]?|0)?[6-9]\d{9}$/;
 export const INDIAN_PINCODE_PATTERN = /^[1-9][0-9]{5}$/;
 
+/**
+ * A-201: the id `GET /wishlists` answers for a shopper's default list before anything is saved to
+ * it (a read stores no list). Every `/wishlists/{id}` path takes it for the shopper's default list;
+ * the first write that stores something creates the list and answers it under its own id.
+ */
+export const DEFAULT_WISHLIST_ID = 'default';
+
 /** Strips the country prefix so one customer never has two spellings of the same number. */
 export function normalisePhone(input: string): string {
   const digits = input.replace(/[^\d]/g, '');

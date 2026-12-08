@@ -471,7 +471,10 @@ const withWishlistItems = {
 export type WishlistWithItems = Prisma.WishlistGetPayload<{ include: typeof withWishlistItems }>;
 
 export const wishlistRepository = {
-  findForOwner(owner: { customerId: string | null; sessionId: string | null }) {
+  findForOwner(owner: {
+    customerId: string | null;
+    sessionId: string | null;
+  }): Promise<WishlistWithItems[]> {
     return prisma.wishlist.findMany({
       where: {
         ...notDeleted,

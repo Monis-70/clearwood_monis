@@ -237,6 +237,9 @@ DELETE {{api}}/me/addresses/{{addressId}}
 ### -------------------------------------------------------- wishlists
 
 ### 25. Lists, with live prices and price-drop flags.
+### A-201: a read stores nothing. With no list yet this answers one empty default list under the
+### id `default`; every /wishlists/{id} path takes `default` for your default list, and the first
+### write that stores something (an item, a rename, a share) creates it under its own id.
 # @name lists
 GET {{api}}/wishlists
 

@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 
+import { DEFAULT_WISHLIST_ID } from '@shared/constants';
 import type { IdParam } from '@shared/schemas/common';
 import type {
   AddressCreateInput,
@@ -263,8 +264,19 @@ export const cartController = {
 };
 
 export const wishlistController = {
+  /**
+   * A-201 - a read stores no list. A-202, A-114 - so it writes a guest's cookie (on success) only
+   * when it stands for the session's activity: the session's stored lists, whose visit `list`
+   * records, or a first visit, which has nothing stored that the cookie could outlive (and whose
+   * first saves then share one session). A session that keeps no list keeps its cookie as it was.
+   */
   async list(req: Request, res: Response): Promise<void> {
-    ok(res, await wishlistService.list(ownerForWrite(req, res)));
+    const owner = cartIdentity.resolve(req);
+    const lists = await wishlistService.list(owner);
+    if (!owner.customerId && (owner.isNewSession || lists[0]!.id !== DEFAULT_WISHLIST_ID)) {
+      onSuccess(res, () => cartIdentity.persist(res, owner));
+    }
+    ok(res, lists);
   },
 
   async create(req: Request, res: Response): Promise<void> {

@@ -1,5 +1,7 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { DEFAULT_WISHLIST_ID } from '@shared/constants';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
@@ -141,6 +143,13 @@ class Guest {
   private send(req: request.Test, body?: unknown): Promise<request.Response> {
     const withCookie = this.cookie ? req.set('Cookie', this.cookie) : req;
     return withCookie.send(body ?? {}).then((response) => this.capture(response));
+  }
+
+  get(url: string) {
+    const req = request(app).get(`${API}${url}`);
+    return (this.cookie ? req.set('Cookie', this.cookie) : req).then((response) =>
+      this.capture(response),
+    );
   }
 
   post(url: string, body?: unknown) {
@@ -656,5 +665,130 @@ describe('the product wishlist counter (A-129)', () => {
     expect(moved.status, JSON.stringify(moved.body)).toBe(200);
     expect(await live()).toBe(base);
     expect(await counted()).toBe(base);
+  });
+});
+
+/* ----------------------------------------------------- A-201: a read stores no list */
+
+describe('a read stores no list (A-201)', () => {
+  const EMPTY_DEFAULT: WishlistBody = {
+    id: DEFAULT_WISHLIST_ID,
+    name: 'My Wishlist',
+    isDefault: true,
+    isPublic: false,
+    shareToken: null,
+    itemCount: 0,
+    items: [],
+    version: 0,
+  };
+
+  it('answers a cookieless GET /wishlists with an empty default list and stores nothing', async () => {
+    const before = await prisma.wishlist.count();
+
+    for (let call = 0; call < 3; call += 1) {
+      const read = await request(app).get(`${API}/wishlists`);
+      expect(read.status, JSON.stringify(read.body)).toBe(200);
+      expect(read.body.data).toEqual([EMPTY_DEFAULT]);
+    }
+    expect(await prisma.wishlist.count()).toBe(before);
+  });
+
+  it('answers a customer with no list the same, and stores nothing', async () => {
+    const shopper = await customer('virtual');
+
+    expect(await listsOf(shopper)).toEqual([EMPTY_DEFAULT]);
+    expect(await prisma.wishlist.count({ where: { customerId: shopper.id } })).toBe(0);
+  });
+
+  it('creates the default list on the first save to it, and answers it under its own id', async () => {
+    const guest = new Guest();
+    const [shown] = (await guest.get('/wishlists')).body.data as WishlistBody[];
+
+    const saved = await guest.post(`/wishlists/${shown!.id}/items`, {
+      productId: table.id,
+      variantId: table.variantId,
+    });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+    const list = saved.body.data as WishlistBody;
+    expect(list).toMatchObject({ isDefault: true, itemCount: 1 });
+    expect(list.id).not.toBe(DEFAULT_WISHLIST_ID);
+
+    // The alias goes on naming it, and the next read lists it under its own id.
+    const again = await guest.post(`/wishlists/${DEFAULT_WISHLIST_ID}/items`, {
+      productId: sofa.id,
+      variantId: sofa.variantId,
+    });
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    expect(again.body.data).toMatchObject({ id: list.id, itemCount: 2 });
+    const lists = (await guest.get('/wishlists')).body.data as WishlistBody[];
+    expect(lists.map((entry) => entry.id)).toEqual([list.id]);
+  });
+
+  it('creates one default list when first saves arrive at the same moment', async () => {
+    const shopper = await customer('first-saves');
+
+    // Every save looks for the shopper's lists before any of them creates one.
+    const real = wishlistRepository.findForOwner.bind(wishlistRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(wishlistRepository, 'findForOwner').mockImplementation(async (owner) => {
+      const rows = await real(owner);
+      if (arrived < 3) {
+        arrived += 1;
+        if (arrived === 3) release();
+        await gate;
+      }
+      return rows;
+    });
+
+    try {
+      const answers = await Promise.all(
+        [table, sofa, chair].map((item) =>
+          as(shopper)
+            .post(`/wishlists/${DEFAULT_WISHLIST_ID}/items`)
+            .send({ productId: item.id, variantId: item.variantId }),
+        ),
+      );
+      expect(
+        answers.map((answer) => answer.status),
+        JSON.stringify(answers.map((answer) => answer.body.error ?? null)),
+      ).toEqual([201, 201, 201]);
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    const rows = await prisma.wishlist.findMany({
+      where: { customerId: shopper.id },
+      include: { items: true },
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.items.map((item) => item.productId).sort()).toEqual(
+      [table.id, sofa.id, chair.id].sort(),
+    );
+  });
+
+  it('writes a guest’s cookie on a read only while the read stands for the session (A-202)', async () => {
+    const guestCookie = (response: request.Response) =>
+      cookiesOf(response).some((value) => value.startsWith('cw_cart='));
+    const guest = new Guest();
+
+    // A first visit has nothing stored that a cookie could outlive: the read starts the session.
+    const first = await guest.get('/wishlists');
+    expect(first.status).toBe(200);
+    expect(guestCookie(first)).toBe(true);
+
+    // A session that keeps no list: the read stores and records nothing, so it renews nothing.
+    const again = await guest.get('/wishlists');
+    expect(again.body.data).toEqual([EMPTY_DEFAULT]);
+    expect(guestCookie(again)).toBe(false);
+
+    // Once the session keeps a list, reading it is the session's activity (its visit recorded).
+    const saved = await guest.post(`/wishlists/${DEFAULT_WISHLIST_ID}/items`, {
+      productId: table.id,
+      variantId: table.variantId,
+    });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+    expect(guestCookie(await guest.get('/wishlists'))).toBe(true);
   });
 });

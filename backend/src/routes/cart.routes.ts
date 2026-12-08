@@ -319,7 +319,15 @@ registry.registerPath({
   method: 'get',
   path: `${API_PREFIX}/wishlists`,
   tags: ['Wishlist'],
-  summary: 'Every list the caller owns (a default one is created on first use)',
+  summary: 'Every list the caller owns',
+  description:
+    'A read stores nothing (A-201): a caller with no list is answered one empty default list ' +
+    'under the id `default`. Every `/wishlists/{id}` path takes `default` for the caller’s ' +
+    'default list; the first write that stores something (adding an item, renaming, sharing) ' +
+    'creates it and answers it under its own id. Until then the other paths answer 404 for it, ' +
+    'and deleting it is 422 WISHLIST_DEFAULT like any default list. A guest’s first visit gets ' +
+    'its `cw_cart` cookie here; a guest whose session keeps a list has it renewed; one that keeps ' +
+    'none keeps its cookie as it was (A-202).',
   responses: {
     200: jsonContent(successBodySchema(z.array(anyObject)), 'Wishlists'),
     ...commonErrorResponses,
@@ -540,6 +548,9 @@ registry.registerPath({
   path: `${API_PREFIX}/wishlists/{id}/items`,
   tags: ['Wishlist'],
   summary: 'Add a product to a wishlist',
+  description:
+    'The id `default` names the caller’s default list, created by this save when there is none ' +
+    'yet (A-201); the answer carries the list’s own id.',
   request: { params: idParamSchema, body: jsonContent(wishlistAddItemSchema, 'Item') },
   responses: {
     201: jsonContent(successBodySchema(wishlistSchema), 'Wishlist'),
