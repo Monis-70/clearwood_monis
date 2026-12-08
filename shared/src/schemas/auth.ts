@@ -354,3 +354,12 @@ export const customerSessionListQuerySchema = listQuerySchema.extend({
   includeExpired: booleanQuerySchema.default(false),
 });
 export type CustomerSessionListQuery = z.infer<typeof customerSessionListQuerySchema>;
+
+/**
+ * A-020 (ADM-45): an account's sign-in throttles, one per browser or network, paginated (R5).
+ * The latest failure first unless `sort` says otherwise.
+ */
+export const signInThrottleListQuerySchema = listQuerySchema.extend({
+  sort: z.enum(['lastFailureAt', 'cooldownUntil', 'level']).optional(),
+});
+export type SignInThrottleListQuery = z.infer<typeof signInThrottleListQuerySchema>;

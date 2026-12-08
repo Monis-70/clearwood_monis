@@ -1551,6 +1551,8 @@ export const AUDIT_ACTIONS = [
   'SIGN_IN_THROTTLED',
   /** A-020: failed sign-ins to one account from more than LOGIN_ALARM_CLIENTS clients in a window. */
   'SIGN_IN_ALARM',
+  /** A-020: a super admin (or `npm run auth:clear-lock`) cleared an account's sign-in throttles. */
+  'SIGN_IN_THROTTLE_CLEARED',
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 export const AuditAction = enumFrom(AUDIT_ACTIONS);

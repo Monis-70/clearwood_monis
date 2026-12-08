@@ -257,6 +257,21 @@ Content-Type: application/json
   "version": {{blockedCustomer.response.body.data.version}}
 }
 
+### 17e. A-020 (ADM-45) — where this customer is cooling down after failed sign-ins: one entry per
+###      browser or network (`client` is an IPv4 address or an IPv6 /64) with `failures`, `level`
+###      and `cooldownUntil` (null when none is running). Needs order.customer.read; paginated, the
+###      latest failure first. Their `lockedUntil` (17b) is the latest `cooldownUntil` - the
+###      account itself is never locked.
+GET {{api}}/admin/customers/{{directory.response.body.data.0.id}}/sign-in-throttles?limit=20
+Authorization: Bearer {{adminToken}}
+
+### 17f. Clear them: SUPER_ADMIN only (the bootstrap ADMIN gets 403 FORBIDDEN with
+###      `details.required: ["SUPER_ADMIN"]`). Answers `{ "cleared": n }`; audited
+###      SIGN_IN_THROTTLE_CLEARED. An admin's are at /admin/users/{id}/sign-in-throttles, read with
+###      system.user.read and cleared the same way.
+DELETE {{api}}/admin/customers/{{directory.response.body.data.0.id}}/sign-in-throttles
+Authorization: Bearer {{adminToken}}
+
 ### 18. Sign out (Bearer is CSRF-exempt; the browser sends X-CSRF-Token instead)
 POST {{api}}/admin/auth/logout
 Authorization: Bearer {{adminToken}}

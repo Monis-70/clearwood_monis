@@ -102,6 +102,12 @@ export interface AdminCustomerSummaryDto {
 export interface AdminCustomerDto extends AdminCustomerSummaryDto {
   marketingOptIn: boolean;
   acceptsWhatsapp: boolean;
+  /**
+   * A-020: when the latest sign-in cooldown on this account ends - on ONE browser or network,
+   * which may not be the customer's; null when none is running. The account itself is never
+   * locked: every other device signs in as usual. Each cooldown is in
+   * `GET /admin/customers/{id}/sign-in-throttles`.
+   */
   lockedUntil: string | null;
   /** Why an admin last blocked or unblocked the account, and when. */
   statusReason: string | null;
@@ -212,4 +218,26 @@ export interface SignInCooldownDetails {
   retryAfterSeconds: number;
   /** When the cooldown ends (ISO 8601). */
   until: string;
+}
+
+/**
+ * A-020 (ADM-45): one browser or network's sign-in throttle on an account
+ * (`GET /admin/users/{id}/sign-in-throttles`, `GET /admin/customers/{id}/sign-in-throttles`).
+ */
+export interface SignInThrottleDto {
+  id: string;
+  /** The client: an IPv4 address, or an IPv6 /64 such as `2001:db8:1:2::/64`. */
+  client: string;
+  /** Failed attempts counted since its last cooldown (up to `LOGIN_MAX_ATTEMPTS`). */
+  failures: number;
+  /** Cooldowns served since its last success or 24 quiet hours; the next is 2^level minutes. */
+  level: number;
+  /** When its running cooldown ends; null when none is running. */
+  cooldownUntil: string | null;
+  lastFailureAt: string | null;
+}
+
+/** A-020: `DELETE /admin/{users|customers}/{id}/sign-in-throttles` - how many were cleared. */
+export interface SignInThrottlesClearedDto {
+  cleared: number;
 }

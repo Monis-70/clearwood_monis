@@ -451,7 +451,12 @@ async function eventually(read: () => Promise<number>, expected: number): Promis
 
 /** A SUPER_ADMIN's bearer header, signed in from a client of its own. */
 async function superAdmin(): Promise<{ Authorization: string }> {
-  const { email } = await adminAccount('SUPER_ADMIN');
+  return staff('SUPER_ADMIN');
+}
+
+/** A bearer header for an admin holding `roleCode`, signed in from a client of its own. */
+async function staff(roleCode: string): Promise<{ Authorization: string }> {
+  const { email } = await adminAccount(roleCode);
   const signedIn = await adminSignIn(email, PASSWORD, client());
   expect(signedIn.status).toBe(200);
   return { Authorization: `Bearer ${signedIn.body.data.tokens.accessToken as string}` };
@@ -631,4 +636,95 @@ describe('one-time codes are budgeted per requester, with a high destination cei
     });
     expect((entry as unknown as { reason: string }).reason).toContain(phone);
   }, 60_000);
+});
+
+/* ------------------------------------- staff see the throttles; a super admin clears them */
+
+describe("staff see an account's sign-in throttles, and a super admin clears them (A-020, ADM-45)", () => {
+  const throttlesOf = (kind: 'users' | 'customers', id: string) =>
+    `${API}/admin/${kind}/${id}/sign-in-throttles`;
+
+  it('for an admin account', async () => {
+    const owner = await superAdmin();
+    const manager = await staff('ADMIN');
+    const target = await adminAccount();
+    const [cooling, failing] = [client(), client()];
+    setClock(T0);
+    await fiveWrong(target.email, cooling);
+    setClock(at(T0, 1_000));
+    expect((await adminSignIn(target.email, WRONG, failing)).status).toBe(401);
+    expect((await adminSignIn(target.email, WRONG, failing)).status).toBe(401);
+
+    const listed = await request(app).get(throttlesOf('users', target.id)).set(manager);
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    expect(listed.body.meta).toMatchObject({ page: 1, total: 2, hasNext: false });
+    // The latest failure first.
+    expect(listed.body.data).toEqual([
+      {
+        id: expect.any(String),
+        client: failing,
+        failures: 2,
+        level: 0,
+        cooldownUntil: null,
+        lastFailureAt: at(T0, 1_000).toISOString(),
+      },
+      {
+        id: expect.any(String),
+        client: cooling,
+        failures: env.LOGIN_MAX_ATTEMPTS,
+        level: 1,
+        cooldownUntil: at(T0, env.LOGIN_COOLDOWN_SECONDS * 1000).toISOString(),
+        lastFailureAt: T0.toISOString(),
+      },
+    ]);
+
+    // Only a SUPER_ADMIN clears them.
+    const refused = await request(app).delete(throttlesOf('users', target.id)).set(manager);
+    expect(refused.status).toBe(403);
+    expect(refused.body.error.details.required).toEqual(['SUPER_ADMIN']);
+
+    const cleared = await request(app).delete(throttlesOf('users', target.id)).set(owner);
+    expect(cleared.status, JSON.stringify(cleared.body)).toBe(200);
+    expect(cleared.body.data).toEqual({ cleared: 2 });
+    const audited = await eventually(
+      () =>
+        prisma.auditLog.count({
+          where: { action: 'SIGN_IN_THROTTLE_CLEARED', entityId: target.id },
+        }),
+      1,
+    );
+    expect(audited).toBe(1);
+    expect((await adminSignIn(target.email, PASSWORD, cooling)).status).toBe(200);
+
+    const unknown = await request(app)
+      .get(throttlesOf('users', `nobody-${randomUUID().slice(0, 8)}`))
+      .set(manager);
+    expect(unknown.status).toBe(404);
+  });
+
+  it("for a customer, whose lockedUntil now says when the account's latest cooldown ends", async () => {
+    const owner = await superAdmin();
+    const { id, email } = await customerAccount();
+    const from = client();
+    setClock(T0);
+    for (let attempt = 1; attempt <= env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+      expect((await customerSignIn(email, WRONG, from)).status).toBe(401);
+    }
+
+    const until = at(T0, env.LOGIN_COOLDOWN_SECONDS * 1000).toISOString();
+    const detail = await request(app).get(`${API}/admin/customers/${id}`).set(owner);
+    expect(detail.status).toBe(200);
+    expect(detail.body.data.lockedUntil).toBe(until);
+
+    const listed = await request(app).get(throttlesOf('customers', id)).set(owner);
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    expect(listed.body.data).toMatchObject([{ client: from, cooldownUntil: until }]);
+
+    const cleared = await request(app).delete(throttlesOf('customers', id)).set(owner);
+    expect(cleared.status, JSON.stringify(cleared.body)).toBe(200);
+    expect(cleared.body.data).toEqual({ cleared: 1 });
+    const after = await request(app).get(`${API}/admin/customers/${id}`).set(owner);
+    expect(after.body.data.lockedUntil).toBeNull();
+    expect((await customerSignIn(email, PASSWORD, from)).status).toBe(200);
+  });
 });

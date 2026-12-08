@@ -1,6 +1,10 @@
 import type { Request, Response } from 'express';
 
-import type { AdminCustomerListQuery, CustomerStatusChangeInput } from '@shared/schemas/auth';
+import type {
+  AdminCustomerListQuery,
+  CustomerStatusChangeInput,
+  SignInThrottleListQuery,
+} from '@shared/schemas/auth';
 import type { IdParam } from '@shared/schemas/common';
 
 import { adminCustomerService } from '../modules/customers/adminCustomer.service';
@@ -17,6 +21,24 @@ export const adminCustomerController = {
 
   async get(req: Request, res: Response): Promise<void> {
     ok(res, await adminCustomerService.get((req.params as unknown as IdParam).id));
+  },
+
+  /** A-020 (ADM-45). */
+  async listSignInThrottles(req: Request, res: Response): Promise<void> {
+    const { items, ...page } = await adminCustomerService.signInThrottles(
+      (req.params as unknown as IdParam).id,
+      req.query as unknown as SignInThrottleListQuery,
+    );
+    paginated(res, items, page);
+  },
+
+  /** A-020 (ADM-45). */
+  async clearSignInThrottles(req: Request, res: Response): Promise<void> {
+    const cleared = await adminCustomerService.clearSignInThrottles(
+      req,
+      (req.params as unknown as IdParam).id,
+    );
+    ok(res, { cleared });
   },
 
   async setStatus(req: Request, res: Response): Promise<void> {

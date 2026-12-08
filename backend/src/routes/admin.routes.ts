@@ -16,6 +16,7 @@ import {
   roleCreateSchema,
   roleUpdateSchema,
   sessionListQuerySchema,
+  signInThrottleListQuerySchema,
 } from '@shared/schemas/auth';
 import { idParamSchema } from '@shared/schemas/common';
 
@@ -38,10 +39,12 @@ import {
   authRateLimit,
   optionalAuth,
   requirePermission,
+  requireRole,
   validate,
 } from '../middleware';
 import { IDENTIFY } from '../middleware/authRateLimit';
 import { csrfProtection } from '../modules/auth/csrf.service';
+import { SUPER_ADMIN_ROLE } from '../modules/auth/rbac.service';
 
 const ADMIN_PREFIX = `${API_PREFIX}/admin`;
 
@@ -195,6 +198,50 @@ const THROTTLE_RULES =
   'cooldown is twice as long, at most `LOGIN_LOCK_MINUTES` (15); failures during one do not ' +
   'extend it; `LOGIN_THROTTLE_DECAY_HOURS` (24) without a failure start afresh, and a success ' +
   'or a new password does at once. Never an account-wide lock, and no session ends.';
+
+/** A-020 (ADM-45): one browser or network's sign-in throttle on an account (`SignInThrottleDto`). */
+export const signInThrottleSchema = registry.register(
+  'SignInThrottle',
+  z.object({
+    id: z.string(),
+    client: z
+      .string()
+      .describe('The browser or network: an IPv4 address, or an IPv6 /64 ("2001:db8:1:2::/64").'),
+    failures: z
+      .number()
+      .int()
+      .describe('Failed attempts counted since its last cooldown, up to `LOGIN_MAX_ATTEMPTS`.'),
+    level: z
+      .number()
+      .int()
+      .describe(
+        'Cooldowns served since its last success or `LOGIN_THROTTLE_DECAY_HOURS` without a ' +
+          'failure; the next one is `LOGIN_COOLDOWN_SECONDS` doubled this many times.',
+      ),
+    cooldownUntil: z
+      .string()
+      .nullable()
+      .describe('When its running cooldown ends; null when none is running.'),
+    lastFailureAt: z.string().nullable(),
+  }),
+);
+
+/** A-020 (ADM-45): what clearing an account's sign-in throttles answers. */
+export const signInThrottlesClearedSchema = z.object({
+  cleared: z.number().int().describe('How many browsers or networks were cooling or counting.'),
+});
+
+/** A-020 (ADM-45): how the list and clear routes read, for both realms. */
+export const SIGN_IN_THROTTLES_LIST =
+  'A-020 (ADM-45): one entry per browser or network that failed to sign in to the account ' +
+  '(an IPv4 address, or an IPv6 /64) - the account itself is never locked. Paginated (R5), the ' +
+  'latest failure first unless `sort` (lastFailureAt, cooldownUntil, level). An unknown ' +
+  'account: 404.';
+export const SIGN_IN_THROTTLES_CLEAR =
+  'A-020 (ADM-45): SUPER_ADMIN only (403 FORBIDDEN, `details.required: ["SUPER_ADMIN"]`); ' +
+  'CSRF. Every browser or network cooling down on the account may sign in again at once, and ' +
+  'its SIGN_IN_MANY_CLIENTS entry leaves the attention queue. Audited (SIGN_IN_THROTTLE_CLEARED, ' +
+  'with the clients). An unknown account: 404.';
 
 function path(suffix: string): string {
   return `${ADMIN_PREFIX}${suffix}`;
@@ -399,6 +446,38 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'get',
+  path: path('/users/{id}/sign-in-throttles'),
+  tags: ['Admin management'],
+  summary: 'Where an admin is cooling down after failed sign-ins',
+  description: `Requires \`system.user.read\`. ${SIGN_IN_THROTTLES_LIST}`,
+  request: { params: idParamSchema, query: signInThrottleListQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(signInThrottleSchema)), 'Throttles (paginated)'),
+    ...unauthorised,
+    ...forbidden,
+    404: jsonContent(errorBodySchema, 'No such admin user'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: path('/users/{id}/sign-in-throttles'),
+  tags: ['Admin management'],
+  summary: "Clear an admin's sign-in cooldowns (SUPER_ADMIN)",
+  description: SIGN_IN_THROTTLES_CLEAR,
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(signInThrottlesClearedSchema), 'Cleared'),
+    ...unauthorised,
+    ...forbidden,
+    404: jsonContent(errorBodySchema, 'No such admin user'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
   path: path('/audit-logs'),
   tags: ['Admin management'],
   summary: 'Search the audit trail',
@@ -536,6 +615,23 @@ adminRouter.post(
   requirePermission('system.user.update'),
   validate({ params: idParamSchema, body: adminPasswordSetSchema }),
   asyncHandler(adminManagementController.setPassword),
+);
+
+// A-020 (ADM-45): staff see where an admin is cooling down; only a SUPER_ADMIN clears it.
+adminRouter.get(
+  '/users/:id/sign-in-throttles',
+  authenticate('ADMIN'),
+  requirePermission('system.user.read'),
+  validate({ params: idParamSchema, query: signInThrottleListQuerySchema }),
+  asyncHandler(adminManagementController.listSignInThrottles),
+);
+
+adminRouter.delete(
+  '/users/:id/sign-in-throttles',
+  ...guard,
+  requireRole(SUPER_ADMIN_ROLE),
+  validate({ params: idParamSchema }),
+  asyncHandler(adminManagementController.clearSignInThrottles),
 );
 
 adminRouter.get(

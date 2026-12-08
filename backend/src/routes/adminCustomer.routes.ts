@@ -2,7 +2,11 @@ import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
 import { CUSTOMER_STATUSES } from '@shared/enums';
-import { adminCustomerListQuerySchema, customerStatusChangeSchema } from '@shared/schemas/auth';
+import {
+  adminCustomerListQuerySchema,
+  customerStatusChangeSchema,
+  signInThrottleListQuerySchema,
+} from '@shared/schemas/auth';
 import { idParamSchema } from '@shared/schemas/common';
 
 import { adminCustomerController } from '../controllers/adminCustomer.controller';
@@ -14,12 +18,27 @@ import {
   successBodySchema,
   z,
 } from '../docs/registry';
-import { asyncHandler, authenticate, requirePermission, validate } from '../middleware';
+import {
+  asyncHandler,
+  authenticate,
+  requirePermission,
+  requireRole,
+  validate,
+} from '../middleware';
 import { csrfProtection } from '../modules/auth/csrf.service';
+import { SUPER_ADMIN_ROLE } from '../modules/auth/rbac.service';
+
+import {
+  SIGN_IN_THROTTLES_CLEAR,
+  SIGN_IN_THROTTLES_LIST,
+  signInThrottleSchema,
+  signInThrottlesClearedSchema,
+} from './admin.routes';
 
 /**
  * AG-1 - customers in the admin. Reading needs `order.customer.read`; blocking and unblocking need
- * `order.customer.block`, CSRF and the version last read, and are audited.
+ * `order.customer.block`, CSRF and the version last read, and are audited. A-020 (ADM-45): their
+ * sign-in throttles are read with `order.customer.read` and cleared by a SUPER_ADMIN.
  */
 
 const ADMIN_PREFIX = `${API_PREFIX}/admin`;
@@ -48,7 +67,15 @@ const customerSchema = registry.register(
   customerSummarySchema.extend({
     marketingOptIn: z.boolean(),
     acceptsWhatsapp: z.boolean(),
-    lockedUntil: z.string().nullable(),
+    lockedUntil: z
+      .string()
+      .nullable()
+      .openapi({
+        description:
+          'A-020: when the latest sign-in cooldown on the account ends - on ONE browser or ' +
+          'network, which may not be the customer\u2019s; null when none is running. The account ' +
+          'is never locked: every other device signs in as usual (see /sign-in-throttles).',
+      }),
     statusReason: z.string().nullable(),
     statusChangedAt: z.string().nullable(),
     closedAt: z.string().nullable().openapi({ description: 'Set when the customer closed it' }),
@@ -112,6 +139,37 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/customers/{id}/sign-in-throttles`,
+  tags: ['Admin customers'],
+  summary: 'Admin: where a customer is cooling down after failed sign-ins',
+  description: `Needs \`order.customer.read\`. ${SIGN_IN_THROTTLES_LIST}`,
+  security: [{ adminBearer: [] }],
+  request: { params: idParamSchema, query: signInThrottleListQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(signInThrottleSchema)), 'Throttles (paginated)'),
+    404: jsonContent(errorBodySchema, 'NOT_FOUND'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${ADMIN_PREFIX}/customers/{id}/sign-in-throttles`,
+  tags: ['Admin customers'],
+  summary: "Admin: clear a customer's sign-in cooldowns (SUPER_ADMIN)",
+  description: SIGN_IN_THROTTLES_CLEAR,
+  security: [{ adminBearer: [] }],
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(signInThrottlesClearedSchema), 'Cleared'),
+    403: jsonContent(errorBodySchema, 'FORBIDDEN: only a SUPER_ADMIN clears them'),
+    404: jsonContent(errorBodySchema, 'NOT_FOUND'),
+    ...commonErrorResponses,
+  },
+});
+
 /* ------------------------------------------------------------------ routes */
 
 adminCustomerRouter.get(
@@ -137,4 +195,21 @@ adminCustomerRouter.post(
   requirePermission('order.customer.block'),
   validate({ params: idParamSchema, body: customerStatusChangeSchema }),
   asyncHandler(adminCustomerController.setStatus),
+);
+
+adminCustomerRouter.get(
+  '/customers/:id/sign-in-throttles',
+  authenticate('ADMIN'),
+  requirePermission('order.customer.read'),
+  validate({ params: idParamSchema, query: signInThrottleListQuerySchema }),
+  asyncHandler(adminCustomerController.listSignInThrottles),
+);
+
+adminCustomerRouter.delete(
+  '/customers/:id/sign-in-throttles',
+  authenticate('ADMIN'),
+  csrfProtection('ADMIN'),
+  requireRole(SUPER_ADMIN_ROLE),
+  validate({ params: idParamSchema }),
+  asyncHandler(adminCustomerController.clearSignInThrottles),
 );

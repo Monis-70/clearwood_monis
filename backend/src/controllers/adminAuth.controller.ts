@@ -15,6 +15,7 @@ import type {
   RoleCreateInput,
   RoleUpdateInput,
   SessionListQuery,
+  SignInThrottleListQuery,
 } from '@shared/schemas/auth';
 import type { IdParam } from '@shared/schemas/common';
 
@@ -130,6 +131,22 @@ export const adminManagementController = {
     const { id } = req.params as unknown as IdParam;
     const { newPassword } = req.body as AdminPasswordSetInput;
     ok(res, await adminUserService.setPassword(req, id, newPassword));
+  },
+
+  /** A-020 (ADM-45). */
+  async listSignInThrottles(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as unknown as IdParam;
+    const page = await adminUserService.signInThrottles(
+      id,
+      req.query as unknown as SignInThrottleListQuery,
+    );
+    paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
+  },
+
+  /** A-020 (ADM-45). */
+  async clearSignInThrottles(req: Request, res: Response): Promise<void> {
+    const { id } = req.params as unknown as IdParam;
+    ok(res, { cleared: await adminUserService.clearSignInThrottles(req, id) });
   },
 
   async listRoles(_req: Request, res: Response): Promise<void> {

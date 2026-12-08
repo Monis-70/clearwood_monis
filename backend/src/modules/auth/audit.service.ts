@@ -89,6 +89,7 @@ const DEFAULT_SEVERITY: Partial<Record<AuditAction, AuditSeverity>> = {
   EXPORT: 'NOTICE',
   SIGN_IN_THROTTLED: 'WARNING',
   SIGN_IN_ALARM: 'CRITICAL',
+  SIGN_IN_THROTTLE_CLEARED: 'WARNING',
 };
 
 /** Shallow before/after diff — only the keys that actually changed reach `changesJson`. */

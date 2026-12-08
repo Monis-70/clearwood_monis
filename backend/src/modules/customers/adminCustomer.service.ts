@@ -2,13 +2,22 @@ import type { Customer } from '@prisma/client';
 import type { Request } from 'express';
 
 import type { CustomerStatus } from '@shared/enums';
-import type { AdminCustomerListQuery, CustomerStatusChangeInput } from '@shared/schemas/auth';
-import type { AdminCustomerDto, AdminCustomerSummaryDto } from '@shared/types/auth';
+import type {
+  AdminCustomerListQuery,
+  CustomerStatusChangeInput,
+  SignInThrottleListQuery,
+} from '@shared/schemas/auth';
+import type {
+  AdminCustomerDto,
+  AdminCustomerSummaryDto,
+  SignInThrottleDto,
+} from '@shared/types/auth';
 
 import { adminCustomerRepository } from '../../repositories/adminCustomer.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
 import { auditService } from '../auth/audit.service';
+import { signInThrottleService } from '../auth/signInThrottle.service';
 
 /**
  * AG-1 - customers in the admin: find, view, block and unblock.
@@ -31,12 +40,17 @@ function toSummary(customer: Customer): AdminCustomerSummaryDto {
   };
 }
 
-function toDto(customer: Customer): AdminCustomerDto {
+/**
+ * A-020: `lockedUntil` is when the latest sign-in cooldown on the account ends - on one browser or
+ * network; the account itself is never locked. The legacy column is no longer read.
+ */
+async function toDto(customer: Customer): Promise<AdminCustomerDto> {
+  const cooldownEnd = await signInThrottleService.latestCooldownEnd('CUSTOMER', customer.id);
   return {
     ...toSummary(customer),
     marketingOptIn: customer.marketingOptIn,
     acceptsWhatsapp: customer.acceptsWhatsapp,
-    lockedUntil: customer.lockedUntil?.toISOString() ?? null,
+    lockedUntil: cooldownEnd?.toISOString() ?? null,
     statusReason: customer.statusReason,
     statusChangedAt: customer.statusChangedAt?.toISOString() ?? null,
     closedAt: customer.status === 'CLOSED' ? (customer.deletedAt?.toISOString() ?? null) : null,
@@ -58,6 +72,24 @@ export const adminCustomerService = {
 
   async get(id: string): Promise<AdminCustomerDto> {
     return toDto(await loadOrThrow(id));
+  },
+
+  /** A-020 (ADM-45): the customer's sign-in throttles, one per browser or network. */
+  async signInThrottles(
+    id: string,
+    query: SignInThrottleListQuery,
+  ): Promise<PageResult<SignInThrottleDto>> {
+    await loadOrThrow(id);
+    return signInThrottleService.list('CUSTOMER', id, query);
+  },
+
+  /**
+   * A-020 (ADM-45): a SUPER_ADMIN (the route's guard) clears them, the many-clients alarm with
+   * them. Audited.
+   */
+  async clearSignInThrottles(req: Request, id: string): Promise<number> {
+    await loadOrThrow(id);
+    return signInThrottleService.clearByStaff(req, 'CUSTOMER', id);
   },
 
   async setStatus(

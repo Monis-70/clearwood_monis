@@ -7,8 +7,9 @@ import type {
   AdminUserCreateInput,
   AdminUserListQuery,
   AdminUserUpdateInput,
+  SignInThrottleListQuery,
 } from '@shared/schemas/auth';
-import type { AdminUserDto } from '@shared/types/auth';
+import type { AdminUserDto, SignInThrottleDto } from '@shared/types/auth';
 
 import { mailer } from '../../container';
 import {
@@ -134,6 +135,24 @@ export const adminUserService = {
     const user = await adminUserRepository.findById(id);
     if (!user) throw AppError.notFound('Admin user not found', { id });
     return toAdminUserDto(user);
+  },
+
+  /** A-020 (ADM-45): the admin's sign-in throttles, one per browser or network. */
+  async signInThrottles(
+    id: string,
+    query: SignInThrottleListQuery,
+  ): Promise<PageResult<SignInThrottleDto>> {
+    await this.get(id);
+    return signInThrottleService.list('ADMIN', id, query);
+  },
+
+  /**
+   * A-020 (ADM-45): a SUPER_ADMIN (the route's guard) clears them, the many-clients alarm with
+   * them. Audited.
+   */
+  async clearSignInThrottles(req: Request, id: string): Promise<number> {
+    await this.get(id);
+    return signInThrottleService.clearByStaff(req, 'ADMIN', id);
   },
 
   /**

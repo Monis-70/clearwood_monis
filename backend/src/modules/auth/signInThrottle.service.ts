@@ -3,12 +3,15 @@ import { createHash } from 'node:crypto';
 import type { Request } from 'express';
 
 import type { AuthRealm, PrincipalType } from '@shared/enums';
+import type { SignInThrottleListQuery } from '@shared/schemas/auth';
+import type { SignInThrottleDto } from '@shared/types/auth';
 import type { PaymentAttentionSignInDto } from '@shared/types/order';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { clip } from '../../db/columnSizes';
 import { canonicalIdentifier, clientKey } from '../../middleware/rateLimitKeys';
+import type { PageResult } from '../../repositories/helpers';
 import {
   alarmRealm,
   signInThrottleRepository,
@@ -251,6 +254,59 @@ export const signInThrottleService = {
   /** A person clears the account (a super admin, the operator): every client, and its alarm. */
   clearAccount(realm: AuthRealm, accountId: string): Promise<number> {
     return signInThrottleRepository.clearAccount(realm, accountId);
+  },
+
+  /**
+   * ADM-45: a super admin clears an account's sign-in throttles - every browser or network, and
+   * its many-clients alarm - and the audit trail says who, and which clients.
+   */
+  async clearByStaff(req: Request, realm: AuthRealm, accountId: string): Promise<number> {
+    const clients = await signInThrottleRepository.listForAccount(realm, accountId, {
+      page: 1,
+      limit: 100,
+      order: 'desc',
+    });
+    const cleared = await signInThrottleRepository.clearAccount(realm, accountId);
+    void auditService.recordFromRequest(req, {
+      action: 'SIGN_IN_THROTTLE_CLEARED',
+      entity: ENTITY[realm],
+      entityId: accountId,
+      meta: {
+        cleared,
+        clients: clients.items.map((row) => row.clientLabel),
+        moreClients: Math.max(0, clients.total - clients.items.length),
+      },
+    });
+    return cleared;
+  },
+
+  /** ADM-45: the account's sign-in throttles, one per browser or network (R5). */
+  async list(
+    realm: AuthRealm,
+    accountId: string,
+    query: SignInThrottleListQuery,
+  ): Promise<PageResult<SignInThrottleDto>> {
+    const now = clock.now().getTime();
+    const page = await signInThrottleRepository.listForAccount(realm, accountId, query);
+    return {
+      ...page,
+      items: page.items.map((row) => ({
+        id: row.id,
+        client: row.clientLabel,
+        failures: row.failures,
+        level: row.level,
+        cooldownUntil:
+          row.cooldownUntil && row.cooldownUntil.getTime() > now
+            ? row.cooldownUntil.toISOString()
+            : null,
+        lastFailureAt: row.lastFailureAt?.toISOString() ?? null,
+      })),
+    };
+  },
+
+  /** When the latest cooldown running on any client of the account ends; null when none runs. */
+  latestCooldownEnd(realm: AuthRealm, accountId: string): Promise<Date | null> {
+    return signInThrottleRepository.latestCooldownEnd(realm, accountId, clock.now());
   },
 
   /**

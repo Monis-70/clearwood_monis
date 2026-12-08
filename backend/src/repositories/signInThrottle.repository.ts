@@ -1,6 +1,10 @@
-import type { SignInThrottle } from '@prisma/client';
+import type { Prisma, SignInThrottle } from '@prisma/client';
+
+import type { SignInThrottleListQuery } from '@shared/schemas/auth';
 
 import { prisma } from '../config/prisma';
+
+import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 /**
  * R1 - `SignInThrottle` (A-020, lead decision D5): one row per realm, account and client.
@@ -55,6 +59,13 @@ export interface ThrottleClaim {
 
 /** Doubling past 2^30 changes nothing a cap can show, and keeps the shift inside 64 bits. */
 const MAX_DOUBLINGS = 30;
+
+const SORTABLE = ['lastFailureAt', 'cooldownUntil', 'level'] as const;
+
+export type ThrottleRow = Pick<
+  SignInThrottle,
+  'id' | 'clientLabel' | 'failures' | 'level' | 'cooldownUntil' | 'lastFailureAt'
+>;
 
 export const signInThrottleRepository = {
   /**
@@ -123,12 +134,16 @@ export const signInThrottleRepository = {
     return count;
   },
 
-  /** Every row of the account, its alarm included (a super admin, the operator). */
+  /**
+   * Every row of the account, its alarm included (a super admin, the operator). Answers how many
+   * clients were cleared.
+   */
   async clearAccount(realm: string, accountKey: string): Promise<number> {
-    const { count } = await prisma.signInThrottle.deleteMany({
-      where: { accountKey, realm: { in: [realm, alarmRealm(realm)] } },
-    });
-    return count;
+    const [clients] = await prisma.$transaction([
+      prisma.signInThrottle.deleteMany({ where: { realm, accountKey } }),
+      prisma.signInThrottle.deleteMany({ where: { realm: alarmRealm(realm), accountKey } }),
+    ]);
+    return clients.count;
   },
 
   /** How many clients failed to sign in to the account since `since`. */
@@ -136,6 +151,41 @@ export const signInThrottleRepository = {
     return prisma.signInThrottle.count({
       where: { realm, accountKey, lastFailureAt: { gte: since } },
     });
+  },
+
+  /** ADM-45: the account's clients, one row each, the latest failure first by default (R5). */
+  async listForAccount(
+    realm: string,
+    accountKey: string,
+    query: SignInThrottleListQuery,
+  ): Promise<PageResult<ThrottleRow>> {
+    const where: Prisma.SignInThrottleWhereInput = { realm, accountKey };
+    const [items, total] = await Promise.all([
+      prisma.signInThrottle.findMany({
+        where,
+        select: {
+          id: true,
+          clientLabel: true,
+          failures: true,
+          level: true,
+          cooldownUntil: true,
+          lastFailureAt: true,
+        },
+        orderBy: orderBy(query.sort, query.order, SORTABLE, [{ lastFailureAt: 'desc' }]),
+        ...skipTake(query),
+      }),
+      prisma.signInThrottle.count({ where }),
+    ]);
+    return pageResult(items, total, query);
+  },
+
+  /** When the latest cooldown running at `now` on any of the account's clients ends. */
+  async latestCooldownEnd(realm: string, accountKey: string, now: Date): Promise<Date | null> {
+    const { _max } = await prisma.signInThrottle.aggregate({
+      where: { realm, accountKey, cooldownUntil: { gt: now } },
+      _max: { cooldownUntil: true },
+    });
+    return _max.cooldownUntil;
   },
 
   /** True while the account's alarm has sounded and may not sound again yet. */
