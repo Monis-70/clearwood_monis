@@ -976,6 +976,35 @@ describe('admin pricing CRUD and RBAC', () => {
 
     await as(superAdmin).put('/api/v1/admin/pricing/settings').send({ minOrderValuePaise: 0 });
   });
+
+  it('reads back the tax class shipping is taxed at, beside its rate (A-171)', async () => {
+    const settings = () => as(superAdmin).get('/api/v1/admin/pricing/settings');
+
+    expect((await settings()).body.data).toMatchObject({
+      shippingTaxClassCode: 'GST_18',
+      shippingTaxRateBp: 1800,
+    });
+
+    try {
+      const saved = await as(superAdmin)
+        .put('/api/v1/admin/pricing/settings')
+        .send({ shippingTaxClassCode: 'GST_12' });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      expect(saved.body.data).toMatchObject({
+        shippingTaxClassCode: 'GST_12',
+        shippingTaxRateBp: 1200,
+      });
+
+      expect((await settings()).body.data).toMatchObject({
+        shippingTaxClassCode: 'GST_12',
+        shippingTaxRateBp: 1200,
+      });
+    } finally {
+      await as(superAdmin)
+        .put('/api/v1/admin/pricing/settings')
+        .send({ shippingTaxClassCode: 'GST_18' });
+    }
+  });
 });
 
 describe('generated coupon codes (A-182)', () => {

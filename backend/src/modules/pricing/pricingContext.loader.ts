@@ -84,15 +84,36 @@ const SETTING_DEFAULTS: PricingSettings = {
   minOrderValuePaise: 0,
 };
 
-async function readSettings(): Promise<PricingSettings> {
+/** The class shipping is taxed at while the setting was never stored (the seed stores it). */
+const DEFAULT_SHIPPING_TAX_CLASS_CODE = 'GST_18';
+
+/** What the pricing settings rows hold: the engine's settings and the code the admin chose. */
+interface StoredSettings {
+  settings: PricingSettings;
+  /** A-171 - the engine reads only its rate (`settings.shippingTaxRateBp`). */
+  shippingTaxClassCode: string;
+}
+
+/** One cached load, so the code and the rate an admin reads always belong together. */
+function readStored(): Promise<StoredSettings> {
   return cache.wrap(
-    `${PRICING_CACHE_PREFIXES.settings}v1`,
+    `${PRICING_CACHE_PREFIXES.settings}v2`,
     env.PRICING_CACHE_TTL_SECONDS,
     loadSettings,
   );
 }
 
-async function loadSettings(): Promise<PricingSettings> {
+async function readSettings(): Promise<PricingSettings> {
+  return (await readStored()).settings;
+}
+
+/** A-171 - the settings as the admin edits them: the engine's, and the class shipping is taxed at. */
+async function readAdminSettings(): Promise<PricingSettings> {
+  const stored = await readStored();
+  return { ...stored.settings, shippingTaxClassCode: stored.shippingTaxClassCode };
+}
+
+async function loadSettings(): Promise<StoredSettings> {
   const rows = await prisma.appSetting.findMany({ where: { group: 'pricing' } });
   const byKey = new Map(rows.map((row) => [row.key, row.value]));
 
@@ -106,9 +127,11 @@ async function loadSettings(): Promise<PricingSettings> {
   };
   const str = (key: string, fallback: string) => byKey.get(key) ?? fallback;
 
-  const shippingTaxClass = await taxService.findByCode(
-    str('pricing.shipping_tax_class_code', 'GST_18'),
+  const shippingTaxClassCode = str(
+    'pricing.shipping_tax_class_code',
+    DEFAULT_SHIPPING_TAX_CLASS_CODE,
   );
+  const shippingTaxClass = await taxService.findByCode(shippingTaxClassCode);
 
   const settings: PricingSettings = {
     pricesIncludeTax: bool('pricing.prices_include_tax', SETTING_DEFAULTS.pricesIncludeTax),
@@ -128,7 +151,7 @@ async function loadSettings(): Promise<PricingSettings> {
     minOrderValuePaise: num('pricing.min_order_value_paise', SETTING_DEFAULTS.minOrderValuePaise),
   };
 
-  return settings;
+  return { settings, shippingTaxClassCode };
 }
 
 /** The customer's group, or the default one when they have none. */
@@ -245,6 +268,8 @@ async function buildCategoryExpansion(allCategoryIds: string[]): Promise<Map<str
 
 export const pricingContextLoader = {
   readSettings,
+
+  readAdminSettings,
 
   /** Prompt 7 needs the group a request will be priced under before it asks for a quote. */
   resolveCustomerGroup,

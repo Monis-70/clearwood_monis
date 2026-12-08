@@ -105,7 +105,8 @@ X-CSRF-Token: {{csrf}}
 ### 12. Explain every rule that could ever touch one product
 GET {{api}}/admin/pricing/explain/{{productId}}
 
-### 13. Pricing settings
+### 13. Pricing settings. A-171: `shippingTaxClassCode` names the tax class shipping is taxed at
+### (the code the PUT takes), `shippingTaxRateBp` its rate.
 GET {{api}}/admin/pricing/settings
 
 ### 14. Create a coupon

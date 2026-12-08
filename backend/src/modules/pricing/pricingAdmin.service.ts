@@ -962,7 +962,7 @@ const SETTING_KEYS: Record<keyof PricingSettingsUpdateInput, { key: string; type
 
 export const pricingSettingsService = {
   read(): Promise<PricingSettings> {
-    return pricingContextLoader.readSettings();
+    return pricingContextLoader.readAdminSettings();
   },
 
   async update(input: PricingSettingsUpdateInput): Promise<PricingSettings> {

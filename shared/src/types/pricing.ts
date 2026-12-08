@@ -144,6 +144,12 @@ export interface PricingSettings {
   defaultPlaceOfSupply: string;
   shippingTaxable: boolean;
   shippingTaxRateBp: number;
+  /**
+   * A-171 - the tax class shipping is taxed at, as `PUT /admin/pricing/settings` takes it; its
+   * rate is `shippingTaxRateBp`. Answered by `GET /admin/pricing/settings`; the engine reads only
+   * the rate, so a pricing context does not carry it.
+   */
+  shippingTaxClassCode?: string;
   roundTotalToRupee: boolean;
   freeShippingThresholdPaise: number;
   showSavingsBadge: boolean;

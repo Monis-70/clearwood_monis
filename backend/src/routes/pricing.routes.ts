@@ -149,6 +149,24 @@ const serviceabilitySchema = registry.register(
   }),
 );
 
+const pricingSettingsDtoSchema = registry.register(
+  'PricingSettings',
+  z.object({
+    pricesIncludeTax: z.boolean(),
+    sellerStateCode: z.string(),
+    defaultPlaceOfSupply: z.string(),
+    shippingTaxable: z.boolean(),
+    shippingTaxRateBp: z.number().int(),
+    shippingTaxClassCode: z
+      .string()
+      .describe('A-171: the tax class shipping is taxed at; its rate is shippingTaxRateBp'),
+    roundTotalToRupee: z.boolean(),
+    freeShippingThresholdPaise: z.number().int(),
+    showSavingsBadge: z.boolean(),
+    minOrderValuePaise: z.number().int(),
+  }),
+);
+
 registry.registerPath({
   method: 'get',
   path: `${API_PREFIX}/catalog/products/{slug}/price`,
@@ -255,8 +273,12 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/pricing/settings`,
   tags: ['Pricing'],
   summary: 'Read the pricing and GST settings',
+  description:
+    'What `PUT /admin/pricing/settings` stores, as checkout reads it. A-171: ' +
+    '`shippingTaxClassCode` is the tax class shipping is taxed at (the code PUT takes) and ' +
+    '`shippingTaxRateBp` its rate.',
   responses: {
-    200: jsonContent(successBodySchema(z.record(z.any())), 'Pricing settings'),
+    200: jsonContent(successBodySchema(pricingSettingsDtoSchema), 'Pricing settings'),
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,
