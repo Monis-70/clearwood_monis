@@ -5,6 +5,11 @@ import { log, prisma } from './context';
 /**
  * The eight order-lifecycle emails.
  *
+ * The ninth, ORDER_CONFIRMED_COD (A-183: a cash-on-delivery order, confirmed with nothing paid),
+ * ships in the migration `20261208125000_cod_confirmation_template`: a deploy runs migrations, never
+ * this seed, and every install runs that migration before seeding. Change its wording there for
+ * new installs, and through the admin for existing ones.
+ *
  * Only tokens listed in `orderContext` (notification.service.ts) may appear here. An unknown
  * `{{token}}` throws outside production, so a typo in this file fails the test run rather than
  * reaching a customer.

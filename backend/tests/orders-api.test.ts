@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
-import { payment as paymentDriver } from '../src/container';
+import { mailer, payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -1061,6 +1061,44 @@ describe('cash on delivery', () => {
     expect(
       await prisma.paymentTransfer.count({ where: { payment: { orderId: order.orderId } } }),
     ).toBe(0);
+  });
+
+  it('sends a COD order one confirmation naming the amount due on delivery, never a payment (A-183)', async () => {
+    const send = vi.spyOn(mailer, 'send');
+    let order: PlacedOrder;
+    let sent: { subject: string; text: string }[];
+    try {
+      order = await placeOrder({
+        slug: 'konark-storage-bench',
+        provider: 'COD',
+        contact: newGuest(),
+      });
+    } finally {
+      // Read the calls BEFORE restoring: mockRestore() clears them.
+      sent = send.mock.calls.map(([message]) => message as { subject: string; text: string });
+      send.mockRestore();
+    }
+
+    const row = await orderRepository.findById(order.orderId);
+    expect(row!.duePaise).toBeGreaterThan(0);
+    const due = `₹${(row!.duePaise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
+
+    const events = async () =>
+      (await prisma.notificationLog.findMany({ where: { orderId: order.orderId } })).map(
+        (log) => log.event,
+      );
+    // One email, the COD confirmation: neither "we will confirm it once the payment is settled"
+    // (ORDER_PLACED) nor "your payment has been received" (ORDER_CONFIRMED).
+    expect(await events()).toEqual(['ORDER_CONFIRMED_COD']);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toContain(due);
+    expect(sent[0]!.text).toContain(order.orderNumber);
+    expect(sent[0]!.text).not.toMatch(/received|settled/i);
+
+    // The step running again (a retry, a second runner) sends nothing more.
+    await prisma.order.update({ where: { id: order.orderId }, data: { followUpAt: new Date() } });
+    await processFollowUps();
+    expect(await events()).toEqual(['ORDER_CONFIRMED_COD']);
   });
 
   /** The Phase 3 sweep (class 5): a crash between confirming and selling may cost no unit. */

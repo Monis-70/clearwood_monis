@@ -551,6 +551,7 @@ export const NOTIFICATION_EVENTS = [
   'RETURN_IN_TRANSIT',
   'RETURN_RECEIVED',
   'REFUND_PROCESSED',
+  'ORDER_CONFIRMED_COD', // TEMPLATED (A-183): a cash-on-delivery order, confirmed with nothing paid
 ] as const;
 export type NotificationEvent = (typeof NOTIFICATION_EVENTS)[number];
 export const NotificationEvent = enumFrom(NOTIFICATION_EVENTS);
@@ -566,6 +567,7 @@ export const TEMPLATED_NOTIFICATION_EVENTS = [
   'ORDER_DELIVERED',
   'ORDER_CANCELLED',
   'INVOICE_ISSUED',
+  'ORDER_CONFIRMED_COD',
 ] as const satisfies readonly NotificationEvent[];
 export type TemplatedNotificationEvent = (typeof TEMPLATED_NOTIFICATION_EVENTS)[number];
 

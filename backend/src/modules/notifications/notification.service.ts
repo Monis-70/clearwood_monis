@@ -69,6 +69,8 @@ export async function orderContext(orderId: string): Promise<{
       paymentStatus: order.paymentStatus,
       orderTotal: rupees(order.grandTotalPaise),
       paidAmount: rupees(order.paidPaise),
+      // A-183 - what a cash-on-delivery shopper pays at the door.
+      amountDue: rupees(order.duePaise),
       itemCount: String(order.items.length),
       // The day the customer placed it, as they would say it: the IST calendar day.
       placedAt: order.placedAt ? istDateString(order.placedAt) : '',

@@ -125,14 +125,22 @@ export const orderFollowUpService = {
       }
     }
 
-    // The confirmation email follows a payment - its template says the money arrived - so a
-    // cash-on-delivery order, confirmed with nothing paid, is not sent it (A-183 records the gap).
-    if (
-      live &&
-      order.confirmedPaymentId &&
-      !(await notificationRepository.hasLogFor('ORDER_CONFIRMED', order.id))
-    ) {
-      await notificationService.dispatch('ORDER_CONFIRMED', { orderId: order.id });
+    // The confirmation email, once. A paid order's says the money arrived; a cash-on-delivery
+    // order, confirmed with nothing paid, gets its own, naming the amount due at the door (A-183).
+    // Either one sent, tried or skipped means no other is ever sent for the order.
+    if (live) {
+      const event = order.confirmedPaymentId
+        ? 'ORDER_CONFIRMED'
+        : (await paymentRepository.codPaymentFor(order.id))
+          ? 'ORDER_CONFIRMED_COD'
+          : null;
+      if (
+        event &&
+        !(await notificationRepository.hasLogFor('ORDER_CONFIRMED', order.id)) &&
+        !(await notificationRepository.hasLogFor('ORDER_CONFIRMED_COD', order.id))
+      ) {
+        await notificationService.dispatch(event, { orderId: order.id });
+      }
     }
   },
 };

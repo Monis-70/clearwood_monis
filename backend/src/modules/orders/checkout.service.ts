@@ -1924,8 +1924,12 @@ export const checkoutService = {
 
     logger.info({ orderId: order.id, orderNumber }, 'order placed, awaiting payment');
 
-    // After the commit, and unable to fail the placement. See notification.service.
-    await notificationService.dispatch('ORDER_PLACED', { orderId: order.id });
+    // After the commit, and unable to fail the placement. See notification.service. A
+    // cash-on-delivery order is confirmed at once and its confirmation is its only email (A-183):
+    // "we will confirm it as soon as the payment is settled" would not be true of it.
+    if (args.provider !== 'COD') {
+      await notificationService.dispatch('ORDER_PLACED', { orderId: order.id });
+    }
 
     return order;
   },
