@@ -13,6 +13,8 @@ import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { privateStorage } from '../src/container';
 import { privateLocalDir } from '../src/drivers/storage/private.storage';
+import { outbox } from '../src/events/outbox';
+import { deliver } from '../src/events/outboxDelivery';
 import { JOB_CODES } from '../src/jobs/codes';
 import { adminJobsJob, scheduledJobs } from '../src/jobs/definitions';
 import { runJob, type JobDefinition } from '../src/jobs/jobRunner';
@@ -703,6 +705,53 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     expect(await items([goneList.id])).toBe(0);
     expect((await request(app).get(sharedLink)).status).toBe(404);
     expect(await prisma.cart.count({ where: { id: goneCart.id } })).toBe(1);
+  });
+
+  it('recounts the products a purged guest list held, so popularity never counts a list that is gone (A-129)', async () => {
+    const product = (key: string) =>
+      prisma.product.create({
+        data: {
+          sku: `RT-${key}-${unique()}`,
+          slug: `rt-${key}-${unique()}`,
+          name: `Retained ${key}`,
+        },
+      });
+    const held = await product('held');
+    const forgotten = await product('forgotten');
+    const old = ago(GUEST_WINDOW + MINUTE);
+    const list = (productId: string, deletedAt: Date | null) =>
+      prisma.wishlist.create({
+        data: {
+          sessionId: `gone-${unique()}`,
+          itemCount: 1,
+          createdAt: old,
+          updatedAt: old,
+          deletedAt,
+          items: { create: { productId, lineKey: digest(), createdAt: old, updatedAt: old } },
+        },
+      });
+    // The counts the storefront ranks by: a live list's item counts, a deleted list's does not.
+    const live = await list(held.id, null);
+    const deleted = await list(forgotten.id, old);
+    await prisma.productStat.create({ data: { productId: held.id, wishlistCount: 1 } });
+    const since = new Date(Date.now() - 1_000);
+
+    await purge();
+    await outbox.settled();
+    await deliver({ owner: `retention-${unique()}`, includeWorkerOnly: true });
+
+    expect(await prisma.wishlist.count({ where: { id: { in: [live.id, deleted.id] } } })).toBe(0);
+    const stat = await prisma.productStat.findUniqueOrThrow({ where: { productId: held.id } });
+    expect(stat.wishlistCount).toBe(0);
+    // A deleted list's items counted for nothing: its purge announces no recount.
+    const announced = (
+      await prisma.outboxEvent.findMany({
+        where: { topic: 'wishlist.changed', createdAt: { gte: since } },
+        select: { payloadJson: true },
+      })
+    ).flatMap((row) => (JSON.parse(row.payloadJson) as { productIds: string[] }).productIds);
+    expect(announced).toContain(held.id);
+    expect(announced).not.toContain(forgotten.id);
   });
 
   it('pages past the rows of sessions still in use within one run, a bounded batch at a time', async () => {

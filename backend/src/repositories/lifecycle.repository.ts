@@ -1,8 +1,10 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 
 import type { ImportStatus, JobKind, JobStatus, SearchIndexJobStatus } from '@shared/enums';
 
 import { prisma } from '../config/prisma';
+import { catalogOutbox } from '../events/catalogOutbox';
+import { runInTransaction, type RunInTransactionOptions } from '../events/outbox';
 
 /**
  * A-114 - the retention purge's statements (SYSTEM_DESIGN §9) and the stuck-job reaper's, R1.
@@ -48,6 +50,11 @@ const REINDEXES_IN_PROGRESS: SearchIndexJobStatus[] = ['PENDING', 'RUNNING'];
 
 /** An admin job its runner still looks after (A-132): never purged, never the reaper's. */
 const LIVE_ADMIN_JOBS: JobStatus[] = ['QUEUED', 'RUNNING'];
+
+/** READ COMMITTED, like every write that recounts wishlists: a recount reads what committed. */
+const READ_COMMITTED: RunInTransactionOptions = {
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+};
 
 /**
  * Where a purge that skips rows it must keep starts its next batch: just after the last row its
@@ -451,10 +458,12 @@ export const retentionRepository = {
 
   /**
    * A guest's lists (no customer), deleted, shared or neither, whose session stored nothing since
-   * `idleBefore`; their items go with them (cascade). Through `(customerId, updatedAt)` (migration
-   * 20261208210000). A shared list goes with its session too: reading it by its link stores
-   * nothing, so it never keeps the list (lead decision, Phases 4-5). A batch holds at most `limit`
-   * rows, lists and items together, and at least one list.
+   * `idleBefore`; their items go with them (cascade), and the products the live ones held are
+   * recounted without them (A-129, `wishlist.changed` in the delete's transaction, as every other
+   * removal does). Through `(customerId, updatedAt)` (migration 20261208210000). A shared list
+   * goes with its session too: reading it by its link stores nothing, so it never keeps the list
+   * (lead decision, Phases 4-5). A batch holds at most `limit` rows, lists and items together, and
+   * at least one list.
    */
   async guestWishlists(
     idleBefore: Date,
@@ -494,11 +503,28 @@ export const retentionRepository = {
       last = list;
     }
 
-    const deleted = await deleteIds(ids, (batch) =>
-      prisma.wishlist.deleteMany({
-        where: { id: { in: batch }, customerId: null, updatedAt: { lt: idleBefore } },
-      }),
-    );
+    const deleted =
+      ids.length === 0
+        ? 0
+        : await runInTransaction(async (tx) => {
+            const purgeable = { customerId: null, updatedAt: { lt: idleBefore } };
+            // A-129: the products these lists held stop counting with them; a deleted list's
+            // items counted for nothing (`recountWishlists`), so they announce nothing.
+            const wishedFor = await tx.wishlistItem.findMany({
+              where: { wishlistId: { in: ids }, wishlist: { ...purgeable, deletedAt: null } },
+              select: { productId: true },
+              distinct: ['productId'],
+            });
+            const { count } = await tx.wishlist.deleteMany({
+              where: { id: { in: ids }, ...purgeable },
+            });
+            await catalogOutbox.wishlistCounts(
+              tx,
+              { type: 'Wishlist', id: ids[0]! },
+              wishedFor.map((row) => row.productId),
+            );
+            return count;
+          }, READ_COMMITTED);
     return { deleted, next: more ? { at: last.updatedAt, id: last.id } : null };
   },
 };
