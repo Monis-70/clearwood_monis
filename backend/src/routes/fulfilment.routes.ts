@@ -321,7 +321,8 @@ registry.registerPath({
   summary: 'Admin: cancel a shipment',
   description:
     'Before pickup this is ours to decide. After pickup the courier owns the parcel, so the ' +
-    'shipment moves to CANCELLATION_REQUESTED and waits. A cancelled COD parcel collects nothing: ' +
+    'shipment moves to CANCELLATION_REQUESTED and waits - in transit, out for delivery or after a ' +
+    'failed attempt alike (A-087). A cancelled COD parcel collects nothing: ' +
     'its amount moves to a parcel still going to the customer, in the same transaction (A-007).',
   security: [{ adminBearer: [] }],
   request: {

@@ -36,9 +36,17 @@ export const SHIPMENT_TRANSITIONS: Record<ShipmentStatus, ShipmentStatus[]> = {
     'LOST',
     'CANCELLATION_REQUESTED',
   ],
-  OUT_FOR_DELIVERY: ['DELIVERED', 'UNDELIVERED', 'IN_TRANSIT', 'LOST'],
+  // A-087 - a parcel at the customer's door can still be stopped: asked, never decided by us.
+  OUT_FOR_DELIVERY: ['DELIVERED', 'UNDELIVERED', 'IN_TRANSIT', 'LOST', 'CANCELLATION_REQUESTED'],
   // A failed attempt is not the end: couriers reattempt, usually twice.
-  UNDELIVERED: ['OUT_FOR_DELIVERY', 'IN_TRANSIT', 'DELIVERED', 'RTO_INITIATED', 'LOST'],
+  UNDELIVERED: [
+    'OUT_FOR_DELIVERY',
+    'IN_TRANSIT',
+    'DELIVERED',
+    'RTO_INITIATED',
+    'LOST',
+    'CANCELLATION_REQUESTED',
+  ],
   RTO_INITIATED: ['RTO_DELIVERED', 'IN_TRANSIT', 'LOST'],
   CANCELLATION_REQUESTED: ['CANCELLED', 'IN_TRANSIT', 'DELIVERED', 'RTO_INITIATED'],
   // Terminal.

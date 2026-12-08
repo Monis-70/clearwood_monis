@@ -741,3 +741,22 @@ describe('the order follows its parcels in the same transaction, and on every re
     });
   });
 });
+
+/* ------------------------- A-087: a parcel at the customer's door can still be stopped */
+
+describe('a parcel out for delivery or after a failed attempt can be stopped (A-087)', () => {
+  it.each([
+    ['OUT_FOR_DELIVERY', ['PICKED_UP', 'OUT_FOR_DELIVERY']],
+    ['UNDELIVERED', ['PICKED_UP', 'OUT_FOR_DELIVERY', 'UNDELIVERED']],
+  ] as const)('asks the courier to stop a parcel %s', async (_status, steps) => {
+    const parcel = await parcelThrough([...steps]);
+
+    const stopped = await post(`/shipments/${enc(parcel.shipmentNumber)}/cancel`, {
+      reason: 'The customer asked us to stop it',
+    });
+    expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+    expect(stopped.body.data.status).toBe('CANCELLATION_REQUESTED');
+    // Still with the courier: the order says shipped, and nothing is put back on sale yet.
+    expect((await orderRepository.findById(parcel.orderId))!.status).toBe('SHIPPED');
+  });
+});

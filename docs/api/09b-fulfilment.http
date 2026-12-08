@@ -173,3 +173,33 @@ GET {{api}}/admin/reports?kind=GST_HSN_SUMMARY&from=2026-12-01&to=2026-12-31&for
 ### 17. The shipment queue for one day: `from` and `to` are IST calendar days here too, `to`
 ### keeping the whole day (an ISO instant is used as given, and the end is exclusive).
 GET {{api}}/admin/shipments?from=2026-12-08&to=2026-12-08
+
+### ------------------------------- a parcel that comes back, or is stopped (A-043, A-087)
+### For a paid order whose only parcel was refused: moved (POST /admin/shipments/{n}/status) through
+### PICKED_UP, IN_TRANSIT, RTO_INITIATED and RTO_DELIVERED. Paste the order's number and id.
+
+@refusedOrderNumber = CW/2026-27/000004
+@refusedOrderId = paste-the-order-id
+@outShipment = CWS/2026-27/000005
+
+### 18. The order is PROCESSING again (it followed its parcel back: nothing is with a courier) and
+### its `allowedActions` offer SHIP and CANCEL. A LOST parcel keeps the order SHIPPED instead, with
+### SHIP but no CANCEL: lost goods are never put back on sale.
+GET {{api}}/admin/orders/{{refusedOrderId}}
+
+### 19. Ship the returned units again: the RTO_DELIVERED parcel no longer counts against the order,
+### so this drafts them all (before A-043: 422 SHIPMENT_EMPTY). Or cancel the order instead
+### (POST /admin/orders/{id}/cancel): the goods are back, so they go back on sale.
+POST {{api}}/admin/orders/{{refusedOrderNumber}}/shipments
+Content-Type: application/json
+Idempotency-Key: redispatch-after-rto-0001
+
+{ "manual": true }
+
+### 20. Stop a parcel the courier has out for delivery, or after a failed attempt: it moves to
+### CANCELLATION_REQUESTED and waits for the courier (before A-087: 409
+### SHIPMENT_TRANSITION_INVALID). The order says SHIPPED while the courier still has it.
+POST {{api}}/admin/shipments/{{outShipment}}/cancel
+Content-Type: application/json
+
+{ "reason": "The customer asked us to stop it" }
