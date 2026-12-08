@@ -55,6 +55,7 @@ import {
   type PincodeRangeWithZone,
 } from '../../repositories/shippingPincodeRange.repository';
 import { updateVersioned } from '../../repositories/versioned';
+import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { isUniqueViolation } from '../../utils/prismaErrors';
@@ -981,24 +982,22 @@ export const pricingSettingsService = {
       );
     }
 
-    for (const [field, value] of Object.entries(input)) {
-      if (value === undefined) continue;
+    const rows = Object.entries(input).flatMap(([field, value]) => {
       const mapping = SETTING_KEYS[field as keyof PricingSettingsUpdateInput];
-      if (!mapping) continue;
-
-      await prisma.appSetting.upsert({
-        where: { key: mapping.key },
-        update: { value: String(value) },
-        create: {
+      if (value === undefined || !mapping) return [];
+      return [
+        {
           key: mapping.key,
           value: String(value),
           group: 'pricing',
           valueType: mapping.type,
           isPublic: PUBLIC_SETTING_KEYS.has(mapping.key),
         },
-      });
-    }
+      ];
+    });
 
+    // A-146: together, with the outbox row that drops the public settings and tells the storefront.
+    await settingService.write('pricing', rows);
     await touchedCheckout();
     return this.read();
   },

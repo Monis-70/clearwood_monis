@@ -2,7 +2,6 @@ import type { CatalogSettingsUpdateInput } from '@shared/schemas/catalogAdmin';
 import type { AdminCatalogSettingsDto } from '@shared/types/catalogAdmin';
 
 import { logger } from '../../config/logger';
-import { settingWriteRepository } from '../../repositories/content.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { categoryService } from '../../services/category.service';
 import { settingService } from '../../services/setting.service';
@@ -79,12 +78,14 @@ export const catalogSettingsService = {
       writes.push(['badges', JSON.stringify(merged)]);
     }
 
-    for (const [field, value] of writes) {
-      const { key, valueType, isPublic } = KEYS[field];
-      await settingWriteRepository.upsert(key, value, valueType, 'catalog', isPublic);
-    }
-
-    await settingService.invalidate();
+    // A-146: together, with the outbox row that drops the public settings and tells the storefront.
+    await settingService.write(
+      'catalog',
+      writes.map(([field, value]) => {
+        const { key, valueType, isPublic } = KEYS[field];
+        return { key, value, valueType, group: 'catalog', isPublic };
+      }),
+    );
     await catalogCacheService.invalidateStorefrontSettings();
     // Badges and the new-arrival window are judged on every card, CMS blocks included.
     await catalogCacheService.invalidateCategoryMerchandising();

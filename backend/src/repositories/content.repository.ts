@@ -155,22 +155,3 @@ export const navigationAdminRepository = {
     });
   },
 };
-
-export const settingWriteRepository = {
-  upsert(key: string, value: string, valueType: string, group: string, isPublic: boolean) {
-    return prisma.appSetting.upsert({
-      where: { key },
-      create: { key, value, valueType, group, isPublic },
-      update: { value },
-    });
-  },
-
-  findByKeys(keys: string[]) {
-    return prisma.appSetting.findMany({ where: { key: { in: keys } } });
-  },
-
-  /** An optional setting (BC-35, BC-38) is absent while unset, so clearing it removes the row. */
-  remove(key: string) {
-    return prisma.appSetting.deleteMany({ where: { key } });
-  },
-};

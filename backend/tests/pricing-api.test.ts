@@ -1,5 +1,7 @@
 import type * as cryptoModule from 'node:crypto';
 import { randomInt } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -7,8 +9,12 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { cache } from '../src/container';
+import { outbox } from '../src/events/outbox';
+import { deliver, startOutboxDelivery } from '../src/events/outboxDelivery';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { storefrontRevalidator } from '../src/services/storefrontRevalidation.service';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 
@@ -1153,5 +1159,123 @@ describe('cache invalidation', () => {
     expect(after.body.data.grandTotalPaise).toBeLessThan(beforeTotal);
 
     await as(superAdmin).delete(`/api/v1/admin/catalog/price-adjustments/${created.body.data.id}`);
+  });
+});
+
+describe('public settings after a settings write (A-146)', () => {
+  const THRESHOLD = 'pricing.free_shipping_threshold_paise';
+  const publicSettings = async (group?: string) => {
+    const response = await request(app)
+      .get('/api/v1/settings/public')
+      .query(group ? { group } : {});
+    expect(response.status).toBe(200);
+    return response.body.data as Record<string, unknown>;
+  };
+  const settingsEvents = (aggregateId: string) =>
+    prisma.outboxEvent.findMany({
+      where: { topic: 'settings.changed', aggregateId },
+      orderBy: { createdAt: 'desc' },
+    });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    startOutboxDelivery();
+    await outbox.settled();
+  });
+
+  it('shows a new free-delivery threshold in GET /settings/public at once', async () => {
+    // Read, and so cached, before the change: the storefront reads this map.
+    expect((await publicSettings())[THRESHOLD]).toBe(5_000_000);
+
+    try {
+      const saved = await as(superAdmin)
+        .put('/api/v1/admin/pricing/settings')
+        .send({ freeShippingThresholdPaise: 7_500_000 });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+
+      expect((await publicSettings())[THRESHOLD]).toBe(7_500_000);
+    } finally {
+      await as(superAdmin)
+        .put('/api/v1/admin/pricing/settings')
+        .send({ freeShippingThresholdPaise: 5_000_000 });
+    }
+  });
+
+  it('commits the cache drop and the storefront revalidation with the write, for the drain to deliver', async () => {
+    const revalidate = vi.spyOn(storefrontRevalidator, 'request');
+    const stale = await publicSettings();
+    expect(stale[THRESHOLD]).toBe(5_000_000);
+
+    // A process that dies right after its commit delivers nothing, and another process may still
+    // hold the map it cached before the write.
+    outbox.setDeliverer(null);
+    try {
+      const saved = await as(superAdmin)
+        .put('/api/v1/admin/pricing/settings')
+        .send({ freeShippingThresholdPaise: 6_000_000 });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+
+      const [event] = await settingsEvents('pricing');
+      expect(event).toMatchObject({ status: 'PENDING', aggregateType: 'AppSetting' });
+      expect(JSON.parse(event!.payloadJson)).toEqual({ keys: [THRESHOLD] });
+
+      await cache.set('settings:public:all', stale, 60);
+      expect((await publicSettings())[THRESHOLD]).toBe(5_000_000);
+      revalidate.mockClear();
+
+      const run = await deliver({ owner: 'worker', ids: [event!.id], includeWorkerOnly: true });
+
+      expect(run.delivered).toBe(1);
+      expect((await publicSettings())[THRESHOLD]).toBe(6_000_000);
+      expect(revalidate).toHaveBeenCalledWith(expect.arrayContaining(['settings']));
+    } finally {
+      startOutboxDelivery();
+      await as(superAdmin)
+        .put('/api/v1/admin/pricing/settings')
+        .send({ freeShippingThresholdPaise: 5_000_000 });
+    }
+  });
+
+  it('tells the storefront when the payment settings change, through the same outbox row', async () => {
+    const revalidate = vi.spyOn(storefrontRevalidator, 'request');
+    const read = await as(superAdmin).get('/api/v1/admin/payments/settings');
+    expect(read.status).toBe(200);
+    const original = read.body.data.codFeePaise as number;
+    const next = original + 1_500;
+    expect((await publicSettings('payment'))['payment.cod.fee_paise']).toBe(original);
+
+    try {
+      const saved = await as(superAdmin)
+        .put('/api/v1/admin/payments/settings')
+        .send({ codFeePaise: next });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      await outbox.settled();
+
+      const [event] = await settingsEvents('payment');
+      expect(event).toMatchObject({ status: 'DONE' });
+      expect(JSON.parse(event!.payloadJson)).toEqual({ keys: ['payment.cod.fee_paise'] });
+      expect(revalidate).toHaveBeenCalledWith(expect.arrayContaining(['settings']));
+      expect((await publicSettings('payment'))['payment.cod.fee_paise']).toBe(next);
+    } finally {
+      await as(superAdmin).put('/api/v1/admin/payments/settings').send({ codFeePaise: original });
+    }
+  });
+
+  it('leaves no AppSetting writer outside the one settings service', () => {
+    const src = path.join(__dirname, '..', 'src');
+    const files = (readdirSync(src, { recursive: true }) as string[])
+      .filter((file) => file.endsWith('.ts'))
+      .map((file) => file.split(path.sep).join('/'));
+    const writing = (pattern: RegExp) =>
+      files.filter((file) => pattern.test(readFileSync(path.join(src, file), 'utf8'))).sort();
+
+    // G1: the scan read the code base, not an empty directory.
+    expect(files.length).toBeGreaterThan(100);
+    expect(
+      writing(/appSetting\.(upsert|update|updateMany|create|createMany|delete|deleteMany)\(/),
+    ).toEqual(['repositories/setting.repository.ts']);
+    expect(writing(/settingRepository\.(upsertMany|removeMany)\(/)).toEqual([
+      'services/setting.service.ts',
+    ]);
   });
 });

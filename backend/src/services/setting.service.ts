@@ -3,10 +3,12 @@ import type { AppSetting } from '@prisma/client';
 import type { JsonValue } from '@shared/types/api';
 
 import { cache } from '../container';
-import { settingRepository } from '../repositories/setting.repository';
+import { outbox, runInTransaction } from '../events/outbox';
+import { settingRepository, type SettingRow } from '../repositories/setting.repository';
 import { jsonColumn } from '../utils/jsonColumn';
 
 export type PublicSettings = Record<string, JsonValue>;
+export type { SettingRow };
 
 const CACHE_PREFIX = 'settings:';
 const TTL_SECONDS = 60;
@@ -106,5 +108,37 @@ export const settingService = {
   /** Called by admin writes from Prompt 5 so the storefront picks changes up immediately (R9). */
   async invalidate(): Promise<void> {
     await cache.delByPrefix(CACHE_PREFIX);
+  },
+
+  /**
+   * A-146 - every AppSetting write goes through here. The rows and the outbox row that drops the
+   * settings caches and tells the storefront (`settings.changed`) commit together, so no process
+   * can keep serving, nor the storefront keep showing, a value the write replaced: a crash right
+   * after the commit leaves the row to the worker's drain. This process also drops its own cache
+   * at once, so the next read here already sees the write.
+   *
+   * `aggregate` names the settings screen that wrote them ('pricing', 'payment', ...), as staff
+   * are shown it if the delivery dies. `remove`: optional settings cleared (their rows deleted).
+   */
+  async write(
+    aggregate: string,
+    rows: readonly SettingRow[],
+    remove: readonly string[] = [],
+  ): Promise<void> {
+    if (rows.length === 0 && remove.length === 0) return;
+    const keys = [...new Set([...rows.map((row) => row.key), ...remove])];
+
+    await runInTransaction(async (tx) => {
+      await settingRepository.upsertMany(rows, tx);
+      await settingRepository.removeMany(remove, tx);
+      await outbox.enqueue(tx, {
+        topic: 'settings.changed',
+        aggregateType: 'AppSetting',
+        aggregateId: aggregate,
+        payload: { keys },
+      });
+    });
+
+    await this.invalidate();
   },
 };

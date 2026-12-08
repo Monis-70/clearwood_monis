@@ -260,9 +260,9 @@ export const paymentSettingsService = {
       });
 
     if (rows.length > 0) {
-      await settingRepository.upsertMany(rows);
-      // The whole settings namespace: this cache and the public map the storefront reads.
-      await settingService.invalidate();
+      // A-146: the rows, and the outbox row that drops the whole settings namespace (this cache
+      // and the public map the storefront reads) and tells the storefront, commit together.
+      await settingService.write('payment', rows);
     }
 
     return this.read();

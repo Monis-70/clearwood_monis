@@ -17,12 +17,12 @@ import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import {
   navigationAdminRepository,
-  settingWriteRepository,
   storeRepository,
   testimonialRepository,
 } from '../../repositories/content.repository';
+import { settingRepository } from '../../repositories/setting.repository';
 import { updateVersioned } from '../../repositories/versioned';
-import { settingService } from '../../services/setting.service';
+import { settingService, type SettingRow } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { publicImageService, type PublicImages } from '../media/publicImage.service';
@@ -552,7 +552,7 @@ export const siteSettingsService = {
       });
     }
 
-    const existing = await settingWriteRepository.findByKeys(Object.keys(input));
+    const existing = await settingRepository.findByKeys(Object.keys(input));
     const typeOf = new Map(existing.map((row) => [row.key, row]));
 
     // Checked before anything is written: a refused request changes nothing.
@@ -564,20 +564,22 @@ export const siteSettingsService = {
       }
     }
 
+    const rows: SettingRow[] = [];
+    const removed: string[] = [];
+
     for (const [key, value] of Object.entries(input)) {
       const optional = OPTIONAL_SETTINGS.get(key);
       if (optional) {
         if (value === null) {
-          await settingWriteRepository.remove(key);
+          removed.push(key);
         } else {
-          const serialised = optional.valueType === 'json' ? JSON.stringify(value) : String(value);
-          await settingWriteRepository.upsert(
+          rows.push({
             key,
-            serialised,
-            optional.valueType,
-            optional.group,
-            true,
-          );
+            value: optional.valueType === 'json' ? JSON.stringify(value) : String(value),
+            valueType: optional.valueType,
+            group: optional.group,
+            isPublic: true,
+          });
         }
         continue;
       }
@@ -587,20 +589,20 @@ export const siteSettingsService = {
         current?.valueType ??
         (typeof value === 'boolean' ? 'boolean' : typeof value === 'number' ? 'number' : 'string');
 
-      const serialised =
-        valueType === 'json' ? JSON.stringify(value) : value === null ? '' : String(value);
-
-      await settingWriteRepository.upsert(
+      rows.push({
         key,
-        serialised,
+        value: valueType === 'json' ? JSON.stringify(value) : value === null ? '' : String(value),
         valueType,
-        current?.group ??
+        group:
+          current?.group ??
           (key.startsWith('seo.') ? 'seo' : key.startsWith('cms.') ? 'cms' : 'content'),
-        current?.isPublic ?? !key.startsWith('cms.'),
-      );
+        isPublic: current?.isPublic ?? !key.startsWith('cms.'),
+      });
     }
 
-    await settingService.invalidate();
+    // A-146: one transaction, with the outbox row that drops the public settings and tells the
+    // storefront; a refused or failed write changes nothing.
+    await settingService.write('content', rows, removed);
     await cmsCacheService.invalidateSettings();
 
     return this.get();

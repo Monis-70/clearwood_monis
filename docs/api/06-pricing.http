@@ -117,6 +117,18 @@ X-CSRF-Token: {{csrf}}
 
 { "shippingTaxClassCode": "GST_99" }
 
+### 13b. A-146: change the free-delivery threshold; the settings rows and an outbox row
+### (`settings.changed`) commit together. GET /settings/public answers the new value at once, and the
+### storefront is told to read its settings again once the row is delivered.
+PUT {{api}}/admin/pricing/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "freeShippingThresholdPaise": 5000000 }
+
+###
+GET {{api}}/settings/public?group=pricing
+
 ### 14. Create a coupon
 # @name newCoupon
 POST {{api}}/admin/pricing/coupons

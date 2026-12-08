@@ -8,6 +8,8 @@ import { searchIndexerService } from '../modules/storefront/searchIndexer.servic
 import { productStatRepository } from '../repositories/searchAnalytics.repository';
 import { storefrontRepository } from '../repositories/storefront.repository';
 import { categoryCountsService } from '../services/categoryCounts.service';
+import { settingService } from '../services/setting.service';
+import { storefrontRevalidator } from '../services/storefrontRevalidation.service';
 
 import { outbox, type OutboxTx } from './outbox';
 
@@ -99,6 +101,11 @@ export interface OutboxPayloads {
    * Keyed by the change (`order.followParcels:refund:<refundId>:<version>`); `reason` says which.
    */
   'order.followParcels': { orderId: string; reason: string };
+  /**
+   * A-146 - AppSetting rows were written or removed (`settingService.write`): `keys` names them.
+   * The settings caches drop, then the storefront is told to read its settings again.
+   */
+  'settings.changed': { keys: string[] };
 }
 
 /**
@@ -385,6 +392,24 @@ export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPa
     workerOnly: false,
     async handle({ orderId }) {
       await shipmentService.syncOrderStatus(orderId, { actorType: 'SYSTEM' });
+    },
+  },
+
+  /*
+   * The cache drop comes first, so the storefront, once told, reads the new values: before A-146
+   * a pricing settings write asked it to revalidate while the public map was still cached.
+   */
+  'settings.changed': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ keys }) {
+      await settingService.invalidate();
+      // The engine's own copy of the pricing settings (free delivery, tax, rounding) and what
+      // was priced with it.
+      if (keys.some((key) => key.startsWith('pricing.'))) {
+        await catalogCacheService.invalidatePricing();
+      }
+      storefrontRevalidator.request(['settings']);
     },
   },
 };
