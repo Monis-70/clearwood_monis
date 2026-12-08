@@ -10,7 +10,9 @@ import { outbox } from '../src/events/outbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
+import { categoryRepository } from '../src/repositories/category.repository';
 import { categoryService } from '../src/services/category.service';
+import { categoryCountsService } from '../src/services/categoryCounts.service';
 import { mark } from '../src/utils/uniqueMark';
 
 import { countQueries } from './helpers/queryCounter';
@@ -285,4 +287,46 @@ describe('the admin tree rolls the counts up too (UX-54, BC-56)', () => {
       .set('Cookie', session.cookie);
     expect(detail.body.data).toMatchObject({ productCountCache: 0, listingCount: 3 });
   });
+
+  it('never lets a recount that read the catalog before a write overwrite one that read it after (S3)', async () => {
+    await outbox.settled();
+    const R2 = await category('race-root');
+    const A2 = await category('race-a', R2);
+    await product('race-1', [A2.id]);
+    await categoryService.recomputeProductCounts();
+    // A write the next reconcile pass reads.
+    await product('race-2', [A2.id]);
+
+    let reached!: () => void;
+    const atWrite = new Promise<void>((resolve) => (reached = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const realUpdate = categoryRepository.updateCounts.bind(categoryRepository);
+    let gated = false;
+    vi.spyOn(categoryRepository, 'updateCounts').mockImplementation(async (id, counts) => {
+      if (!gated && (id === A2.id || id === R2.id)) {
+        gated = true;
+        reached();
+        await gate;
+      }
+      return realUpdate(id, counts);
+    });
+
+    // Another process recounts (the reconciler): it has read the catalog and is about to write...
+    const other = listingReconciler.runOnce(`lc-${tag}-race`);
+    await atWrite;
+    // ...when a third product is filed and this process asks for its recount.
+    await product('race-3', [A2.id]);
+    const asked = categoryCountsService.recount();
+    // A recount nobody holds back finishes first, as it would in a process of its own.
+    await Promise.race([asked, new Promise((resolve) => setTimeout(resolve, 1_500))]);
+    release();
+    await Promise.all([other, asked]);
+
+    for (const id of [A2.id, R2.id]) {
+      expect(await prisma.category.findUniqueOrThrow({ where: { id } })).toMatchObject({
+        listingCountCache: 3,
+      });
+    }
+  }, 60_000);
 });

@@ -3,7 +3,7 @@ import type { AdminCatalogSettingsDto } from '@shared/types/catalogAdmin';
 
 import { logger } from '../../config/logger';
 import { storefrontRepository } from '../../repositories/storefront.repository';
-import { categoryService } from '../../services/category.service';
+import { categoryCountsService } from '../../services/categoryCounts.service';
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { collectionRulesService } from '../storefront/collectionRules.service';
@@ -92,7 +92,7 @@ export const catalogSettingsService = {
 
     if (input.newArrivalDays !== undefined && input.newArrivalDays !== before.newArrivalDays) {
       // What "new" means moved: rule categories' counts and automatic collections follow now.
-      await categoryService.recomputeProductCounts();
+      await categoryCountsService.recount();
       for (const collection of await storefrontRepository.findAutomaticCollectionIds()) {
         await collectionRulesService
           .evaluate(collection.id, { quiet: true })

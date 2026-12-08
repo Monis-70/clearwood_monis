@@ -15,7 +15,7 @@ import {
   type WindowedPriceList,
 } from '../../repositories/priceSchedule.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
-import { categoryService } from '../../services/category.service';
+import { categoryCountsService } from '../../services/categoryCounts.service';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 
 import { collectionRulesService } from './collectionRules.service';
@@ -323,7 +323,7 @@ export const listingReconciler = {
       // BC-12: a listing count never computed (the column is new, a row was seeded) is counted
       // now rather than at the next write or midnight. One small read, on quiet passes only.
       if (await categoryRepository.hasUncountedListing()) {
-        outcome.countsUpdated = await categoryService.recomputeProductCounts(to);
+        outcome.countsUpdated = await categoryCountsService.recount();
       }
       return outcome;
     }
@@ -339,7 +339,8 @@ export const listingReconciler = {
       await run.keepAlive();
     }
 
-    outcome.countsUpdated = await categoryService.recomputeProductCounts(to);
+    // Under the counts' own lease (S3): never beside another process's recount.
+    outcome.countsUpdated = await categoryCountsService.recount();
     return outcome;
   },
 
