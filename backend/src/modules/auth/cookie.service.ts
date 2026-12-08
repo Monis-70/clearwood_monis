@@ -15,14 +15,14 @@ import { tokenService } from './token.service';
  * The CSRF token is the only auth cookie that is deliberately readable by scripts.
  */
 
-function baseOptions(realm: AuthRealm, httpOnly: boolean): CookieOptions {
+function baseOptions(realm: AuthRealm, httpOnly: boolean, hostOnly = false): CookieOptions {
   const config = realmConfig(realm);
 
   return {
     httpOnly,
     secure: config.secure || isProduction,
     sameSite: config.sameSite,
-    domain: config.cookieDomain === 'localhost' ? undefined : config.cookieDomain,
+    domain: hostOnly || config.cookieDomain === 'localhost' ? undefined : config.cookieDomain,
   };
 }
 
@@ -56,7 +56,7 @@ export const cookieService = {
 
     // Readable by the frontend so it can echo the value in X-CSRF-Token (double submit).
     res.cookie(config.csrfCookieName, issued.csrfToken, {
-      ...baseOptions(realm, false),
+      ...baseOptions(realm, false, config.csrfCookieHostOnly),
       path: config.csrfCookiePath,
       expires: issued.refreshExpiresAt,
     });
@@ -71,7 +71,7 @@ export const cookieService = {
       path: config.refreshCookiePath,
     });
     res.clearCookie(config.csrfCookieName, {
-      ...baseOptions(realm, false),
+      ...baseOptions(realm, false, config.csrfCookieHostOnly),
       path: config.csrfCookiePath,
     });
   },

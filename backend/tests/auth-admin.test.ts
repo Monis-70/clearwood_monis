@@ -1,3 +1,4 @@
+import type { CookieOptions, Response } from 'express';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -5,7 +6,9 @@ import { DEV_ADMIN_PASSWORD, env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { createApp } from '../src/app';
 import { mailer } from '../src/container';
+import { cookieService } from '../src/modules/auth/cookie.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { realmConfig } from '../src/modules/auth/realm.config';
 
 const app = createApp();
 
@@ -146,6 +149,46 @@ describe('POST /api/v1/admin/auth/login', () => {
 
     expect(response.body.data.tokens).not.toHaveProperty('refreshToken');
     expect(body).not.toContain('refreshToken');
+  });
+
+  it('keeps the readable CSRF cookie host-only whatever ADMIN_COOKIE_DOMAIN says (A-021)', () => {
+    const set: Record<string, CookieOptions> = {};
+    const cleared: Record<string, CookieOptions> = {};
+    const res = {
+      cookie: (name: string, _value: string, options: CookieOptions) => {
+        set[name] = options;
+      },
+      clearCookie: (name: string, options: CookieOptions) => {
+        cleared[name] = options;
+      },
+    } as unknown as Response;
+
+    // As production configures it; restored at once (the suite runs on localhost cookies).
+    const config = realmConfig('ADMIN');
+    const configured = config.cookieDomain;
+    config.cookieDomain = 'admin.clearwood.example';
+    try {
+      cookieService.setAuthCookies(res, 'ADMIN', {
+        accessToken: 'access',
+        refreshToken: 'refresh',
+        csrfToken: 'csrf',
+        accessTtlMs: 60_000,
+        refreshExpiresAt: new Date(Date.now() + 60_000),
+      });
+      cookieService.clearAuthCookies(res, 'ADMIN');
+    } finally {
+      config.cookieDomain = configured;
+    }
+
+    // G1: the domain is in force - the httpOnly session cookies are set and cleared on it.
+    expect(set.cw_adm_at?.domain).toBe('admin.clearwood.example');
+    expect(set.cw_adm_rt?.domain).toBe('admin.clearwood.example');
+    expect(cleared.cw_adm_rt?.domain).toBe('admin.clearwood.example');
+    // A Domain attribute would let every subdomain's scripts - the storefront's - read it.
+    expect(set).toHaveProperty('cw_adm_csrf');
+    expect(set.cw_adm_csrf?.domain).toBeUndefined();
+    expect(cleared).toHaveProperty('cw_adm_csrf');
+    expect(cleared.cw_adm_csrf?.domain).toBeUndefined();
   });
 
   it('answers identically for a wrong password and an unknown account', async () => {

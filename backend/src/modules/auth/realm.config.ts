@@ -31,6 +31,11 @@ export interface RealmConfig {
    * credential, so widening it costs nothing while the httpOnly cookies stay narrowly scoped.
    */
   csrfCookiePath: string;
+  /**
+   * A-021: the readable CSRF cookie never takes `cookieDomain`. With a Domain attribute every
+   * subdomain's scripts could read it - the storefront's too - and forge the admin's writes.
+   */
+  csrfCookieHostOnly: boolean;
   cookieDomain: string;
   sameSite: 'lax' | 'strict' | 'none';
   secure: boolean;
@@ -60,6 +65,7 @@ const REALM_CONFIG: Record<AuthRealm, RealmConfig> = {
     cookiePath: ADMIN_COOKIE_PATH,
     refreshCookiePath: ADMIN_COOKIE_PATH,
     csrfCookiePath: '/',
+    csrfCookieHostOnly: true,
     cookieDomain: env.ADMIN_COOKIE_DOMAIN,
     sameSite: env.AUTH_COOKIE_SAMESITE,
     secure: authCookieSecure,
@@ -80,6 +86,7 @@ const REALM_CONFIG: Record<AuthRealm, RealmConfig> = {
     cookiePath: '/',
     refreshCookiePath: '/',
     csrfCookiePath: '/',
+    csrfCookieHostOnly: false,
     cookieDomain: env.COOKIE_DOMAIN,
     sameSite: env.AUTH_COOKIE_SAMESITE,
     secure: authCookieSecure,
