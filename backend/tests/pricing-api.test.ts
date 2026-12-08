@@ -1423,6 +1423,104 @@ describe('pricing rows name their product (UX-71, BC-62)', () => {
       expect(row).toMatchObject({ productName: null, productSku: null, variantSku: null });
     }
   });
+
+  it('lists discount rules by status, scope, action, active window and text, paged and sorted', async () => {
+    const tag = `UX71_${Date.now().toString(36).toUpperCase()}`;
+    const DAY = 86_400_000;
+    const day = (offset: number) => new Date(Date.now() + offset * DAY).toISOString();
+    const always = {
+      match: 'ALL',
+      conditions: [{ field: 'cartItemCount', operator: 'GREATER_OR_EQUAL', value: 1 }],
+    };
+    const rules: Record<string, Record<string, unknown>> = {
+      ACTIVE_CART: { scope: 'CART', actions: [{ type: 'PERCENT', valueBp: 500 }] },
+      ACTIVE_LINE: { scope: 'LINE', actions: [{ type: 'FIXED', valuePaise: 1_000 }] },
+      SCHEDULED: {
+        scope: 'CART',
+        actions: [{ type: 'FREE_SHIPPING' }],
+        startsAt: day(10),
+        endsAt: day(20),
+      },
+      ENDED: {
+        scope: 'CART',
+        actions: [{ type: 'FIXED', valuePaise: 2_000 }],
+        startsAt: day(-20),
+        endsAt: day(-10),
+      },
+      OFF: { scope: 'LINE', actions: [{ type: 'PERCENT', valueBp: 100 }], isActive: false },
+      USED_UP: { scope: 'CART', actions: [{ type: 'FIXED', valuePaise: 3_000 }], usageLimit: 1 },
+    };
+    const ids: Record<string, string> = {};
+    for (const [key, body] of Object.entries(rules)) {
+      const created = await as(superAdmin)
+        .post('/api/v1/admin/pricing/discount-rules')
+        .send({ code: `${tag}_${key}`, name: `${tag} ${key}`, conditions: always, ...body });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      ids[key] = created.body.data.id as string;
+    }
+    // Its one use was taken (by an order, in a release that counts them).
+    await prisma.discountRule.update({ where: { id: ids.USED_UP }, data: { usedCount: 1 } });
+
+    const list = async (query: string) => {
+      const response = await as(superAdmin).get(
+        `/api/v1/admin/pricing/discount-rules?q=${tag}&${query}`,
+      );
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return response;
+    };
+    const keysOf = async (query: string) =>
+      ((await list(query)).body.data as { code: string }[])
+        .map((row) => row.code.slice(tag.length + 1))
+        .sort();
+
+    try {
+      // G1: the six rules are there to filter.
+      expect(await keysOf('limit=100')).toEqual(Object.keys(rules).sort());
+
+      expect(await keysOf('status=ACTIVE')).toEqual(['ACTIVE_CART', 'ACTIVE_LINE']);
+      expect(await keysOf('status=SCHEDULED')).toEqual(['SCHEDULED']);
+      expect(await keysOf('status=ENDED')).toEqual(['ENDED']);
+      expect(await keysOf('status=OFF')).toEqual(['OFF']);
+      expect(await keysOf('status=USED_UP')).toEqual(['USED_UP']);
+      expect(await keysOf('scope=LINE')).toEqual(['ACTIVE_LINE', 'OFF']);
+      expect(await keysOf('action=FREE_SHIPPING')).toEqual(['SCHEDULED']);
+      expect(await keysOf('action=FIXED&scope=CART')).toEqual(['ENDED', 'USED_UP']);
+      // Rules whose window overlaps the range (a rule with no window always does).
+      expect(await keysOf(`activeFrom=${day(-15)}&activeTo=${day(-12)}&scope=CART`)).toEqual([
+        'ACTIVE_CART',
+        'ENDED',
+        'USED_UP',
+      ]);
+      expect(await keysOf(`activeFrom=${day(12)}&action=FREE_SHIPPING`)).toEqual(['SCHEDULED']);
+
+      const page = await list('sort=code&order=desc&limit=2&page=2');
+      expect((page.body.data as { code: string }[]).map((row) => row.code)).toEqual([
+        `${tag}_OFF`,
+        `${tag}_ENDED`,
+      ]);
+      expect(page.body.meta).toEqual({
+        page: 2,
+        limit: 2,
+        total: 6,
+        totalPages: 3,
+        hasNext: true,
+      });
+
+      for (const query of [
+        'status=SOMETIMES',
+        'action=BOGOF',
+        'sort=bogus',
+        'activeFrom=2027-02-30',
+      ]) {
+        const refused = await as(superAdmin).get(`/api/v1/admin/pricing/discount-rules?${query}`);
+        expect(refused.status, query).toBe(422);
+      }
+    } finally {
+      for (const id of Object.values(ids)) {
+        await as(superAdmin).delete(`/api/v1/admin/pricing/discount-rules/${id}`);
+      }
+    }
+  });
 });
 
 describe('public settings after a settings write (A-146)', () => {

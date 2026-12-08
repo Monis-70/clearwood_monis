@@ -1217,6 +1217,22 @@ export type DiscountRuleScope = (typeof DISCOUNT_RULE_SCOPES)[number];
 export const DiscountRuleScope = enumFrom(DISCOUNT_RULE_SCOPES);
 export const isDiscountRuleScope = guard(DISCOUNT_RULE_SCOPES);
 
+/** What an automatic discount rule's action gives (A-167: FREE_SHIPPING by a CART rule only). */
+export const DISCOUNT_ACTION_TYPES = ['PERCENT', 'FIXED', 'FREE_SHIPPING'] as const;
+export type DiscountActionType = (typeof DISCOUNT_ACTION_TYPES)[number];
+export const DiscountActionType = enumFrom(DISCOUNT_ACTION_TYPES);
+export const isDiscountActionType = guard(DISCOUNT_ACTION_TYPES);
+
+/**
+ * UX-71 - a discount rule as the admin's list shows it, from its own switch, window and uses:
+ * OFF (switched off), ENDED (its window closed), SCHEDULED (not started), USED_UP (its usage limit
+ * reached), else ACTIVE. The `status` filter of `GET /admin/pricing/discount-rules`.
+ */
+export const DISCOUNT_RULE_STATUSES = ['ACTIVE', 'SCHEDULED', 'ENDED', 'OFF', 'USED_UP'] as const;
+export type DiscountRuleStatus = (typeof DISCOUNT_RULE_STATUSES)[number];
+export const DiscountRuleStatus = enumFrom(DISCOUNT_RULE_STATUSES);
+export const isDiscountRuleStatus = guard(DISCOUNT_RULE_STATUSES);
+
 export const SHIPPING_METHODS = ['STANDARD', 'EXPRESS', 'WHITE_GLOVE', 'SELF_PICKUP'] as const;
 export type ShippingMethod = (typeof SHIPPING_METHODS)[number];
 export const ShippingMethod = enumFrom(SHIPPING_METHODS);

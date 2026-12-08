@@ -20,6 +20,7 @@ import type {
   CustomerGroupCreateInput,
   CustomerGroupUpdateInput,
   DiscountRuleCreateInput,
+  DiscountRuleListQuery,
   DiscountRuleUpdateInput,
   PriceListCreateInput,
   PriceListItemsInput,
@@ -51,6 +52,7 @@ import { prisma } from '../../config/prisma';
 import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { adminCustomerRepository } from '../../repositories/adminCustomer.repository';
+import { discountRuleRepository } from '../../repositories/discountRule.repository';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import {
   shippingPincodeRangeRepository,
@@ -637,17 +639,9 @@ function assertApplicable(rule: { scope: string; actions: readonly DiscountActio
 }
 
 export const discountRuleService = {
-  async list(query: ListQuery): Promise<PageResult<DiscountRule>> {
-    const args = { where: notDeleted };
-    const [items, total] = await Promise.all([
-      prisma.discountRule.findMany({
-        ...args,
-        ...skipTake(query),
-        orderBy: [{ priority: 'asc' }, { code: 'asc' }],
-      }),
-      prisma.discountRule.count(args),
-    ]);
-    return pageResult(items, total, query);
+  /** UX-71 (BC-62): filtered by text, status, scope, action and active window; paged, sorted. */
+  list(query: DiscountRuleListQuery): Promise<PageResult<DiscountRule>> {
+    return discountRuleRepository.list(query, new Date());
   },
 
   async get(id: string): Promise<DiscountRule> {

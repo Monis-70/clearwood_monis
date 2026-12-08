@@ -180,6 +180,13 @@ X-CSRF-Token: {{csrf}}
 ### their product beside the ids: `productName`, `productSku`, and `variantSku` for a variant row.
 GET {{api}}/admin/pricing/tier-prices?productId={{productId}}
 
+### 13h. UX-71: the automatic discounts list filters and pages (R5). `status` ACTIVE, SCHEDULED,
+### ENDED, OFF or USED_UP (the rule's state now); `scope` LINE or CART; `action` PERCENT, FIXED or
+### FREE_SHIPPING; `activeFrom` / `activeTo` keep the rules whose window overlaps that range (IST
+### days, `activeTo` keeps its whole day; a rule with no window always overlaps); `q` matches code or
+### name; `sort` priority (default), code, name, startsAt, endsAt, createdAt, updatedAt.
+GET {{api}}/admin/pricing/discount-rules?status=ACTIVE&scope=CART&action=FREE_SHIPPING&activeFrom=2027-10-20&activeTo=2027-10-26&sort=priority&order=asc&limit=20
+
 ### 14. Create a coupon
 # @name newCoupon
 POST {{api}}/admin/pricing/coupons

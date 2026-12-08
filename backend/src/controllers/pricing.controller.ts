@@ -9,6 +9,7 @@ import type {
   CustomerGroupMembersInput,
   CustomerGroupUpdateInput,
   DiscountRuleCreateInput,
+  DiscountRuleListQuery,
   DiscountRuleUpdateInput,
   PincodeParam,
   PriceListCreateInput,
@@ -411,7 +412,7 @@ export const adminCouponController = {
 
 export const adminDiscountRuleController = {
   async list(req: Request, res: Response): Promise<void> {
-    const page = await discountRuleService.list(req.query as unknown as ListQuery);
+    const page = await discountRuleService.list(req.query as unknown as DiscountRuleListQuery);
     paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
   },
 

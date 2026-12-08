@@ -11,6 +11,7 @@ import {
   customerGroupMembersSchema,
   customerGroupUpdateSchema,
   discountRuleCreateSchema,
+  discountRuleListQuerySchema,
   discountRuleUpdateSchema,
   pincodeParamSchema,
   priceListCreateSchema,
@@ -715,7 +716,7 @@ adminPricingRouter.get(
   '/pricing/discount-rules',
   authenticate('ADMIN'),
   requirePermission('pricing.adjustment.read'),
-  validate({ query: listQuerySchema }),
+  validate({ query: discountRuleListQuerySchema }),
   asyncHandler(adminDiscountRuleController.list),
 );
 
