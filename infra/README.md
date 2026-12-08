@@ -90,11 +90,37 @@ done
 chmod 600 .env
 ```
 
-Set `NODE_ENV=production` and a real `SITEMAP_BASE_URL`, `WEB_ORIGIN`, `ADMIN_ORIGIN` and
-`CORS_ORIGINS`. `NODE_ENV` is required (A-022): PM2 sets it for the API and the worker, but the
+Set `NODE_ENV=production` and a real `SITEMAP_BASE_URL`, `WEB_ORIGIN`, `ADMIN_ORIGIN` (below).
+`NODE_ENV` is required (A-022): PM2 sets it for the API and the worker, but the
 `npm run` scripts an operator runs by hand (`job`, `preflight`, `check:production`,
 `orders:refund-status`, the seeds) read it from this `.env`, and every process refuses to start
 without it rather than running as development.
+
+### The browser origins (A-021)
+
+Each realm answers browsers from its own origins only: `/api/v1/admin` the admin panel's, every
+other `/api/v1` route the storefront's (the admin also reads four public storefront routes:
+`/version`, `/search`, `/catalog/resolve` and `/catalog/products/{slug}/gallery`). Any other origin
+is refused with 403 `CORS_ORIGIN_NOT_ALLOWED`. Exact origins - `https://host`, no path, no trailing
+slash - comma-separated in the lists; until the domain is known, `<domain>` stands for it:
+
+```
+WEB_ORIGIN=https://www.<domain>
+WEB_ORIGINS=https://www.<domain>,https://<domain>
+ADMIN_ORIGIN=https://admin.<domain>
+ADMIN_ORIGINS=https://admin.<domain>
+CORS_ORIGINS=
+ADMIN_COOKIE_DOMAIN=admin.<domain>
+```
+
+- An origin listed for both realms, or a `CORS_ORIGINS` entry neither realm lists, stops the API
+  at boot. Leave `CORS_ORIGINS` empty: set, it only narrows what is answered at all.
+- `npm run check:production` refuses a local origin (`localhost`, `127.0.0.1`), plain `http:` and
+  `*`. The boot does not: while the API is loopback-only it may be reached from a local origin.
+- Serve the admin with `/api` proxied on its own host, as planned: its CSRF cookie is host-only.
+  Keep `ADMIN_COOKIE_DOMAIN` the admin's host, never the parent domain - a page's request through
+  its own host's `/api` proxy carries no `Origin`, so the cookie's scope is what keeps the admin
+  session off the storefront's host.
 
 So admin edits show on the storefront at once instead of after its 1-5 minute caches, set
 `STOREFRONT_REVALIDATE_URL=http://localhost:7190/_cw/revalidate` (the storefront's own port; nginx
@@ -276,9 +302,11 @@ cd /srv/clearwood
 npm run check:production
 ```
 
-- **`OK - every production secret has a real value`** → proceed.
+- **`OK - every production secret has a real value, ...`** → proceed.
 - A list of key names → those keys still hold their `.env.example` placeholder, or are too short.
   Fix every one. The application **will refuse to boot** otherwise; the same check runs at startup.
+- `WEB_ORIGIN`, `ADMIN_ORIGIN`, their lists or `CORS_ORIGINS` named → an origin is unset, local
+  (`localhost`, `127.0.0.1`), plain `http:` or `*` (A-021). Set the public https origins above.
 - With `RAZORPAY_ENABLED=true` it also requires `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` as
   Razorpay issued them and `RAZORPAY_WEBHOOK_SECRET` (32+ random characters, the same on the
   webhook in Razorpay's dashboard), and refuses the mock driver's committed values (D4).

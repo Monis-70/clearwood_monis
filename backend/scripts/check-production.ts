@@ -11,7 +11,8 @@ import {
 
 /**
  * `npm run check:production` — the refusal the app performs at boot, run on demand, plus what
- * only a production configuration must say (A-022: `NODE_ENV=production`).
+ * only a production configuration must say (A-022: `NODE_ENV=production`; A-021: public https
+ * origins for both realms, never localhost, 127.0.0.1, plain http or `*`).
  *
  * Deliberately NOT part of `npm run check`: it fails by design while the placeholders are still in
  * place, and a check people learn to ignore is worse than no check at all.
@@ -30,7 +31,9 @@ const problems = [
 ];
 
 if (problems.length === 0) {
-  console.log('OK - every production secret has a real value and no development switch is on');
+  console.log(
+    'OK - every production secret has a real value, no development switch is on and every origin is public https',
+  );
   process.exit(0);
 }
 

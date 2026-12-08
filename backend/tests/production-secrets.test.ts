@@ -118,13 +118,40 @@ describe('production is a choice, never a default (A-022)', () => {
     ]),
   );
 
+  /** A-021: a production configuration's realm origins - public, https, one per realm. */
+  const PUBLIC_ORIGINS = {
+    WEB_ORIGIN: 'https://www.clearwood.example',
+    WEB_ORIGINS: 'https://www.clearwood.example,https://clearwood.example',
+    ADMIN_ORIGIN: 'https://admin.clearwood.example',
+  };
+
   it('check:production refuses an environment that does not say production', () => {
     for (const nodeEnv of [undefined, '', 'development', 'test', 'staging']) {
-      expect(findEnvironmentProblems({ NODE_ENV: nodeEnv }), String(nodeEnv)).toEqual([
-        { key: 'NODE_ENV', reason: 'must be production' },
-      ]);
+      expect(
+        findEnvironmentProblems({ NODE_ENV: nodeEnv, ...PUBLIC_ORIGINS }),
+        String(nodeEnv),
+      ).toEqual([{ key: 'NODE_ENV', reason: 'must be production' }]);
     }
-    expect(findEnvironmentProblems({ NODE_ENV: 'production' })).toEqual([]);
+    expect(findEnvironmentProblems({ NODE_ENV: 'production', ...PUBLIC_ORIGINS })).toEqual([]);
+  });
+
+  it('check:production refuses local, http and wildcard origins, and a realm origin left unset (A-021)', () => {
+    expect(
+      findEnvironmentProblems({
+        NODE_ENV: 'production',
+        WEB_ORIGIN: 'http://localhost:3001',
+        WEB_ORIGINS: 'https://www.clearwood.example,https://127.0.0.1:3101',
+        ADMIN_ORIGINS: 'https://admin.clearwood.example,*',
+        CORS_ORIGINS: 'http://admin.clearwood.example',
+      }),
+    ).toEqual([
+      { key: 'WEB_ORIGIN', reason: 'must be https in production' },
+      { key: 'WEB_ORIGIN', reason: 'must not be a local address in production' },
+      { key: 'WEB_ORIGINS', reason: 'must not be a local address in production' },
+      { key: 'ADMIN_ORIGIN', reason: 'not set' },
+      { key: 'ADMIN_ORIGINS', reason: 'must list exact origins, never *' },
+      { key: 'CORS_ORIGINS', reason: 'must be https in production' },
+    ]);
   });
 
   it('echoes an OTP code only when its own switch is on, and never in production', () => {

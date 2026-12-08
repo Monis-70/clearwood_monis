@@ -7,6 +7,8 @@ import {
   MOCK_WEBHOOK_SECRET,
 } from '../drivers/payment/mock.credentials';
 
+import { isExactOrigin, isLocalOrigin, originList } from './origins';
+
 /**
  * Production refuses to boot while a secret is still the value shipped in `.env.example`.
  *
@@ -110,7 +112,10 @@ export interface SecretProblem {
     | 'must be false in production'
     | 'must be true in production'
     | 'must not be mock in production'
-    | 'must be production';
+    | 'must be production'
+    | 'must list exact origins, never *'
+    | 'must be https in production'
+    | 'must not be a local address in production';
 }
 
 export function findPlaceholderSecrets(
@@ -183,11 +188,56 @@ export function findPlaceholderSecrets(
 }
 
 /**
+ * A-021: the origin keys, in the order their problems are listed. The first and third fall back
+ * to development defaults (http://localhost:7181 and :7182) when unset, so production names them.
+ */
+const ORIGIN_KEYS = [
+  'WEB_ORIGIN',
+  'WEB_ORIGINS',
+  'ADMIN_ORIGIN',
+  'ADMIN_ORIGINS',
+  'CORS_ORIGINS',
+] as const;
+const REQUIRED_ORIGIN_KEYS: readonly string[] = ['WEB_ORIGIN', 'ADMIN_ORIGIN'];
+
+/**
+ * A-021: a production configuration's browser origins are public https ones - never a local
+ * address, plain http or `*`. Only `npm run check:production` asks this, not the boot: until the
+ * domain exists the API runs loopback-only and may be reached from a local origin.
+ */
+export function findOriginProblems(env: NodeJS.ProcessEnv): SecretProblem[] {
+  const problems: SecretProblem[] = [];
+
+  for (const key of ORIGIN_KEYS) {
+    const origins = originList(env[key]);
+    if (origins.length === 0 && REQUIRED_ORIGIN_KEYS.includes(key)) {
+      problems.push({ key, reason: 'not set' });
+    }
+
+    const reasons = new Set<SecretProblem['reason']>();
+    for (const origin of origins) {
+      if (!isExactOrigin(origin)) {
+        reasons.add('must list exact origins, never *');
+        continue;
+      }
+      if (!origin.startsWith('https://')) reasons.add('must be https in production');
+      if (isLocalOrigin(origin)) reasons.add('must not be a local address in production');
+    }
+    for (const reason of reasons) problems.push({ key, reason });
+  }
+
+  return problems;
+}
+
+/**
  * A-022: `npm run check:production` vets a PRODUCTION configuration, so it refuses one that does
  * not say so: a missing NODE_ENV used to boot as development, with every production guard off.
+ * A-021: and one whose browser origins are not public https ones.
  */
 export function findEnvironmentProblems(env: NodeJS.ProcessEnv): SecretProblem[] {
-  return env.NODE_ENV === 'production' ? [] : [{ key: 'NODE_ENV', reason: 'must be production' }];
+  const nodeEnv: SecretProblem[] =
+    env.NODE_ENV === 'production' ? [] : [{ key: 'NODE_ENV', reason: 'must be production' }];
+  return [...nodeEnv, ...findOriginProblems(env)];
 }
 
 /**
