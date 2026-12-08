@@ -334,6 +334,85 @@ describe('guest identity', () => {
   });
 });
 
+/* ----------------------------------------- a request that changes no cart opens none (A-066) */
+
+describe('a cart request that finds no cart opens none', () => {
+  const GONE = 'cnothingbythisid000000000';
+  const guestCookie = (response: request.Response) =>
+    cookiesOf(response).some((cookie) => cookie.startsWith('cw_cart='));
+
+  it('leaves the cart count unchanged after three cookieless validations', async () => {
+    const before = await prisma.cart.count();
+    const answers: request.Response[] = [];
+    for (let call = 0; call < 3; call += 1) {
+      answers.push(await request(app).post(`${API}/cart/validate`));
+    }
+
+    expect(await prisma.cart.count()).toBe(before);
+    for (const validated of answers) {
+      expect(validated.status, JSON.stringify(validated.body)).toBe(200);
+      expect(validated.body.data).toMatchObject({ issues: [], isCheckoutReady: false, fixes: [] });
+      expect(guestCookie(validated)).toBe(false);
+    }
+  });
+
+  it('answers as for an empty cart, or with its 404, for a guest and a customer alike', async () => {
+    const session = await customer(`cart.none.${Date.now().toString(36)}@example.com`);
+    type Call = [method: 'post' | 'patch' | 'delete', url: string, body?: object];
+    const asEmpty: Call[] = [
+      ['post', '/cart/validate?autoFix=true'],
+      ['delete', '/cart'],
+      ['post', '/cart/reorder', { items: [{ lineId: GONE, position: 0 }] }],
+      ['delete', '/cart/coupon'],
+      ['post', '/cart/price-changes/acknowledge', {}],
+    ];
+    const aLine: Call[] = [
+      ['patch', `/cart/items/${GONE}`, { qty: 2 }],
+      ['delete', `/cart/items/${GONE}`],
+      ['post', `/cart/items/${GONE}/save-for-later`],
+      ['post', `/cart/items/${GONE}/move-to-cart`],
+      ['post', `/cart/items/${GONE}/move-to-wishlist`, {}],
+    ];
+    const before = await prisma.cart.count();
+
+    for (const headers of [{}, { Cookie: session.header, 'X-CSRF-Token': session.csrf }]) {
+      const send = ([method, url, body]: Call) =>
+        request(app)
+          [method](`${API}${url}`)
+          .set(headers)
+          .send(body ?? {});
+
+      for (const call of asEmpty) {
+        const answer = await send(call);
+        expect(answer.status, `${call[0]} ${call[1]}: ${JSON.stringify(answer.body)}`).toBe(200);
+        expect(guestCookie(answer), `${call[1]} set a cookie`).toBe(false);
+        if (!call[1].startsWith('/cart/validate')) {
+          expect(answer.body.data).toMatchObject({ lines: [], version: 0 });
+        }
+      }
+      for (const call of aLine) {
+        const answer = await send(call);
+        expect(answer.status, `${call[0]} ${call[1]}: ${JSON.stringify(answer.body)}`).toBe(404);
+        expect(answer.body.error.code).toBe('NOT_FOUND');
+        expect(guestCookie(answer), `${call[1]} set a cookie`).toBe(false);
+      }
+    }
+
+    // A stale view is told so, as a write to an empty cart would be (BC-24).
+    const stale = await request(app)
+      .patch(`${API}/cart/items/${GONE}`)
+      .set('If-Match', '3')
+      .send({ qty: 2 });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error).toMatchObject({
+      code: 'CART_CONFLICT',
+      details: { currentVersion: 0 },
+    });
+
+    expect(await prisma.cart.count()).toBe(before);
+  });
+});
+
 /* ------------------------------------------------------------ pricing authority */
 
 describe('pricing authority', () => {

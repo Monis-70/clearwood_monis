@@ -16,6 +16,12 @@
 # @name emptyCart
 GET {{api}}/cart
 
+### 1a. Nor does a request that finds no cart (A-066's class): validating, clearing, reordering,
+### taking the coupon off or acknowledging prices answers as for an empty cart (a line: 404),
+### stores nothing and sets no cookie. Only adding a line, setting the pincode and applying a
+### coupon open a cart.
+POST {{api}}/cart/validate
+
 ### 2. Find the sofa we are going to configure, and its variants.
 # @name sofa
 GET {{api}}/catalog/products/kabir-3-seater-fabric-sofa

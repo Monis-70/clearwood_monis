@@ -1098,7 +1098,13 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     expect((await request(app).get('/api/v1/wishlists').set('Cookie', cookie)).status).toBe(200);
     expect(await listUpdatedAt()).toEqual(withinTheDay);
 
-    // Validating the cart slides it too; the visit never moves the abandoned-cart clock.
+    // Validating the cart slides it too; the visit never moves the abandoned-cart clock. (Setting a
+    // pincode opens the cart: a request that finds no cart opens none.)
+    const opened = await request(app)
+      .put('/api/v1/cart/pincode')
+      .set('Cookie', cookie)
+      .send({ pincode: '400001' });
+    expect(opened.status).toBe(200);
     expect((await request(app).post('/api/v1/cart/validate').set('Cookie', cookie)).status).toBe(
       200,
     );

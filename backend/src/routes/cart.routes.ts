@@ -88,6 +88,15 @@ const staleCart = {
   409: jsonContent(errorBodySchema, 'CART_CONFLICT — the cart changed since that version'),
 };
 
+/**
+ * A-066's class: only adding a line, setting the pincode and applying a coupon open a cart. Every
+ * other cart request acts on the caller's cart, and with none answers without opening one.
+ */
+const OPENS_NO_CART =
+  'Opens no cart: a caller with none is answered as for an empty cart at version 0 (a line, ' +
+  '404), stores nothing and gets no guest cookie. Only adding a line, setting the pincode and ' +
+  'applying a coupon open a cart.';
+
 export const cartRouter: Router = Router();
 export const adminCartRouter: Router = Router();
 
@@ -176,7 +185,7 @@ registry.registerPath({
   summary: 'The shopper has seen the new prices',
   description:
     'A-095: the live prices of `lineIds` (every line when absent) become the ones `priceChanges` ' +
-    'measures from, so those lines leave it. Moves the cart version; takes `If-Match`.',
+    `measures from, so those lines leave it. Moves the cart version; takes \`If-Match\`. ${OPENS_NO_CART}`,
   request: {
     headers: ifMatchHeaders,
     body: jsonContent(cartAcknowledgePricesSchema, 'Lines'),
@@ -229,6 +238,7 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/items/{lineId}`,
   tags: ['Cart'],
   summary: 'Change a line quantity or note',
+  description: OPENS_NO_CART,
   request: {
     params: lineParamSchema,
     headers: ifMatchHeaders,
@@ -250,6 +260,7 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/items/{lineId}`,
   tags: ['Cart'],
   summary: 'Remove a line',
+  description: OPENS_NO_CART,
   request: { params: lineParamSchema, headers: ifMatchHeaders },
   responses: {
     200: jsonContent(successBodySchema(cartSchema), 'Cart'),
@@ -293,6 +304,7 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/validate`,
   tags: ['Cart'],
   summary: 'Check the cart against stock, limits, serviceability and the coupon',
+  description: OPENS_NO_CART,
   request: { query: cartValidateQuerySchema },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Issues, checkout readiness and any auto-fixes'),
@@ -436,6 +448,7 @@ const lineMove = (
     path: `${API_PREFIX}/cart/items/{lineId}/${suffix}`,
     tags: ['Cart'],
     summary,
+    description: OPENS_NO_CART,
     request: {
       params: lineParamSchema,
       headers: ifMatchHeaders,
@@ -470,6 +483,7 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/reorder`,
   tags: ['Cart'],
   summary: "Set the order of the cart's lines",
+  description: OPENS_NO_CART,
   request: { headers: ifMatchHeaders, body: jsonContent(cartReorderSchema, 'Positions') },
   responses: {
     200: jsonContent(successBodySchema(cartSchema), 'Cart'),
@@ -483,6 +497,7 @@ registry.registerPath({
   path: `${API_PREFIX}/cart`,
   tags: ['Cart'],
   summary: 'Empty the cart and drop its coupon',
+  description: OPENS_NO_CART,
   request: { headers: ifMatchHeaders },
   responses: {
     200: jsonContent(successBodySchema(cartSchema), 'The emptied cart'),
@@ -496,6 +511,7 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/coupon`,
   tags: ['Cart'],
   summary: 'Remove the applied coupon',
+  description: OPENS_NO_CART,
   request: { headers: ifMatchHeaders },
   responses: {
     200: jsonContent(successBodySchema(cartSchema), 'Cart'),

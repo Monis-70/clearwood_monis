@@ -87,6 +87,35 @@ function written(owner: CartOwner, seen: readonly string[] = []) {
   return { customerId: owner.customerId, afterWrite: { seen } };
 }
 
+/**
+ * A cart request that cannot create a cart (A-066's class): only adding a line, setting a pincode
+ * and applying a coupon open one. It acts on the owner's cart when there is one, recording a
+ * guest's visit as opening it always has (A-114) and renewing the cookie once it succeeds (A-202).
+ * With none it stores nothing, so it starts no guest session and renews no cookie either.
+ */
+async function existingCart(
+  req: Request,
+  res: Response,
+): Promise<{ owner: CartOwner; cart: CartWithItems | null }> {
+  const owner = cartIdentity.resolveExisting(req);
+  const cart = await cartService.find(owner);
+  if (cart && !owner.customerId) {
+    await cartService.markGuestActive(owner, cart);
+    onSuccess(res, () => cartIdentity.persist(res, owner));
+  }
+  return { owner, cart };
+}
+
+/** The cart a request that found none answers with: empty, at version 0, which `If-Match` meets. */
+function noCart(owner: CartOwner, expectedVersion: number | null): CartWithItems {
+  const empty = emptyCart(owner);
+  assertVersion(empty, expectedVersion);
+  return empty;
+}
+
+const lineNotFound = (lineId: string) =>
+  AppError.notFound('That item is not in your cart', { lineId });
+
 export const cartController = {
   /** A read never mints a cookie: a first-time visitor browsing away leaves no trace. */
   async get(req: Request, res: Response): Promise<void> {
@@ -110,49 +139,61 @@ export const cartController = {
   },
 
   async updateItem(req: Request, res: Response): Promise<void> {
-    const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
+    const version = ifMatchOf(req);
+    const { owner, cart } = await existingCart(req, res);
     const { lineId } = req.params as { lineId: string };
+    if (!cart) {
+      noCart(owner, version);
+      throw lineNotFound(lineId);
+    }
 
     const updated = await cartService.updateItem(
       cart,
       lineId,
       req.body as CartUpdateItemInput,
-      ifMatchOf(req),
+      version,
     );
     ok(res, await cartService.toDto(updated, written(owner, [lineId])));
   },
 
   async removeItem(req: Request, res: Response): Promise<void> {
-    const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
+    const version = ifMatchOf(req);
+    const { owner, cart } = await existingCart(req, res);
     const { lineId } = req.params as { lineId: string };
+    if (!cart) {
+      noCart(owner, version);
+      throw lineNotFound(lineId);
+    }
 
-    const updated = await cartService.removeItem(cart, lineId, ifMatchOf(req));
+    const updated = await cartService.removeItem(cart, lineId, version);
     ok(res, await cartService.toDto(updated, written(owner)));
   },
 
   saveState(saveState: 'IN_CART' | 'SAVED_FOR_LATER') {
     return async (req: Request, res: Response): Promise<void> => {
-      const owner = ownerForWrite(req, res);
-      const cart = await cartService.getOrCreate(owner);
+      const version = ifMatchOf(req);
+      const { owner, cart } = await existingCart(req, res);
       const { lineId } = req.params as { lineId: string };
+      if (!cart) {
+        noCart(owner, version);
+        throw lineNotFound(lineId);
+      }
 
-      const updated = await cartService.setSaveState(cart, lineId, saveState, ifMatchOf(req));
+      const updated = await cartService.setSaveState(cart, lineId, saveState, version);
       ok(res, await cartService.toDto(updated, written(owner, [lineId])));
     };
   },
 
   async moveToWishlist(req: Request, res: Response): Promise<void> {
-    const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
     const version = ifMatchOf(req);
+    const { owner, cart: found } = await existingCart(req, res);
+    const cart = found ?? noCart(owner, version);
     // Before the list is touched: a stale view is refused while nothing has moved yet.
     assertVersion(cart, version);
     const { lineId } = req.params as { lineId: string };
 
     const item = cart.items.find((line) => line.id === lineId);
-    if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
+    if (!item) throw lineNotFound(lineId);
 
     const { wishlistId } = (req.body ?? {}) as { wishlistId?: string };
 
@@ -163,22 +204,26 @@ export const cartController = {
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
-    const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
+    const version = ifMatchOf(req);
+    const { owner, cart } = await existingCart(req, res);
+    if (!cart) {
+      ok(res, await cartService.toDto(noCart(owner, version), { customerId: owner.customerId }));
+      return;
+    }
 
-    const updated = await cartService.reorder(
-      cart,
-      (req.body as CartReorderInput).items,
-      ifMatchOf(req),
-    );
+    const updated = await cartService.reorder(cart, (req.body as CartReorderInput).items, version);
     ok(res, await cartService.toDto(updated, written(owner)));
   },
 
   async clear(req: Request, res: Response): Promise<void> {
-    const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
+    const version = ifMatchOf(req);
+    const { owner, cart } = await existingCart(req, res);
+    if (!cart) {
+      ok(res, await cartService.toDto(noCart(owner, version), { customerId: owner.customerId }));
+      return;
+    }
 
-    const updated = await cartService.clear(cart, ifMatchOf(req));
+    const updated = await cartService.clear(cart, version);
     ok(res, await cartService.toDto(updated, written(owner)));
   },
 
@@ -210,34 +255,37 @@ export const cartController = {
   },
 
   async removeCoupon(req: Request, res: Response): Promise<void> {
-    const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
+    const version = ifMatchOf(req);
+    const { owner, cart } = await existingCart(req, res);
+    if (!cart) {
+      ok(res, await cartService.toDto(noCart(owner, version), { customerId: owner.customerId }));
+      return;
+    }
 
-    const updated = await cartService.removeCoupon(cart, ifMatchOf(req));
+    const updated = await cartService.removeCoupon(cart, version);
     ok(res, await cartService.toDto(updated, written(owner)));
   },
 
   /** A-095 - the shopper has seen the new prices: `priceChanges` measures from them from now on. */
   async acknowledgePrices(req: Request, res: Response): Promise<void> {
-    const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
+    const version = ifMatchOf(req);
+    const { owner, cart } = await existingCart(req, res);
+    if (!cart) {
+      ok(res, await cartService.toDto(noCart(owner, version), { customerId: owner.customerId }));
+      return;
+    }
 
     const { lineIds } = req.body as CartAcknowledgePricesInput;
-    const updated = await cartService.acknowledgePrices(
-      cart,
-      lineIds,
-      owner.customerId,
-      ifMatchOf(req),
-    );
+    const updated = await cartService.acknowledgePrices(cart, lineIds, owner.customerId, version);
     ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
   },
 
   async validate(req: Request, res: Response): Promise<void> {
-    const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
+    const { owner, cart } = await existingCart(req, res);
     const { autoFix } = req.query as unknown as CartValidateQuery;
 
-    const result = await cartValidationService.validate(cart, {
+    // An empty cart has nothing to fix: its validation writes nothing, whatever `autoFix` says.
+    const result = await cartValidationService.validate(cart ?? emptyCart(owner), {
       autoFix,
       customerId: owner.customerId,
     });
