@@ -13,7 +13,8 @@ import { importsHeldByJobs, reindexesHeldByJobs } from './heldByJobs';
  * A-114 - the `stuck-job-reaper` job: work a crash, a deploy or a restart left in progress is
  * recovered, so it can run again. Nothing else ever moves these rows on: an import left IMPORTING
  * by a request can never be committed, a reindex left RUNNING shows as running forever, an upload
- * left PROCESSING is handed back to everyone who uploads the same file (A-055).
+ * left PROCESSING is handed back to everyone who uploads the same file (A-055), a notification
+ * left QUEUED mid-send never says whether it went.
  *
  * "Stuck" means in progress and silent for REAPER_STALE_MINUTES: a running import marks every chunk
  * (`markImportProgress`), a reindex every batch and an upload every step it stores, so a live one
@@ -44,6 +45,9 @@ export const STUCK_WORK_MESSAGES = {
   storedUpload:
     "Building this file's sizes stopped part-way: the server restarted while it ran. Reprocess it " +
     'to build them again.',
+  notification:
+    'The server stopped while this was being sent, so it may or may not have arrived. Check with ' +
+    'the customer before sending it again.',
 } as const;
 
 /** What one run recovered: the job's metric (MaintenanceTask.lastResultJson). */
@@ -54,6 +58,8 @@ export interface ReapRun {
   reindexes: number;
   /** Uploads left PROCESSING, now FAILED. */
   uploads: number;
+  /** Notifications left QUEUED mid-send, now FAILED with their outcome unknown. */
+  notifications: number;
   /** The jobs whose lease, left by a holder that stopped, was cleared. */
   leases: string[];
   /** Steps that failed in this run, with the error; the others still ran. */
@@ -74,7 +80,14 @@ export const reaperService = {
   }): Promise<ReapRun> {
     const now = options.now ?? clock.now();
     const staleBefore = new Date(now.getTime() - env.REAPER_STALE_MINUTES * 60_000);
-    const run: ReapRun = { imports: 0, reindexes: 0, uploads: 0, leases: [], failed: {} };
+    const run: ReapRun = {
+      imports: 0,
+      reindexes: 0,
+      uploads: 0,
+      notifications: 0,
+      leases: [],
+      failed: {},
+    };
 
     const steps: [string, () => Promise<void>][] = [
       [
@@ -116,6 +129,16 @@ export const reaperService = {
         },
       ],
       [
+        'notifications',
+        async () => {
+          run.notifications = await stuckWorkRepository.failNotifications(
+            staleBefore,
+            options.limit,
+            STUCK_WORK_MESSAGES.notification,
+          );
+        },
+      ],
+      [
         'leases',
         async () => {
           run.leases = await maintenanceTaskRepository.clearStaleLeases(
@@ -138,7 +161,7 @@ export const reaperService = {
       }
     }
 
-    if (run.imports + run.reindexes + run.uploads + run.leases.length > 0) {
+    if (run.imports + run.reindexes + run.uploads + run.notifications + run.leases.length > 0) {
       // Something died part-way: worth a look at what stopped the process.
       logger.warn({ ...run }, 'recovered work a stopped process left in progress');
     }

@@ -273,7 +273,14 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     'ProviderOperation',
     'RETENTION_PROVIDER_LOG_DAYS (365) days after the call started (provider disputes)',
   ),
-  purged('NotificationLog', 'RETENTION_NOTIFICATION_LOG_DAYS (365) days'),
+  {
+    model: 'NotificationLog',
+    class: 'OPERATIONAL',
+    retention:
+      'RETENTION_NOTIFICATION_LOG_DAYS (365) days; one a crash left QUEUED is settled FAILED (outcome unknown, never sent again) after REAPER_STALE_MINUTES (30)',
+    enforcedBy: `the ${PURGE_JOB} and ${REAPER_JOB} jobs`,
+    jobs: [PURGE_JOB, REAPER_JOB],
+  },
   purged('CheckoutSession', 'RETENTION_CHECKOUT_SESSION_DAYS (30) days after it expires'),
   {
     model: 'OutboxEvent',

@@ -468,4 +468,24 @@ export const stuckWorkRepository = {
     }
     return failed;
   },
+
+  /**
+   * Notifications a crash left QUEUED (logged before the send, A-029): FAILED with `error`, the
+   * outcome unknown. Never sent again: a row of any status is what stops a second send.
+   */
+  async failNotifications(staleBefore: Date, limit: number, error: string): Promise<number> {
+    const rows = await prisma.notificationLog.findMany({
+      where: { status: 'QUEUED', createdAt: { lt: staleBefore } },
+      select: { id: true },
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+    });
+    if (rows.length === 0) return 0;
+
+    const { count } = await prisma.notificationLog.updateMany({
+      where: { id: { in: rows.map((row) => row.id) }, status: 'QUEUED' },
+      data: { status: 'FAILED', error },
+    });
+    return count;
+  },
 };

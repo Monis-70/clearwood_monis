@@ -208,7 +208,7 @@ export const retentionPurgeJob: JobDefinition<PurgeRun> = {
 };
 
 /**
- * A-114 - work a crash left in progress: imports, reindexes and uploads silent for
+ * A-114 - work a crash left in progress: imports, reindexes, uploads and notifications silent for
  * REAPER_STALE_MINUTES are failed with a reason staff read, so they can run again; leases whose
  * holder stopped that long ago are cleared. Every move is predicated on "still in progress, still
  * silent", so a live one is never taken.
@@ -216,7 +216,7 @@ export const retentionPurgeJob: JobDefinition<PurgeRun> = {
 export const stuckJobReaperJob: JobDefinition<ReapRun> = {
   code: JOB_CODES.stuckJobReaper,
   description:
-    'Fails imports, reindexes and uploads a crash left in progress, with a reason staff can read, and clears job leases whose holder stopped.',
+    'Fails imports, reindexes, uploads and notifications a crash left in progress, with a reason staff can read, and clears job leases whose holder stopped.',
   intervalSeconds: 300,
   jitterSeconds: 30,
   leaseSeconds: 120,

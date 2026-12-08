@@ -337,7 +337,7 @@ const envSchema = z
     RETENTION_FINISHED_JOB_DAYS: z.coerce.number().int().min(1).max(3_650).default(90),
     /** A passed dry run's file, kept privately for its commit (A-132): days after the dry run. */
     RETENTION_IMPORT_FILE_DAYS: z.coerce.number().int().min(1).max(365).default(7),
-    /** An import, a reindex or an upload with no progress for this long was stopped by a crash. */
+    /** An import, reindex, upload or notification silent this long was stopped by a crash. */
     REAPER_STALE_MINUTES: z.coerce.number().int().min(5).max(1_440).default(30),
 
     PAYMENT_DRIVER: z.enum(PAYMENT_DRIVERS).default('mock'),

@@ -710,6 +710,40 @@ describe('the stuck-job reaper (A-114)', () => {
     });
     expect(JSON.parse(row.lastResultJson!).leases).toContain(dead.name);
   });
+
+  it('settles a notification a crash left QUEUED as FAILED, outcome unknown, and never sends it again', async () => {
+    const notification = (status: string, createdAt: Date) =>
+      prisma.notificationLog.create({
+        data: {
+          event: 'ORDER_CONFIRMED',
+          channel: 'EMAIL',
+          recipient: 'r***@example.com',
+          status,
+          orderId: `order-${unique()}`,
+          createdAt,
+        },
+      });
+    // Logged before the send: the process stopped between the row and the answer.
+    const stranded = await notification('QUEUED', ago(45 * MINUTE));
+    const sending = await notification('QUEUED', ago(MINUTE));
+    const sent = await notification('SENT', ago(45 * MINUTE));
+
+    const run = await reap();
+
+    expect(run.result!.notifications).toBeGreaterThanOrEqual(1);
+    expect(
+      await prisma.notificationLog.findUniqueOrThrow({ where: { id: stranded.id } }),
+    ).toMatchObject({
+      status: 'FAILED',
+      error: expect.stringContaining('may or may not have arrived'),
+    });
+    expect(
+      (await prisma.notificationLog.findUniqueOrThrow({ where: { id: sending.id } })).status,
+    ).toBe('QUEUED');
+    expect(
+      (await prisma.notificationLog.findUniqueOrThrow({ where: { id: sent.id } })).status,
+    ).toBe('SENT');
+  });
 });
 
 describe('the import files a dry run keeps (A-114, A-132)', () => {
