@@ -106,7 +106,7 @@ export const ndrService = {
         });
         if (!moved) throw notActionable(record, parcel);
         await shipmentService.allocateCod(parcel.orderId, tx);
-        await shipmentService.followParcelsIn(tx, parcel.orderId, actor, parcel.id);
+        await shipmentService.followParcelsIn(tx, parcel.orderId, actor, moved);
       }
 
       return decided;

@@ -1421,9 +1421,112 @@ describe('one dialog ships a hand-arranged parcel: courier, AWB and tracking lin
 /* -------------------- A-085: one message per order, written with the move that owes it */
 
 describe('an order status change owes its customer one message, written with the change (A-085)', () => {
-  /** The messages an order's moves wrote: their outbox rows, by dedupe key. */
-  const messageRows = (orderId: string, event: string) =>
-    prisma.outboxEvent.findMany({ where: { dedupeKey: `notify:${event}:${orderId}` } });
+  /** The messages an order's changes wrote for `event`: its `notification.order` outbox rows. */
+  const messageRows = async (orderId: string, event: string) =>
+    (
+      await prisma.outboxEvent.findMany({
+        where: { topic: 'notification.order', aggregateId: orderId },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      })
+    ).filter((row) => (JSON.parse(row.payloadJson) as { event: string }).event === event);
+
+  /** What the customer was told for `event`: the parcel and AWB each message named, in order. */
+  async function told(orderId: string, event: string) {
+    await outbox.settled();
+    return (await messageRows(orderId, event)).map((row) => {
+      const payload = JSON.parse(row.payloadJson) as {
+        shipmentId: string | null;
+        context: { trackingNumber: string };
+      };
+      return { shipmentId: payload.shipmentId, awb: payload.context.trackingNumber };
+    });
+  }
+
+  /** A hand-arranged parcel for what the order still owes, booked with `awb`. */
+  async function bookedParcel(orderNumber: string, awb: string) {
+    const parcel = await shipmentService.create(orderNumber, { manual: true }, STAFF);
+    await shipmentService.assignAwb(
+      parcel.shipmentNumber,
+      { manualAwb: awb, manualCourierName: 'Own truck' },
+      STAFF,
+    );
+    return parcel;
+  }
+
+  async function stepThrough(shipmentNumber: string, steps: readonly ShipmentStatus[]) {
+    for (const status of steps) {
+      await trackingService.setStatus(shipmentNumber, { status, isCustomerVisible: true }, STAFF);
+    }
+  }
+
+  const ENDS = [
+    ['came back to us', ['IN_TRANSIT', 'RTO_INITIATED', 'RTO_DELIVERED']],
+    ['was lost', ['IN_TRANSIT', 'LOST']],
+  ] as const;
+
+  for (const [ending, steps] of ENDS) {
+    it(`tells the customer "shipped" again, with the new AWB, for a parcel re-sent after one ${ending}`, async () => {
+      const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+      const first = await bookedParcel(paid.orderNumber, `A085-1-${Date.now()}`);
+      await stepThrough(first.shipmentNumber, ['PICKED_UP', ...steps]);
+
+      const awb = `A085-2-${Date.now()}`;
+      const second = await bookedParcel(paid.orderNumber, awb);
+      await stepThrough(second.shipmentNumber, ['PICKED_UP']);
+
+      const shipped = await told(paid.orderId, 'ORDER_SHIPPED');
+      expect(shipped, 'one "shipped" per parcel handed over').toHaveLength(2);
+      expect(shipped[1]).toEqual({ shipmentId: second.id, awb });
+      const logs = await prisma.notificationLog.findMany({
+        where: { orderId: paid.orderId, event: 'ORDER_SHIPPED' },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      expect(logs.map((log) => log.shipmentId)).toEqual([first.id, second.id]);
+    });
+  }
+
+  it('says "out for delivery" again for a reattempt after a failed attempt', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const parcel = await bookedParcel(paid.orderNumber, `A085-R-${Date.now()}`);
+    await stepThrough(parcel.shipmentNumber, [
+      'PICKED_UP',
+      'OUT_FOR_DELIVERY',
+      'UNDELIVERED',
+      'OUT_FOR_DELIVERY',
+    ]);
+
+    expect(await told(paid.orderId, 'OUT_FOR_DELIVERY')).toHaveLength(2);
+    expect(await told(paid.orderId, 'ORDER_SHIPPED'), 'going back is not news').toHaveLength(1);
+    expect(
+      await prisma.notificationLog.count({
+        where: { orderId: paid.orderId, event: 'OUT_FOR_DELIVERY' },
+      }),
+    ).toBe(2);
+  });
+
+  it('sends nothing new when the courier, or staff, repeat the status a parcel has', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const parcel = await bookedParcel(paid.orderNumber, `A085-S-${Date.now()}`);
+    await stepThrough(parcel.shipmentNumber, ['PICKED_UP', 'OUT_FOR_DELIVERY']);
+    await outbox.settled();
+    const before = await prisma.outboxEvent.count({
+      where: { topic: 'notification.order', aggregateId: paid.orderId },
+    });
+
+    await trackingService.applyUpdate(
+      await shipmentService.getByNumber(parcel.shipmentNumber),
+      { providerStatus: 'OUT FOR DELIVERY', providerStatusCode: null, scans: [] },
+      'PROVIDER_WEBHOOK',
+    );
+    await stepThrough(parcel.shipmentNumber, ['OUT_FOR_DELIVERY']);
+
+    expect(await told(paid.orderId, 'OUT_FOR_DELIVERY')).toHaveLength(1);
+    expect(
+      await prisma.outboxEvent.count({
+        where: { topic: 'notification.order', aggregateId: paid.orderId },
+      }),
+    ).toBe(before);
+  });
 
   it('writes one "delivered" message when both parcels of an order are delivered at once', async () => {
     const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });

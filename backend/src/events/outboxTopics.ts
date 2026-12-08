@@ -65,10 +65,12 @@ export interface OutboxPayloads {
    */
   'order.confirmed': { productId: string; variantId: string | null; qty: number };
   /**
-   * A-085 - the message an order's status change owes its customer (shipped, out for delivery,
-   * delivered, cancelled), written in the change's transaction and keyed by the writer
-   * `notify:<event>:<orderId>`: each is sent once per order, however many moves reach it.
-   * `shipmentId` names a live parcel (never a cancelled one); `context` fills the template.
+   * A-085 - the message an order's change owes its customer (shipped, out for delivery,
+   * delivered, cancelled), written in the change's transaction and keyed by what caused it:
+   * "shipped" and "out for delivery" by the parcel's step (`notify:<event>:<shipmentEventId>`,
+   * one per handover or attempt), "delivered" and "cancelled" by the order
+   * (`notify:<event>:<orderId>`, once per order). `shipmentId` names a live parcel (never a
+   * cancelled one); `context` fills the template.
    */
   'notification.order': {
     event: OrderNotificationEvent;

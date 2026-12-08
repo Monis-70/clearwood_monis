@@ -32,7 +32,7 @@ import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
 import type { RequestContext } from '../../utils/requestContext';
 import { auditService } from '../auth/audit.service';
-import { isParcelOnlyEdge, orderStateMachine } from '../orders/orderStateMachine';
+import { orderStateMachine } from '../orders/orderStateMachine';
 
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
 import { providerGateway } from './providerGateway.service';
@@ -46,6 +46,7 @@ import {
   deriveFulfillmentStatus,
   deriveOrderStatus,
   HAND_ARRANGED_PROVIDER,
+  isDispatched,
   isTerminal,
   isVoid,
   NOT_CANCELLABLE_STATUSES,
@@ -53,15 +54,18 @@ import {
   shipmentAllowedActions,
 } from './shipmentStateMachine';
 
-/** Derived order statuses the customer is emailed about. Anything absent is an internal move. */
-const SHIPMENT_NOTIFICATIONS: Record<
-  string,
-  'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED' | undefined
-> = {
-  SHIPPED: 'ORDER_SHIPPED',
-  OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
-  DELIVERED: 'ORDER_DELIVERED',
-};
+/**
+ * A-085 - one step of a parcel, as `moveIn` made it: the parcel, where it went, and its timeline
+ * entry - what a message the step owes the customer is keyed by.
+ */
+export interface ParcelStep {
+  shipmentId: string;
+  to: ShipmentStatus;
+  eventId: string;
+}
+
+/** A-085 - the order messages a parcel's progress owes its customer. */
+type ParcelNotice = 'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED';
 
 /**
  * A-085 - the parcel an order's message names: the one the move was about while it is live, else
@@ -79,6 +83,58 @@ function parcelToName(
   if (moved) return moved;
   const latestFirst = [...live].reverse();
   return latestFirst.find((shipment) => shipment.awbNumber) ?? latestFirst[0] ?? null;
+}
+
+/**
+ * A-085 - what a change of an order's parcels owes its customer, keyed by what caused it:
+ *  - "shipped" when a forward parcel is handed to the courier (PICKED_UP) while no other live
+ *    parcel of the order is with a courier or the customer, the order then SHIPPED: its first
+ *    parcel, or one re-sent after the goods came back or were lost - keyed by that step's own
+ *    timeline entry, `notify:ORDER_SHIPPED:<shipmentEventId>`;
+ *  - "out for delivery" when a forward parcel goes out while no other is, the order then
+ *    OUT_FOR_DELIVERY: every attempt, a reattempt after a failed one included - keyed the same way;
+ *  - "delivered" once per order, when it moves to DELIVERED: `notify:ORDER_DELIVERED:<orderId>`.
+ * A courier repeating itself moves no parcel and writes no entry, so it owes nothing; a repair
+ * that moved no parcel owes only "delivered".
+ */
+function noticesFor(change: {
+  orderId: string;
+  before: OrderStatus;
+  after: OrderStatus;
+  shipments: ShipmentWithDetail[];
+  step: ParcelStep | null;
+}): { event: ParcelNotice; key: string }[] {
+  const { orderId, before, after, shipments, step } = change;
+  const notices: { event: ParcelNotice; key: string }[] = [];
+
+  const stepped = step ? shipments.find((shipment) => shipment.id === step.shipmentId) : undefined;
+  if (step && stepped?.direction === 'FORWARD') {
+    const others = shipments.filter(
+      (shipment) =>
+        shipment.direction === 'FORWARD' &&
+        shipment.id !== step.shipmentId &&
+        !isVoid(shipment.status),
+    );
+    if (
+      step.to === 'PICKED_UP' &&
+      after === 'SHIPPED' &&
+      !others.some((shipment) => isDispatched(shipment.status))
+    ) {
+      notices.push({ event: 'ORDER_SHIPPED', key: `notify:ORDER_SHIPPED:${step.eventId}` });
+    }
+    if (
+      step.to === 'OUT_FOR_DELIVERY' &&
+      after === 'OUT_FOR_DELIVERY' &&
+      !others.some((shipment) => shipment.status === 'OUT_FOR_DELIVERY')
+    ) {
+      notices.push({ event: 'OUT_FOR_DELIVERY', key: `notify:OUT_FOR_DELIVERY:${step.eventId}` });
+    }
+  }
+
+  if (after === 'DELIVERED' && before !== 'DELIVERED') {
+    notices.push({ event: 'ORDER_DELIVERED', key: `notify:ORDER_DELIVERED:${orderId}` });
+  }
+  return notices;
 }
 
 /**
@@ -676,9 +732,9 @@ export const shipmentService = {
       // courier carries that docket.
       if (booking) await this.bookManuallyIn(tx, created, booking, actor);
 
-      // A-084 - the order follows its new parcel in the same transaction (A-085: with the
-      // message that owes the customer, if any).
-      await this.followParcelsIn(tx, order.id, actor, created.id);
+      // A-084 - the order follows its new parcel in the same transaction (A-085: drafting and
+      // booking a parcel owes the customer no message; its handover to the courier does).
+      await this.followParcelsIn(tx, order.id, actor, null);
     });
 
     logger.info({ shipmentNumber, orderNumber, provider: provider.row.code }, 'shipment drafted');
@@ -1204,9 +1260,10 @@ export const shipmentService = {
       const won = await runInTransaction(async (tx) => {
         await shipmentRepository.lockOrder(parcel.orderId, tx);
         if (move.guard) await move.guard(tx);
-        if (!(await this.moveIn(tx, parcel, to, move))) return false;
+        const step = await this.moveIn(tx, parcel, to, move);
+        if (!step) return false;
         await this.allocateCod(parcel.orderId, tx, move.dispatching ? parcel.id : null);
-        await this.followParcelsIn(tx, parcel.orderId, move.actor, parcel.id);
+        await this.followParcelsIn(tx, parcel.orderId, move.actor, step);
         return true;
       });
       if (won) break;
@@ -1262,15 +1319,16 @@ export const shipmentService = {
   },
 
   /**
-   * The parcel's half of a move, inside the caller's transaction: false when the parcel no longer
-   * had the status `shipment` was read in, and then nothing is written.
+   * The parcel's half of a move, inside the caller's transaction: the step it made (A-085: with
+   * its timeline entry), or null when the parcel no longer had the status `shipment` was read in,
+   * and then nothing is written.
    */
   async moveIn(
     tx: Prisma.TransactionClient,
     shipment: ShipmentWithDetail,
     to: ShipmentStatus,
     move: ShipmentMove,
-  ): Promise<boolean> {
+  ): Promise<ParcelStep | null> {
     const from = shipment.status as ShipmentStatus;
     // A-090 - a step is dated when it happened: a manual step's staff-entered moment, or now.
     const at = move.occurredAt ?? clock.now();
@@ -1290,22 +1348,19 @@ export const shipmentService = {
       tx,
       move.expect,
     );
-    if (!moved) return false;
+    if (!moved) return null;
 
-    await shipmentEventRepository.append(
-      {
-        shipmentId: shipment.id,
-        status: to,
-        description: move.event.description,
-        location: move.event.location ?? null,
-        providerStatus: move.event.providerStatus ?? null,
-        providerStatusCode: move.event.providerStatusCode ?? null,
-        source: move.event.source ?? (move.actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM'),
-        occurredAt: at,
-        isCustomerVisible: move.event.isCustomerVisible,
-      },
-      tx,
-    );
+    const entry = await shipmentEventRepository.createIn(tx, {
+      shipmentId: shipment.id,
+      status: to,
+      description: move.event.description,
+      location: move.event.location ?? null,
+      providerStatus: move.event.providerStatus ?? null,
+      providerStatusCode: move.event.providerStatusCode ?? null,
+      source: move.event.source ?? (move.actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM'),
+      occurredAt: at,
+      isCustomerVisible: move.event.isCustomerVisible,
+    });
 
     // An undelivered parcel is a customer problem that needs a decision: one open NDR per parcel,
     // however many attempts fail.
@@ -1348,7 +1403,7 @@ export const shipmentService = {
       meta: { shipmentNumber: shipment.shipmentNumber, orderId: shipment.orderId },
       ...(WARNING_MOVES.includes(to) ? { severity: 'WARNING' as const } : {}),
     });
-    return true;
+    return { shipmentId: shipment.id, to, eventId: entry.id };
   },
 
   /* -------------------------------------------------- derived order state */
@@ -1443,17 +1498,15 @@ export const shipmentService = {
   /**
    * A-084 - the order follows its parcels inside the caller's transaction, which holds the order
    * lock (taken first): the lines' fulfilled quantities and the fulfilment status, then the order
-   * status derived from the parcels (`deriveOrderStatus`). A-085 - the message a forward move owes
-   * the customer is an outbox row of the same transaction, keyed `notify:<event>:<orderId>`: only
-   * the transaction that moved the order writes one, at most one per order and event, naming a
-   * live parcel (`movedId`, the parcel the caller moved, when it is one). Driven off the DERIVED
-   * status, so a three-parcel order gets one "delivered" message when the last box lands.
+   * status derived from the parcels (`deriveOrderStatus`). A-085 - what the customer is owed is
+   * written with it (`noticesFor`): `step` is the parcel's step the caller made, null for a repair
+   * that moved no parcel.
    */
   async followParcelsIn(
     tx: OutboxTx,
     orderId: string,
     actor: Actor,
-    movedId: string | null,
+    step: ParcelStep | null,
   ): Promise<void> {
     const order = await orderRepository.findById(orderId, tx);
     if (!order) return;
@@ -1473,46 +1526,51 @@ export const shipmentService = {
       allItemsShipped,
     );
 
-    if (!derived || derived === order.status) return;
-
+    const before = order.status as OrderStatus;
+    let after = before;
     // A REVERSE-only situation, or a refund already in flight, must not drag the order backwards.
-    if (!orderStateMachine.canTransition(order.status as never, derived as never)) return;
+    if (
+      derived &&
+      derived !== before &&
+      orderStateMachine.canTransition(before as never, derived as never)
+    ) {
+      const moved = await orderStateMachine.moveIn(tx, order, derived, {
+        note: 'Derived from shipment progress',
+        actorType: actor.actorType,
+        actorId: actor.actorId ?? null,
+        actorName: actor.actorName ?? null,
+        actorEmail: actor.actorEmail ?? null,
+        request: actor.request ?? null,
+        isCustomerVisible: true,
+        followsParcels: true,
+      });
+      if (moved) {
+        logger.info({ orderId, from: before, to: derived }, 'order status changed');
+        after = derived;
+      }
+    }
 
-    const moved = await orderStateMachine.moveIn(tx, order, derived, {
-      note: 'Derived from shipment progress',
-      actorType: actor.actorType,
-      actorId: actor.actorId ?? null,
-      actorName: actor.actorName ?? null,
-      actorEmail: actor.actorEmail ?? null,
-      request: actor.request ?? null,
-      isCustomerVisible: true,
-      followsParcels: true,
-    });
-    if (!moved) return;
-    logger.info({ orderId, from: order.status, to: derived }, 'order status changed');
+    const notices = noticesFor({ orderId, before, after, shipments, step });
+    if (notices.length === 0) return;
 
-    // A-043 - an order going back (its parcels came back or went out again) is not news to send.
-    const event = isParcelOnlyEdge(order.status as OrderStatus, derived)
-      ? undefined
-      : SHIPMENT_NOTIFICATIONS[derived];
-    if (!event) return;
-
-    const named = parcelToName(shipments, movedId);
-    await outbox.enqueue(tx, {
-      topic: 'notification.order',
-      aggregateType: 'Order',
-      aggregateId: orderId,
-      payload: {
-        event,
-        orderId,
-        shipmentId: named?.id ?? null,
-        context: {
-          trackingNumber: named?.awbNumber ?? 'not yet allocated',
-          courierName: named?.providerCourierName ?? 'our courier',
+    const named = parcelToName(shipments, step?.shipmentId ?? null);
+    for (const notice of notices) {
+      await outbox.enqueue(tx, {
+        topic: 'notification.order',
+        aggregateType: 'Order',
+        aggregateId: orderId,
+        payload: {
+          event: notice.event,
+          orderId,
+          shipmentId: named?.id ?? null,
+          context: {
+            trackingNumber: named?.awbNumber ?? 'not yet allocated',
+            courierName: named?.providerCourierName ?? 'our courier',
+          },
         },
-      },
-      dedupeKey: `notify:${event}:${orderId}`,
-    });
+        dedupeKey: notice.key,
+      });
+    }
   },
 
   /**

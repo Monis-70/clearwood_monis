@@ -285,6 +285,14 @@ export const shipmentEventRepository = {
     }
   },
 
+  /**
+   * A timeline entry of ours (no dedupe key), in the caller's transaction: always written, and
+   * returned - a parcel's step is known by it (A-085).
+   */
+  createIn(tx: Prisma.TransactionClient, data: Prisma.ShipmentEventUncheckedCreateInput) {
+    return tx.shipmentEvent.create({ data });
+  },
+
   listFor(shipmentId: string, customerVisibleOnly = false) {
     return prisma.shipmentEvent.findMany({
       where: { shipmentId, ...(customerVisibleOnly ? { isCustomerVisible: true } : {}) },
