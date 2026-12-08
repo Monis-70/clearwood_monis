@@ -70,6 +70,18 @@ export const shipmentRepository = {
     });
   },
 
+  /**
+   * A-090 - when the order's last forward parcel was delivered, dated when it happened (a manual
+   * step's staff-entered moment). Null when none has been.
+   */
+  async lastDeliveredAt(orderId: string): Promise<Date | null> {
+    const { _max } = await prisma.shipment.aggregate({
+      where: { orderId, direction: 'FORWARD', status: 'DELIVERED' },
+      _max: { deliveredAt: true },
+    });
+    return _max.deliveredAt ?? null;
+  },
+
   create(
     data: Prisma.ShipmentCreateInput,
     tx: Prisma.TransactionClient = prisma,

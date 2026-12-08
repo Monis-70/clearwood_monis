@@ -14,7 +14,9 @@ import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { returnRepository, type ReturnWithDetail } from '../../repositories/return.repository';
+import { shipmentRepository } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 import type { RequestContext } from '../../utils/requestContext';
 import { auditService } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
@@ -27,6 +29,7 @@ import {
   COMPLETION_LEASE_MS,
   RETURN_TRANSITIONS,
   returnAllowedActions,
+  withinReturnWindow,
 } from './returnStateMachine';
 
 export { RETURN_TRANSITIONS };
@@ -38,7 +41,8 @@ export { RETURN_TRANSITIONS };
  *
  *  1. **Only what was delivered can come back.** A return is checked against the frozen order lines
  *     minus anything already returned, so the same chair cannot be returned twice.
- *  2. **The window is real.** Outside `RETURN_WINDOW_DAYS` a customer cannot raise one; an admin
+ *  2. **The window is real.** Outside `RETURN_WINDOW_DAYS` - whole IST days from the delivery day,
+ *     dated when the goods arrived (A-090) - a customer cannot raise one; an admin
  *     still can, because goodwill is a business decision and the system should not forbid it.
  *  3. **Approval decides quantities, inspection decides condition.** They are separate steps
  *     because they happen at different times and by different people — approving is a promise,
@@ -200,18 +204,29 @@ export const returnService = {
     });
   },
 
-  /** Whether the customer-facing window is still open. */
-  isWithinWindow(order: OrderWithDetail, now = new Date()): boolean {
-    const delivered = order.history
-      .filter((entry) => entry.toStatus === 'DELIVERED')
-      .map((entry) => entry.createdAt)
-      .at(-1);
+  /**
+   * A-090 - when the order's goods reached the customer: the last forward parcel's delivery, dated
+   * when it happened (`deliveredAt`); for an order marked delivered without a delivered parcel,
+   * its DELIVERED history entry. Null while nothing has been delivered.
+   */
+  async deliveredAt(order: OrderWithDetail): Promise<Date | null> {
+    const parcel = await shipmentRepository.lastDeliveredAt(order.id);
+    if (parcel) return parcel;
 
-    // Not delivered yet means the window has not started, not that it has closed.
-    if (!delivered) return true;
+    return (
+      order.history
+        .filter((entry) => entry.toStatus === 'DELIVERED')
+        .map((entry) => entry.createdAt)
+        .at(-1) ?? null
+    );
+  },
 
-    const deadline = delivered.getTime() + env.RETURN_WINDOW_DAYS * 86_400_000;
-    return now.getTime() <= deadline;
+  /**
+   * Whether the customer-facing window is still open: whole IST days from the delivery day
+   * (A-090, `withinReturnWindow`), never 24-hour periods from when a delivery was recorded.
+   */
+  async isWithinWindow(order: OrderWithDetail, now = clock.now()): Promise<boolean> {
+    return withinReturnWindow(await this.deliveredAt(order), env.RETURN_WINDOW_DAYS, now);
   },
 
   /* ----------------------------------------------------------- creation */
@@ -241,7 +256,7 @@ export const returnService = {
     }
 
     // The window binds customers, not staff: an admin accepting a late return is a business call.
-    if (actor.actorType === 'CUSTOMER' && !this.isWithinWindow(order)) {
+    if (actor.actorType === 'CUSTOMER' && !(await this.isWithinWindow(order))) {
       throw new AppError(
         422,
         'RETURN_WINDOW_CLOSED',

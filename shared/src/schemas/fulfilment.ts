@@ -117,7 +117,11 @@ export const shipmentStatusSchema = z
     status: z.enum(SHIPMENT_STATUSES),
     description: z.string().trim().max(500).optional(),
     location: z.string().trim().max(120).optional(),
-    /** When it happened: a date-time without a zone is IST, a date-only day 00:00 IST. */
+    /**
+     * When it happened (A-090): the parcel's dated column (`shippedAt`, `deliveredAt`,
+     * `cancelledAt`) and its timeline take it. A date-time without a zone is IST, a date-only day
+     * 00:00 IST; the route refuses a moment more than 5 minutes ahead of the server.
+     */
     occurredAt: istInstantSchema.optional(),
     isCustomerVisible: z.boolean().default(true),
   })

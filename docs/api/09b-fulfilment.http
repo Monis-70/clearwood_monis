@@ -216,3 +216,17 @@ POST {{api}}/admin/ndr/{{ndrId}}/action
 Content-Type: application/json
 
 { "action": "REATTEMPT" }
+
+### ----------------------------------- a step is dated when it happened (A-090)
+
+@deliveredShipment = CWS/2026-27/000006
+
+### 22. Record a delivery that happened on 30 November (a date-only day is 00:00 IST that day; a
+### time without a zone, "2026-11-30T15:45", is IST). The parcel's `deliveredAt` and its timeline
+### say 30 November, and the return window counts whole IST days from it: with 7 days, returns stay
+### open to the end of 7 December IST. A moment in the future is 422 VALIDATION_ERROR naming
+### `occurredAt`.
+POST {{api}}/admin/shipments/{{deliveredShipment}}/status
+Content-Type: application/json
+
+{ "status": "DELIVERED", "occurredAt": "2026-11-30", "isCustomerVisible": true }

@@ -1,4 +1,5 @@
 import type { ReturnAction, ReturnStatus } from '@shared/enums';
+import { istDateString, istNextDayStart } from '@shared/time';
 import type { ReturnAllowedAction } from '@shared/types/fulfilment';
 
 import { AppError } from '../../utils/AppError';
@@ -26,6 +27,32 @@ export const RETURN_TRANSITIONS: Record<ReturnStatus, ReturnStatus[]> = {
 
 /** A COMPLETING return untouched this long belonged to a request that died (A-017). */
 export const COMPLETION_LEASE_MS = 120_000;
+
+const DAY_MS = 86_400_000;
+
+/**
+ * A-090 (S4) - the instant the customer's return window closes: whole IST calendar days counted
+ * from the IST day the goods were delivered, the end exclusive. Delivered on 10 March with a 7-day
+ * window, a return may be raised until the end of 17 March IST and not from 00:00 IST on 18 March,
+ * whatever the hour of the delivery. A 0-day window keeps the delivery day itself. `windowDays` is
+ * the window's length, whichever setting feeds it.
+ */
+export function returnWindowClosesAt(deliveredAt: Date, windowDays: number): Date {
+  return new Date(istNextDayStart(istDateString(deliveredAt)).getTime() + windowDays * DAY_MS);
+}
+
+/**
+ * Whether a customer may still raise a return at `now`. Nothing delivered yet means the window has
+ * not started, not that it has closed.
+ */
+export function withinReturnWindow(
+  deliveredAt: Date | null,
+  windowDays: number,
+  now: Date,
+): boolean {
+  if (!deliveredAt) return true;
+  return now.getTime() < returnWindowClosesAt(deliveredAt, windowDays).getTime();
+}
 
 export function canTransition(from: ReturnStatus, to: ReturnStatus): boolean {
   return RETURN_TRANSITIONS[from]?.includes(to) ?? false;

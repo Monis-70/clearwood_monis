@@ -9,6 +9,7 @@ import {
   type ShipmentWithDetail,
 } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 
 import { providerGateway } from './providerGateway.service';
 import { shipmentService, type Actor } from './shipment.service';
@@ -40,6 +41,9 @@ export interface ShippingWebhookResult {
 }
 
 const SYSTEM_ACTOR = { actorType: 'SYSTEM' as const, actorId: null, actorName: 'Courier webhook' };
+
+/** A-090 - how far ahead of the server's clock a staff-entered step may be: device drift. */
+const OCCURRED_AT_DRIFT_MS = 5 * 60_000;
 
 export const trackingService = {
   /**
@@ -397,6 +401,23 @@ export const trackingService = {
     },
     actor: Actor,
   ): Promise<ShipmentWithDetail> {
+    // A-090 - the step is dated when it happened, so it cannot have happened yet (a few minutes
+    // of drift between a staff member's device and the server aside): a date in the future would
+    // move the return window with it.
+    if (
+      input.occurredAt &&
+      input.occurredAt.getTime() > clock.now().getTime() + OCCURRED_AT_DRIFT_MS
+    ) {
+      throw AppError.validation('A step cannot be dated in the future', [
+        {
+          location: 'body',
+          path: 'occurredAt',
+          code: 'too_big',
+          message: 'When it happened cannot be later than now',
+        },
+      ]);
+    }
+
     const shipment = await shipmentService.getByNumber(shipmentNumber);
 
     return shipmentService.move(shipment, input.status, {

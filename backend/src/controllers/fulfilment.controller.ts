@@ -399,7 +399,7 @@ export const customerFulfilmentController = {
     const order = await ownedOrder(req, orderNumber);
 
     ok(res, {
-      withinWindow: returnService.isWithinWindow(order),
+      withinWindow: await returnService.isWithinWindow(order),
       items: await returnService.returnableQuantities(order),
     });
   },

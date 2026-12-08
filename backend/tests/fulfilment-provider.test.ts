@@ -872,9 +872,10 @@ describe('scheduling a pickup with the courier', () => {
       pickup = await post(`/shipments/${enc(parcel.shipmentNumber)}/pickup`, {
         pickupDate: '2031-01-16',
       });
+      // A step happened in the past (A-090 refuses one dated ahead of the server).
       collected = await post(`/shipments/${enc(parcel.shipmentNumber)}/status`, {
         status: 'PICKED_UP',
-        occurredAt: '2031-01-16T10:00',
+        occurredAt: '2026-01-16T10:00',
         isCustomerVisible: true,
       });
     } finally {
@@ -889,7 +890,7 @@ describe('scheduling a pickup with the courier', () => {
     const event = (collected.body.data as ShipmentDto).events.find(
       (entry) => entry.status === 'PICKED_UP',
     );
-    expect(event?.occurredAt).toBe('2031-01-16T04:30:00.000Z');
+    expect(event?.occurredAt).toBe('2026-01-16T04:30:00.000Z');
   });
 
   it('asks Shiprocket for the pickup day India names, never its UTC day (A-082 class)', async () => {

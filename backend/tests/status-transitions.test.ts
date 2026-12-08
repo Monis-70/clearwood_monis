@@ -2,14 +2,17 @@ import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { ShipmentStatus } from '@shared/enums';
+import { istDateString, istDayStart, istLocalToInstant, istNextDayStart } from '@shared/time';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
+import { withinReturnWindow } from '../src/modules/fulfilment/returnStateMachine';
 import { shipmentService } from '../src/modules/fulfilment/shipment.service';
 import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
@@ -21,6 +24,7 @@ import {
   shipmentRepository,
   shippingProviderRepository,
 } from '../src/repositories/shipment.repository';
+import { resetClock, setClock } from '../src/utils/clock';
 
 import { expectLedgerOk } from './helpers/ledger';
 import { placeAndPayOrder, Shopper } from './helpers/paidOrder';
@@ -821,6 +825,84 @@ describe('a delivery problem ends with its parcel, and is decided only while it 
         })
       ).status,
       'the parcel is not sent back',
+    ).toBe('OUT_FOR_DELIVERY');
+  });
+});
+
+/* -------------------------- A-090: a step is dated when it happened, read as IST */
+
+describe('a manual step is dated when it happened, and the return window counts IST days from it (A-090)', () => {
+  /** Delivers a parcel that is out for delivery, by hand, dated `occurredAt` as staff typed it. */
+  async function deliverOn(occurredAt: string, now: string) {
+    const out = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY']);
+    // The day staff record it on; everything before ran on the real clock.
+    setClock(new Date(now));
+    try {
+      const delivered = await post(`/shipments/${enc(out.shipmentNumber)}/status`, {
+        status: 'DELIVERED',
+        occurredAt,
+        isCustomerVisible: true,
+      });
+      expect(delivered.status, JSON.stringify(delivered.body)).toBe(200);
+    } finally {
+      resetClock();
+    }
+    const parcel = await prisma.shipment.findUniqueOrThrow({
+      where: { shipmentNumber: out.shipmentNumber },
+      include: { events: true },
+    });
+    return { ...out, parcel, order: (await orderRepository.findById(out.orderId))! };
+  }
+
+  it('stores a delivery dated 2027-03-30 as that IST day, and starts the return window there', async () => {
+    const { parcel, order } = await deliverOn('2027-03-30', '2027-04-02T06:00:00.000Z');
+
+    // 00:00 IST on 30 March, on the parcel and on its timeline: not when it was typed in.
+    expect(parcel.deliveredAt?.toISOString()).toBe('2027-03-29T18:30:00.000Z');
+    expect(istDateString(parcel.deliveredAt!)).toBe('2027-03-30');
+    expect(
+      parcel.events.find((event) => event.status === 'DELIVERED')?.occurredAt.toISOString(),
+    ).toBe('2027-03-29T18:30:00.000Z');
+    expect(order.status).toBe('DELIVERED');
+
+    // Open through the last IST day of the window, closed from 00:00 IST the day after it.
+    const lastDay = istDateString(
+      new Date(istDayStart('2027-03-30').getTime() + env.RETURN_WINDOW_DAYS * 86_400_000),
+    );
+    const closes = istNextDayStart(lastDay);
+    expect(await returnService.isWithinWindow(order, new Date(closes.getTime() - 1))).toBe(true);
+    expect(await returnService.isWithinWindow(order, closes)).toBe(false);
+  });
+
+  it('reads a time without a zone as IST: delivered on 10 March, a 7-day window ends with 17 March', async () => {
+    const { parcel } = await deliverOn('2027-03-10T21:00', '2027-03-12T06:00:00.000Z');
+
+    // 9 pm IST on 10 March.
+    expect(parcel.deliveredAt?.toISOString()).toBe('2027-03-10T15:30:00.000Z');
+    // Whole IST days, never 24-hour periods from 9 pm: open all of 17 March, closed at 00:00 IST
+    // on 18 March.
+    expect(
+      withinReturnWindow(parcel.deliveredAt, 7, istLocalToInstant('2027-03-17T23:59:59')!),
+    ).toBe(true);
+    expect(withinReturnWindow(parcel.deliveredAt, 7, istDayStart('2027-03-18'))).toBe(false);
+  });
+
+  it('refuses a step dated in the future, and moves nothing', async () => {
+    const out = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY']);
+
+    const refused = await post(`/shipments/${enc(out.shipmentNumber)}/status`, {
+      status: 'DELIVERED',
+      occurredAt: '2099-01-01',
+      isCustomerVisible: true,
+    });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      details: [expect.objectContaining({ location: 'body', path: 'occurredAt' })],
+    });
+    expect(
+      (await prisma.shipment.findUniqueOrThrow({ where: { shipmentNumber: out.shipmentNumber } }))
+        .status,
     ).toBe('OUT_FOR_DELIVERY');
   });
 });

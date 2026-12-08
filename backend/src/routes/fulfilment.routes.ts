@@ -289,7 +289,13 @@ registry.registerPath({
   summary: 'Admin: move a shipment by hand',
   description:
     'Goes through the same state machine as a courier update, so "by hand" does not mean ' +
-    '"unchecked". Required for manual fulfilment and as an escape hatch when a feed breaks.',
+    '"unchecked". Required for manual fulfilment and as an escape hatch when a feed breaks. A ' +
+    'move decided on a status another move has changed since answers 409 SHIPMENT_CHANGED with ' +
+    'details { shipmentNumber, from, to, actual } (A-041). `occurredAt` dates the step when it ' +
+    'happened (A-090): the shippedAt, deliveredAt or cancelledAt of the parcel and its timeline take ' +
+    'it, and the return window counts whole IST days from the delivery day. A date-only day is ' +
+    '00:00 IST that day, a date-time without a zone is IST; a moment more than 5 minutes ahead ' +
+    'of the server answers 422 VALIDATION_ERROR naming `occurredAt`.',
   security: [{ adminBearer: [] }],
   request: {
     ...shipmentNumberParam,

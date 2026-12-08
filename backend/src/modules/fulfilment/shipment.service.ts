@@ -25,6 +25,7 @@ import {
   type ShipmentWithDetail,
 } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 import type { RequestContext } from '../../utils/requestContext';
 import { auditService } from '../auth/audit.service';
 import { notificationService } from '../notifications/notification.service';
@@ -109,7 +110,11 @@ export interface ShipmentMove {
     providerStatus?: string | null;
     providerStatusCode?: string | null;
   };
-  /** When the step happened: a manual step's staff-entered moment; now otherwise. */
+  /**
+   * When the step happened (A-090): a manual step's staff-entered moment; now otherwise. The
+   * parcel's dated column for the step (`shippedAt`, `deliveredAt`, `cancelledAt`) and its timeline
+   * entry take it.
+   */
   occurredAt?: Date;
   /** Columns written with the status (the courier's AWB, a cancel's reason, …). */
   data?: ShipmentMoveData;
@@ -1052,16 +1057,17 @@ export const shipmentService = {
     move: ShipmentMove,
   ): Promise<boolean> {
     const from = shipment.status as ShipmentStatus;
-    const now = new Date();
+    // A-090 - a step is dated when it happened: a manual step's staff-entered moment, or now.
+    const at = move.occurredAt ?? clock.now();
 
     const moved = await shipmentRepository.transitionStatus(
       shipment.id,
       from,
       {
         ...move.data,
-        ...(to === 'PICKED_UP' && !shipment.shippedAt ? { shippedAt: now } : {}),
-        ...(to === 'DELIVERED' ? { deliveredAt: now } : {}),
-        ...(to === 'CANCELLED' ? { cancelledAt: now } : {}),
+        ...(to === 'PICKED_UP' && !shipment.shippedAt ? { shippedAt: at } : {}),
+        ...(to === 'DELIVERED' ? { deliveredAt: at } : {}),
+        ...(to === 'CANCELLED' ? { cancelledAt: at } : {}),
         status: to,
       },
       tx,
@@ -1077,7 +1083,7 @@ export const shipmentService = {
         providerStatus: move.event.providerStatus ?? null,
         providerStatusCode: move.event.providerStatusCode ?? null,
         source: move.event.source ?? (move.actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM'),
-        occurredAt: move.occurredAt ?? now,
+        occurredAt: at,
         isCustomerVisible: move.event.isCustomerVisible,
       },
       tx,
