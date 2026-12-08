@@ -2,6 +2,7 @@ import type { ReconciliationReportDto } from '@shared/types/order';
 
 import { env } from '../config/env';
 import { deliver, type DeliveryRun } from '../events/outboxDelivery';
+import { retentionService, type PurgeRun } from '../modules/lifecycle/retention.service';
 import { checkoutService } from '../modules/orders/checkout.service';
 import { orderFollowUpService, type FollowUpRun } from '../modules/orders/orderFollowUp.service';
 import { reconciliationService } from '../modules/orders/reconciliation.service';
@@ -181,6 +182,30 @@ export const outboxDrainJob: JobDefinition<DeliveryRun> = {
     }),
 };
 
+const PURGE_TIMEOUT_SECONDS = 600;
+
+/**
+ * A-114, S8 - operational rows past their retention (SYSTEM_DESIGN §9, src/db/retentionRegister.ts),
+ * a bounded batch per statement, every table in turn; one table's failure never stops the others.
+ * A run stops taking batches a minute before its timeout and leaves the rest for the next hour.
+ */
+export const retentionPurgeJob: JobDefinition<PurgeRun> = {
+  code: JOB_CODES.retentionPurge,
+  description:
+    'Deletes operational rows past their retention (tokens, logs, journals, finished jobs), a bounded batch at a time; statutory records are never touched.',
+  intervalSeconds: 3_600,
+  jitterSeconds: 300,
+  leaseSeconds: 900,
+  timeoutSeconds: PURGE_TIMEOUT_SECONDS,
+  batchSize: 500,
+  run: (context) =>
+    retentionService.purge({
+      batchSize: context.batchSize,
+      keepAlive: context.keepAlive,
+      stopAt: Date.now() + (PURGE_TIMEOUT_SECONDS - 60) * 1_000,
+    }),
+};
+
 /** Every job the runner offers; a listing interval of 0 switches that one off. */
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
@@ -191,6 +216,7 @@ export function scheduledJobs(): JobDefinition<unknown, never>[] {
     refundVerificationJob as JobDefinition<unknown, never>,
     checkoutSessionExpiryJob as JobDefinition<unknown, never>,
     adminJobsJob as JobDefinition<unknown, never>,
+    retentionPurgeJob as JobDefinition<unknown, never>,
   ];
   if (env.LISTING_RECONCILE_INTERVAL_SECONDS > 0) {
     jobs.push(listingReconcileJob as JobDefinition<unknown, never>);

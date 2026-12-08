@@ -233,8 +233,13 @@ function captureResponse(req: Request, res: Response, scope: string, key: string
   });
 }
 
-/** Housekeeping for expired rows; called by the admin GC endpoint and by tests. */
-export async function purgeExpiredIdempotencyKeys(): Promise<number> {
-  const { count } = await idempotencyKeyRepository.purgeExpired(new Date());
-  return count;
+/**
+ * Housekeeping for expired rows: one bounded batch, the `retention-purge` job's IdempotencyKey step
+ * (A-114). Answers how many rows went.
+ */
+export async function purgeExpiredIdempotencyKeys(
+  now: Date = new Date(),
+  limit = 500,
+): Promise<number> {
+  return idempotencyKeyRepository.purgeExpired(now, limit);
 }

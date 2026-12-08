@@ -18,6 +18,8 @@ export const JOB_CODES = {
   adminJobs: 'admin-jobs',
   /** A-129 - the outbox's drain: every due outbox event, worker-only topics and retries included. */
   outboxDrain: 'outbox-drain',
+  /** A-114 - operational rows past their retention (SYSTEM_DESIGN §9). */
+  retentionPurge: 'retention-purge',
 } as const;
 
 export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];

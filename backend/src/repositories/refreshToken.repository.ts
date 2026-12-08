@@ -142,9 +142,46 @@ export const refreshTokenRepository = {
     return live.length;
   },
 
-  async deleteExpired(before = new Date()): Promise<number> {
-    const result = await prisma.refreshToken.deleteMany({ where: { expiresAt: { lt: before } } });
-    return result.count;
+  /**
+   * A-114 - one bounded batch of tokens that expired before `before`, oldest first. A session's
+   * sign-in row (its family's root) is the session list's "signed in" (BC-27), so it stays while
+   * any other row of its family does and goes last, once the family is gone. Every delete checks
+   * the expiry again; at most `limit` rows go. Answers how many went.
+   */
+  async deleteExpired(before: Date, limit: number): Promise<number> {
+    const renewals = await prisma.refreshToken.findMany({
+      where: { expiresAt: { lt: before }, parentId: { not: null } },
+      select: { id: true },
+      orderBy: { expiresAt: 'asc' },
+      take: limit,
+    });
+    const renewed =
+      renewals.length === 0
+        ? 0
+        : (
+            await prisma.refreshToken.deleteMany({
+              where: { id: { in: renewals.map((row) => row.id) }, expiresAt: { lt: before } },
+            })
+          ).count;
+
+    const room = limit - renewals.length;
+    if (room <= 0) return renewed;
+
+    // A root alone in its family: the session ended, and every renewal of it has gone already.
+    const roots = await prisma.$queryRaw<{ id: string }[]>`
+      SELECT r.id FROM RefreshToken r
+      WHERE r.parentId IS NULL AND r.expiresAt < ${before}
+        AND NOT EXISTS (
+          SELECT 1 FROM RefreshToken c WHERE c.familyId = r.familyId AND c.id <> r.id
+        )
+      ORDER BY r.expiresAt
+      LIMIT ${room}`;
+    if (roots.length === 0) return renewed;
+
+    const { count } = await prisma.refreshToken.deleteMany({
+      where: { id: { in: roots.map((row) => row.id) }, expiresAt: { lt: before } },
+    });
+    return renewed + count;
   },
 
   count(): Promise<number> {

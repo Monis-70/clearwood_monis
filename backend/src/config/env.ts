@@ -316,6 +316,26 @@ const envSchema = z
      */
     OTP_DEV_CODE_ENABLED: z.enum(['true', 'false']).default('false'),
 
+    // --- lifecycle: retention and reapers (A-114, SYSTEM_DESIGN §9) ---
+    /** RefreshToken, OtpChallenge, VerificationToken: days kept after they expire. */
+    RETENTION_TOKEN_DAYS: z.coerce.number().int().min(1).max(3_650).default(30),
+    RETENTION_LOGIN_ATTEMPT_DAYS: z.coerce.number().int().min(1).max(3_650).default(90),
+    /** SearchQueryLog, ContentView, CartEvent; their aggregates stay in ProductStat. */
+    RETENTION_ANALYTICS_DAYS: z.coerce.number().int().min(1).max(3_650).default(180),
+    /**
+     * WebhookEvent, ProviderOperation: kept for provider disputes. At least 30 days: a stored event
+     * is what makes Razorpay's re-delivery a duplicate, a journalled call what stops a second one.
+     */
+    RETENTION_PROVIDER_LOG_DAYS: z.coerce.number().int().min(30).max(3_650).default(365),
+    /** At least 30 days: an order's confirmation email is sent once, by its row here (A-029). */
+    RETENTION_NOTIFICATION_LOG_DAYS: z.coerce.number().int().min(30).max(3_650).default(365),
+    /** CheckoutSession: days kept after it expires. */
+    RETENTION_CHECKOUT_SESSION_DAYS: z.coerce.number().int().min(1).max(3_650).default(30),
+    /** CodGuard: days kept after the caps' longest window (a day) has passed since its last use. */
+    RETENTION_COD_GUARD_DAYS: z.coerce.number().int().min(1).max(3_650).default(30),
+    /** ImportJob, SearchIndexJob: days kept after they finish. */
+    RETENTION_FINISHED_JOB_DAYS: z.coerce.number().int().min(1).max(3_650).default(90),
+
     PAYMENT_DRIVER: z.enum(PAYMENT_DRIVERS).default('mock'),
     /**
      * Razorpay is ON HOLD. `PAYMENT_DRIVER=razorpay` alone is refused: activating the live driver

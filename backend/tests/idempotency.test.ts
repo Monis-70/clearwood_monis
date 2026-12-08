@@ -321,7 +321,7 @@ describe('Idempotency-Key on POST /me/addresses', () => {
 });
 
 describe('purgeExpiredIdempotencyKeys', () => {
-  // No route or job calls the purge yet (A-114); this pins what it removes once one does.
+  // The retention-purge job's IdempotencyKey step (A-114, tests/retention.test.ts).
   it('removes expired ledger rows and keeps live ones', async () => {
     const shopper = await newShopper();
     const [stale, live] = [newKey(), newKey()];

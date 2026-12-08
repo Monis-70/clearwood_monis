@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 
 import type { AdminOrderListQuery, MyOrderListQuery } from '@shared/schemas/order';
 
@@ -790,13 +790,21 @@ export const checkoutSessionRepository = {
  * placements for the same phone, email, device or connection count one after the other (M3).
  */
 export const codGuardRepository = {
-  /** Every key has its row before a transaction locks it; a key that has one is left alone. */
+  /**
+   * Every key has its row before a transaction locks it, and a key that has one is marked used
+   * now, in the same statement: the retention purge deletes only rows long unused (A-114), so it
+   * can never take the row of a placement about to lock it. Keys in order, like `lockIn`.
+   */
   async ensure(keyHashes: readonly string[]): Promise<void> {
     if (keyHashes.length === 0) return;
-    await prisma.codGuard.createMany({
-      data: keyHashes.map((keyHash) => ({ keyHash })),
-      skipDuplicates: true,
-    });
+    const now = new Date();
+    const rows = [...keyHashes]
+      .sort()
+      .map((keyHash) => Prisma.sql`(REPLACE(UUID(), '-', ''), ${keyHash}, ${now}, ${now})`);
+    await prisma.$executeRaw`
+      INSERT INTO CodGuard (id, keyHash, createdAt, updatedAt)
+      VALUES ${Prisma.join(rows)}
+      ON DUPLICATE KEY UPDATE updatedAt = ${now}`;
   },
 
   /**

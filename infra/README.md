@@ -330,11 +330,12 @@ at the default level only the runs that did something show.
 | `checkout-session-expiry` | ends checkout sessions past their expiry (orders are never expired on the clock alone)                                                                                                                                                                    | 300 s + 0–30 s | 120 s                 | 60 s                  | 1000  |
 | `listing-index`           | the listing reconciler: price windows that opened or closed (PROJECT_CONTEXT §45, §47); it leases this row itself                                                                                                                                         | 60 s + 0–10 s  | 300 s                 | 300 s                 | —     |
 | `admin-jobs`              | runs the long admin work staff queued (`POST /api/v1/admin/jobs`, the search reindex): the reindex, an import's commit, evaluating every automatic collection; one per kind at a time, each on its own lease; a dead worker's job is queued again (A-132) | 5 s + 0–2 s    | 60 s per job, renewed | per kind, 900–1,800 s | 1     |
+| `retention-purge`         | deletes operational rows past their retention (tokens, logs, journals, finished jobs: SYSTEM_DESIGN §9, `src/db/retentionRegister.ts`), a bounded batch per statement, each table in turn; stops a minute before its timeout (A-114)                      | 1 h + 0–5 min  | 900 s                 | 600 s                 | 500   |
 
 The admin's **Reconcile** (`POST /api/v1/admin/orders/reconcile`) runs `payment-reconciliation`
 now under the same lease: while the worker is running it, the click answers 409
 `RECONCILIATION_RUNNING`. Not scheduled yet: cart clean-up (A-051, Phase 5), tracking polls
-(Phase 10), purges (A-114, Phase 5).
+(Phase 10).
 
 **Admin jobs need the worker (A-132).** A search reindex, an import's commit and "evaluate every
 collection" are queued (`AdminJob` rows) and answered 202 at once; `admin-jobs` runs them. With the
@@ -375,6 +376,7 @@ same lease, so an overlap with a slow run (or with a worker) is harmless:
 */5 * * * * cd /srv/clearwood/backend && npm run job -- payment-reconciliation >> /var/log/clearwood/jobs.log 2>&1
 */2 * * * * cd /srv/clearwood/backend && npm run job -- refund-verification >> /var/log/clearwood/jobs.log 2>&1
 */5 * * * * cd /srv/clearwood/backend && npm run job -- checkout-session-expiry >> /var/log/clearwood/jobs.log 2>&1
+17 * * * * cd /srv/clearwood/backend && npm run job -- retention-purge >> /var/log/clearwood/jobs.log 2>&1
 * * * * * cd /srv/clearwood/backend && npm run listing:reconcile >> /var/log/clearwood/reconcile.log 2>&1
 * * * * * cd /srv/clearwood/backend && npm run job -- admin-jobs >> /var/log/clearwood/jobs.log 2>&1
 ```

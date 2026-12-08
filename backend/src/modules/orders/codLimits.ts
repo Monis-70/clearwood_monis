@@ -69,7 +69,11 @@ export function guardKeysOf(identity: CodIdentityKeys): string[] {
     .sort();
 }
 
-const DAY_MS = 24 * 60 * 60_000;
+/**
+ * The longest window a cap counts over: COD orders from one connection in a day. The retention
+ * purge keeps a guard row at least this long after its last use (A-114).
+ */
+export const COD_CAP_WINDOW_MS = 24 * 60 * 60_000;
 
 export const codLimits = {
   /**
@@ -107,7 +111,7 @@ export const codLimits = {
   ): Promise<CodCapKind | null> {
     const counts = await orderRepository.countOpenCod(
       identity,
-      new Date(now.getTime() - DAY_MS),
+      new Date(now.getTime() - COD_CAP_WINDOW_MS),
       db,
     );
     if (identity.phone && counts.phone >= settings.codMaxOpenPerPhone) return 'PHONE';

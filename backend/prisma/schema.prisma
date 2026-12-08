@@ -1322,6 +1322,8 @@ model LoginAttempt {
 
   @@index([identifier, createdAt])
   @@index([ip, createdAt])
+  // A-114 - the retention purge finds old attempts by age.
+  @@index([createdAt])
 }
 
 // ===========================================================================
@@ -1667,6 +1669,8 @@ model CartEvent {
   cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
 
   @@index([cartId, createdAt])
+  // A-114 - the retention purge finds old events by age.
+  @@index([createdAt])
 }
 
 model Wishlist {
