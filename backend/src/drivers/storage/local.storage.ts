@@ -6,12 +6,38 @@ import { pipeline } from 'node:stream/promises';
 import { signKey } from './keys';
 import {
   normaliseStorageKey,
+  storageCall,
   type ListResult,
   type PutOptions,
   type PutResult,
   type StatResult,
   type StorageDriver,
 } from './storage.driver';
+
+/**
+ * S5 - the disk errors that mean the store cannot work right now (full, over quota, read-only,
+ * failing, out of file handles, locked, not permitted), as opposed to a missing file.
+ */
+const UNAVAILABLE_DISK_CODES = new Set([
+  'ENOSPC',
+  'EDQUOT',
+  'EROFS',
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'EBUSY',
+  'EAGAIN',
+  'ETIMEDOUT',
+  'EACCES',
+  'EPERM',
+  'ESTALE',
+  'ENOTCONN',
+]);
+
+function diskUnavailable(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && UNAVAILABLE_DISK_CODES.has(code);
+}
 
 export interface LocalStorageOptions {
   uploadDir: string;
@@ -39,10 +65,11 @@ export class LocalStorageDriver implements StorageDriver {
     _options: PutOptions = {},
   ): Promise<PutResult> {
     const target = this.resolve(key);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-
     const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body as Uint8Array | string);
-    await fs.writeFile(target, buffer);
+    await this.io('put', async () => {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, buffer);
+    });
 
     const normalised = normaliseStorageKey(key);
     return { key: normalised, url: this.url(normalised), size: buffer.byteLength };
@@ -50,26 +77,30 @@ export class LocalStorageDriver implements StorageDriver {
 
   async putStream(key: string, body: Readable, _options: PutOptions = {}): Promise<PutResult> {
     const target = this.resolve(key);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await pipeline(body, createWriteStream(target));
+    const stats = await this.io('putStream', async () => {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await pipeline(body, createWriteStream(target));
+      return fs.stat(target);
+    });
 
     const normalised = normaliseStorageKey(key);
-    const stats = await fs.stat(target);
     return { key: normalised, url: this.url(normalised), size: stats.size };
   }
 
   async get(key: string): Promise<Buffer> {
-    return fs.readFile(this.resolve(key));
+    const target = this.resolve(key);
+    return this.io('get', () => fs.readFile(target));
   }
 
   async getStream(key: string): Promise<Readable> {
     const target = this.resolve(key);
-    await fs.access(target);
+    await this.io('getStream', () => fs.access(target));
     return createReadStream(target);
   }
 
   async delete(key: string): Promise<void> {
-    await fs.rm(this.resolve(key), { force: true });
+    const target = this.resolve(key);
+    await this.io('delete', () => fs.rm(target, { force: true }));
   }
 
   async deleteMany(keys: string[]): Promise<number> {
@@ -93,15 +124,21 @@ export class LocalStorageDriver implements StorageDriver {
   }
 
   async copy(sourceKey: string, targetKey: string): Promise<void> {
+    const source = this.resolve(sourceKey);
     const target = this.resolve(targetKey);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.copyFile(this.resolve(sourceKey), target);
+    await this.io('copy', async () => {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.copyFile(source, target);
+    });
   }
 
   async move(sourceKey: string, targetKey: string): Promise<void> {
+    const source = this.resolve(sourceKey);
     const target = this.resolve(targetKey);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.rename(this.resolve(sourceKey), target);
+    await this.io('move', async () => {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.rename(source, target);
+    });
   }
 
   async list(prefix: string): Promise<ListResult> {
@@ -160,6 +197,11 @@ export class LocalStorageDriver implements StorageDriver {
     const signature = signKey(normalised, expires, this.options.signingSecret);
 
     return `${this.options.signedBaseUrl.replace(/\/+$/, '')}/${normalised}?expires=${expires}&signature=${signature}`;
+  }
+
+  /** S5 - one disk call: a failing disk is StorageUnavailableError (503), anything else as it is. */
+  private io<T>(operation: string, call: () => Promise<T>): Promise<T> {
+    return storageCall(this.name, operation, diskUnavailable, call);
   }
 
   /** Second line of defence against traversal: the resolved path must stay inside the root. */

@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { promises as fsPromises } from 'node:fs';
+import path from 'node:path';
 
 import sharp from 'sharp';
 import request from 'supertest';
@@ -8,6 +10,7 @@ import type { MediaRenditionBackfillResultDto } from '@shared/types/media';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
+import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { storage } from '../src/container';
 import { adminJobsJob } from '../src/jobs/definitions';
@@ -326,7 +329,53 @@ describe('a failed upload never poisons de-duplication (A-055)', () => {
   const rowsOf = (bytes: Buffer) =>
     prisma.media.findMany({ where: { checksumSha256: checksumOf(bytes) } });
 
+  /** The disk under the upload root refuses its next write with ENOSPC, as a full disk does. */
+  function diskFullOnce(): void {
+    const root = path.resolve(env.LOCAL_UPLOAD_DIR) + path.sep;
+    const realWriteFile = fsPromises.writeFile.bind(fsPromises);
+    let full = true;
+    vi.spyOn(fsPromises, 'writeFile').mockImplementation(async (file, data, options) => {
+      if (full && typeof file === 'string' && file.startsWith(root)) {
+        full = false;
+        throw Object.assign(new Error(`ENOSPC: no space left on device, open '${file}'`), {
+          code: 'ENOSPC',
+          errno: -28,
+          syscall: 'open',
+          path: file,
+        });
+      }
+      return realWriteFile(file, data, options);
+    });
+  }
+
   afterEach(() => vi.restoreAllMocks());
+
+  it('answers 503 STORAGE_UNAVAILABLE with Retry-After when the disk is full, logs why at error, and the next try takes the asset over (S5)', async () => {
+    const bytes = await png(1150, 950, '#2E6B4F');
+    const logged = vi.spyOn(logger, 'error');
+    diskFullOnce();
+
+    const failed = await uploadBytes(bytes, 'sheesham-console.png');
+
+    expect(failed.status, JSON.stringify(failed.body)).toBe(503);
+    expect(failed.headers['retry-after']).toBe('60');
+    expect(failed.body.error.code).toBe('STORAGE_UNAVAILABLE');
+    // The disk's own words, which name a server path, go to the log at error, never to the client.
+    expect(JSON.stringify(failed.body)).not.toMatch(/ENOSPC|no space/);
+    expect(logged).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.objectContaining({ code: 'ENOSPC' }) }),
+      expect.any(String),
+    );
+    const [row] = await rowsOf(bytes);
+    expect(row).toMatchObject({
+      status: 'FAILED',
+      processingError: 'Storing this file failed. Upload the file again.',
+    });
+
+    const retried = await uploadBytes(bytes, 'sheesham-console.png');
+    expect(retried.status, JSON.stringify(retried.body)).toBe(201);
+    expect(retried.body.data.uploaded[0].media).toMatchObject({ id: row!.id, status: 'READY' });
+  });
 
   it('answers the same bytes uploaded after a storage failure with a fresh, READY upload of the same asset', async () => {
     const bytes = await png(1300, 900, '#7A3B2E');

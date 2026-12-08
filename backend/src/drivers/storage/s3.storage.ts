@@ -16,6 +16,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 import {
   normaliseStorageKey,
+  storageCall,
   type ListResult,
   type PutOptions,
   type PutResult,
@@ -26,6 +27,51 @@ import {
 /** Anything larger goes through a multipart upload rather than a single PutObject. */
 const MULTIPART_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
+
+/**
+ * S5 - what a bucket call fails with when the store, not the request, is at fault: a 5xx or a
+ * throttle (after the SDK's own retries), a call past its deadline, a connection that failed.
+ * A 4xx (a missing object, a refused credential) is not: it goes on as it is.
+ */
+const UNAVAILABLE_S3_NAMES = new Set([
+  'TimeoutError',
+  'RequestTimeout',
+  'RequestTimeoutException',
+  'SlowDown',
+  'ServiceUnavailable',
+  'InternalError',
+  'Throttling',
+  'ThrottlingException',
+  'TooManyRequestsException',
+]);
+const UNAVAILABLE_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+
+function bucketUnavailable(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const failure = error as {
+    name?: unknown;
+    code?: unknown;
+    $fault?: unknown;
+    $metadata?: { httpStatusCode?: unknown };
+    cause?: { code?: unknown } | null;
+  };
+  const status = failure.$metadata?.httpStatusCode;
+  if (typeof status === 'number' && (status >= 500 || status === 429)) return true;
+  if (failure.$fault === 'server') return true;
+  if (typeof failure.name === 'string' && UNAVAILABLE_S3_NAMES.has(failure.name)) return true;
+  const code = typeof failure.code === 'string' ? failure.code : failure.cause?.code;
+  return typeof code === 'string' && UNAVAILABLE_NETWORK_CODES.has(code);
+}
 
 export interface S3StorageOptions {
   bucket: string;
@@ -100,9 +146,8 @@ export class S3StorageDriver implements StorageDriver {
       return this.putStream(key, Readable.from(buffer), options);
     }
 
-    await this.client.send(
-      new PutObjectCommand({ ...this.writeParams(key, options), Body: buffer }),
-    );
+    const params = { ...this.writeParams(key, options), Body: buffer };
+    await this.io('put', () => this.client.send(new PutObjectCommand(params)));
 
     const normalised = normaliseStorageKey(key);
     return { key: normalised, url: this.url(normalised), size: buffer.byteLength };
@@ -116,7 +161,7 @@ export class S3StorageDriver implements StorageDriver {
       partSize: MULTIPART_THRESHOLD_BYTES,
     });
 
-    await upload.done();
+    await this.io('putStream', () => upload.done());
 
     const normalised = normaliseStorageKey(key);
     const stat = await this.stat(normalised);
@@ -124,38 +169,39 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async get(key: string): Promise<Buffer> {
-    const response = await this.client.send(
-      new GetObjectCommand({ Bucket: this.options.bucket, Key: this.objectKey(key) }),
-    );
-    return Buffer.from(
-      await (
-        response.Body as { transformToByteArray(): Promise<Uint8Array> }
-      ).transformToByteArray(),
-    );
+    const command = new GetObjectCommand({ Bucket: this.options.bucket, Key: this.objectKey(key) });
+    return this.io('get', async () => {
+      const response = await this.client.send(command);
+      return Buffer.from(
+        await (
+          response.Body as { transformToByteArray(): Promise<Uint8Array> }
+        ).transformToByteArray(),
+      );
+    });
   }
 
   async getStream(key: string): Promise<Readable> {
-    const response = await this.client.send(
-      new GetObjectCommand({ Bucket: this.options.bucket, Key: this.objectKey(key) }),
-    );
+    const command = new GetObjectCommand({ Bucket: this.options.bucket, Key: this.objectKey(key) });
+    const response = await this.io('getStream', () => this.client.send(command));
     return response.Body as Readable;
   }
 
   async delete(key: string): Promise<void> {
-    await this.client.send(
-      new DeleteObjectCommand({ Bucket: this.options.bucket, Key: this.objectKey(key) }),
-    );
+    const command = new DeleteObjectCommand({
+      Bucket: this.options.bucket,
+      Key: this.objectKey(key),
+    });
+    await this.io('delete', () => this.client.send(command));
   }
 
   async deleteMany(keys: string[]): Promise<number> {
     if (keys.length === 0) return 0;
 
-    const result = await this.client.send(
-      new DeleteObjectsCommand({
-        Bucket: this.options.bucket,
-        Delete: { Objects: keys.map((key) => ({ Key: this.objectKey(key) })), Quiet: true },
-      }),
-    );
+    const command = new DeleteObjectsCommand({
+      Bucket: this.options.bucket,
+      Delete: { Objects: keys.map((key) => ({ Key: this.objectKey(key) })), Quiet: true },
+    });
+    const result = await this.io('deleteMany', () => this.client.send(command));
     return keys.length - (result.Errors?.length ?? 0);
   }
 
@@ -164,15 +210,14 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async copy(sourceKey: string, targetKey: string): Promise<void> {
-    await this.client.send(
-      new CopyObjectCommand({
-        Bucket: this.options.bucket,
-        CopySource: `${this.options.bucket}/${this.objectKey(sourceKey)}`,
-        Key: this.objectKey(targetKey),
-        ServerSideEncryption: 'AES256',
-        ACL: this.options.acl,
-      }),
-    );
+    const command = new CopyObjectCommand({
+      Bucket: this.options.bucket,
+      CopySource: `${this.options.bucket}/${this.objectKey(sourceKey)}`,
+      Key: this.objectKey(targetKey),
+      ServerSideEncryption: 'AES256',
+      ACL: this.options.acl,
+    });
+    await this.io('copy', () => this.client.send(command));
   }
 
   async move(sourceKey: string, targetKey: string): Promise<void> {
@@ -181,9 +226,11 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async list(prefix: string): Promise<ListResult> {
-    const response = await this.client.send(
-      new ListObjectsV2Command({ Bucket: this.options.bucket, Prefix: this.objectKey(prefix) }),
-    );
+    const command = new ListObjectsV2Command({
+      Bucket: this.options.bucket,
+      Prefix: this.objectKey(prefix),
+    });
+    const response = await this.io('list', () => this.client.send(command));
 
     const configured = this.options.prefix.replace(/^\/+|\/+$/g, '');
     const keys = (response.Contents ?? [])
@@ -212,6 +259,11 @@ export class S3StorageDriver implements StorageDriver {
     } catch {
       return null;
     }
+  }
+
+  /** S5 - one bucket call: a failing store is StorageUnavailableError (503), anything else as it is. */
+  private io<T>(operation: string, call: () => Promise<T>): Promise<T> {
+    return storageCall(this.name, operation, bucketUnavailable, call);
   }
 
   url(key: string): string {

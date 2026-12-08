@@ -162,8 +162,10 @@ registry.registerPath({
     'processed again into the same asset (201, `deduplicated: false`). 409 ' +
     'MEDIA_UPLOAD_IN_PROGRESS (details `id`, `name`) while another upload of the same bytes is ' +
     'processing. 422 MEDIA_UNPROCESSABLE (details `field` "files", `fileName`) for an image no ' +
-    'decoder can read: nothing is stored. A failed upload answers 5xx and leaves its asset FAILED ' +
-    'with `processingError`. Requires `media.asset.upload`.',
+    'decoder can read: nothing is stored. 503 STORAGE_UNAVAILABLE, with Retry-After, when file ' +
+    'storage cannot take the file (a full disk, a failing bucket): the asset is left FAILED with ' +
+    '`processingError`, and sending the same file again takes it over. Any other failure answers ' +
+    '500 and leaves the asset FAILED the same way. Requires `media.asset.upload`.',
   responses: {
     201: jsonContent(
       successBodySchema(
@@ -183,6 +185,7 @@ registry.registerPath({
       errorBodySchema,
       'Validation failed, or MEDIA_UNPROCESSABLE: an image no decoder can read',
     ),
+    503: jsonContent(errorBodySchema, 'STORAGE_UNAVAILABLE: file storage failed; see Retry-After'),
   },
 });
 

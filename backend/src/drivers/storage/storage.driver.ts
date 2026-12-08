@@ -2,6 +2,9 @@ import type { Readable } from 'node:stream';
 
 import type { StorageDriver as StorageDriverName } from '@shared/enums';
 
+import { logger } from '../../config/logger';
+import { AppError } from '../../utils/AppError';
+
 export interface PutOptions {
   contentType?: string;
   cacheControl?: string;
@@ -56,6 +59,51 @@ export interface StorageDriver {
 
 /** Windows refuses these names even with an extension — they would break a local disk store. */
 const RESERVED_WINDOWS_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+/** The Retry-After of every 503 a failing store causes: how long a client waits to try again. */
+export const STORAGE_RETRY_AFTER_SECONDS = 60;
+
+/**
+ * S5 - the store could not do its work: a full or read-only disk, an I/O error, a bucket answering
+ * 5xx or throttling, a call past its deadline. That is an availability failure, never the caller's
+ * input: 503 STORAGE_UNAVAILABLE with Retry-After. The driver's own error, which can name a server
+ * path or a bucket, stays the `cause`, for the log only.
+ */
+export class StorageUnavailableError extends AppError {
+  readonly operation: string;
+
+  constructor(operation: string, cause: unknown) {
+    super(
+      503,
+      'STORAGE_UNAVAILABLE',
+      'File storage is unavailable right now. Try again in a minute.',
+    );
+    this.name = 'StorageUnavailableError';
+    this.retryAfter(STORAGE_RETRY_AFTER_SECONDS);
+    this.operation = operation;
+    this.cause = cause;
+  }
+}
+
+/**
+ * One I/O call of a driver. An error `unavailable` recognises as the store's failure is logged at
+ * error, with its cause, and becomes StorageUnavailableError; anything else - a key the driver
+ * refused, an object that does not exist - goes on unchanged.
+ */
+export async function storageCall<T>(
+  driver: StorageDriverName,
+  operation: string,
+  unavailable: (error: unknown) => boolean,
+  call: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    if (error instanceof StorageUnavailableError || !unavailable(error)) throw error;
+    logger.error({ err: error, driver, operation }, 'file storage is unavailable');
+    throw new StorageUnavailableError(operation, error);
+  }
+}
 
 /**
  * R10 — object keys come from user input (uploaded file names), so they are normalised and any

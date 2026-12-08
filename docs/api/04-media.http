@@ -49,13 +49,16 @@ Content-Type: image/png
 ### A-055: bytes whose earlier upload failed (the asset is FAILED, or PROCESSING and silent for
 ### MEDIA_UPLOAD_STALE_SECONDS) are processed again INTO that asset: 201, deduplicated: false, the
 ### same media id, READY. While another upload of the same bytes is still processing: 409
-### MEDIA_UPLOAD_IN_PROGRESS, details { id, name }. An upload that fails answers 5xx and leaves its
-### asset FAILED with `processingError`, never PROCESSING. An image no decoder can read (a damaged
-### file with an image's first bytes) is 422 MEDIA_UNPROCESSABLE, details { field: "files",
-### fileName }, and nothing is stored: no asset, no file.
-### POST /admin/media/{id}/replace and /reprocess are all or nothing: a failure answers 5xx and
-### leaves the asset exactly as it was; 409 MEDIA_CHANGED (details { id, name }) when another write
-### switched the asset first; 409 MEDIA_UPLOAD_IN_PROGRESS while an upload is processing it;
+### MEDIA_UPLOAD_IN_PROGRESS, details { id, name }. When file storage cannot take the file (a full
+### disk, a failing bucket) the upload answers 503 STORAGE_UNAVAILABLE with a Retry-After header and
+### leaves its asset FAILED with `processingError`, never PROCESSING: send the same file again after
+### Retry-After and it takes that asset over. Any other failure answers 500 the same way. An image
+### no decoder can read (a damaged file with an image's first bytes) is 422 MEDIA_UNPROCESSABLE,
+### details { field: "files", fileName }, and nothing is stored: no asset, no file.
+### POST /admin/media/{id}/replace and /reprocess are all or nothing: a failure answers 503
+### STORAGE_UNAVAILABLE (Retry-After) or 500 and leaves the asset exactly as it was; 409
+### MEDIA_CHANGED (details { id, name }) when another write switched the asset first; 409
+### MEDIA_UPLOAD_IN_PROGRESS while an upload is processing it;
 ### reprocess answers 409 MEDIA_NOT_STORED for an upload whose file was never stored. A new file no
 ### decoder can read is 422 MEDIA_UNPROCESSABLE as above; reprocess answers it with details { id,
 ### fileName } when the stored file can no longer be read (replace its file).

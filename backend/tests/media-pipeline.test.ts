@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
 import sharp from 'sharp';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { env } from '../src/config/env';
 import { LocalStorageDriver } from '../src/drivers/storage/local.storage';
@@ -343,9 +343,19 @@ describe('storage keys and signed URLs', () => {
 /**
  * Parity suite — the same expectations are asserted against both drivers so swapping
  * STORAGE_DRIVER can never silently change behaviour. S3 runs against an in-memory fake client
- * (no credentials, no network).
+ * (no credentials, no network). `failNextWrite` makes the store itself fail the next write: a full
+ * disk for the local driver, a bucket answering 503 SlowDown for S3.
  */
-describe.each<[string, () => Promise<{ driver: StorageDriver; cleanup: () => Promise<void> }>]>([
+describe.each<
+  [
+    string,
+    () => Promise<{
+      driver: StorageDriver;
+      cleanup: () => Promise<void>;
+      failNextWrite: () => void;
+    }>,
+  ]
+>([
   [
     'local',
     async () => {
@@ -360,13 +370,24 @@ describe.each<[string, () => Promise<{ driver: StorageDriver; cleanup: () => Pro
         defaultSignedTtlSeconds: 300,
       });
 
-      return { driver, cleanup: () => fs.rm(root, { recursive: true, force: true }) };
+      return {
+        driver,
+        cleanup: () => fs.rm(root, { recursive: true, force: true }),
+        failNextWrite: () => {
+          vi.spyOn(fs, 'writeFile').mockRejectedValueOnce(
+            Object.assign(new Error(`ENOSPC: no space left on device, open '${root}'`), {
+              code: 'ENOSPC',
+            }),
+          );
+        },
+      };
     },
   ],
   [
     's3',
     async () => {
       const objects = new Map<string, Buffer>();
+      let failure: Error | null = null;
 
       // Minimal stand-in for the AWS SDK client: just enough command handling for the contract.
       const fakeClient = {
@@ -380,6 +401,11 @@ describe.each<[string, () => Promise<{ driver: StorageDriver; cleanup: () => Pro
           };
           const name = command.constructor.name;
 
+          if (failure && name === 'PutObjectCommand') {
+            const thrown = failure;
+            failure = null;
+            throw thrown;
+          }
           if (name === 'PutObjectCommand') {
             objects.set(input.Key as string, Buffer.from(input.Body as Buffer | string));
             return {};
@@ -448,15 +474,27 @@ describe.each<[string, () => Promise<{ driver: StorageDriver; cleanup: () => Pro
         cleanup: async () => {
           objects.clear();
         },
+        failNextWrite: () => {
+          failure = Object.assign(new Error('Please reduce your request rate.'), {
+            name: 'SlowDown',
+            $fault: 'server',
+            $metadata: { httpStatusCode: 503 },
+          });
+        },
       };
     },
   ],
 ])('storage driver parity (%s)', (_name, make) => {
   let driver: StorageDriver;
   let cleanup: () => Promise<void>;
+  let failNextWrite: () => void;
 
   beforeAll(async () => {
-    ({ driver, cleanup } = await make());
+    ({ driver, cleanup, failNextWrite } = await make());
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   afterAll(async () => {
@@ -493,5 +531,28 @@ describe.each<[string, () => Promise<{ driver: StorageDriver; cleanup: () => Pro
 
   it('refuses a traversal key on every driver', async () => {
     await expect(driver.put('../escape.png', Buffer.from('x'))).rejects.toThrow();
+  });
+
+  it('calls a store that cannot work unavailable - 503 with Retry-After - and nothing else (S5)', async () => {
+    failNextWrite();
+    const failure = await driver
+      .put('parity/2026/01/full.png', await png(16, 16))
+      .catch((error: unknown) => error);
+
+    expect(failure).toMatchObject({
+      statusCode: 503,
+      code: 'STORAGE_UNAVAILABLE',
+      retryAfterSeconds: 60,
+    });
+    // The store's own words (a server path, a bucket) are the cause, for the log only.
+    expect((failure as Error).message).not.toMatch(/ENOSPC|reduce|parity/);
+    expect((failure as Error).cause).toBeInstanceOf(Error);
+    // A refused key and a missing object are the caller's business, not an outage.
+    await expect(driver.put('../escape.png', Buffer.from('x'))).rejects.not.toMatchObject({
+      code: 'STORAGE_UNAVAILABLE',
+    });
+    await expect(driver.get('parity/2026/01/never-written.png')).rejects.not.toMatchObject({
+      code: 'STORAGE_UNAVAILABLE',
+    });
   });
 });
