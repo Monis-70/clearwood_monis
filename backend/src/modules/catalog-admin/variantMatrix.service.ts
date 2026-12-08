@@ -3,6 +3,7 @@ import type { MatrixCombinationDto, VariantMatrixPreviewDto } from '@shared/type
 
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
+import { catalogOutbox } from '../../events/catalogOutbox';
 import { productRepository } from '../../repositories/product.repository';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
 import { AppError } from '../../utils/AppError';
@@ -272,10 +273,12 @@ export const variantMatrixService = {
         });
         count += 1;
       }
+      // A-129: announced with the variants it wrote (nothing written, nothing to announce).
+      if (count > 0) await catalogOutbox.product(tx, productId, 'variant-matrix');
       return count;
     });
 
-    await catalogCacheService.invalidateProduct(productId, 'variant-matrix');
+    await catalogCacheService.invalidateProduct();
 
     return { created, preview: await this.preview(productId, input) };
   },

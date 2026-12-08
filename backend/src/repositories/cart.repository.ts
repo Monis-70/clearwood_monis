@@ -177,14 +177,18 @@ export const cartRepository = {
 
   /* --------------------------------------------------------------- events */
 
+  /** Returns the event's id: a cart add's counter is keyed on it (A-129). */
   async recordEvent(
     cartId: string,
     type: string,
     payload?: Record<string, unknown>,
-  ): Promise<void> {
-    await prisma.cartEvent.create({
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<string> {
+    const event = await client.cartEvent.create({
       data: { cartId, type, payloadJson: payload ? JSON.stringify(payload) : null },
+      select: { id: true },
     });
+    return event.id;
   },
 
   findEvents(cartId: string, take = 50) {
@@ -447,9 +451,9 @@ export const wishlistRepository = {
     await prisma.wishlistItem.delete({ where: { id } });
   },
 
-  async recount(wishlistId: string): Promise<number> {
-    const itemCount = await prisma.wishlistItem.count({ where: { wishlistId } });
-    await prisma.wishlist.update({ where: { id: wishlistId }, data: { itemCount } });
+  async recount(wishlistId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
+    const itemCount = await client.wishlistItem.count({ where: { wishlistId } });
+    await client.wishlist.update({ where: { id: wishlistId }, data: { itemCount } });
     return itemCount;
   },
 

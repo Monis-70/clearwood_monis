@@ -13,6 +13,8 @@ import type { ListQuery } from '@shared/schemas/common';
 import type { AdminCollectionProductDto } from '@shared/types/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction } from '../../events/outbox';
 import { collectionRepository } from '../../repositories/collection.repository';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
@@ -107,23 +109,28 @@ export const collectionAdminService = {
     const slug = await ensureUniqueSlug(slugOwner, slugify(input.slug ?? input.name));
     await slugRedirectService.assertSlugFree('COLLECTION', slug, null);
 
-    const collection = await prisma.collection.create({
-      data: {
-        name: input.name,
-        slug,
-        type: input.type,
-        description: input.description ?? null,
-        rulesJson: rulesColumn.serialize(input.rules ?? null),
-        imageMediaId: input.imageMediaId ?? null,
-        bannerMediaId: input.bannerMediaId ?? null,
-        mobileBannerMediaId: input.mobileBannerMediaId ?? null,
-        isActive: input.isActive,
-        position: input.position,
-        startsAt: input.startsAt ?? null,
-        endsAt: input.endsAt ?? null,
-        seoTitle: input.seoTitle ?? null,
-        seoDescription: input.seoDescription ?? null,
-      },
+    // A-129: the collection and what it announces (its search documents) commit together.
+    const collection = await runInTransaction(async (tx) => {
+      const created = await tx.collection.create({
+        data: {
+          name: input.name,
+          slug,
+          type: input.type,
+          description: input.description ?? null,
+          rulesJson: rulesColumn.serialize(input.rules ?? null),
+          imageMediaId: input.imageMediaId ?? null,
+          bannerMediaId: input.bannerMediaId ?? null,
+          mobileBannerMediaId: input.mobileBannerMediaId ?? null,
+          isActive: input.isActive,
+          position: input.position,
+          startsAt: input.startsAt ?? null,
+          endsAt: input.endsAt ?? null,
+          seoTitle: input.seoTitle ?? null,
+          seoDescription: input.seoDescription ?? null,
+        },
+      });
+      await catalogOutbox.collection(tx, { type: 'Collection', id: created.id });
+      return created;
     });
 
     await syncMediaUsage(collection);
@@ -160,11 +167,13 @@ export const collectionAdminService = {
       data.slug = slug;
     }
 
-    await updateVersioned(prisma.collection, 'Collection', id, version, data);
-
-    if (slug !== existing.slug) {
-      await slugRedirectService.recordSlugChange('COLLECTION', id, existing.slug, slug);
-    }
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.collection, 'Collection', id, version, data);
+      if (slug !== existing.slug) {
+        await slugRedirectService.recordSlugChange('COLLECTION', id, existing.slug, slug, tx);
+      }
+      await catalogOutbox.collection(tx, { type: 'Collection', id });
+    });
 
     const updated = await this.get(id);
     await syncMediaUsage(updated, existing);
@@ -175,9 +184,12 @@ export const collectionAdminService = {
 
   async remove(id: string): Promise<void> {
     await this.get(id);
-    await prisma.collection.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+    await runInTransaction(async (tx) => {
+      await tx.collection.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await catalogOutbox.collection(tx, { type: 'Collection', id });
     });
     await mediaUsageService.detachEntity('COLLECTION_BANNER', id);
     await mediaUsageService.detachEntity('COLLECTION_IMAGE', id);
@@ -190,9 +202,13 @@ export const collectionAdminService = {
     if (!collection) throw AppError.notFound('Collection not found', { id });
     if (!collection.deletedAt) return collection;
 
-    const restored = await prisma.collection.update({
-      where: { id },
-      data: { deletedAt: null, isActive: true, version: { increment: 1 } },
+    const restored = await runInTransaction(async (tx) => {
+      const row = await tx.collection.update({
+        where: { id },
+        data: { deletedAt: null, isActive: true, version: { increment: 1 } },
+      });
+      await catalogOutbox.collection(tx, { type: 'Collection', id });
+      return row;
     });
     await syncMediaUsage(restored);
     await catalogCacheService.invalidateCollection();
@@ -232,7 +248,7 @@ export const collectionAdminService = {
     const missing = input.productIds.filter((productId) => !known.has(productId));
     if (missing.length > 0) throw AppError.validation('Unknown product', { productIds: missing });
 
-    await prisma.$transaction(async (tx) => {
+    await runInTransaction(async (tx) => {
       // One membership write at a time per collection: both would read the same "existing".
       await tx.$queryRaw`SELECT id FROM Collection WHERE id = ${id} FOR UPDATE`;
 
@@ -262,6 +278,7 @@ export const collectionAdminService = {
           })),
         });
       }
+      await catalogOutbox.collection(tx, { type: 'Collection', id });
     });
 
     await catalogCacheService.invalidateCollection();
@@ -289,14 +306,15 @@ export const collectionAdminService = {
 
   async reorderProducts(id: string, input: ReorderInput): Promise<number> {
     await this.get(id);
-    await prisma.$transaction(
-      input.items.map((item) =>
-        prisma.collectionProduct.updateMany({
+    await runInTransaction(async (tx) => {
+      for (const item of input.items) {
+        await tx.collectionProduct.updateMany({
           where: { collectionId: id, productId: item.id },
           data: { position: item.position },
-        }),
-      ),
-    );
+        });
+      }
+      await catalogOutbox.collection(tx, { type: 'Collection', id });
+    });
     await catalogCacheService.invalidateCollection();
     return input.items.length;
   },

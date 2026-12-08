@@ -8,6 +8,8 @@
 // twice at once - does the work once.
 import { disconnectPrisma } from '../src/config/prisma';
 import { closeDrivers } from '../src/container';
+import { outbox } from '../src/events/outbox';
+import { startOutboxDelivery } from '../src/events/outboxDelivery';
 import { scheduledJobs } from '../src/jobs/definitions';
 import { runJob } from '../src/jobs/jobRunner';
 
@@ -23,7 +25,10 @@ async function main(): Promise<void> {
     return;
   }
 
+  // A-129: what the job's writes announce is delivered here too, before the process exits.
+  startOutboxDelivery();
   const run = await runJob(job, { force: flags.includes('--force') });
+  await outbox.settled();
   console.log(
     JSON.stringify({ job: job.code, ran: run.ran, durationMs: run.durationMs, result: run.result }),
   );

@@ -13,7 +13,8 @@ import {
 } from '@shared/schemas/cms';
 import type { PublicImageDto } from '@shared/types/storefront';
 
-import { prisma } from '../../config/prisma';
+import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import {
   navigationAdminRepository,
   settingWriteRepository,
@@ -34,6 +35,18 @@ const idList = jsonColumn<string[]>(undefined, 'media id list');
 const hours = jsonColumn<unknown[]>(undefined, 'StoreLocation.openingHoursJson');
 
 const MAX_NAV_DEPTH = 3;
+
+/**
+ * A-129 - testimonials and stores render on pages, so each write announces the page content
+ * (`content.changed`) in its own transaction; the page caches drop after the commit.
+ */
+function writeAnnounced<T>(aggregate: Aggregate, write: (tx: OutboxTx) => Promise<T>): Promise<T> {
+  return runInTransaction(async (tx) => {
+    const result = await write(tx);
+    await catalogOutbox.content(tx, aggregate, 'page-write');
+    return result;
+  });
+}
 
 export const testimonialService = {
   list(filter: { featured?: boolean; includeInactive?: boolean } = {}) {
@@ -60,15 +73,22 @@ export const testimonialService = {
   async create(input: TestimonialCreateInput) {
     const { mediaIds, ...rest } = input;
 
-    const row = await testimonialRepository.create({
-      ...rest,
-      authorLocation: rest.authorLocation ?? null,
-      authorRole: rest.authorRole ?? null,
-      avatarMediaId: rest.avatarMediaId ?? null,
-      ratingBp: rest.ratingBp ?? null,
-      productId: rest.productId ?? null,
-      capturedAt: rest.capturedAt ?? null,
-      mediaIdsJson: idList.serialize(mediaIds ?? null),
+    const row = await runInTransaction(async (tx) => {
+      const created = await testimonialRepository.create(
+        {
+          ...rest,
+          authorLocation: rest.authorLocation ?? null,
+          authorRole: rest.authorRole ?? null,
+          avatarMediaId: rest.avatarMediaId ?? null,
+          ratingBp: rest.ratingBp ?? null,
+          productId: rest.productId ?? null,
+          capturedAt: rest.capturedAt ?? null,
+          mediaIdsJson: idList.serialize(mediaIds ?? null),
+        },
+        tx,
+      );
+      await catalogOutbox.content(tx, { type: 'Testimonial', id: created.id }, 'page-write');
+      return created;
     });
 
     await this.syncMedia(row.id, [row.avatarMediaId, ...(mediaIds ?? [])]);
@@ -81,10 +101,12 @@ export const testimonialService = {
     await this.get(id);
     const { version, mediaIds, ...rest } = input;
 
-    await updateVersioned(prisma.testimonial, 'Testimonial', id, version, {
-      ...rest,
-      ...(mediaIds !== undefined ? { mediaIdsJson: idList.serialize(mediaIds ?? null) } : {}),
-    });
+    await writeAnnounced({ type: 'Testimonial', id }, (tx) =>
+      updateVersioned(tx.testimonial, 'Testimonial', id, version, {
+        ...rest,
+        ...(mediaIds !== undefined ? { mediaIdsJson: idList.serialize(mediaIds ?? null) } : {}),
+      }),
+    );
 
     const row = await this.get(id);
     await this.syncMedia(id, [row.avatarMediaId, ...(idList.parseOrNull(row.mediaIdsJson) ?? [])]);
@@ -95,13 +117,17 @@ export const testimonialService = {
 
   async remove(id: string): Promise<void> {
     await this.get(id);
-    await testimonialRepository.softDelete(id);
+    await writeAnnounced({ type: 'Testimonial', id }, (tx) =>
+      testimonialRepository.softDelete(id, tx),
+    );
     await mediaUsageService.detachEntity('CMS_PAGE', id);
     await cmsCacheService.invalidatePages();
   },
 
   async reorder(input: CmsReorderInput): Promise<void> {
-    await testimonialRepository.reorder(input.order);
+    await writeAnnounced({ type: 'Testimonial', id: 'reorder' }, (tx) =>
+      testimonialRepository.reorder(input.order, tx),
+    );
     await cmsCacheService.invalidatePages();
   },
 
@@ -161,16 +187,23 @@ export const storeService = {
 
     const { openingHours, mediaIds, ...rest } = input;
 
-    const row = await storeRepository.create({
-      ...rest,
-      addressLine2: rest.addressLine2 ?? null,
-      phone: rest.phone ?? null,
-      email: rest.email ?? null,
-      mapsUrl: rest.mapsUrl ?? null,
-      latitude: rest.latitude ?? null,
-      longitude: rest.longitude ?? null,
-      openingHoursJson: hours.serialize(openingHours ?? null),
-      mediaIdsJson: idList.serialize(mediaIds ?? null),
+    const row = await runInTransaction(async (tx) => {
+      const created = await storeRepository.create(
+        {
+          ...rest,
+          addressLine2: rest.addressLine2 ?? null,
+          phone: rest.phone ?? null,
+          email: rest.email ?? null,
+          mapsUrl: rest.mapsUrl ?? null,
+          latitude: rest.latitude ?? null,
+          longitude: rest.longitude ?? null,
+          openingHoursJson: hours.serialize(openingHours ?? null),
+          mediaIdsJson: idList.serialize(mediaIds ?? null),
+        },
+        tx,
+      );
+      await catalogOutbox.content(tx, { type: 'StoreLocation', id: created.id }, 'page-write');
+      return created;
     });
 
     await cmsCacheService.invalidatePages();
@@ -191,13 +224,15 @@ export const storeService = {
       }
     }
 
-    await updateVersioned(prisma.storeLocation, 'StoreLocation', id, version, {
-      ...rest,
-      ...(openingHours !== undefined
-        ? { openingHoursJson: hours.serialize(openingHours ?? null) }
-        : {}),
-      ...(mediaIds !== undefined ? { mediaIdsJson: idList.serialize(mediaIds ?? null) } : {}),
-    });
+    await writeAnnounced({ type: 'StoreLocation', id }, (tx) =>
+      updateVersioned(tx.storeLocation, 'StoreLocation', id, version, {
+        ...rest,
+        ...(openingHours !== undefined
+          ? { openingHoursJson: hours.serialize(openingHours ?? null) }
+          : {}),
+        ...(mediaIds !== undefined ? { mediaIdsJson: idList.serialize(mediaIds ?? null) } : {}),
+      }),
+    );
 
     await cmsCacheService.invalidatePages();
     return this.get(id);
@@ -205,12 +240,14 @@ export const storeService = {
 
   async remove(id: string): Promise<void> {
     await this.get(id);
-    await storeRepository.softDelete(id);
+    await writeAnnounced({ type: 'StoreLocation', id }, (tx) => storeRepository.softDelete(id, tx));
     await cmsCacheService.invalidatePages();
   },
 
   async reorder(input: CmsReorderInput): Promise<void> {
-    await storeRepository.reorder(input.order);
+    await writeAnnounced({ type: 'StoreLocation', id: 'reorder' }, (tx) =>
+      storeRepository.reorder(input.order, tx),
+    );
     await cmsCacheService.invalidatePages();
   },
 };

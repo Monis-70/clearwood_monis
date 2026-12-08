@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { cache } from '../src/container';
-import { catalogEvents } from '../src/events/catalogEvents';
+import { outbox, runInTransaction } from '../src/events/outbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import { CATALOG_CACHE_PREFIXES } from '../src/modules/catalog-admin/catalogCache.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
@@ -473,10 +473,18 @@ describe('catalog read baseline', () => {
 });
 
 describe('the statement counter', () => {
-  it('counts the operation only, not the listeners an earlier write left running', async () => {
-    // A write's catalog listeners re-index in the background: they finish before the count. The
-    // operation outlasts their statements, so without that they would all be counted here.
-    catalogEvents.emit('content.changed', { reason: 'statement-counter' });
+  it('counts the operation only, not the deliveries an earlier write left running', async () => {
+    // A write's outbox row is delivered (re-indexing) in the background right after its commit
+    // (A-129): the delivery finishes before the count. The operation outlasts its statements, so
+    // without that they would all be counted here.
+    await runInTransaction((tx) =>
+      outbox.enqueue(tx, {
+        topic: 'content.changed',
+        aggregateType: 'Page',
+        aggregateId: 'statement-counter',
+        payload: { reason: 'statement-counter' },
+      }),
+    );
 
     const { count, statements } = await countQueries(async () => {
       await new Promise((resolve) => setTimeout(resolve, 500));

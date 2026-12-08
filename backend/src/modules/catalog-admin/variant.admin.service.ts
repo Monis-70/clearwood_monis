@@ -9,6 +9,8 @@ import type {
 import type { AdminVariantDto } from '@shared/types/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction } from '../../events/outbox';
 import { productRepository } from '../../repositories/product.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
@@ -240,7 +242,7 @@ export const variantAdminService = {
         await assertCombinationFree(tx, productId, combinationKey);
         if (input.isDefault) await clearDefault(tx, productId);
 
-        return tx.productVariant.create({
+        const variant = await tx.productVariant.create({
           data: {
             productId,
             sku,
@@ -271,6 +273,9 @@ export const variantAdminService = {
           },
           select: { id: true },
         });
+        // A-129: announced with the variant; the opening stock announces itself below.
+        await catalogOutbox.product(tx, productId, 'variant-create');
+        return variant;
       })
       .catch((error: unknown) => {
         throw asCombinationConflict(error);
@@ -283,7 +288,7 @@ export const variantAdminService = {
       });
     }
 
-    await catalogCacheService.invalidateProduct(productId, 'variant-create');
+    await catalogCacheService.invalidateProduct();
     return toVariantDto(await loadOrThrow(productId, created.id));
   },
 
@@ -348,12 +353,13 @@ export const variantAdminService = {
             });
           }
         }
+        await catalogOutbox.product(tx, productId, 'variant-update');
       })
       .catch((error: unknown) => {
         throw asCombinationConflict(error);
       });
 
-    await catalogCacheService.invalidateProduct(productId, 'variant-update');
+    await catalogCacheService.invalidateProduct();
     return toVariantDto(await loadOrThrow(productId, variantId));
   },
 
@@ -370,22 +376,24 @@ export const variantAdminService = {
         where: { id: variantId },
         data: { isDefault: true, defaultMark: true },
       });
+      await catalogOutbox.product(tx, productId, 'variant-default');
     });
 
-    await catalogCacheService.invalidateProduct(productId, 'variant-default');
+    await catalogCacheService.invalidateProduct();
     return toVariantDto(await loadOrThrow(productId, variantId));
   },
 
   async reorder(productId: string, input: ReorderInput): Promise<number> {
-    await prisma.$transaction(
-      input.items.map((item) =>
-        prisma.productVariant.updateMany({
+    await runInTransaction(async (tx) => {
+      for (const item of input.items) {
+        await tx.productVariant.updateMany({
           where: { id: item.id, productId },
           data: { position: item.position },
-        }),
-      ),
-    );
-    await catalogCacheService.invalidateProduct(productId, 'variant-reorder');
+        });
+      }
+      await catalogOutbox.product(tx, productId, 'variant-reorder');
+    });
+    await catalogCacheService.invalidateProduct();
     return input.items.length;
   },
 
@@ -415,7 +423,8 @@ export const variantAdminService = {
           combinationKey: null,
         },
       });
+      await catalogOutbox.product(tx, productId, 'variant-delete');
     });
-    await catalogCacheService.invalidateProduct(productId, 'variant-delete');
+    await catalogCacheService.invalidateProduct();
   },
 };

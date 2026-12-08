@@ -29,8 +29,8 @@ function where(filter: CategoryFilter = {}): Prisma.CategoryWhereInput {
 
 /** R1 — the only layer allowed to talk to Prisma. */
 export const categoryRepository = {
-  findById(id: string): Promise<Category | null> {
-    return prisma.category.findFirst({ where: { id, ...notDeleted } });
+  findById(id: string, client: Prisma.TransactionClient = prisma): Promise<Category | null> {
+    return client.category.findFirst({ where: { id, ...notDeleted } });
   },
 
   findBySlug(slug: string, includeInactive = false): Promise<Category | null> {
@@ -70,8 +70,12 @@ export const categoryRepository = {
     });
   },
 
-  findChildren(parentId: string, includeInactive = false): Promise<Category[]> {
-    return prisma.category.findMany({
+  findChildren(
+    parentId: string,
+    includeInactive = false,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<Category[]> {
+    return client.category.findMany({
       where: where({ parentId, includeInactive }),
       orderBy: [{ position: 'asc' }, { name: 'asc' }],
     });
@@ -101,8 +105,13 @@ export const categoryRepository = {
     return pageResult(items, total, query);
   },
 
-  updatePathAndDepth(id: string, path: string, depth: number): Promise<Category> {
-    return prisma.category.update({ where: { id }, data: { path, depth } });
+  updatePathAndDepth(
+    id: string,
+    path: string,
+    depth: number,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<Category> {
+    return client.category.update({ where: { id }, data: { path, depth } });
   },
 
   /** Both refreshed counts at once (BC-12): what a category links directly, and what it lists. */
@@ -231,8 +240,11 @@ export const categoryRepository = {
     });
   },
 
-  create(data: Prisma.CategoryUncheckedCreateInput): Promise<Category> {
-    return prisma.category.create({ data });
+  create(
+    data: Prisma.CategoryUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<Category> {
+    return client.category.create({ data });
   },
 
   countChildren(parentId: string): Promise<number> {
@@ -271,27 +283,35 @@ export const categoryRepository = {
     return prisma.category.update({ where: { id }, data: { position } });
   },
 
-  softDelete(ids: string[]): Promise<{ count: number }> {
-    return prisma.category.updateMany({
+  softDelete(ids: string[], client: Prisma.TransactionClient = prisma): Promise<{ count: number }> {
+    return client.category.updateMany({
       where: { id: { in: ids } },
       data: { deletedAt: new Date(), isActive: false },
     });
   },
 
-  restore(id: string): Promise<Category> {
-    return prisma.category.update({ where: { id }, data: { deletedAt: null, isActive: true } });
+  restore(id: string, client: Prisma.TransactionClient = prisma): Promise<Category> {
+    return client.category.update({ where: { id }, data: { deletedAt: null, isActive: true } });
   },
 
   hardDelete(id: string): Promise<Category> {
     return prisma.category.delete({ where: { id } });
   },
 
-  setActive(ids: string[], isActive: boolean): Promise<{ count: number }> {
-    return prisma.category.updateMany({ where: { id: { in: ids } }, data: { isActive } });
+  setActive(
+    ids: string[],
+    isActive: boolean,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<{ count: number }> {
+    return client.category.updateMany({ where: { id: { in: ids } }, data: { isActive } });
   },
 
-  reparentChildren(fromParentId: string, toParentId: string | null): Promise<{ count: number }> {
-    return prisma.category.updateMany({
+  reparentChildren(
+    fromParentId: string,
+    toParentId: string | null,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<{ count: number }> {
+    return client.category.updateMany({
       where: { parentId: fromParentId },
       data: { parentId: toParentId },
     });

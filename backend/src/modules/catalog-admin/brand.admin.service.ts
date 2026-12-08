@@ -7,7 +7,8 @@ import type {
 } from '@shared/schemas/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
-import { catalogEvents } from '../../events/catalogEvents';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction } from '../../events/outbox';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
@@ -59,15 +60,20 @@ export const brandAdminService = {
   async create(input: BrandCreateInput): Promise<Brand> {
     const slug = await ensureUniqueSlug(slugOwner, slugify(input.slug ?? input.name));
 
-    const brand = await prisma.brand.create({
-      data: {
-        name: input.name,
-        slug,
-        logoMediaId: input.logoMediaId ?? null,
-        description: input.description ?? null,
-        isActive: input.isActive,
-        position: input.position,
-      },
+    // A-129: the brand and what it announces (its documents, its products') commit together.
+    const brand = await runInTransaction(async (tx) => {
+      const created = await tx.brand.create({
+        data: {
+          name: input.name,
+          slug,
+          logoMediaId: input.logoMediaId ?? null,
+          description: input.description ?? null,
+          isActive: input.isActive,
+          position: input.position,
+        },
+      });
+      await catalogOutbox.brand(tx, created.id, 'create');
+      return created;
     });
 
     if (brand.logoMediaId) {
@@ -80,7 +86,6 @@ export const brandAdminService = {
     }
 
     await catalogCacheService.invalidateProduct();
-    catalogEvents.emit('brand.changed', { brandId: brand.id, reason: 'create' });
     return brand;
   },
 
@@ -96,7 +101,10 @@ export const brandAdminService = {
       data.slug = await ensureUniqueSlug(slugOwner, slugify(requestedSlug), id);
     }
 
-    await updateVersioned(prisma.brand, 'Brand', id, version, data);
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.brand, 'Brand', id, version, data);
+      await catalogOutbox.brand(tx, id, 'update');
+    });
     const updated = await this.get(id);
 
     if (updated.logoMediaId !== existing.logoMediaId) {
@@ -119,7 +127,6 @@ export const brandAdminService = {
     }
 
     await catalogCacheService.invalidateProduct();
-    catalogEvents.emit('brand.changed', { brandId: id, reason: 'update' });
     return updated;
   },
 
@@ -134,8 +141,10 @@ export const brandAdminService = {
       });
     }
 
-    await prisma.brand.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
+    await runInTransaction(async (tx) => {
+      await tx.brand.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
+      await catalogOutbox.brand(tx, id, 'delete');
+    });
     await catalogCacheService.invalidateProduct();
-    catalogEvents.emit('brand.changed', { brandId: id, reason: 'delete' });
   },
 };

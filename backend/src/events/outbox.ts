@@ -90,6 +90,12 @@ const root = new AsyncResource('clearwood.outbox');
 
 const inFlight = new Set<Promise<unknown>>();
 let deliverer: Deliverer | null = null;
+/**
+ * Deliveries handed over outside a request run one after another, in commit order, so of two
+ * writes to one product the later one's document is always built last (a request's own rows are
+ * delivered in order by one delivery).
+ */
+let inOrder: Promise<unknown> = Promise.resolve();
 
 let sequence = 0;
 
@@ -109,10 +115,13 @@ function track(task: Promise<unknown>): void {
   inFlight.add(tracked);
 }
 
-function dispatch(options: DispatchOptions): void {
+function dispatch(options: DispatchOptions, queued: boolean): void {
   const deliver = deliverer;
   if (!deliver || options.ids.length === 0) return;
-  track(root.runInAsyncScope(() => Promise.resolve().then(() => deliver(options))));
+  const run = () => root.runInAsyncScope(() => deliver(options));
+  const task = queued ? inOrder.then(run) : run();
+  if (queued) inOrder = task.catch(() => undefined);
+  track(task);
 }
 
 function afterCommit(ids: string[]): void {
@@ -128,7 +137,7 @@ function afterCommit(ids: string[]): void {
     }
     return;
   }
-  dispatch({ ids, includeWorkerOnly: true });
+  dispatch({ ids, includeWorkerOnly: true }, true);
 }
 
 /**
@@ -216,7 +225,9 @@ export const outbox = {
     const flush = (): void => {
       if (store.finished) return;
       store.finished = true;
-      dispatch({ ids: store.ids.splice(0), includeWorkerOnly: false, timeBudgetMs });
+      const ids = store.ids.splice(0);
+      // A budget of 0: this process never delivers what its requests wrote; the worker does.
+      if (timeBudgetMs > 0) dispatch({ ids, includeWorkerOnly: false, timeBudgetMs }, false);
       store.release?.();
     };
     response.once('finish', flush);

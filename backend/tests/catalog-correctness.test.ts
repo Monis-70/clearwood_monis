@@ -500,7 +500,7 @@ describe('customer pricing', () => {
     const tier = await prisma.tierPrice.create({
       data: { productId: priced.id, minQty: 2, discountBp: 500 },
     });
-    await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+    await catalogCacheService.invalidatePricing();
     try {
       const afterRule = 12_345 - 1_000;
       expect((await unit(null)).unitPricePaise).toBe(afterRule);
@@ -516,7 +516,7 @@ describe('customer pricing', () => {
     } finally {
       await prisma.priceAdjustment.delete({ where: { id: rule.id } });
       await prisma.tierPrice.delete({ where: { id: tier.id } });
-      await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+      await catalogCacheService.invalidatePricing();
     }
   });
 
@@ -556,7 +556,7 @@ describe('customer pricing', () => {
       },
     });
     await listingIndexService.refreshMany(trio.map((row) => row.id));
-    await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+    await catalogCacheService.invalidatePricing();
 
     try {
       const listing = await request(app)
@@ -581,7 +581,7 @@ describe('customer pricing', () => {
       expect(cart.lines[0]!.unitPricePaise).toBe(4_500_00);
     } finally {
       await prisma.priceAdjustment.delete({ where: { id: rule.id } });
-      await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+      await catalogCacheService.invalidatePricing();
     }
   });
 

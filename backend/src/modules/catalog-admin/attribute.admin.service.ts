@@ -13,6 +13,8 @@ import type {
 } from '@shared/schemas/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction } from '../../events/outbox';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
@@ -68,16 +70,25 @@ export const attributeAdminService = {
     if (clash > 0)
       throw AppError.conflict('That group code is already in use', { code: input.code });
 
-    const group = await prisma.attributeGroup.create({ data: input });
-    await catalogCacheService.invalidateAttributes('structure');
+    // A-129: every attribute write commits with what it announces (`catalogOutbox.attributes`).
+    const group = await runInTransaction(async (tx) => {
+      const created = await tx.attributeGroup.create({ data: input });
+      await catalogOutbox.attributes(tx, { type: 'AttributeGroup', id: created.id }, 'structure');
+      return created;
+    });
+    await catalogCacheService.invalidateAttributes();
     return group;
   },
 
   async updateGroup(id: string, input: AttributeGroupUpdateInput): Promise<AttributeGroup> {
     const existing = await prisma.attributeGroup.findUnique({ where: { id } });
     if (!existing) throw AppError.notFound('Attribute group not found', { id });
-    const group = await prisma.attributeGroup.update({ where: { id }, data: input });
-    await catalogCacheService.invalidateAttributes('structure');
+    const group = await runInTransaction(async (tx) => {
+      const updated = await tx.attributeGroup.update({ where: { id }, data: input });
+      await catalogOutbox.attributes(tx, { type: 'AttributeGroup', id }, 'structure');
+      return updated;
+    });
+    await catalogCacheService.invalidateAttributes();
     return group;
   },
 
@@ -89,8 +100,11 @@ export const attributeAdminService = {
         attributes: attached,
       });
     }
-    await prisma.attributeGroup.delete({ where: { id } });
-    await catalogCacheService.invalidateAttributes('structure');
+    await runInTransaction(async (tx) => {
+      await tx.attributeGroup.delete({ where: { id } });
+      await catalogOutbox.attributes(tx, { type: 'AttributeGroup', id }, 'structure');
+    });
+    await catalogCacheService.invalidateAttributes();
   },
 
   /* --------------------------------------------------------- attributes */
@@ -138,17 +152,21 @@ export const attributeAdminService = {
     if (clash > 0)
       throw AppError.conflict('That attribute code is already in use', { code: input.code });
 
-    const created = await prisma.attribute.create({
-      data: {
-        ...input,
-        groupId: input.groupId ?? null,
-        unit: input.unit ?? null,
-        helpText: input.helpText ?? null,
-      },
-      select: { id: true },
+    const created = await runInTransaction(async (tx) => {
+      const row = await tx.attribute.create({
+        data: {
+          ...input,
+          groupId: input.groupId ?? null,
+          unit: input.unit ?? null,
+          helpText: input.helpText ?? null,
+        },
+        select: { id: true },
+      });
+      await catalogOutbox.attributes(tx, { type: 'Attribute', id: row.id }, 'structure');
+      return row;
     });
 
-    await catalogCacheService.invalidateAttributes('structure');
+    await catalogCacheService.invalidateAttributes();
     return this.get(created.id);
   },
 
@@ -182,8 +200,11 @@ export const attributeAdminService = {
       if (value !== undefined) data[key] = value;
     }
 
-    await updateVersioned(prisma.attribute, 'Attribute', id, version, data);
-    await catalogCacheService.invalidateAttributes(id);
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.attribute, 'Attribute', id, version, data);
+      await catalogOutbox.attributes(tx, { type: 'Attribute', id }, id);
+    });
+    await catalogCacheService.invalidateAttributes();
 
     return this.get(id);
   },
@@ -199,20 +220,24 @@ export const attributeAdminService = {
       });
     }
 
-    await prisma.attribute.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+    await runInTransaction(async (tx) => {
+      await tx.attribute.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await catalogOutbox.attributes(tx, { type: 'Attribute', id }, id);
     });
-    await catalogCacheService.invalidateAttributes(id);
+    await catalogCacheService.invalidateAttributes();
   },
 
   async reorder(input: ReorderInput): Promise<number> {
-    await prisma.$transaction(
-      input.items.map((item) =>
-        prisma.attribute.update({ where: { id: item.id }, data: { position: item.position } }),
-      ),
-    );
-    await catalogCacheService.invalidateAttributes('structure');
+    await runInTransaction(async (tx) => {
+      for (const item of input.items) {
+        await tx.attribute.update({ where: { id: item.id }, data: { position: item.position } });
+      }
+      await catalogOutbox.attributes(tx, { type: 'Attribute', id: 'reorder' }, 'structure');
+    });
+    await catalogCacheService.invalidateAttributes();
     return input.items.length;
   },
 
@@ -233,18 +258,22 @@ export const attributeAdminService = {
       });
     }
 
-    const value = await prisma.attributeValue.create({
-      data: {
-        attributeId,
-        code: input.code,
-        label: input.label,
-        description: input.description ?? null,
-        position: input.position,
-        colorHex: input.colorHex ?? null,
-        swatchMediaId: input.swatchMediaId ?? null,
-        numericValue: input.numericValue ?? null,
-        isActive: input.isActive,
-      },
+    const value = await runInTransaction(async (tx) => {
+      const created = await tx.attributeValue.create({
+        data: {
+          attributeId,
+          code: input.code,
+          label: input.label,
+          description: input.description ?? null,
+          position: input.position,
+          colorHex: input.colorHex ?? null,
+          swatchMediaId: input.swatchMediaId ?? null,
+          numericValue: input.numericValue ?? null,
+          isActive: input.isActive,
+        },
+      });
+      await catalogOutbox.attributes(tx, { type: 'AttributeValue', id: created.id }, 'structure');
+      return created;
     });
 
     if (value.swatchMediaId) {
@@ -256,7 +285,7 @@ export const attributeAdminService = {
       });
     }
 
-    await catalogCacheService.invalidateAttributes('structure');
+    await catalogCacheService.invalidateAttributes();
     return value;
   },
 
@@ -270,7 +299,10 @@ export const attributeAdminService = {
       if (value !== undefined) data[key] = value;
     }
 
-    await updateVersioned(prisma.attributeValue, 'AttributeValue', id, version, data);
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.attributeValue, 'AttributeValue', id, version, data);
+      await catalogOutbox.attributes(tx, { type: 'AttributeValue', id }, existing.attributeId);
+    });
     const updated = await prisma.attributeValue.findUniqueOrThrow({ where: { id } });
 
     if (updated.swatchMediaId !== existing.swatchMediaId) {
@@ -292,7 +324,7 @@ export const attributeAdminService = {
       }
     }
 
-    await catalogCacheService.invalidateAttributes(existing.attributeId);
+    await catalogCacheService.invalidateAttributes();
     return updated;
   },
 
@@ -308,9 +340,12 @@ export const attributeAdminService = {
       });
     }
 
-    await prisma.attributeValue.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+    await runInTransaction(async (tx) => {
+      await tx.attributeValue.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await catalogOutbox.attributes(tx, { type: 'AttributeValue', id }, 'structure');
     });
 
     if (existing.swatchMediaId) {
@@ -322,7 +357,7 @@ export const attributeAdminService = {
       });
     }
 
-    await catalogCacheService.invalidateAttributes('structure');
+    await catalogCacheService.invalidateAttributes();
   },
 
   /* -------------------------------------------------- category mapping */
@@ -353,27 +388,31 @@ export const attributeAdminService = {
     if (!category) throw AppError.notFound('Category not found', { categoryId });
     if (!attribute) throw AppError.notFound('Attribute not found', { id: input.attributeId });
 
-    const link = await prisma.categoryAttribute.upsert({
-      where: { categoryId_attributeId: { categoryId, attributeId: input.attributeId } },
-      update: {
-        ...(input.isRequired === undefined ? {} : { isRequired: input.isRequired }),
-        ...(input.isVariantDefining === undefined
-          ? {}
-          : { isVariantDefining: input.isVariantDefining }),
-        ...(input.isFilterable === undefined ? {} : { isFilterable: input.isFilterable }),
-        ...(input.position === undefined ? {} : { position: input.position }),
-      },
-      create: {
-        categoryId,
-        attributeId: input.attributeId,
-        isRequired: input.isRequired ?? attribute.isRequired,
-        isVariantDefining: input.isVariantDefining ?? attribute.isVariantDefining,
-        isFilterable: input.isFilterable ?? attribute.isFilterable,
-        position: input.position ?? attribute.position,
-      },
+    const link = await runInTransaction(async (tx) => {
+      const written = await tx.categoryAttribute.upsert({
+        where: { categoryId_attributeId: { categoryId, attributeId: input.attributeId } },
+        update: {
+          ...(input.isRequired === undefined ? {} : { isRequired: input.isRequired }),
+          ...(input.isVariantDefining === undefined
+            ? {}
+            : { isVariantDefining: input.isVariantDefining }),
+          ...(input.isFilterable === undefined ? {} : { isFilterable: input.isFilterable }),
+          ...(input.position === undefined ? {} : { position: input.position }),
+        },
+        create: {
+          categoryId,
+          attributeId: input.attributeId,
+          isRequired: input.isRequired ?? attribute.isRequired,
+          isVariantDefining: input.isVariantDefining ?? attribute.isVariantDefining,
+          isFilterable: input.isFilterable ?? attribute.isFilterable,
+          position: input.position ?? attribute.position,
+        },
+      });
+      await catalogOutbox.attributes(tx, { type: 'Category', id: categoryId }, 'structure');
+      return written;
     });
 
-    await catalogCacheService.invalidateAttributes('structure');
+    await catalogCacheService.invalidateAttributes();
     return link;
   },
 
@@ -391,7 +430,10 @@ export const attributeAdminService = {
       );
     }
 
-    await prisma.categoryAttribute.deleteMany({ where: { categoryId, attributeId } });
-    await catalogCacheService.invalidateAttributes('structure');
+    await runInTransaction(async (tx) => {
+      await tx.categoryAttribute.deleteMany({ where: { categoryId, attributeId } });
+      await catalogOutbox.attributes(tx, { type: 'Category', id: categoryId }, 'structure');
+    });
+    await catalogCacheService.invalidateAttributes();
   },
 };

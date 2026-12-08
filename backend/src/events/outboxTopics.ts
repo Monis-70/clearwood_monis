@@ -137,6 +137,9 @@ export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPa
     transactional: false,
     workerOnly: true,
     async handle() {
+      // The re-price reads the cached pricing configuration (default group, tax class, settings):
+      // dropped here too, so a delivery that overtakes the write's own drop cannot price from it.
+      await catalogCacheService.invalidatePricing();
       // It drops the storefront caches itself once the new prices are in.
       await listingReconciler.requestRebuild();
     },

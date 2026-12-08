@@ -1,0 +1,188 @@
+import { outbox, type OutboxTx } from './outbox';
+
+/**
+ * A-129 - what a catalog write announces, written in the write's own transaction (`tx`, opened by
+ * `runInTransaction`). Each helper is the outbox half of a `catalogCacheService` invalidator: the
+ * write calls this inside its transaction and the invalidator (the caches only) after the commit,
+ * so a crash or a failing handler can no longer lose the search documents, recounts and
+ * revalidation that follow it.
+ *
+ * `aggregate` names the record the write was about, as staff are shown it when a delivery dies.
+ */
+
+export interface Aggregate {
+  type: string;
+  id: string;
+}
+
+/** Products per `pricing.changed` row: bounded handler work, and a payload its column holds. */
+const PRODUCTS_PER_ROW = 500;
+
+function chunks<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    out.push(items.slice(index, index + size));
+  }
+  return out;
+}
+
+export const catalogOutbox = {
+  /** A product write that keeps it in the catalog (`reason` decides whether counts move). */
+  async product(tx: OutboxTx, productId: string, reason: string): Promise<void> {
+    await outbox.enqueue(tx, {
+      topic: 'product.changed',
+      aggregateType: 'Product',
+      aggregateId: productId,
+      payload: { productId, reason },
+    });
+  },
+
+  /** A product left the catalog: its document must disappear, not just go cold. */
+  async productRemoved(tx: OutboxTx, productId: string): Promise<void> {
+    await outbox.enqueue(tx, {
+      topic: 'product.removed',
+      aggregateType: 'Product',
+      aggregateId: productId,
+      payload: { productId },
+    });
+  },
+
+  /** Stock moved for a variant: `inStock` in its product's document. */
+  async inventory(tx: OutboxTx, productId: string, variantId: string): Promise<void> {
+    await outbox.enqueue(tx, {
+      topic: 'inventory.changed',
+      aggregateType: 'ProductVariant',
+      aggregateId: variantId,
+      payload: { productId, variantId },
+    });
+  },
+
+  /**
+   * Prices may have moved. `productIds`: exactly these are re-priced and re-indexed (none: nothing
+   * to announce); omitted: any product may have moved, so the whole index is re-priced once, by the
+   * worker.
+   */
+  async pricing(
+    tx: OutboxTx,
+    aggregate: Aggregate,
+    productIds?: string[],
+    reason = 'pricing-write',
+  ): Promise<void> {
+    if (!productIds) {
+      await outbox.enqueue(tx, {
+        topic: 'pricing.changed.all',
+        aggregateType: aggregate.type,
+        aggregateId: aggregate.id,
+        payload: { reason },
+      });
+      return;
+    }
+    const ids = [...new Set(productIds)];
+    if (ids.length === 0) return;
+    await outbox.enqueue(
+      tx,
+      ...chunks(ids, PRODUCTS_PER_ROW).map((part) => ({
+        topic: 'pricing.changed' as const,
+        aggregateType: aggregate.type,
+        aggregateId: aggregate.id,
+        payload: { productIds: part, reason },
+      })),
+    );
+  },
+
+  /**
+   * A category write. `tree`: created, moved, reordered, hidden or deleted (it can change which
+   * products a CATEGORY rule reaches); `detail`: renamed or re-flagged. `categoryIds`: the nodes
+   * whose subtree changed, whose products' documents are rebuilt ([]: none); omitted: any node may
+   * have, so every product's (by the worker).
+   */
+  async category(
+    tx: OutboxTx,
+    aggregate: Aggregate,
+    reason: 'tree' | 'detail',
+    categoryIds?: string[],
+  ): Promise<void> {
+    if (!categoryIds) {
+      await outbox.enqueue(tx, {
+        topic: 'category.changed.all',
+        aggregateType: aggregate.type,
+        aggregateId: aggregate.id,
+        payload: { reason },
+      });
+      return;
+    }
+    await outbox.enqueue(tx, {
+      topic: 'category.changed',
+      aggregateType: aggregate.type,
+      aggregateId: aggregate.id,
+      payload: { categoryIds: [...new Set(categoryIds)], reason },
+    });
+  },
+
+  /**
+   * An attribute write. An attribute id: its names or labels may have changed (its products are
+   * re-indexed); 'structure': groups, ordering or category mapping, no product text; omitted:
+   * anything may have changed (every product's document, by the worker).
+   */
+  async attributes(
+    tx: OutboxTx,
+    aggregate: Aggregate,
+    affects?: string | 'structure',
+  ): Promise<void> {
+    if (affects === undefined) {
+      await outbox.enqueue(tx, {
+        topic: 'attribute.changed.all',
+        aggregateType: aggregate.type,
+        aggregateId: aggregate.id,
+        payload: { reason: 'attribute-write' },
+      });
+      return;
+    }
+    await outbox.enqueue(tx, {
+      topic: 'attribute.changed',
+      aggregateType: aggregate.type,
+      aggregateId: aggregate.id,
+      payload:
+        affects === 'structure'
+          ? { textUnchanged: true, reason: 'attribute-write' }
+          : { attributeId: affects, reason: 'attribute-write' },
+    });
+  },
+
+  /** A collection, its members or its rules changed. */
+  async collection(tx: OutboxTx, aggregate: Aggregate, reason = 'collection-write'): Promise<void> {
+    await outbox.enqueue(tx, {
+      topic: 'collection.changed',
+      aggregateType: aggregate.type,
+      aggregateId: aggregate.id,
+      payload: {
+        ...(aggregate.type === 'Collection' ? { collectionId: aggregate.id } : {}),
+        reason,
+      },
+    });
+  },
+
+  /** A brand was created, renamed or removed: its documents and its products'. */
+  async brand(tx: OutboxTx, brandId: string, reason: string): Promise<void> {
+    await outbox.enqueue(tx, {
+      topic: 'brand.changed',
+      aggregateType: 'Brand',
+      aggregateId: brandId,
+      payload: { brandId, reason },
+    });
+  },
+
+  /** A CMS page (or what a page renders) or a help article was written. */
+  async content(
+    tx: OutboxTx,
+    aggregate: Aggregate,
+    reason: 'page-write' | 'help-write',
+  ): Promise<void> {
+    await outbox.enqueue(tx, {
+      topic: 'content.changed',
+      aggregateType: aggregate.type,
+      aggregateId: aggregate.id,
+      payload: { reason },
+    });
+  },
+};

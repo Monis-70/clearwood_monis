@@ -11,7 +11,7 @@ import type { CartDto, SharedWishlistDto, WishlistDto, WishlistItemDto } from '@
 import type { WishlistPriority } from '@shared/enums';
 
 import { env } from '../../config/env';
-import { catalogEvents } from '../../events/catalogEvents';
+import { outbox, runInTransaction } from '../../events/outbox';
 import { wishlistRepository, type WishlistWithItems } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
@@ -154,8 +154,16 @@ export const wishlistService = {
       position,
     });
 
-    await wishlistRepository.recount(list.id);
-    catalogEvents.emit('wishlist.item.added', { productId: resolved.productId });
+    // A-129: the list's count and the counter it moves commit together.
+    await runInTransaction(async (tx) => {
+      await wishlistRepository.recount(list.id, tx);
+      await outbox.enqueue(tx, {
+        topic: 'wishlist.item.added',
+        aggregateType: 'Wishlist',
+        aggregateId: list.id,
+        payload: { productId: resolved.productId },
+      });
+    });
 
     return this.toDto(await this.owned(owner, list.id));
   },
@@ -185,8 +193,15 @@ export const wishlistService = {
     if (!item) throw AppError.notFound('That item is not on this list', { itemId });
 
     await wishlistRepository.removeItem(item.id);
-    await wishlistRepository.recount(list.id);
-    catalogEvents.emit('wishlist.item.removed', { productId: item.productId });
+    await runInTransaction(async (tx) => {
+      await wishlistRepository.recount(list.id, tx);
+      await outbox.enqueue(tx, {
+        topic: 'wishlist.item.removed',
+        aggregateType: 'Wishlist',
+        aggregateId: list.id,
+        payload: { productId: item.productId },
+      });
+    });
 
     return this.toDto(await this.owned(owner, list.id));
   },

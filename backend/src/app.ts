@@ -13,12 +13,13 @@ import { env } from './config/env';
 import { logger } from './config/logger';
 import { buildOpenApiDocument } from './docs/openapi';
 import { normaliseStorageKey, privateLocalDir, verifyKeySignature } from './drivers/storage';
-import { registerCatalogSubscribers } from './events/subscribers';
+import { startOutboxDelivery } from './events/outboxDelivery';
 import {
   apiRateLimiter,
   errorHandler,
   httpLogger,
   notFound,
+  outboxRequestScope,
   queryCount,
   requestDeadline,
   requestId,
@@ -70,8 +71,9 @@ const swaggerCustomCss = `
 export function createApp(): Express {
   const app = express();
 
-  // Cache invalidation and search reindexing both hang off the catalog event bus (Prompt 7).
-  registerCatalogSubscribers();
+  // A-129: what a write announces in its transaction (the outbox) is delivered by this process
+  // after the commit - after the response, for a request - and by the worker otherwise.
+  startOutboxDelivery();
 
   app.disable('x-powered-by');
   // `false` unless TRUST_PROXY names the proxies in front of us; env.ts refuses anything broader.
@@ -81,6 +83,7 @@ export function createApp(): Express {
   // A-132: every request has a deadline its outbound calls take (and lose when the client goes).
   app.use(requestDeadline);
   app.use(requestScopeContext);
+  app.use(outboxRequestScope);
   app.use(queryCount);
   app.use(httpLogger);
 

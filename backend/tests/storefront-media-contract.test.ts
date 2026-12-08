@@ -922,7 +922,7 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
 
     const other = await uploadImage('bc3-swatch-other', 400, 400, 90);
     await surface.set(other.id);
-    await catalogCacheService.invalidateAttributes('structure');
+    await catalogCacheService.invalidateAttributes();
 
     expect((await surface.read()).image?.mediaId).toBe(other.id);
   });

@@ -16,6 +16,8 @@ import type {
 } from '@shared/types/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction } from '../../events/outbox';
 import { categoryRepository } from '../../repositories/category.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
@@ -175,33 +177,42 @@ export const categoryAdminService = {
     const depth = categoryPathService.depthFor(parent?.depth ?? null);
     categoryPathService.assertDepthWithinCap(depth, slug);
 
-    const created = await categoryRepository.create({
-      name: input.name,
-      slug,
-      parentId: parent?.id ?? null,
-      path,
-      depth,
-      position: input.position ?? (await categoryRepository.nextPosition(parent?.id ?? null)),
-      kind: input.kind,
-      isActive: input.isActive,
-      showInMenu: input.showInMenu,
-      menuColumn: input.menuColumn ?? null,
-      isFeatured: input.isFeatured,
-      leadFormKey: input.leadFormKey ?? null,
-      shortDescription: input.shortDescription ?? null,
-      description: input.description ?? null,
-      iconMediaId: input.iconMediaId ?? null,
-      bannerMediaId: input.bannerMediaId ?? null,
-      mobileBannerMediaId: input.mobileBannerMediaId ?? null,
-      deleteStrategyNote: input.deleteStrategyNote ?? null,
-      seoTitle: input.seoTitle ?? null,
-      seoDescription: input.seoDescription ?? null,
-      seoKeywords: input.seoKeywords ?? null,
+    const position = input.position ?? (await categoryRepository.nextPosition(parent?.id ?? null));
+    // A-129: the node and what it announces commit together. A brand-new node has no products, so
+    // no product document mentions it yet.
+    const created = await runInTransaction(async (tx) => {
+      const row = await categoryRepository.create(
+        {
+          name: input.name,
+          slug,
+          parentId: parent?.id ?? null,
+          path,
+          depth,
+          position,
+          kind: input.kind,
+          isActive: input.isActive,
+          showInMenu: input.showInMenu,
+          menuColumn: input.menuColumn ?? null,
+          isFeatured: input.isFeatured,
+          leadFormKey: input.leadFormKey ?? null,
+          shortDescription: input.shortDescription ?? null,
+          description: input.description ?? null,
+          iconMediaId: input.iconMediaId ?? null,
+          bannerMediaId: input.bannerMediaId ?? null,
+          mobileBannerMediaId: input.mobileBannerMediaId ?? null,
+          deleteStrategyNote: input.deleteStrategyNote ?? null,
+          seoTitle: input.seoTitle ?? null,
+          seoDescription: input.seoDescription ?? null,
+          seoKeywords: input.seoKeywords ?? null,
+        },
+        tx,
+      );
+      await catalogOutbox.category(tx, { type: 'Category', id: row.id }, 'tree', []);
+      return row;
     });
 
     await syncMediaUsage(created);
-    // A brand-new node has no products, so no product document mentions it yet.
-    await catalogCacheService.invalidateCategoryTree([]);
+    await catalogCacheService.invalidateCategoryTree();
 
     return toAdminDto(created);
   },
@@ -248,16 +259,19 @@ export const categoryAdminService = {
       );
     }
 
-    await updateVersioned(prisma.category, 'Category', id, version, data);
-
-    if (slugChanged) {
-      await slugRedirectService.recordSlugChange('CATEGORY', id, existing.slug, slug);
-      await categoryPathService.recomputeSubtree(id);
-    }
+    // The node, its redirect, its subtree's paths and the announcement commit together (A-129).
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.category, 'Category', id, version, data);
+      if (slugChanged) {
+        await slugRedirectService.recordSlugChange('CATEGORY', id, existing.slug, slug, tx);
+        await categoryPathService.recomputeSubtree(id, tx);
+      }
+      await catalogOutbox.category(tx, { type: 'Category', id }, 'detail', [id]);
+    });
 
     const updated = await loadOrThrow(id, true);
     await syncMediaUsage(updated, existing);
-    await catalogCacheService.invalidateCategory([id]);
+    await catalogCacheService.invalidateCategory();
 
     return toAdminDto(updated);
   },
@@ -291,26 +305,29 @@ export const categoryAdminService = {
     const position =
       input.position ?? (await categoryRepository.nextPosition(input.parentId ?? null));
 
-    await updateVersioned(prisma.category, 'Category', id, input.version, {
-      parentId: input.parentId,
-      position,
-      path: newPath,
-      depth: newDepth,
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.category, 'Category', id, input.version, {
+        parentId: input.parentId,
+        position,
+        path: newPath,
+        depth: newDepth,
+      });
+      await categoryPathService.recomputeSubtree(id, tx);
+      await catalogOutbox.category(tx, { type: 'Category', id }, 'tree', [id]);
     });
-
-    await categoryPathService.recomputeSubtree(id);
-    await catalogCacheService.invalidateCategoryTree([id]);
+    await catalogCacheService.invalidateCategoryTree();
 
     return toAdminDto(await loadOrThrow(id));
   },
 
   async reorder(input: ReorderInput): Promise<number> {
-    await prisma.$transaction(
-      input.items.map((item) =>
-        prisma.category.update({ where: { id: item.id }, data: { position: item.position } }),
-      ),
-    );
-    await catalogCacheService.invalidateCategoryTree([]);
+    await runInTransaction(async (tx) => {
+      for (const item of input.items) {
+        await tx.category.update({ where: { id: item.id }, data: { position: item.position } });
+      }
+      await catalogOutbox.category(tx, { type: 'Category', id: 'reorder' }, 'tree', []);
+    });
+    await catalogCacheService.invalidateCategoryTree();
     return input.items.length;
   },
 
@@ -360,8 +377,12 @@ export const categoryAdminService = {
   },
 
   async bulkSetActive(ids: string[], isActive: boolean): Promise<number> {
-    const { count } = await categoryRepository.setActive(ids, isActive);
-    await catalogCacheService.invalidateCategoryTree(ids);
+    const { count } = await runInTransaction(async (tx) => {
+      const result = await categoryRepository.setActive(ids, isActive, tx);
+      await catalogOutbox.category(tx, { type: 'Category', id: ids[0] ?? 'bulk' }, 'tree', ids);
+      return result;
+    });
+    await catalogCacheService.invalidateCategoryTree();
     return count;
   },
 
@@ -432,22 +453,32 @@ export const categoryAdminService = {
     if (strategy === 'CASCADE_SOFT') {
       const descendants = await categoryRepository.findDescendants(category.path);
       ids = [id, ...descendants.map((row) => row.id)];
-    } else if (strategy === 'REASSIGN_CHILDREN') {
-      await categoryRepository.reparentChildren(id, category.parentId);
     }
 
-    await categoryRepository.softDelete(ids);
+    // The re-parenting, the deletes, the paths and the announcement commit together (A-129).
+    await runInTransaction(async (tx) => {
+      if (strategy === 'REASSIGN_CHILDREN') {
+        await categoryRepository.reparentChildren(id, category.parentId, tx);
+      }
 
-    if (strategy === 'REASSIGN_CHILDREN') {
-      // Children of a removed ROOT become roots themselves: each subtree's path starts over.
-      if (category.parentId) await categoryPathService.recomputeSubtree(category.parentId);
-      else for (const child of children) await categoryPathService.recomputeSubtree(child.id);
-    }
+      await categoryRepository.softDelete(ids, tx);
 
-    await catalogCacheService.invalidateCategoryTree([
-      ...ids,
-      ...children.map((child) => child.id),
-    ]);
+      if (strategy === 'REASSIGN_CHILDREN') {
+        // Children of a removed ROOT become roots themselves: each subtree's path starts over.
+        if (category.parentId) {
+          await categoryPathService.recomputeSubtree(category.parentId, tx);
+        } else {
+          for (const child of children) await categoryPathService.recomputeSubtree(child.id, tx);
+        }
+      }
+
+      await catalogOutbox.category(tx, { type: 'Category', id }, 'tree', [
+        ...ids,
+        ...children.map((child) => child.id),
+      ]);
+    });
+
+    await catalogCacheService.invalidateCategoryTree();
     return { deleted: ids.length };
   },
 
@@ -466,8 +497,12 @@ export const categoryAdminService = {
       }
     }
 
-    const restored = await categoryRepository.restore(id);
-    await catalogCacheService.invalidateCategoryTree([id]);
+    const restored = await runInTransaction(async (tx) => {
+      const row = await categoryRepository.restore(id, tx);
+      await catalogOutbox.category(tx, { type: 'Category', id }, 'tree', [id]);
+      return row;
+    });
+    await catalogCacheService.invalidateCategoryTree();
     return toAdminDto(restored);
   },
 };

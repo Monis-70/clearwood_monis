@@ -3,8 +3,7 @@ import type { Prisma } from '@prisma/client';
 import type { OrderStatus, PaymentStatus } from '@shared/enums';
 
 import { logger } from '../../config/logger';
-import { prisma } from '../../config/prisma';
-import { catalogEvents } from '../../events/catalogEvents';
+import { outbox, runInTransaction, type OutboxTx } from '../../events/outbox';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
 
@@ -113,7 +112,7 @@ export interface TransitionContext {
    * Work that must commit with the status change or not at all (A-039: a cancelled order's sold
    * units). It runs in the compare-and-set's transaction, and only for the caller that wins it.
    */
-  within?: (tx: Prisma.TransactionClient) => Promise<void>;
+  within?: (tx: OutboxTx) => Promise<void>;
 }
 
 /**
@@ -195,10 +194,11 @@ export const orderStateMachine = {
         client,
       );
 
-    // The status, the work that must commit with it and its history row: one transaction, so a
-    // crash can never leave a status without the row that says how it got there.
+    // The status, the work that must commit with it, its history row and what it announces (a
+    // confirmation's counters, A-129): one transaction, so a crash can never leave a status
+    // without the row that says how it got there.
     const { within } = context;
-    const won = await prisma.$transaction(async (tx) => {
+    const won = await runInTransaction(async (tx) => {
       if (!(await write(tx))) return false;
       if (within) await within(tx);
       await orderRepository.recordHistory(
@@ -215,6 +215,7 @@ export const orderStateMachine = {
         },
         tx,
       );
+      if (to === 'CONFIRMED') await orderStateMachine.announceConfirmedIn(tx, order);
       return true;
     });
 
@@ -232,8 +233,7 @@ export const orderStateMachine = {
     }
 
     logger.info({ orderId: order.id, from, to }, 'order status changed');
-
-    if (to === 'CONFIRMED') orderStateMachine.emitConfirmed(order);
+    if (to === 'CONFIRMED') logger.info({ orderId: order.id, to }, 'order confirmed');
 
     return (await orderRepository.findById(order.id))!;
   },
@@ -242,7 +242,8 @@ export const orderStateMachine = {
    * A-029 - the confirmation's own move, inside the caller's transaction (the one holding the
    * payment's compare-and-set): PENDING_PAYMENT -> CONFIRMED only while the order still waits for
    * its money (payment PENDING, A-016), with the capture's columns and the history row. False when
-   * the order no longer waits. The caller calls `emitConfirmed` once its transaction committed.
+   * the order no longer waits. The caller announces the confirmation in the same transaction
+   * (`announceConfirmedIn`, A-129).
    */
   async confirmCaptureIn(
     tx: Prisma.TransactionClient,
@@ -276,16 +277,24 @@ export const orderStateMachine = {
     return true;
   },
 
-  /** What a confirmation tells the catalog, once it has committed. */
-  emitConfirmed(order: Pick<OrderWithDetail, 'id' | 'items'>): void {
-    logger.info({ orderId: order.id, to: 'CONFIRMED' }, 'order confirmed');
-    for (const item of order.items) {
-      // Prompt 7 left ProductStat.purchaseCount at zero on purpose; this is where it starts moving.
-      catalogEvents.emit('order.confirmed', {
-        productId: item.productId,
-        variantId: item.variantId,
-        qty: item.qty,
-      });
-    }
+  /**
+   * What a confirmation tells the catalog, in the confirmation's own transaction (A-129): one
+   * `order.confirmed` row per line, so purchaseCount and the product's soldCount follow it.
+   */
+  async announceConfirmedIn(
+    tx: OutboxTx,
+    order: Pick<OrderWithDetail, 'id' | 'items'>,
+  ): Promise<void> {
+    if (order.items.length === 0) return;
+    // Prompt 7 left ProductStat.purchaseCount at zero on purpose; this is where it starts moving.
+    await outbox.enqueue(
+      tx,
+      ...order.items.map((item) => ({
+        topic: 'order.confirmed' as const,
+        aggregateType: 'Order',
+        aggregateId: order.id,
+        payload: { productId: item.productId, variantId: item.variantId, qty: item.qty },
+      })),
+    );
   },
 };

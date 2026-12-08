@@ -23,6 +23,8 @@ import type {
 
 import { prisma } from '../../config/prisma';
 import { storage } from '../../container';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import type { PageResult } from '../../repositories/helpers';
 import {
   productRepository,
@@ -50,6 +52,29 @@ import { slugRedirectService } from './slugRedirect.service';
  */
 
 const blockersColumn = jsonColumn<PublishBlockerDto[]>(undefined, 'Product.publishBlockersJson');
+
+/**
+ * A-129 - the completeness every product write ends with, and the write's announcement (its
+ * search document, the storefront caches, the counts it can move), in the caller's transaction.
+ */
+async function completeAndAnnounce(tx: OutboxTx, productId: string, reason: string): Promise<void> {
+  const product = await productRepository.findForAdmin(productId, true, tx);
+  if (product) {
+    await tx.product.update({
+      where: { id: productId },
+      data: { completenessScore: computeCompleteness(product).score },
+    });
+  }
+  await catalogOutbox.product(tx, productId, reason);
+}
+
+/**
+ * For a write made of several steps (create, categories, specs, duplicate): its last write, the
+ * completeness refresh, carries the announcement, so the document is built from every step.
+ */
+function finishWrite(productId: string, reason: string): Promise<void> {
+  return runInTransaction((tx) => completeAndAnnounce(tx, productId, reason));
+}
 
 /** Fields that describe *this* product instance rather than its configuration. */
 const NON_COPYABLE = [
@@ -493,14 +518,14 @@ export const productAdminService = {
     });
 
     if (primaryCategoryId) {
-      await this.setCategories(created.id, {
+      await this.applyCategories(created.id, {
         primaryCategoryId,
         categoryIds: categoryIds ?? [],
       });
     }
 
-    await this.refreshCompleteness(created.id);
-    await catalogCacheService.invalidateProduct(created.id, 'create');
+    await finishWrite(created.id, 'create');
+    await catalogCacheService.invalidateProduct();
 
     return this.get(created.id);
   },
@@ -526,14 +551,15 @@ export const productAdminService = {
     if (sku) data.sku = sku;
     if (slug !== existing.slug) data.slug = slug;
 
-    await updateVersioned(prisma.product, 'Product', id, version, data);
-
-    if (slug !== existing.slug) {
-      await slugRedirectService.recordSlugChange('PRODUCT', id, existing.slug, slug);
-    }
-
-    await this.refreshCompleteness(id);
-    await catalogCacheService.invalidateProduct(id, 'update');
+    // The edit, its slug's redirect, its completeness and its announcement commit together.
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.product, 'Product', id, version, data);
+      if (slug !== existing.slug) {
+        await slugRedirectService.recordSlugChange('PRODUCT', id, existing.slug, slug, tx);
+      }
+      await completeAndAnnounce(tx, id, 'update');
+    });
+    await catalogCacheService.invalidateProduct();
 
     return this.get(id);
   },
@@ -545,18 +571,22 @@ export const productAdminService = {
   ): Promise<AdminProductDetailDto> {
     await this.applyCategories(productId, input);
 
-    await this.refreshCompleteness(productId);
-    await catalogCacheService.invalidateProduct(productId, 'categories');
+    await finishWrite(productId, 'categories');
+    await catalogCacheService.invalidateProduct();
 
     return this.get(productId);
   },
 
   /**
-   * Writes the category links without announcing them (bulk actions announce once per batch).
-   * `position` is the product's place in that category's curated order, so a category the
-   * product already had keeps its position and a new one appends it at the end.
+   * Writes the category links; `announce` (bulk actions) announces the product with them, in the
+   * links' transaction. `position` is the product's place in that category's curated order, so a
+   * category the product already had keeps its position and a new one appends it at the end.
    */
-  async applyCategories(productId: string, input: ProductCategoriesInput): Promise<void> {
+  async applyCategories(
+    productId: string,
+    input: ProductCategoriesInput,
+    announce?: string,
+  ): Promise<void> {
     const product = await prisma.product.findFirst({
       where: { id: productId },
       select: { id: true },
@@ -580,9 +610,10 @@ export const productAdminService = {
     }
     assertPurchasableCategories(found);
 
-    await productRepository.withProductLock(productId, (tx) =>
-      writeCategoryLinks(tx, productId, requested, input.primaryCategoryId),
-    );
+    await productRepository.withProductLock(productId, async (tx) => {
+      await writeCategoryLinks(tx, productId, requested, input.primaryCategoryId);
+      if (announce) await catalogOutbox.product(tx, productId, announce);
+    });
   },
 
   /** The product's current links, primary first - what an additive bulk change starts from. */
@@ -600,8 +631,12 @@ export const productAdminService = {
     };
   },
 
-  /** Merchandising flags and badge; no announcement (callers announce). */
-  async applyMerchandising(productId: string, input: MerchandisingInput): Promise<void> {
+  /** Merchandising flags and badge; `announce` (bulk actions) announces it in the write. */
+  async applyMerchandising(
+    productId: string,
+    input: MerchandisingInput,
+    announce?: string,
+  ): Promise<void> {
     const data: Prisma.ProductUpdateManyMutationInput = { version: { increment: 1 } };
     if (input.isFeatured !== undefined) data.isFeatured = input.isFeatured;
     if (input.featuredUntil !== undefined) data.featuredUntil = input.featuredUntil;
@@ -613,11 +648,14 @@ export const productAdminService = {
     if (input.badgeText !== undefined) data.badgeText = input.badgeText;
     if (input.badgeColor !== undefined) data.badgeColor = input.badgeColor;
 
-    const { count } = await prisma.product.updateMany({
-      where: { id: productId, deletedAt: null },
-      data,
+    await runInTransaction(async (tx) => {
+      const { count } = await tx.product.updateMany({
+        where: { id: productId, deletedAt: null },
+        data,
+      });
+      if (count === 0) throw AppError.notFound('Product not found', { id: productId });
+      if (announce) await catalogOutbox.product(tx, productId, announce);
     });
-    if (count === 0) throw AppError.notFound('Product not found', { id: productId });
   },
 
   async setAttributeValues(
@@ -664,7 +702,7 @@ export const productAdminService = {
       }
     }
 
-    await prisma.$transaction(async (tx) => {
+    await runInTransaction(async (tx) => {
       await tx.productAttributeValue.deleteMany({ where: { productId } });
       for (const value of input.values) {
         await tx.productAttributeValue.create({
@@ -679,10 +717,10 @@ export const productAdminService = {
           },
         });
       }
+      await completeAndAnnounce(tx, productId, 'attribute-values');
     });
 
-    await this.refreshCompleteness(productId);
-    await catalogCacheService.invalidateProduct(productId, 'attribute-values');
+    await catalogCacheService.invalidateProduct();
 
     return this.get(productId);
   },
@@ -728,7 +766,7 @@ export const productAdminService = {
       throw AppError.validation('Unknown related product', { productIds: missing });
     }
 
-    await prisma.$transaction(async (tx) => {
+    await runInTransaction(async (tx) => {
       await tx.productRelation.deleteMany({ where: { productId } });
       if (input.relations.length > 0) {
         await tx.productRelation.createMany({
@@ -760,9 +798,10 @@ export const productAdminService = {
           },
         });
       }
+      await catalogOutbox.product(tx, productId, 'relations');
     });
 
-    await catalogCacheService.invalidateProduct(productId, 'relations');
+    await catalogCacheService.invalidateProduct();
     return this.get(productId);
   },
 
@@ -909,19 +948,21 @@ export const productAdminService = {
         : previous && previous.getTime() <= now.getTime()
           ? previous
           : now;
-    await prisma.product.update({
-      where: { id },
-      data: {
-        status: 'ACTIVE',
-        publishedAt: goLive,
-        lastPublishedAt: now,
-        publishBlockersJson: null,
-        version: { increment: 1 },
-      },
+    await runInTransaction(async (tx) => {
+      await tx.product.update({
+        where: { id },
+        data: {
+          status: 'ACTIVE',
+          publishedAt: goLive,
+          lastPublishedAt: now,
+          publishBlockersJson: null,
+          version: { increment: 1 },
+        },
+      });
+      await completeAndAnnounce(tx, id, 'publish');
     });
 
-    await this.refreshCompleteness(id);
-    await catalogCacheService.invalidateProduct(id, 'publish');
+    await catalogCacheService.invalidateProduct();
 
     return this.get(id);
   },
@@ -929,9 +970,10 @@ export const productAdminService = {
   /**
    * Bulk ACTIVATE: the publish gate applies exactly as it does to a single publish - a draft that
    * was never published would otherwise go live with no image or no price. A product that was
-   * published before keeps its publishedAt (a scheduled one stays scheduled).
+   * published before keeps its publishedAt (a scheduled one stays scheduled). `announce`: the
+   * batch's reason, written with the activation.
    */
-  async activate(id: string): Promise<void> {
+  async activate(id: string, announce?: string): Promise<void> {
     const product = await prisma.product.findUnique({
       where: { id },
       select: { deletedAt: true, publishedAt: true },
@@ -956,32 +998,38 @@ export const productAdminService = {
     }
 
     const now = new Date();
-    await prisma.product.update({
-      where: { id },
-      data: {
-        status: 'ACTIVE',
-        publishedAt: product.publishedAt ?? now,
-        ...(product.publishedAt ? {} : { lastPublishedAt: now }),
-        publishBlockersJson: null,
-        version: { increment: 1 },
-      },
+    await runInTransaction(async (tx) => {
+      await tx.product.update({
+        where: { id },
+        data: {
+          status: 'ACTIVE',
+          publishedAt: product.publishedAt ?? now,
+          ...(product.publishedAt ? {} : { lastPublishedAt: now }),
+          publishBlockersJson: null,
+          version: { increment: 1 },
+        },
+      });
+      if (announce) await catalogOutbox.product(tx, id, announce);
     });
   },
 
   async unpublish(id: string): Promise<AdminProductDetailDto> {
     const product = await loadOrThrow(id);
     const scheduled = product.publishedAt !== null && product.publishedAt.getTime() > Date.now();
-    await prisma.product.update({
-      where: { id },
-      // DRAFT alone hides it; a past date stays so a republish keeps it (BC-23). A future date is
-      // dropped: nothing is scheduled any more.
-      data: {
-        status: 'DRAFT',
-        ...(scheduled ? { publishedAt: null } : {}),
-        version: { increment: 1 },
-      },
+    await runInTransaction(async (tx) => {
+      await tx.product.update({
+        where: { id },
+        // DRAFT alone hides it; a past date stays so a republish keeps it (BC-23). A future date
+        // is dropped: nothing is scheduled any more.
+        data: {
+          status: 'DRAFT',
+          ...(scheduled ? { publishedAt: null } : {}),
+          version: { increment: 1 },
+        },
+      });
+      await catalogOutbox.product(tx, id, 'unpublish');
     });
-    await catalogCacheService.invalidateProduct(id, 'unpublish');
+    await catalogCacheService.invalidateProduct();
     return this.get(id);
   },
 
@@ -1160,8 +1208,8 @@ export const productAdminService = {
       }
     }
 
-    await this.refreshCompleteness(created.id);
-    await catalogCacheService.invalidateProduct(created.id, 'duplicate');
+    await finishWrite(created.id, 'duplicate');
+    await catalogCacheService.invalidateProduct();
 
     return this.get(created.id);
   },
@@ -1179,9 +1227,12 @@ export const productAdminService = {
     const product = await loadOrThrow(id);
     if (product.deletedAt) return;
 
-    await productRepository.softDelete(id, product.slug);
+    await runInTransaction(async (tx) => {
+      await productRepository.softDelete(id, product.slug, tx);
+      await catalogOutbox.productRemoved(tx, id);
+    });
     await mediaUsageService.detachEntity('PRODUCT', id);
-    await catalogCacheService.invalidateProductRemoved(id);
+    await catalogCacheService.invalidateProductRemoved();
   },
 
   /** Takes its old slug back when that is still free, otherwise the next free variant of it. */
@@ -1192,8 +1243,11 @@ export const productAdminService = {
     const slug = await ensureUniqueSlug(productRepository, product.deletedSlug ?? product.slug, id);
     await slugRedirectService.assertSlugFree('PRODUCT', slug, id);
 
-    await productRepository.restore(id, slug);
-    await catalogCacheService.invalidateProduct(id, 'restore');
+    await runInTransaction(async (tx) => {
+      await productRepository.restore(id, slug, tx);
+      await catalogOutbox.product(tx, id, 'restore');
+    });
+    await catalogCacheService.invalidateProduct();
     return this.get(id);
   },
 
@@ -1207,18 +1261,22 @@ export const productAdminService = {
       await prisma.productVariant.findMany({ where: { productId: id }, select: { id: true } })
     ).map((row) => row.id);
 
-    await prisma.priceAdjustment.deleteMany({
-      where: { OR: [{ productId: id }, { variantId: { in: variantIds } }] },
-    });
-    await prisma.tierPrice.deleteMany({
-      where: { OR: [{ productId: id }, { variantId: { in: variantIds } }] },
-    });
-    await prisma.priceListItem.deleteMany({
-      where: { OR: [{ productId: id }, { variantId: { in: variantIds } }] },
-    });
+    // The rules, the product and its announcement go together (A-129).
+    await runInTransaction(async (tx) => {
+      await tx.priceAdjustment.deleteMany({
+        where: { OR: [{ productId: id }, { variantId: { in: variantIds } }] },
+      });
+      await tx.tierPrice.deleteMany({
+        where: { OR: [{ productId: id }, { variantId: { in: variantIds } }] },
+      });
+      await tx.priceListItem.deleteMany({
+        where: { OR: [{ productId: id }, { variantId: { in: variantIds } }] },
+      });
 
-    await productRepository.hardDelete(id);
-    await catalogCacheService.invalidateProductRemoved(id);
+      await productRepository.hardDelete(id, tx);
+      await catalogOutbox.productRemoved(tx, id);
+    });
+    await catalogCacheService.invalidateProductRemoved();
   },
 };
 

@@ -4,6 +4,7 @@ import type { AdminProductListQuery } from '@shared/schemas/catalogAdmin';
 import type { ListQuery } from '@shared/schemas/common';
 
 import { prisma } from '../config/prisma';
+import { runInTransaction, type OutboxTx } from '../events/outbox';
 
 import { notDeleted, orderBy, pageResult, skipTake, type PageResult } from './helpers';
 import { browsableWhere, reachableWhere } from './storefront.repository';
@@ -216,8 +217,12 @@ export const productRepository = {
 
   /* ------------------------------------------------------- admin (Prompt 5) */
 
-  findForAdmin(id: string, includeDeleted = true): Promise<ProductForAdmin | null> {
-    return prisma.product.findFirst({
+  findForAdmin(
+    id: string,
+    includeDeleted = true,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<ProductForAdmin | null> {
+    return client.product.findFirst({
       where: { id, ...(includeDeleted ? {} : notDeleted) },
       include: adminInclude,
     });
@@ -337,36 +342,42 @@ export const productRepository = {
   /**
    * Runs `work` in a transaction holding the product row lock, so writes that keep a per-product
    * invariant (default variant, primary image, primary category, option combinations) queue up
-   * behind each other instead of racing. The unique indexes stay the final guarantee.
+   * behind each other instead of racing. The unique indexes stay the final guarantee. The
+   * transaction is an outbox one (A-129): what the write announces commits with it.
    */
-  withProductLock<T>(
-    productId: string,
-    work: (tx: Prisma.TransactionClient) => Promise<T>,
-  ): Promise<T> {
-    return prisma.$transaction(async (tx) => {
+  withProductLock<T>(productId: string, work: (tx: OutboxTx) => Promise<T>): Promise<T> {
+    return runInTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM Product WHERE id = ${productId} FOR UPDATE`;
       return work(tx);
     });
   },
 
   /** The slug is released (kept in `deletedSlug`) so a new product may use it. */
-  softDelete(id: string, slug: string): Promise<{ id: string }> {
-    return prisma.product.update({
+  softDelete(
+    id: string,
+    slug: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<{ id: string }> {
+    return client.product.update({
       where: { id },
       data: { deletedAt: new Date(), status: 'ARCHIVED', slug: `deleted-${id}`, deletedSlug: slug },
       select: { id: true },
     });
   },
 
-  restore(id: string, slug: string): Promise<{ id: string }> {
-    return prisma.product.update({
+  restore(
+    id: string,
+    slug: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<{ id: string }> {
+    return client.product.update({
       where: { id },
       data: { deletedAt: null, status: 'DRAFT', slug, deletedSlug: null },
       select: { id: true },
     });
   },
 
-  hardDelete(id: string): Promise<{ id: string }> {
-    return prisma.product.delete({ where: { id }, select: { id: true } });
+  hardDelete(id: string, client: Prisma.TransactionClient = prisma): Promise<{ id: string }> {
+    return client.product.delete({ where: { id }, select: { id: true } });
   },
 };

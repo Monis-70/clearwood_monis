@@ -2,6 +2,7 @@ import type {
   Coupon,
   CustomerGroup,
   DiscountRule,
+  Prisma,
   PriceList,
   ShippingRate,
   ShippingZone,
@@ -36,6 +37,8 @@ import type { PricingSettings } from '@shared/types/pricing';
 
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
+import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
@@ -51,17 +54,25 @@ import { pricingContextLoader } from './pricingContext.loader';
 
 const appliesToColumn = jsonColumn<Record<string, unknown>>(undefined, 'Coupon.appliesToJson');
 
-/** Groups, price lists and tiers feed a catalog unit price: the listing index is re-priced. */
+/**
+ * Groups, price lists and tiers feed a catalog unit price, so each such write announces one
+ * re-price of the whole listing index in its own transaction (`repriceAll`, A-129); the caches
+ * drop after the commit.
+ */
 async function touched(): Promise<void> {
   await catalogCacheService.invalidatePricing();
 }
 
+function repriceAll(tx: OutboxTx, aggregate: Aggregate): Promise<void> {
+  return catalogOutbox.pricing(tx, aggregate);
+}
+
 /**
  * Coupons, discount rules, shipping, pricing settings and group membership never change a
- * catalog unit price (engine steps 1-7, the listing index's basis): caches only.
+ * catalog unit price (engine steps 1-7, the listing index's basis): caches only, nothing announced.
  */
 async function touchedCheckout(): Promise<void> {
-  await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+  await catalogCacheService.invalidatePricing();
 }
 
 /* ------------------------------------------------------- customer groups */
@@ -91,15 +102,19 @@ export const customerGroupService = {
     if (clash > 0)
       throw AppError.conflict('That group code is already in use', { code: input.code });
 
-    const group = await prisma.customerGroup.create({
-      data: {
-        ...input,
-        description: input.description ?? null,
-        discountBp: input.discountBp ?? null,
-      },
+    const group = await runInTransaction(async (tx) => {
+      const created = await tx.customerGroup.create({
+        data: {
+          ...input,
+          description: input.description ?? null,
+          discountBp: input.discountBp ?? null,
+        },
+      });
+      if (created.isDefault) await demoteOtherDefaultGroups(created.id, tx);
+      await repriceAll(tx, { type: 'CustomerGroup', id: created.id });
+      return created;
     });
 
-    if (group.isDefault) await demoteOtherDefaultGroups(group.id);
     await touched();
     return group;
   },
@@ -113,9 +128,13 @@ export const customerGroupService = {
       if (value !== undefined) data[key] = value;
     }
 
-    await updateVersioned(prisma.customerGroup, 'CustomerGroup', id, version, data);
-    const updated = await this.get(id);
-    if (updated.isDefault) await demoteOtherDefaultGroups(id);
+    const updated = await runInTransaction(async (tx) => {
+      await updateVersioned(tx.customerGroup, 'CustomerGroup', id, version, data);
+      const group = await tx.customerGroup.findFirstOrThrow({ where: { id, ...notDeleted } });
+      if (group.isDefault) await demoteOtherDefaultGroups(id, tx);
+      await repriceAll(tx, { type: 'CustomerGroup', id });
+      return group;
+    });
 
     await touched();
     return updated;
@@ -129,9 +148,12 @@ export const customerGroupService = {
       });
     }
 
-    await prisma.customerGroup.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+    await runInTransaction(async (tx) => {
+      await tx.customerGroup.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await repriceAll(tx, { type: 'CustomerGroup', id });
     });
     await touched();
   },
@@ -171,8 +193,11 @@ export const customerGroupService = {
   },
 };
 
-async function demoteOtherDefaultGroups(keepId: string): Promise<void> {
-  await prisma.customerGroup.updateMany({
+async function demoteOtherDefaultGroups(
+  keepId: string,
+  client: Prisma.TransactionClient = prisma,
+): Promise<void> {
+  await client.customerGroup.updateMany({
     where: { id: { not: keepId }, isDefault: true },
     data: { isDefault: false },
   });
@@ -204,13 +229,17 @@ export const priceListService = {
     const clash = await prisma.priceList.count({ where: { code: input.code } });
     if (clash > 0) throw AppError.conflict('That price list code is in use', { code: input.code });
 
-    const list = await prisma.priceList.create({
-      data: {
-        ...input,
-        customerGroupId: input.customerGroupId ?? null,
-        startsAt: input.startsAt ?? null,
-        endsAt: input.endsAt ?? null,
-      },
+    const list = await runInTransaction(async (tx) => {
+      const created = await tx.priceList.create({
+        data: {
+          ...input,
+          customerGroupId: input.customerGroupId ?? null,
+          startsAt: input.startsAt ?? null,
+          endsAt: input.endsAt ?? null,
+        },
+      });
+      await repriceAll(tx, { type: 'PriceList', id: created.id });
+      return created;
     });
     await touched();
     return list;
@@ -225,16 +254,22 @@ export const priceListService = {
       if (value !== undefined) data[key] = value;
     }
 
-    await updateVersioned(prisma.priceList, 'PriceList', id, version, data);
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.priceList, 'PriceList', id, version, data);
+      await repriceAll(tx, { type: 'PriceList', id });
+    });
     await touched();
     return this.get(id);
   },
 
   async remove(id: string): Promise<void> {
     await this.get(id);
-    await prisma.priceList.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+    await runInTransaction(async (tx) => {
+      await tx.priceList.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await repriceAll(tx, { type: 'PriceList', id });
     });
     await touched();
   },
@@ -247,7 +282,7 @@ export const priceListService = {
   async setItems(priceListId: string, input: PriceListItemsInput): Promise<number> {
     await this.get(priceListId);
 
-    await prisma.$transaction(async (tx) => {
+    await runInTransaction(async (tx) => {
       await tx.priceListItem.deleteMany({ where: { priceListId } });
       for (const item of input.items) {
         await tx.priceListItem.create({
@@ -260,6 +295,7 @@ export const priceListService = {
           },
         });
       }
+      await repriceAll(tx, { type: 'PriceList', id: priceListId });
     });
 
     await touched();
@@ -292,16 +328,20 @@ export const tierPriceService = {
   },
 
   async create(input: TierPriceCreateInput): Promise<TierPrice> {
-    const tier = await prisma.tierPrice.create({
-      data: {
-        productId: input.productId ?? null,
-        variantId: input.variantId ?? null,
-        customerGroupId: input.customerGroupId ?? null,
-        minQty: input.minQty,
-        pricePaise: input.pricePaise ?? null,
-        discountBp: input.discountBp ?? null,
-        isActive: input.isActive,
-      },
+    const tier = await runInTransaction(async (tx) => {
+      const created = await tx.tierPrice.create({
+        data: {
+          productId: input.productId ?? null,
+          variantId: input.variantId ?? null,
+          customerGroupId: input.customerGroupId ?? null,
+          minQty: input.minQty,
+          pricePaise: input.pricePaise ?? null,
+          discountBp: input.discountBp ?? null,
+          isActive: input.isActive,
+        },
+      });
+      await repriceAll(tx, { type: 'TierPrice', id: created.id });
+      return created;
     });
     await touched();
     return tier;
@@ -316,15 +356,22 @@ export const tierPriceService = {
       if (value !== undefined) data[key] = value;
     }
 
-    const updated = await prisma.tierPrice.update({ where: { id }, data });
+    const updated = await runInTransaction(async (tx) => {
+      const tier = await tx.tierPrice.update({ where: { id }, data });
+      await repriceAll(tx, { type: 'TierPrice', id });
+      return tier;
+    });
     await touched();
     return updated;
   },
 
   async remove(id: string): Promise<void> {
-    await prisma.tierPrice.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+    await runInTransaction(async (tx) => {
+      await tx.tierPrice.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await repriceAll(tx, { type: 'TierPrice', id });
     });
     await touched();
   },

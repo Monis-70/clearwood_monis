@@ -9,7 +9,8 @@ import type {
 } from '@shared/types/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
-import { catalogEvents } from '../../events/catalogEvents';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
 
@@ -98,7 +99,7 @@ function toLedgerDto(row: {
   };
 }
 
-/** What one hold did, for the caller to announce once its transaction has committed. */
+/** What one hold did. A-129: a hold that flips availability announces it in its transaction. */
 export interface ReserveOutcome {
   variantId: string;
   nextReserved: number;
@@ -127,10 +128,15 @@ function flips(current: Awaited<ReturnType<typeof loadVariant>>, nextReservedQty
 /*
  * A reservation changes nothing a shopper sees unless it takes the last unit or gives it back, so
  * only that flip is announced: announcing every hold would empty the storefront caches on every
- * checkout. After commit, as for adjust().
+ * checkout. A-129: in the movement's own transaction, as for adjust().
  */
-function announceFlip(flipped: boolean, productId: string, variantId: string): void {
-  if (flipped) catalogEvents.emit('inventory.changed', { productId, variantId });
+async function announceFlip(
+  tx: OutboxTx,
+  flipped: boolean,
+  productId: string,
+  variantId: string,
+): Promise<void> {
+  if (flipped) await catalogOutbox.inventory(tx, productId, variantId);
 }
 
 export const inventoryService = {
@@ -168,9 +174,9 @@ export const inventoryService = {
      * queue instead of racing and no retry is needed.
      *
      * The balance and its ledger row commit together, which is what makes `balanceAfter` a true
-     * running total rather than a guess.
+     * running total rather than a guess. A-129: so does the announcement of the movement.
      */
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runInTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
 
       const current = await loadVariant(variantId, tx);
@@ -236,15 +242,14 @@ export const inventoryService = {
         },
       });
 
+      // Stock flips `inStock` in the search index, which the availability facet reads.
+      await catalogOutbox.inventory(tx, current.productId, variantId);
+
       return {
         snapshot: toSnapshot(variant),
         entry: toLedgerDto(entry),
-        productId: current.productId,
       };
     });
-
-    // Stock flips `inStock` in the search index, which the availability facet reads.
-    catalogEvents.emit('inventory.changed', { productId: result.productId, variantId });
 
     return { snapshot: result.snapshot, entry: result.entry };
   },
@@ -272,22 +277,16 @@ export const inventoryService = {
     ref?: { type: string; id: string },
   ): Promise<number> {
     void ref;
-    const outcome = await prisma.$transaction((tx) => this.reserveIn(tx, variantId, qty));
-    this.announceReserved([outcome]);
+    const outcome = await runInTransaction((tx) => this.reserveIn(tx, variantId, qty));
     return outcome.nextReserved;
   },
 
   /**
    * A-027 - `reserve` inside the caller's transaction: checkout places an order, its holds and
    * their reservation rows in one transaction, so they commit together or not at all and a
-   * failure leaves nothing held. The caller announces what changed (`announceReserved`) once its
-   * transaction has committed.
+   * failure leaves nothing held. A-129: a hold that flips availability is announced in it too.
    */
-  async reserveIn(
-    tx: Prisma.TransactionClient,
-    variantId: string,
-    qty: number,
-  ): Promise<ReserveOutcome> {
+  async reserveIn(tx: OutboxTx, variantId: string, qty: number): Promise<ReserveOutcome> {
     if (qty <= 0) throw AppError.validation('Reservation quantity must be positive', { qty });
 
     await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
@@ -314,20 +313,12 @@ export const inventoryService = {
       data: { reservedQty: nextReserved },
     });
 
-    return {
-      variantId,
-      nextReserved,
-      productId: current.productId,
-      flipped: flips(current, nextReserved),
-    };
+    const flipped = flips(current, nextReserved);
+    await announceFlip(tx, flipped, current.productId, variantId);
+
+    return { variantId, nextReserved, productId: current.productId, flipped };
   },
 
-  /** Tells the catalog what committed `reserveIn` calls changed (after commit, as adjust()). */
-  announceReserved(outcomes: ReserveOutcome[]): void {
-    for (const outcome of outcomes) {
-      announceFlip(outcome.flipped, outcome.productId, outcome.variantId);
-    }
-  },
   /**
    * Gives stock back. Idempotent: it releases at most the active reservation, so a duplicate
    * release (a retried webhook, a double-cancelled order) is a harmless no-op returning 0.
@@ -339,12 +330,12 @@ export const inventoryService = {
   ): Promise<number> {
     if (qty <= 0) throw AppError.validation('Release quantity must be positive', { qty });
 
-    const outcome = await prisma.$transaction(async (tx) => {
+    return runInTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
 
       const current = await loadVariant(variantId, tx);
       const releasable = Math.min(qty, current.reservedQty);
-      if (releasable === 0) return { releasable, productId: current.productId, flipped: false };
+      if (releasable === 0) return releasable;
 
       await tx.productVariant.update({
         where: { id: variantId },
@@ -352,15 +343,14 @@ export const inventoryService = {
       });
 
       void ref;
-      return {
-        releasable,
-        productId: current.productId,
-        flipped: flips(current, current.reservedQty - releasable),
-      };
+      await announceFlip(
+        tx,
+        flips(current, current.reservedQty - releasable),
+        current.productId,
+        variantId,
+      );
+      return releasable;
     });
-
-    announceFlip(outcome.flipped, outcome.productId, variantId);
-    return outcome.releasable;
   },
 
   /**
@@ -378,7 +368,7 @@ export const inventoryService = {
   ): Promise<number | null> {
     const { variantId } = reservation;
 
-    const result = await prisma.$transaction(async (tx) => {
+    return runInTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
 
       const { count } = await tx.stockReservation.updateMany({
@@ -395,16 +385,14 @@ export const inventoryService = {
           data: { reservedQty: current.reservedQty - releasable },
         });
       }
-      return {
-        releasable,
-        productId: current.productId,
-        flipped: flips(current, current.reservedQty - releasable),
-      };
+      await announceFlip(
+        tx,
+        flips(current, current.reservedQty - releasable),
+        current.productId,
+        variantId,
+      );
+      return releasable;
     });
-
-    if (!result) return null;
-    announceFlip(result.flipped, result.productId, variantId);
-    return result.releasable;
   },
 
   /**
@@ -429,7 +417,7 @@ export const inventoryService = {
     const { variantId, qty } = reservation;
     if (qty <= 0) throw AppError.validation('Consumed quantity must be positive', { qty });
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runInTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
 
       // Settled inside the lock: of two confirmations racing, one consumes and one finds nothing.
@@ -484,16 +472,15 @@ export const inventoryService = {
         data: { inventoryLedgerIdOnConsume: entry.id },
       });
 
+      await catalogOutbox.inventory(tx, current.productId, variantId);
+
       return {
         snapshot: toSnapshot(variant),
         entry: toLedgerDto(entry),
-        productId: current.productId,
       };
     });
 
     if (!result) return null;
-
-    catalogEvents.emit('inventory.changed', { productId: result.productId, variantId });
     return { snapshot: result.snapshot, entry: result.entry };
   },
 
@@ -505,10 +492,10 @@ export const inventoryService = {
    * Per CONSUMED hold, under its variant's row lock (variants in id order, so two cancels sharing
    * variants cannot deadlock): CONSUMED → RETURNED through a predicated update, `stockQty` up by
    * its quantity and one CANCELLATION ledger row naming the order. A hold settled already moves
-   * nothing. Returns what moved; the caller announces it after the commit (`announceStock`).
+   * nothing. Returns what moved, each announced in the same transaction (A-129).
    */
   async returnSold(
-    tx: Prisma.TransactionClient,
+    tx: OutboxTx,
     orderId: string,
     ref: { refType: string; refId: string; note?: string | null },
     actor: Actor = { actorType: 'SYSTEM', actorId: null },
@@ -563,17 +550,11 @@ export const inventoryService = {
         },
       });
 
+      await catalogOutbox.inventory(tx, current.productId, variantId);
       moved.push({ productId: current.productId, variantId, qty });
     }
 
     return moved;
-  },
-
-  /** After the commit that moved them: the storefront drops what it cached about these variants. */
-  announceStock(moved: { productId: string; variantId: string }[]): void {
-    for (const { productId, variantId } of moved) {
-      catalogEvents.emit('inventory.changed', { productId, variantId });
-    }
   },
 
   /**
@@ -592,7 +573,7 @@ export const inventoryService = {
   ): Promise<{ snapshot: InventorySnapshotDto; entry: InventoryLedgerEntryDto } | null> {
     const { variantId } = input;
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runInTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
 
       const item = await tx.returnItem.findUnique({
@@ -642,16 +623,15 @@ export const inventoryService = {
         },
       });
 
+      await catalogOutbox.inventory(tx, current.productId, variantId);
+
       return {
         snapshot: toSnapshot(variant),
         entry: toLedgerDto(entry),
-        productId: current.productId,
       };
     });
 
     if (!result) return null;
-
-    catalogEvents.emit('inventory.changed', { productId: result.productId, variantId });
     return { snapshot: result.snapshot, entry: result.entry };
   },
 

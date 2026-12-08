@@ -32,6 +32,7 @@ import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { payment as paymentDriver } from '../../container';
 import type { ProviderPayment } from '../../drivers/payment';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { cartService } from '../cart/cart.service';
 import { cartPricingService } from '../cart/cartPricing.service';
 import { cartValidationService } from '../cart/cartValidation.service';
@@ -863,7 +864,7 @@ export const checkoutService = {
     const capturedPaise = input.capturedPaise ?? before.grandTotalPaise;
     const via = input.source.toLowerCase();
 
-    const outcome = await prisma.$transaction(
+    const outcome = await runInTransaction(
       async (tx): Promise<ConfirmationOutcome> => {
         await orderRepository.lockForUpdate(before.id, tx);
 
@@ -904,7 +905,11 @@ export const checkoutService = {
           },
           `payment captured via ${via}`,
         );
-        if (confirmed) return 'CONFIRMED';
+        if (confirmed) {
+          // A-129: the confirmation's counters commit with it.
+          await orderStateMachine.announceConfirmedIn(tx, before);
+          return 'CONFIRMED';
+        }
 
         // A-016 - the order closed first, or another payment paid it. Only the call that captured
         // this payment records it on the order and asks for it back, so a repeat never adds it
@@ -920,7 +925,7 @@ export const checkoutService = {
     const order = (await orderRepository.findById(before.id))!;
 
     if (outcome === 'CONFIRMED') {
-      orderStateMachine.emitConfirmed(order);
+      logger.info({ orderId: order.id, to: 'CONFIRMED' }, 'order confirmed');
       // DB-only, and run again by the follow-up steps should it fail here.
       await this.commitHolds(order);
     } else if (outcome === 'REFUND_REQUESTED') {
@@ -1784,8 +1789,7 @@ export const checkoutService = {
     );
     if (codIdentity) await codLimits.prepare(codIdentity);
 
-    const reserved: ReserveOutcome[] = [];
-    const order = await prisma.$transaction(
+    const order = await runInTransaction(
       async (tx) => {
         // A-026 (D2) - first, the buyer's guards: a placement for the same phone, email, device or
         // connection waits here until this one commits, then counts this order too (M3).
@@ -1898,7 +1902,7 @@ export const checkoutService = {
           );
         }
 
-        reserved.push(...(await this.takeHolds(created, coupon?.id ?? null, owner, expiresAt, tx)));
+        await this.takeHolds(created, coupon?.id ?? null, owner, expiresAt, tx);
         await splitService.persistPlan(splitPlan, created, tx);
 
         // A-003 - only reachable when this placement outlived its claim and a retry placed first:
@@ -1920,7 +1924,6 @@ export const checkoutService = {
         timeout: PLACEMENT_TX_TIMEOUT_MS,
       },
     );
-    inventoryService.announceReserved(reserved);
 
     logger.info({ orderId: order.id, orderNumber }, 'order placed, awaiting payment');
 
@@ -1938,15 +1941,15 @@ export const checkoutService = {
    * Reserves stock and the coupon slot, inside the placement's transaction (A-027): they commit
    * with the order or not at all, so a failure here - stock gone, the coupon's last use taken -
    * leaves nothing held and nothing to give back. Variants are locked in one order (by id), so
-   * two placements can never deadlock on each other's rows. Returns what to announce once the
-   * transaction has committed.
+   * two placements can never deadlock on each other's rows. A hold that flips a variant's
+   * availability is announced in the same transaction (A-129).
    */
   async takeHolds(
     order: OrderWithDetail,
     couponId: string | null,
     owner: CheckoutOwner,
     expiresAt: Date,
-    tx: Prisma.TransactionClient,
+    tx: OutboxTx,
   ): Promise<ReserveOutcome[]> {
     const lines = order.items
       .filter((item): item is typeof item & { variantId: string } => item.variantId !== null)

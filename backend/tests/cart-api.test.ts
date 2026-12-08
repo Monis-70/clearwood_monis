@@ -1004,13 +1004,13 @@ describe('a cart line carries only its variant’s options (A-006)', () => {
         attributeValueId: foreign.id,
       },
     });
-    await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+    await catalogCacheService.invalidatePricing();
 
     return {
       valueId: foreign.id,
       cleanup: async () => {
         await prisma.priceAdjustment.delete({ where: { id: rule.id } });
-        await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+        await catalogCacheService.invalidatePricing();
       },
     };
   }

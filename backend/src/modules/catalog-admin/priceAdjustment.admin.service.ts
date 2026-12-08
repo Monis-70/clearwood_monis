@@ -9,6 +9,8 @@ import type {
 import type { PriceAdjustmentConflictDto } from '@shared/types/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
+import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import {
   priceScheduleRepository,
@@ -30,20 +32,27 @@ const TARGETED_REPRICE_LIMIT = 500;
 /**
  * Re-prices every product the rule reached before AND after the write (a rule moved off a
  * product must re-price that product too). A GLOBAL rule, or a reach too wide to do inline,
- * asks for the whole index instead. Exported for CSV import, which writes rules the same way.
+ * asks for the whole index instead. A-129: announced in the write's own transaction. Exported for
+ * CSV import, which writes rules the same way.
  */
-export async function announcePriceRules(...rules: RuleTarget[]): Promise<void> {
+export async function announcePriceRules(
+  tx: OutboxTx,
+  aggregate: Aggregate,
+  ...rules: RuleTarget[]
+): Promise<void> {
   const reached = new Set<string>();
   for (const rule of rules) {
     const reach = await priceScheduleRepository.productsForRule(rule);
-    if (reach === 'ALL') return catalogCacheService.invalidatePricing();
+    if (reach === 'ALL') return catalogOutbox.pricing(tx, aggregate);
     for (const id of reach) reached.add(id);
-    if (reached.size > TARGETED_REPRICE_LIMIT) return catalogCacheService.invalidatePricing();
+    if (reached.size > TARGETED_REPRICE_LIMIT) return catalogOutbox.pricing(tx, aggregate);
   }
-  await catalogCacheService.invalidatePricing({ productIds: [...reached] });
+  await catalogOutbox.pricing(tx, aggregate, [...reached]);
 }
 
-const announce = announcePriceRules;
+function ruleAggregate(id: string): Aggregate {
+  return { type: 'PriceAdjustment', id };
+}
 
 function assertScopeTarget(input: {
   scope: string;
@@ -107,30 +116,34 @@ export const priceAdjustmentAdminService = {
   async create(input: PriceAdjustmentCreateInput): Promise<PriceAdjustment> {
     assertScopeTarget(input);
 
-    const created = await prisma.priceAdjustment.create({
-      data: {
-        name: input.name,
-        scope: input.scope,
-        adjustmentType: input.adjustmentType,
-        basis: input.basis,
-        priority: input.priority,
-        isActive: input.isActive,
-        valuePaise: input.valuePaise ?? null,
-        valueBp: input.valueBp ?? null,
-        categoryId: input.categoryId ?? null,
-        productId: input.productId ?? null,
-        variantId: input.variantId ?? null,
-        attributeId: input.attributeId ?? null,
-        attributeValueId: input.attributeValueId ?? null,
-        minQty: input.minQty ?? null,
-        maxQty: input.maxQty ?? null,
-        startsAt: input.startsAt ?? null,
-        endsAt: input.endsAt ?? null,
-        note: input.note ?? null,
-      },
+    const created = await runInTransaction(async (tx) => {
+      const rule = await tx.priceAdjustment.create({
+        data: {
+          name: input.name,
+          scope: input.scope,
+          adjustmentType: input.adjustmentType,
+          basis: input.basis,
+          priority: input.priority,
+          isActive: input.isActive,
+          valuePaise: input.valuePaise ?? null,
+          valueBp: input.valueBp ?? null,
+          categoryId: input.categoryId ?? null,
+          productId: input.productId ?? null,
+          variantId: input.variantId ?? null,
+          attributeId: input.attributeId ?? null,
+          attributeValueId: input.attributeValueId ?? null,
+          minQty: input.minQty ?? null,
+          maxQty: input.maxQty ?? null,
+          startsAt: input.startsAt ?? null,
+          endsAt: input.endsAt ?? null,
+          note: input.note ?? null,
+        },
+      });
+      await announcePriceRules(tx, ruleAggregate(rule.id), rule);
+      return rule;
     });
 
-    await announce(created);
+    await catalogCacheService.invalidatePricing();
     return created;
   },
 
@@ -143,26 +156,37 @@ export const priceAdjustmentAdminService = {
       if (value !== undefined) data[key] = value;
     }
 
-    await updateVersioned(prisma.priceAdjustment, 'PriceAdjustment', id, version, data);
-    const after = await this.get(id);
-    await announce(before, after);
+    const after = await runInTransaction(async (tx) => {
+      await updateVersioned(tx.priceAdjustment, 'PriceAdjustment', id, version, data);
+      const rule = await tx.priceAdjustment.findUniqueOrThrow({ where: { id } });
+      await announcePriceRules(tx, ruleAggregate(id), before, rule);
+      return rule;
+    });
+    await catalogCacheService.invalidatePricing();
     return after;
   },
 
   async setActive(id: string, isActive: boolean): Promise<PriceAdjustment> {
     const before = await this.get(id);
-    const updated = await prisma.priceAdjustment.update({ where: { id }, data: { isActive } });
-    await announce(before, updated);
+    const updated = await runInTransaction(async (tx) => {
+      const rule = await tx.priceAdjustment.update({ where: { id }, data: { isActive } });
+      await announcePriceRules(tx, ruleAggregate(id), before, rule);
+      return rule;
+    });
+    await catalogCacheService.invalidatePricing();
     return updated;
   },
 
   async remove(id: string): Promise<void> {
     const before = await this.get(id);
-    await prisma.priceAdjustment.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+    await runInTransaction(async (tx) => {
+      await tx.priceAdjustment.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await announcePriceRules(tx, ruleAggregate(id), before);
     });
-    await announce(before);
+    await catalogCacheService.invalidatePricing();
   },
 
   /**

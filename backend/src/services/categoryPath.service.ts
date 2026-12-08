@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import { MAX_CATEGORY_DEPTH } from '@shared/schemas/catalog';
 
 import { categoryRepository } from '../repositories/category.repository';
@@ -24,12 +26,16 @@ const OPTIONS: MaterializedPathOptions = {
   cycleCode: 'CATEGORY_CYCLE',
 };
 
-async function loadNode(id: string): Promise<PathNode | null> {
-  const row = await categoryRepository.findById(id);
-  return row
-    ? { id: row.id, slug: row.slug, parentId: row.parentId, path: row.path, depth: row.depth }
-    : null;
+function loader(client?: Prisma.TransactionClient) {
+  return async (id: string): Promise<PathNode | null> => {
+    const row = await categoryRepository.findById(id, client);
+    return row
+      ? { id: row.id, slug: row.slug, parentId: row.parentId, path: row.path, depth: row.depth }
+      : null;
+  };
 }
+
+const loadNode = loader();
 
 export const categoryPathService = {
   maxDepth: MAX_CATEGORY_DEPTH,
@@ -48,15 +54,16 @@ export const categoryPathService = {
 
   /**
    * Rewrites `path`/`depth` for a category and every descendant. Called after a move or a rename
-   * by Prompt 5's admin CRUD; returns how many rows changed.
+   * by Prompt 5's admin CRUD; returns how many rows changed. `client`: the move's or rename's own
+   * transaction, so the subtree is read as that write left it (A-129).
    */
-  recomputeSubtree(categoryId: string): Promise<number> {
+  recomputeSubtree(categoryId: string, client?: Prisma.TransactionClient): Promise<number> {
     return recomputeSubtree(
       categoryId,
       {
-        load: loadNode,
+        load: loader(client),
         async children(parentId) {
-          const rows = await categoryRepository.findChildren(parentId, true);
+          const rows = await categoryRepository.findChildren(parentId, true, client);
           return rows.map((row) => ({
             id: row.id,
             slug: row.slug,
@@ -65,7 +72,7 @@ export const categoryPathService = {
             depth: row.depth,
           }));
         },
-        save: (id, path, depth) => categoryRepository.updatePathAndDepth(id, path, depth),
+        save: (id, path, depth) => categoryRepository.updatePathAndDepth(id, path, depth, client),
       },
       OPTIONS,
     );

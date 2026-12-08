@@ -109,16 +109,19 @@ export const helpRepository = {
     return prisma.helpCategory.findFirst({ where: { slug, deletedAt: null } });
   },
 
-  createCategory(data: Prisma.HelpCategoryUncheckedCreateInput) {
-    return prisma.helpCategory.create({ data });
+  createCategory(
+    data: Prisma.HelpCategoryUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.helpCategory.create({ data });
   },
 
   updateCategory(id: string, data: Prisma.HelpCategoryUncheckedUpdateInput) {
     return prisma.helpCategory.update({ where: { id }, data });
   },
 
-  softDeleteCategory(id: string) {
-    return prisma.helpCategory.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDeleteCategory(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.helpCategory.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
   categoryChildren(parentId: string) {
@@ -157,12 +160,15 @@ export const helpRepository = {
     });
   },
 
-  createArticle(data: Prisma.HelpArticleUncheckedCreateInput) {
-    return prisma.helpArticle.create({ data });
+  createArticle(
+    data: Prisma.HelpArticleUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.helpArticle.create({ data });
   },
 
-  softDeleteArticle(id: string) {
-    return prisma.helpArticle.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDeleteArticle(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.helpArticle.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
   voteArticle(id: string, helpful: boolean) {
@@ -201,14 +207,16 @@ export const helpRepository = {
     return prisma.helpArticle.count({ where: { status: 'PUBLISHED', deletedAt: null } });
   },
 
-  reorderArticles(order: { id: string; position: number }[]) {
-    return prisma.$transaction(
-      order.map((entry) =>
-        prisma.helpArticle.updateMany({
-          where: { id: entry.id },
-          data: { position: entry.position },
-        }),
-      ),
-    );
+  /** In the caller's transaction (A-129: with what the write announces). */
+  async reorderArticles(
+    order: { id: string; position: number }[],
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    for (const entry of order) {
+      await tx.helpArticle.updateMany({
+        where: { id: entry.id },
+        data: { position: entry.position },
+      });
+    }
   },
 };

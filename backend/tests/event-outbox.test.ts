@@ -1,13 +1,19 @@
 import { randomBytes } from 'node:crypto';
 
+import request from 'supertest';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
+
+import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { search } from '../src/container';
+import { catalogEvents } from '../src/events/catalogEvents';
 import { outbox, runInTransaction, type OutboxEventInput } from '../src/events/outbox';
 import { deliver, retryDelayMs, startOutboxDelivery } from '../src/events/outboxDelivery';
+import { passwordService } from '../src/modules/auth/password.service';
 import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
 import { outboxRepository } from '../src/repositories/outbox.repository';
@@ -24,6 +30,21 @@ import { outboxRepository } from '../src/repositories/outbox.repository';
 
 const TAG = randomBytes(4).toString('hex');
 let sequence = 0;
+
+const app = createApp();
+const API = '/api/v1';
+const PASSWORD = 'Walnut-Rosewood-2031';
+let token = '';
+
+const admin = {
+  post: (url: string, body: object = {}) =>
+    request(app).post(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
+};
+
+function expectOk(response: request.Response, status = 200) {
+  expect(response.status, JSON.stringify(response.body)).toBe(status);
+  return response.body.data;
+}
 
 /** A published page the search index has not heard of yet. */
 async function newPage(): Promise<{ id: string; title: string }> {
@@ -73,6 +94,22 @@ beforeAll(async () => {
   // This file's database starts with whatever the seed's services enqueued: not ours to deliver.
   await prisma.outboxEvent.deleteMany({});
   startOutboxDelivery();
+
+  const email = `outbox.${TAG}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'SUPER_ADMIN' } });
+  await prisma.adminUser.create({
+    data: {
+      email,
+      name: 'Outbox admin',
+      status: 'ACTIVE',
+      passwordHash: await passwordService.hash(PASSWORD),
+      roles: { create: { roleId: role.id } },
+    },
+  });
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: PASSWORD });
+  token = expectOk(login).tokens.accessToken as string;
 });
 
 beforeEach(async () => {
@@ -409,5 +446,46 @@ describe('delivery (A-129)', () => {
     expect(retryDelayMs(1, () => 1)).toBe(base);
     expect(retryDelayMs(3, () => 1)).toBe(Math.min(base * 4, env.OUTBOX_RETRY_MAX_SECONDS * 1_000));
     expect(retryDelayMs(40, () => 1)).toBe(env.OUTBOX_RETRY_MAX_SECONDS * 1_000);
+  });
+});
+
+describe('a page publish whose search update fails once (A-129)', () => {
+  it('makes the page searchable once the failed update is retried', async () => {
+    const slug = `outbox-retried-${TAG}`;
+    const created = expectOk(
+      await admin.post('/cms/pages', { slug, title: `Retried outbox page ${TAG}` }),
+      201,
+    );
+    expectOk(
+      await admin.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: BLOCK_REGISTRY.RICH_TEXT.defaultConfig,
+      }),
+      201,
+    );
+    await catalogEvents.settled();
+    const page = { id: created.id as string, title: created.title as string };
+
+    vi.spyOn(searchIndexerService, 'indexPages').mockRejectedValueOnce(
+      new Error('search index offline'),
+    );
+    expectOk(await admin.post(`/cms/pages/${created.id}/publish`));
+    await catalogEvents.settled();
+
+    // The publish committed; its search update failed and nothing a shopper sees has it yet.
+    expect(await prisma.page.findUniqueOrThrow({ where: { id: page.id } })).toMatchObject({
+      status: 'PUBLISHED',
+    });
+    expect(await searchable(page)).toBe(false);
+
+    // The worker's drain, once the back-off has passed.
+    const run = await deliver({
+      owner: 'worker',
+      includeWorkerOnly: true,
+      now: ahead(env.OUTBOX_RETRY_BASE_SECONDS * 1_000 + 1_000),
+    });
+
+    expect(run.delivered).toBeGreaterThanOrEqual(1);
+    expect(await searchable(page)).toBe(true);
   });
 });

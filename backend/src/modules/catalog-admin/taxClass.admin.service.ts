@@ -40,8 +40,8 @@ export const taxClassAdminService = {
     });
 
     if (created.isDefault) await demoteOtherDefaults(created.id);
-    // Tax is applied after the unit price the listing index holds.
-    await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+    // Tax is applied after the unit price the listing index holds: caches only, nothing announced.
+    await catalogCacheService.invalidatePricing();
     return created;
   },
 
@@ -56,7 +56,7 @@ export const taxClassAdminService = {
     const updated = await prisma.taxClass.update({ where: { id }, data });
     if (updated.isDefault) await demoteOtherDefaults(id);
 
-    await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+    await catalogCacheService.invalidatePricing();
     return updated;
   },
 
@@ -80,7 +80,7 @@ export const taxClassAdminService = {
       where: { id },
       data: { deletedAt: new Date(), isActive: false },
     });
-    await catalogCacheService.invalidatePricing({ affectsCatalogPrices: false });
+    await catalogCacheService.invalidatePricing();
   },
 };
 

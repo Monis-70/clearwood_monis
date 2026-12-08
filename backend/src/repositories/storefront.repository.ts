@@ -501,43 +501,43 @@ export const storefrontRepository = {
    * Swaps a collection's membership in one transaction. A product that is still matched keeps the
    * position an admin gave it, which is what makes manual overrides survive re-evaluation.
    */
+  /** In the caller's transaction, so what the evaluation announces commits with it (A-129). */
   async syncCollectionMembers(
     collectionId: string,
     matchedIds: string[],
     evaluatedAt: Date,
+    tx: Prisma.TransactionClient,
   ): Promise<{ added: number; removed: number; kept: number }> {
-    return prisma.$transaction(async (tx) => {
-      const existing = await tx.collectionProduct.findMany({
-        where: { collectionId },
-        select: { productId: true },
-      });
-
-      const existingIds = new Set(existing.map((row) => row.productId));
-      const matched = new Set(matchedIds);
-      const removedIds = existing
-        .filter((row) => !matched.has(row.productId))
-        .map((row) => row.productId);
-
-      if (removedIds.length > 0) {
-        await tx.collectionProduct.deleteMany({
-          where: { collectionId, productId: { in: removedIds } },
-        });
-      }
-
-      let added = 0;
-      for (const [index, productId] of matchedIds.entries()) {
-        if (existingIds.has(productId)) continue;
-        await tx.collectionProduct.create({ data: { collectionId, productId, position: index } });
-        added += 1;
-      }
-
-      await tx.collection.update({
-        where: { id: collectionId },
-        data: { lastEvaluatedAt: evaluatedAt, evaluatedCount: matchedIds.length },
-      });
-
-      return { added, removed: removedIds.length, kept: existingIds.size - removedIds.length };
+    const existing = await tx.collectionProduct.findMany({
+      where: { collectionId },
+      select: { productId: true },
     });
+
+    const existingIds = new Set(existing.map((row) => row.productId));
+    const matched = new Set(matchedIds);
+    const removedIds = existing
+      .filter((row) => !matched.has(row.productId))
+      .map((row) => row.productId);
+
+    if (removedIds.length > 0) {
+      await tx.collectionProduct.deleteMany({
+        where: { collectionId, productId: { in: removedIds } },
+      });
+    }
+
+    let added = 0;
+    for (const [index, productId] of matchedIds.entries()) {
+      if (existingIds.has(productId)) continue;
+      await tx.collectionProduct.create({ data: { collectionId, productId, position: index } });
+      added += 1;
+    }
+
+    await tx.collection.update({
+      where: { id: collectionId },
+      data: { lastEvaluatedAt: evaluatedAt, evaluatedCount: matchedIds.length },
+    });
+
+    return { added, removed: removedIds.length, kept: existingIds.size - removedIds.length };
   },
 
   findProductSpecs(productId: string) {

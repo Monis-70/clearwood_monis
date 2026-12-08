@@ -25,6 +25,8 @@ import { env } from '../../../config/env';
 import { logger } from '../../../config/logger';
 import { prisma } from '../../../config/prisma';
 import { privateStorage } from '../../../container';
+import { catalogOutbox } from '../../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../../events/outbox';
 import { JobLeaseLostError } from '../../../jobs/jobRunner';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../../repositories/helpers';
 import type { RuleTarget } from '../../../repositories/priceSchedule.repository';
@@ -1019,41 +1021,72 @@ class RowError extends Error {
 }
 
 /**
- * Rows are written straight through Prisma, so nothing else learns of them. Invalidation is scoped
- * to what the committed rows touched - never every cache in the system:
- *  - PRODUCT / VARIANT: the product caches once, then exactly those products are re-priced and
- *    re-indexed (their category links may have moved, so counts are recounted by that event);
+ * Rows are written straight through Prisma, so nothing else learns of them. A-129: each chunk
+ * announces what its rows wrote in the chunk's own transaction (`announceChunk`), so a rolled-back
+ * chunk announces nothing and a committed one cannot lose its announcement:
+ *  - PRODUCT / VARIANT: exactly those products are re-priced and re-indexed (their category links
+ *    may have moved, so counts are recounted by that event);
  *  - CATEGORY: those nodes (the whole tree when one was created or moved), their subtrees'
  *    products re-indexed;
  *  - ATTRIBUTE_VALUE: each attribute whose values changed, its products re-indexed;
  *  - PRICE_ADJUSTMENT: the reach of every rule before and after, as the admin API does;
  *  - INVENTORY goes through InventoryService, which announces every movement itself.
+ * The caches drop once, after the last chunk (`dropImportCaches`), scoped to what was touched.
  */
-async function announceImport(entity: ImportEntity, touched: Touched): Promise<void> {
+async function announceChunk(
+  tx: OutboxTx,
+  entity: ImportEntity,
+  written: Touched,
+  jobId: string,
+): Promise<void> {
+  const job = { type: 'ImportJob', id: jobId };
   switch (entity) {
     case 'PRODUCT':
     case 'VARIANT':
-      await catalogCacheService.invalidateProducts(
-        [...touched.productIds],
+      await catalogOutbox.pricing(
+        tx,
+        job,
+        [...written.productIds],
         `import-${entity.toLowerCase()}`,
       );
       return;
     case 'CATEGORY':
       // As the admin API does: a created or moved node changes the tree (and which products a
       // CATEGORY price rule reaches); a rename or a flag only that node's details.
-      if (touched.categoryTreeChanged) {
-        await catalogCacheService.invalidateCategoryTree([...touched.categoryIds]);
-      } else if (touched.categoryIds.size > 0) {
-        await catalogCacheService.invalidateCategory([...touched.categoryIds]);
+      if (written.categoryTreeChanged) {
+        await catalogOutbox.category(tx, job, 'tree', [...written.categoryIds]);
+      } else if (written.categoryIds.size > 0) {
+        await catalogOutbox.category(tx, job, 'detail', [...written.categoryIds]);
       }
       return;
     case 'ATTRIBUTE_VALUE':
-      for (const attributeId of touched.attributeIds) {
-        await catalogCacheService.invalidateAttributes(attributeId);
+      for (const attributeId of written.attributeIds) {
+        await catalogOutbox.attributes(tx, job, attributeId);
       }
       return;
     case 'PRICE_ADJUSTMENT':
-      if (touched.priceRules.length > 0) await announcePriceRules(...touched.priceRules);
+      if (written.priceRules.length > 0) await announcePriceRules(tx, job, ...written.priceRules);
+      return;
+    default:
+      return;
+  }
+}
+
+async function dropImportCaches(entity: ImportEntity, touched: Touched): Promise<void> {
+  switch (entity) {
+    case 'PRODUCT':
+    case 'VARIANT':
+      await catalogCacheService.invalidateProducts([...touched.productIds]);
+      return;
+    case 'CATEGORY':
+      if (touched.categoryTreeChanged) await catalogCacheService.invalidateCategoryTree();
+      else if (touched.categoryIds.size > 0) await catalogCacheService.invalidateCategory();
+      return;
+    case 'ATTRIBUTE_VALUE':
+      if (touched.attributeIds.size > 0) await catalogCacheService.invalidateAttributes();
+      return;
+    case 'PRICE_ADJUSTMENT':
+      if (touched.priceRules.length > 0) await catalogCacheService.invalidatePricing();
       return;
     default:
       return;
@@ -1130,7 +1163,7 @@ export const importService = {
 
     for (let start = 0; start < rows.length; start += env.IMPORT_CHUNK_SIZE) {
       const chunk = rows.slice(start, start + env.IMPORT_CHUNK_SIZE);
-      const outcomes = await runChunk(chunk, writer, dryRun, touched);
+      const outcomes = await runChunk(chunk, writer, dryRun, touched, { entity, jobId });
 
       for (const [index, outcome] of outcomes.entries()) {
         if (outcome.ok) success += 1;
@@ -1169,7 +1202,7 @@ export const importService = {
       },
     });
 
-    if (!dryRun) await announceImport(entity, touched);
+    if (!dryRun) await dropImportCaches(entity, touched);
 
     return toDto(job);
   },
@@ -1324,19 +1357,21 @@ export const importService = {
 
 /**
  * Runs one chunk inside a transaction. A single bad row aborts the whole chunk, so a product is
- * never written half-way; the failing row is reported and the rest of the file continues.
+ * never written half-way; the failing row is reported and the rest of the file continues. A
+ * committed chunk's announcement commits with it (A-129).
  */
 async function runChunk(
   chunk: ParsedRow[],
   writer: Writer,
   dryRun: boolean,
   touched: Touched,
+  job: { entity: ImportEntity; jobId: string },
 ): Promise<RowOutcome[]> {
   const outcomes: RowOutcome[] = chunk.map(() => ({ ok: false }));
   const written = emptyTouched();
 
   try {
-    await prisma.$transaction(async (tx) => {
+    await runInTransaction(async (tx) => {
       for (const [index, row] of chunk.entries()) {
         try {
           await writer(row, tx, dryRun, written);
@@ -1353,8 +1388,9 @@ async function runChunk(
           throw error;
         }
       }
+      if (!dryRun) await announceChunk(tx, job.entity, written, job.jobId);
     });
-    // Committed: only now does what the chunk wrote become something to announce.
+    // Committed: only now does what the chunk wrote count towards the caches to drop.
     mergeTouched(touched, written);
   } catch {
     // Rows that had already succeeded inside the aborted transaction are reported as rolled back.

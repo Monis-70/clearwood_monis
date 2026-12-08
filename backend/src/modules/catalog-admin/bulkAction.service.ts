@@ -3,7 +3,8 @@ import type { BulkActionInput } from '@shared/schemas/catalogAdmin';
 import type { BulkActionItemResultDto, BulkActionResultDto } from '@shared/types/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
-import { catalogEvents } from '../../events/catalogEvents';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { AppError } from '../../utils/AppError';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -39,8 +40,9 @@ export function permissionFor(action: BulkActionType): Permission {
 }
 
 /**
- * Actions written here without announcing each product; the batch announces the ones that
- * succeeded. PUBLISH, UNPUBLISH, DELETE and RESTORE go through services that announce themselves.
+ * Actions written here rather than by a product service. A-129: each product's write announces it
+ * in its own transaction (`bulk-<action>`); PUBLISH, UNPUBLISH, DELETE, RESTORE and ADJUST_STOCK go
+ * through services that announce themselves.
  */
 const DIRECT_PRODUCT_WRITES = new Set<BulkActionType>([
   'ACTIVATE',
@@ -53,6 +55,23 @@ const DIRECT_PRODUCT_WRITES = new Set<BulkActionType>([
   'SET_BRAND',
   'SET_MERCHANDISING',
 ]);
+
+/** What one product's write in a batch announces, with it. */
+interface Announce {
+  reason: string;
+  /**
+   * ASSIGN_COLLECTION: the collection, announced with each product it gains (an idempotent
+   * re-index), so the last delivery reads the whole batch's membership.
+   */
+  collectionId: string | null;
+}
+
+async function announceIn(tx: OutboxTx, productId: string, announce: Announce): Promise<void> {
+  await catalogOutbox.product(tx, productId, announce.reason);
+  if (announce.collectionId) {
+    await catalogOutbox.collection(tx, { type: 'Collection', id: announce.collectionId });
+  }
+}
 
 /** The action's target is checked once, so 500 ids cannot produce 500 identical errors. */
 async function assertTarget(input: BulkActionInput): Promise<void> {
@@ -106,10 +125,14 @@ export const bulkActionService = {
   async run(input: BulkActionInput, actorId: string | null): Promise<BulkActionResultDto> {
     await assertTarget(input);
     const results: BulkActionItemResultDto[] = [];
+    const announce: Announce = {
+      reason: `bulk-${input.action.toLowerCase()}`,
+      collectionId: input.action === 'ASSIGN_COLLECTION' ? (input.collectionId ?? null) : null,
+    };
 
     for (const id of input.ids) {
       try {
-        await applyOne(input, id, actorId);
+        await applyOne(input, id, actorId, announce);
         results.push({ id, ok: true, code: null, message: null });
       } catch (error) {
         results.push({
@@ -126,17 +149,6 @@ export const bulkActionService = {
     await catalogCacheService.invalidateProduct();
     if (input.action === 'ASSIGN_COLLECTION') await catalogCacheService.invalidateCollection();
 
-    if (DIRECT_PRODUCT_WRITES.has(input.action)) {
-      for (const result of results) {
-        if (result.ok) {
-          catalogEvents.emit('product.changed', {
-            productId: result.id,
-            reason: `bulk-${input.action.toLowerCase()}`,
-          });
-        }
-      }
-    }
-
     const succeeded = results.filter((result) => result.ok).length;
 
     return {
@@ -149,22 +161,138 @@ export const bulkActionService = {
   },
 };
 
-async function applyOne(input: BulkActionInput, id: string, actorId: string | null): Promise<void> {
+async function applyOne(
+  input: BulkActionInput,
+  id: string,
+  actorId: string | null,
+  announce: Announce,
+): Promise<void> {
+  if (!DIRECT_PRODUCT_WRITES.has(input.action)) {
+    await applyThroughService(input, id, actorId);
+    return;
+  }
+
   switch (input.action) {
     case 'ACTIVATE': {
-      await productAdminService.activate(id);
+      await productAdminService.activate(id, announce.reason);
       return;
     }
 
     case 'DEACTIVATE': {
-      const { count } = await prisma.product.updateMany({
-        where: { id, deletedAt: null },
-        data: { status: 'DRAFT', version: { increment: 1 } },
+      await runInTransaction(async (tx) => {
+        const { count } = await tx.product.updateMany({
+          where: { id, deletedAt: null },
+          data: { status: 'DRAFT', version: { increment: 1 } },
+        });
+        if (count === 0) throw AppError.notFound('Product not found', { id });
+        await announceIn(tx, id, announce);
       });
-      if (count === 0) throw AppError.notFound('Product not found', { id });
       return;
     }
 
+    case 'MOVE_CATEGORY': {
+      await productAdminService.applyCategories(
+        id,
+        { primaryCategoryId: input.categoryId!, categoryIds: [] },
+        announce.reason,
+      );
+      await productAdminService.refreshCompleteness(id);
+      return;
+    }
+
+    case 'ADD_CATEGORY': {
+      const current = await productAdminService.currentCategories(id);
+      await productAdminService.applyCategories(
+        id,
+        {
+          primaryCategoryId: current.primaryCategoryId ?? input.categoryId!,
+          categoryIds: [...current.categoryIds, input.categoryId!],
+        },
+        announce.reason,
+      );
+      await productAdminService.refreshCompleteness(id);
+      return;
+    }
+
+    case 'REMOVE_CATEGORY': {
+      const current = await productAdminService.currentCategories(id);
+      if (!current.categoryIds.includes(input.categoryId!)) return;
+      if (current.primaryCategoryId === input.categoryId || !current.primaryCategoryId) {
+        throw new AppError(
+          409,
+          'CATEGORY_IS_PRIMARY',
+          'Choose another primary category before removing this one',
+          { productId: id, categoryId: input.categoryId },
+        );
+      }
+      await productAdminService.applyCategories(
+        id,
+        {
+          primaryCategoryId: current.primaryCategoryId,
+          categoryIds: current.categoryIds.filter((categoryId) => categoryId !== input.categoryId),
+        },
+        announce.reason,
+      );
+      return;
+    }
+
+    case 'ASSIGN_COLLECTION': {
+      const product = await prisma.product.findFirst({
+        where: { id, deletedAt: null },
+        select: { id: true },
+      });
+      if (!product) throw AppError.notFound('Product not found', { id });
+      await runInTransaction(async (tx) => {
+        await tx.collectionProduct.upsert({
+          where: {
+            collectionId_productId: { collectionId: input.collectionId!, productId: id },
+          },
+          update: {},
+          create: { collectionId: input.collectionId!, productId: id },
+        });
+        await announceIn(tx, id, announce);
+      });
+      return;
+    }
+
+    case 'SET_TAX_CLASS': {
+      await runInTransaction(async (tx) => {
+        const { count } = await tx.product.updateMany({
+          where: { id, deletedAt: null },
+          data: { taxClassId: input.taxClassId!, version: { increment: 1 } },
+        });
+        if (count === 0) throw AppError.notFound('Product not found', { id });
+        await announceIn(tx, id, announce);
+      });
+      return;
+    }
+
+    case 'SET_BRAND': {
+      await runInTransaction(async (tx) => {
+        const { count } = await tx.product.updateMany({
+          where: { id, deletedAt: null },
+          data: { brandId: input.brandId!, version: { increment: 1 } },
+        });
+        if (count === 0) throw AppError.notFound('Product not found', { id });
+        await announceIn(tx, id, announce);
+      });
+      return;
+    }
+
+    case 'SET_MERCHANDISING': {
+      await productAdminService.applyMerchandising(id, input.merchandising!, announce.reason);
+      return;
+    }
+  }
+}
+
+/** The actions whose service announces the write itself. */
+async function applyThroughService(
+  input: BulkActionInput,
+  id: string,
+  actorId: string | null,
+): Promise<void> {
+  switch (input.action) {
     case 'PUBLISH': {
       await productAdminService.publish(id);
       return;
@@ -185,82 +313,6 @@ async function applyOne(input: BulkActionInput, id: string, actorId: string | nu
       return;
     }
 
-    case 'MOVE_CATEGORY': {
-      await productAdminService.applyCategories(id, {
-        primaryCategoryId: input.categoryId!,
-        categoryIds: [],
-      });
-      await productAdminService.refreshCompleteness(id);
-      return;
-    }
-
-    case 'ADD_CATEGORY': {
-      const current = await productAdminService.currentCategories(id);
-      await productAdminService.applyCategories(id, {
-        primaryCategoryId: current.primaryCategoryId ?? input.categoryId!,
-        categoryIds: [...current.categoryIds, input.categoryId!],
-      });
-      await productAdminService.refreshCompleteness(id);
-      return;
-    }
-
-    case 'REMOVE_CATEGORY': {
-      const current = await productAdminService.currentCategories(id);
-      if (!current.categoryIds.includes(input.categoryId!)) return;
-      if (current.primaryCategoryId === input.categoryId || !current.primaryCategoryId) {
-        throw new AppError(
-          409,
-          'CATEGORY_IS_PRIMARY',
-          'Choose another primary category before removing this one',
-          { productId: id, categoryId: input.categoryId },
-        );
-      }
-      await productAdminService.applyCategories(id, {
-        primaryCategoryId: current.primaryCategoryId,
-        categoryIds: current.categoryIds.filter((categoryId) => categoryId !== input.categoryId),
-      });
-      return;
-    }
-
-    case 'ASSIGN_COLLECTION': {
-      const product = await prisma.product.findFirst({
-        where: { id, deletedAt: null },
-        select: { id: true },
-      });
-      if (!product) throw AppError.notFound('Product not found', { id });
-      await prisma.collectionProduct.upsert({
-        where: {
-          collectionId_productId: { collectionId: input.collectionId!, productId: id },
-        },
-        update: {},
-        create: { collectionId: input.collectionId!, productId: id },
-      });
-      return;
-    }
-
-    case 'SET_TAX_CLASS': {
-      const { count } = await prisma.product.updateMany({
-        where: { id, deletedAt: null },
-        data: { taxClassId: input.taxClassId!, version: { increment: 1 } },
-      });
-      if (count === 0) throw AppError.notFound('Product not found', { id });
-      return;
-    }
-
-    case 'SET_BRAND': {
-      const { count } = await prisma.product.updateMany({
-        where: { id, deletedAt: null },
-        data: { brandId: input.brandId!, version: { increment: 1 } },
-      });
-      if (count === 0) throw AppError.notFound('Product not found', { id });
-      return;
-    }
-
-    case 'SET_MERCHANDISING': {
-      await productAdminService.applyMerchandising(id, input.merchandising!);
-      return;
-    }
-
     case 'ADJUST_STOCK': {
       // Here `id` is a variant id — stock does not exist at product level.
       await inventoryService.adjust(
@@ -270,5 +322,8 @@ async function applyOne(input: BulkActionInput, id: string, actorId: string | nu
       );
       return;
     }
+
+    default:
+      return;
   }
 }

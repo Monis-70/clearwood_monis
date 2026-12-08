@@ -2,7 +2,6 @@ import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { cache } from '../../container';
 import { VIEW_WINDOW_PREFIX } from '../../drivers/cache/cache.driver';
-import { catalogEvents } from '../../events/catalogEvents';
 import {
   storefrontRevalidator,
   type StorefrontCacheTag,
@@ -14,6 +13,10 @@ import {
  * Prompts 2, 4 and 7 read through these prefixes; every admin write in Prompt 5 calls the matching
  * invalidator, which is why an edit shows up on the storefront without a restart. If you add a new
  * cached read, register its prefix here instead of inventing a private one.
+ *
+ * A-129: an invalidator drops caches only, after the write committed. What used to hang off the
+ * catalog event bus here (search documents, recounts, re-pricing) is announced by the write itself,
+ * in its own transaction, through `events/catalogOutbox.ts`.
  *
  *   cat:tree:*     category trees (CategoryService.getTree)
  *   cat:slug:*     single category detail (CategoryService.getBySlug)
@@ -184,11 +187,10 @@ export const catalogCacheService = {
   prefixes: CATALOG_CACHE_PREFIXES,
 
   /**
-   * Any structural change to the tree: create, move, reorder, rename, activate, delete.
-   * `categoryIds` are the nodes whose subtree changed (their products' search text is rebuilt);
-   * omitted means any node may have, [] that no product's text changed.
+   * Any structural change to the tree: create, move, reorder, rename, activate, delete. The write
+   * announces which subtrees' products changed (`catalogOutbox.category`).
    */
-  async invalidateCategoryTree(categoryIds?: string[]): Promise<void> {
+  async invalidateCategoryTree(): Promise<void> {
     await drop(
       CATALOG_CACHE_PREFIXES.categoryTree,
       CATALOG_CACHE_PREFIXES.category,
@@ -196,13 +198,9 @@ export const catalogCacheService = {
       CATALOG_CACHE_PREFIXES.cmsPage,
     );
     await dropStorefront();
-    catalogEvents.emit('category.changed', {
-      reason: 'tree',
-      ...(categoryIds ? { categoryIds } : {}),
-    });
   },
 
-  async invalidateCategory(categoryIds?: string[]): Promise<void> {
+  async invalidateCategory(): Promise<void> {
     await drop(
       CATALOG_CACHE_PREFIXES.category,
       CATALOG_CACHE_PREFIXES.categoryTree,
@@ -211,32 +209,16 @@ export const catalogCacheService = {
       CATALOG_CACHE_PREFIXES.cmsPage,
     );
     await dropStorefront();
-    catalogEvents.emit('category.changed', {
-      reason: 'detail',
-      ...(categoryIds ? { categoryIds } : {}),
-    });
   },
 
-  /**
-   * `attributeId`: that attribute's names or labels may have changed (its products are
-   * re-indexed); 'structure': groups, ordering or category mapping, no product text; omitted:
-   * anything may have changed.
-   */
-  async invalidateAttributes(affects?: string | 'structure'): Promise<void> {
+  /** Any attribute write; the write announces whose product text moved (`catalogOutbox`). */
+  async invalidateAttributes(): Promise<void> {
     await drop(
       CATALOG_CACHE_PREFIXES.categoryAttributes,
       CATALOG_CACHE_PREFIXES.attributeSwatches,
       CATALOG_CACHE_PREFIXES.product,
     );
     await dropStorefront();
-    catalogEvents.emit('attribute.changed', {
-      reason: 'attribute-write',
-      ...(affects === 'structure'
-        ? { textUnchanged: true }
-        : affects
-          ? { attributeId: affects }
-          : {}),
-    });
   },
 
   /** A product's position inside a category moved: curated grids and CMS product blocks. */
@@ -256,37 +238,28 @@ export const catalogCacheService = {
   },
 
   /**
-   * Every product write. Pass the id whenever it is known: the search indexer can then refresh
-   * exactly that document. Without one (brand writes) only the caches go - nothing about a brand
-   * moves a price, so it does not ask for the catalog to be re-priced.
+   * Every product write; the write announces the product (`catalogOutbox.product`), so its search
+   * document is rebuilt. Brand writes drop the caches too: nothing about a brand moves a price.
    */
-  async invalidateProduct(productId?: string, reason = 'product-write'): Promise<void> {
+  async invalidateProduct(): Promise<void> {
     await dropProductCaches();
-
-    if (productId) catalogEvents.emit('product.changed', { productId, reason });
   },
 
   /**
    * Many products written at once outside their services (CSV import): the product caches drop
-   * once, and exactly these products are re-priced and re-indexed in batches - not the catalog.
+   * once; the import announces exactly these products to be re-priced and re-indexed.
    */
-  async invalidateProducts(productIds: string[], reason: string): Promise<void> {
+  async invalidateProducts(productIds: string[]): Promise<void> {
     if (productIds.length === 0) return;
     await dropProductCaches();
-    catalogEvents.emit('pricing.changed', { productIds, reason });
   },
 
   /**
-   * Called by every pricing write: adjustments, tiers, price lists, coupons, zones, settings.
-   *
-   * `productIds` - the write can only move these products' catalog prices (they are re-priced
-   * now); omitted - any product may have moved (one leased, coalesced re-price of the whole
-   * index, listingReconciler); `affectsCatalogPrices: false` - checkout-only (coupons, discount
-   * rules, shipping, settings, tax, group membership): caches only.
+   * Called by every pricing write: adjustments, tiers, price lists, coupons, zones, settings. The
+   * writes that can move a catalog price announce it (`catalogOutbox.pricing`): exactly the
+   * products they reach, or the whole index once (the leased listingReconciler).
    */
-  async invalidatePricing(
-    scope: { productIds?: string[]; affectsCatalogPrices?: boolean } = {},
-  ): Promise<void> {
+  async invalidatePricing(): Promise<void> {
     await drop(
       CATALOG_CACHE_PREFIXES.pricingSettings,
       CATALOG_CACHE_PREFIXES.pricingQuote,
@@ -295,18 +268,6 @@ export const catalogCacheService = {
       CATALOG_CACHE_PREFIXES.product,
     );
     await dropStorefront();
-
-    if (scope.affectsCatalogPrices === false) return;
-    if (scope.productIds) {
-      if (scope.productIds.length > 0) {
-        catalogEvents.emit('pricing.changed', {
-          productIds: scope.productIds,
-          reason: 'pricing-write',
-        });
-      }
-      return;
-    }
-    catalogEvents.emit('pricing.changed', { reason: 'pricing-write' });
   },
 
   /** A price window opened or closed: every cached payload that shows a price is suspect. */
@@ -340,13 +301,11 @@ export const catalogCacheService = {
   async invalidateCollection(): Promise<void> {
     await drop(CATALOG_CACHE_PREFIXES.collection, CATALOG_CACHE_PREFIXES.navigation);
     await dropStorefront();
-    catalogEvents.emit('collection.changed', { reason: 'collection-write' });
   },
 
-  /** A product left the catalog: its document must disappear, not just go cold. */
-  async invalidateProductRemoved(productId: string): Promise<void> {
+  /** A product left the catalog; the write announces it (`catalogOutbox.productRemoved`). */
+  async invalidateProductRemoved(): Promise<void> {
     await dropProductCaches();
-    catalogEvents.emit('product.removed', { productId });
   },
 
   /** Prompt 7: settings that change page size or the popularity formula. */
@@ -401,11 +360,11 @@ export const catalogCacheService = {
 
   /**
    * Prompt 10A. A page renders products, categories and collections, so a catalog change can make
-   * a rendered page wrong — but not the reverse, which is why this is one-way.
+   * a rendered page wrong — but not the reverse, which is why this is one-way. The write announces
+   * itself (`catalogOutbox.content`) so its search document follows.
    */
   async invalidateCmsPages(): Promise<void> {
     await drop(CATALOG_CACHE_PREFIXES.cmsPage, CATALOG_CACHE_PREFIXES.cmsSitemap);
-    catalogEvents.emit('content.changed', { reason: 'page-write' });
   },
 
   async invalidateCmsBanners(): Promise<void> {
@@ -418,7 +377,6 @@ export const catalogCacheService = {
 
   async invalidateCmsHelp(): Promise<void> {
     await drop(CATALOG_CACHE_PREFIXES.cmsHelp, CATALOG_CACHE_PREFIXES.cmsSitemap);
-    catalogEvents.emit('content.changed', { reason: 'help-write' });
   },
 
   async invalidateCmsSettings(): Promise<void> {

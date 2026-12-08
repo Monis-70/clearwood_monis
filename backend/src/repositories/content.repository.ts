@@ -20,23 +20,25 @@ export const testimonialRepository = {
     });
   },
 
-  create(data: Prisma.TestimonialUncheckedCreateInput) {
-    return prisma.testimonial.create({ data });
+  create(data: Prisma.TestimonialUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {
+    return client.testimonial.create({ data });
   },
 
-  softDelete(id: string) {
-    return prisma.testimonial.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDelete(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.testimonial.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
-  reorder(order: { id: string; position: number }[]) {
-    return prisma.$transaction(
-      order.map((entry) =>
-        prisma.testimonial.updateMany({
-          where: { id: entry.id },
-          data: { position: entry.position },
-        }),
-      ),
-    );
+  /** In the caller's transaction (A-129: with what the write announces). */
+  async reorder(
+    order: { id: string; position: number }[],
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    for (const entry of order) {
+      await tx.testimonial.updateMany({
+        where: { id: entry.id },
+        data: { position: entry.position },
+      });
+    }
   },
 };
 
@@ -52,12 +54,15 @@ export const storeRepository = {
     });
   },
 
-  create(data: Prisma.StoreLocationUncheckedCreateInput) {
-    return prisma.storeLocation.create({ data });
+  create(
+    data: Prisma.StoreLocationUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.storeLocation.create({ data });
   },
 
-  softDelete(id: string) {
-    return prisma.storeLocation.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDelete(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.storeLocation.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
   slugExists(slug: string, exceptId: string | null) {
@@ -67,15 +72,17 @@ export const storeRepository = {
     });
   },
 
-  reorder(order: { id: string; position: number }[]) {
-    return prisma.$transaction(
-      order.map((entry) =>
-        prisma.storeLocation.updateMany({
-          where: { id: entry.id },
-          data: { position: entry.position },
-        }),
-      ),
-    );
+  /** In the caller's transaction (A-129: with what the write announces). */
+  async reorder(
+    order: { id: string; position: number }[],
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    for (const entry of order) {
+      await tx.storeLocation.updateMany({
+        where: { id: entry.id },
+        data: { position: entry.position },
+      });
+    }
   },
 };
 

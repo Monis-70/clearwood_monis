@@ -6,6 +6,7 @@ import { activeDrivers, env, isProduction, jobsInProcess } from './config/env';
 import { logger } from './config/logger';
 import { disconnectPrisma } from './config/prisma';
 import { closeDrivers } from './container';
+import { outbox } from './events/outbox';
 import { scheduledJobs } from './jobs/definitions';
 import { JobRunner } from './jobs/jobRunner';
 import { listingReconciler } from './modules/storefront/listingReconciler.service';
@@ -79,6 +80,9 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
+    // A-129: what the last requests wrote is handed over after their responses; a row a delivery
+    // still holds when the deadline passes is safe (its lease expires and the worker drains it).
+    await outbox.settled();
     await listingReconciler.idle();
     await closeDrivers();
     await disconnectPrisma();

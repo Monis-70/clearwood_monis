@@ -446,7 +446,6 @@ export const orderService = {
     }
 
     const actor = { actorType: customerId ? 'CUSTOMER' : 'SYSTEM', actorId: customerId };
-    let returned: { productId: string; variantId: string }[] = [];
 
     // A-016 — the status first: a capture that already claimed an unpaid order keeps it (the
     // cancel answers 409 ORDER_CHANGED and may be retried on the now-confirmed order), and money
@@ -466,9 +465,10 @@ export const orderService = {
       },
       // A-039 — a confirmed order's holds became a sale; its units go back on sale with the
       // status, in the same transaction, so of two cancels racing only the winner returns them -
-      // and no refund of it still to restock puts them back again (the Phase 3 sweep).
+      // and no refund of it still to restock puts them back again (the Phase 3 sweep). A-129:
+      // each returned variant is announced in that transaction too.
       within: async (tx) => {
-        returned = await inventoryService.returnSold(
+        await inventoryService.returnSold(
           tx,
           order.id,
           { refType: 'ORDER', refId: order.id, note: `order ${order.orderNumber} cancelled` },
@@ -477,7 +477,6 @@ export const orderService = {
         await refundRepository.markRestockedByCancel(order.id, tx);
       },
     });
-    inventoryService.announceStock(returned);
 
     await checkoutService.releaseHolds(cancelled, 'CANCELLED');
 

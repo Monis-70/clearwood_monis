@@ -12,6 +12,8 @@ import type { BlockType, PageStatus } from '@shared/enums';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import {
   pageBlockRepository,
   pageRepository,
@@ -29,6 +31,23 @@ import { cmsCacheService } from './cmsCache.service';
 
 const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.configJson');
 const snapshot = jsonColumn<PageSnapshot>(undefined, 'PageRevision.snapshotJson');
+
+/**
+ * A-129 - a page write announces itself in its own transaction, so the content search documents
+ * follow it however the delivery fares; the caches drop after the commit (`afterBlockChange`).
+ */
+function announcePage(tx: OutboxTx, pageId: string): Promise<void> {
+  return catalogOutbox.content(tx, { type: 'Page', id: pageId }, 'page-write');
+}
+
+/** A write to one page and its announcement, in one transaction. */
+function writePage<T>(pageId: string, write: (tx: OutboxTx) => Promise<T>): Promise<T> {
+  return runInTransaction(async (tx) => {
+    const result = await write(tx);
+    await announcePage(tx, pageId);
+    return result;
+  });
+}
 
 export interface PageSnapshot {
   slug: string;
@@ -83,19 +102,26 @@ export const pageService = {
   async create(input: PageCreateInput, actor: Actor): Promise<PageWithBlocks> {
     await this.assertSlugFree(input.slug, null);
 
-    const page = await pageRepository.create({
-      ...input,
-      template: input.template ?? null,
-      excerpt: input.excerpt ?? null,
-      heroMediaId: input.heroMediaId ?? null,
-      ogMediaId: input.ogMediaId ?? null,
-      seoTitle: input.seoTitle ?? null,
-      seoDescription: input.seoDescription ?? null,
-      seoKeywords: input.seoKeywords ?? null,
-      canonicalUrl: input.canonicalUrl ?? null,
-      status: 'DRAFT',
-      authorId: actor.actorId,
-      lastEditedById: actor.actorId,
+    const page = await runInTransaction(async (tx) => {
+      const created = await pageRepository.create(
+        {
+          ...input,
+          template: input.template ?? null,
+          excerpt: input.excerpt ?? null,
+          heroMediaId: input.heroMediaId ?? null,
+          ogMediaId: input.ogMediaId ?? null,
+          seoTitle: input.seoTitle ?? null,
+          seoDescription: input.seoDescription ?? null,
+          seoKeywords: input.seoKeywords ?? null,
+          canonicalUrl: input.canonicalUrl ?? null,
+          status: 'DRAFT',
+          authorId: actor.actorId,
+          lastEditedById: actor.actorId,
+        },
+        tx,
+      );
+      await announcePage(tx, created.id);
+      return created;
     });
 
     await this.syncPageMedia(page);
@@ -112,15 +138,16 @@ export const pageService = {
       await this.assertSlugFree(data.slug, id);
     }
 
-    await updateVersioned((await import('../../config/prisma')).prisma.page, 'Page', id, version, {
-      ...data,
-      lastEditedById: actor.actorId,
+    // The rename, its redirect and the announcement commit together: no orphan redirect.
+    await writePage(id, async (tx) => {
+      await updateVersioned(tx.page, 'Page', id, version, {
+        ...data,
+        lastEditedById: actor.actorId,
+      });
+      if (data.slug && data.slug !== existing.slug) {
+        await slugRedirectService.recordSlugChange('PAGE', id, existing.slug, data.slug, tx);
+      }
     });
-
-    // The redirect is written AFTER the rename lands, so a failed update leaves no orphan.
-    if (data.slug && data.slug !== existing.slug) {
-      await slugRedirectService.recordSlugChange('PAGE', id, existing.slug, data.slug);
-    }
 
     const page = await this.get(id);
     await this.syncPageMedia(page);
@@ -141,7 +168,7 @@ export const pageService = {
       );
     }
 
-    await pageRepository.softDelete(id);
+    await writePage(id, (tx) => pageRepository.softDelete(id, tx));
     await mediaUsageService.detachEntity('CMS_PAGE', id);
     await cmsCacheService.invalidatePages();
   },
@@ -178,19 +205,25 @@ export const pageService = {
       iframeHosts: await cmsCacheService.iframeHosts(),
     });
 
-    await pageBlockRepository.create({
-      pageId,
-      type: validated.type,
-      position: input.position ?? (await pageBlockRepository.nextPosition(pageId)),
-      isActive: input.isActive,
-      deviceVisibility: input.deviceVisibility,
-      configJson: JSON.stringify(validated.config),
-      rawConfigJson: validated.rawConfig ? JSON.stringify(validated.rawConfig) : null,
-      startsAt: input.startsAt ?? null,
-      endsAt: input.endsAt ?? null,
-      anchorId: input.anchorId ?? null,
-      cssClass: input.cssClass ?? null,
-    });
+    const position = input.position ?? (await pageBlockRepository.nextPosition(pageId));
+    await writePage(pageId, (tx) =>
+      pageBlockRepository.create(
+        {
+          pageId,
+          type: validated.type,
+          position,
+          isActive: input.isActive,
+          deviceVisibility: input.deviceVisibility,
+          configJson: JSON.stringify(validated.config),
+          rawConfigJson: validated.rawConfig ? JSON.stringify(validated.rawConfig) : null,
+          startsAt: input.startsAt ?? null,
+          endsAt: input.endsAt ?? null,
+          anchorId: input.anchorId ?? null,
+          cssClass: input.cssClass ?? null,
+        },
+        tx,
+      ),
+    );
 
     return this.afterBlockChange(pageId);
   },
@@ -225,7 +258,7 @@ export const pageService = {
       data.rawConfigJson = validated.rawConfig ? JSON.stringify(validated.rawConfig) : null;
     }
 
-    await pageBlockRepository.update(blockId, data);
+    await writePage(pageId, (tx) => pageBlockRepository.update(blockId, data, tx));
 
     return this.afterBlockChange(pageId);
   },
@@ -234,14 +267,14 @@ export const pageService = {
     const block = await pageBlockRepository.findById(blockId);
     if (!block || block.pageId !== pageId) throw AppError.notFound('Block not found', { blockId });
 
-    await pageBlockRepository.remove(blockId);
+    await writePage(pageId, (tx) => pageBlockRepository.remove(blockId, tx));
 
     return this.afterBlockChange(pageId);
   },
 
   async reorderBlocks(pageId: string, input: BlockReorderInput): Promise<PageWithBlocks> {
     await this.get(pageId);
-    await pageBlockRepository.reorder(pageId, input.order);
+    await writePage(pageId, (tx) => pageBlockRepository.reorder(pageId, input.order, tx));
 
     return this.afterBlockChange(pageId);
   },
@@ -335,12 +368,18 @@ export const pageService = {
 
     await this.writeRevision(page, actor, 'published');
 
-    await pageRepository.update(id, {
-      status: 'PUBLISHED',
-      publishedAt: page.publishedAt ?? new Date(),
-      scheduledAt: null,
-      lastEditedById: actor.actorId,
-    });
+    await writePage(id, (tx) =>
+      pageRepository.update(
+        id,
+        {
+          status: 'PUBLISHED',
+          publishedAt: page.publishedAt ?? new Date(),
+          scheduledAt: null,
+          lastEditedById: actor.actorId,
+        },
+        tx,
+      ),
+    );
 
     await cmsCacheService.invalidatePages();
 
@@ -350,7 +389,9 @@ export const pageService = {
   async unpublish(id: string, actor: Actor): Promise<PageWithBlocks> {
     await this.get(id);
 
-    await pageRepository.update(id, { status: 'DRAFT', lastEditedById: actor.actorId });
+    await writePage(id, (tx) =>
+      pageRepository.update(id, { status: 'DRAFT', lastEditedById: actor.actorId }, tx),
+    );
     await cmsCacheService.invalidatePages();
 
     return this.get(id);
@@ -366,13 +407,19 @@ export const pageService = {
       });
     }
 
-    await pageRepository.update(id, {
-      status: 'SCHEDULED',
-      scheduledAt: input.scheduledAt,
-      publishedAt: input.scheduledAt,
-      expiresAt: input.expiresAt ?? null,
-      lastEditedById: actor.actorId,
-    });
+    await writePage(id, (tx) =>
+      pageRepository.update(
+        id,
+        {
+          status: 'SCHEDULED',
+          scheduledAt: input.scheduledAt,
+          publishedAt: input.scheduledAt,
+          expiresAt: input.expiresAt ?? null,
+          lastEditedById: actor.actorId,
+        },
+        tx,
+      ),
+    );
 
     await cmsCacheService.invalidatePages();
 
@@ -448,43 +495,52 @@ export const pageService = {
     // Snapshot what is there NOW before overwriting it, or the restore is unreversible.
     await this.writeRevision(current, actor, `before restoring v${version}`);
 
-    if (restored.slug !== current.slug) {
-      await this.assertSlugFree(restored.slug, pageId);
-      await slugRedirectService.recordSlugChange('PAGE', pageId, current.slug, restored.slug);
-    }
+    if (restored.slug !== current.slug) await this.assertSlugFree(restored.slug, pageId);
 
-    await pageRepository.update(pageId, {
-      slug: restored.slug,
-      title: restored.title,
-      type: restored.type,
-      template: restored.template,
-      excerpt: restored.excerpt,
-      heroMediaId: restored.heroMediaId,
-      ogMediaId: restored.ogMediaId,
-      seoTitle: restored.seoTitle,
-      seoDescription: restored.seoDescription,
-      seoKeywords: restored.seoKeywords,
-      canonicalUrl: restored.canonicalUrl,
-      noIndex: restored.noIndex,
-      lastEditedById: actor.actorId,
-    });
+    // The page, its blocks, the slug's redirect and the announcement commit together.
+    await writePage(pageId, async (tx) => {
+      if (restored.slug !== current.slug) {
+        await slugRedirectService.recordSlugChange('PAGE', pageId, current.slug, restored.slug, tx);
+      }
 
-    await pageBlockRepository.replaceAll(
-      pageId,
-      restored.blocks.map((block) => ({
+      await pageRepository.update(
         pageId,
-        type: block.type,
-        position: block.position,
-        isActive: block.isActive,
-        deviceVisibility: block.deviceVisibility,
-        configJson: block.configJson,
-        rawConfigJson: block.rawConfigJson,
-        startsAt: block.startsAt ? new Date(block.startsAt) : null,
-        endsAt: block.endsAt ? new Date(block.endsAt) : null,
-        anchorId: block.anchorId,
-        cssClass: block.cssClass,
-      })),
-    );
+        {
+          slug: restored.slug,
+          title: restored.title,
+          type: restored.type,
+          template: restored.template,
+          excerpt: restored.excerpt,
+          heroMediaId: restored.heroMediaId,
+          ogMediaId: restored.ogMediaId,
+          seoTitle: restored.seoTitle,
+          seoDescription: restored.seoDescription,
+          seoKeywords: restored.seoKeywords,
+          canonicalUrl: restored.canonicalUrl,
+          noIndex: restored.noIndex,
+          lastEditedById: actor.actorId,
+        },
+        tx,
+      );
+
+      await pageBlockRepository.replaceAll(
+        pageId,
+        restored.blocks.map((block) => ({
+          pageId,
+          type: block.type,
+          position: block.position,
+          isActive: block.isActive,
+          deviceVisibility: block.deviceVisibility,
+          configJson: block.configJson,
+          rawConfigJson: block.rawConfigJson,
+          startsAt: block.startsAt ? new Date(block.startsAt) : null,
+          endsAt: block.endsAt ? new Date(block.endsAt) : null,
+          anchorId: block.anchorId,
+          cssClass: block.cssClass,
+        })),
+        tx,
+      );
+    });
 
     await this.writeRevision(await this.get(pageId), actor, `restored v${version}`);
 
@@ -498,43 +554,51 @@ export const pageService = {
     await this.assertSlugFree(input.slug, null);
 
     // A copy starts unpublished and with no history of its own: it has not been anywhere yet.
-    const copy = await pageRepository.create({
-      slug: input.slug,
-      title: input.title,
-      type: source.type,
-      status: 'DRAFT',
-      template: source.template,
-      excerpt: source.excerpt,
-      heroMediaId: source.heroMediaId,
-      ogMediaId: source.ogMediaId,
-      seoTitle: source.seoTitle,
-      seoDescription: source.seoDescription,
-      seoKeywords: source.seoKeywords,
-      canonicalUrl: null,
-      noIndex: source.noIndex,
-      isSystem: false,
-      authorId: actor.actorId,
-      lastEditedById: actor.actorId,
-    });
-
-    if (source.blocks.length > 0) {
-      await pageBlockRepository.replaceAll(
-        copy.id,
-        source.blocks.map((block) => ({
-          pageId: copy.id,
-          type: block.type,
-          position: block.position,
-          isActive: block.isActive,
-          deviceVisibility: block.deviceVisibility,
-          configJson: block.configJson,
-          rawConfigJson: block.rawConfigJson,
-          startsAt: block.startsAt,
-          endsAt: block.endsAt,
-          anchorId: block.anchorId,
-          cssClass: block.cssClass,
-        })),
+    const copy = await runInTransaction(async (tx) => {
+      const created = await pageRepository.create(
+        {
+          slug: input.slug,
+          title: input.title,
+          type: source.type,
+          status: 'DRAFT',
+          template: source.template,
+          excerpt: source.excerpt,
+          heroMediaId: source.heroMediaId,
+          ogMediaId: source.ogMediaId,
+          seoTitle: source.seoTitle,
+          seoDescription: source.seoDescription,
+          seoKeywords: source.seoKeywords,
+          canonicalUrl: null,
+          noIndex: source.noIndex,
+          isSystem: false,
+          authorId: actor.actorId,
+          lastEditedById: actor.actorId,
+        },
+        tx,
       );
-    }
+
+      if (source.blocks.length > 0) {
+        await pageBlockRepository.replaceAll(
+          created.id,
+          source.blocks.map((block) => ({
+            pageId: created.id,
+            type: block.type,
+            position: block.position,
+            isActive: block.isActive,
+            deviceVisibility: block.deviceVisibility,
+            configJson: block.configJson,
+            rawConfigJson: block.rawConfigJson,
+            startsAt: block.startsAt,
+            endsAt: block.endsAt,
+            anchorId: block.anchorId,
+            cssClass: block.cssClass,
+          })),
+          tx,
+        );
+      }
+      await announcePage(tx, created.id);
+      return created;
+    });
 
     return this.afterBlockChange(copy.id);
   },

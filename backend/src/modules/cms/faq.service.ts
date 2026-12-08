@@ -14,6 +14,8 @@ import type {
 } from '@shared/schemas/cms';
 
 import { prisma } from '../../config/prisma';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { faqRepository, helpRepository } from '../../repositories/faq.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
@@ -25,6 +27,21 @@ import { cmsCacheService } from './cmsCache.service';
 import { sanitizeRichHtml, toPlainText } from './htmlSanitizer';
 
 const idList = jsonColumn<string[]>(undefined, 'FAQ/help targets');
+
+/**
+ * A-129 - a help write announces the help content (`content.changed`) in its own transaction, so
+ * the articles' search documents follow it; the help caches drop after the commit.
+ */
+function writeHelp<T>(
+  aggregate: { type: 'HelpCategory' | 'HelpArticle'; id: string },
+  write: (tx: OutboxTx) => Promise<T>,
+): Promise<T> {
+  return runInTransaction(async (tx) => {
+    const result = await write(tx);
+    await catalogOutbox.content(tx, aggregate, 'help-write');
+    return result;
+  });
+}
 
 const MAX_HELP_DEPTH = 2;
 
@@ -268,13 +285,20 @@ export const helpService = {
       });
     }
 
-    const row = await helpRepository.createCategory({
-      ...input,
-      description: input.description ?? null,
-      iconMediaId: input.iconMediaId ?? null,
-      parentId: input.parentId ?? null,
-      path: buildPath(parent?.path ?? null, input.slug),
-      depth,
+    const row = await runInTransaction(async (tx) => {
+      const created = await helpRepository.createCategory(
+        {
+          ...input,
+          description: input.description ?? null,
+          iconMediaId: input.iconMediaId ?? null,
+          parentId: input.parentId ?? null,
+          path: buildPath(parent?.path ?? null, input.slug),
+          depth,
+        },
+        tx,
+      );
+      await catalogOutbox.content(tx, { type: 'HelpCategory', id: created.id }, 'help-write');
+      return created;
     });
 
     await cmsCacheService.invalidateHelp();
@@ -292,7 +316,11 @@ export const helpService = {
       await helpRepository.updateCategory(id, { parentId: parentId ?? null });
     }
 
-    await updateVersioned(prisma.helpCategory, 'HelpCategory', id, version, data);
+    // An article's document shows its category's name: the rename and its announcement commit
+    // together (the path recompute below changes nothing a document shows).
+    await writeHelp({ type: 'HelpCategory', id }, (tx) =>
+      updateVersioned(tx.helpCategory, 'HelpCategory', id, version, data),
+    );
 
     /*
      * Moving a branch rewrites `path` and `depth` for the node AND every descendant. This is the
@@ -338,7 +366,9 @@ export const helpService = {
       });
     }
 
-    await helpRepository.softDeleteCategory(id);
+    await writeHelp({ type: 'HelpCategory', id }, (tx) =>
+      helpRepository.softDeleteCategory(id, tx),
+    );
     await cmsCacheService.invalidateHelp();
   },
 
@@ -380,14 +410,21 @@ export const helpService = {
     const { relatedArticleIds, ...rest } = input;
     const bodyHtml = await this.renderBody(rest.bodyMarkdown);
 
-    const article = await helpRepository.createArticle({
-      ...rest,
-      excerpt: rest.excerpt ?? toPlainText(bodyHtml, 300),
-      bodyHtml,
-      seoTitle: rest.seoTitle ?? null,
-      seoDescription: rest.seoDescription ?? null,
-      relatedArticleIdsJson: idList.serialize(relatedArticleIds ?? null),
-      publishedAt: rest.status === 'PUBLISHED' ? new Date() : null,
+    const article = await runInTransaction(async (tx) => {
+      const created = await helpRepository.createArticle(
+        {
+          ...rest,
+          excerpt: rest.excerpt ?? toPlainText(bodyHtml, 300),
+          bodyHtml,
+          seoTitle: rest.seoTitle ?? null,
+          seoDescription: rest.seoDescription ?? null,
+          relatedArticleIdsJson: idList.serialize(relatedArticleIds ?? null),
+          publishedAt: rest.status === 'PUBLISHED' ? new Date() : null,
+        },
+        tx,
+      );
+      await catalogOutbox.content(tx, { type: 'HelpArticle', id: created.id }, 'help-write');
+      return created;
     });
 
     await cmsCacheService.invalidateHelp();
@@ -408,14 +445,19 @@ export const helpService = {
       }
     }
 
-    await updateVersioned(prisma.helpArticle, 'HelpArticle', id, version, {
-      ...rest,
-      ...(rest.bodyMarkdown ? { bodyHtml: await this.renderBody(rest.bodyMarkdown) } : {}),
-      ...(relatedArticleIds !== undefined
-        ? { relatedArticleIdsJson: idList.serialize(relatedArticleIds ?? null) }
-        : {}),
-      ...(rest.status === 'PUBLISHED' && !existing.publishedAt ? { publishedAt: new Date() } : {}),
-    });
+    const bodyHtml = rest.bodyMarkdown ? await this.renderBody(rest.bodyMarkdown) : undefined;
+    await writeHelp({ type: 'HelpArticle', id }, (tx) =>
+      updateVersioned(tx.helpArticle, 'HelpArticle', id, version, {
+        ...rest,
+        ...(bodyHtml !== undefined ? { bodyHtml } : {}),
+        ...(relatedArticleIds !== undefined
+          ? { relatedArticleIdsJson: idList.serialize(relatedArticleIds ?? null) }
+          : {}),
+        ...(rest.status === 'PUBLISHED' && !existing.publishedAt
+          ? { publishedAt: new Date() }
+          : {}),
+      }),
+    );
 
     await cmsCacheService.invalidateHelp();
     return this.getArticle(id);
@@ -423,13 +465,15 @@ export const helpService = {
 
   async removeArticle(id: string): Promise<void> {
     await this.getArticle(id);
-    await helpRepository.softDeleteArticle(id);
+    await writeHelp({ type: 'HelpArticle', id }, (tx) => helpRepository.softDeleteArticle(id, tx));
     await mediaUsageService.detachEntity('CMS_PAGE', id);
     await cmsCacheService.invalidateHelp();
   },
 
   async reorderArticles(input: CmsReorderInput): Promise<void> {
-    await helpRepository.reorderArticles(input.order);
+    await writeHelp({ type: 'HelpArticle', id: 'reorder' }, (tx) =>
+      helpRepository.reorderArticles(input.order, tx),
+    );
     await cmsCacheService.invalidateHelp();
   },
 

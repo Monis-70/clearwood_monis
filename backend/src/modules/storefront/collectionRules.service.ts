@@ -6,7 +6,8 @@ import { collectionRulesSchema } from '@shared/schemas/catalogAdmin';
 import type { CollectionEvaluationDto } from '@shared/types/storefront';
 
 import { logger } from '../../config/logger';
-import { catalogEvents } from '../../events/catalogEvents';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction } from '../../events/outbox';
 import { browsableWhere, storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
@@ -289,16 +290,23 @@ export const collectionRulesService = {
       rules.limit,
     );
     const evaluatedAt = new Date();
-    const outcome = await storefrontRepository.syncCollectionMembers(
-      collectionId,
-      matchedIds,
-      evaluatedAt,
-    );
+    const announces = (outcome: { added: number; removed: number }) =>
+      !options.quiet || outcome.added > 0 || outcome.removed > 0;
+    // A-129: the membership and what it announces (the collection's documents) commit together.
+    const outcome = await runInTransaction(async (tx) => {
+      const synced = await storefrontRepository.syncCollectionMembers(
+        collectionId,
+        matchedIds,
+        evaluatedAt,
+        tx,
+      );
+      if (announces(synced)) {
+        await catalogOutbox.collection(tx, { type: 'Collection', id: collectionId }, 'evaluated');
+      }
+      return synced;
+    });
 
-    if (!options.quiet || outcome.added > 0 || outcome.removed > 0) {
-      await catalogCacheService.invalidateCollection();
-      catalogEvents.emit('collection.changed', { collectionId, reason: 'evaluated' });
-    }
+    if (announces(outcome)) await catalogCacheService.invalidateCollection();
 
     return {
       collectionId,

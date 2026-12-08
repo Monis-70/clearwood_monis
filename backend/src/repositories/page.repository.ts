@@ -62,16 +62,23 @@ export const pageRepository = {
     return pageResult(items, total, query);
   },
 
-  create(data: Prisma.PageUncheckedCreateInput): Promise<PageWithBlocks> {
-    return prisma.page.create({ data, include: withBlocks });
+  create(
+    data: Prisma.PageUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<PageWithBlocks> {
+    return client.page.create({ data, include: withBlocks });
   },
 
-  update(id: string, data: Prisma.PageUncheckedUpdateInput): Promise<PageWithBlocks> {
-    return prisma.page.update({ where: { id }, data, include: withBlocks });
+  update(
+    id: string,
+    data: Prisma.PageUncheckedUpdateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<PageWithBlocks> {
+    return client.page.update({ where: { id }, data, include: withBlocks });
   },
 
-  softDelete(id: string): Promise<unknown> {
-    return prisma.page.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDelete(id: string, client: Prisma.TransactionClient = prisma): Promise<unknown> {
+    return client.page.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
   slugExists(slug: string, exceptId: string | null): Promise<{ id: string } | null> {
@@ -119,16 +126,20 @@ export const pageBlockRepository = {
     return prisma.pageBlock.findUnique({ where: { id } });
   },
 
-  create(data: Prisma.PageBlockUncheckedCreateInput) {
-    return prisma.pageBlock.create({ data });
+  create(data: Prisma.PageBlockUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {
+    return client.pageBlock.create({ data });
   },
 
-  update(id: string, data: Prisma.PageBlockUncheckedUpdateInput) {
-    return prisma.pageBlock.update({ where: { id }, data });
+  update(
+    id: string,
+    data: Prisma.PageBlockUncheckedUpdateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.pageBlock.update({ where: { id }, data });
   },
 
-  remove(id: string) {
-    return prisma.pageBlock.delete({ where: { id } });
+  remove(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.pageBlock.delete({ where: { id } });
   },
 
   listForPage(pageId: string) {
@@ -145,23 +156,28 @@ export const pageBlockRepository = {
     return prisma.pageBlock.count({ where: { pageId } });
   },
 
-  /** Reorder is one transaction: a half-applied order is a visibly broken page. */
-  reorder(pageId: string, order: { id: string; position: number }[]) {
-    return prisma.$transaction(
-      order.map((entry) =>
-        prisma.pageBlock.updateMany({
-          where: { id: entry.id, pageId },
-          data: { position: entry.position },
-        }),
-      ),
-    );
+  /** Reorder is one transaction (the caller's): a half-applied order is a visibly broken page. */
+  async reorder(
+    pageId: string,
+    order: { id: string; position: number }[],
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    for (const entry of order) {
+      await tx.pageBlock.updateMany({
+        where: { id: entry.id, pageId },
+        data: { position: entry.position },
+      });
+    }
   },
 
-  replaceAll(pageId: string, blocks: Prisma.PageBlockUncheckedCreateInput[]) {
-    return prisma.$transaction([
-      prisma.pageBlock.deleteMany({ where: { pageId } }),
-      prisma.pageBlock.createMany({ data: blocks }),
-    ]);
+  /** In the caller's transaction, so a page is never left half its old blocks and half new. */
+  async replaceAll(
+    pageId: string,
+    blocks: Prisma.PageBlockUncheckedCreateInput[],
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    await tx.pageBlock.deleteMany({ where: { pageId } });
+    await tx.pageBlock.createMany({ data: blocks });
   },
 };
 

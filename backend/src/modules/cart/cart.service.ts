@@ -13,7 +13,7 @@ import type {
 import type { LineBreakdown } from '@shared/types/pricing';
 
 import { env } from '../../config/env';
-import { catalogEvents } from '../../events/catalogEvents';
+import { outbox, runInTransaction } from '../../events/outbox';
 import { cartRepository, type CartWithItems } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
@@ -147,17 +147,25 @@ export const cartService = {
     );
 
     await cartRepository.recount(cart.id);
-    await cartRepository.recordEvent(cart.id, known ? 'ITEM_UPDATED' : 'ITEM_ADDED', {
-      lineKey: resolved.lineKey,
-      productId: resolved.productId,
-      qty: item.qty,
-    });
-
-    // Prompt 7 left ProductStat.cartAddCount at zero on purpose; this is where it starts moving.
-    catalogEvents.emit('cart.item.added', {
-      productId: resolved.productId,
-      variantId: resolved.variantId,
-      qty: input.qty,
+    // A-129: the add's event row and the counter it moves commit together. Prompt 7 left
+    // ProductStat.cartAddCount at zero on purpose; this is where it starts moving.
+    await runInTransaction(async (tx) => {
+      await cartRepository.recordEvent(
+        cart.id,
+        known ? 'ITEM_UPDATED' : 'ITEM_ADDED',
+        { lineKey: resolved.lineKey, productId: resolved.productId, qty: item.qty },
+        tx,
+      );
+      await outbox.enqueue(tx, {
+        topic: 'cart.item.added',
+        aggregateType: 'Cart',
+        aggregateId: cart.id,
+        payload: {
+          productId: resolved.productId,
+          variantId: resolved.variantId,
+          qty: input.qty,
+        },
+      });
     });
 
     return this.reload(cart.id);
