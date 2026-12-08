@@ -38,6 +38,7 @@ import {
   webhookEventRepository,
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
+import { signInThrottleService } from '../auth/signInThrottle.service';
 import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
 
 import { COD_COLLECTABLE_STATUSES } from './codCollection.service';
@@ -255,31 +256,44 @@ export const paymentAdminService = {
    * Every entry carries its order (BC-41) and a `kind` (A-040): refunds, reversals, stock (A-010),
    * Route transfers refused or never answered, Razorpay events that ran out of attempts, orders
    * whose follow-up steps keep failing (A-029), cash on delivery not recorded (A-038) and
-   * background updates that failed on every attempt (A-129).
+   * background updates that failed on every attempt (A-129); and, with no order, accounts failing
+   * to sign in from many clients (A-020).
    */
   async needsAttention(): Promise<PaymentAttentionDto> {
     const now = Date.now();
     const cutoff = new Date(now - env.REFUND_LOCK_TIMEOUT_MINUTES * 60_000);
     const { codCollectionAlertDays } = await paymentSettingsService.read();
 
-    const [refunds, reversals, unsold, unrecorded, legs, events, followUps, uncollected, dead] =
-      await Promise.all([
-        refundRepository.needsAttention(cutoff),
-        transferReversalRepository.needsAttention(),
-        // A-010 — stock a confirmed order never took off, and consumptions with no ledger row.
-        stockReservationRepository.heldForOrdersIn(COMMITTED_STATUSES),
-        stockReservationRepository.consumedWithoutLedger(),
-        paymentTransferRepository.needsAttention(new Date(now - TRANSFER_SILENCE_MS)),
-        webhookEventRepository.exhausted('RAZORPAY', env.WEBHOOK_MAX_ATTEMPTS),
-        orderRepository.followUpsFailing(FOLLOW_UP_ATTENTION_ATTEMPTS),
-        // A-038 (D3) - cash a crew or courier should have handed in by now.
-        orderRepository.uncollectedCod(
-          new Date(now - codCollectionAlertDays * DAY_MS),
-          COD_COLLECTABLE_STATUSES,
-        ),
-        // A-129 - background updates that ran out of attempts.
-        outboxRepository.dead(OUTBOX_ATTENTION_LIMIT),
-      ]);
+    const [
+      refunds,
+      reversals,
+      unsold,
+      unrecorded,
+      legs,
+      events,
+      followUps,
+      uncollected,
+      dead,
+      signIns,
+    ] = await Promise.all([
+      refundRepository.needsAttention(cutoff),
+      transferReversalRepository.needsAttention(),
+      // A-010 — stock a confirmed order never took off, and consumptions with no ledger row.
+      stockReservationRepository.heldForOrdersIn(COMMITTED_STATUSES),
+      stockReservationRepository.consumedWithoutLedger(),
+      paymentTransferRepository.needsAttention(new Date(now - TRANSFER_SILENCE_MS)),
+      webhookEventRepository.exhausted('RAZORPAY', env.WEBHOOK_MAX_ATTEMPTS),
+      orderRepository.followUpsFailing(FOLLOW_UP_ATTENTION_ATTEMPTS),
+      // A-038 (D3) - cash a crew or courier should have handed in by now.
+      orderRepository.uncollectedCod(
+        new Date(now - codCollectionAlertDays * DAY_MS),
+        COD_COLLECTABLE_STATUSES,
+      ),
+      // A-129 - background updates that ran out of attempts.
+      outboxRepository.dead(OUTBOX_ATTENTION_LIMIT),
+      // A-020 (D5) - accounts failing to sign in from many clients.
+      signInThrottleService.attention(),
+    ]);
 
     const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {
       if (refund.status === 'PENDING_VERIFICATION') return 'REFUND_UNVERIFIED';
@@ -444,6 +458,7 @@ export const paymentAdminService = {
           canRetry: false,
         };
       }),
+      signIns,
     };
 
     return {

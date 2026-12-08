@@ -1,4 +1,5 @@
 import type {
+  AuthRealm,
   CancelBlockedReason,
   CheckoutStep,
   CheckoutUnavailableCode,
@@ -641,6 +642,25 @@ export interface PaymentAttentionOutboxDto extends PaymentAttentionEntryBase {
   failedAt: string;
 }
 
+/**
+ * A-020 (lead decision D5): SIGN_IN_MANY_CLIENTS - an account that saw failed sign-ins from more
+ * than `LOGIN_ALARM_CLIENTS` browsers or networks within `LOGIN_ALARM_WINDOW_MINUTES`. Nobody is
+ * locked out: each client is slowed down on its own. Listed for `LOGIN_THROTTLE_DECAY_HOURS`
+ * after the alarm, or until a super admin clears the account's sign-in blocks. `orderId` and
+ * `orderNumber` are null; `canRetry` is false.
+ */
+export interface PaymentAttentionSignInDto extends PaymentAttentionEntryBase {
+  realm: AuthRealm;
+  /** The AdminUser or Customer id: the admin user's or the customer's page. */
+  accountId: string;
+  /** Who the account is, in words: its email, else its phone; null when it no longer has one. */
+  account: string | null;
+  /** How many clients had failed within the window when the alarm sounded. */
+  clients: number;
+  /** When it last sounded (it sounds again each window while the failures go on). */
+  raisedAt: string;
+}
+
 /** `GET /api/v1/admin/payments/attention` (BC-40). */
 export interface PaymentAttentionDto {
   refunds: PaymentAttentionRefundDto[];
@@ -653,6 +673,8 @@ export interface PaymentAttentionDto {
   cod: PaymentAttentionCodDto[];
   /** A-129: background updates that failed on every attempt, newest first (at most 100). */
   outbox: PaymentAttentionOutboxDto[];
+  /** A-020: accounts failing to sign in from many clients. */
+  signIns: PaymentAttentionSignInDto[];
   /** Every entry above. */
   total: number;
 }

@@ -883,10 +883,14 @@ registry.registerPath({
     'answered or refused; `stock` (A-010): holds a confirmed order never took off stock and holds ' +
     'marked consumed with no ledger row; `transfers` Razorpay refused, or sent with no answer for ' +
     'an hour (A-040); `webhooks` that failed on every attempt (A-033); `orders` whose follow-up ' +
-    'steps keep failing (A-029); `outbox` (A-129, OUTBOX_DEAD): background updates - search ' +
-    'documents, cache drops, recounts, counters - that failed on every attempt, newest 100, with ' +
-    '`topic`, `aggregateType`, `aggregateId`, `attempts`, `error`, `failedAt`. `total` counts ' +
-    'every entry.',
+    'steps keep failing (A-029); `cod` delivered cash-on-delivery orders whose cash is not ' +
+    'recorded (A-038); `outbox` (A-129, OUTBOX_DEAD): background updates - search documents, ' +
+    'cache drops, recounts, counters - that failed on every attempt, newest 100, with `topic`, ' +
+    '`aggregateType`, `aggregateId`, `attempts`, `error`, `failedAt`; `signIns` (A-020, no ' +
+    'order): accounts that saw failed sign-ins from more than `LOGIN_ALARM_CLIENTS` browsers or ' +
+    'networks within `LOGIN_ALARM_WINDOW_MINUTES` (SIGN_IN_MANY_CLIENTS: `realm`, `accountId`, ' +
+    '`account`, `clients`, `raisedAt`), listed for `LOGIN_THROTTLE_DECAY_HOURS` or until a super ' +
+    'admin clears the account\u2019s sign-in blocks. `total` counts every entry.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

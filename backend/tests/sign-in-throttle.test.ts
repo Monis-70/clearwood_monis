@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
+import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { mailer } from '../src/container';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -60,9 +61,9 @@ afterEach(() => {
 
 const at = (instant: Date, plusMs = 0): Date => new Date(instant.getTime() + plusMs);
 
-async function adminAccount(): Promise<{ id: string; email: string }> {
+async function adminAccount(roleCode = 'CATALOG_MANAGER'): Promise<{ id: string; email: string }> {
   const email = `throttle.${randomUUID().slice(0, 8)}@clearwood.local`;
-  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'CATALOG_MANAGER' } });
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
   const user = await prisma.adminUser.create({
     data: {
       email,
@@ -432,5 +433,112 @@ describe('a new password lifts every cooldown on the account (A-020)', () => {
 
     const signedIn = await adminSignIn(email, 'Sheesham-Mortise-2027', from);
     expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(200);
+  });
+});
+
+/* ------------------------------------------------------- failures from many clients alarm */
+
+/** Audit writes are fire-and-forget, so a count is read until it settles. */
+async function eventually(read: () => Promise<number>, expected: number): Promise<number> {
+  const deadline = Date.now() + 5_000;
+  let value = await read();
+  while (value !== expected && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    value = await read();
+  }
+  return value;
+}
+
+/** A SUPER_ADMIN's bearer header, signed in from a client of its own. */
+async function superAdmin(): Promise<{ Authorization: string }> {
+  const { email } = await adminAccount('SUPER_ADMIN');
+  const signedIn = await adminSignIn(email, PASSWORD, client());
+  expect(signedIn.status).toBe(200);
+  return { Authorization: `Bearer ${signedIn.body.data.tokens.accessToken as string}` };
+}
+
+describe('failures from many clients raise an alarm, never a lock (A-020, D5)', () => {
+  const alarms = (accountId: string) =>
+    prisma.auditLog.count({ where: { action: 'SIGN_IN_ALARM', entityId: accountId } });
+  const alarmLogs = (log: { mock: { calls: unknown[][] } }) =>
+    log.mock.calls.filter((call) => call[1] === 'sign-in alarm: failures from many clients');
+
+  it('writes one audit row, one error log and an attention entry when more than LOGIN_ALARM_CLIENTS clients fail', async () => {
+    const auth = await superAdmin();
+    const { id, email } = await adminAccount();
+    const errorLog = vi.spyOn(logger, 'error');
+    setClock(T0);
+
+    for (let n = 1; n <= env.LOGIN_ALARM_CLIENTS; n += 1) {
+      expect((await adminSignIn(email, WRONG, `198.18.0.${n}`)).status).toBe(401);
+    }
+    expect(await alarms(id)).toBe(0);
+
+    // One client more within the window sounds it; three more do not sound it again.
+    for (let n = 1; n <= 4; n += 1) {
+      expect((await adminSignIn(email, WRONG, `198.18.1.${n}`)).status).toBe(401);
+    }
+    expect(await eventually(() => alarms(id), 1)).toBe(1);
+    expect(alarmLogs(errorLog)).toHaveLength(1);
+    const row = await prisma.auditLog.findFirstOrThrow({
+      where: { action: 'SIGN_IN_ALARM', entityId: id },
+    });
+    expect(row).toMatchObject({ entity: 'AdminUser', severity: 'CRITICAL', realm: 'ADMIN' });
+    expect(JSON.parse(row.meta!)).toMatchObject({ clients: env.LOGIN_ALARM_CLIENTS + 1 });
+
+    const queue = await request(app).get(`${API}/admin/payments/attention`).set(auth);
+    expect(queue.status, JSON.stringify(queue.body)).toBe(200);
+    const entry = (queue.body.data.signIns as { accountId: string }[]).find(
+      (candidate) => candidate.accountId === id,
+    );
+    expect(entry).toMatchObject({
+      kind: 'SIGN_IN_MANY_CLIENTS',
+      realm: 'ADMIN',
+      account: email,
+      clients: env.LOGIN_ALARM_CLIENTS + 1,
+      orderId: null,
+      orderNumber: null,
+      canRetry: false,
+    });
+    expect((entry as unknown as { reason: string }).reason).toContain(email);
+    expect(queue.body.data.total).toBeGreaterThanOrEqual(1);
+
+    // Nobody is locked out: the owner signs in from a browser of their own.
+    expect((await adminSignIn(email, PASSWORD, client())).status).toBe(200);
+
+    // After the window, failures from many clients sound it again.
+    setClock(at(T0, env.LOGIN_ALARM_WINDOW_MINUTES * 60_000));
+    for (let n = 1; n <= env.LOGIN_ALARM_CLIENTS + 1; n += 1) {
+      expect((await adminSignIn(email, WRONG, `198.18.2.${n}`)).status).toBe(401);
+    }
+    expect(await eventually(() => alarms(id), 2)).toBe(2);
+  });
+
+  it('counts only the clients that failed within the window', async () => {
+    const { id, email } = await adminAccount();
+    setClock(T0);
+    for (let n = 1; n <= env.LOGIN_ALARM_CLIENTS; n += 1) {
+      expect((await adminSignIn(email, WRONG, `198.18.3.${n}`)).status).toBe(401);
+    }
+    setClock(at(T0, env.LOGIN_ALARM_WINDOW_MINUTES * 60_000 + 1_000));
+    expect((await adminSignIn(email, WRONG, '198.18.4.1')).status).toBe(401);
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(await alarms(id)).toBe(0);
+  });
+
+  it('sounds for customers too, and never for an identifier no account has', async () => {
+    const { id, email } = await customerAccount();
+    const unknown = `nobody.${randomUUID().slice(0, 8)}@example.com`;
+    const before = await prisma.auditLog.count({ where: { action: 'SIGN_IN_ALARM' } });
+    setClock(T0);
+
+    for (let n = 1; n <= env.LOGIN_ALARM_CLIENTS + 1; n += 1) {
+      expect((await customerSignIn(email, WRONG, `198.18.5.${n}`)).status).toBe(401);
+      expect((await customerSignIn(unknown, WRONG, `198.18.5.${n}`)).status).toBe(401);
+    }
+
+    expect(await eventually(() => alarms(id), 1)).toBe(1);
+    expect(await prisma.auditLog.count({ where: { action: 'SIGN_IN_ALARM' } })).toBe(before + 1);
   });
 });

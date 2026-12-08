@@ -1337,10 +1337,13 @@ model LoginAttempt {
 /// LOGIN_COOLDOWN_SECONDS doubled `level` times, at most LOGIN_LOCK_MINUTES; an ended cooldown
 /// restarts the count; LOGIN_THROTTLE_DECAY_HOURS without a failure forget the count and the
 /// level; a success deletes the row. An identifier no account has is throttled the same way under
-/// `accountKey` "~" and a digest of it, so the answers never tell whether an account exists.
+/// `accountKey` "~" and a digest of it, so the answers never tell whether an account exists. An
+/// account's many-clients alarm (more than LOGIN_ALARM_CLIENTS clients failing within
+/// LOGIN_ALARM_WINDOW_MINUTES) is one row in the realm "ADMIN:ALARM" or "CUSTOMER:ALARM", client
+/// "*": `cooldownUntil` is when it may sound again, `lastFailureAt` when it last sounded.
 model SignInThrottle {
   id            String    @id @default(cuid()) @db.VarChar(64)
-  /// AUTH_REALMS: ADMIN or CUSTOMER.
+  /// AUTH_REALMS: ADMIN or CUSTOMER; ADMIN:ALARM or CUSTOMER:ALARM for an account's alarm.
   realm         String    @db.VarChar(16)
   /// The AdminUser or Customer id, or "~" and a SHA-256 (hex) of an identifier no account has.
   accountKey    String    @db.VarChar(64)

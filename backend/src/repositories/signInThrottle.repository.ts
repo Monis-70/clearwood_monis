@@ -10,7 +10,18 @@ import { prisma } from '../config/prisma';
  * client cannot all see "no cooldown" - MySQL hands the row to them one at a time, and those that
  * arrive after the LOGIN_MAX_ATTEMPTS-th match nothing (PROJECT_CONTEXT §37). Times come from the
  * caller (the injectable clock).
+ *
+ * An account's many-clients alarm is a row of its own in the realm `<realm>:ALARM` (client "*"),
+ * so a query for a realm's clients can never count it: `cooldownUntil` is when it may sound again,
+ * `failures` the clients it counted, `level` how often it sounded, `lastFailureAt` the last time.
  */
+
+/** The realm an account's alarm row lives in, beside its clients' rows. */
+export function alarmRealm(realm: string): string {
+  return `${realm}:ALARM`;
+}
+
+const ALARM_CLIENT = '*';
 
 export interface ThrottleKey {
   realm: string;
@@ -106,9 +117,103 @@ export const signInThrottleRepository = {
     await prisma.signInThrottle.deleteMany({ where: key });
   },
 
-  /** Every client's row on the account (a new password, a super admin, the operator). */
-  async clearAccount(realm: string, accountKey: string): Promise<number> {
+  /** Every client's row on the account (a new password): its alarm stays for staff to see. */
+  async forgetClients(realm: string, accountKey: string): Promise<number> {
     const { count } = await prisma.signInThrottle.deleteMany({ where: { realm, accountKey } });
     return count;
+  },
+
+  /** Every row of the account, its alarm included (a super admin, the operator). */
+  async clearAccount(realm: string, accountKey: string): Promise<number> {
+    const { count } = await prisma.signInThrottle.deleteMany({
+      where: { accountKey, realm: { in: [realm, alarmRealm(realm)] } },
+    });
+    return count;
+  },
+
+  /** How many clients failed to sign in to the account since `since`. */
+  failingClients(realm: string, accountKey: string, since: Date): Promise<number> {
+    return prisma.signInThrottle.count({
+      where: { realm, accountKey, lastFailureAt: { gte: since } },
+    });
+  },
+
+  /** True while the account's alarm has sounded and may not sound again yet. */
+  async alarmQuiet(realm: string, accountKey: string, now: Date): Promise<boolean> {
+    const alarm = await prisma.signInThrottle.findUnique({
+      where: {
+        realm_accountKey_clientHash: {
+          realm: alarmRealm(realm),
+          accountKey,
+          clientHash: ALARM_CLIENT,
+        },
+      },
+      select: { cooldownUntil: true },
+    });
+    return alarm?.cooldownUntil != null && alarm.cooldownUntil.getTime() > now.getTime();
+  },
+
+  /**
+   * Sounds the account's alarm unless it sounded less than a window ago - ONE predicated UPDATE, so
+   * of the many failing clients that cross the line together exactly one sounds it. True: this
+   * caller did, and writes the audit row and the log.
+   */
+  async soundAlarm(
+    realm: string,
+    accountKey: string,
+    clients: number,
+    now: Date,
+    quietUntil: Date,
+  ): Promise<boolean> {
+    const scope = alarmRealm(realm);
+    const [, sounded] = await prisma.$transaction([
+      prisma.$executeRaw`
+        INSERT INTO SignInThrottle
+          (id, realm, accountKey, clientHash, clientLabel, createdAt, updatedAt)
+        VALUES
+          (REPLACE(UUID(), '-', ''), ${scope}, ${accountKey}, ${ALARM_CLIENT}, 'many clients',
+           ${now}, ${now})
+        ON DUPLICATE KEY UPDATE id = id`,
+      prisma.$executeRaw`
+        UPDATE SignInThrottle
+        SET failures = ${clients}, level = level + 1, cooldownUntil = ${quietUntil},
+          lastFailureAt = ${now}, updatedAt = ${now}
+        WHERE realm = ${scope} AND accountKey = ${accountKey} AND clientHash = ${ALARM_CLIENT}
+          AND (cooldownUntil IS NULL OR cooldownUntil <= ${now})`,
+    ]);
+    return sounded === 1;
+  },
+
+  /** Accounts whose alarm sounded since `since`, the latest first (the attention queue). */
+  alarmsSince(
+    since: Date,
+    take: number,
+  ): Promise<Pick<SignInThrottle, 'realm' | 'accountKey' | 'failures' | 'lastFailureAt'>[]> {
+    return prisma.signInThrottle.findMany({
+      where: {
+        realm: { in: [alarmRealm('ADMIN'), alarmRealm('CUSTOMER')] },
+        lastFailureAt: { gte: since },
+      },
+      select: { realm: true, accountKey: true, failures: true, lastFailureAt: true },
+      orderBy: [{ lastFailureAt: 'desc' }, { id: 'asc' }],
+      take,
+    });
+  },
+
+  /** What staff call the accounts: an admin's email; a customer's email, else phone. */
+  async accountNames(realm: string, ids: string[]): Promise<Map<string, string | null>> {
+    if (ids.length === 0) return new Map();
+    if (realm === 'ADMIN') {
+      const users = await prisma.adminUser.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, email: true },
+      });
+      return new Map(users.map((user) => [user.id, user.email]));
+    }
+    const customers = await prisma.customer.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, email: true, phone: true },
+    });
+    return new Map(customers.map((customer) => [customer.id, customer.email ?? customer.phone]));
   },
 };

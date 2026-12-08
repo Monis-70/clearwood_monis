@@ -192,6 +192,13 @@ const envSchema = z
     LOGIN_COOLDOWN_SECONDS: z.coerce.number().int().min(10).max(3_600).default(60),
     /** ...and this long without a failure forgets the count and the doubling (hours). */
     LOGIN_THROTTLE_DECAY_HOURS: z.coerce.number().int().min(1).max(720).default(24),
+    /**
+     * A-020: an account that sees failed sign-ins from MORE than this many clients within
+     * LOGIN_ALARM_WINDOW_MINUTES gets an audit row, an error-level log and an attention entry -
+     * never a lock.
+     */
+    LOGIN_ALARM_CLIENTS: z.coerce.number().int().min(2).max(1_000).default(10),
+    LOGIN_ALARM_WINDOW_MINUTES: z.coerce.number().int().min(5).max(1_440).default(60),
     AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(10),
     AUTH_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(60_000),
 

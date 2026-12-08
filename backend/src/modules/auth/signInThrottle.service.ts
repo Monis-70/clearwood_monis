@@ -3,12 +3,14 @@ import { createHash } from 'node:crypto';
 import type { Request } from 'express';
 
 import type { AuthRealm, PrincipalType } from '@shared/enums';
+import type { PaymentAttentionSignInDto } from '@shared/types/order';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { clip } from '../../db/columnSizes';
 import { canonicalIdentifier, clientKey } from '../../middleware/rateLimitKeys';
 import {
+  alarmRealm,
   signInThrottleRepository,
   type ThrottleKey,
   type ThrottleRules,
@@ -35,6 +37,9 @@ import { auditService } from './audit.service';
 
 /** From this level up a cooldown is audited and logged at error level (D5). */
 export const ALERT_LEVEL = 3;
+
+/** The most alarms the attention queue lists at once. */
+const ATTENTION_MAX = 100;
 
 const CLIENT_LABEL_MAX = 64;
 
@@ -100,6 +105,61 @@ export function cooldownError(until: Date, now: Date): AppError {
   ).retryAfter(retryAfterSeconds);
 }
 
+/**
+ * D5: no account-wide lock - instead, an account that fails from more than LOGIN_ALARM_CLIENTS
+ * clients within LOGIN_ALARM_WINDOW_MINUTES sounds an alarm: an audit row, an error-level log and
+ * an attention entry. Once per window: the repository's predicated UPDATE lets one caller sound it.
+ */
+async function soundIfManyClients(req: Request, attempt: SignInAttempt): Promise<void> {
+  const { realm, accountId, at } = attempt;
+  if (!accountId) return;
+  if (await signInThrottleRepository.alarmQuiet(realm, accountId, at)) return;
+
+  const windowMs = env.LOGIN_ALARM_WINDOW_MINUTES * 60_000;
+  const since = new Date(at.getTime() - windowMs);
+  const clients = await signInThrottleRepository.failingClients(realm, accountId, since);
+  if (clients <= env.LOGIN_ALARM_CLIENTS) return;
+
+  const quietUntil = new Date(at.getTime() + windowMs);
+  if (!(await signInThrottleRepository.soundAlarm(realm, accountId, clients, at, quietUntil))) {
+    return;
+  }
+
+  const context = requestContext(req);
+  const facts = {
+    clients,
+    threshold: env.LOGIN_ALARM_CLIENTS,
+    windowMinutes: env.LOGIN_ALARM_WINDOW_MINUTES,
+    client: attempt.clientLabel,
+  };
+  logger.error(
+    { realm, accountId, ...facts, requestId: context.requestId },
+    'sign-in alarm: failures from many clients',
+  );
+  void auditService.record({
+    action: 'SIGN_IN_ALARM',
+    entity: ENTITY[realm],
+    entityId: accountId,
+    actorType: 'SYSTEM',
+    realm,
+    requestId: context.requestId,
+    ip: context.ip,
+    userAgent: context.userAgent,
+    meta: facts,
+  });
+}
+
+function alarmReason(name: string, clients: number): string {
+  return (
+    `Failed sign-ins to ${name} came from ${clients} different browsers or networks within ` +
+    `${env.LOGIN_ALARM_WINDOW_MINUTES} minutes. Nobody is locked out: each of them is slowed down ` +
+    'on its own. If the owner did not do this, someone may be guessing the password: ask the ' +
+    'owner to choose a new one, and see the audit log (SIGN_IN_ALARM) for where it came from. ' +
+    `Listed for ${env.LOGIN_THROTTLE_DECAY_HOURS} hours, or until a super admin clears the ` +
+    "account's sign-in blocks."
+  );
+}
+
 export const signInThrottleService = {
   /**
    * Counts this attempt before anything is checked, or refuses it (429 SIGN_IN_COOLDOWN) while its
@@ -130,10 +190,13 @@ export const signInThrottleService = {
   },
 
   /**
-   * The attempt failed (it is already counted). A cooldown it started from level 3 up is the sign
-   * of someone persisting: an audit row and an error-level log.
+   * The attempt failed (it is already counted). Failures from many clients sound the account's
+   * alarm; a cooldown it started from level 3 up is the sign of someone persisting on one client:
+   * an audit row and an error-level log.
    */
   async failed(req: Request, attempt: SignInAttempt): Promise<void> {
+    await soundIfManyClients(req, attempt);
+
     const cooldown = attempt.startedCooldown;
     if (!cooldown || cooldown.level < ALERT_LEVEL) return;
 
@@ -177,8 +240,54 @@ export const signInThrottleService = {
     await signInThrottleRepository.forget(attempt.key);
   },
 
-  /** A new password (or a person clearing it): every client starts afresh on the account. */
+  /**
+   * A new password: every count on the account was about the old one, so every client starts
+   * afresh. An alarm stays listed for staff.
+   */
+  forgetAccount(realm: AuthRealm, accountId: string): Promise<number> {
+    return signInThrottleRepository.forgetClients(realm, accountId);
+  },
+
+  /** A person clears the account (a super admin, the operator): every client, and its alarm. */
   clearAccount(realm: AuthRealm, accountId: string): Promise<number> {
     return signInThrottleRepository.clearAccount(realm, accountId);
+  },
+
+  /**
+   * SIGN_IN_MANY_CLIENTS entries of the attention queue: alarms sounded within
+   * LOGIN_THROTTLE_DECAY_HOURS, the latest first.
+   */
+  async attention(): Promise<PaymentAttentionSignInDto[]> {
+    const since = new Date(clock.now().getTime() - env.LOGIN_THROTTLE_DECAY_HOURS * 3_600_000);
+    const alarms = await signInThrottleRepository.alarmsSince(since, ATTENTION_MAX);
+
+    const names = new Map<string, string | null>();
+    for (const realm of ['ADMIN', 'CUSTOMER'] as const) {
+      const ids = alarms
+        .filter((alarm) => alarm.realm === alarmRealm(realm))
+        .map((alarm) => alarm.accountKey);
+      for (const [id, name] of await signInThrottleRepository.accountNames(realm, ids)) {
+        names.set(`${realm}:${id}`, name);
+      }
+    }
+
+    return alarms.map((alarm) => {
+      const realm: AuthRealm = alarm.realm === alarmRealm('ADMIN') ? 'ADMIN' : 'CUSTOMER';
+      const account = names.get(`${realm}:${alarm.accountKey}`) ?? null;
+      const name =
+        account ?? `the ${realm === 'ADMIN' ? 'admin' : 'customer'} account ${alarm.accountKey}`;
+      return {
+        kind: 'SIGN_IN_MANY_CLIENTS' as const,
+        orderId: null,
+        orderNumber: null,
+        reason: alarmReason(name, alarm.failures),
+        canRetry: false,
+        realm,
+        accountId: alarm.accountKey,
+        account,
+        clients: alarm.failures,
+        raisedAt: (alarm.lastFailureAt ?? since).toISOString(),
+      };
+    });
   },
 };

@@ -292,6 +292,11 @@ export const PAYMENT_ATTENTION_KINDS = [
    * that failed on every attempt it had (A-129).
    */
   'OUTBOX_DEAD',
+  /**
+   * A-020 (D5): failed sign-ins to one account from many browsers or networks within an hour.
+   * Nobody is locked out; each client is slowed down on its own.
+   */
+  'SIGN_IN_MANY_CLIENTS',
 ] as const;
 export type PaymentAttentionKind = (typeof PAYMENT_ATTENTION_KINDS)[number];
 export const PaymentAttentionKind = enumFrom(PAYMENT_ATTENTION_KINDS);
@@ -1539,6 +1544,8 @@ export const AUDIT_ACTIONS = [
   'UNPUBLISH',
   /** A-020: a sign-in cooldown from its third level up, on one client of an account. */
   'SIGN_IN_THROTTLED',
+  /** A-020: failed sign-ins to one account from more than LOGIN_ALARM_CLIENTS clients in a window. */
+  'SIGN_IN_ALARM',
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 export const AuditAction = enumFrom(AUDIT_ACTIONS);

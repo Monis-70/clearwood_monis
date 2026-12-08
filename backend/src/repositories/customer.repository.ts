@@ -5,6 +5,7 @@ import { catalogOutbox } from '../events/catalogOutbox';
 import { runInTransaction } from '../events/outbox';
 
 import { notDeleted } from './helpers';
+import { alarmRealm } from './signInThrottle.repository';
 
 export const customerRepository = {
   findById(id: string): Promise<Customer | null> {
@@ -74,7 +75,9 @@ export const customerRepository = {
         where: { principalType: 'CUSTOMER', principalId: id },
       });
       // A-020: the addresses its sign-ins came from go with the account.
-      await tx.signInThrottle.deleteMany({ where: { realm: 'CUSTOMER', accountKey: id } });
+      await tx.signInThrottle.deleteMany({
+        where: { accountKey: id, realm: { in: ['CUSTOMER', alarmRealm('CUSTOMER')] } },
+      });
       if (destinations.length > 0) {
         await tx.otpChallenge.deleteMany({ where: { destination: { in: destinations } } });
       }

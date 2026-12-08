@@ -340,7 +340,7 @@ export const adminUserService = {
     await verificationTokenRepository.invalidateOutstanding('ADMIN_USER', id, 'PASSWORD_RESET');
     await verificationTokenRepository.invalidateOutstanding('ADMIN_USER', id, 'ADMIN_INVITE');
     // A-020: a new password lifts every sign-in cooldown on the account.
-    await signInThrottleService.clearAccount('ADMIN', id);
+    await signInThrottleService.forgetAccount('ADMIN', id);
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_RESET',

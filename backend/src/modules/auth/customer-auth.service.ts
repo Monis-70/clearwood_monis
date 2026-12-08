@@ -872,7 +872,7 @@ export const customerAuthService = {
       lockedUntil: null,
     });
     // A-020: every count on the account was about the old password.
-    await signInThrottleService.clearAccount(REALM, customer.id);
+    await signInThrottleService.forgetAccount(REALM, customer.id);
     await tokenService.revokeAllForPrincipal(
       PRINCIPAL,
       customer.id,
@@ -947,7 +947,7 @@ export const customerAuthService = {
     await verificationTokenRepository.consume(record.id);
     await tokenService.revokeAllForPrincipal(PRINCIPAL, customer.id, 'PASSWORD_RESET');
     // A-020: a new password lifts every sign-in cooldown on the account.
-    await signInThrottleService.clearAccount(REALM, customer.id);
+    await signInThrottleService.forgetAccount(REALM, customer.id);
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_RESET',
