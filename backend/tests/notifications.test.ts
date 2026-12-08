@@ -409,6 +409,7 @@ describe('dispatch on shipment progress', () => {
       .post(`${ADMIN_API}/orders/${encodeURIComponent(order.orderNumber)}/shipments`)
       .set('Cookie', superAdmin.header)
       .set('X-CSRF-Token', superAdmin.csrf)
+      .set('Idempotency-Key', `notify-shipped-${order.orderId}`)
       .send({ manual: true, items: [{ orderItemId: order.itemId, qty: order.itemQty }] });
 
     expect(created.status, JSON.stringify(created.body)).toBe(201);

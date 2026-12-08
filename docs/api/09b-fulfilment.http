@@ -23,9 +23,12 @@ Content-Type: application/json
 
 ### 2. Draft a parcel for the first line. On a COD order it carries the whole amount due
 ### (`codAmountPaise` = the order's `duePaise`): the cash is collected once, never once per box.
+### Every draft needs an Idempotency-Key (A-042): the same key and body again answers the parcel it
+### drafted (`Idempotent-Replay: true`), never a second one; no key is 422 VALIDATION_ERROR.
 # @name s1
 POST {{api}}/admin/orders/{{orderNumber}}/shipments
 Content-Type: application/json
+Idempotency-Key: draft-first-line-0001
 
 { "manual": true, "items": [{ "orderItemId": "{{firstLine}}", "qty": 1 }] }
 
@@ -33,6 +36,7 @@ Content-Type: application/json
 # @name s2
 POST {{api}}/admin/orders/{{orderNumber}}/shipments
 Content-Type: application/json
+Idempotency-Key: draft-second-line-0001
 
 { "manual": true, "items": [{ "orderItemId": "{{secondLine}}", "qty": 1 }] }
 
@@ -47,6 +51,7 @@ Content-Type: application/json
 # @name s3
 POST {{api}}/admin/orders/{{orderNumber}}/shipments
 Content-Type: application/json
+Idempotency-Key: draft-first-line-0002
 
 { "manual": true, "items": [{ "orderItemId": "{{firstLine}}", "qty": 1 }] }
 
@@ -117,6 +122,7 @@ GET {{api}}/admin/orders/{{twoLineOrderNumber}}/shipments
 ### order is DELIVERED and FULFILLED, still PARTIALLY_REFUNDED in `paymentStatus`.
 POST {{api}}/admin/orders/{{twoLineOrderNumber}}/shipments
 Content-Type: application/json
+Idempotency-Key: draft-two-line-rest-0001
 
 { "manual": true }
 

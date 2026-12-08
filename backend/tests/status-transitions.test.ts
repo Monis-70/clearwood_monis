@@ -18,7 +18,7 @@ import {
   shippingProviderRepository,
 } from '../src/repositories/shipment.repository';
 
-import { placeAndPayOrder } from './helpers/paidOrder';
+import { placeAndPayOrder, Shopper } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -274,6 +274,44 @@ describe('every order status change is an audit row of the order (UX-45, BC-54)'
 
 const STAFF = { actorType: 'ADMIN' as const, actorId: null, actorName: 'Transitions test' };
 
+let codSequence = 0;
+
+/** A cash-on-delivery order (confirmed at once, nothing paid) from a buyer nobody has seen. */
+async function codOrder(qty = 1) {
+  codSequence += 1;
+  const phone = `9195${String(Date.now() % 1_000_000).padStart(6, '0')}${codSequence % 10}${codSequence % 7}`;
+  const shopper = new Shopper();
+  const product = await prisma.product.findUniqueOrThrow({
+    where: { slug: SLUG },
+    include: { variants: { where: { deletedAt: null }, take: 1 } },
+  });
+  const added = await shopper.post('/cart/items', {
+    productId: product.id,
+    variantId: product.variants[0]!.id,
+    qty,
+  });
+  expect(added.status, JSON.stringify(added.body)).toBe(201);
+  const init = await shopper.post('/checkout/init', {
+    contact: { email: `transitions.${Date.now()}.${codSequence}@example.com`, phone },
+    shippingAddress: {
+      fullName: 'Cash Buyer',
+      phone,
+      line1: '9 Marine Drive',
+      city: 'Mumbai',
+      state: 'Maharashtra',
+      stateCode: 'MH',
+      pincode: '400001',
+    },
+    sameAsShipping: true,
+  });
+  expect(init.status, JSON.stringify(init.body)).toBe(201);
+  const placed = await shopper.post(`/checkout/${init.body.data.id}/place`, {
+    paymentProvider: 'COD',
+  });
+  expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+  return (await orderRepository.findByNumber(placed.body.data.orderNumber as string))!;
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -422,5 +460,74 @@ describe('a return moves by compare-and-set on the status it was read in (A-041)
       await prisma.auditLog.count({ where: { entity: 'ReturnRequest', entityId: raised.id } }),
       'one audit row: the move that landed',
     ).toBe(1);
+  });
+});
+
+/* --------------------------------- A-042: a parcel is drafted under the order's lock, once */
+
+describe('a parcel is drafted under the order lock, once per click (A-042)', () => {
+  const draft = (orderNumber: string, body: Record<string, unknown>, key: string | null) =>
+    post(`/orders/${enc(orderNumber)}/shipments`, body, key ? { 'Idempotency-Key': key } : {});
+
+  it('ships a one-unit order once when two drafts arrive together', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+
+    const drafts = await Promise.all(
+      ['one', 'two'].map((tag) =>
+        draft(paid.orderNumber, { manual: true }, `a042-race-${tag}-${paid.orderId}`),
+      ),
+    );
+
+    expect(drafts.map((response) => response.status).sort()).toEqual([201, 422]);
+    expect(drafts.find((response) => response.status === 422)!.body.error.code).toMatch(
+      /^SHIPMENT_(EMPTY|OVER_QUANTITY)$/,
+    );
+    const shipped = await prisma.shipmentItem.aggregate({
+      where: { shipment: { orderId: paid.orderId, status: { not: 'CANCELLED' } } },
+      _sum: { qty: true },
+    });
+    expect(shipped._sum.qty).toBe(1);
+  });
+
+  it('decides under the lock: no parcel is drafted for an order cancelled meanwhile', async () => {
+    // Cash on delivery: nothing was paid, so the cancel takes no unit off the shipping by a refund.
+    const order = await codOrder();
+    const before = (await orderRepository.findByNumber(order.orderNumber))!;
+    expect(before.status).toBe('CONFIRMED');
+
+    const cancelled = await post(`/orders/${order.id}/cancel`, { reason: 'CUSTOMER_REQUEST' });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+
+    // The draft reads the order as it was before the cancel landed.
+    vi.spyOn(orderRepository, 'findByNumber').mockResolvedValueOnce(before);
+    const drafted = await draft(order.orderNumber, { manual: true }, `a042-late-${order.id}`);
+
+    expect(drafted.status, JSON.stringify(drafted.body)).toBe(422);
+    expect(drafted.body.error).toMatchObject({
+      code: 'ORDER_NOT_SHIPPABLE',
+      details: { status: 'CANCELLED' },
+    });
+    expect(await prisma.shipment.count({ where: { orderId: order.id } })).toBe(0);
+  });
+
+  it('needs an Idempotency-Key, so a retried click answers the parcel it drafted', async () => {
+    const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    const body = { manual: true, items: [{ orderItemId: paid.itemId, qty: 1 }] };
+
+    const keyless = await draft(paid.orderNumber, body, null);
+    expect(keyless.status, JSON.stringify(keyless.body)).toBe(422);
+    expect(keyless.body.error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      details: { header: 'idempotency-key' },
+    });
+
+    const key = `a042-retry-${paid.orderId}`;
+    const first = await draft(paid.orderNumber, body, key);
+    const again = await draft(paid.orderNumber, body, key);
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    expect(again.status).toBe(201);
+    expect(again.headers['idempotent-replay']).toBe('true');
+    expect(again.body.data.shipmentNumber).toBe(first.body.data.shipmentNumber);
+    expect(await prisma.shipment.count({ where: { orderId: paid.orderId } })).toBe(1);
   });
 });

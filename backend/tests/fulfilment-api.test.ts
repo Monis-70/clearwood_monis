@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
@@ -89,12 +91,15 @@ function enc(value: string): string {
   return encodeURIComponent(value);
 }
 
+/** A-042: drafting a parcel needs an Idempotency-Key; every call here is a fresh click. */
+const DRAFT_ROUTE = /^\/orders\/[^/]+\/shipments$/;
+
 function post(session: Session, path: string, body: Record<string, unknown> = {}) {
-  return request(app)
+  const req = request(app)
     .post(`${ADMIN_API}${path}`)
     .set('Cookie', session.header)
-    .set('X-CSRF-Token', session.csrf)
-    .send(body);
+    .set('X-CSRF-Token', session.csrf);
+  return (DRAFT_ROUTE.test(path) ? req.set('Idempotency-Key', randomUUID()) : req).send(body);
 }
 
 function get(session: Session, path: string) {

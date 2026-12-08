@@ -206,10 +206,15 @@ registry.registerPath({
   tags: ['Admin fulfilment'],
   summary: 'Admin: draft a shipment for an order',
   description:
+    'Needs an `Idempotency-Key` header (A-042; without one 422 VALIDATION_ERROR, `details.header`): ' +
+    'a retried click with the same key and body answers the parcel it drafted, with ' +
+    '`Idempotent-Replay: true`. ' +
     'Omitting `items` ships everything still unfulfilled. Over-shipping is REFUSED, not clamped: ' +
     'the remaining quantity is re-derived from the existing shipments on every call, and again ' +
     'under the order lock, so of two drafts at once only one takes a unit (422 ' +
-    'SHIPMENT_OVER_QUANTITY). Units a live refund took off the shipping are not remaining (A-078). ' +
+    'SHIPMENT_OVER_QUANTITY). The order status is checked again under that lock too: an order ' +
+    'cancelled meanwhile answers 422 ORDER_NOT_SHIPPABLE. Units a live refund took off the ' +
+    'shipping are not remaining (A-078). ' +
     'An order may ship from CONFIRMED through DELIVERED (a unit owed again after its refund ' +
     'failed) and from PARTIALLY_REFUNDED (an order a refund stopped before Phase 3). On a COD ' +
     'order, `codAmountPaise` is decided under the order lock: the parcels still going to the ' +
@@ -676,7 +681,9 @@ adminFulfilmentRouter.post(
   '/orders/:orderNumber/shipments',
   ...adminGuard,
   requirePermission('order.order.fulfil'),
-  idempotency('shipment-create'),
+  // A-042: a parcel takes goods out of the warehouse, so a retried click must replay the parcel
+  // it drafted, never draft a second one.
+  idempotency('shipment-create', { required: true }),
   validate({ params: orderNumberParamSchema, body: shipmentCreateSchema }),
   asyncHandler(adminShipmentController.create),
 );

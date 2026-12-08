@@ -491,6 +491,15 @@ export const shipmentService = {
       // A-007 — the order lock first: two drafts at once cannot both decide they collect it all.
       await shipmentRepository.lockOrder(order.id, tx);
 
+      // A-042 - everything the draft depends on is decided again under that lock, from what the
+      // order is now: a cancel or a return that landed since the reading above wins.
+      const { status } = await orderRepository.paymentStateIn(tx, order.id);
+      if (!SHIPPABLE_ORDER_STATUSES.includes(status)) {
+        throw new AppError(422, 'ORDER_NOT_SHIPPABLE', `An order in ${status} cannot be shipped`, {
+          status,
+        });
+      }
+
       // The quantities again, under the lock: a parcel or a refund (A-078) that took these units
       // since the check above wins, so two drafts or a draft and a refund never share a unit.
       const locked = new Map(
