@@ -979,3 +979,66 @@ describe('revision pruning never deletes the live or the scheduled revision (D3)
     );
   });
 });
+
+/* -------------------------------------------- D3: media usage counts frozen revisions */
+
+describe('media usage counts the live and the scheduled revision, not only the draft (D3)', () => {
+  it('keeps an image removed from the draft in use while a frozen revision shows it', async () => {
+    const [liveImage, scheduledImage] = await prisma.media.findMany({
+      where: { kind: 'IMAGE', status: 'READY', deletedAt: null },
+      select: { id: true },
+      orderBy: { createdAt: 'asc' },
+      take: 2,
+    });
+    // G1: two real images, or the usage rows below prove nothing.
+    expect(scheduledImage).toBeDefined();
+    const usedBy = async (pageId: string) =>
+      (
+        await prisma.mediaUsage.findMany({
+          where: { usageType: 'CMS_PAGE', entityId: pageId },
+          select: { mediaId: true },
+        })
+      )
+        .map((row) => row.mediaId)
+        .sort();
+    const picture = (mediaId: string) => ({
+      type: 'IMAGE_WITH_TEXT',
+      config: { mediaId, imagePosition: 'LEFT', headline: 'A picture', body: 'Of the workshop.' },
+    });
+
+    const page = await publishedPage('Pictured');
+    const shownPicture = expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks`, picture(liveImage!.id)),
+      201,
+    );
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+    const liveBlock = shownPicture.blocks.find(
+      (block: { type: string }) => block.type === 'IMAGE_WITH_TEXT',
+    );
+
+    // Removed from the draft only: customers still see it, so it is still in use.
+    expectOk(await as.delete(`/cms/pages/${page.id}/blocks/${liveBlock.id}`));
+    expect(await usedBy(page.id)).toEqual([liveImage!.id]);
+
+    // A scheduled revision's image counts too, while the draft no longer has it.
+    const scheduledPicture = expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks`, picture(scheduledImage!.id)),
+      201,
+    );
+    expectOk(
+      await as.post(`/cms/pages/${page.id}/schedule`, {
+        scheduledAt: new Date(Date.now() + HOUR).toISOString(),
+      }),
+    );
+    const waiting = scheduledPicture.blocks.find(
+      (block: { type: string; config: { mediaId?: string } }) =>
+        block.config.mediaId === scheduledImage!.id,
+    );
+    expectOk(await as.delete(`/cms/pages/${page.id}/blocks/${waiting.id}`));
+    expect(await usedBy(page.id)).toEqual([liveImage!.id, scheduledImage!.id].sort());
+
+    // Published without either: neither is this page's any more.
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+    expect(await usedBy(page.id)).toEqual([]);
+  });
+});

@@ -390,7 +390,7 @@ export const pagePublicationService = {
     });
 
     await cmsCacheService.invalidatePages();
-    return this.reload(id);
+    return this.afterPublicationChange(id);
   },
 
   /**
@@ -468,7 +468,7 @@ export const pagePublicationService = {
     });
 
     await cmsCacheService.invalidatePages();
-    return this.reload(id);
+    return this.afterPublicationChange(id);
   },
 
   /** Takes the page off the storefront: nothing live, nothing waiting. A draft stays a draft. */
@@ -495,7 +495,7 @@ export const pagePublicationService = {
     });
 
     await cmsCacheService.invalidatePages();
-    return this.reload(id);
+    return this.afterPublicationChange(id);
   },
 
   /**
@@ -785,6 +785,13 @@ export const pagePublicationService = {
   async reload(id: string): Promise<PageWithBlocks> {
     const page = await pageRepository.findById(id);
     if (!page) throw AppError.notFound('Page not found', { id });
+    return page;
+  },
+
+  /** After a publication change: the media the page's draft and frozen revisions show (D3). */
+  async afterPublicationChange(id: string): Promise<PageWithBlocks> {
+    const page = await this.reload(id);
+    await pageService.syncPageMedia(page);
     return page;
   },
 

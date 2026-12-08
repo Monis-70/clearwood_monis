@@ -27,10 +27,24 @@ import { mediaUsageService } from '../media/media-usage.service';
 import { blockValidator } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
 import type { Actor } from './pageAudit';
+import { parseSnapshot } from './pageSnapshot';
 
 export type { Actor } from './pageAudit';
 
 const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.configJson');
+
+/** The media ids a list of blocks shows (draft rows or a frozen revision's blocks). */
+function mediaIdsOfBlocks(blocks: { type: string; configJson: string }[]): string[] {
+  return blocks.flatMap((block) => {
+    const config = blockConfig.parse(block.configJson, {});
+    try {
+      return blockValidator.validate(block.type, config).mediaIds;
+    } catch {
+      // An unknown or invalid stored block must not stop the rest of the page syncing.
+      return [];
+    }
+  });
+}
 
 /**
  * A-129 - a page write announces itself in its own transaction, so the content search documents
@@ -265,21 +279,29 @@ export const pageService = {
     return page;
   },
 
-  /** One MediaUsage sync per page, covering the page's own media and every block's. */
+  /**
+   * One MediaUsage sync per page, covering the page's own media and every block's - in the draft
+   * AND in the live and the scheduled revision (D3): an image an editor removed from the draft
+   * only is still shown to customers, or is about to be, and must never look unused.
+   */
   async syncPageMedia(page: PageWithBlocks): Promise<void> {
-    const fromBlocks = page.blocks.flatMap((block) => {
-      const config = blockConfig.parse(block.configJson, {});
-      try {
-        return blockValidator.validate(block.type, config).mediaIds;
-      } catch {
-        // An unknown or invalid stored block must not stop the rest of the page syncing.
-        return [];
-      }
-    });
+    const frozen = await pageRevisionRepository.findByIds(
+      [page.publishedRevisionId, page.scheduledRevisionId].filter(
+        (id): id is string => id !== null,
+      ),
+    );
+    const sources = [
+      page,
+      ...frozen.flatMap((revision) => parseSnapshot(revision.snapshotJson) ?? []),
+    ];
 
     const ids = [
       ...new Set(
-        [page.heroMediaId, page.ogMediaId, ...fromBlocks].filter((id): id is string => Boolean(id)),
+        sources.flatMap((source) =>
+          [source.heroMediaId, source.ogMediaId, ...mediaIdsOfBlocks(source.blocks)].filter(
+            (id): id is string => Boolean(id),
+          ),
+        ),
       ),
     ];
 
