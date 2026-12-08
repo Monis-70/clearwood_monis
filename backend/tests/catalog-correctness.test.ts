@@ -423,6 +423,44 @@ describe('one visibility rule on every public path', () => {
     }
   });
 
+  it('adds every reachable product to a cart and a wishlist, and nothing else (A-050)', async () => {
+    const cookieOf = (response: request.Response) =>
+      ([] as string[])
+        .concat(response.headers['set-cookie'] ?? [])
+        .find((cookie) => cookie.startsWith('cw_cart='))
+        ?.split(';')[0] ?? '';
+    const created = await request(app)
+      .post(`${API}/wishlists`)
+      .send({ name: `A-050 ${tag}` });
+    expect(created.status).toBe(201);
+    const guest = cookieOf(created);
+    expect(guest).not.toBe('');
+
+    for (const key of VIS) {
+      const want = REACHABLE.includes(key) ? 201 : 404;
+      const byId = await request(app)
+        .post(`${API}/cart/items`)
+        .set('Cookie', guest)
+        .send({ productId: vis[key].id, qty: 1 });
+      expect(byId.status, `${key} cart by id`).toBe(want);
+      const bySlug = await request(app)
+        .post(`${API}/cart/items`)
+        .set('Cookie', guest)
+        .send({ slug: vis[key].slug, qty: 1 });
+      expect(bySlug.status, `${key} cart by slug`).toBe(want);
+      const saved = await request(app)
+        .post(`${API}/wishlists/${created.body.data.id as string}/items`)
+        .set('Cookie', guest)
+        .send({ productId: vis[key].id });
+      expect(saved.status, `${key} wishlist`).toBe(want);
+    }
+
+    const cart = await request(app).get(`${API}/cart`).set('Cookie', guest);
+    expect(
+      new Set((cart.body.data.lines as { productId: string }[]).map((line) => line.productId)),
+    ).toEqual(new Set(REACHABLE.map((key) => vis[key].id)));
+  });
+
   it('refuses public quotes for unreachable products while internal callers still price them', async () => {
     for (const key of VIS) {
       const quote = await request(app)

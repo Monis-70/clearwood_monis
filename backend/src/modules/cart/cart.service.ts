@@ -354,10 +354,13 @@ export const cartService = {
    *
    * When only option values are given, the variant is resolved by Prompt 7's availability matrix —
    * this prompt does not re-derive variants from attribute values.
+   *
+   * A-050 - a line is any REACHABLE product (PROJECT_CONTEXT §45: its own page, explicit links,
+   * the wishlist and the cart), CATALOG_ONLY included, not only the search set.
    */
   async resolveLine(input: CartAddItemInput) {
     const product = input.productId
-      ? await storefrontRepository.findIndexableById(input.productId)
+      ? await storefrontRepository.findDetailById(input.productId)
       : await this.findBySlug(input.slug!);
 
     if (!product) {
@@ -462,7 +465,7 @@ export const cartService = {
 
   async findBySlug(slug: string) {
     const card = await storefrontRepository.findCardBySlug(slug);
-    return card ? storefrontRepository.findIndexableById(card.id) : null;
+    return card ? storefrontRepository.findDetailById(card.id) : null;
   },
 
   /**
