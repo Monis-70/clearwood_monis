@@ -9,6 +9,7 @@ import {
   faqCategoryCreateSchema,
   faqCategoryUpdateSchema,
   faqCreateSchema,
+  faqListQuerySchema,
   faqPublicQuerySchema,
   faqUpdateSchema,
   helpArticleCreateSchema,
@@ -168,7 +169,12 @@ for (const entry of [
     summary: 'Admin: create a FAQ category',
     body: faqCategoryCreateSchema,
   },
-  { method: 'get' as const, path: '/cms/faqs', summary: 'Admin: list FAQs' },
+  {
+    method: 'get' as const,
+    path: '/cms/faqs',
+    summary: 'Admin: list FAQs',
+    query: faqListQuerySchema,
+  },
   {
     method: 'post' as const,
     path: '/cms/faqs',
@@ -360,6 +366,7 @@ adminFaqRouter.get(
   '/cms/faqs',
   authenticate('ADMIN'),
   requirePermission('cms.faq.read'),
+  validate({ query: faqListQuerySchema }),
   asyncHandler(adminFaqController.list),
 );
 

@@ -287,8 +287,12 @@ GET {{admin}}/cms/banners
 ### Impressions and clicks for one.
 GET {{admin}}/cms/banners/REPLACE_WITH_BANNER_ID/stats
 
-### FAQs.
+### FAQs, inactive ones included.
 GET {{admin}}/cms/faqs
+
+### Narrowed by visibility (GLOBAL, PRODUCT, CATEGORY, ORDER, SHIPPING, PAYMENT, WARRANTY or CARE)
+### and FAQ category (its id). Any other value answers 422 VALIDATION_ERROR naming the key.
+GET {{admin}}/cms/faqs?visibility=SHIPPING&categoryId=REPLACE_WITH_FAQ_CATEGORY_ID
 
 ### Help articles, drafts included.
 GET {{admin}}/cms/help/articles

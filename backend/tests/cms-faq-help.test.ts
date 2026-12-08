@@ -466,4 +466,29 @@ describe('the admin lists check their filters (R2, A-073 class)', () => {
       ['categoryId=not%20an%20id', 'categoryId'],
     ]);
   });
+
+  it('narrows FAQs by visibility and category, and refuses a filter it cannot read', async () => {
+    const shipping = await get(contentManager, '/cms/faqs?visibility=SHIPPING');
+    expect(shipping.status, JSON.stringify(shipping.body)).toBe(200);
+    expect(shipping.body.data.length).toBeGreaterThan(0);
+    for (const faq of shipping.body.data as { visibility: string }[]) {
+      expect(faq.visibility).toBe('SHIPPING');
+    }
+
+    const grouped = await prisma.faq.findFirstOrThrow({
+      where: { deletedAt: null, faqCategoryId: { not: null } },
+    });
+    const inGroup = await get(contentManager, `/cms/faqs?categoryId=${grouped.faqCategoryId}`);
+    expect(inGroup.status, JSON.stringify(inGroup.body)).toBe(200);
+    const listed = inGroup.body.data as { id: string; faqCategoryId: string }[];
+    expect(listed.map((faq) => faq.id)).toContain(grouped.id);
+    for (const faq of listed) expect(faq.faqCategoryId).toBe(grouped.faqCategoryId);
+
+    await expectRefused('/cms/faqs', [
+      ['visibility=HIDDEN', 'visibility'],
+      ['visibility=', 'visibility'],
+      ['categoryId[gt]=a', 'categoryId'],
+      [`categoryId=${'c'.repeat(65)}`, 'categoryId'],
+    ]);
+  });
 });

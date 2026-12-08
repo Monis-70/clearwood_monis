@@ -298,6 +298,13 @@ export const faqPublicQuerySchema = z
   .strict();
 export type FaqPublicQuery = z.infer<typeof faqPublicQuerySchema>;
 
+/** `GET /admin/cms/faqs`: every FAQ, inactive ones too, narrowed by these (A-073). */
+export const faqListQuerySchema = z.object({
+  visibility: z.enum(FAQ_VISIBILITIES).optional(),
+  categoryId: idSchema.optional(),
+});
+export type FaqListQuery = z.infer<typeof faqListQuerySchema>;
+
 export const helpfulVoteSchema = z.object({ helpful: z.boolean() }).strict();
 export type HelpfulVoteInput = z.infer<typeof helpfulVoteSchema>;
 

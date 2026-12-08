@@ -5,6 +5,7 @@ import type {
   FaqCategoryCreateInput,
   FaqCategoryUpdateInput,
   FaqCreateInput,
+  FaqListQuery,
   FaqPublicQuery,
   FaqUpdateInput,
   HelpArticleCreateInput,
@@ -108,7 +109,7 @@ export const adminFaqController = {
   },
 
   async list(req: Request, res: Response): Promise<void> {
-    const query = req.query as { visibility?: string; categoryId?: string };
+    const query = req.query as unknown as FaqListQuery;
     ok(res, await faqService.list({ ...query, includeInactive: true }));
   },
 
