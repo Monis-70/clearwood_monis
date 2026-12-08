@@ -1,7 +1,11 @@
+import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/app';
+import { requestScopeContext } from '../src/middleware';
+import { uploadMiddleware } from '../src/middleware/upload';
+import { requestScope } from '../src/utils/requestScope';
 
 import { mountedHandlers } from './helpers/handlers';
 import { mountedRoutes } from './helpers/routes';
@@ -121,4 +125,31 @@ describe('every mounted GET responds', () => {
       `These routes never responded — almost certainly a middleware factory mounted bare:\n${stalled.join('\n')}`,
     ).toEqual([]);
   }, 300_000);
+});
+
+/**
+ * A-132 - what the request scope holds (the per-request memo, the query counter, the request's
+ * deadline) lives in the request's async context. multer resumes the chain from busboy's stream
+ * callbacks, so a handler after an upload ran outside that context and lost all three.
+ */
+describe('the request scope survives a multipart upload (A-132)', () => {
+  it('is still active in the handler after uploadMiddleware', async () => {
+    const probe = express();
+    probe.use(requestScopeContext);
+    probe.post('/upload', uploadMiddleware.array('files'), (req, res) => {
+      res.json({
+        active: requestScope.active(),
+        files: (req.files as Express.Multer.File[] | undefined)?.length ?? 0,
+      });
+    });
+
+    const response = await request(probe)
+      .post('/upload')
+      .attach('files', Buffer.from('slug,name\nscope-probe,Scope Probe\n'), 'probe.csv');
+
+    expect(response.status).toBe(200);
+    // G1: the upload itself went through, so the handler ran after multer read the body.
+    expect(response.body.files).toBe(1);
+    expect(response.body.active).toBe(true);
+  });
 });

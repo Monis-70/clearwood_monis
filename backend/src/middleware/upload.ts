@@ -1,3 +1,6 @@
+import { AsyncResource } from 'node:async_hooks';
+
+import type { RequestHandler } from 'express';
 import multer from 'multer';
 
 import { env, maxUploadBytes } from '../config/env';
@@ -8,7 +11,7 @@ import { AppError } from '../utils/AppError';
  * for magic-byte sniffing, checksumming and sharp. The size cap is enforced here AND again in the
  * validator, because multer's limit only covers what reached this process.
  */
-export const uploadMiddleware = multer({
+const multerUpload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: maxUploadBytes,
@@ -16,6 +19,19 @@ export const uploadMiddleware = multer({
     fields: 20,
   },
 });
+
+/**
+ * multer resumes the chain from busboy's stream callbacks, outside the request's async context, so
+ * every handler after an upload lost what that context holds: the per-request memo
+ * (`requestScope`), the query counter and the request's deadline (A-132). Binding `next` to the
+ * context the upload was entered in carries them across.
+ */
+export const uploadMiddleware = {
+  array(field: string, maxCount?: number): RequestHandler {
+    const upload = multerUpload.array(field, maxCount);
+    return (req, res, next) => upload(req, res, AsyncResource.bind(next));
+  },
+};
 
 /** Translates multer's own errors into the standard envelope (R3/R4). */
 export function toUploadError(error: unknown): unknown {
