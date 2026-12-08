@@ -74,8 +74,9 @@ export interface PurgedPage {
 
 /**
  * The guest sessions among `sessionIds` with anything stored at or after `since`: a product viewed,
- * a list or one of its items changed, a cart opened (cart.service `markGuestActive`). Every guest
- * request that slides the cookie stores one of these, so a session with none has no live cookie.
+ * a list or one of its items changed, a cart opened (cart.service `markGuestActive`). Only a guest
+ * request that succeeded slides the cookie (A-202), and each stores one of these or records its
+ * visit, so a session with none has no live cookie.
  */
 async function liveGuestSessions(
   sessionIds: readonly (string | null)[],

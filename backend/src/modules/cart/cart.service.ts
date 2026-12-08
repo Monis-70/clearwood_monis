@@ -96,12 +96,12 @@ export const cartService = {
   },
 
   /**
-   * A-114 - every guest request that opens the cart slides the guest's cookie, so it is the
-   * session's activity even when it changes nothing (validating, starting a checkout, a write that
-   * is refused). Recorded at most once a step: the retention purge measures a guest session by what
+   * A-114 - every guest request that opens the cart and succeeds slides the guest's cookie (A-202),
+   * so it is the session's activity even when it changes nothing (validating, starting a
+   * checkout). Recorded at most once a step: the retention purge measures a guest session by what
    * it stored, and must never forget what a live cookie can still read.
    */
-  async markGuestActive(owner: CartOwner, cart: CartWithItems): Promise<void> {
+  async markGuestActive(owner: Pick<CartOwner, 'customerId'>, cart: CartWithItems): Promise<void> {
     if (owner.customerId || !isGuestActivityStale(cart.updatedAt)) return;
     await cartRepository.markSeen(cart.id);
   },

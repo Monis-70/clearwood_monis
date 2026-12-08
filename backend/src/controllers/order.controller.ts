@@ -46,7 +46,7 @@ import { orderRepository } from '../repositories/order.repository';
 import { webhookEventRepository } from '../repositories/payment.repository';
 import { AppError } from '../utils/AppError';
 import { requestContext } from '../utils/requestContext';
-import { created, ok, paginated } from '../utils/response';
+import { created, ok, onSuccess, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
 
@@ -60,10 +60,13 @@ function requireCustomer(req: Request): string {
   return customerId;
 }
 
-/** A guest checks out with the same signed cart cookie they have been shopping with. */
+/**
+ * A guest checks out with the same signed cart cookie they have been shopping with. A-202: given
+ * `res`, the cookie is renewed only once the request has succeeded (a refused one stores nothing).
+ */
 function ownerOf(req: Request, res?: Response): CheckoutOwner {
   const owner = cartIdentity.resolve(req);
-  if (res && !owner.customerId) cartIdentity.persist(res, owner);
+  if (res && !owner.customerId) onSuccess(res, () => cartIdentity.persist(res, owner));
   return { customerId: owner.customerId, sessionId: owner.sessionId };
 }
 

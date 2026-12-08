@@ -67,9 +67,10 @@ export function isGuestActivityStale(at: Date, now: Date = new Date()): boolean 
 
 /**
  * A-114 - a guest session with nothing stored at or after this instant has no cookie left that a
- * browser can use: the cookie lives CART_GUEST_TTL_DAYS from the request that last slid it, and
- * that request stored something, or found it stored, no more than a step before. The retention
- * purge forgets such a session's wishlists and recently viewed products.
+ * browser can use: the cookie lives CART_GUEST_TTL_DAYS from the request that last slid it, only a
+ * request that succeeded slides it (A-202), and that request stored something, or found it stored,
+ * no more than a step before. The retention purge forgets such a session's wishlists and recently
+ * viewed products.
  */
 export function guestSessionsIdleBefore(now: Date): Date {
   return new Date(now.getTime() - ttlMs() - GUEST_ACTIVITY_STEP_MS);
@@ -129,7 +130,10 @@ export const cartIdentity = {
     return { customerId: null, sessionId, isNewSession: false };
   },
 
-  /** Writes the cookie only when a guest write actually happened. Refreshes the TTL on every use. */
+  /**
+   * Writes the cookie, refreshing its TTL. A-202: the controllers call it only once a guest write
+   * has succeeded (`onSuccess`), never for a refused one, which stores nothing.
+   */
   persist(res: Response, owner: CartOwner): void {
     if (!owner.sessionId) return;
 

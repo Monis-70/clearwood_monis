@@ -44,7 +44,11 @@ import { shippingService } from '../pricing/shipping.service';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
 import { refundService } from '../payments/refund/refund.service';
 import { splitService } from '../payments/split/split.service';
-import { addressRepository, type CartWithItems } from '../../repositories/cart.repository';
+import {
+  addressRepository,
+  cartRepository,
+  type CartWithItems,
+} from '../../repositories/cart.repository';
 import {
   checkoutSessionRepository,
   orderRepository,
@@ -484,7 +488,12 @@ export const checkoutService = {
     if (session.orderId) {
       // Idempotent by nature: the same session must never create two orders.
       const existing = await orderRepository.findById(session.orderId);
-      if (existing) return this.toPlaceResult(existing, session.contactEmail);
+      if (existing) {
+        // A-202: answering again renews a guest's cookie, so the answer is the session's activity.
+        const cart = await cartRepository.findById(session.cartId);
+        if (cart) await cartService.markGuestActive(owner, cart);
+        return this.toPlaceResult(existing, session.contactEmail);
+      }
     }
 
     const claimed = await checkoutSessionRepository.claimForPlacement(

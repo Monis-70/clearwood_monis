@@ -156,15 +156,74 @@ const wishlist = (
     include: { items: true },
   });
 
-/** The guest cookie a response set (`<session>.<expiry>.<signature>`), and the session it names. */
-function guestCookieOf(response: request.Response): { cookie: string; sessionId: string } {
+/** The guest cookie a response set (`<session>.<expiry>.<signature>`), if it set one. */
+function setGuestCookie(response: request.Response): string | null {
   const raw = response.headers['set-cookie'] as string[] | string | undefined;
   const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
-  const cookie = cookies
-    .find((value) => value.startsWith(`${env.CART_COOKIE_NAME}=`))
-    ?.split(';')[0];
-  expect(cookie, 'the response set the guest cookie').toBeDefined();
+  const set = cookies.find((value) => value.startsWith(`${env.CART_COOKIE_NAME}=`));
+  return set ? set.split(';')[0]! : null;
+}
+
+/** The guest cookie a response set, and the session it names. */
+function guestCookieOf(response: request.Response): { cookie: string; sessionId: string } {
+  const cookie = setGuestCookie(response);
+  expect(cookie, 'the response set the guest cookie').not.toBeNull();
   return { cookie: cookie!, sessionId: cookie!.split('=')[1]!.split('.')[0]! };
+}
+
+/**
+ * A-202 - a browser in a scenario counted in days. It sends the last guest cookie a response set,
+ * which lasts as long as the server signed it for, counted from the day it was set.
+ */
+class GuestBrowser {
+  cookie = '';
+  private lastsUntilDay = Number.NEGATIVE_INFINITY;
+
+  take(response: request.Response, day: number): request.Response {
+    const cookie = setGuestCookie(response);
+    if (cookie) {
+      const expiresAtMs = Number(cookie.split('=')[1]!.split('.')[1]);
+      this.cookie = cookie;
+      this.lastsUntilDay = day + (expiresAtMs - Date.now()) / DAY;
+    }
+    return response;
+  }
+
+  readsOn(day: number): boolean {
+    return this.cookie !== '' && day < this.lastsUntilDay;
+  }
+
+  get sessionId(): string {
+    return this.cookie.split('=')[1]!.split('.')[0]!;
+  }
+}
+
+/** The scenario's clock moves on: a guest session's stored rows move `days` into the past. */
+async function age(sessionId: string, days: number): Promise<void> {
+  const back = (at: Date): Date => new Date(at.getTime() - days * DAY);
+  const lists = await prisma.wishlist.findMany({ where: { sessionId }, include: { items: true } });
+  for (const list of lists) {
+    await prisma.wishlist.update({
+      where: { id: list.id },
+      data: { createdAt: back(list.createdAt), updatedAt: back(list.updatedAt) },
+    });
+    for (const item of list.items) {
+      await prisma.wishlistItem.update({
+        where: { id: item.id },
+        data: {
+          addedAt: back(item.addedAt),
+          createdAt: back(item.createdAt),
+          updatedAt: back(item.updatedAt),
+        },
+      });
+    }
+  }
+  for (const view of await prisma.recentlyViewed.findMany({ where: { sessionId } })) {
+    await prisma.recentlyViewed.update({
+      where: { id: view.id },
+      data: { viewedAt: back(view.viewedAt), createdAt: back(view.createdAt) },
+    });
+  }
 }
 
 /** Rows past their retention, and rows inside it, per table, as the purge must leave them. */
@@ -752,6 +811,124 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     ).flatMap((row) => (JSON.parse(row.payloadJson) as { productIds: string[] }).productIds);
     expect(announced).toContain(held.id);
     expect(announced).not.toContain(forgotten.id);
+  });
+
+  it('never takes the rows a guest cookie still reads: a refused save renews no cookie (A-202)', async () => {
+    // The review's scenario. Day 0: three guests keep a list and view a product.
+    const guests = {
+      refused: new GuestBrowser(),
+      saved: new GuestBrowser(),
+      silent: new GuestBrowser(),
+    };
+    const lists: Record<string, string> = {};
+    for (const [name, browser] of Object.entries(guests)) {
+      const first = browser.take(await request(app).get('/api/v1/wishlists'), 0);
+      expect(first.status).toBe(200);
+      lists[name] = (first.body as { data: { id: string }[] }).data[0]!.id;
+      await viewed({ sessionId: browser.sessionId }, new Date());
+      await age(browser.sessionId, 20);
+    }
+
+    // Day 20: one guest's saves are refused - their list is full, then a list that is not theirs.
+    await prisma.wishlist.update({
+      where: { id: lists.refused! },
+      data: { itemCount: env.WISHLIST_MAX_ITEMS, updatedAt: ago(20 * DAY) },
+    });
+    for (const url of [
+      `/api/v1/wishlists/${lists.refused!}/items`,
+      `/api/v1/wishlists/missing-${unique()}/items`,
+    ]) {
+      const refusal = await request(app)
+        .post(url)
+        .set('Cookie', guests.refused.cookie)
+        .send({ productId: `product-${unique()}` });
+      expect([404, 422]).toContain(refusal.status);
+      guests.refused.take(refusal, 20);
+    }
+    // Another guest's save succeeds and is stored.
+    const renamed = await request(app)
+      .patch(`/api/v1/wishlists/${lists.saved!}`)
+      .set('Cookie', guests.saved.cookie)
+      .send({ name: 'Day twenty', version: 0 });
+    expect(renamed.status).toBe(200);
+    guests.saved.take(renamed, 20);
+
+    // Day 31: the purge runs.
+    for (const browser of Object.values(guests)) await age(browser.sessionId, 11);
+    await purge();
+
+    // Whatever cookie a browser still holds reads every row it read before the purge.
+    for (const [name, browser] of Object.entries(guests)) {
+      const rows =
+        (await prisma.wishlist.count({ where: { id: lists[name]! } })) +
+        (await prisma.recentlyViewed.count({ where: { sessionId: browser.sessionId } }));
+      expect(rows, `${name}: the list and the product viewed`).toBe(browser.readsOn(31) ? 2 : 0);
+    }
+    // The save that succeeded kept its guest's rows; the refused ones kept the day-0 cookie, which
+    // expired at day 30, so that guest's rows went like those of the guest who never came back.
+    expect(guests.saved.readsOn(31)).toBe(true);
+    expect(guests.refused.readsOn(31)).toBe(false);
+    expect(guests.silent.readsOn(31)).toBe(false);
+  });
+
+  it('sets no guest cookie on a refused request, first visit or not, and records an empty item patch like any change (A-202)', async () => {
+    const guest = new GuestBrowser();
+    const first = guest.take(await request(app).get('/api/v1/wishlists'), 0);
+    expect(setGuestCookie(first) !== null, 'a request that succeeded sets it').toBe(true);
+    const listId = (first.body as { data: { id: string }[] }).data[0]!.id;
+    const fullList = await wishlist({ sessionId: guest.sessionId }, new Date(), { items: 1 });
+    await prisma.wishlist.update({
+      where: { id: fullList.id },
+      data: { itemCount: env.WISHLIST_MAX_ITEMS },
+    });
+    const product = { productId: `product-${unique()}` };
+
+    const refusals: Array<[string, () => request.Test]> = [
+      [
+        'a list that is not theirs',
+        () => request(app).post(`/api/v1/wishlists/missing-${unique()}/items`).send(product),
+      ],
+      [
+        'a full list',
+        () => request(app).post(`/api/v1/wishlists/${fullList.id}/items`).send(product),
+      ],
+      [
+        'a stale version',
+        () =>
+          request(app).patch(`/api/v1/wishlists/${listId}`).send({ name: 'Stale', version: 99 }),
+      ],
+      ['the default list deleted', () => request(app).delete(`/api/v1/wishlists/${listId}`)],
+      [
+        'a product that does not exist',
+        () =>
+          request(app)
+            .post('/api/v1/cart/items')
+            .send({ ...product, qty: 1 }),
+      ],
+    ];
+    for (const [refusal, send] of refusals) {
+      const response = await send().set('Cookie', guest.cookie);
+      expect(response.status, refusal).toBeGreaterThanOrEqual(400);
+      expect(setGuestCookie(response) !== null, `${refusal}: a cookie renewed`).toBe(false);
+    }
+    // A first visit whose request is refused gets no cookie either.
+    const stranger = await request(app)
+      .post('/api/v1/cart/items')
+      .send({ ...product, qty: 1 });
+    expect(stranger.status).toBeGreaterThanOrEqual(400);
+    expect(setGuestCookie(stranger) !== null, 'a first visit refused: a cookie minted').toBe(false);
+
+    // An item patch that changes nothing still succeeds and renews the cookie, so it is recorded.
+    const item = fullList.items[0]!;
+    await prisma.wishlistItem.update({ where: { id: item.id }, data: { updatedAt: ago(3 * DAY) } });
+    const patched = await request(app)
+      .patch(`/api/v1/wishlists/${fullList.id}/items/${item.id}`)
+      .set('Cookie', guest.cookie)
+      .send({});
+    expect(patched.status).toBe(200);
+    expect(setGuestCookie(patched) !== null).toBe(true);
+    const recorded = await prisma.wishlistItem.findUniqueOrThrow({ where: { id: item.id } });
+    expect(recorded.updatedAt.getTime()).toBeGreaterThan(Date.now() - MINUTE);
   });
 
   it('pages past the rows of sessions still in use within one run, a bounded batch at a time', async () => {

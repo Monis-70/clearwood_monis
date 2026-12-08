@@ -1221,6 +1221,38 @@ describe('cash on delivery', () => {
 
 /* ------------------------------------------- A-003: one order per session */
 
+describe('the guest cookie on checkout (A-202)', () => {
+  it('is renewed only by a placement that succeeded, and a placement answered again records the visit', async () => {
+    const order = await placeOrder();
+    const guestCookieSet = (response: request.Response) =>
+      cookiesOf(response).some((value) => value.startsWith('cw_cart='));
+
+    // A refused placement stores nothing, so it renews nothing.
+    const refused = await order.shopper.post(`/checkout/missing-${Date.now().toString(36)}/place`, {
+      paymentProvider: 'RAZORPAY',
+    });
+    expect(refused.status).toBe(404);
+    expect(guestCookieSet(refused)).toBe(false);
+
+    // The same placement answered again renews the cookie, so the visit is the session's activity.
+    const session = await prisma.checkoutSession.findUniqueOrThrow({
+      where: { id: order.sessionId },
+    });
+    await prisma.cart.update({
+      where: { id: session.cartId },
+      data: { updatedAt: new Date(Date.now() - 3 * 86_400_000) },
+    });
+    const again = await order.shopper.post(`/checkout/${order.sessionId}/place`, {
+      paymentProvider: 'RAZORPAY',
+    });
+    expect(again.status).toBe(201);
+    expect(again.body.data.orderId).toBe(order.orderId);
+    expect(guestCookieSet(again)).toBe(true);
+    const cart = await prisma.cart.findUniqueOrThrow({ where: { id: session.cartId } });
+    expect(cart.updatedAt.getTime()).toBeGreaterThan(Date.now() - 60_000);
+  });
+});
+
 describe('one order per checkout session (A-003)', () => {
   const SLUG = 'mahseer-counter-stool';
 

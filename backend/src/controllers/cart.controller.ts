@@ -33,7 +33,7 @@ import { recentlyViewedService } from '../modules/cart/recentlyViewed.service';
 import { wishlistService } from '../modules/wishlist/wishlist.service';
 import type { CartWithItems } from '../repositories/cart.repository';
 import { AppError } from '../utils/AppError';
-import { ok, paginated } from '../utils/response';
+import { ok, onSuccess, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the owner, call a service, answer through the one envelope. */
 
@@ -47,10 +47,14 @@ function requireCustomer(req: Request): string {
   return customerId;
 }
 
-/** A write path may mint a guest session; the cookie is only persisted once something was stored. */
+/**
+ * A write path may mint a guest session. A-202: the cookie is written (minted or renewed) only once
+ * the write has succeeded - a refused one stores nothing, so it must not keep the guest's rows
+ * readable for longer than the retention purge measures (`lifecycle.repository` `liveGuestSessions`).
+ */
 function ownerForWrite(req: Request, res: Response): CartOwner {
   const owner = cartIdentity.resolve(req);
-  if (!owner.customerId) cartIdentity.persist(res, owner);
+  if (!owner.customerId) onSuccess(res, () => cartIdentity.persist(res, owner));
   return owner;
 }
 

@@ -216,6 +216,9 @@ export const wishlistService = {
       ...(input.priority === undefined ? {} : { priority: input.priority }),
       ...(input.note === undefined ? {} : { note: input.note ?? null }),
       ...(input.position === undefined ? {} : { position: input.position }),
+      // A-202: a patch that changes nothing still succeeds and renews a guest's cookie, so it is
+      // recorded like any change (an empty update would write nothing).
+      updatedAt: new Date(),
     });
 
     return this.toDto(await this.owned(owner, list.id));
