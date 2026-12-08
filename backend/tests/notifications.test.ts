@@ -345,6 +345,8 @@ describe('a notification failure never fails the business operation', () => {
 
   it('records an attempt for both ORDER_PLACED and ORDER_CONFIRMED', async () => {
     const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    // A-085 (S2) - "order placed" is an outbox row of the placement, delivered after its commit.
+    await outbox.settled();
 
     const logs = await prisma.notificationLog.findMany({ where: { orderId: order.orderId } });
     const events = logs.map((log) => log.event);

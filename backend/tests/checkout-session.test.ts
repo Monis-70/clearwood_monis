@@ -12,6 +12,7 @@ import {
   type MockPaymentDriver,
   type PaymentHttpClient,
 } from '../src/drivers/payment';
+import { outbox } from '../src/events/outbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
 import { orderService } from '../src/modules/orders/order.service';
@@ -2127,5 +2128,53 @@ describe('guest cash on delivery is capped and can ask for a confirmed number (A
       isAvailable: true,
       unavailableCode: null,
     });
+  });
+});
+
+/* ----------- A-085 class (S2): "order placed" and "payment failed" commit with their change */
+
+describe("an order's placed and payment-failed messages commit with the change that owes them (A-085 class)", () => {
+  /** The order's `notification.order` outbox rows, and the messages they sent once delivered. */
+  async function messagesOf(orderId: string) {
+    await outbox.settled();
+    const rows = await prisma.outboxEvent.findMany({
+      where: { topic: 'notification.order', aggregateId: orderId },
+    });
+    const logs = await prisma.notificationLog.findMany({ where: { orderId } });
+    return {
+      rows: rows.map((row) => ({
+        key: row.dedupeKey,
+        event: (JSON.parse(row.payloadJson) as { event: string }).event,
+      })),
+      sent: logs.map((log) => log.event).sort(),
+    };
+  }
+
+  it('writes "order placed" with the placement and "payment failed" with the failure, once', async () => {
+    const ready = await readySession('pathshala-study-chair');
+    mock.setScenario('timeout');
+    try {
+      expect((await place(ready.shopper, ready.session.id, 'RAZORPAY')).status).toBe(504);
+    } finally {
+      mock.setScenario('success');
+    }
+    const order = await prisma.order.findFirstOrThrow({ where: { cartId: ready.session.cartId } });
+    expect(order.status).toBe('PAYMENT_FAILED');
+
+    // The same failure reported again (the shopper abandons the checkout): nothing new is owed.
+    await checkoutService.failOrder((await orderRepository.findById(order.id))!, 'ABANDONED');
+
+    const { rows, sent } = await messagesOf(order.id);
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        { key: `notify:ORDER_PLACED:${order.id}`, event: 'ORDER_PLACED' },
+        {
+          key: expect.stringMatching(new RegExp(`^notify:PAYMENT_FAILED:${order.id}:`)),
+          event: 'PAYMENT_FAILED',
+        },
+      ]),
+    );
+    expect(sent).toEqual(['ORDER_PLACED', 'PAYMENT_FAILED']);
   });
 });

@@ -80,9 +80,17 @@ export interface OutboxPayloads {
   };
 }
 
-/** A-085 - the order messages a status change sends through the outbox. */
+/**
+ * A-085 - the order messages a change sends through the outbox: its parcels' progress and its
+ * cancel, and (S2) its placement and a failed payment.
+ */
 export type OrderNotificationEvent =
-  'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED' | 'ORDER_CANCELLED';
+  | 'ORDER_PLACED'
+  | 'PAYMENT_FAILED'
+  | 'ORDER_SHIPPED'
+  | 'OUT_FOR_DELIVERY'
+  | 'ORDER_DELIVERED'
+  | 'ORDER_CANCELLED';
 
 export type OutboxTopic = keyof OutboxPayloads;
 

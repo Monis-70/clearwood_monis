@@ -32,7 +32,7 @@ import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { payment as paymentDriver } from '../../container';
 import type { ProviderPayment } from '../../drivers/payment';
-import { runInTransaction, type OutboxTx } from '../../events/outbox';
+import { outbox, runInTransaction, type OutboxTx } from '../../events/outbox';
 import { cartService } from '../cart/cart.service';
 import { cartPricingService } from '../cart/cartPricing.service';
 import { cartValidationService } from '../cart/cartValidation.service';
@@ -61,7 +61,6 @@ import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { auditService } from '../auth/audit.service';
 import { otpService } from '../auth/otp.service';
-import { notificationService } from '../notifications/notification.service';
 
 import { codLimits, isPhoneVerified, maskPhone, type CodCapKind } from './codLimits';
 import { orderNumberService } from './orderNumber.service';
@@ -1134,12 +1133,21 @@ export const checkoutService = {
       note: reason,
       actorType: 'SYSTEM',
       data: { paymentStatus: 'FAILED' },
+      // A-085 (S2) - the customer's message commits with the failure, by the caller that made it:
+      // keyed by the order as it failed, so a later failure after another attempt is a new one.
+      within: async (tx) => {
+        await outbox.enqueue(tx, {
+          topic: 'notification.order',
+          aggregateType: 'Order',
+          aggregateId: order.id,
+          payload: { event: 'PAYMENT_FAILED', orderId: order.id, shipmentId: null, context: {} },
+          dedupeKey: `notify:PAYMENT_FAILED:${order.id}:${order.version}`,
+        });
+      },
     });
     if (!failed) return (await orderRepository.findById(order.id))!;
 
     await this.releaseHolds(failed, reason);
-
-    await notificationService.dispatch('PAYMENT_FAILED', { orderId: failed.id });
 
     return failed;
   },
@@ -1971,6 +1979,19 @@ export const checkoutService = {
             { sessionId: session.id },
           );
         }
+
+        // A-085 (S2) - "order placed" commits with the order. A cash-on-delivery order is
+        // confirmed at once and its confirmation is its only email (A-183): "we will confirm it
+        // as soon as the payment is settled" would not be true of it.
+        if (args.provider !== 'COD') {
+          await outbox.enqueue(tx, {
+            topic: 'notification.order',
+            aggregateType: 'Order',
+            aggregateId: created.id,
+            payload: { event: 'ORDER_PLACED', orderId: created.id, shipmentId: null, context: {} },
+            dedupeKey: `notify:ORDER_PLACED:${created.id}`,
+          });
+        }
         return created;
       },
       {
@@ -1982,13 +2003,6 @@ export const checkoutService = {
     );
 
     logger.info({ orderId: order.id, orderNumber }, 'order placed, awaiting payment');
-
-    // After the commit, and unable to fail the placement. See notification.service. A
-    // cash-on-delivery order is confirmed at once and its confirmation is its only email (A-183):
-    // "we will confirm it as soon as the payment is settled" would not be true of it.
-    if (args.provider !== 'COD') {
-      await notificationService.dispatch('ORDER_PLACED', { orderId: order.id });
-    }
 
     return order;
   },
