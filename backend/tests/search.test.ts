@@ -209,6 +209,8 @@ describe('synonyms', () => {
       .send({ term: 'sofa', synonyms: ['couch'] });
 
     expect(response.status).toBe(409);
+    // UX-58: the refusal names the field that clashed.
+    expect(response.body.error.details).toMatchObject({ field: 'term' });
   });
 });
 
@@ -218,6 +220,7 @@ describe('query hygiene', () => {
 
     expect(response.status).toBe(422);
     expect(response.body.error.code).toBe('SEARCH_QUERY_TOO_SHORT');
+    expect(response.body.error.details).toMatchObject({ field: 'q' });
   });
 
   it('is inert against SQL injection in q', async () => {

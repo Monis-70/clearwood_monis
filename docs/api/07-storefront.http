@@ -116,7 +116,7 @@ GET {{api}}/search?q=3 seater sofa&limit=10
 ### 15. Autocomplete
 GET {{api}}/search/suggest?q=sof
 
-### 16. Too short — expect 422 SEARCH_QUERY_TOO_SHORT
+### 16. Too short — expect 422 SEARCH_QUERY_TOO_SHORT (details.field q)
 GET {{api}}/search?q=s
 
 ### 17. Injection attempt: inert, parameterised, and the table is still there

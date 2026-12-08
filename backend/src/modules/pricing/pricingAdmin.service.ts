@@ -99,8 +99,12 @@ export const customerGroupService = {
 
   async create(input: CustomerGroupCreateInput): Promise<CustomerGroup> {
     const clash = await prisma.customerGroup.count({ where: { code: input.code } });
-    if (clash > 0)
-      throw AppError.conflict('That group code is already in use', { code: input.code });
+    if (clash > 0) {
+      throw AppError.conflict('That group code is already in use', {
+        code: input.code,
+        field: 'code',
+      });
+    }
 
     const group = await runInTransaction(async (tx) => {
       const created = await tx.customerGroup.create({
@@ -227,7 +231,12 @@ export const priceListService = {
 
   async create(input: PriceListCreateInput): Promise<PriceList> {
     const clash = await prisma.priceList.count({ where: { code: input.code } });
-    if (clash > 0) throw AppError.conflict('That price list code is in use', { code: input.code });
+    if (clash > 0) {
+      throw AppError.conflict('That price list code is in use', {
+        code: input.code,
+        field: 'code',
+      });
+    }
 
     const list = await runInTransaction(async (tx) => {
       const created = await tx.priceList.create({
@@ -422,7 +431,8 @@ export const couponAdminService = {
   async create(input: CouponCreateInput): Promise<Coupon> {
     const code = input.code.trim().toUpperCase();
     const clash = await prisma.coupon.count({ where: { code } });
-    if (clash > 0) throw AppError.conflict('That coupon code already exists', { code });
+    if (clash > 0)
+      throw AppError.conflict('That coupon code already exists', { code, field: 'code' });
 
     const { appliesTo, ...rest } = input;
     const coupon = await prisma.coupon.create({
@@ -533,8 +543,12 @@ export const discountRuleService = {
 
   async create(input: DiscountRuleCreateInput): Promise<DiscountRule> {
     const clash = await prisma.discountRule.count({ where: { code: input.code } });
-    if (clash > 0)
-      throw AppError.conflict('That rule code is already in use', { code: input.code });
+    if (clash > 0) {
+      throw AppError.conflict('That rule code is already in use', {
+        code: input.code,
+        field: 'code',
+      });
+    }
 
     const rule = await prisma.discountRule.create({
       data: {
@@ -591,8 +605,12 @@ export const shippingAdminService = {
 
   async createZone(input: ShippingZoneCreateInput): Promise<ShippingZone> {
     const clash = await prisma.shippingZone.count({ where: { code: input.code } });
-    if (clash > 0)
-      throw AppError.conflict('That zone code is already in use', { code: input.code });
+    if (clash > 0) {
+      throw AppError.conflict('That zone code is already in use', {
+        code: input.code,
+        field: 'code',
+      });
+    }
 
     const zone = await prisma.shippingZone.create({ data: input });
     await touchedCheckout();

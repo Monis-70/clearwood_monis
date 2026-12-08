@@ -630,6 +630,35 @@ describe('pricing windows typed in India time (A-082 class)', () => {
   });
 });
 
+describe('a refusal about one pricing field names it (UX-58)', () => {
+  it('names the code another coupon, price list, rule, zone or customer group holds', async () => {
+    const stamp = Date.now().toString(36).toUpperCase();
+    const twice = async (path: string, body: Record<string, unknown>) => {
+      const first = await as(superAdmin).post(`/api/v1/admin/pricing/${path}`).send(body);
+      expect(first.status, JSON.stringify(first.body)).toBe(201);
+      const second = await as(superAdmin).post(`/api/v1/admin/pricing/${path}`).send(body);
+      expect(second.status, `${path}: ${JSON.stringify(second.body)}`).toBe(409);
+      expect(second.body.error.details).toMatchObject({ field: 'code' });
+    };
+
+    await twice('coupons', { code: `TWICE${stamp}`, name: 'Twice', type: 'PERCENT', valueBp: 500 });
+    await twice('price-lists', { code: `PL_${stamp}`, name: 'Twice list', isActive: false });
+    await twice('discount-rules', {
+      code: `DR_${stamp}`,
+      name: 'Twice rule',
+      scope: 'CART',
+      isActive: false,
+      conditions: {
+        match: 'ALL',
+        conditions: [{ field: 'qty', operator: 'GREATER_OR_EQUAL', value: 99 }],
+      },
+      actions: [{ type: 'PERCENT', valueBp: 100 }],
+    });
+    await twice('shipping-zones', { code: `Z_${stamp}`, name: 'Twice zone', isActive: false });
+    await twice('customer-groups', { code: `G_${stamp}`, name: 'Twice group', isActive: false });
+  });
+});
+
 describe('admin pricing CRUD and RBAC', () => {
   it('rejects anonymous and customer-realm callers with 401', async () => {
     expect((await request(app).get('/api/v1/admin/pricing/coupons')).status).toBe(401);

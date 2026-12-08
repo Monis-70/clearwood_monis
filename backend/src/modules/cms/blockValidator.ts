@@ -51,10 +51,14 @@ export const blockValidator = {
    * is batched across a whole page so publishing forty blocks is a handful of queries, not forty.
    */
   validate(type: string, rawInput: unknown, options: ValidateOptions = {}): ValidatedBlock {
+    // A save names the request field a refusal is about (UX-58); the publish gate reports blocks.
+    const field = (name: string) => (options.forPublish ? {} : { field: name });
+
     if (!isBlockType(type)) {
       throw AppError.validation(`Unknown block type "${type}"`, {
         type,
         known: Object.keys(BLOCK_REGISTRY),
+        ...field('type'),
       });
     }
 
@@ -62,12 +66,14 @@ export const blockValidator = {
     const parsed = schema.safeParse(rawInput ?? {});
 
     if (!parsed.success) {
+      const path = parsed.error.issues[0]?.path.join('.') ?? '';
       throw AppError.validation(`Block ${type} has an invalid config`, {
         type,
         issues: parsed.error.issues.map((issue) => ({
           path: issue.path.join('.'),
           message: issue.message,
         })),
+        ...field(path ? `config.${path}` : 'config'),
       });
     }
 
@@ -164,6 +170,7 @@ export const blockValidator = {
           type,
           count,
           max,
+          field: 'type',
         });
       }
     }

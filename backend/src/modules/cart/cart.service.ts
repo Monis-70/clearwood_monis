@@ -368,7 +368,7 @@ export const cartService = {
           missing.length > 0
             ? 'Choose every option before adding this to your cart'
             : 'That combination is not available',
-          { missing, chosen: input.optionValueIds },
+          { missing, chosen: input.optionValueIds, field: 'optionValueIds' },
         );
       }
       variantId = matrix.resolvedVariantId;
@@ -395,7 +395,11 @@ export const cartService = {
         422,
         'VARIANT_OPTIONS_MISMATCH',
         'Those options do not belong to the chosen variant',
-        { variantId, invalid: foreign },
+        {
+          variantId,
+          invalid: foreign,
+          field: `optionValueIds.${input.optionValueIds.indexOf(foreign[0]!)}`,
+        },
       );
     }
 

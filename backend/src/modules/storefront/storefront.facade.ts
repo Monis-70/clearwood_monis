@@ -205,7 +205,7 @@ export const storefrontFacade = {
         422,
         'SEARCH_QUERY_TOO_SHORT',
         `Type at least ${env.SEARCH_MIN_QUERY_LENGTH} characters to search`,
-        { min: env.SEARCH_MIN_QUERY_LENGTH },
+        { min: env.SEARCH_MIN_QUERY_LENGTH, field: 'q' },
       );
     }
 

@@ -387,6 +387,8 @@ describe('list settings', () => {
     expect(response.body.error.details).toEqual({
       key: 'site.contact_phone',
       valueType: 'string',
+      // UX-58: the setting key is the field the request sent.
+      field: 'site.contact_phone',
     });
     expect((await stored('site.contact_phone')).value).toBe(phone);
     expect((await stored('site.usp_lines')).value).toBe(lines);

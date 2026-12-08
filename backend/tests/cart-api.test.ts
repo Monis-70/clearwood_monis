@@ -1083,7 +1083,8 @@ describe('a cart line carries only its variant’s options (A-006)', () => {
       expect(response.status).toBe(422);
       expect(response.body.error).toMatchObject({
         code: 'VARIANT_OPTIONS_MISMATCH',
-        details: { variantId: sofa.variantA, invalid: [valueId] },
+        // UX-58: the first option the variant does not carry, by its place in the list.
+        details: { variantId: sofa.variantA, invalid: [valueId], field: 'optionValueIds.0' },
       });
     } finally {
       await cleanup();

@@ -888,9 +888,22 @@ describe('contract work: the enquiry foundation', () => {
       (await prisma.category.findUniqueOrThrow({ where: { slug: 'custom-hotel-furniture' } })).id,
     );
 
-    expect(
-      (await submit({ formKey: `nobody-${tag}`, name: 'X Y', email: 'x@example.com' })).status,
-    ).toBe(422);
+    const unoffered = await submit({
+      formKey: `nobody-${tag}`,
+      name: 'X Y',
+      email: 'x@example.com',
+    });
+    expect(unoffered.status).toBe(422);
+    // UX-58: each refusal names its field; an unknown category is the shopper's to correct.
+    expect(unoffered.body.error.details).toMatchObject({ field: 'formKey' });
+    const strayCategory = await submit({
+      formKey: 'contract-work',
+      categorySlug: `nowhere-${tag}`,
+      name: 'Asha Rao',
+      email: `asha.${tag}@example.com`,
+    });
+    expect(strayCategory.status).toBe(422);
+    expect(strayCategory.body.error.details).toMatchObject({ field: 'categorySlug' });
     expect((await submit({ formKey: 'contract-work', name: 'No Contact' })).status).toBe(422);
 
     // A filled honeypot is stored for review, never queued.

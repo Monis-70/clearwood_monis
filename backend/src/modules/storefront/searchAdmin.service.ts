@@ -113,7 +113,7 @@ export const searchAdminService = {
     const term = input.term.trim().toLowerCase();
 
     if (await searchSynonymRepository.findByTerm(term)) {
-      throw AppError.conflict(`A synonym for "${term}" already exists`, { term });
+      throw AppError.conflict(`A synonym for "${term}" already exists`, { term, field: 'term' });
     }
 
     const row = await searchSynonymRepository.upsert(term, {

@@ -73,21 +73,30 @@ export const enquiryService = {
     const offeredAtCheckout =
       (await settingService.getValue(ASSISTED_ENQUIRY_FORM_SETTING)) === input.formKey;
     if (!offeredAtCheckout && !(await enquiryRepository.isOfferedFormKey(input.formKey, live))) {
-      throw AppError.validation('This form is not available', { formKey: input.formKey });
+      throw AppError.validation('This form is not available', {
+        formKey: input.formKey,
+        field: 'formKey',
+      });
     }
 
     const categoryId = input.categorySlug
       ? await enquiryRepository.findCategoryId(input.categorySlug)
       : null;
     if (input.categorySlug && (!categoryId || !live.has(categoryId))) {
-      throw AppError.validation('Unknown category', { categorySlug: input.categorySlug });
+      throw AppError.validation('Unknown category', {
+        categorySlug: input.categorySlug,
+        field: 'categorySlug',
+      });
     }
 
     const productId = input.productSlug
       ? await enquiryRepository.findReachableProductId(input.productSlug)
       : null;
     if (input.productSlug && !productId) {
-      throw AppError.validation('Unknown product', { productSlug: input.productSlug });
+      throw AppError.validation('Unknown product', {
+        productSlug: input.productSlug,
+        field: 'productSlug',
+      });
     }
 
     const created = await enquiryRepository.create({
@@ -170,6 +179,7 @@ export const enquiryService = {
     if (input.assignedToId && !(await enquiryRepository.findActiveAdmin(input.assignedToId))) {
       throw AppError.validation('Assign enquiries to an active admin who can read them', {
         assignedToId: input.assignedToId,
+        field: 'assignedToId',
       });
     }
 

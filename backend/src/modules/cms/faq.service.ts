@@ -282,6 +282,7 @@ export const helpService = {
       throw AppError.validation(`Help categories may nest ${MAX_HELP_DEPTH + 1} levels deep`, {
         depth,
         max: MAX_HELP_DEPTH,
+        field: 'parentId',
       });
     }
 

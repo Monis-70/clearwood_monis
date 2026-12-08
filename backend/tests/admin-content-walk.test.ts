@@ -521,3 +521,53 @@ describe('a slug clash names its field, so the form can show it on the slug (UX-
     expectSlugTaken(await as.post('/cms/help/articles', { ...article, title: 'Again' }));
   });
 });
+
+describe('every other refusal about one CMS field names it (UX-58)', () => {
+  const pageIds: string[] = [];
+  const itemIds: string[] = [];
+
+  afterAll(async () => {
+    await prisma.page.deleteMany({ where: { id: { in: pageIds } } });
+    await prisma.navigationItem.deleteMany({ where: { id: { in: itemIds } } });
+  });
+
+  const expectField = (response: request.Response, status: number, field: string) => {
+    expect(response.status, JSON.stringify(response.body)).toBe(status);
+    expect(response.body.error.details).toMatchObject({ field });
+  };
+
+  it('on a navigation item, a block and a content setting', async () => {
+    const menus = expectOk(await as.get('/navigation'));
+    const key = (menus[0]?.key ?? 'MAIN') as string;
+    const item = (body: object) => as.post(`/navigation/${key}/items`, body);
+
+    expectField(await item({ label: `Field ${tag}`, type: 'CATEGORY' }), 422, 'categoryId');
+    expectField(await item({ label: `Field ${tag}`, type: 'URL' }), 422, 'url');
+    expectField(
+      await item({ label: `Field ${tag}`, type: 'PAGE', pageSlug: `not-published-${tag}` }),
+      422,
+      'pageSlug',
+    );
+
+    const made = expectOk(await item({ label: `Field ${tag}`, type: 'URL', url: '/faq' }), 201);
+    const id = (
+      made.items ? made.items.find((row: { label: string }) => row.label === `Field ${tag}`) : made
+    ).id as string;
+    itemIds.push(id);
+    expectField(await as.patch(`/navigation/items/${id}`, { parentId: id }), 409, 'parentId');
+
+    const page = expectOk(await as.post('/cms/pages', { slug: `field-${tag}`, title: 'F' }), 201);
+    pageIds.push(page.id);
+    expectField(
+      await as.post(`/cms/pages/${page.id}/blocks`, { type: 'SPACER', config: { heightPx: 999 } }),
+      422,
+      'config.heightPx',
+    );
+
+    expectField(
+      await as.put('/content/settings', { 'payment.cod_enabled': true }),
+      422,
+      'payment.cod_enabled',
+    );
+  });
+});

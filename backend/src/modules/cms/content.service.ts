@@ -283,12 +283,15 @@ export const navigationAdminService = {
 
     switch (type) {
       case 'CATEGORY': {
-        if (!input.categoryId) throw AppError.validation('A CATEGORY item needs a categoryId');
+        if (!input.categoryId) {
+          throw AppError.validation('A CATEGORY item needs a categoryId', { field: 'categoryId' });
+        }
 
         const category = await navigationAdminRepository.categoryExists(input.categoryId);
         if (!category) {
           throw AppError.validation('That category does not exist or is not live', {
             categoryId: input.categoryId,
+            field: 'categoryId',
           });
         }
 
@@ -296,13 +299,17 @@ export const navigationAdminService = {
       }
 
       case 'COLLECTION': {
-        if (!input.collectionId)
-          throw AppError.validation('A COLLECTION item needs a collectionId');
+        if (!input.collectionId) {
+          throw AppError.validation('A COLLECTION item needs a collectionId', {
+            field: 'collectionId',
+          });
+        }
 
         const collection = await navigationAdminRepository.collectionExists(input.collectionId);
         if (!collection) {
           throw AppError.validation('That collection does not exist or is not live', {
             collectionId: input.collectionId,
+            field: 'collectionId',
           });
         }
 
@@ -310,11 +317,16 @@ export const navigationAdminService = {
       }
 
       case 'PAGE': {
-        if (!input.pageSlug) throw AppError.validation('A PAGE item needs a pageSlug');
+        if (!input.pageSlug) {
+          throw AppError.validation('A PAGE item needs a pageSlug', { field: 'pageSlug' });
+        }
 
         const page = await navigationAdminRepository.publishedPage(input.pageSlug);
         if (!page) {
-          throw AppError.validation('That page is not published', { pageSlug: input.pageSlug });
+          throw AppError.validation('That page is not published', {
+            pageSlug: input.pageSlug,
+            field: 'pageSlug',
+          });
         }
 
         // The existing model has no pageId column, so the slug is stored as the url (D-rule: wire
@@ -328,7 +340,11 @@ export const navigationAdminService = {
       }
 
       case 'LEAD_FORM': {
-        if (!input.leadFormKey) throw AppError.validation('A LEAD_FORM item needs a leadFormKey');
+        if (!input.leadFormKey) {
+          throw AppError.validation('A LEAD_FORM item needs a leadFormKey', {
+            field: 'leadFormKey',
+          });
+        }
 
         // 10B registers the forms; any non-empty key is accepted until then.
         return {
@@ -340,7 +356,7 @@ export const navigationAdminService = {
       }
 
       case 'URL': {
-        if (!input.url) throw AppError.validation('A URL item needs a url');
+        if (!input.url) throw AppError.validation('A URL item needs a url', { field: 'url' });
 
         // The schema already refuses anything that is not relative or https, which is what keeps
         // `javascript:` out of the navigation.
@@ -348,7 +364,9 @@ export const navigationAdminService = {
       }
 
       default:
-        throw AppError.validation(`Unknown navigation item type "${String(type)}"`);
+        throw AppError.validation(`Unknown navigation item type "${String(type)}"`, {
+          field: 'type',
+        });
     }
   },
 
@@ -378,6 +396,7 @@ export const navigationAdminService = {
       throw AppError.validation(`Navigation may nest ${MAX_NAV_DEPTH} levels deep`, {
         depth: depth + 1,
         max: MAX_NAV_DEPTH,
+        field: 'parentId',
       });
     }
 
@@ -421,10 +440,14 @@ export const navigationAdminService = {
         throw AppError.validation(`Navigation may nest ${MAX_NAV_DEPTH} levels deep`, {
           depth: depth + 1,
           max: MAX_NAV_DEPTH,
+          field: 'parentId',
         });
       }
       if (parentId === id) {
-        throw new AppError(409, 'NAVIGATION_CYCLE', 'An item cannot be its own parent', { id });
+        throw new AppError(409, 'NAVIGATION_CYCLE', 'An item cannot be its own parent', {
+          id,
+          field: 'parentId',
+        });
       }
     }
 
@@ -525,6 +548,7 @@ export const siteSettingsService = {
       throw AppError.validation('These settings are not editable from the content screen', {
         rejected,
         writable: [...WRITABLE_SETTINGS, ...OPTIONAL_SETTINGS.keys()],
+        field: rejected[0],
       });
     }
 
@@ -536,7 +560,7 @@ export const siteSettingsService = {
       if (OPTIONAL_SETTINGS.has(key)) continue;
       const valueType = typeOf.get(key)?.valueType ?? null;
       if (Array.isArray(value) && valueType !== 'json') {
-        throw AppError.validation(`"${key}" is not a list setting`, { key, valueType });
+        throw AppError.validation(`"${key}" is not a list setting`, { key, valueType, field: key });
       }
     }
 
