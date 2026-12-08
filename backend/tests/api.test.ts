@@ -283,6 +283,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/cart/items/{lineId}/save-for-later',
       '/api/v1/cart/merge',
       '/api/v1/cart/pincode',
+      '/api/v1/cart/price-changes/acknowledge',
       '/api/v1/cart/reorder',
       '/api/v1/cart/summary',
       '/api/v1/cart/validate',

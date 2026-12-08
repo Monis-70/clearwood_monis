@@ -514,6 +514,80 @@ describe('concurrency', () => {
   });
 });
 
+/* ------------------------------------------- A-095: a read never writes, a change stays shown */
+
+describe('price changes stay until the shopper acts on them (A-095)', () => {
+  type Change = { lineId: string; previousUnitPricePaise: number; direction: string };
+
+  /** A line whose snapshot says the shopper last saw it at ₹1, as if the price rose since. */
+  async function pretendSeenAtOneRupee(lineId: string): Promise<void> {
+    await prisma.cartItem.update({
+      where: { id: lineId },
+      data: { addedUnitPricePaise: 100, lastUnitPricePaise: 100 },
+    });
+  }
+
+  it('reads the cart without writing anything, and reports the change on every read', async () => {
+    const guest = new Guest();
+    const added = await guest.post('/cart/items', {
+      productId: table.id,
+      variantId: table.variantA,
+    });
+    const lineId = added.body.data.lines[0].id as string;
+    await pretendSeenAtOneRupee(lineId);
+    const cartBefore = await prisma.cart.findUniqueOrThrow({ where: { id: added.body.data.id } });
+    const lineBefore = await prisma.cartItem.findUniqueOrThrow({ where: { id: lineId } });
+
+    for (const read of [await guest.get('/cart'), await guest.get('/cart')]) {
+      expect(read.status).toBe(200);
+      expect(read.body.data.priceChanges as Change[]).toEqual([
+        expect.objectContaining({ lineId, previousUnitPricePaise: 100, direction: 'UP' }),
+      ]);
+    }
+    expect((await guest.get('/cart/summary')).status).toBe(200);
+
+    // Nothing moved: not the line's snapshot, not the cart's activity clock, quote or version.
+    expect(await prisma.cartItem.findUniqueOrThrow({ where: { id: lineId } })).toEqual(lineBefore);
+    expect(await prisma.cart.findUniqueOrThrow({ where: { id: added.body.data.id } })).toEqual(
+      cartBefore,
+    );
+  });
+
+  it('keeps a change shown until the shopper acknowledges it or changes that line', async () => {
+    const guest = new Guest();
+    await guest.post('/cart/items', { productId: table.id, variantId: table.variantA });
+    const added = await guest.post('/cart/items', {
+      productId: sofa.id,
+      variantId: sofa.variantA,
+    });
+    const lines = added.body.data.lines as { id: string; productId: string }[];
+    const tableLine = lines.find((line) => line.productId === table.id)!.id;
+    const sofaLine = lines.find((line) => line.productId === sofa.id)!.id;
+    await pretendSeenAtOneRupee(tableLine);
+    await pretendSeenAtOneRupee(sofaLine);
+
+    // Changing the sofa line acknowledges the sofa's price, and only the sofa's.
+    const changed = await guest.patch(`/cart/items/${sofaLine}`, { qty: 2 });
+    expect(changed.status).toBe(200);
+    const stillShown = (await guest.get('/cart')).body.data.priceChanges as Change[];
+    expect(stillShown.map((change) => change.lineId)).toEqual([tableLine]);
+
+    // The explicit acknowledgement takes the rest, and the next read agrees.
+    const acknowledged = await guest.post('/cart/price-changes/acknowledge', {});
+    expect(acknowledged.status, JSON.stringify(acknowledged.body)).toBe(200);
+    expect(acknowledged.body.data.priceChanges).toEqual([]);
+    expect(acknowledged.body.data.version).toBeGreaterThan(changed.body.data.version);
+    expect((await guest.get('/cart')).body.data.priceChanges).toEqual([]);
+    const seen = await prisma.cartItem.findUniqueOrThrow({ where: { id: tableLine } });
+    expect(seen.lastUnitPricePaise).toBe(
+      (acknowledged.body.data.lines as { id: string; unitPricePaise: number }[]).find(
+        (line) => line.id === tableLine,
+      )!.unitPricePaise,
+    );
+    expect(seen.lastUnitPricePaise).toBeGreaterThan(100);
+  });
+});
+
 /* ----------------------------------------------------------------- validation */
 
 describe('validation', () => {

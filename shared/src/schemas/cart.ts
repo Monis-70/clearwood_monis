@@ -93,6 +93,15 @@ export type CartMergeInput = z.infer<typeof cartMergeSchema>;
 export const lineParamSchema = z.object({ lineId: idSchema });
 export const moveToWishlistSchema = z.object({ wishlistId: idSchema.optional() });
 
+/**
+ * A-095: the shopper has seen the new prices of these lines (every line when `lineIds` is absent);
+ * `priceChanges` measures from them from now on. A read never acknowledges anything.
+ */
+export const cartAcknowledgePricesSchema = z.object({
+  lineIds: z.array(idSchema).min(1).max(100).optional(),
+});
+export type CartAcknowledgePricesInput = z.infer<typeof cartAcknowledgePricesSchema>;
+
 /* --------------------------------------------------------------- wishlist */
 
 export const wishlistCreateSchema = z.object({

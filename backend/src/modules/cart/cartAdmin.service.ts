@@ -84,7 +84,7 @@ export const cartAdminService = {
     let issues: AdminCartDetailDto['issues'] = [];
 
     try {
-      const quoted = await cartPricingService.quote(cart, { persist: false });
+      const quoted = await cartPricingService.quote(cart);
       breakdown = quoted.breakdown;
       lines = await cartService.linesToDto(cart, 'IN_CART', quoted.byLineId);
       issues = (await cartValidationService.validate(cart)).issues;

@@ -1304,7 +1304,6 @@ export const checkoutService = {
   ): Promise<PriceBreakdown> {
     const { breakdown } = await cartPricingService.quote(cart, {
       customerId,
-      persist: false,
       ...(contact ? { contact } : {}),
       ...(codFeePaise > 0 ? { codFeePaise } : {}),
     });

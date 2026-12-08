@@ -7,6 +7,7 @@ import {
   addressDefaultQuerySchema,
   addressUpdateSchema,
   adminCartListQuerySchema,
+  cartAcknowledgePricesSchema,
   cartAddItemSchema,
   cartCleanupSchema,
   cartCouponSchema,
@@ -153,10 +154,32 @@ registry.registerPath({
   summary: 'The cart, re-priced on every read',
   description:
     'The response always carries a freshly computed PriceBreakdown, the validation issues and a ' +
-    '`priceChanges[]` array describing anything that moved since the line was added. The stored ' +
-    'snapshots on a line are never displayed.',
+    '`priceChanges[]` array describing anything that moved since the shopper last saw the line. ' +
+    'The stored snapshots on a line are never displayed, and a read writes nothing (A-095): a ' +
+    'change stays in `priceChanges` until the shopper changes that line or acknowledges it ' +
+    '(`POST /cart/price-changes/acknowledge`). A line whose product or variant can no longer be ' +
+    'bought answers `availability: UNAVAILABLE`, priced at 0 and outside the totals (A-049).',
   responses: {
     200: jsonContent(successBodySchema(cartSchema), 'Cart'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/cart/price-changes/acknowledge`,
+  tags: ['Cart'],
+  summary: 'The shopper has seen the new prices',
+  description:
+    'A-095: the live prices of `lineIds` (every line when absent) become the ones `priceChanges` ' +
+    'measures from, so those lines leave it. Moves the cart version; takes `If-Match`.',
+  request: {
+    headers: ifMatchHeaders,
+    body: jsonContent(cartAcknowledgePricesSchema, 'Lines'),
+  },
+  responses: {
+    200: jsonContent(successBodySchema(cartSchema), 'Cart'),
+    ...staleCart,
     ...commonErrorResponses,
   },
 });
@@ -823,6 +846,13 @@ cartRouter.post(
 );
 
 cartRouter.delete('/cart/coupon', ...guestGuard, asyncHandler(cartController.removeCoupon));
+
+cartRouter.post(
+  '/cart/price-changes/acknowledge',
+  ...guestGuard,
+  validate({ body: cartAcknowledgePricesSchema }),
+  asyncHandler(cartController.acknowledgePrices),
+);
 
 cartRouter.post(
   '/cart/validate',

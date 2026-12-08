@@ -183,7 +183,6 @@ export const cartValidationService = {
           ...(options.customerId === undefined ? {} : { customerId: options.customerId }),
           ...(options.contact ? { contact: options.contact } : {}),
           facts,
-          persist: false,
         }));
 
       if (

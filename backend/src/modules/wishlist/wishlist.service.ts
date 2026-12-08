@@ -262,7 +262,7 @@ export const wishlistService = {
     await assertBuyable(item, { itemId: item.id });
 
     const cart = await cartService.getOrCreate(owner);
-    await cartService.addItem(cart, {
+    const added = await cartService.addItem(cart, {
       productId: item.productId,
       variantId: item.variantId,
       optionValueIds: await cartService.keepVariantOptions(
@@ -279,6 +279,7 @@ export const wishlistService = {
       wishlist: await this.toDto(await this.owned(owner, list.id)),
       cart: await cartService.toDto(await cartService.reload(cart.id), {
         customerId: owner.customerId,
+        afterWrite: { seen: [added.lineId] },
       }),
     };
   },

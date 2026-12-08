@@ -114,7 +114,11 @@ export const cartService = {
 
   /* ------------------------------------------------------------- mutations */
 
-  async addItem(cart: CartWithItems, input: CartAddItemInput): Promise<CartWithItems> {
+  /** Answers the cart and the line the add made or topped up (A-095: the line the shopper changed). */
+  async addItem(
+    cart: CartWithItems,
+    input: CartAddItemInput,
+  ): Promise<{ cart: CartWithItems; lineId: string }> {
     const resolved = await this.resolveLine(input);
 
     const existingLines = cart.items.filter((item) => item.saveState === 'IN_CART').length;
@@ -142,7 +146,7 @@ export const cartService = {
     // together. Prompt 7 left ProductStat.cartAddCount at zero on purpose; this is where it starts
     // moving, once per add: the counter's row is keyed on the event row. READ COMMITTED, as when
     // these were separate statements: the recount reads every line committed by then.
-    await runInTransaction(
+    const lineId = await runInTransaction(
       async (tx) => {
         const item = await cartRepository.upsertItem(
           cart.id,
@@ -187,11 +191,12 @@ export const cartService = {
           },
           dedupeKey: `cart.item.added:${eventId}`,
         });
+        return item.id;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
 
-    return this.reload(cart.id);
+    return { cart: await this.reload(cart.id), lineId };
   },
 
   async updateItem(
@@ -338,6 +343,26 @@ export const cartService = {
       await cartRepository.touch(cart.id, { couponCode: null, version: { increment: 1 } });
       await cartRepository.recordEvent(cart.id, 'COUPON_REMOVED', { code: cart.couponCode });
     }
+    return this.reload(cart.id);
+  },
+
+  /**
+   * A-095 - the shopper has seen the new prices (all of them, or `lineIds`): they become the ones
+   * the next change is measured from, and leave `priceChanges`. Their own action, so the cart's
+   * version moves; a read never does this.
+   */
+  async acknowledgePrices(
+    cart: CartWithItems,
+    lineIds: readonly string[] | undefined,
+    customerId: string | null,
+  ): Promise<CartWithItems> {
+    const outcome = await cartPricingService.quote(cart, { customerId });
+    await cartRepository.rememberQuote(
+      cart.id,
+      cartPricingService.seenLines(outcome, lineIds ?? 'ALL'),
+      cartPricingService.quoteSeen(outcome),
+      { moveVersion: true },
+    );
     return this.reload(cart.id);
   },
 
@@ -491,19 +516,35 @@ export const cartService = {
    */
   async toDto(
     cart: CartWithItems,
-    options: { customerId?: string | null; coupon?: CartDto['coupon'] } = {},
+    options: {
+      customerId?: string | null;
+      coupon?: CartDto['coupon'];
+      /**
+       * A-095 - the answer to a write of the shopper's: the quote they are shown is remembered, and
+       * so are the prices of the lines that write changed (`seen`), which leave `priceChanges`. A
+       * read passes nothing and writes nothing.
+       */
+      afterWrite?: { seen: 'ALL' | readonly string[] };
+    } = {},
   ): Promise<CartDto> {
     const facts = cartValidationService.factsFor(cart);
     const quoted = cartPricingService.quote(cart, {
       ...(options.customerId === undefined ? {} : { customerId: options.customerId }),
       facts,
     });
-    const [{ breakdown, byLineId, priceChanges }, validation, settings] = await Promise.all([
+    const [outcome, validation, settings] = await Promise.all([
       quoted,
       // The same cart, the same quote: validation reads the one already in flight.
       cartValidationService.validate(cart, { ...options, facts, quoted }),
       pricingContextLoader.readSettings(),
     ]);
+    const { breakdown, byLineId } = outcome;
+
+    const seen = options.afterWrite?.seen;
+    if (seen) await cartPricingService.rememberSeen(cart, outcome, seen);
+    const priceChanges = outcome.priceChanges.filter(
+      (change) => !seen || (seen !== 'ALL' && !seen.includes(change.lineId)),
+    );
 
     const [lines, saved, delivery] = await Promise.all([
       this.linesToDto(cart, 'IN_CART', byLineId, facts),
@@ -710,7 +751,7 @@ export const cartService = {
       return { itemCount: 0, quantityTotal: 0, grandTotalPaise: 0, currency: 'INR' };
     }
 
-    const { breakdown } = await cartPricingService.quote(cart, { persist: false });
+    const { breakdown } = await cartPricingService.quote(cart);
 
     return {
       itemCount: cart.itemCount,

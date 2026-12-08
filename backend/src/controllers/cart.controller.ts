@@ -6,6 +6,7 @@ import type {
   AddressDefaultQuery,
   AddressUpdateInput,
   AdminCartListQuery,
+  CartAcknowledgePricesInput,
   CartAddItemInput,
   CartCouponInput,
   CartCleanupInput,
@@ -75,6 +76,14 @@ function assertFresh(req: Request, cart: CartWithItems): void {
   }
 }
 
+/**
+ * A-095 - the options a write's answer is built with: the quote the shopper is shown is
+ * remembered, and so are the prices of the lines this write changed (`seen`).
+ */
+function written(owner: CartOwner, seen: readonly string[] = []) {
+  return { customerId: owner.customerId, afterWrite: { seen } };
+}
+
 export const cartController = {
   /** A read never mints a cookie: a first-time visitor browsing away leaves no trace. */
   async get(req: Request, res: Response): Promise<void> {
@@ -92,9 +101,9 @@ export const cartController = {
   async addItem(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
     const cart = await cartService.getOrCreate(owner);
-    const updated = await cartService.addItem(cart, req.body as CartAddItemInput);
+    const added = await cartService.addItem(cart, req.body as CartAddItemInput);
 
-    ok(res, await cartService.toDto(updated, { customerId: owner.customerId }), null, 201);
+    ok(res, await cartService.toDto(added.cart, written(owner, [added.lineId])), null, 201);
   },
 
   async updateItem(req: Request, res: Response): Promise<void> {
@@ -104,7 +113,7 @@ export const cartController = {
     const { lineId } = req.params as { lineId: string };
 
     const updated = await cartService.updateItem(cart, lineId, req.body as CartUpdateItemInput);
-    ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
+    ok(res, await cartService.toDto(updated, written(owner, [lineId])));
   },
 
   async removeItem(req: Request, res: Response): Promise<void> {
@@ -114,7 +123,7 @@ export const cartController = {
     const { lineId } = req.params as { lineId: string };
 
     const updated = await cartService.removeItem(cart, lineId);
-    ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
+    ok(res, await cartService.toDto(updated, written(owner)));
   },
 
   saveState(saveState: 'IN_CART' | 'SAVED_FOR_LATER') {
@@ -125,7 +134,7 @@ export const cartController = {
       const { lineId } = req.params as { lineId: string };
 
       const updated = await cartService.setSaveState(cart, lineId, saveState);
-      ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
+      ok(res, await cartService.toDto(updated, written(owner, [lineId])));
     };
   },
 
@@ -143,9 +152,7 @@ export const cartController = {
     await wishlistService.addFromCart(owner, wishlistId ?? null, item);
 
     const updated = await cartService.removeItem(cart, lineId);
-    await cartService.reload(cart.id);
-
-    ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
+    ok(res, await cartService.toDto(updated, written(owner)));
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
@@ -154,7 +161,7 @@ export const cartController = {
     assertFresh(req, cart);
 
     const updated = await cartService.reorder(cart, (req.body as CartReorderInput).items);
-    ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
+    ok(res, await cartService.toDto(updated, written(owner)));
   },
 
   async clear(req: Request, res: Response): Promise<void> {
@@ -163,7 +170,7 @@ export const cartController = {
     assertFresh(req, cart);
 
     const updated = await cartService.clear(cart);
-    ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
+    ok(res, await cartService.toDto(updated, written(owner)));
   },
 
   async setPincode(req: Request, res: Response): Promise<void> {
@@ -172,7 +179,7 @@ export const cartController = {
     assertFresh(req, cart);
 
     const updated = await cartService.setPincode(cart, (req.body as CartPincodeInput).pincode);
-    ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
+    ok(res, await cartService.toDto(updated, written(owner)));
   },
 
   async applyCoupon(req: Request, res: Response): Promise<void> {
@@ -184,7 +191,7 @@ export const cartController = {
     const updated = await cartService.reload(cart.id);
 
     // One envelope everywhere: a rejection rides on the cart's own `coupon` field.
-    ok(res, await cartService.toDto(updated, { customerId: owner.customerId, coupon: outcome }));
+    ok(res, await cartService.toDto(updated, { ...written(owner), coupon: outcome }));
   },
 
   async removeCoupon(req: Request, res: Response): Promise<void> {
@@ -193,6 +200,17 @@ export const cartController = {
     assertFresh(req, cart);
 
     const updated = await cartService.removeCoupon(cart);
+    ok(res, await cartService.toDto(updated, written(owner)));
+  },
+
+  /** A-095 - the shopper has seen the new prices: `priceChanges` measures from them from now on. */
+  async acknowledgePrices(req: Request, res: Response): Promise<void> {
+    const owner = ownerForWrite(req, res);
+    const cart = await cartService.getOrCreate(owner);
+    assertFresh(req, cart);
+
+    const { lineIds } = req.body as CartAcknowledgePricesInput;
+    const updated = await cartService.acknowledgePrices(cart, lineIds, owner.customerId);
     ok(res, await cartService.toDto(updated, { customerId: owner.customerId }));
   },
 

@@ -59,8 +59,18 @@ Content-Type: application/json
 }
 
 ### 6. Read it back: two lines, a full PriceBreakdown, issues and priceChanges.
+### A-049: a line whose product was trashed (or whose variant was deleted) stays, with
+### `availability: "UNAVAILABLE"`, priced at 0, outside the totals and blocking checkout.
 # @name guestCart
 GET {{api}}/cart
+
+### 6a. A-095: a read writes nothing, so a price that moved since you last saw a line stays in
+### `priceChanges` on every read until you change that line or acknowledge it here (every line,
+### or `{ "lineIds": [...] }`). Takes If-Match like every cart write; the version moves.
+POST {{api}}/cart/price-changes/acknowledge
+Content-Type: application/json
+
+{}
 
 ### 7. Delivery promise for Mumbai. City, zone and ETA all come from the Prompt 6 shipping tables.
 PUT {{api}}/cart/pincode

@@ -70,11 +70,39 @@ export const cartRepository = {
   },
 
   /**
+  /**
    * A-114 - a guest came back without changing the cart: `updatedAt` only, so the visit never
    * resets the abandoned-cart clock (`lastActivityAt`).
    */
   async markSeen(id: string): Promise<void> {
     await prisma.cart.updateMany({ where: { id }, data: { updatedAt: new Date() } });
+  },
+
+  /**
+   * A-095 - the prices the shopper was shown after a write of theirs: the cart's last quote and the
+   * snapshot each line's next price change is measured from, together. `moveVersion` when the
+   * write was the acknowledgement itself (a change the shopper made, BC-24). The cart row first,
+   * then its lines: the order every cart write takes its locks in, so two never deadlock.
+   */
+  async rememberQuote(
+    cartId: string,
+    lines: { id: string; lastUnitPricePaise: number; lastTotalPaise: number }[],
+    quote: { lastQuotedTotalPaise: number; lastQuoteContextHash: string; lastQuotedAt: Date },
+    options: { moveVersion?: boolean } = {},
+  ): Promise<void> {
+    await prisma.$transaction([
+      prisma.cart.update({
+        where: { id: cartId },
+        data: {
+          ...quote,
+          lastActivityAt: new Date(),
+          ...(options.moveVersion ? { version: { increment: 1 } } : {}),
+        },
+      }),
+      ...lines.map(({ id, ...data }) =>
+        prisma.cartItem.updateMany({ where: { id, cartId }, data }),
+      ),
+    ]);
   },
 
   async setStatus(

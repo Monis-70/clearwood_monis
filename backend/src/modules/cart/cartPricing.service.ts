@@ -84,7 +84,8 @@ export const cartPricingService = {
   },
 
   /**
-   * Prices a cart and persists the new snapshots.
+   * Prices a cart. A read: nothing is written (A-095), so a price change stays in `priceChanges`
+   * until the shopper acts on it (`rememberSeen`).
    *
    * An empty cart still gets a real breakdown — an all-zero one built by the engine for an empty
    * request — so the response shape never changes between an empty and a full cart.
@@ -94,7 +95,6 @@ export const cartPricingService = {
     options: {
       customerId?: string | null;
       includeCoupon?: boolean;
-      persist?: boolean;
       /** A guest's checkout contact (A-005); only checkout knows it. */
       contact?: BuyerContact | null;
       /** A cash-on-delivery order's fee (A-037); only checkout passes it. */
@@ -137,44 +137,52 @@ export const cartPricingService = {
       }
     });
 
-    if (options.persist !== false) {
-      await this.persistSnapshots(cart, items, breakdown).catch((error: unknown) => {
-        // A snapshot is a convenience, never the answer: failing to store it must not fail a read.
-        logger.warn({ err: error, cartId: cart.id }, 'cart price snapshot not persisted');
-      });
-    }
-
     return { breakdown, byLineId, priceChanges, priced: items };
   },
 
-  async persistSnapshots(
+  /**
+   * A-095 - what the shopper was just shown, after a write of their own: the cart's quote (the
+   * admin's cart value) and, for the lines they changed or acknowledged, the price a later change is
+   * measured from. Never on a read: a GET writes nothing.
+   */
+  async rememberSeen(
     cart: CartWithItems,
-    items: CartWithItems['items'],
-    breakdown: PriceBreakdown,
+    outcome: QuoteOutcome,
+    lineIds: 'ALL' | readonly string[],
   ): Promise<void> {
-    await Promise.all(
-      breakdown.lines.map((line, index) => {
-        const item = items[index];
-        if (!item) return Promise.resolve();
+    await cartRepository
+      .rememberQuote(cart.id, this.seenLines(outcome, lineIds), this.quoteSeen(outcome))
+      .catch((error: unknown) => {
+        // A snapshot is a convenience, never the answer: failing to store it must not fail a write.
+        logger.warn({ err: error, cartId: cart.id }, 'cart price snapshot not persisted');
+      });
+  },
+
+  /** The snapshots `lineIds` move to: the price each priced line has in `outcome`. */
+  seenLines(outcome: QuoteOutcome, lineIds: 'ALL' | readonly string[]) {
+    return outcome.priced
+      .filter((item) => lineIds === 'ALL' || lineIds.includes(item.id))
+      .flatMap((item) => {
+        const line = outcome.byLineId.get(item.id);
         if (
-          item.lastUnitPricePaise === line.unitPricePaise &&
-          item.lastTotalPaise === line.totalPaise
+          !line ||
+          (item.lastUnitPricePaise === line.unitPricePaise &&
+            item.lastTotalPaise === line.totalPaise)
         ) {
-          return Promise.resolve();
+          return [];
         }
+        return [
+          { id: item.id, lastUnitPricePaise: line.unitPricePaise, lastTotalPaise: line.totalPaise },
+        ];
+      });
+  },
 
-        return cartRepository.updateItem(item.id, {
-          lastUnitPricePaise: line.unitPricePaise,
-          lastTotalPaise: line.totalPaise,
-        });
-      }),
-    );
-
-    await cartRepository.touch(cart.id, {
-      lastQuotedTotalPaise: breakdown.grandTotalPaise,
-      lastQuoteContextHash: breakdown.contextHash,
+  quoteSeen(outcome: QuoteOutcome) {
+    return {
+      lastQuotedTotalPaise: outcome.breakdown.grandTotalPaise,
+      lastQuoteContextHash: outcome.breakdown.contextHash,
       lastQuotedAt: new Date(),
-    });
+    };
   },
 };
 
