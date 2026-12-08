@@ -2,7 +2,6 @@ import type {
   CourierStrategy,
   DocumentType,
   NdrAction,
-  NdrPolicy,
   NdrStatus,
   NotificationChannel,
   NotificationEvent,
@@ -392,27 +391,24 @@ export interface NotificationLogDto {
 
 /* ------------------------------------------------------------- settings */
 
+/**
+ * A-185 - what `GET` and `PUT /admin/shipping/settings` answer: the values the server acts on, and
+ * what the two defaults may be set to. The courier automation (strategy, NDR policy, tracking
+ * polls) arrives with Shiprocket in Phase 10; cash on delivery is the payment settings'.
+ */
 export interface ShippingSettingsDto {
-  defaultProviderCode: string;
-  manualFallbackEnabled: boolean;
-  autoAssignCourier: boolean;
-  courierStrategy: CourierStrategy;
-  courierPriority: string[];
+  /** The courier a shipment uses when it names none; null when no usable courier is the default. */
+  defaultProviderCode: string | null;
+  /** The pickup point a shipment leaves from when it names none; null when none is set. */
   defaultPickupLocationCode: string | null;
-  codEnabled: boolean;
-  codMinOrderPaise: number;
-  codMaxOrderPaise: number;
-  returnPickupEnabled: boolean;
+  /** Days after delivery a customer may still return goods (`fulfilment.return_window_days`). */
   returnWindowDays: number;
-  ndrPolicy: NdrPolicy;
-  autoGenerateLabel: boolean;
-  autoGenerateManifest: boolean;
-  autoInvoiceOnShip: boolean;
-  trackingSyncMinutes: number;
-  providerMaxRetries: number;
-  providerRetryBackoffMs: number;
-  allowShipmentCancellation: boolean;
-  rtoRestockEnabled: boolean;
+  options: {
+    /** Couriers this server can use now (active, not on hold, never the demo one in production). */
+    providers: { code: string; name: string; driver: ShippingProviderDriver }[];
+    /** Active pickup points. */
+    pickupLocations: { code: string; name: string; city: string }[];
+  };
 }
 
 /* ---------------------------------------------------------- reconciliation */

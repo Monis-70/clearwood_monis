@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { RequestHandler } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { SHIPMENT_STATUSES } from '@shared/enums';
+import { SHIPMENT_STATUSES, SHIPPING_PROVIDER_DRIVERS } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
   adminReturnListQuerySchema,
@@ -25,6 +25,7 @@ import {
   shipmentCreateBodySchema,
   shipmentNumberParamSchema,
   shipmentStatusSchema,
+  shippingSettingsSchema,
 } from '@shared/schemas/fulfilment';
 import { orderNumberParamSchema } from '@shared/schemas/order';
 
@@ -33,6 +34,7 @@ import {
   adminRefundController,
   adminReturnController,
   adminShipmentController,
+  adminShippingSettingsController,
   customerFulfilmentController,
 } from '../controllers/fulfilment.controller';
 import {
@@ -622,6 +624,92 @@ registry.registerPath({
   },
 });
 
+/* ------------------------------------------------- admin: shipping settings */
+
+const shippingSettingsDtoSchema = registry.register(
+  'ShippingSettings',
+  z
+    .object({
+      defaultProviderCode: z
+        .string()
+        .nullable()
+        .describe(
+          'The courier a shipment uses when it names none; null when no usable courier is the ' +
+            'default (a shipment must then name one)',
+        ),
+      defaultPickupLocationCode: z
+        .string()
+        .nullable()
+        .describe('The pickup point a shipment leaves from when it names none'),
+      returnWindowDays: z
+        .number()
+        .int()
+        .describe(
+          'Days after delivery a customer may still return goods: what the returns service ' +
+            'enforces and `GET /settings/public` shows as `fulfilment.return_window_days`',
+        ),
+      options: z.object({
+        providers: z
+          .array(
+            z.object({
+              code: z.string(),
+              name: z.string(),
+              driver: z.enum(SHIPPING_PROVIDER_DRIVERS),
+            }),
+          )
+          .describe(
+            'Couriers this server can use now: active, not on hold, never the demo courier in ' +
+              'production (A-089)',
+          ),
+        pickupLocations: z
+          .array(z.object({ code: z.string(), name: z.string(), city: z.string() }))
+          .describe('Active pickup points'),
+      }),
+    })
+    .openapi({
+      description:
+        'A-185: `ShippingSettingsDto` in @shared/types/fulfilment. Every value is the one the ' +
+        'server acts on. Cash on delivery is the payment settings (A-037); the courier automation ' +
+        '(strategy, NDR policy, tracking polls) arrives with Shiprocket in Phase 10.',
+    }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/shipping/settings`,
+  tags: ['Admin fulfilment'],
+  summary: 'Admin: shipping settings',
+  description: 'Needs `system.setting.read`.',
+  security: [{ adminBearer: [] }],
+  responses: {
+    ...commonErrorResponses,
+    200: jsonContent(successBodySchema(shippingSettingsDtoSchema), 'Shipping settings'),
+  },
+});
+
+registry.registerPath({
+  method: 'put',
+  path: `${ADMIN_PREFIX}/shipping/settings`,
+  tags: ['Admin fulfilment'],
+  summary: 'Admin: update the shipping settings',
+  description:
+    'A-185: needs `system.setting.update`. The fields sent are checked first and written ' +
+    'together; a refusal changes nothing, and names its field in `details.field`: 422 ' +
+    '`SHIPPING_PROVIDER_UNKNOWN`, `SHIPPING_PROVIDER_DISABLED` (switched off, on hold, or the ' +
+    'demo courier in production; `details.provider`), `PICKUP_LOCATION_UNKNOWN` and ' +
+    '`PICKUP_LOCATION_INACTIVE` (`details.pickupLocation`). Any other field is 422 ' +
+    '`VALIDATION_ERROR`. Each change is an audit row (`SETTING_CHANGED`, `ShippingSettings`).',
+  security: [{ adminBearer: [] }],
+  request: { body: { content: { 'application/json': { schema: shippingSettingsSchema } } } },
+  responses: {
+    ...commonErrorResponses,
+    200: jsonContent(
+      successBodySchema(shippingSettingsDtoSchema),
+      'Shipping settings, as shipments now read them',
+    ),
+  },
+});
+
 /* --------------------------------------------------------- customer surface */
 
 registry.registerPath({
@@ -897,6 +985,22 @@ adminFulfilmentRouter.post(
   idempotency('refund-execute'),
   validate({ params: idParamSchema, body: refundExecuteSchema }),
   asyncHandler(adminRefundController.execute),
+);
+
+/* A-185: settings, so the settings permissions (as the content settings and templates use). */
+adminFulfilmentRouter.get(
+  '/shipping/settings',
+  authenticate('ADMIN'),
+  requirePermission('system.setting.read'),
+  asyncHandler(adminShippingSettingsController.read),
+);
+
+adminFulfilmentRouter.put(
+  '/shipping/settings',
+  ...adminGuard,
+  requirePermission('system.setting.update'),
+  validate({ body: shippingSettingsSchema }),
+  asyncHandler(adminShippingSettingsController.update),
 );
 
 /* ------------------------------------------------------ customer and public */

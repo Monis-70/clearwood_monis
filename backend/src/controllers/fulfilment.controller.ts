@@ -17,13 +17,16 @@ import type {
   ShipmentCancelInput,
   ShipmentCreateInput,
   ShipmentStatusInput,
+  ShippingSettingsInput,
 } from '@shared/schemas/fulfilment';
 import type { RefundApproveInput, RefundExecuteInput } from '@shared/schemas/fulfilment';
+import type { ShippingSettingsDto } from '@shared/types/fulfilment';
 
 import { auditService } from '../modules/auth/audit.service';
 import { ndrService } from '../modules/fulfilment/ndr.service';
 import { returnService } from '../modules/fulfilment/return.service';
 import { shipmentService } from '../modules/fulfilment/shipment.service';
+import { shippingSettingsService } from '../modules/fulfilment/shippingSettings.service';
 import { trackingService } from '../modules/fulfilment/tracking.service';
 import { orderService } from '../modules/orders/order.service';
 import { refundService } from '../modules/payments/refund/refund.service';
@@ -368,6 +371,39 @@ export const adminRefundController = {
     );
 
     ok(res, refund);
+  },
+};
+
+/* ------------------------------------------------------ shipping settings */
+
+/** The values an audit row compares: what the admin can change, not the choices offered. */
+function settingValues(settings: ShippingSettingsDto): Record<string, unknown> {
+  return {
+    defaultProviderCode: settings.defaultProviderCode,
+    defaultPickupLocationCode: settings.defaultPickupLocationCode,
+    returnWindowDays: settings.returnWindowDays,
+  };
+}
+
+export const adminShippingSettingsController = {
+  async read(_req: Request, res: Response): Promise<void> {
+    ok(res, await shippingSettingsService.read());
+  },
+
+  /** A-185: the fields given are written together; the answer is what shipments now act on. */
+  async update(req: Request, res: Response): Promise<void> {
+    const before = await shippingSettingsService.read();
+    const after = await shippingSettingsService.update(req.body as ShippingSettingsInput);
+
+    await auditService.recordFromRequest(req, {
+      action: 'SETTING_CHANGED',
+      entity: 'ShippingSettings',
+      entityId: null,
+      severity: 'NOTICE',
+      changes: auditService.diff(settingValues(before), settingValues(after)),
+    });
+
+    ok(res, after);
   },
 };
 

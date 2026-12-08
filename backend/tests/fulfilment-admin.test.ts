@@ -654,3 +654,245 @@ describe('shipment records', () => {
     expect(await shipmentRepository.findById(`missing-${run}`)).toBeNull();
   });
 });
+
+/* ------------------------------------------------- the shipping settings */
+
+describe('the shipping settings (A-185)', () => {
+  const SETTINGS = '/shipping/settings';
+
+  function put(body: Record<string, unknown>, session: Session = admin) {
+    return request(app)
+      .put(`${ADMIN_API}${SETTINGS}`)
+      .set('Cookie', session.header)
+      .set('X-CSRF-Token', session.csrf)
+      .send(body);
+  }
+
+  /** Back to the seeded defaults, whatever a test changed. */
+  async function restore(): Promise<void> {
+    const response = await put({
+      defaultProviderCode: 'MANUAL',
+      defaultPickupLocationCode: 'MAIN',
+      returnWindowDays: 7,
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+  }
+
+  it('reads what a shipment and a return act on, and the choices for each default', async () => {
+    const response = await get(SETTINGS);
+
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(response.body.data).toMatchObject({
+      defaultProviderCode: 'MANUAL',
+      defaultPickupLocationCode: 'MAIN',
+      returnWindowDays: 7,
+    });
+    const { providers, pickupLocations } = response.body.data.options as {
+      providers: { code: string; name: string; driver: string }[];
+      pickupLocations: { code: string; name: string; city: string }[];
+    };
+    // Usable couriers only: Shiprocket is on hold here, so it is not offered.
+    expect(providers.map((row) => row.code).sort()).toEqual(['MANUAL', 'MOCK']);
+    expect(providers.find((row) => row.code === 'MANUAL')).toMatchObject({ driver: 'manual' });
+    expect(pickupLocations).toEqual([
+      expect.objectContaining({ code: 'MAIN', city: 'Navi Mumbai' }),
+    ]);
+    // Neither the courier automation of Phase 10 nor the payment settings' COD switches.
+    expect(Object.keys(response.body.data).sort()).toEqual([
+      'defaultPickupLocationCode',
+      'defaultProviderCode',
+      'options',
+      'returnWindowDays',
+    ]);
+  });
+
+  it('saves the return window the returns service and the storefront read, with an audit row', async () => {
+    try {
+      const saved = await put({ returnWindowDays: 21 });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      expect(saved.body.data.returnWindowDays).toBe(21);
+
+      expect((await get(SETTINGS)).body.data.returnWindowDays).toBe(21);
+      const shown = await request(app).get(`${API}/settings/public`);
+      expect(shown.body.data['fulfilment.return_window_days']).toBe(21);
+
+      const audit = await prisma.auditLog.findFirst({
+        where: { entity: 'ShippingSettings', actorId: admin.id },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(audit).toMatchObject({ action: 'SETTING_CHANGED' });
+      expect(JSON.parse(audit!.changesJson ?? 'null')).toEqual({
+        before: { returnWindowDays: 7 },
+        after: { returnWindowDays: 21 },
+      });
+    } finally {
+      await restore();
+    }
+  });
+
+  it('makes a courier and a pickup point the defaults a shipment naming neither uses', async () => {
+    const extra = await prisma.pickupLocation.create({
+      data: {
+        code: `WH_${tag()}`,
+        name: 'Second warehouse',
+        contactName: 'Dispatch Desk',
+        phone: '919810000011',
+        line1: 'Unit 4, Bhiwandi Logistics Park',
+        city: 'Bhiwandi',
+        state: 'Maharashtra',
+        stateCode: 'MH',
+        pincode: '421302',
+      },
+    });
+
+    try {
+      const saved = await put({
+        defaultProviderCode: 'mock',
+        defaultPickupLocationCode: extra.code,
+      });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      expect(saved.body.data).toMatchObject({
+        defaultProviderCode: 'MOCK',
+        defaultPickupLocationCode: extra.code,
+      });
+
+      // Exactly one default of each, and it is the one a new parcel takes.
+      expect(await prisma.shippingProvider.count({ where: { isDefault: true } })).toBe(1);
+      expect(await prisma.pickupLocation.count({ where: { isDefault: true } })).toBe(1);
+
+      const order = await paidOrder(1);
+      const created = await post(`/orders/${enc(order.orderNumber)}/shipments`, {
+        items: [{ orderItemId: order.itemId, qty: 1 }],
+      });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const parcel = await prisma.shipment.findUniqueOrThrow({
+        where: { shipmentNumber: created.body.data.shipmentNumber as string },
+      });
+      expect(parcel).toMatchObject({ providerCode: 'MOCK', pickupLocationId: extra.id });
+    } finally {
+      await restore();
+      await prisma.shipment.updateMany({
+        where: { pickupLocationId: extra.id },
+        data: { pickupLocationId: null },
+      });
+      await prisma.pickupLocation.delete({ where: { id: extra.id } });
+    }
+  });
+
+  it('refuses an unknown or unusable default by its field, and then changes nothing', async () => {
+    const inactive = await prisma.pickupLocation.create({
+      data: {
+        code: `OLD_${tag()}`,
+        name: 'Closed warehouse',
+        contactName: 'Nobody',
+        phone: '919810000012',
+        line1: 'Old Godown Road',
+        city: 'Thane',
+        state: 'Maharashtra',
+        stateCode: 'MH',
+        pincode: '400601',
+        isActive: false,
+      },
+    });
+
+    try {
+      const cases: [Record<string, unknown>, string, string][] = [
+        [
+          { defaultProviderCode: 'NOPE_COURIER' },
+          'SHIPPING_PROVIDER_UNKNOWN',
+          'defaultProviderCode',
+        ],
+        [
+          { defaultProviderCode: 'SHIPROCKET' },
+          'SHIPPING_PROVIDER_DISABLED',
+          'defaultProviderCode',
+        ],
+        [
+          { defaultPickupLocationCode: 'NOWHERE' },
+          'PICKUP_LOCATION_UNKNOWN',
+          'defaultPickupLocationCode',
+        ],
+        [
+          { defaultPickupLocationCode: inactive.code },
+          'PICKUP_LOCATION_INACTIVE',
+          'defaultPickupLocationCode',
+        ],
+      ];
+
+      for (const [body, code, field] of cases) {
+        // A valid window beside the refused field is not saved either.
+        const refused = await put({ ...body, returnWindowDays: 45 });
+        expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+        expect(refused.body.error).toMatchObject({ code, details: { field } });
+      }
+
+      expect((await get(SETTINGS)).body.data).toMatchObject({
+        defaultProviderCode: 'MANUAL',
+        defaultPickupLocationCode: 'MAIN',
+        returnWindowDays: 7,
+      });
+    } finally {
+      await prisma.pickupLocation.delete({ where: { id: inactive.id } });
+    }
+  });
+
+  it('accepts no field nothing reads: the COD switches are the payment settings', async () => {
+    for (const body of [
+      { codEnabled: false },
+      { codMaxOrderPaise: 100 },
+      { courierStrategy: 'FASTEST' },
+      { trackingSyncMinutes: 30 },
+      { returnWindowDays: 400 },
+    ]) {
+      const refused = await put(body);
+      expect(refused.status, JSON.stringify(body)).toBe(422);
+      expect(refused.body.error.code).toBe('VALIDATION_ERROR');
+    }
+  });
+
+  it('keeps exactly one default courier when two admins change it at once', async () => {
+    try {
+      const results = await Promise.all([
+        put({ defaultProviderCode: 'MOCK' }),
+        put({ defaultProviderCode: 'MANUAL' }),
+      ]);
+
+      for (const result of results) {
+        expect([200, 409], JSON.stringify(result.body)).toContain(result.status);
+      }
+      expect(results.some((result) => result.status === 200)).toBe(true);
+
+      const defaults = await prisma.shippingProvider.findMany({ where: { isDefault: true } });
+      expect(defaults).toHaveLength(1);
+      expect((await get(SETTINGS)).body.data.defaultProviderCode).toBe(defaults[0]!.code);
+    } finally {
+      await restore();
+    }
+  });
+
+  it('needs the settings permissions', async () => {
+    const run = tag().toLowerCase();
+    const role = await prisma.role.findUniqueOrThrow({ where: { code: 'ORDER_MANAGER' } });
+    const email = `order.manager.${run}@clearwood.local`;
+    const user = await prisma.adminUser.create({
+      data: {
+        email,
+        name: 'Order manager',
+        passwordHash: await passwordService.hash(TEST_PASSWORD),
+        status: 'ACTIVE',
+        roles: { create: { roleId: role.id } },
+      },
+    });
+    const login = await request(app)
+      .post(`${ADMIN_API}/auth/login`)
+      .send({ email, password: TEST_PASSWORD });
+    expect(login.status, JSON.stringify(login.body)).toBe(200);
+    const manager = sessionFrom(login, 'cw_adm_csrf', user.id);
+
+    const read = await request(app).get(`${ADMIN_API}${SETTINGS}`).set('Cookie', manager.header);
+    expect(read.status).toBe(403);
+    expect((await put({ returnWindowDays: 3 }, manager)).status).toBe(403);
+    // G1: the same request from a settings admin is allowed.
+    expect((await get(SETTINGS)).status).toBe(200);
+  });
+});

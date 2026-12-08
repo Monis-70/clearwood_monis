@@ -238,6 +238,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/shipments/{shipmentNumber}/pickup',
       '/api/v1/admin/shipments/{shipmentNumber}/status',
       '/api/v1/admin/shipments/{shipmentNumber}/sync',
+      '/api/v1/admin/shipping/settings',
       '/api/v1/admin/users',
       '/api/v1/admin/users/{id}/password',
       '/api/v1/admin/webhooks',

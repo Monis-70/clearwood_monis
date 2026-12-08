@@ -2,10 +2,8 @@ import { z } from 'zod';
 
 import {
   COD_PAYOUT_METHODS,
-  COURIER_STRATEGIES,
   DOCUMENT_TYPES,
   NDR_ACTIONS,
-  NDR_POLICIES,
   NOTIFICATION_CHANNELS,
   NOTIFICATION_EVENTS,
   PACKAGING_TYPES,
@@ -20,7 +18,7 @@ import {
 import { istInstantSchema, istRangeEndSchema, istRangeStartSchema } from '../time';
 
 import { indianPhoneSchema, pincodeSchema, stateCodeSchema } from './cart';
-import { booleanQuerySchema, idSchema, listQuerySchema, paiseSchema } from './common';
+import { booleanQuerySchema, idSchema, listQuerySchema } from './common';
 
 /**
  * R2 — nothing reaches a shipment, return, document or shipping-settings service without passing
@@ -406,28 +404,19 @@ export type DocumentListQuery = z.infer<typeof documentListQuerySchema>;
 
 /* ----------------------------------------------------- shipping settings */
 
+/**
+ * A-185 - `PUT /admin/shipping/settings`. Every field is read where it acts: the default courier is
+ * the one a shipment uses when it names none, the default pickup point the one it leaves from, and
+ * the return window the one the returns service enforces and the storefront shows. Cash on delivery
+ * is the payment settings' (A-037); the courier automation (a strategy, a priority list, an NDR
+ * policy, tracking polls, labels and manifests) arrives with Shiprocket in Phase 10, and nothing
+ * would read it before then, so nothing here accepts it.
+ */
 export const shippingSettingsSchema = z
   .object({
     defaultProviderCode: z.string().trim().toUpperCase().min(2).max(40).optional(),
-    manualFallbackEnabled: z.boolean().optional(),
-    autoAssignCourier: z.boolean().optional(),
-    courierStrategy: z.enum(COURIER_STRATEGIES).optional(),
-    courierPriority: z.array(z.string().trim().min(1).max(60)).max(50).optional(),
-    defaultPickupLocationCode: z.string().trim().toUpperCase().max(40).nullish(),
-    codEnabled: z.boolean().optional(),
-    codMinOrderPaise: paiseSchema.optional(),
-    codMaxOrderPaise: paiseSchema.optional(),
-    returnPickupEnabled: z.boolean().optional(),
+    defaultPickupLocationCode: z.string().trim().toUpperCase().min(2).max(40).optional(),
     returnWindowDays: z.number().int().min(0).max(365).optional(),
-    ndrPolicy: z.enum(NDR_POLICIES).optional(),
-    autoGenerateLabel: z.boolean().optional(),
-    autoGenerateManifest: z.boolean().optional(),
-    autoInvoiceOnShip: z.boolean().optional(),
-    trackingSyncMinutes: z.number().int().min(5).max(1440).optional(),
-    providerMaxRetries: z.number().int().min(0).max(10).optional(),
-    providerRetryBackoffMs: z.number().int().min(100).max(60_000).optional(),
-    allowShipmentCancellation: z.boolean().optional(),
-    rtoRestockEnabled: z.boolean().optional(),
   })
   .strict();
 export type ShippingSettingsInput = z.infer<typeof shippingSettingsSchema>;

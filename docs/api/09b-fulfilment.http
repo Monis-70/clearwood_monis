@@ -269,3 +269,36 @@ POST {{api}}/admin/shipments/{{deliveredShipment}}/status
 Content-Type: application/json
 
 { "status": "DELIVERED", "occurredAt": "2026-11-30", "isCustomerVisible": true }
+
+### ------------------------------------------------- shipping settings (A-185)
+### Needs `system.setting.read` / `system.setting.update` (SUPER_ADMIN and ADMIN). Uses step 1's
+### admin sign-in.
+
+### 23. What shipments and returns act on: the default courier and pickup point (used when a
+### shipment names neither), the return window (`fulfilment.return_window_days`, also in
+### GET /settings/public), and `options`, what the two defaults may be set to. No COD field: those
+### are the payment settings. No courier automation: that comes with Shiprocket (Phase 10).
+GET {{api}}/admin/shipping/settings
+
+### 24. Change any of them; the fields sent are written together, and the answer is what is now in
+### force. One audit row (SETTING_CHANGED, ShippingSettings) carries what changed.
+PUT {{api}}/admin/shipping/settings
+Content-Type: application/json
+
+{ "defaultProviderCode": "MANUAL", "defaultPickupLocationCode": "MAIN", "returnWindowDays": 10 }
+
+### 25. A default that cannot work is 422 by its field and nothing is saved: an unknown courier
+### (SHIPPING_PROVIDER_UNKNOWN), a switched-off or on-hold one, or the demo courier in production
+### (SHIPPING_PROVIDER_DISABLED), an unknown or switched-off pickup point
+### (PICKUP_LOCATION_UNKNOWN, PICKUP_LOCATION_INACTIVE). `details.field` names the field.
+PUT {{api}}/admin/shipping/settings
+Content-Type: application/json
+
+{ "defaultProviderCode": "SHIPROCKET", "returnWindowDays": 30 }
+
+### 26. A field nothing reads is refused (422 VALIDATION_ERROR): `codEnabled` belongs to
+### PUT /admin/payments/settings.
+PUT {{api}}/admin/shipping/settings
+Content-Type: application/json
+
+{ "codEnabled": false }
