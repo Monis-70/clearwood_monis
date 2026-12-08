@@ -233,6 +233,11 @@ X-CSRF-Token: {{csrf}}
 ### 25. Export products as CSV (values starting with = + - @ are neutralised)
 GET {{api}}/admin/catalog/export/PRODUCT?format=csv
 
+### 25a. Export price rules (a rule on an option names its value and, last, its attribute)
+# attributeValueCode is the value's code and attributeCode, the last column, its attribute's: two
+# attributes may share a value code, and the file imports back onto the same value.
+GET {{api}}/admin/catalog/export/PRICE_ADJUSTMENT?format=csv
+
 ### 26. Download an import template
 GET {{api}}/admin/catalog/import/templates/PRODUCT
 

@@ -1068,9 +1068,24 @@ const writers: Record<ImportEntity, Writer> = {
         : null;
     }
     if (c.has('attributeValueCode')) {
+      // `attributeCode` (the export's last column) says whose value the code is: two attributes
+      // may share a value code. Without it, the code must name exactly one value.
+      const attribute = data.attributeCode
+        ? await tx.attribute.findFirst({
+            where: { code: data.attributeCode, deletedAt: null },
+            select: { id: true, code: true },
+          })
+        : null;
+      if (data.attributeCode && !attribute) {
+        throw new RowError('attributeCode', `unknown attribute "${data.attributeCode}"`);
+      }
       const values = data.attributeValueCode
         ? await tx.attributeValue.findMany({
-            where: { code: data.attributeValueCode, deletedAt: null },
+            where: {
+              code: data.attributeValueCode,
+              deletedAt: null,
+              ...(attribute ? { attributeId: attribute.id } : {}),
+            },
             select: { id: true, attributeId: true },
             take: 2,
           })
@@ -1078,13 +1093,15 @@ const writers: Record<ImportEntity, Writer> = {
       if (data.attributeValueCode && values.length !== 1) {
         throw new RowError(
           'attributeValueCode',
-          values.length === 0
-            ? `unknown attribute value "${data.attributeValueCode}"`
-            : `"${data.attributeValueCode}" names values of several attributes`,
+          values.length > 1
+            ? `"${data.attributeValueCode}" names values of several attributes; name the attribute in attributeCode`
+            : attribute
+              ? `"${data.attributeValueCode}" is not a value of ${attribute.code}`
+              : `unknown attribute value "${data.attributeValueCode}"`,
         );
       }
       input.attributeValueId = values[0]?.id ?? null;
-      input.attributeId = values[0]?.attributeId ?? null;
+      input.attributeId = values[0]?.attributeId ?? attribute?.id ?? null;
     }
 
     const rule = parseRow(priceAdjustmentCreateSchema, input, {

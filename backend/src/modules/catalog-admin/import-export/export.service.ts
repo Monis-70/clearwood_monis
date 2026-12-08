@@ -92,6 +92,8 @@ export const EXPORT_HEADERS: Record<ImportEntity, string[]> = {
     'attributeValueCode',
     'startsAt',
     'endsAt',
+    // Last, so a reader of the earlier columns by position is not moved (additive).
+    'attributeCode',
   ],
   INVENTORY: ['variantSku', 'stockQty', 'reservedQty', 'lowStockThreshold', 'allowBackorder'],
 };
@@ -279,18 +281,40 @@ export const exportService = {
           take: limit,
         });
 
-        const [products, variants, categories, values] = await Promise.all([
-          prisma.product.findMany({ select: { id: true, sku: true } }),
-          prisma.productVariant.findMany({ select: { id: true, sku: true } }),
-          prisma.category.findMany({ select: { id: true, slug: true } }),
-          prisma.attributeValue.findMany({ select: { id: true, code: true } }),
+        // Only the rows these rules name, never the whole catalog (S7).
+        const idsOf = (pick: (row: (typeof rows)[number]) => string | null): string[] => [
+          ...new Set(rows.map(pick).filter((id): id is string => id !== null)),
+        ];
+        const [products, variants, categories, values, attributes] = await Promise.all([
+          prisma.product.findMany({
+            where: { id: { in: idsOf((row) => row.productId) } },
+            select: { id: true, sku: true },
+          }),
+          prisma.productVariant.findMany({
+            where: { id: { in: idsOf((row) => row.variantId) } },
+            select: { id: true, sku: true },
+          }),
+          prisma.category.findMany({
+            where: { id: { in: idsOf((row) => row.categoryId) } },
+            select: { id: true, slug: true },
+          }),
+          prisma.attributeValue.findMany({
+            where: { id: { in: idsOf((row) => row.attributeValueId) } },
+            select: { id: true, code: true, attribute: { select: { code: true } } },
+          }),
+          prisma.attribute.findMany({
+            where: { id: { in: idsOf((row) => row.attributeId) } },
+            select: { id: true, code: true },
+          }),
         ]);
         const productSku = new Map(products.map((row) => [row.id, row.sku]));
         const variantSku = new Map(variants.map((row) => [row.id, row.sku]));
         const categorySlug = new Map(categories.map((row) => [row.id, row.slug]));
-        const valueCode = new Map(values.map((row) => [row.id, row.code]));
+        const valueById = new Map(values.map((row) => [row.id, row]));
+        const attributeCode = new Map(attributes.map((row) => [row.id, row.code]));
 
         for (const row of rows) {
+          const value = row.attributeValueId ? valueById.get(row.attributeValueId) : undefined;
           res.write(
             csvRow([
               row.name,
@@ -304,9 +328,12 @@ export const exportService = {
               row.productId ? (productSku.get(row.productId) ?? '') : '',
               row.variantId ? (variantSku.get(row.variantId) ?? '') : '',
               row.categoryId ? (categorySlug.get(row.categoryId) ?? '') : '',
-              row.attributeValueId ? (valueCode.get(row.attributeValueId) ?? '') : '',
+              value?.code ?? '',
               row.startsAt,
               row.endsAt,
+              // A value code alone may name values of several attributes: its attribute says which.
+              value?.attribute.code ??
+                (row.attributeId ? (attributeCode.get(row.attributeId) ?? '') : ''),
             ]),
           );
           written += 1;

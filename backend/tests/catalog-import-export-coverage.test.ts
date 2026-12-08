@@ -249,6 +249,8 @@ async function exported(entity: ImportEntity, query: Record<string, string | num
       Object.fromEntries(header!.map((column, index) => [column, cells[index]!])),
     ),
     disposition: String(response.headers['content-disposition']),
+    /** The file as it was served, to import back. */
+    text: response.text,
   };
 }
 
@@ -1755,6 +1757,116 @@ describe('PRICE_ADJUSTMENT import', () => {
       version: existing.version + 1,
     });
     expect(await prisma.priceAdjustment.count({ where: { name: `IX existing ${tag}` } })).toBe(1);
+  });
+
+  it("names each rule's attribute beside its value, so the file it exports imports back cleanly", async () => {
+    // Two attributes sharing a value code: the code alone cannot say which value a rule means.
+    const one = await attribute('IXR_ONE', [{ code: `SHARED${TAG}` }]);
+    const two = await attribute('IXR_TWO', [{ code: `SHARED${TAG}` }]);
+    const shared = valueOf(two, `SHARED${TAG}`);
+    expect(valueOf(one, `SHARED${TAG}`)).not.toBe(shared);
+    const rule = await prisma.priceAdjustment.create({
+      data: {
+        name: `IX shared ${tag}`,
+        scope: 'ATTRIBUTE_VALUE',
+        adjustmentType: 'PERCENT',
+        valueBp: 700,
+        attributeId: two.id,
+        attributeValueId: shared,
+        isActive: false,
+      },
+    });
+
+    const { header, records, text } = await exported('PRICE_ADJUSTMENT');
+    // A new last column: the columns before it keep their places.
+    expect(header.indexOf('attributeValueCode')).toBe(11);
+    expect(header.at(-1)).toBe('attributeCode');
+    expect(records.find((record) => record.name === `IX shared ${tag}`)).toMatchObject({
+      scope: 'ATTRIBUTE_VALUE',
+      attributeValueCode: `SHARED${TAG}`,
+      attributeCode: two.code,
+    });
+    const named = records.filter((record) => record.attributeValueCode !== '');
+    expect(named.length).toBeGreaterThan(1);
+    expect(named.filter((record) => record.attributeCode === '')).toEqual([]);
+
+    // The whole file, every rule in it, dry-runs clean...
+    const dryRun = await importService.createJob(
+      'PRICE_ADJUSTMENT',
+      { buffer: Buffer.from(text), originalName: 'rules-round-trip.csv' },
+      true,
+      null,
+    );
+    expect(dryRun.errors).toEqual([]);
+    expect(dryRun).toMatchObject({ status: 'VALIDATED', totalRows: records.length });
+    await privateStorage.delete(keptImportFileKey(dryRun.id));
+
+    // ...and the rule's row commits back onto the same value of the same attribute.
+    const lines = text.replace('\uFEFF', '').split('\r\n');
+    const committed = await commit('PRICE_ADJUSTMENT', [
+      lines[0]!,
+      lines.find((line) => line.startsWith(`IX shared ${tag},`))!,
+    ]);
+    expect(committed.status, JSON.stringify(committed.errors)).toBe('COMPLETED');
+    expect(
+      await prisma.priceAdjustment.findUniqueOrThrow({ where: { id: rule.id } }),
+    ).toMatchObject({
+      attributeId: two.id,
+      attributeValueId: shared,
+      valueBp: 700,
+      isActive: false,
+      version: rule.version + 1,
+    });
+
+    // Naming the attribute is how a shared code is told apart; a wrong one is refused on its column.
+    const columns = [
+      'name',
+      'scope',
+      'adjustmentType',
+      'valueBp',
+      'attributeValueCode',
+      'attributeCode',
+    ];
+    const valueRule = { scope: 'ATTRIBUTE_VALUE', adjustmentType: 'PERCENT', valueBp: '100' };
+    await expectRefusals(
+      'PRICE_ADJUSTMENT',
+      columns,
+      [
+        {
+          cells: { ...valueRule, name: `IX r1 ${tag}`, attributeValueCode: `SHARED${TAG}` },
+          column: 'attributeValueCode',
+          message: `"SHARED${TAG}" names values of several attributes; name the attribute in attributeCode`,
+        },
+        {
+          cells: {
+            ...valueRule,
+            name: `IX r2 ${tag}`,
+            attributeValueCode: `SHARED${TAG}`,
+            attributeCode: `NOPE_${TAG}`,
+          },
+          column: 'attributeCode',
+          message: `unknown attribute "NOPE_${TAG}"`,
+        },
+        {
+          cells: {
+            ...valueRule,
+            name: `IX r3 ${tag}`,
+            attributeValueCode: `PAV${TAG}`,
+            attributeCode: one.code,
+          },
+          column: 'attributeValueCode',
+          message: `"PAV${TAG}" is not a value of ${one.code}`,
+        },
+      ],
+      [
+        {
+          ...valueRule,
+          name: `IX r4 ${tag}`,
+          attributeValueCode: `SHARED${TAG}`,
+          attributeCode: one.code,
+        },
+      ],
+    );
   });
 });
 
