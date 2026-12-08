@@ -9,6 +9,7 @@ import { istDateString } from '@shared/time';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
+import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { privateStorage } from '../src/container';
 import { privateLocalDir } from '../src/drivers/storage/private.storage';
@@ -475,7 +476,7 @@ describe('the retention purge (A-114)', () => {
     const run = await purge();
 
     expect(run.ran).toBe(true);
-    expect(run.result!.complete).toBe(true);
+    expect(run.result!.unfinished).toBe(false);
     expect(run.result!.failed).toEqual({});
     for (const model of models) {
       expect(await table(model).count({ where: { id: { in: expired[model]! } } }), model).toBe(0);
@@ -492,7 +493,7 @@ describe('the retention purge (A-114)', () => {
       where: { name: JOB_CODES.retentionPurge },
     });
     expect(row).toMatchObject({ leaseOwner: null, lastError: null });
-    expect(JSON.parse(row.lastResultJson!)).toMatchObject({ complete: true });
+    expect(JSON.parse(row.lastResultJson!)).toMatchObject({ unfinished: false });
     // Nothing for a later test's worker tick to pick up.
     await prisma.adminJob.deleteMany({ where: { id: { in: kept.AdminJob! } } });
   });
@@ -564,6 +565,39 @@ describe('the retention purge (A-114)', () => {
     expect(tokenPurge).toHaveBeenCalled();
   });
 
+  it('logs a run that found nothing to delete at debug, and one that deleted something at info (A-129)', async () => {
+    // Whatever earlier tests left past its retention goes first.
+    await purge();
+    const info = vi.spyOn(logger, 'info');
+    const debug = vi.spyOn(logger, 'debug');
+    const completed = (spy: typeof info) =>
+      spy.mock.calls.filter(
+        ([context, message]) =>
+          message === 'job run completed' &&
+          (context as { job?: string }).job === JOB_CODES.retentionPurge,
+      ).length;
+
+    const idle = await purge();
+    expect(idle.result).toMatchObject({ deleted: 0, failed: {} });
+    expect(completed(debug)).toBe(1);
+    expect(completed(info)).toBe(0);
+
+    await loginAttempt(ago(91 * DAY));
+    const busy = await purge();
+    expect(busy.result!.deleted).toBeGreaterThan(0);
+    expect(completed(info)).toBe(1);
+    expect(completed(debug)).toBe(1);
+  });
+
+  it('says a run whose time was up left the rest for the next run', async () => {
+    const attempt = await loginAttempt(ago(91 * DAY));
+
+    const run = await retentionService.purge({ batchSize: 10, stopAt: Date.now() - 1 });
+
+    expect(run).toMatchObject({ unfinished: true, deleted: 0 });
+    expect(await prisma.loginAttempt.count({ where: { id: attempt.id } })).toBe(1);
+  });
+
   it("goes on with the other tables when one table's purge fails, and says which", async () => {
     const attempt = await loginAttempt(ago(91 * DAY));
     vi.spyOn(refreshTokenRepository, 'deleteExpired').mockRejectedValueOnce(
@@ -573,7 +607,7 @@ describe('the retention purge (A-114)', () => {
     const run = await purge();
 
     expect(run.ran).toBe(true);
-    expect(run.result!.complete).toBe(true);
+    expect(run.result!.unfinished).toBe(false);
     expect(run.result!.failed).toEqual({ RefreshToken: 'Lock wait timeout exceeded' });
     expect(await prisma.loginAttempt.findUnique({ where: { id: attempt.id } })).toBeNull();
   });
@@ -702,7 +736,7 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
 
     const run = await retentionService.purge({ batchSize: 2, targets });
 
-    expect(run.complete).toBe(true);
+    expect(run.unfinished).toBe(false);
     expect(run.failed).toEqual({});
     const quietIds = quietLists.map((list) => list.id);
     expect(
@@ -1175,7 +1209,7 @@ describe('the retention purge as a job-form kind (A-114, A-132)', () => {
       kind: 'retention.purge',
       status: 'SUCCEEDED',
       error: null,
-      result: { complete: true, failed: {} },
+      result: { unfinished: false, failed: {} },
     });
     expect(polled.body.data.result.tables.LoginAttempt).toBeGreaterThanOrEqual(1);
     expect(await prisma.loginAttempt.findUnique({ where: { id: attempt.id } })).toBeNull();

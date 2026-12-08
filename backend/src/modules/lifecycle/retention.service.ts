@@ -225,10 +225,13 @@ async function purgeKeptImportFiles(now: Date, limit: number): Promise<number> {
   return deleted;
 }
 
-/** What one run did: the job's metric (MaintenanceTask.lastResultJson). */
+/**
+ * What one run did: the job's metric (MaintenanceTask.lastResultJson). A run that deleted nothing
+ * reports nothing (every count zero, no flag set: `reportsNothing`), so it logs at debug (A-129).
+ */
 export interface PurgeRun {
-  /** False when the run's time was up before every table had been emptied of expired rows. */
-  complete: boolean;
+  /** True when the run's time was up before every table had been emptied of expired rows. */
+  unfinished: boolean;
   deleted: number;
   /** Rows deleted per table, every table named. */
   tables: Record<string, number>;
@@ -249,7 +252,7 @@ export const retentionService = {
     const now = options.now ?? clock.now();
     const targets = options.targets ?? PURGE_TARGETS;
     const run: PurgeRun = {
-      complete: false,
+      unfinished: false,
       deleted: 0,
       tables: Object.fromEntries(targets.map((target) => [target.name, 0])),
       failed: {},
@@ -263,7 +266,10 @@ export const retentionService = {
       for (const target of pending) {
         let full = true;
         for (let batch = 0; batch < BATCHES_PER_TURN && full; batch += 1) {
-          if (options.stopAt !== undefined && Date.now() >= options.stopAt) return run;
+          if (options.stopAt !== undefined && Date.now() >= options.stopAt) {
+            run.unfinished = true;
+            return run;
+          }
           // Outside the table's try: a lost lease stops the whole run.
           await options.keepAlive?.();
 
@@ -298,7 +304,6 @@ export const retentionService = {
       pending = again;
     }
 
-    run.complete = true;
     return run;
   },
 };
