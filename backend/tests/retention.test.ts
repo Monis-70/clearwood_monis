@@ -254,8 +254,8 @@ async function seedEveryTable(): Promise<{
   add(expired, 'CartEvent', (await cartEvent(ago(181 * DAY))).id);
   add(kept, 'CartEvent', (await cartEvent(ago(179 * DAY))).id);
 
-  // A guest's rows go once nothing of their session changed for the cookie's lifetime and a day;
-  // a customer's never do (account closure, BC-29), nor a guest list still shared by its link.
+  // A guest's rows go once nothing of their session changed for the cookie's lifetime and a day,
+  // a list they shared by its link with the rest; a customer's never do (account closure, BC-29).
   const quiet = `quiet-${unique()}`;
   const awake = `awake-${unique()}`;
   add(
@@ -273,13 +273,15 @@ async function seedEveryTable(): Promise<{
     expired,
     'Wishlist',
     (await wishlist({ sessionId: quiet }, ago(GUEST_WINDOW + MINUTE), { items: 2 })).id,
+    (await wishlist({ sessionId: quiet }, ago(GUEST_WINDOW + MINUTE), { shared: true })).id,
   );
   add(
     kept,
     'Wishlist',
     (await wishlist({ sessionId: awake }, ago(GUEST_WINDOW - MINUTE))).id,
-    (await wishlist({ sessionId: quiet }, ago(400 * DAY), { shared: true })).id,
+    (await wishlist({ sessionId: awake }, ago(GUEST_WINDOW - MINUTE), { shared: true })).id,
     (await wishlist({ customerId: `customer-${unique()}` }, ago(400 * DAY))).id,
+    (await wishlist({ customerId: `customer-${unique()}` }, ago(400 * DAY), { shared: true })).id,
   );
 
   const webhook = (status: string, receivedAt: Date) =>
@@ -584,8 +586,8 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     const browsingList = await wishlist({ sessionId: browsing }, old);
     await viewed({ sessionId: browsing }, recent);
 
-    // A session whose cookie is gone: its lists (deleted or not, with their items) and its views go;
-    // its cart is the cart clean-up's (A-051), and a list it shared stays readable by its link.
+    // A session whose cookie is gone: its lists (deleted, shared or neither, with their items) and
+    // its views go; its cart is the cart clean-up's (A-051).
     const gone = cookieless('gone');
     const goneView = await viewed({ sessionId: gone }, old);
     const goneList = await wishlist({ sessionId: gone }, old, { items: 2 });
@@ -595,11 +597,15 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
     const nobodys = await prisma.recentlyViewed.create({
       data: { productId: `product-${unique()}`, viewedAt: old },
     });
+    // Someone holding the link reads the shared list; that does not keep it.
+    const sharedLink = `/api/v1/wishlists/shared/${goneShared.shareToken!}`;
+    expect((await request(app).get(sharedLink)).status).toBe(200);
 
-    // A customer's rows are never the purge's, however old (account closure, BC-29).
+    // A customer's rows are never the purge's, however old, shared or not (account closure, BC-29).
     const customerId = `customer-${unique()}`;
     const customerView = await viewed({ customerId }, ago(400 * DAY));
     const customerList = await wishlist({ customerId }, ago(400 * DAY), { items: 1 });
+    const customerShared = await wishlist({ customerId }, ago(400 * DAY), { shared: true });
 
     const run = await purge();
 
@@ -610,15 +616,21 @@ describe("a guest's wishlists and recently viewed products (A-114)", () => {
       prisma.wishlistItem.count({ where: { wishlistId: { in: ids } } });
 
     expect(await views([shoppingView.id, browsingOld.id, customerView.id])).toBe(3);
-    expect(await lists([shoppingList.id, editingList.id, browsingList.id, customerList.id])).toBe(
-      4,
-    );
+    expect(
+      await lists([
+        shoppingList.id,
+        editingList.id,
+        browsingList.id,
+        customerList.id,
+        customerShared.id,
+      ]),
+    ).toBe(5);
     expect(await items([shoppingList.id, editingList.id, customerList.id])).toBe(3);
 
     expect(await views([goneView.id, nobodys.id])).toBe(0);
-    expect(await lists([goneList.id, goneDeleted.id])).toBe(0);
+    expect(await lists([goneList.id, goneDeleted.id, goneShared.id])).toBe(0);
     expect(await items([goneList.id])).toBe(0);
-    expect(await lists([goneShared.id])).toBe(1);
+    expect((await request(app).get(sharedLink)).status).toBe(404);
     expect(await prisma.cart.count({ where: { id: goneCart.id } })).toBe(1);
   });
 

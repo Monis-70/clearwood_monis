@@ -1,5 +1,3 @@
-import type { Prisma } from '@prisma/client';
-
 import type { ImportStatus, JobKind, JobStatus, SearchIndexJobStatus } from '@shared/enums';
 
 import { prisma } from '../config/prisma';
@@ -64,16 +62,6 @@ export interface PurgedPage {
   deleted: number;
   next: PurgeCursor | null;
 }
-
-/**
- * A guest list still shared by its link (`wishlistService.bySharedToken`): any browser holding the
- * link reads it without the guest's cookie, so the guest purge never takes it.
- */
-const SHARED_LIST = {
-  shareToken: { not: null },
-  isPublic: true,
-  deletedAt: null,
-} satisfies Prisma.WishlistWhereInput;
 
 /**
  * The guest sessions among `sessionIds` with anything stored at or after `since`: a product viewed,
@@ -426,10 +414,11 @@ export const retentionRepository = {
   },
 
   /**
-   * A guest's lists (no customer), deleted or not, whose session stored nothing since `idleBefore`;
-   * their items go with them (cascade). Through `(customerId, updatedAt)` (migration
-   * 20261208210000). Never a list still shared by its link. A batch holds at most `limit` rows,
-   * lists and items together, and at least one list.
+   * A guest's lists (no customer), deleted, shared or neither, whose session stored nothing since
+   * `idleBefore`; their items go with them (cascade). Through `(customerId, updatedAt)` (migration
+   * 20261208210000). A shared list goes with its session too: reading it by its link stores
+   * nothing, so it never keeps the list (lead decision, Phases 4-5). A batch holds at most `limit`
+   * rows, lists and items together, and at least one list.
    */
   async guestWishlists(
     idleBefore: Date,
@@ -441,7 +430,6 @@ export const retentionRepository = {
         customerId: null,
         updatedAt: { lt: idleBefore, ...(after ? { gte: after.at } : {}) },
         ...(after ? { OR: [{ updatedAt: { gt: after.at } }, { id: { gt: after.id } }] } : {}),
-        NOT: SHARED_LIST,
       },
       select: { id: true, sessionId: true, updatedAt: true, itemCount: true },
       orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
@@ -472,12 +460,7 @@ export const retentionRepository = {
 
     const deleted = await deleteIds(ids, (batch) =>
       prisma.wishlist.deleteMany({
-        where: {
-          id: { in: batch },
-          customerId: null,
-          updatedAt: { lt: idleBefore },
-          NOT: SHARED_LIST,
-        },
+        where: { id: { in: batch }, customerId: null, updatedAt: { lt: idleBefore } },
       }),
     );
     return { deleted, next: more ? { at: last.updatedAt, id: last.id } : null };

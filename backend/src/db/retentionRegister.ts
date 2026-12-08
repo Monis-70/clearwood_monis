@@ -194,7 +194,7 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'Wishlist',
     class: 'CUSTOMER',
     retention:
-      "a customer's: kept until they delete it; deleted when the account is closed. A guest's (no customer), deleted or not: CART_GUEST_TTL_DAYS (30) and a day after its guest session last stored anything (a cart, a list, an item, a product viewed), when no browser has a cookie that reads it; never one still shared by its link",
+      "a customer's: kept until they delete it; deleted when the account is closed. A guest's (no customer), deleted, shared or neither: CART_GUEST_TTL_DAYS (30) and a day after its guest session last stored anything (a cart, a list, an item, a product viewed), when no browser has a cookie that reads it; reading a shared list by its link does not keep it",
     enforcedBy: `account closure (BC-29); the ${PURGE_JOB} job for a guest's`,
     jobs: [PURGE_JOB],
   },
