@@ -140,6 +140,67 @@ describe('image processing', () => {
     expect(supportsRenditions('image/svg+xml')).toBe(false);
     expect(supportsRenditions('image/jpeg')).toBe(true);
   });
+
+  describe('the full-bleed and large mobile renditions (D9, BC-46)', () => {
+    async function ladder(width: number, height: number) {
+      const source = await sharp({
+        create: { width, height, channels: 3, background: '#8A5A3B' },
+      })
+        .jpeg()
+        .toBuffer();
+      const original = await imageProcessor.prepareOriginal(source, 'image/jpeg');
+      return imageProcessor.buildRenditions(original, 'image/jpeg');
+    }
+    const sizes = (renditions: Awaited<ReturnType<typeof ladder>>, label: string) =>
+      renditions
+        .filter((rendition) => rendition.label === label)
+        .map(({ format, width, height, deviceTarget }) => ({
+          format,
+          width,
+          height,
+          deviceTarget,
+        }));
+
+    it('gives a wide photo FULL_BLEED at 2560 and MOBILE_LARGE at 1080, in WebP only', async () => {
+      const renditions = await ladder(3200, 1600);
+
+      expect(sizes(renditions, 'FULL_BLEED')).toEqual([
+        { format: 'WEBP', width: 2560, height: 1280, deviceTarget: 'DESKTOP' },
+      ]);
+      expect(sizes(renditions, 'MOBILE_LARGE')).toEqual([
+        { format: 'WEBP', width: 1080, height: 540, deviceTarget: 'MOBILE' },
+      ]);
+      // The older labels keep their sizes and their source-format copy (A-177 is Phase 6's).
+      expect(sizes(renditions, 'DESKTOP')).toEqual([
+        { format: 'JPEG', width: 1920, height: 960, deviceTarget: 'DESKTOP' },
+        { format: 'WEBP', width: 1920, height: 960, deviceTarget: 'DESKTOP' },
+      ]);
+      expect(sizes(renditions, 'MOBILE')).toEqual([
+        { format: 'JPEG', width: 750, height: 375, deviceTarget: 'MOBILE' },
+        { format: 'WEBP', width: 750, height: 375, deviceTarget: 'MOBILE' },
+      ]);
+    });
+
+    it('makes FULL_BLEED at the source’s own width between 1920 and 2560, never upscaled', async () => {
+      expect(sizes(await ladder(2200, 1100), 'FULL_BLEED')).toEqual([
+        { format: 'WEBP', width: 2200, height: 1100, deviceTarget: 'DESKTOP' },
+      ]);
+    });
+
+    it('makes no FULL_BLEED below 1920 and no MOBILE_LARGE below 1080', async () => {
+      const mid = await ladder(1600, 1200);
+      expect(sizes(mid, 'FULL_BLEED')).toEqual([]);
+      expect(sizes(mid, 'MOBILE_LARGE')).toEqual([
+        { format: 'WEBP', width: 1080, height: 810, deviceTarget: 'MOBILE' },
+      ]);
+
+      const small = await ladder(1000, 800);
+      // G1: a small source still gets the presets it can fill.
+      expect(small.length).toBeGreaterThan(0);
+      expect(sizes(small, 'FULL_BLEED')).toEqual([]);
+      expect(sizes(small, 'MOBILE_LARGE')).toEqual([]);
+    });
+  });
 });
 
 /**

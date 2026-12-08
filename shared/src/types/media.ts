@@ -113,6 +113,10 @@ export interface MediaConfigDto {
     quality: number;
     formats: string[];
     deviceTarget: string;
+    /** D9: made at the source's own width from this width up to `width`; none below it. */
+    minWidth?: number;
+    /** D9: `formats` is the whole list (no source-format copy, no AVIF). */
+    formatsOnly?: boolean;
   }[];
   avifEnabled: boolean;
   driver: string;

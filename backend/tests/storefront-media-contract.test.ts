@@ -1064,3 +1064,44 @@ describe('BC-11 category images are big enough to be tiles', () => {
     expect(count, statements.join('\n')).toBe(2);
   });
 });
+
+/* ------------------------------------------- D9: full-bleed and large mobile renditions */
+
+describe('D9 (BC-46) full-bleed slots carry FULL_BLEED and MOBILE_LARGE', () => {
+  it('gives a banner placement and a collection banner both new renditions of a wide image', async () => {
+    const wide = await uploadImage('d9-wide-banner', 2600, 1300, 175);
+    const strip = await prisma.banner.findFirstOrThrow({
+      where: { placement: 'HOME_STRIP', deletedAt: null, isActive: true },
+    });
+    const collection = await prisma.collection.findFirstOrThrow({
+      where: { isActive: true, deletedAt: null, products: { some: {} } },
+      orderBy: { slug: 'asc' },
+    });
+    await prisma.banner.update({ where: { id: strip.id }, data: { mediaId: wide.id } });
+    await prisma.collection.update({
+      where: { id: collection.id },
+      data: { bannerMediaId: wide.id },
+    });
+    await dropCaches();
+
+    const sourcesOf = (image: Json | null) =>
+      new Map(
+        ((image?.sources ?? []) as Json[]).map((source) => [
+          `${source.label}:${source.format}`,
+          `${source.width}x${source.height}`,
+        ]),
+      );
+    const banners = (await getData('/content/banners?placement=HOME_STRIP')) as unknown as Json[];
+    const banner = sourcesOf(banners.find((row) => row.id === strip.id)!.media);
+    const page = await getData(`/catalog/collections/${collection.slug}`);
+    const collectionBanner = sourcesOf(page.collection.banner);
+
+    for (const sources of [banner, collectionBanner]) {
+      // G1: the slot still carries its older renditions beside the new ones.
+      expect(sources.get('DESKTOP:WEBP')).toBe('1920x960');
+      expect(sources.get('FULL_BLEED:WEBP')).toBe('2560x1280');
+      expect(sources.get('MOBILE_LARGE:WEBP')).toBe('1080x540');
+      expect(sources.has('FULL_BLEED:JPEG')).toBe(false);
+    }
+  });
+});

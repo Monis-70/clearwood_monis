@@ -934,6 +934,10 @@ export const RENDITION_LABELS = [
   'DESKTOP',
   'SQUARE',
   'ORIGINAL',
+  /** D9 (BC-46): full-bleed slots on large screens, 1920 - 2560 wide, WebP only. */
+  'FULL_BLEED',
+  /** D9 (BC-46): a full-width image on a phone, 1080 wide, WebP only. */
+  'MOBILE_LARGE',
 ] as const;
 export type RenditionLabel = (typeof RENDITION_LABELS)[number];
 export const RenditionLabel = enumFrom(RENDITION_LABELS);

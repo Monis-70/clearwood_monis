@@ -2,7 +2,12 @@ import { encode as encodeBlurhash } from 'blurhash';
 import sharp, { type Sharp } from 'sharp';
 
 import { RENDITION_PRESETS, type RenditionPreset } from '@shared/constants';
-import type { DeviceTarget, ImageFormat, RenditionLabel } from '@shared/enums';
+import {
+  isImageFormat,
+  type DeviceTarget,
+  type ImageFormat,
+  type RenditionLabel,
+} from '@shared/enums';
 
 import { avifEnabled, blurhashEnabled, env } from '../../config/env';
 import { logger } from '../../config/logger';
@@ -81,6 +86,29 @@ export function extensionForFormat(format: ImageFormat): string {
 export function supportsRenditions(mimeType: string): boolean {
   const format = imageFormatFor(mimeType);
   return format !== null && format !== 'SVG' && format !== 'GIF';
+}
+
+/**
+ * Whether a source this wide gets the preset at all: never by upscaling. An `inside` preset needs
+ * a source at least its `minWidth` (or `width`) wide; a `cover` crop is made from any source.
+ */
+export function presetFits(preset: RenditionPreset, sourceWidth: number): boolean {
+  return preset.fit !== 'inside' || sourceWidth >= (preset.minWidth ?? preset.width);
+}
+
+/**
+ * The formats a preset is made in for a source of this format: its listed formats only when
+ * `formatsOnly`, else the source format, the listed ones and AVIF when it is on.
+ */
+export function renditionFormats(
+  preset: RenditionPreset,
+  sourceFormat: ImageFormat,
+): ImageFormat[] {
+  if (preset.formatsOnly) return [...new Set(preset.formats.filter(isImageFormat))];
+  const extra = preset.formats.filter((format): format is ImageFormat => format !== sourceFormat);
+  return [
+    ...new Set([sourceFormat, ...extra, ...(avifEnabled ? (['AVIF'] as ImageFormat[]) : [])]),
+  ];
 }
 
 function toHex(r: number, g: number, b: number): string {
@@ -208,7 +236,11 @@ export const imageProcessor = {
     };
   },
 
-  /** One rendition per preset × format, skipping any that would upscale the source. */
+  /**
+   * One rendition per preset × format, skipping any that would upscale the source. A preset with
+   * `minWidth` is made at the source's own width between `minWidth` and `width`; one with
+   * `formatsOnly` is made only in its listed formats (D9).
+   */
   async buildRenditions(
     original: ProcessedOriginal,
     mimeType: string,
@@ -218,17 +250,10 @@ export const imageProcessor = {
 
     const renditions: ProcessedRendition[] = [];
 
-    const formatsFor = (preset: RenditionPreset): ImageFormat[] => {
-      const extra = preset.formats.filter(
-        (format): format is ImageFormat => format !== sourceFormat,
-      );
-      return [sourceFormat, ...extra, ...(avifEnabled ? (['AVIF'] as ImageFormat[]) : [])];
-    };
-
     for (const preset of RENDITION_PRESETS) {
-      if (preset.fit === 'inside' && preset.width > original.width) continue;
+      if (!presetFits(preset, original.width)) continue;
 
-      for (const format of new Set(formatsFor(preset))) {
+      for (const format of renditionFormats(preset, sourceFormat)) {
         try {
           const pipeline = sharp(original.buffer).resize({
             width: preset.width,

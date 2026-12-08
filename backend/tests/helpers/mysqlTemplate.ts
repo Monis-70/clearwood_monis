@@ -67,6 +67,10 @@ export function fingerprintSources(backendDir: string): string {
   const seedEntry = path.join(backendDir, 'prisma', 'seed.ts');
   if (existsSync(seedEntry)) addFile(seedEntry);
 
+  // The seed's media get their renditions from RENDITION_PRESETS (D9 added labels to it).
+  const presets = path.join(backendDir, '..', 'shared', 'src', 'constants.ts');
+  if (existsSync(presets)) addFile(presets);
+
   for (const dir of ['seed', 'migrations']) {
     const full = path.join(backendDir, 'prisma', dir);
     if (existsSync(full)) addTree(full);

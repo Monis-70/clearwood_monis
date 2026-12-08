@@ -50,14 +50,24 @@ export interface BuildKeyInput {
   at?: Date;
 }
 
+/**
+ * The longest label suffix keys were sized for (`-desktop`): every request limit that ends up in a
+ * key (`folderPath`, A-023) is measured against it. A longer label (D9's FULL_BLEED, MOBILE_LARGE)
+ * takes the characters it needs from the file-name part, so no rendition key outgrows the columns.
+ */
+const SIZED_SUFFIX_LENGTH = '-desktop'.length;
+
 export function buildStorageKey(input: BuildKeyInput): string {
   const at = input.at ?? new Date();
   const year = String(at.getUTCFullYear());
   const month = String(at.getUTCMonth() + 1).padStart(2, '0');
 
   const folder = input.folderPath.replace(/^\/+|\/+$/g, '') || 'uploads';
-  const base = safeBaseName(input.originalName);
   const suffix = input.label && input.label !== 'ORIGINAL' ? `-${input.label.toLowerCase()}` : '';
+  const base = safeBaseName(input.originalName).slice(
+    0,
+    60 - Math.max(0, suffix.length - SIZED_SUFFIX_LENGTH),
+  );
   const ext = input.extension ?? extensionFor(input.mimeType);
 
   return `${folder}/${year}/${month}/${input.id}-${base}${suffix}.${ext}`;

@@ -38,10 +38,12 @@ export const REQUEST_ID_HEADER = 'x-request-id';
 
 /**
  * The one rendition ladder. The image processor derives every variant from this list and the admin
- * UI renders the same table, so a new size is a one-line change here.
+ * UI renders the same table, so a new size is a one-line change here. Clients choose renditions by
+ * label, so a label's size never changes: a new size is a new label (D9).
  *
  * `formats` is the *extra* formats to emit; the source format is always emitted as well, and AVIF is
- * appended when `ENABLE_AVIF=true`. `fit: 'inside'` never upscales; `cover` crops to an exact box.
+ * appended when `ENABLE_AVIF=true` - unless `formatsOnly` is set. `fit: 'inside'` never upscales;
+ * `cover` crops to an exact box.
  */
 export interface RenditionPreset {
   label: string;
@@ -52,6 +54,17 @@ export interface RenditionPreset {
   formats: string[];
   /** Which surface the rendition is aimed at — mirrors DeviceTarget. */
   deviceTarget: 'ALL' | 'MOBILE' | 'DESKTOP';
+  /**
+   * `inside` only: the narrowest this rendition is made at. A source at least this wide but
+   * narrower than `width` gives it at the source's own width (never upscaled); a narrower source
+   * gives none. Absent: `width`, so any source narrower than `width` gives none.
+   */
+  minWidth?: number;
+  /**
+   * `formats` is the whole list: no copy in the source format and no AVIF, so the rendition is
+   * stored once (D9; A-177 must not grow). Absent on the older labels, which emit both.
+   */
+  formatsOnly?: boolean;
 }
 
 export const RENDITION_PRESETS: readonly RenditionPreset[] = [
@@ -120,6 +133,30 @@ export const RENDITION_PRESETS: readonly RenditionPreset[] = [
     formats: ['WEBP'],
     deviceTarget: 'ALL',
   },
+  /**
+   * D9 (BC-46): full-bleed slots (hero slides, banners) on large screens - 2560 wide, or the
+   * source's own width from 1920, never upscaled. WebP only.
+   */
+  {
+    label: 'FULL_BLEED',
+    width: 2560,
+    minWidth: 1920,
+    fit: 'inside',
+    quality: 82,
+    formats: ['WEBP'],
+    formatsOnly: true,
+    deviceTarget: 'DESKTOP',
+  },
+  /** D9 (BC-46): a full-width image on a phone at 2-3x, larger than MOBILE. WebP only. */
+  {
+    label: 'MOBILE_LARGE',
+    width: 1080,
+    fit: 'inside',
+    quality: 80,
+    formats: ['WEBP'],
+    formatsOnly: true,
+    deviceTarget: 'MOBILE',
+  },
 ] as const;
 
 /**
@@ -137,9 +174,12 @@ export const CARD_RENDITION_LABELS = ['SMALL', 'MEDIUM', 'SQUARE'] as const;
  * `PublicImageDto` (PROJECT_CONTEXT §51). One place, so a slot's ladder is a one-line change.
  */
 export const PUBLIC_IMAGE_RENDITIONS = {
-  /** Category and collection banners, banner placements. */
-  banner: ['DESKTOP', 'MOBILE', 'LARGE', 'XLARGE'],
-  collectionBanner: ['DESKTOP', 'MOBILE', 'LARGE'],
+  /**
+   * Category and collection banners, banner placements: full-bleed slots, so they also carry the
+   * D9 renditions (FULL_BLEED for large screens, MOBILE_LARGE for phones; BC-46).
+   */
+  banner: ['DESKTOP', 'MOBILE', 'LARGE', 'XLARGE', 'FULL_BLEED', 'MOBILE_LARGE'],
+  collectionBanner: ['DESKTOP', 'MOBILE', 'LARGE', 'FULL_BLEED', 'MOBILE_LARGE'],
   collectionImage: ['MEDIUM', 'LARGE'],
   /** Category tiles on a landing page (BC-11: LARGE for a ~330 CSS px tile at 2x). */
   categoryTile: ['SMALL', 'MEDIUM', 'LARGE'],
