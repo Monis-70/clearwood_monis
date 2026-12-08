@@ -9,8 +9,11 @@ import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 const SORTABLE = ['createdAt', 'action', 'entity', 'severity'] as const;
 
 export const auditLogRepository = {
-  create(data: Prisma.AuditLogUncheckedCreateInput): Promise<AuditLog> {
-    return prisma.auditLog.create({ data });
+  create(
+    data: Prisma.AuditLogUncheckedCreateInput,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<AuditLog> {
+    return tx.auditLog.create({ data });
   },
 
   async list(query: AuditLogQuery): Promise<PageResult<AuditLog>> {

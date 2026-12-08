@@ -12,7 +12,7 @@ import { auditLogRepository } from '../../repositories/auditLog.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
-import { requestContext } from '../../utils/requestContext';
+import { requestContext, type RequestContext } from '../../utils/requestContext';
 
 /**
  * Append-only trail. Writes are fire-and-forget: an audit failure is logged but must never break
@@ -40,6 +40,39 @@ export interface AuditChanges {
   before: Record<string, unknown>;
   after: Record<string, unknown>;
 }
+
+/**
+ * UX-45 - who moved a status, as the services name them (`ADMIN`, `CUSTOMER`, `SYSTEM`), with the
+ * request it came from when there was one.
+ */
+export interface StatusActor {
+  actorType?: string | null;
+  actorId?: string | null;
+  actorName?: string | null;
+  actorEmail?: string | null;
+  request?: RequestContext | null;
+}
+
+/** UX-45 - one status change of one record, as its audit row tells it. */
+export interface StatusChange {
+  entity: string;
+  entityId: string;
+  from: string;
+  to: string;
+  actor: StatusActor;
+  /** Other columns the change wrote beside the status, for `changesJson`. */
+  before?: Record<string, unknown>;
+  after?: Record<string, unknown>;
+  meta?: Record<string, unknown> | null;
+  severity?: AuditSeverity;
+}
+
+/** The services' actor names as audit principals; anything else (a job, a courier) is SYSTEM. */
+const STATUS_PRINCIPALS: Record<string, PrincipalType> = {
+  ADMIN: 'ADMIN_USER',
+  ADMIN_USER: 'ADMIN_USER',
+  CUSTOMER: 'CUSTOMER',
+};
 
 const metaColumn = jsonColumn<Record<string, unknown>>(undefined, 'AuditLog.meta');
 const changesColumn = jsonColumn<AuditChanges>(undefined, 'AuditLog.changesJson');
@@ -187,6 +220,39 @@ export const auditService = {
    */
   rowFromRequest(req: Request, entry: AuditEntry): Prisma.AuditLogUncheckedCreateInput {
     return toRow(fromRequest(req, entry));
+  },
+
+  /**
+   * UX-45 - a status change's audit row, written by the change's own transaction (S1): it commits
+   * with the status and its history row or not at all, so a record's History lists every move its
+   * timeline shows. A change no person made (the checkout, a job, a courier) is SYSTEM.
+   */
+  async recordStatusChangeIn(tx: Prisma.TransactionClient, change: StatusChange): Promise<void> {
+    const { actor } = change;
+    const principal = STATUS_PRINCIPALS[actor.actorType ?? ''] ?? 'SYSTEM';
+
+    await auditLogRepository.create(
+      toRow({
+        action: 'UPDATE',
+        entity: change.entity,
+        entityId: change.entityId,
+        ...(change.severity ? { severity: change.severity } : {}),
+        actorType: principal,
+        actorId: actor.actorId ?? null,
+        actorName: actor.actorName ?? null,
+        actorEmail: actor.actorEmail ?? null,
+        realm: principal === 'ADMIN_USER' ? 'ADMIN' : principal === 'CUSTOMER' ? 'CUSTOMER' : null,
+        requestId: actor.request?.requestId ?? null,
+        ip: actor.request?.ip ?? null,
+        userAgent: actor.request?.userAgent ?? null,
+        changes: {
+          before: { status: change.from, ...change.before },
+          after: { status: change.to, ...change.after },
+        },
+        meta: { from: change.from, to: change.to, ...change.meta },
+      }),
+      tx,
+    );
   },
 
   /**

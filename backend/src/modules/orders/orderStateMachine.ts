@@ -6,6 +6,8 @@ import { logger } from '../../config/logger';
 import { outbox, runInTransaction, type OutboxTx } from '../../events/outbox';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
+import type { RequestContext } from '../../utils/requestContext';
+import { auditService } from '../auth/audit.service';
 
 /**
  * The order lifecycle, as data.
@@ -106,6 +108,9 @@ export interface TransitionContext {
   actorType?: string;
   actorId?: string | null;
   actorName?: string | null;
+  /** UX-45 - the staff member's email and the request the change came from, for its audit row. */
+  actorEmail?: string | null;
+  request?: RequestContext | null;
   isCustomerVisible?: boolean;
   meta?: Record<string, unknown> | null;
   /** Extra columns to write in the same update (A-077: never `status`). */
@@ -155,6 +160,29 @@ const GUARDS: Partial<
       : 'an order is partly refunded only once some of its money went back',
 };
 
+/** The table's and the guards' answer for one move: INVALID_ORDER_TRANSITION when it is no. */
+function assertMove(order: OrderWithDetail, to: OrderStatus, context: TransitionContext): void {
+  const from = order.status as OrderStatus;
+
+  if (!canTransition(from, to)) {
+    throw new AppError(
+      409,
+      'INVALID_ORDER_TRANSITION',
+      `An order cannot go from ${from} to ${to}`,
+      { from, to, allowed: ORDER_TRANSITIONS[from] ?? [] },
+    );
+  }
+
+  const guard = GUARDS[to]?.(order, context);
+  if (guard) {
+    throw new AppError(409, 'INVALID_ORDER_TRANSITION', guard, {
+      from,
+      to,
+      allowed: ORDER_TRANSITIONS[from],
+    });
+  }
+}
+
 export const orderStateMachine = {
   transitions: ORDER_TRANSITIONS,
   canTransition,
@@ -176,55 +204,13 @@ export const orderStateMachine = {
 
     if (from === to) return order;
 
-    if (!canTransition(from, to)) {
-      throw new AppError(
-        409,
-        'INVALID_ORDER_TRANSITION',
-        `An order cannot go from ${from} to ${to}`,
-        { from, to, allowed: ORDER_TRANSITIONS[from] ?? [] },
-      );
-    }
+    assertMove(order, to, context);
 
-    const guard = GUARDS[to]?.(order, context);
-    if (guard) {
-      throw new AppError(409, 'INVALID_ORDER_TRANSITION', guard, {
-        from,
-        to,
-        allowed: ORDER_TRANSITIONS[from],
-      });
-    }
-
-    // The status last (A-077): the extra columns can never replace the target the table checked.
-    const write = (client: Prisma.TransactionClient) =>
-      orderRepository.transitionStatus(
-        order.id,
-        from,
-        { ...(context.data ?? {}), status: to },
-        context.expect,
-        client,
-      );
-
-    // The status, the work that must commit with it, its history row and what it announces (a
-    // confirmation's counters, A-129): one transaction, so a crash can never leave a status
-    // without the row that says how it got there.
-    const { within } = context;
+    // The status, the work that must commit with it, its history and audit rows (`moveIn`) and
+    // what it announces (a confirmation's counters, A-129): one transaction, so a crash can never
+    // leave a status without the rows that say how it got there.
     const won = await runInTransaction(async (tx) => {
-      if (!(await write(tx))) return false;
-      if (within) await within(tx);
-      await orderRepository.recordHistory(
-        {
-          orderId: order.id,
-          fromStatus: from,
-          toStatus: to,
-          note: context.note ?? null,
-          actorType: context.actorType ?? 'SYSTEM',
-          actorId: context.actorId ?? null,
-          actorName: context.actorName ?? null,
-          isCustomerVisible: context.isCustomerVisible ?? true,
-          metaJson: context.meta ? JSON.stringify(context.meta) : null,
-        },
-        tx,
-      );
+      if (!(await orderStateMachine.moveIn(tx, order, to, context))) return false;
       if (to === 'CONFIRMED') await orderStateMachine.announceConfirmedIn(tx, order);
       return true;
     });
@@ -246,6 +232,58 @@ export const orderStateMachine = {
     if (to === 'CONFIRMED') logger.info({ orderId: order.id, to }, 'order confirmed');
 
     return (await orderRepository.findById(order.id))!;
+  },
+
+  /**
+   * One move inside the caller's transaction: the compare-and-set on the status `order` had, the
+   * status written last (A-077), the work that must commit with it, its history row and its audit
+   * row (UX-45) - all or nothing, so a crash can never leave a status without the rows that say
+   * how it got there. False when the order no longer had that status: nothing was written. What
+   * the move announces (a confirmation's counters, `announceConfirmedIn`) is the caller's.
+   */
+  async moveIn(
+    tx: OutboxTx,
+    order: OrderWithDetail,
+    to: OrderStatus,
+    context: TransitionContext = {},
+  ): Promise<boolean> {
+    const from = order.status as OrderStatus;
+    assertMove(order, to, context);
+
+    const moved = await orderRepository.transitionStatus(
+      order.id,
+      from,
+      { ...(context.data ?? {}), status: to },
+      context.expect,
+      tx,
+    );
+    if (!moved) return false;
+
+    if (context.within) await context.within(tx);
+    await orderRepository.recordHistory(
+      {
+        orderId: order.id,
+        fromStatus: from,
+        toStatus: to,
+        note: context.note ?? null,
+        actorType: context.actorType ?? 'SYSTEM',
+        actorId: context.actorId ?? null,
+        actorName: context.actorName ?? null,
+        isCustomerVisible: context.isCustomerVisible ?? true,
+        metaJson: context.meta ? JSON.stringify(context.meta) : null,
+      },
+      tx,
+    );
+    await auditService.recordStatusChangeIn(tx, {
+      entity: 'Order',
+      entityId: order.id,
+      from,
+      to,
+      actor: context,
+      meta: { orderNumber: order.orderNumber, note: context.note ?? null, ...context.meta },
+      ...(to === 'CANCELLED' ? { severity: 'WARNING' as const } : {}),
+    });
+    return true;
   },
 
   /**
@@ -284,6 +322,15 @@ export const orderStateMachine = {
       },
       tx,
     );
+    // UX-45 - and its audit row, in the same transaction.
+    await auditService.recordStatusChangeIn(tx, {
+      entity: 'Order',
+      entityId: orderId,
+      from: 'PENDING_PAYMENT',
+      to: 'CONFIRMED',
+      actor: { actorType: 'SYSTEM' },
+      meta: { note },
+    });
     return true;
   },
 

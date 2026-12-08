@@ -181,7 +181,9 @@ export const orderController = {
 
     ok(
       res,
-      await orderService.cancelForCustomer(customerId, orderNumber, req.body as OrderCancelInput),
+      await orderService.cancelForCustomer(customerId, orderNumber, req.body as OrderCancelInput, {
+        request: requestContext(req),
+      }),
     );
   },
 };
@@ -220,16 +222,12 @@ export const adminOrderController = {
     const { id } = req.params as unknown as IdParam;
     const body = req.body as AdminOrderStatusInput;
 
-    const { order, from } = await orderService.setStatusForAdmin(id, body, {
+    // UX-45 - the change writes its own audit row, in its transaction, with this request's context.
+    const { order } = await orderService.setStatusForAdmin(id, body, {
       actorId: req.auth?.principalId ?? null,
       actorName: req.auth?.email ?? null,
-    });
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Order',
-      entityId: id,
-      meta: { from, to: body.status },
+      actorEmail: req.auth?.email ?? null,
+      request: requestContext(req),
     });
 
     ok(res, order);
@@ -240,19 +238,19 @@ export const adminOrderController = {
     const order = await orderRepository.findById(id);
     if (!order) throw AppError.notFound('Order not found', { id });
 
+    // UX-45 - the cancel's audit row (severity WARNING) is written with the status, in one transaction.
     const result = await orderService.cancelForCustomer(
       null,
       order.orderNumber,
       req.body as OrderCancelInput,
+      {
+        actorType: 'ADMIN',
+        actorId: req.auth?.principalId ?? null,
+        actorName: req.auth?.email ?? null,
+        actorEmail: req.auth?.email ?? null,
+        request: requestContext(req),
+      },
     );
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Order',
-      entityId: id,
-      severity: 'WARNING',
-      meta: { action: 'CANCEL' },
-    });
 
     ok(res, result);
   },

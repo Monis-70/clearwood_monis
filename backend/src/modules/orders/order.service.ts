@@ -53,6 +53,7 @@ import {
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
+import { type StatusActor } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import { notificationService } from '../notifications/notification.service';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
@@ -423,6 +424,8 @@ export const orderService = {
     customerId: string | null,
     orderNumber: string,
     input: OrderCancelInput,
+    /** UX-45 - who cancels and from which request, for the timeline and the audit row. */
+    by: StatusActor = {},
   ): Promise<OrderDto> {
     const order = await orderRepository.findByNumber(orderNumber);
     if (!order || (customerId !== null && order.customerId !== customerId)) {
@@ -445,7 +448,13 @@ export const orderService = {
       });
     }
 
-    const actor = { actorType: customerId ? 'CUSTOMER' : 'SYSTEM', actorId: customerId };
+    const actor = {
+      actorType: by.actorType ?? (customerId ? 'CUSTOMER' : 'SYSTEM'),
+      actorId: by.actorId ?? customerId,
+      actorName: by.actorName ?? null,
+      actorEmail: by.actorEmail ?? null,
+      request: by.request ?? null,
+    };
 
     // A-016 — the status first: a capture that already claimed an unpaid order keeps it (the
     // cancel answers 409 ORDER_CHANGED and may be retried on the now-confirmed order), and money
@@ -454,6 +463,7 @@ export const orderService = {
     const cancelled = await orderStateMachine.transition(order, 'CANCELLED', {
       note: input.note ?? input.reason,
       ...actor,
+      meta: { action: 'CANCEL', reason: input.reason },
       data: { cancelledAt: new Date(), cancelReason: input.reason },
       expect: {
         fulfillmentStatus: { notIn: DISPATCHED_FULFILMENT },
@@ -520,7 +530,7 @@ export const orderService = {
   async setStatusForAdmin(
     id: string,
     input: AdminOrderStatusInput,
-    actor: { actorId: string | null; actorName: string | null },
+    actor: Omit<StatusActor, 'actorType'> & { actorId: string | null; actorName: string | null },
   ): Promise<{ order: OrderDto; from: OrderStatus }> {
     const order = await orderRepository.findById(id);
     if (!order) throw AppError.notFound('Order not found', { id });
@@ -551,6 +561,8 @@ export const orderService = {
         actorType: 'ADMIN',
         actorId: actor.actorId,
         actorName: actor.actorName,
+        actorEmail: actor.actorEmail ?? null,
+        request: actor.request ?? null,
         isCustomerVisible: input.isCustomerVisible,
       });
       return {

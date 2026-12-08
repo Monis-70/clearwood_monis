@@ -59,6 +59,7 @@ import {
 import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
+import { auditService } from '../auth/audit.service';
 import { otpService } from '../auth/otp.service';
 import { notificationService } from '../notifications/notification.service';
 
@@ -1939,6 +1940,26 @@ export const checkoutService = {
 
         await this.takeHolds(created, coupon?.id ?? null, owner, expiresAt, tx);
         await splitService.persistPlan(splitPlan, created, tx);
+
+        // UX-45 - the order's first move (it is born waiting for its payment) is in its History
+        // too, written with the order.
+        await auditService.recordStatusChangeIn(tx, {
+          entity: 'Order',
+          entityId: created.id,
+          from: 'DRAFT',
+          to: 'PENDING_PAYMENT',
+          actor: {
+            actorType: owner.customerId ? 'CUSTOMER' : 'SYSTEM',
+            actorId: owner.customerId,
+            request: {
+              requestId: null,
+              ip: meta.ip ?? null,
+              userAgent: meta.userAgent ?? null,
+              referrer: null,
+            },
+          },
+          meta: { orderNumber, note: 'order placed' },
+        });
 
         // A-003 - only reachable when this placement outlived its claim and a retry placed first:
         // the first order stands, and everything this one wrote rolls back with it.
