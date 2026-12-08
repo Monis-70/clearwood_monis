@@ -13,8 +13,8 @@ import { importsHeldByJobs, reindexesHeldByJobs } from './heldByJobs';
  * A-114 - the `stuck-job-reaper` job: work a crash, a deploy or a restart left in progress is
  * recovered, so it can run again. Nothing else ever moves these rows on: an import left IMPORTING
  * by a request can never be committed, a reindex left RUNNING shows as running forever, an upload
- * left PROCESSING is handed back to everyone who uploads the same file (A-055), a notification
- * left QUEUED mid-send never says whether it went.
+ * left PROCESSING reads as still processing until someone happens to send the same file again
+ * (A-055 takes it over then), a notification left QUEUED mid-send never says whether it went.
  *
  * "Stuck" means in progress and silent for REAPER_STALE_MINUTES: a running import marks every chunk
  * (`markImportProgress`), a reindex every batch and an upload every step it stores, so a live one
@@ -39,9 +39,10 @@ export const STUCK_WORK_MESSAGES = {
   reindex:
     'This reindex stopped part-way: the server restarted while it ran. Search may miss products ' +
     'until a reindex finishes: start it again.',
+  // Sending the same file again takes this row over (A-055): there is nothing to delete first.
   unstoredUpload:
-    'This upload stopped before its file was stored: the server restarted while it ran. Delete ' +
-    'it and upload the file again.',
+    'This upload stopped before its file was stored: the server restarted while it ran. Upload ' +
+    'the file again.',
   storedUpload:
     "Building this file's sizes stopped part-way: the server restarted while it ran. Reprocess it " +
     'to build them again.',

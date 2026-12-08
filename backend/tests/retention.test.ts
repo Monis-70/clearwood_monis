@@ -1,7 +1,8 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { utimes } from 'node:fs/promises';
 import path from 'node:path';
 
+import sharp from 'sharp';
 import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -31,6 +32,7 @@ import {
   type PurgedPage,
   type PurgeRun,
 } from '../src/modules/lifecycle/retention.service';
+import { mediaService } from '../src/modules/media/media.service';
 import { codLimits, guardKeysOf } from '../src/modules/orders/codLimits';
 import { searchAdminService } from '../src/modules/storefront/searchAdmin.service';
 import { idempotencyKeyRepository } from '../src/repositories/idempotencyKey.repository';
@@ -1320,7 +1322,7 @@ describe('the stuck-job reaper (A-114)', () => {
     expect(run.result!.uploads).toBeGreaterThanOrEqual(2);
     expect(await prisma.media.findUniqueOrThrow({ where: { id: unstored.id } })).toMatchObject({
       status: 'FAILED',
-      processingError: expect.stringContaining('upload the file again'),
+      processingError: expect.stringContaining('Upload the file again.'),
     });
     expect(await prisma.media.findUniqueOrThrow({ where: { id: stored.id } })).toMatchObject({
       status: 'FAILED',
@@ -1332,6 +1334,44 @@ describe('the stuck-job reaper (A-114)', () => {
     expect((await prisma.media.findUniqueOrThrow({ where: { id: ready.id } })).status).toBe(
       'READY',
     );
+  });
+
+  it('leaves a stopped upload to the same file sent again, as its words say: nothing to delete first (A-055)', async () => {
+    const bytes = await sharp({
+      create: { width: 640, height: 480, channels: 3, background: `#${TAG.slice(0, 6)}` },
+    })
+      .png()
+      .toBuffer();
+    const checksum = createHash('sha256').update(bytes).digest('hex');
+    const stopped = await prisma.media.create({
+      data: {
+        disk: 'local',
+        path: `pending/${checksum}/${randomBytes(6).toString('hex')}`,
+        kind: 'IMAGE',
+        status: 'PROCESSING',
+        mimeType: 'image/png',
+        originalName: 'teak-bench.png',
+        sizeBytes: bytes.length,
+        checksum,
+        checksumSha256: checksum,
+        updatedAt: ago(45 * MINUTE),
+      },
+    });
+
+    await reap();
+
+    expect(await prisma.media.findUniqueOrThrow({ where: { id: stopped.id } })).toMatchObject({
+      status: 'FAILED',
+      processingError:
+        'This upload stopped before its file was stored: the server restarted while it ran. ' +
+        'Upload the file again.',
+    });
+    const again = await mediaService.upload({ buffer: bytes, originalName: 'teak-bench.png' });
+    expect(again).toMatchObject({
+      deduplicated: false,
+      media: { id: stopped.id, status: 'READY', processingError: null },
+    });
+    expect(again.media.variants.length).toBeGreaterThan(0);
   });
 
   it('clears a job lease its holder left behind long ago, never a live one, and says which', async () => {

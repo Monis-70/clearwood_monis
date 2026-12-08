@@ -636,7 +636,7 @@ export const retentionRepository = {
 /** The states a running import writes, and so the ones a crash can leave behind. */
 const RUNNING_IMPORTS: ImportStatus[] = ['VALIDATING', 'IMPORTING'];
 
-/** media.service names an upload's row `pending/<sha256>` until its file is stored. */
+/** media.service names an upload's row `pending/<sha256>/<attempt>` until its file is stored. */
 const UNSTORED_MEDIA_PREFIX = 'pending/';
 
 /**
