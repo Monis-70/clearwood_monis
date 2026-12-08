@@ -51,7 +51,22 @@ export const taxClassAdminService = {
   },
 
   async update(id: string, input: TaxClassUpdateInput): Promise<TaxClass> {
-    await this.get(id);
+    const current = await this.get(id);
+
+    // F3 - the pricing settings name the delivery class by its code: a new code would leave them
+    // naming a class that no longer exists. Its name, rate and the rest may still change.
+    if (
+      input.code !== undefined &&
+      input.code !== current.code &&
+      current.code === (await pricingContextLoader.readShippingTaxClassCode())
+    ) {
+      throw new AppError(
+        409,
+        'TAX_CLASS_IN_USE',
+        'Delivery is taxed at this tax class by its code. Choose another one for delivery in the pricing settings, then change its code.',
+        { id, code: current.code, name: current.name, field: 'shippingTaxClassCode' },
+      );
+    }
 
     const data: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(input)) {

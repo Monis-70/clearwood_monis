@@ -319,10 +319,11 @@ GET {{api}}/admin/catalog/brands
 GET {{api}}/admin/catalog/tax-classes
 
 ### 35a. F3: the tax class delivery is taxed at (the pricing settings' `shippingTaxClassCode`;
-### GST_18 in the seed) cannot be removed: 409 TAX_CLASS_IN_USE with `details` `{ id, code, name,
-### field: "shippingTaxClassCode" }`. Choose another class for delivery (PUT
-### {{api}}/admin/pricing/settings), then remove it. A class products still use answers the same
-### code with `details.products`; the default class, TAX_CLASS_DEFAULT.
+### GST_18 in the seed) cannot be removed, nor given a new code: 409 TAX_CLASS_IN_USE with
+### `details` `{ id, code, name, field: "shippingTaxClassCode" }` (its name, rate and the rest may
+### still change). Choose another class for delivery (PUT {{api}}/admin/pricing/settings) first.
+### A class products still use answers the same code with `details.products`; the default class,
+### TAX_CLASS_DEFAULT.
 DELETE {{api}}/admin/catalog/tax-classes/REPLACE_WITH_THE_DELIVERY_TAX_CLASS_ID
 X-CSRF-Token: {{csrf}}
 
