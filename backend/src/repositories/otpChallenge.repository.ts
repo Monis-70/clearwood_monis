@@ -1,8 +1,20 @@
-import type { OtpChallenge, Prisma, VerificationToken } from '@prisma/client';
+import { Prisma, type OtpChallenge, type VerificationToken } from '@prisma/client';
 
 import type { OtpPurpose, PrincipalType, TokenPurpose } from '@shared/enums';
 
 import { prisma } from '../config/prisma';
+
+type Db = Prisma.TransactionClient | typeof prisma;
+
+/** The codes of the last hour each send budget counts (A-020). */
+export interface OtpBudgetCounts {
+  /** Sent to this destination at this client's request. */
+  clientHere: number;
+  /** Sent at this client's request, to any destination. */
+  client: number;
+  /** Sent to this destination, whoever asked. */
+  destination: number;
+}
 
 export const otpChallengeRepository = {
   findActive(destination: string, purpose: OtpPurpose): Promise<OtpChallenge | null> {
@@ -19,15 +31,24 @@ export const otpChallengeRepository = {
     });
   },
 
-  countSince(destination: string, since: Date): Promise<number> {
-    return prisma.otpChallenge.count({ where: { destination, createdAt: { gte: since } } });
-  },
-
-  /** A-020: codes one client was sent since `since` - for one destination, or for all of them. */
-  countForClientSince(clientHash: string, since: Date, destination?: string): Promise<number> {
-    return prisma.otpChallenge.count({
-      where: { clientHash, createdAt: { gte: since }, ...(destination ? { destination } : {}) },
+  /**
+   * A-020 (S3): what each budget has counted since `since`. Read in the send's transaction under
+   * the lock of its destination's and its client's guard rows (`otpSendGuardRepository.lockIn`),
+   * so no other send for either is counting at the same time.
+   */
+  async budgetCounts(
+    destination: string,
+    clientHash: string,
+    since: Date,
+    db: Db = prisma,
+  ): Promise<OtpBudgetCounts> {
+    const recent = { createdAt: { gte: since } };
+    const clientHere = await db.otpChallenge.count({
+      where: { ...recent, destination, clientHash },
     });
+    const client = await db.otpChallenge.count({ where: { ...recent, clientHash } });
+    const all = await db.otpChallenge.count({ where: { ...recent, destination } });
+    return { clientHere, client, destination: all };
   },
 
   /**
@@ -50,8 +71,8 @@ export const otpChallengeRepository = {
     return rows.map((row) => ({ destination: row.destination, sent: Number(row.sent) }));
   },
 
-  create(data: Prisma.OtpChallengeUncheckedCreateInput): Promise<OtpChallenge> {
-    return prisma.otpChallenge.create({ data });
+  create(data: Prisma.OtpChallengeUncheckedCreateInput, db: Db = prisma): Promise<OtpChallenge> {
+    return db.otpChallenge.create({ data });
   },
 
   /**
@@ -91,8 +112,8 @@ export const otpChallengeRepository = {
   },
 
   /** Guesses spent on a destination since `since`, across every challenge sent to it. */
-  async attemptsSince(destination: string, since: Date): Promise<number> {
-    const { _sum } = await prisma.otpChallenge.aggregate({
+  async attemptsSince(destination: string, since: Date, db: Db = prisma): Promise<number> {
+    const { _sum } = await db.otpChallenge.aggregate({
       where: { destination, createdAt: { gte: since } },
       _sum: { attempts: true },
     });
@@ -104,12 +125,49 @@ export const otpChallengeRepository = {
   },
 
   /** A new code supersedes any outstanding one for the same destination + purpose. */
-  async consumeOutstanding(destination: string, purpose: OtpPurpose): Promise<number> {
-    const result = await prisma.otpChallenge.updateMany({
+  async consumeOutstanding(
+    destination: string,
+    purpose: OtpPurpose,
+    db: Db = prisma,
+  ): Promise<number> {
+    const result = await db.otpChallenge.updateMany({
       where: { destination, purpose, consumedAt: null },
       data: { consumedAt: new Date() },
     });
     return result.count;
+  },
+};
+
+/**
+ * A-020 (S3) - the rows sending a one-time code locks: one per destination and one per client
+ * asking, named only by a SHA-256 of it, so the budgets of the last hour are counted one send
+ * after another (the A-026 `codGuardRepository` pattern).
+ */
+export const otpSendGuardRepository = {
+  /**
+   * Every key has its row before a transaction locks it, marked used by the same statement, so a
+   * purge of rows unused for a day never takes the row of a send in flight. Keys in order: two
+   * sends never take each other's rows the other way round.
+   */
+  async ensure(keyHashes: readonly string[], now: Date): Promise<void> {
+    if (keyHashes.length === 0) return;
+    const rows = [...keyHashes]
+      .sort()
+      .map((keyHash) => Prisma.sql`(REPLACE(UUID(), '-', ''), ${keyHash}, ${now}, ${now})`);
+    await prisma.$executeRaw`
+      INSERT INTO OtpSendGuard (id, keyHash, createdAt, updatedAt)
+      VALUES ${Prisma.join(rows)}
+      ON DUPLICATE KEY UPDATE updatedAt = ${now}`;
+  },
+
+  /**
+   * Locks the keys' rows until `tx` ends, one point update each in key order, so sends that share
+   * a key always take them in the same order and never deadlock on one another.
+   */
+  async lockIn(tx: Prisma.TransactionClient, keyHashes: readonly string[]): Promise<void> {
+    for (const keyHash of [...keyHashes].sort()) {
+      await tx.otpSendGuard.updateMany({ where: { keyHash }, data: { updatedAt: new Date() } });
+    }
   },
 };
 

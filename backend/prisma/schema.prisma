@@ -1300,6 +1300,20 @@ model OtpChallenge {
   @@index([clientHash, createdAt])
 }
 
+/// A-020 (S3) - one row per number or address one-time codes go to, and one per client asking for
+/// them, named only by a SHA-256 of it. Sending a code locks the rows of its destination and its
+/// client in its transaction, in key order, before it counts the codes of the last hour against
+/// their budgets and writes its own, so codes asked for at once are counted one after another.
+/// Nothing else is stored; a row unused for a day is safe to delete.
+model OtpSendGuard {
+  id        String   @id @default(cuid()) @db.VarChar(64)
+  keyHash   String   @unique @db.Char(64)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([updatedAt])
+}
+
 /// Single-use links: password reset, email verification, admin invite. Hashes only.
 model VerificationToken {
   id            String    @id @default(cuid()) @db.VarChar(64)

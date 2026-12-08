@@ -1,12 +1,18 @@
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 
+import { Prisma } from '@prisma/client';
+
 import type { OtpChannel, OtpPurpose } from '@shared/enums';
 import type { PaymentAttentionOtpDto } from '@shared/types/order';
 
 import { env, otpDevCodeEnabled } from '../../config/env';
 import { logger } from '../../config/logger';
+import { prisma } from '../../config/prisma';
 import { otpSender } from '../../container';
-import { otpChallengeRepository } from '../../repositories/otpChallenge.repository';
+import {
+  otpChallengeRepository,
+  otpSendGuardRepository,
+} from '../../repositories/otpChallenge.repository';
 import { AppError } from '../../utils/AppError';
 
 import { throttleClient } from './signInThrottle.service';
@@ -18,7 +24,8 @@ import { throttleClient } from './signInThrottle.service';
  * A-020 (lead decision D5): sends are budgeted per REQUESTER - the client (an IPv4 address, or an
  * IPv6 /64) for one destination and in all - so nobody can use up the codes of somebody else's
  * number; the destination-wide ceiling is cost protection only, logged at error level and put on
- * the attention queue when it is reached.
+ * the attention queue when it is reached. The budgets are claimed, not counted (S3): a send
+ * counts and writes its code under the lock of its destination's and its client's guard rows.
  */
 
 export interface OtpIssueResult {
@@ -43,6 +50,13 @@ function equals(a: string, b: string): boolean {
 function generateCode(length: number): string {
   const max = 10 ** length;
   return String(randomInt(0, max)).padStart(length, '0');
+}
+
+/** The guard rows a send locks: its destination's and its client's, each named by a SHA-256. */
+function guardKeys(destination: string, clientHash: string): string[] {
+  return [`destination:${destination}`, `client:${clientHash}`].map((key) =>
+    createHash('sha256').update(`otp:${key}`).digest('hex'),
+  );
 }
 
 /** A destination gets this many codes' worth of guesses per hour, however many codes it asks for. */
@@ -114,58 +128,75 @@ export const otpService = {
       }
     }
 
-    const hourAgo = new Date(Date.now() - HOUR_MS);
     const client = throttleClient(input.ip ?? undefined);
+    const keys = guardKeys(destination, client.hash);
+    await otpSendGuardRepository.ensure(keys, new Date());
 
-    // A-020: the requester's own budgets, for this destination and in all...
-    const [byClientHere, byClient] = await Promise.all([
-      otpChallengeRepository.countForClientSince(client.hash, hourAgo, destination),
-      otpChallengeRepository.countForClientSince(client.hash, hourAgo),
-    ]);
-    if (byClientHere >= env.OTP_MAX_PER_HOUR || byClient >= env.OTP_CLIENT_MAX_PER_HOUR) {
-      throw tooMany();
-    }
+    // A-020 (S3) - the budgets are claimed, not counted: the destination's and the client's guard
+    // rows are locked first, so every other send for this number or address, or from this client,
+    // waits until this one has counted and written its code. READ COMMITTED lets the counts see the
+    // code a previous lock holder committed, and takes no gap locks: under REPEATABLE READ, sends
+    // for other numbers deadlocked on the gaps of the codes' indexes.
+    const code = await prisma.$transaction(
+      async (tx) => {
+        await otpSendGuardRepository.lockIn(tx, keys);
+        const hourAgo = new Date(Date.now() - HOUR_MS);
+        const sent = await otpChallengeRepository.budgetCounts(
+          destination,
+          client.hash,
+          hourAgo,
+          tx,
+        );
 
-    // ...and the destination's ceiling, from every client together: cost protection only.
-    const sentThisHour = await otpChallengeRepository.countSince(destination, hourAgo);
-    if (sentThisHour >= env.OTP_DESTINATION_MAX_PER_HOUR) {
-      logger.error(
-        {
-          channel,
-          sent: sentThisHour,
-          ceiling: env.OTP_DESTINATION_MAX_PER_HOUR,
-          client: client.label,
-        },
-        'one-time code ceiling reached',
-      );
-      throw tooMany();
-    }
+        // The requester's own budgets, for this destination and in all...
+        if (sent.clientHere >= env.OTP_MAX_PER_HOUR || sent.client >= env.OTP_CLIENT_MAX_PER_HOUR) {
+          throw tooMany();
+        }
 
-    // A-002 — a fresh code must not buy a fresh set of guesses: guesses are budgeted per
-    // destination across every code sent to it in the hour.
-    const guessed = await otpChallengeRepository.attemptsSince(destination, hourAgo);
-    if (guessed >= env.OTP_MAX_ATTEMPTS * GUESS_BUDGET_CODES) {
-      throw tooMany();
-    }
+        // ...and the destination's ceiling, from every client together: cost protection only.
+        if (sent.destination >= env.OTP_DESTINATION_MAX_PER_HOUR) {
+          logger.error(
+            {
+              channel,
+              sent: sent.destination,
+              ceiling: env.OTP_DESTINATION_MAX_PER_HOUR,
+              client: client.label,
+            },
+            'one-time code ceiling reached',
+          );
+          throw tooMany();
+        }
 
-    await otpChallengeRepository.consumeOutstanding(destination, input.purpose);
+        // A-002 — a fresh code must not buy a fresh set of guesses: guesses are budgeted per
+        // destination across every code sent to it in the hour.
+        const guessed = await otpChallengeRepository.attemptsSince(destination, hourAgo, tx);
+        if (guessed >= env.OTP_MAX_ATTEMPTS * GUESS_BUDGET_CODES) {
+          throw tooMany();
+        }
 
-    const code = generateCode(env.OTP_LENGTH);
-    const expiresAt = new Date(Date.now() + env.OTP_TTL_SECONDS * 1000);
+        await otpChallengeRepository.consumeOutstanding(destination, input.purpose, tx);
 
-    await otpChallengeRepository.create({
-      channel,
-      purpose: input.purpose,
-      destination,
-      codeHash: hashCode(code, destination),
-      principalType: input.principalType ?? null,
-      principalId: input.principalId ?? null,
-      maxAttempts: env.OTP_MAX_ATTEMPTS,
-      expiresAt,
-      resendCount: sentThisHour,
-      ip: input.ip ?? null,
-      clientHash: client.hash,
-    });
+        const fresh = generateCode(env.OTP_LENGTH);
+        await otpChallengeRepository.create(
+          {
+            channel,
+            purpose: input.purpose,
+            destination,
+            codeHash: hashCode(fresh, destination),
+            principalType: input.principalType ?? null,
+            principalId: input.principalId ?? null,
+            maxAttempts: env.OTP_MAX_ATTEMPTS,
+            expiresAt: new Date(Date.now() + env.OTP_TTL_SECONDS * 1000),
+            resendCount: sent.destination,
+            ip: input.ip ?? null,
+            clientHash: client.hash,
+          },
+          tx,
+        );
+        return fresh;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
 
     await otpSender.send({
       channel,

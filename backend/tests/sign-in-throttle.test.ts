@@ -7,11 +7,14 @@ import type { Request } from 'express';
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { OTP_PURPOSES } from '@shared/enums';
+
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
-import { mailer } from '../src/container';
+import { mailer, otpSender } from '../src/container';
+import { otpService } from '../src/modules/auth/otp.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { resetClock, setClock } from '../src/utils/clock';
 
@@ -653,6 +656,92 @@ describe('one-time codes are budgeted per requester, with a high destination cei
     });
     expect((entry as unknown as { reason: string }).reason).toContain(phone);
   }, 60_000);
+
+  /*
+   * S3 - a budget is decided under the lock of what it counts, so requests sent at once are
+   * counted one after another. They ask for different purposes, so the resend cooldown (one code
+   * per number and purpose) is never what stops them: only the budgets are measured.
+   */
+  describe('the budgets are claimed, not counted (A-020, S3)', () => {
+    let nextAddress = 0;
+    /** Addresses no other test uses, so no other budget is in the way. */
+    const address = (): string => {
+      nextAddress += 1;
+      return `198.51.100.${nextAddress}`;
+    };
+    const issue = (destination: string, ip: string, index = 0) =>
+      otpService.issue({ destination, purpose: OTP_PURPOSES[index % OTP_PURPOSES.length]!, ip });
+    const REFUSALS = ['AppError OTP_RATE_LIMITED', 'AppError OTP_RESEND_TOO_SOON'];
+    /** Two codes left: fewer than the purposes, so a budget is what refuses the rest. */
+    const ROOM = 2;
+
+    it('sends one client at most OTP_MAX_PER_HOUR codes for a number, however many ask at once', async () => {
+      expect(OTP_PURPOSES.length).toBeGreaterThan(env.OTP_MAX_PER_HOUR);
+      const phone = freshPhone();
+      const from = address();
+      const send = vi.spyOn(otpSender, 'send');
+
+      const result = await runConcurrently(10, (index) => issue(phone, from, index));
+
+      expectNoInfrastructureFailures(result);
+      expect([result.ok, result.refused, result.contended]).toEqual([
+        env.OTP_MAX_PER_HOUR,
+        10 - env.OTP_MAX_PER_HOUR,
+        0,
+      ]);
+      expect(result.reasons).toContain('AppError OTP_RATE_LIMITED');
+      expect(result.reasons.filter((reason) => !REFUSALS.includes(reason))).toEqual([]);
+      expect(send).toHaveBeenCalledTimes(env.OTP_MAX_PER_HOUR);
+      expect(await prisma.otpChallenge.count({ where: { destination: phone } })).toBe(
+        env.OTP_MAX_PER_HOUR,
+      );
+    }, 60_000);
+
+    it('sends a number at most OTP_DESTINATION_MAX_PER_HOUR codes, however many clients ask at once', async () => {
+      const phone = freshPhone();
+      for (let sent = 0; sent < env.OTP_DESTINATION_MAX_PER_HOUR - ROOM; sent += 1) {
+        await issue(phone, address());
+        await pastResend(phone);
+      }
+      const send = vi.spyOn(otpSender, 'send');
+
+      const result = await runConcurrently(10, (index) => issue(phone, address(), index));
+
+      expectNoInfrastructureFailures(result);
+      expect([result.ok, result.refused, result.contended]).toEqual([ROOM, 10 - ROOM, 0]);
+      expect(result.reasons).toContain('AppError OTP_RATE_LIMITED');
+      expect(result.reasons.filter((reason) => !REFUSALS.includes(reason))).toEqual([]);
+      expect(send).toHaveBeenCalledTimes(ROOM);
+      expect(await prisma.otpChallenge.count({ where: { destination: phone } })).toBe(
+        env.OTP_DESTINATION_MAX_PER_HOUR,
+      );
+    }, 60_000);
+
+    it('sends one client at most OTP_CLIENT_MAX_PER_HOUR codes, however many numbers it asks for at once', async () => {
+      const from = address();
+      for (let sent = 0; sent < env.OTP_CLIENT_MAX_PER_HOUR - ROOM; sent += 1) {
+        await issue(freshPhone(), from);
+      }
+      const phones = Array.from({ length: 10 }, () => freshPhone());
+      const send = vi.spyOn(otpSender, 'send');
+
+      const result = await runConcurrently(10, (index) => issue(phones[index]!, from, index));
+
+      expectNoInfrastructureFailures(result);
+      expect([result.ok, result.refused, result.contended]).toEqual([ROOM, 10 - ROOM, 0]);
+      expect(result.reasons).toEqual(['AppError OTP_RATE_LIMITED']);
+      expect(send).toHaveBeenCalledTimes(ROOM);
+    }, 60_000);
+
+    it('never makes sends for other numbers from other clients fail on one another', async () => {
+      const phones = Array.from({ length: 20 }, () => freshPhone());
+
+      const result = await runConcurrently(20, (index) => issue(phones[index]!, address(), index));
+
+      expectNoInfrastructureFailures(result);
+      expect([result.ok, result.refused, result.contended]).toEqual([20, 0, 0]);
+    }, 60_000);
+  });
 });
 
 /* ------------------------------------- staff see the throttles; a super admin clears them */

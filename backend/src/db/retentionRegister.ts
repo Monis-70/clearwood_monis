@@ -260,6 +260,14 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     'RETENTION_TOKEN_DAYS (30) days after it expires; a session still alive keeps its sign-in row',
   ),
   purged('OtpChallenge', 'RETENTION_TOKEN_DAYS (30) days after it expires'),
+  {
+    model: 'OtpSendGuard',
+    class: 'OPERATIONAL',
+    retention:
+      'a lock row holding nothing (A-020, S3); TARGET: a day after a one-time code send last locked it',
+    enforcedBy: `TARGET: the ${PURGE_JOB} job`,
+    jobs: [PURGE_JOB],
+  },
   purged('VerificationToken', 'RETENTION_TOKEN_DAYS (30) days after it expires'),
   purged('LoginAttempt', 'RETENTION_LOGIN_ATTEMPT_DAYS (90) days'),
   {

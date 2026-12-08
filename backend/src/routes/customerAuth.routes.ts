@@ -191,8 +191,10 @@ registry.registerPath({
     'address, or an IPv6 /64) and `OTP_CLIENT_MAX_PER_HOUR` (30) from one client in all, so ' +
     'nobody can use up another person\u2019s codes; from every client together a destination gets ' +
     'at most `OTP_DESTINATION_MAX_PER_HOUR` (20) an hour (cost protection; staff see it on the ' +
-    'attention queue). A destination also gets two codes\u2019 worth of guesses an hour however ' +
-    'many codes it asks for (A-002). Each refusal is 429 OTP_RATE_LIMITED. In production with ' +
+    'attention queue). The budgets hold for requests sent at once: each send counts and writes ' +
+    'its code under a lock of its destination and its client (S3). A destination also gets two ' +
+    'codes\u2019 worth of guesses an hour however many codes it asks for (A-002). Each refusal is ' +
+    '429 OTP_RATE_LIMITED. In production with ' +
     'OTP_DRIVER=log nothing would be delivered, so both code endpoints answer 404 CAPABILITY_OFF ' +
     '(A-002).',
   request: { body: { content: { 'application/json': { schema: otpRequestSchema } } } },

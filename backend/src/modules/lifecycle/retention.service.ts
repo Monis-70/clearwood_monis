@@ -70,6 +70,12 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
       retentionRepository.otpChallenges(daysBefore(now, env.RETENTION_TOKEN_DAYS), limit),
   },
   {
+    // TODO (A-020): delete the guard rows no send has locked for a day; until then the table is
+    // listed and nothing in it is deleted.
+    name: 'OtpSendGuard',
+    purge: () => Promise.resolve(0),
+  },
+  {
     name: 'VerificationToken',
     purge: (now, limit) =>
       retentionRepository.verificationTokens(daysBefore(now, env.RETENTION_TOKEN_DAYS), limit),
