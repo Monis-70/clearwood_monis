@@ -3025,6 +3025,12 @@ model OrderNote {
 
 /// A page is an ordered list of typed blocks. `isSystem` marks the handful the storefront routes
 /// to by hard-coded path (/, /about-us, /privacy-policy): they may be edited, never deleted.
+///
+/// D3 (A-052): the page's own fields and its blocks are the DRAFT. Customers see the revision
+/// `publishedRevisionId` names, while `status` and the window (`publishedAt`, `expiresAt`) allow;
+/// `scheduledRevisionId` is a frozen revision that replaces it at `scheduledAt`. The `live*`
+/// columns copy the live revision's routing facts, written with the pointer, so the public lookups
+/// stay indexed column reads; `scheduledSlug` keeps a scheduled revision's slug reserved.
 model Page {
   id       String  @id @default(cuid()) @db.VarChar(64)
   slug     String  @unique @db.VarChar(191)
@@ -3032,6 +3038,15 @@ model Page {
   type     String  @default("STANDARD") @db.VarChar(64)
   status   String  @default("DRAFT") @db.VarChar(64)
   template String? @db.VarChar(64)
+
+  publishedRevisionId String?   @db.VarChar(64)
+  scheduledRevisionId String?   @db.VarChar(64)
+  liveSlug            String?   @unique @db.VarChar(191)
+  liveTitle           String?   @db.VarChar(255)
+  liveType            String?   @db.VarChar(64)
+  liveNoIndex         Boolean?
+  liveAt              DateTime?
+  scheduledSlug       String?   @db.VarChar(191)
 
   excerpt     String? @db.Text
   heroMediaId String? @db.VarChar(64)
@@ -3063,6 +3078,8 @@ model Page {
 
   @@index([status, publishedAt])
   @@index([type])
+  @@index([liveType])
+  @@index([scheduledSlug])
 }
 
 model PageBlock {
@@ -3084,6 +3101,9 @@ model PageBlock {
   anchorId String? @db.VarChar(64)
   cssClass String? @db.VarChar(255)
 
+  /// A-074: optimistic locking for one block's edits (`PATCH …/blocks/{blockId}` with `version`).
+  version Int @default(0)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -3092,13 +3112,16 @@ model PageBlock {
   @@index([pageId, position])
 }
 
-/// Every publish snapshots the page. Restoring writes a NEW revision rather than rewinding, so the
-/// history is append-only and "what did this look like in March" stays answerable.
+/// Every publish and schedule freezes the draft into a revision (D3); the page points at the live
+/// and the scheduled one. Restoring copies a revision into the DRAFT and never rewinds history, so
+/// "what did this look like in March" stays answerable.
 model PageRevision {
   id           String   @id @default(cuid()) @db.VarChar(64)
   pageId       String   @db.VarChar(64)
   version      Int
   snapshotJson String   @db.LongText
+  /// sha256 of what the snapshot shows customers: a draft with the same hash has no changes.
+  contentHash  String?  @db.Char(64)
   editedById   String?  @db.VarChar(64)
   editedByName String?  @db.VarChar(255)
   note         String?  @db.VarChar(1000)

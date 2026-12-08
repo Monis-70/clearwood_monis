@@ -15,6 +15,7 @@ import {
 import { categoryService } from '../../services/category.service';
 import { isVariantAvailable } from '../catalog-admin/availability';
 import { toPlainText } from '../cms/htmlSanitizer';
+import { pageLive } from '../cms/pageLive';
 
 import { listingIndexService, type PriceRange } from './listingIndex.service';
 import { isFeaturedAt } from './merchandising';
@@ -378,18 +379,21 @@ export const searchIndexerService = {
    * because that is the copy that actually reaches a reader.
    */
   async indexPages(): Promise<number> {
-    const pages = await cmsSearchRepository.indexablePages(new Date());
+    // D3 (A-052): what a live page's revision shows, never the draft an editor is changing.
+    const pages = await pageLive.snapshots(new Date());
 
-    const documents = pages.map((page) => {
+    const documents = pages.map(({ id, viewCount, snapshot: page }) => {
       const payload: Omit<SearchDocumentInput, 'checksum'> = {
         entityType: 'PAGE',
-        entityId: page.id,
+        entityId: id,
         title: page.seoTitle ?? page.title,
         subtitle: null,
         bodyText: collapse(
           page.excerpt,
           page.seoDescription,
-          ...page.blocks.map((block) => blockText(block.configJson)),
+          ...page.blocks
+            .filter((block) => block.isActive)
+            .map((block) => blockText(block.configJson)),
         ).slice(0, 8_000),
         keywordsText: collapse(page.seoKeywords, page.slug.replace(/-/g, ' ')),
         brandText: null,
@@ -403,7 +407,7 @@ export const searchIndexerService = {
         inStock: true,
         // A noIndex page is excluded from search for the same reason it is kept out of the sitemap.
         isActive: !page.noIndex,
-        popularityScore: page.viewCount,
+        popularityScore: viewCount,
         boostScore: page.type === 'HOME' ? 100 : 0,
       };
       return { ...payload, checksum: hash(payload) };
@@ -448,7 +452,7 @@ export const searchIndexerService = {
 
     const [indexedPages, livePages, indexedArticles, liveArticles] = await Promise.all([
       searchDocumentRepository.listEntityIds('PAGE'),
-      cmsSearchRepository.indexablePages(now).then((rows) => rows.map((row) => row.id)),
+      pageLive.snapshots(now).then((rows) => rows.map((row) => row.id)),
       searchDocumentRepository.listEntityIds('HELP_ARTICLE'),
       cmsSearchRepository.indexableHelpArticles().then((rows) => rows.map((row) => row.id)),
     ]);

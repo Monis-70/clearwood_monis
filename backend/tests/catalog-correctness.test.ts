@@ -34,6 +34,7 @@ import { categoryService } from '../src/services/category.service';
 import { mark } from '../src/utils/uniqueMark';
 
 import { runConcurrently } from './helpers/concurrency';
+import { goLive } from './helpers/livePage';
 
 /**
  * Prompt 5 - catalog correctness: one visibility rule on every public path, the customer-group
@@ -412,14 +413,15 @@ describe('one visibility rule on every public path', () => {
       },
     });
     try {
-      await catalogCacheService.invalidateCmsPages();
+      // D3: the storefront renders the page's live revision, so the added row is made live.
+      await goLive('privacy-policy');
       const rendered = await pageRendererService.renderBySlug('privacy-policy', {});
       const grid = rendered.blocks.find((entry) => entry.id === block.id)!;
       const cards = (grid.data.products ?? []) as { slug: string }[];
       expect(slugsOf(cards)).toEqual(expected(REACHABLE));
     } finally {
       await prisma.pageBlock.delete({ where: { id: block.id } });
-      await catalogCacheService.invalidateCmsPages();
+      await goLive('privacy-policy');
     }
   });
 
@@ -688,7 +690,7 @@ describe('caches keyed on whose prices they show', () => {
       )[0]!.pricePaise;
 
     try {
-      await catalogCacheService.invalidateCmsPages();
+      await goLive('privacy-policy');
       const ten = await pageRendererService.renderBySlug('privacy-policy', {
         customerId: customer.ten,
       });
@@ -698,7 +700,7 @@ describe('caches keyed on whose prices they show', () => {
       expect(anon.pricingBasis).toBe('DEFAULT_GROUP');
     } finally {
       await prisma.pageBlock.delete({ where: { id: block.id } });
-      await catalogCacheService.invalidateCmsPages();
+      await goLive('privacy-policy');
     }
   });
 });

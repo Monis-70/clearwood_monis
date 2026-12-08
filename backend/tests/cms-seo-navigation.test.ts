@@ -7,6 +7,8 @@ import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 import { seoService } from '../src/modules/cms/seo.service';
 
+import { goLive } from './helpers/livePage';
+
 /**
  * Prompt 10A slices 4-5 - navigation administration, site settings and SEO.
  *
@@ -604,6 +606,8 @@ describe('sitemap and robots', () => {
         noIndex: true,
       },
     });
+    // D3: live through its live revision, so it is the live page's noIndex that excludes it.
+    await goLive('a-hidden-landing-page');
 
     const draft = await prisma.page.create({
       data: { slug: 'a-draft-landing-page', title: 'Draft', status: 'DRAFT' },
@@ -721,6 +725,7 @@ describe('SEO meta preview', () => {
         noIndex: true,
       },
     });
+    await goLive('hidden-for-meta');
 
     try {
       const response = await get(superAdmin, `/seo/preview/PAGE/${hidden.id}`);

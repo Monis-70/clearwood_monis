@@ -2,6 +2,7 @@ import { Prisma, type SearchIndexJob, type SearchQueryLog } from '@prisma/client
 
 import { prisma } from '../config/prisma';
 
+import { livePageWhere } from './page.repository';
 import { liveCollectionWhere } from './storefront.repository';
 
 /** R1 — Prisma access for the Prompt 7 analytics, popularity and reindex jobs. */
@@ -308,21 +309,16 @@ export const resolveRepository = {
     });
   },
 
-  /** Same rule as pageService.isLive (imported there would be a cycle through the CMS cache). */
-  findLivePageBySlug(slug: string, now: Date) {
-    const window = { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] };
-    return prisma.page.findFirst({
-      where: {
-        slug,
-        deletedAt: null,
-        OR: [
-          { status: 'PUBLISHED', OR: [{ publishedAt: null }, { publishedAt: { lte: now } }] },
-          { status: 'SCHEDULED', publishedAt: { lte: now } },
-        ],
-        AND: [window],
-      },
-      select: { id: true, slug: true, title: true },
+  /**
+   * The page live at this slug now (D3): its live revision's slug and title, by the one live
+   * predicate every public page read uses (`livePageWhere`).
+   */
+  async findLivePageBySlug(slug: string, now: Date) {
+    const page = await prisma.page.findFirst({
+      where: { liveSlug: slug, ...livePageWhere(now) },
+      select: { id: true, liveSlug: true, liveTitle: true },
     });
+    return page ? { id: page.id, slug: page.liveSlug ?? slug, title: page.liveTitle ?? '' } : null;
   },
 };
 

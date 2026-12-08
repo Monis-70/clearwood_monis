@@ -18,6 +18,7 @@ import { publicImageService, swatchImageOf } from '../src/modules/media/publicIm
 import { requestScope } from '../src/utils/requestScope';
 
 import { uploadGalleryImages } from './helpers/galleryImages';
+import { goLive } from './helpers/livePage';
 import { countQueries } from './helpers/queryCounter';
 
 /**
@@ -118,6 +119,8 @@ describe('BC-1 CMS media carries driver URLs', () => {
         configJson: JSON.stringify({ mediaId: story, headline: 'Workshop', body: 'Made here.' }),
       },
     });
+    // D3: the storefront renders the page's live revision, which these rows become.
+    await goLive('about-us');
     await cache.delByPrefix(CATALOG_CACHE_PREFIXES.cmsPage);
 
     const response = await request(app).get(`${API}/content/pages/about-us`);
@@ -181,6 +184,7 @@ describe('BC-1 CMS media carries driver URLs', () => {
         configJson: JSON.stringify({ brandIds: [brand.id] }),
       },
     });
+    await goLive('home');
 
     const render = () => pageRendererService.renderHome({ device: 'DESKTOP' });
     const before = await countQueries(render);
@@ -524,6 +528,7 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
         configJson: JSON.stringify({ showMap: false }),
       },
     });
+    await goLive('about-us');
 
     const { banner, collectionBanner, collectionImage, categoryTile, icon, swatch, treeTile } =
       PUBLIC_IMAGE_RENDITIONS;
@@ -818,6 +823,8 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
       },
     });
     const shown = async () => {
+      // D3: the storefront renders the page's live revision, which these rows become.
+      await goLive('about-us');
       await dropCaches();
       const data = await getData('/content/pages/about-us');
       return (data.blocks as Json[]).find((row) => row.id === block.id)!.data as Json;
@@ -844,6 +851,7 @@ describe('BC-3 public DTOs resolve the media they reference', () => {
       expect(second.mobileMedia?.id).toBe(media.ready);
     } finally {
       await prisma.pageBlock.delete({ where: { id: block.id } });
+      await goLive('about-us');
     }
   });
 

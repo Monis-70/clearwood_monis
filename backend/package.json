@@ -29,6 +29,7 @@
     "orders:refund-status": "tsx scripts/correct-refund-status.ts",
     "ndr:settle": "tsx scripts/settle-ndrs.ts",
     "catalog:backfill-category-attributes": "tsx scripts/backfill-category-attributes.ts",
+    "cms:snapshot-live": "tsx scripts/cms-snapshot-live.ts",
     "docs:handoff": "tsx scripts/handoff-sync.ts",
     "postinstall": "node scripts/ensure-env.cjs && node scripts/sync-prisma-provider.cjs && prisma generate",
     "worker": "node dist/worker.js",

@@ -5,10 +5,9 @@ import type {
   PageCreateInput,
   PageDuplicateInput,
   PageListQuery,
-  PageScheduleInput,
   PageUpdateInput,
 } from '@shared/schemas/cms';
-import type { BlockType, PageStatus } from '@shared/enums';
+import type { BlockType } from '@shared/enums';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
@@ -26,11 +25,14 @@ import { jsonColumn } from '../../utils/jsonColumn';
 import { slugRedirectService } from '../catalog-admin/slugRedirect.service';
 import { mediaUsageService } from '../media/media-usage.service';
 
-import { blockValidator, type ValidatedBlock } from './blockValidator';
+import { blockValidator } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
+import type { Actor } from './pageAudit';
+import { contentHash, parseSnapshot, toSnapshot } from './pageSnapshot';
+
+export type { Actor } from './pageAudit';
 
 const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.configJson');
-const snapshot = jsonColumn<PageSnapshot>(undefined, 'PageRevision.snapshotJson');
 
 /**
  * A-129 - a page write announces itself in its own transaction, so the content search documents
@@ -49,44 +51,9 @@ function writePage<T>(pageId: string, write: (tx: OutboxTx) => Promise<T>): Prom
   });
 }
 
-export interface PageSnapshot {
-  slug: string;
-  title: string;
-  type: string;
-  template: string | null;
-  excerpt: string | null;
-  heroMediaId: string | null;
-  ogMediaId: string | null;
-  seoTitle: string | null;
-  seoDescription: string | null;
-  seoKeywords: string | null;
-  canonicalUrl: string | null;
-  noIndex: boolean;
-  blocks: {
-    type: string;
-    position: number;
-    isActive: boolean;
-    deviceVisibility: string;
-    configJson: string;
-    rawConfigJson: string | null;
-    startsAt: string | null;
-    endsAt: string | null;
-    anchorId: string | null;
-    cssClass: string | null;
-  }[];
-}
-
-export interface Actor {
-  actorId: string | null;
-  actorName: string | null;
-}
-
 /**
- * Pages, blocks and the publish gate.
- *
- * The gate is modelled on Prompt 5's product publish gate deliberately: it returns EVERY blocker
- * at once rather than the first, because an editor fixing a homepage one 422 at a time is how a
- * launch slips an afternoon.
+ * Pages and blocks: the DRAFT (D3). What customers see is the page's live revision, which only
+ * `pagePublicationService` (publish, schedule, unpublish) moves.
  */
 export const pageService = {
   list(query: PageListQuery) {
@@ -307,167 +274,21 @@ export const pageService = {
     await mediaUsageService.sync('CMS_PAGE', page.id, ids);
   },
 
-  /* ------------------------------------------------------- publish gate */
-
-  /**
-   * Every reason this page cannot be shown to customers, collected in one pass.
-   *
-   * Mirrors the product publish gate (PROJECT_CONTEXT): the save-time schema lets an editor store
-   * half-finished work; this gate is what decides the work is finished.
-   */
-  async publishBlockers(
-    page: PageWithBlocks,
-  ): Promise<{ code: string; blockId?: string; blockType?: string; detail?: unknown }[]> {
-    const blockers: { code: string; blockId?: string; blockType?: string; detail?: unknown }[] = [];
-
-    if (page.blocks.length === 0) blockers.push({ code: 'NO_BLOCKS' });
-    if (!page.title.trim()) blockers.push({ code: 'NO_TITLE' });
-
-    const validated: ValidatedBlock[] = [];
-
-    for (const block of page.blocks) {
-      if (!block.isActive) continue;
-
-      const config = blockConfig.parse(block.configJson, {});
-
-      try {
-        validated.push(blockValidator.validate(block.type, config, { forPublish: true }));
-      } catch (error) {
-        blockers.push({
-          code: 'BLOCK_INCOMPLETE',
-          blockId: block.id,
-          blockType: block.type,
-          detail: error instanceof AppError ? error.details : String(error),
-        });
-      }
-    }
-
-    if (validated.length > 0) {
-      try {
-        await blockValidator.assertReferencesExist(validated);
-      } catch (error) {
-        blockers.push({
-          code: 'BLOCK_REFERENCE_MISSING',
-          detail: error instanceof AppError ? error.details : String(error),
-        });
-      }
-    }
-
-    return blockers;
-  },
-
-  async publish(id: string, actor: Actor): Promise<PageWithBlocks> {
-    const page = await this.get(id);
-    const blockers = await this.publishBlockers(page);
-
-    if (blockers.length > 0) {
-      throw new AppError(422, 'PAGE_NOT_PUBLISHABLE', 'This page is not ready to be published', {
-        blockers,
-      });
-    }
-
-    await this.writeRevision(page, actor, 'published');
-
-    await writePage(id, (tx) =>
-      pageRepository.update(
-        id,
-        {
-          status: 'PUBLISHED',
-          publishedAt: page.publishedAt ?? new Date(),
-          scheduledAt: null,
-          lastEditedById: actor.actorId,
-        },
-        tx,
-      ),
-    );
-
-    await cmsCacheService.invalidatePages();
-
-    return this.get(id);
-  },
-
-  async unpublish(id: string, actor: Actor): Promise<PageWithBlocks> {
-    await this.get(id);
-
-    await writePage(id, (tx) =>
-      pageRepository.update(id, { status: 'DRAFT', lastEditedById: actor.actorId }, tx),
-    );
-    await cmsCacheService.invalidatePages();
-
-    return this.get(id);
-  },
-
-  async schedule(id: string, input: PageScheduleInput, actor: Actor): Promise<PageWithBlocks> {
-    const page = await this.get(id);
-    const blockers = await this.publishBlockers(page);
-
-    if (blockers.length > 0) {
-      throw new AppError(422, 'PAGE_NOT_PUBLISHABLE', 'This page is not ready to be scheduled', {
-        blockers,
-      });
-    }
-
-    await writePage(id, (tx) =>
-      pageRepository.update(
-        id,
-        {
-          status: 'SCHEDULED',
-          scheduledAt: input.scheduledAt,
-          publishedAt: input.scheduledAt,
-          expiresAt: input.expiresAt ?? null,
-          lastEditedById: actor.actorId,
-        },
-        tx,
-      ),
-    );
-
-    await cmsCacheService.invalidatePages();
-
-    return this.get(id);
-  },
-
   /* --------------------------------------------------------- revisions */
 
   listRevisions(pageId: string) {
     return pageRevisionRepository.listForPage(pageId);
   },
 
-  toSnapshot(page: PageWithBlocks): PageSnapshot {
-    return {
-      slug: page.slug,
-      title: page.title,
-      type: page.type,
-      template: page.template,
-      excerpt: page.excerpt,
-      heroMediaId: page.heroMediaId,
-      ogMediaId: page.ogMediaId,
-      seoTitle: page.seoTitle,
-      seoDescription: page.seoDescription,
-      seoKeywords: page.seoKeywords,
-      canonicalUrl: page.canonicalUrl,
-      noIndex: page.noIndex,
-      blocks: page.blocks.map((block) => ({
-        type: block.type,
-        position: block.position,
-        isActive: block.isActive,
-        deviceVisibility: block.deviceVisibility,
-        configJson: block.configJson,
-        rawConfigJson: block.rawConfigJson,
-        startsAt: block.startsAt?.toISOString() ?? null,
-        endsAt: block.endsAt?.toISOString() ?? null,
-        anchorId: block.anchorId,
-        cssClass: block.cssClass,
-      })),
-    };
-  },
-
   async writeRevision(page: PageWithBlocks, actor: Actor, note: string): Promise<number> {
     const version = await pageRevisionRepository.nextVersion(page.id);
+    const frozen = toSnapshot(page);
 
     await pageRevisionRepository.create({
       pageId: page.id,
       version,
-      snapshotJson: JSON.stringify(this.toSnapshot(page)),
+      snapshotJson: JSON.stringify(frozen),
+      contentHash: contentHash(frozen),
       editedById: actor.actorId,
       editedByName: actor.actorName,
       note,
@@ -489,7 +310,7 @@ export const pageService = {
 
     if (!revision) throw AppError.notFound('Revision not found', { pageId, version });
 
-    const restored = snapshot.parse(revision.snapshotJson, null as unknown as PageSnapshot);
+    const restored = parseSnapshot(revision.snapshotJson);
     if (!restored) throw AppError.validation('That revision is unreadable', { pageId, version });
 
     // Snapshot what is there NOW before overwriting it, or the restore is unreversible.
@@ -601,25 +422,5 @@ export const pageService = {
     });
 
     return this.afterBlockChange(copy.id);
-  },
-
-  /** Is this page visible to the public right now? */
-  isLive(
-    page: { status: string; publishedAt: Date | null; expiresAt: Date | null },
-    now = new Date(),
-  ): boolean {
-    const status = page.status as PageStatus;
-
-    if (status === 'PUBLISHED') {
-      if (page.expiresAt && page.expiresAt <= now) return false;
-      return !page.publishedAt || page.publishedAt <= now;
-    }
-
-    if (status === 'SCHEDULED') {
-      if (!page.publishedAt || page.publishedAt > now) return false;
-      return !page.expiresAt || page.expiresAt > now;
-    }
-
-    return false;
   },
 };

@@ -1,0 +1,587 @@
+import { randomBytes } from 'node:crypto';
+
+import request from 'supertest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
+
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { outbox } from '../src/events/outbox';
+import { passwordService } from '../src/modules/auth/password.service';
+import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
+import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
+import { auditLogRepository } from '../src/repositories/auditLog.repository';
+import { resetClock, setClock } from '../src/utils/clock';
+
+/**
+ * Lead decision D3 (A-052): a CMS page's own fields and blocks are its DRAFT, and everything
+ * public - the render, the home page, the resolver, the sitemap, the search documents, the SEO
+ * meta and a menu link - reads only the revision the page was last published or scheduled as.
+ *
+ * Every page here is created over HTTP in this file's own database and named with a run tag.
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const TAG = randomBytes(4).toString('hex');
+const PASSWORD = 'Walnut-Rosewood-2031';
+const HOUR = 3_600_000;
+
+let token = '';
+let sequence = 0;
+
+const as = {
+  get: (url: string) =>
+    request(app).get(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`),
+  post: (url: string, body: object = {}) =>
+    request(app).post(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
+  patch: (url: string, body: object) =>
+    request(app).patch(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
+  delete: (url: string) =>
+    request(app).delete(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`),
+};
+
+function expectOk(response: request.Response, status = 200) {
+  expect(response.status, JSON.stringify(response.body).slice(0, 600)).toBe(status);
+  return response.body.data;
+}
+
+const text = (html: string) => ({
+  ...(BLOCK_REGISTRY.RICH_TEXT.defaultConfig as Record<string, unknown>),
+  html,
+});
+
+interface AdminPage {
+  id: string;
+  slug: string;
+  title: string;
+  status: string;
+  version: number;
+  blocks: { id: string; type: string; config: Record<string, unknown> }[];
+}
+
+/** A page with one paragraph, created and published over HTTP. */
+async function publishedPage(words: string, type = 'STANDARD'): Promise<AdminPage> {
+  sequence += 1;
+  const slug = `d3-${TAG}-${sequence}`;
+  const created = expectOk(
+    await as.post('/cms/pages', { slug, title: `D3 page ${sequence} ${TAG}`, type }),
+    201,
+  ) as AdminPage;
+  expectOk(
+    await as.post(`/cms/pages/${created.id}/blocks`, {
+      type: 'RICH_TEXT',
+      config: text(`<p>${words}</p>`),
+    }),
+    201,
+  );
+  return expectOk(await as.post(`/cms/pages/${created.id}/publish`)) as AdminPage;
+}
+
+async function draft(id: string): Promise<AdminPage> {
+  return expectOk(await as.get(`/cms/pages/${id}`)) as AdminPage;
+}
+
+const shown = (slug: string) => request(app).get(`${API}/content/pages/${slug}?device=ALL`);
+
+const resolve = async (path: string) =>
+  (await request(app).get(`${API}/catalog/resolve?path=${encodeURIComponent(path)}`)).body.data as {
+    type: string;
+    entity: { slug: string; name: string } | null;
+  };
+
+async function sitemapPaths(): Promise<Set<string>> {
+  await catalogCacheService.invalidateCmsPages();
+  const response = await request(app).get('/sitemap-pages.xml');
+  expect(response.status).toBe(200);
+  return new Set(
+    [...response.text.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => new URL(m[1]!).pathname),
+  );
+}
+
+/** Delivers this page's due activations as the worker's drain would, at `now`. */
+async function activate(pageId: string, now: Date): Promise<number> {
+  const { deliver } = await import('../src/events/outboxDelivery');
+  await outbox.settled();
+  const due = await prisma.outboxEvent.findMany({
+    where: { topic: 'page.schedule.due', aggregateId: pageId, status: 'PENDING' },
+    select: { id: true },
+  });
+  setClock(now);
+  const run = await deliver({
+    owner: `d3-${TAG}`,
+    includeWorkerOnly: true,
+    ids: due.map((row) => row.id),
+    now: () => now,
+  });
+  await outbox.settled();
+  await catalogCacheService.invalidateCmsPages();
+  return run.delivered;
+}
+
+beforeAll(async () => {
+  const email = `d3.${TAG}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'SUPER_ADMIN' } });
+  await prisma.adminUser.create({
+    data: {
+      email,
+      name: 'D3 editor',
+      status: 'ACTIVE',
+      passwordHash: await passwordService.hash(PASSWORD),
+      roles: { create: { roleId: role.id } },
+    },
+  });
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: PASSWORD });
+  token = expectOk(login).tokens.accessToken as string;
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  resetClock();
+  await outbox.settled();
+});
+
+/* ----------------------------------------------------------- A-052: the gate */
+
+describe('an edit to a published page is not public until it is published (A-052)', () => {
+  it('keeps an empty hero slider, an edit and a removal off the storefront', async () => {
+    const page = await publishedPage('Version one');
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain('Version one');
+
+    // The section 26 example: a slider dragged onto a live page has no slides yet.
+    expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks`, {
+        type: 'HERO_SLIDER',
+        config: BLOCK_REGISTRY.HERO_SLIDER.defaultConfig,
+      }),
+      201,
+    );
+    const paragraph = (await draft(page.id)).blocks.find((block) => block.type === 'RICH_TEXT')!;
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>Version two</p>'),
+      }),
+    );
+
+    const live = await shown(page.slug);
+    expect(live.status).toBe(200);
+    const types = (live.body.data.blocks as { type: string }[]).map((block) => block.type);
+    expect(types).toEqual(['RICH_TEXT']);
+    expect(JSON.stringify(live.body.data.blocks)).toContain('Version one');
+    expect(JSON.stringify(live.body.data.blocks)).not.toContain('Version two');
+
+    // Removing every block publishes nothing either.
+    for (const block of (await draft(page.id)).blocks) {
+      expectOk(await as.delete(`/cms/pages/${page.id}/blocks/${block.id}`));
+    }
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain('Version one');
+  });
+
+  it('shows the edit once it is published, and refuses to publish an empty slider', async () => {
+    const page = await publishedPage('Before the publish');
+    expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks`, {
+        type: 'HERO_SLIDER',
+        config: BLOCK_REGISTRY.HERO_SLIDER.defaultConfig,
+      }),
+      201,
+    );
+
+    const refused = await as.post(`/cms/pages/${page.id}/publish`);
+    expect(refused.status).toBe(422);
+    expect(refused.body.error.code).toBe('PAGE_NOT_PUBLISHABLE');
+
+    const slider = (await draft(page.id)).blocks.find((block) => block.type === 'HERO_SLIDER')!;
+    expectOk(await as.delete(`/cms/pages/${page.id}/blocks/${slider.id}`));
+    const paragraph = (await draft(page.id)).blocks[0]!;
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>After the publish</p>'),
+      }),
+    );
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain(
+      'Before the publish',
+    );
+
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain(
+      'After the publish',
+    );
+  });
+
+  it('keeps a block added to the home page draft off the home page', async () => {
+    const before = await request(app).get(`${API}/content/home?device=ALL`);
+    expect(before.status).toBe(200);
+    const count = (before.body.data.blocks as unknown[]).length;
+    // G1: a home page with no blocks would make the comparison below prove nothing.
+    expect(count).toBeGreaterThan(5);
+
+    const home = await prisma.page.findUniqueOrThrow({ where: { slug: 'home' } });
+    expectOk(
+      await as.post(`/cms/pages/${home.id}/blocks`, {
+        type: 'SPACER',
+        config: BLOCK_REGISTRY.SPACER.defaultConfig,
+      }),
+      201,
+    );
+
+    const after = await request(app).get(`${API}/content/home?device=ALL`);
+    expect((after.body.data.blocks as unknown[]).length).toBe(count);
+  });
+});
+
+/* ------------------------------------------- D3: every public read is the live one */
+
+describe('every public read is the live revision (D3)', () => {
+  it('the resolver, sitemap, search, SEO meta and a menu link keep the live slug and title', async () => {
+    const page = await publishedPage('Renamed later');
+    const liveSlug = page.slug;
+    const liveTitle = page.title;
+    const draftSlug = `${page.slug}-renamed`;
+
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}`, {
+        slug: draftSlug,
+        title: `Draft title ${TAG}`,
+        version: page.version,
+      }),
+    );
+
+    // The storefront still opens the live URL, and the draft's URL is not a page yet.
+    expect((await shown(liveSlug)).status).toBe(200);
+    expect((await shown(draftSlug)).status).toBe(404);
+
+    const resolved = await resolve(`/${liveSlug}`);
+    expect(resolved.type).toBe('PAGE');
+    expect(resolved.entity!.name).toBe(liveTitle);
+    expect((await resolve(`/${draftSlug}`)).type).toBe('NOT_FOUND');
+
+    const sitemap = await sitemapPaths();
+    expect(sitemap.has(`/${liveSlug}`)).toBe(true);
+    expect(sitemap.has(`/${draftSlug}`)).toBe(false);
+
+    await searchIndexerService.indexPages();
+    const document = await prisma.searchDocument.findFirstOrThrow({
+      where: { entityType: 'PAGE', entityId: page.id },
+    });
+    expect(document.title).toBe(liveTitle);
+    expect(document.slug).toBe(liveSlug);
+
+    const meta = expectOk(await as.get(`/seo/preview/PAGE/${page.id}`));
+    expect(meta.title).toContain(liveTitle);
+    expect(meta.canonical).toContain(`/${liveSlug}`);
+
+    const refused = await as.post('/navigation/MAIN/items', {
+      label: 'Draft link',
+      type: 'PAGE',
+      pageSlug: draftSlug,
+    });
+    expect(refused.status).toBe(422);
+    const accepted = expectOk(
+      await as.post('/navigation/MAIN/items', {
+        label: 'Live link',
+        type: 'PAGE',
+        pageSlug: liveSlug,
+        position: 990,
+      }),
+      201,
+    );
+    expect(accepted.url).toBe(`/${liveSlug}`);
+    await prisma.navigationItem.delete({ where: { id: accepted.id as string } });
+  });
+
+  it('takes an unpublished page off every public read', async () => {
+    const page = await publishedPage('Soon gone');
+    expectOk(await as.post(`/cms/pages/${page.id}/unpublish`));
+
+    expect((await shown(page.slug)).status).toBe(404);
+    expect((await resolve(`/${page.slug}`)).type).toBe('NOT_FOUND');
+    expect((await sitemapPaths()).has(`/${page.slug}`)).toBe(false);
+    expect(await prisma.page.findUniqueOrThrow({ where: { id: page.id } })).toMatchObject({
+      status: 'DRAFT',
+      publishedRevisionId: null,
+      liveSlug: null,
+    });
+  });
+});
+
+/* --------------------------------------------------- A-101: the window and the home page */
+
+describe('the home page and the sitemap honour the live window (A-101)', () => {
+  it('a home page whose window has not started or has ended does not replace the live one', async () => {
+    const seeded = await prisma.page.findUniqueOrThrow({ where: { slug: 'home' } });
+    const later = await publishedPage('A home page for later', 'HOME');
+    const ended = await publishedPage('A home page that ended', 'HOME');
+    await prisma.page.update({
+      where: { id: later.id },
+      data: { publishedAt: new Date(Date.now() + 7 * 24 * HOUR) },
+    });
+    await prisma.page.update({
+      where: { id: ended.id },
+      data: {
+        publishedAt: new Date(Date.now() - 2 * HOUR),
+        expiresAt: new Date(Date.now() - HOUR),
+      },
+    });
+
+    const home = await request(app).get(`${API}/content/home?device=ALL`);
+    expect(home.status).toBe(200);
+    expect(home.body.data.id).toBe(seeded.id);
+  });
+
+  it('lists a live page whose changes are scheduled, at its live URL', async () => {
+    const page = await publishedPage('Live while changes wait');
+    const scheduled = expectOk(
+      await as.post(`/cms/pages/${page.id}/schedule`, {
+        scheduledAt: new Date(Date.now() + 2 * HOUR).toISOString(),
+      }),
+    );
+    expect(scheduled.status).toBe('SCHEDULED');
+
+    expect((await shown(page.slug)).status).toBe(200);
+    expect((await sitemapPaths()).has(`/${page.slug}`)).toBe(true);
+  });
+});
+
+/* ------------------------------------------------------------ D3: scheduling */
+
+describe('a schedule freezes the draft and makes it live at its time (D3)', () => {
+  it('keeps a live page live until its scheduled revision goes live', async () => {
+    const page = await publishedPage('Showing now');
+    const paragraph = (await draft(page.id)).blocks[0]!;
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>Showing from tomorrow</p>'),
+      }),
+    );
+    const at = new Date(Date.now() + 2 * HOUR);
+    expectOk(await as.post(`/cms/pages/${page.id}/schedule`, { scheduledAt: at.toISOString() }));
+
+    // Edited after scheduling: the frozen revision, not this, is what goes live.
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>Never scheduled</p>'),
+      }),
+    );
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain('Showing now');
+
+    expect(await activate(page.id, new Date(at.getTime() + 60_000))).toBe(1);
+
+    const live = JSON.stringify((await shown(page.slug)).body.data.blocks);
+    expect(live).toContain('Showing from tomorrow');
+    expect(live).not.toContain('Never scheduled');
+    expect(await prisma.page.findUniqueOrThrow({ where: { id: page.id } })).toMatchObject({
+      status: 'PUBLISHED',
+      scheduledRevisionId: null,
+    });
+  });
+
+  it('shows a first-time scheduled page only from its time', async () => {
+    sequence += 1;
+    const slug = `d3-${TAG}-${sequence}`;
+    const created = expectOk(await as.post('/cms/pages', { slug, title: 'Scheduled first' }), 201);
+    expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: text('<p>Opening soon</p>'),
+      }),
+      201,
+    );
+    const at = new Date(Date.now() + HOUR);
+    expectOk(await as.post(`/cms/pages/${created.id}/schedule`, { scheduledAt: at.toISOString() }));
+    expect((await shown(slug)).status).toBe(404);
+
+    expect(await activate(created.id, new Date(at.getTime() + 1_000))).toBe(1);
+
+    expect((await shown(slug)).status).toBe(200);
+  });
+});
+
+/* -------------------------------------------- S1: the status write and its audit row */
+
+describe('a publication change commits with its audit row (S1)', () => {
+  it('rolls the publish back when its audit row cannot be written', async () => {
+    sequence += 1;
+    const slug = `d3-${TAG}-${sequence}`;
+    const created = expectOk(await as.post('/cms/pages', { slug, title: 'Audited' }), 201);
+    expectOk(
+      await as.post(`/cms/pages/${created.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: text('<p>Audited</p>'),
+      }),
+      201,
+    );
+
+    vi.spyOn(auditLogRepository, 'create').mockRejectedValue(new Error('audit table offline'));
+    const response = await as.post(`/cms/pages/${created.id}/publish`);
+    expect(response.status).toBeGreaterThanOrEqual(500);
+    vi.restoreAllMocks();
+
+    expect((await prisma.page.findUniqueOrThrow({ where: { id: created.id } })).status).toBe(
+      'DRAFT',
+    );
+    expect((await shown(slug)).status).toBe(404);
+
+    expectOk(await as.post(`/cms/pages/${created.id}/publish`));
+    const rows = await prisma.auditLog.findMany({
+      where: { entity: 'Page', entityId: created.id, severity: 'CRITICAL' },
+    });
+    expect(rows.map((row) => JSON.parse(row.meta ?? '{}').status)).toEqual(['PUBLISHED']);
+  });
+});
+
+/* ------------------------------------------------- S3: parallel writers on MySQL */
+
+describe('parallel publishes and edits keep the live revision whole (S1, S3)', () => {
+  it('freezes the draft either before or after a racing block add, never half of it', async () => {
+    const page = await publishedPage('Raced');
+
+    const writes = await Promise.allSettled([
+      as.post(`/cms/pages/${page.id}/publish`),
+      as.post(`/cms/pages/${page.id}/blocks`, {
+        type: 'RICH_TEXT',
+        config: text('<p>Racing block</p>'),
+      }),
+      as.post(`/cms/pages/${page.id}/publish`),
+      as.post(`/cms/pages/${page.id}/blocks`, {
+        type: 'SPACER',
+        config: BLOCK_REGISTRY.SPACER.defaultConfig,
+      }),
+      as.post(`/cms/pages/${page.id}/publish`),
+    ]);
+    for (const write of writes) {
+      expect(write.status).toBe('fulfilled');
+      const response = (write as PromiseFulfilledResult<request.Response>).value;
+      expect(response.status, JSON.stringify(response.body)).toBeLessThan(300);
+    }
+
+    const row = await prisma.page.findUniqueOrThrow({ where: { id: page.id } });
+    const revision = await prisma.pageRevision.findUniqueOrThrow({
+      where: { id: row.publishedRevisionId! },
+    });
+    const frozen = (JSON.parse(revision.snapshotJson) as { blocks: { type: string }[] }).blocks;
+    const types = frozen.map((block) => block.type).sort();
+    // The draft at some instant: the first paragraph, with each racing block wholly in or out.
+    expect(types.filter((type) => type === 'RICH_TEXT').length).toBeGreaterThanOrEqual(1);
+    expect(frozen.length).toBeGreaterThanOrEqual(1);
+    expect(frozen.length).toBeLessThanOrEqual(3);
+    expect(row.liveSlug).toBe(page.slug);
+  });
+
+  it('ends a publish racing an unpublish in one whole state', async () => {
+    for (let round = 0; round < 4; round += 1) {
+      const page = await publishedPage(`Round ${round}`);
+      const [first, second] = await Promise.all([
+        as.post(`/cms/pages/${page.id}/unpublish`),
+        as.post(`/cms/pages/${page.id}/publish`),
+      ]);
+      expect(first.status, JSON.stringify(first.body)).toBe(200);
+      expect(second.status, JSON.stringify(second.body)).toBe(200);
+
+      const row = await prisma.page.findUniqueOrThrow({ where: { id: page.id } });
+      if (row.status === 'DRAFT') {
+        expect(row).toMatchObject({ publishedRevisionId: null, liveSlug: null });
+        expect((await shown(page.slug)).status).toBe(404);
+      } else {
+        expect(row.status).toBe('PUBLISHED');
+        expect(row.publishedRevisionId).not.toBeNull();
+        expect(row.liveSlug).toBe(page.slug);
+        expect((await shown(page.slug)).status).toBe(200);
+      }
+    }
+  });
+});
+
+/* ----------------------------------------------------- the post-deploy snapshot */
+
+describe('the deploy snapshot gives the previous release pages their live revision (D3)', () => {
+  async function legacyPage(status: string, words: string, publishedAt: Date | null) {
+    sequence += 1;
+    return prisma.page.create({
+      data: {
+        slug: `d3-legacy-${TAG}-${sequence}`,
+        title: `Legacy ${sequence}`,
+        status,
+        publishedAt,
+        blocks: {
+          create: {
+            type: 'RICH_TEXT',
+            position: 0,
+            configJson: JSON.stringify(text(`<p>${words}</p>`)),
+          },
+        },
+      },
+    });
+  }
+
+  it('snapshots what the previous release showed, once, and takes up its later publish', async () => {
+    const { pagePublicationService } = await import('../src/modules/cms/pagePublication.service');
+    const published = await legacyPage('PUBLISHED', 'Live under the old release', new Date());
+    const scheduled = await legacyPage(
+      'SCHEDULED',
+      'Scheduled under the old release',
+      new Date(Date.now() + HOUR),
+    );
+    // The previous release unpublished a page the snapshot had already given a revision.
+    const unpublished = await legacyPage('PUBLISHED', 'Unpublished by the old release', new Date());
+
+    expect((await shown(published.slug)).status).toBe(404);
+
+    const first = await pagePublicationService.snapshotLegacyPages({ batchSize: 2 });
+    expect(first.live).toBeGreaterThanOrEqual(2);
+    expect(first.scheduled).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify((await shown(published.slug)).body.data.blocks)).toContain(
+      'Live under the old release',
+    );
+    expect((await shown(scheduled.slug)).status).toBe(404);
+    expect(
+      (await prisma.page.findUniqueOrThrow({ where: { id: scheduled.id } })).scheduledRevisionId,
+    ).not.toBeNull();
+
+    const again = await pagePublicationService.snapshotLegacyPages();
+    expect(again).toMatchObject({ live: 0, scheduled: 0, cleared: 0 });
+
+    // During the deploy window the previous release published a change of its rows, writing its
+    // own revision (no content hash), and unpublished another page.
+    await prisma.pageBlock.updateMany({
+      where: { pageId: published.id },
+      data: { configJson: JSON.stringify(text('<p>Republished by the old release</p>')) },
+    });
+    const version =
+      ((
+        await prisma.pageRevision.aggregate({
+          where: { pageId: published.id },
+          _max: { version: true },
+        })
+      )._max.version ?? 0) + 1;
+    await prisma.pageRevision.create({
+      data: {
+        pageId: published.id,
+        version,
+        snapshotJson: '{}',
+        note: 'published',
+        createdAt: new Date(Date.now() + 1_000),
+      },
+    });
+    await prisma.page.update({ where: { id: unpublished.id }, data: { status: 'DRAFT' } });
+
+    const after = await pagePublicationService.snapshotLegacyPages();
+    expect(after).toMatchObject({ live: 1, cleared: 1 });
+    await catalogCacheService.invalidateCmsPages();
+    expect(JSON.stringify((await shown(published.slug)).body.data.blocks)).toContain(
+      'Republished by the old release',
+    );
+    expect(await prisma.page.findUniqueOrThrow({ where: { id: unpublished.id } })).toMatchObject({
+      publishedRevisionId: null,
+      liveSlug: null,
+    });
+    expect(await pagePublicationService.snapshotLegacyPages()).toMatchObject({
+      live: 0,
+      scheduled: 0,
+      cleared: 0,
+    });
+  });
+});

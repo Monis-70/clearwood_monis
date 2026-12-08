@@ -26,6 +26,7 @@ import { env } from '../config/env';
 import { auditService } from '../modules/auth/audit.service';
 import { announcementService, bannerService } from '../modules/cms/banner.service';
 import { pageRendererService } from '../modules/cms/pageRenderer.service';
+import { pagePublicationService } from '../modules/cms/pagePublication.service';
 import { pageService, type Actor } from '../modules/cms/page.service';
 import { logger } from '../config/logger';
 import { AppError } from '../utils/AppError';
@@ -35,7 +36,12 @@ import { created, noContent, ok, paginated } from '../utils/response';
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
 
 function actorOf(req: Request): Actor {
-  return { actorId: req.auth?.principalId ?? null, actorName: req.auth?.displayName ?? null };
+  return {
+    actorId: req.auth?.principalId ?? null,
+    actorName: req.auth?.displayName ?? null,
+    // S1: a publication change commits with its audit row, built from this request.
+    audit: (entry) => auditService.rowFromRequest(req, entry),
+  };
 }
 
 /** Only a signed-in CUSTOMER changes prices; an admin previewing sees default-group pricing. */
@@ -258,49 +264,21 @@ export const adminPageController = {
     created(res, pageDto(copy));
   },
 
+  /** D3: the draft is frozen and made live; its audit row is written in the same transaction. */
   async publish(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const page = await pageService.publish(id, actorOf(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Page',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { slug: page.slug, status: 'PUBLISHED' },
-    });
-
-    ok(res, pageDto(page));
+    ok(res, pageDto(await pagePublicationService.publish(id, actorOf(req))));
   },
 
   async unpublish(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const page = await pageService.unpublish(id, actorOf(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Page',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { slug: page.slug, status: 'DRAFT' },
-    });
-
-    ok(res, pageDto(page));
+    ok(res, pageDto(await pagePublicationService.unpublish(id, actorOf(req))));
   },
 
   async schedule(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const page = await pageService.schedule(id, req.body as PageScheduleInput, actorOf(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Page',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { slug: page.slug, status: 'SCHEDULED' },
-    });
-
-    ok(res, pageDto(page));
+    const input = req.body as PageScheduleInput;
+    ok(res, pageDto(await pagePublicationService.schedule(id, input, actorOf(req))));
   },
 
   async preview(req: Request, res: Response): Promise<void> {

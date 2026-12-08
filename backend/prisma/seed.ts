@@ -45,6 +45,7 @@ import { seedFaqs } from './seed/41-faqs';
 import { seedHelpCenter } from './seed/42-help-center';
 import { seedTestimonialsAndStores } from './seed/43-testimonials-stores';
 import { seedMaintenanceTasks } from './seed/44-maintenance-tasks';
+import { seedPageRevisions } from './seed/45-page-revisions';
 import { log, prisma, rowCounts } from './seed/context';
 import { backfillProductMediaUsage, purgeLegacySvgSeedMedia } from './seed/media-assets';
 
@@ -147,6 +148,9 @@ async function main(): Promise<void> {
   } else {
     log('demo-customers', 'skipped (SEED_DEMO is off)');
   }
+
+  // D3: customers see a page's live revision, so every seeded page is given one, last of all.
+  await seedPageRevisions();
 
   console.table(await rowCounts());
 }

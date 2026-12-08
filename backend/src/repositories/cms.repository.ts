@@ -194,32 +194,11 @@ export const cmsHydrationRepository = {
 
 export type CmsMediaRow = Awaited<ReturnType<typeof cmsHydrationRepository.mediaByIds>>[number];
 
-/** What the search indexer needs to make published content findable (Prompt B1 Task 4). */
+/**
+ * What the search indexer needs to make published content findable (Prompt B1 Task 4). Pages are
+ * indexed from their live revisions (D3, `pageLive.snapshots`).
+ */
 export const cmsSearchRepository = {
-  indexablePages(now: Date) {
-    return prisma.page.findMany({
-      where: {
-        deletedAt: null,
-        status: 'PUBLISHED',
-        publishedAt: { lte: now },
-        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-      },
-      select: {
-        id: true,
-        slug: true,
-        title: true,
-        type: true,
-        excerpt: true,
-        seoTitle: true,
-        seoDescription: true,
-        seoKeywords: true,
-        noIndex: true,
-        viewCount: true,
-        blocks: { where: { isActive: true }, select: { configJson: true } },
-      },
-    });
-  },
-
   indexableHelpArticles() {
     return prisma.helpArticle.findMany({
       where: { deletedAt: null, status: 'PUBLISHED' },

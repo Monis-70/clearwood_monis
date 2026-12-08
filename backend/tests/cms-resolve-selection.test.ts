@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 
+import { goLive } from './helpers/livePage';
+
 /**
  * BC-19: the resolver knows CMS pages, so a renamed page's old URL 301s to the new one.
  * BC-20: TESTIMONIALS and STORE_LOCATOR blocks show what the admin selected, not everything.
@@ -30,6 +32,8 @@ beforeAll(async () => {
     data: { slug: draftSlug, title: 'Resolver draft', status: 'DRAFT' },
   });
   created.pages.push(live.id, draft.id);
+  // D3: a page is live through its live revision, which its rows become here.
+  await goLive(liveSlug);
   const redirect = await prisma.slugRedirect.create({
     data: { entityType: 'PAGE', fromSlug: oldSlug, toSlug: liveSlug, entityId: live.id },
   });
@@ -111,6 +115,7 @@ describe('BC-20: testimonial and store selection', () => {
       },
     });
     created.pages.push(page.id);
+    await goLive(selectionSlug);
   });
 
   // Phase 2 added device=ALL (BC-8): every answer the storefront can ask for honours the selection.

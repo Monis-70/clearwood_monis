@@ -222,17 +222,22 @@ export const catalogOutbox = {
     });
   },
 
-  /** A CMS page (or what a page renders) or a help article was written. */
+  /**
+   * A CMS page (or what a page renders) or a help article was written. `notBefore`: what changes
+   * by itself at that instant (a page's window ending, D3), announced now and delivered then.
+   */
   async content(
     tx: OutboxTx,
     aggregate: Aggregate,
     reason: 'page-write' | 'help-write',
+    options: { notBefore?: Date } = {},
   ): Promise<void> {
     await outbox.enqueue(tx, {
       topic: 'content.changed',
       aggregateType: aggregate.type,
       aggregateId: aggregate.id,
       payload: { reason },
+      ...(options.notBefore ? { notBefore: options.notBefore } : {}),
     });
   },
 

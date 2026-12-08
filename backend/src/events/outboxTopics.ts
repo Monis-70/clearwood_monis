@@ -1,4 +1,6 @@
 import { catalogCacheService } from '../modules/catalog-admin/catalogCache.service';
+import { cmsCacheService } from '../modules/cms/cmsCache.service';
+import { pagePublicationService } from '../modules/cms/pagePublication.service';
 import { invoiceService } from '../modules/documents/invoice.service';
 import { shipmentService } from '../modules/fulfilment/shipment.service';
 import { notificationService } from '../modules/notifications/notification.service';
@@ -54,6 +56,11 @@ export interface OutboxPayloads {
   'attribute.changed.all': { reason: string };
   /** A CMS page or help article was published, edited or withdrawn (Prompt B1 Task 4). */
   'content.changed': { reason: string };
+  /**
+   * D3 (A-052) - a page's scheduled revision is due: delivered at its `scheduledAt` (the row's
+   * `notBefore`), it becomes the published one. Keyed on the revision (`page.schedule.due:<id>`).
+   */
+  'page.schedule.due': { pageId: string; revisionId: string };
   /** A product's document rebuilt from its rows as they are now (prices reused). */
   'product.reindex': { productId: string; reason: string };
   /**
@@ -291,11 +298,26 @@ export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPa
   'content.changed': {
     transactional: false,
     workerOnly: false,
-    async handle() {
+    async handle({ reason }) {
       // A published page or help article must be findable, and a withdrawn one must stop being.
       await searchIndexerService.indexPages();
       await searchIndexerService.indexHelpArticles();
       await searchIndexerService.pruneContent();
+      // A page that went live or ended by itself (D3) leaves no write behind to drop its renders.
+      if (reason === 'page-write') await cmsCacheService.invalidatePages();
+    },
+  },
+
+  /*
+   * D3: exactly once, in the acknowledgement's transaction - the scheduled revision becomes the
+   * live one only together with this row becoming DONE. A revision no longer scheduled (the page
+   * was rescheduled, unpublished or deleted) is nothing to do.
+   */
+  'page.schedule.due': {
+    transactional: true,
+    workerOnly: false,
+    async handle(payload, tx) {
+      await pagePublicationService.activateScheduled(payload, tx);
     },
   },
 

@@ -31,6 +31,8 @@ export const CONTENTION_CODES = [
   'MEDIA_UPLOAD_IN_PROGRESS',
   /** A-055 (class): a replace or reprocess whose asset another write switched first. */
   'MEDIA_CHANGED',
+  // D3: a page's publication moved between its read and its compare-and-set.
+  'PAGE_CHANGED',
 ] as const;
 
 export type ContentionCode = (typeof CONTENTION_CODES)[number];

@@ -9,11 +9,12 @@ import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 const SORTABLE = ['createdAt', 'action', 'entity', 'severity'] as const;
 
 export const auditLogRepository = {
+  /** `client`: the write's own transaction, when the row must commit with it (BC-29, S1). */
   create(
     data: Prisma.AuditLogUncheckedCreateInput,
-    tx: Prisma.TransactionClient = prisma,
+    client: Prisma.TransactionClient = prisma,
   ): Promise<AuditLog> {
-    return tx.auditLog.create({ data });
+    return client.auditLog.create({ data });
   },
 
   async list(query: AuditLogQuery): Promise<PageResult<AuditLog>> {

@@ -209,25 +209,57 @@ X-CSRF-Token: {{csrf}}
 POST {{admin}}/cms/pages/{{pageId}}/preview
 X-CSRF-Token: {{csrf}}
 
-### 8. Publish. Now it passes the gate.
+### 8. Publish. Now it passes the gate, and the draft is frozen into the live revision (D3).
 POST {{admin}}/cms/pages/{{pageId}}/publish
 X-CSRF-Token: {{csrf}}
 
 ### 9. It is live.
 GET {{api}}/content/pages/monsoon-sale
 
-### 10. Rename it. A SlugRedirect is written.
+### 9a. (D3, A-052) An edit to a live page is a draft: add a divider...
+POST {{admin}}/cms/pages/{{pageId}}/blocks
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "type": "SPACER", "config": { "heightPx": 48, "showDivider": true } }
+
+### 9b. ...and the storefront still shows the published revision, without it.
+GET {{api}}/content/pages/monsoon-sale
+
+### 9c. Schedule the changes for later: the page stays live as it is until then, and the
+### worker's outbox drain makes the frozen revision live at that time (`page.schedule.due`).
+POST {{admin}}/cms/pages/{{pageId}}/schedule
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "scheduledAt": "2030-01-01T04:30:00.000Z" }
+
+### 9d. Still the published revision.
+GET {{api}}/content/pages/monsoon-sale
+
+### 9e. Publish them now instead (this cancels the schedule).
+POST {{admin}}/cms/pages/{{pageId}}/publish
+X-CSRF-Token: {{csrf}}
+
+### 10. Rename it. The rename is in the draft: the live URL stays /monsoon-sale.
 PATCH {{admin}}/cms/pages/{{pageId}}
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
 
 { "slug": "monsoon-sale-2026", "version": 1 }
 
-### 11. Follow the redirect: type REDIRECT, statusCode 301.
+### 11. Still served at the live slug; the resolver still answers PAGE for it.
 GET {{api}}/catalog/resolve?path=/monsoon-sale
 
-### 12. The new slug serves directly.
+### 12. The draft's slug is not a page yet (404) until the page is published again.
 GET {{api}}/content/pages/monsoon-sale-2026
+
+### 12a. Publish: the new slug goes live...
+POST {{admin}}/cms/pages/{{pageId}}/publish
+X-CSRF-Token: {{csrf}}
+
+### 12b. ...and the old one answers REDIRECT, statusCode 301.
+GET {{api}}/catalog/resolve?path=/monsoon-sale
 
 ### 13. Revisions. Publishing wrote one.
 GET {{admin}}/cms/pages/{{pageId}}/revisions

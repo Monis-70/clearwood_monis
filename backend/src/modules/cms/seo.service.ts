@@ -8,6 +8,7 @@ import { categoryService } from '../../services/category.service';
 import { settingService } from '../../services/setting.service';
 
 import { cmsCacheService } from './cmsCache.service';
+import { pageLive } from './pageLive';
 
 /**
  * sitemap.xml, robots.txt and the meta defaults Prompts 13 and 16 will consume.
@@ -183,16 +184,17 @@ export const seoService = {
       }
 
       case 'pages': {
+        // The live revision's URL (D3), and noIndex in the query itself, so the count and the
+        // listing agree and no page of the section comes up short.
         const rows = await pageRepository.listPublished(now, skip, take);
 
-        // noIndex is filtered HERE rather than in SQL so the exclusion is visible in one place.
         entries = rows
-          .filter((row) => !row.noIndex)
+          .filter((row): row is typeof row & { liveSlug: string } => row.liveSlug !== null)
           .map((row) => ({
-            loc: row.type === 'HOME' ? `${base}/` : `${base}/${row.slug}`,
-            lastmod: iso(row.updatedAt),
+            loc: row.liveType === 'HOME' ? `${base}/` : `${base}/${row.liveSlug}`,
+            lastmod: iso(row.liveAt ?? row.updatedAt),
             changefreq: 'monthly',
-            priority: row.type === 'HOME' ? '1.0' : '0.5',
+            priority: row.liveType === 'HOME' ? '1.0' : '0.5',
           }));
         break;
       }
@@ -282,13 +284,19 @@ export const seoService = {
           const page = await pageRepository.findById(id);
           if (!page) return null;
 
+          // D3: what customers are shown is the live revision; a page nobody can open is not
+          // indexed, whatever its draft says.
+          const row = await pageRepository.findLiveById(id, new Date());
+          const live = row ? await pageLive.pageOf(row) : null;
+          const shown = live ?? page;
+
           return {
-            title: page.seoTitle ?? page.title,
-            description: page.seoDescription,
-            canonical: page.canonicalUrl ?? `${base}/${page.slug}`,
-            noIndex: page.noIndex,
-            ogMediaId: page.ogMediaId,
-            updatedAt: page.updatedAt,
+            title: shown.seoTitle ?? shown.title,
+            description: shown.seoDescription,
+            canonical: shown.canonicalUrl ?? `${base}/${shown.slug}`,
+            noIndex: live ? live.noIndex : true,
+            ogMediaId: shown.ogMediaId,
+            updatedAt: shown.updatedAt,
           };
         }
 

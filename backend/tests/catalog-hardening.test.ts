@@ -20,6 +20,7 @@ import { categoryService } from '../src/services/category.service';
 import { mark } from '../src/utils/uniqueMark';
 
 import { uploadGalleryImages } from './helpers/galleryImages';
+import { goLive } from './helpers/livePage';
 
 /**
  * Catalog hardening (PROJECT_CONTEXT §48): scoped import invalidation, typed product
@@ -984,7 +985,8 @@ describe('badges and CMS product blocks follow the data', () => {
         configJson: JSON.stringify({ productIds, limit: 4 }),
       },
     });
-    await catalogCacheService.invalidateCmsPages();
+    // D3: the storefront renders the page's live revision, so the added row is made live.
+    await goLive(page);
     return block;
   }
 
@@ -1032,7 +1034,7 @@ describe('badges and CMS product blocks follow the data', () => {
         .put('/admin/catalog/settings')
         .send({ badges: { SALE: { label: 'Sale', color: '#B23B3B' } } });
       await prisma.pageBlock.delete({ where: { id: block.id } });
-      await catalogCacheService.invalidateCmsPages();
+      await goLive('privacy-policy');
     }
   });
 
@@ -1059,7 +1061,7 @@ describe('badges and CMS product blocks follow the data', () => {
       );
     } finally {
       await prisma.pageBlock.delete({ where: { id: block.id } });
-      await catalogCacheService.invalidateCmsPages();
+      await goLive('privacy-policy');
     }
   });
 });

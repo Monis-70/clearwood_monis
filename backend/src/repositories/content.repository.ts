@@ -148,10 +148,17 @@ export const navigationAdminRepository = {
     });
   },
 
-  publishedPage(slug: string) {
-    return prisma.page.findFirst({
-      where: { slug, deletedAt: null, status: { in: ['PUBLISHED', 'SCHEDULED'] } },
-      select: { id: true, slug: true, status: true, publishedAt: true },
+  /** The page live at this URL (D3): a menu link must open what customers can see. */
+  async publishedPage(slug: string) {
+    const page = await prisma.page.findFirst({
+      where: {
+        liveSlug: slug,
+        deletedAt: null,
+        status: { in: ['PUBLISHED', 'SCHEDULED'] },
+        publishedRevisionId: { not: null },
+      },
+      select: { id: true, liveSlug: true, status: true, publishedAt: true },
     });
+    return page ? { ...page, slug: page.liveSlug ?? slug } : null;
   },
 };

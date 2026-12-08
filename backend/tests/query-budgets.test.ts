@@ -13,6 +13,7 @@ import { pricingFacade } from '../src/modules/pricing/pricing.facade';
 import { shippingService } from '../src/modules/pricing/shipping.service';
 import { QUERY_BUDGETS, type QueryBudgetName } from '../src/perf/queryBudgets';
 
+import { goLive } from './helpers/livePage';
 import { Shopper } from './helpers/paidOrder';
 import { countQueries } from './helpers/queryCounter';
 
@@ -308,6 +309,8 @@ describe('query budgets', () => {
         configJson: block.configJson,
       })),
     });
+    // D3: the home page renders its live revision, which the eighteen rows become.
+    await goLive(home.slug);
 
     const eighteen = await profile(() => pageRendererService.renderHome({ device: 'DESKTOP' }));
 

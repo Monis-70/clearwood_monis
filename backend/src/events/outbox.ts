@@ -50,6 +50,11 @@ export interface OutboxEventInput<K extends OutboxTopic = OutboxTopic> {
    * may run long (a category move, a large subtree). A worker-only topic is the worker's anyway.
    */
   workerOnly?: boolean;
+  /**
+   * Not delivered before this instant (D3: a scheduled page goes live at its time). The row waits
+   * PENDING until then; the worker's drain delivers it once it is due.
+   */
+  notBefore?: Date;
 }
 
 export interface RunInTransactionOptions {
@@ -201,7 +206,7 @@ export const outbox = {
         payloadJson,
         dedupeKey,
         workerOnly: event.workerOnly ?? false,
-        nextAttemptAt: now,
+        nextAttemptAt: event.notBefore && event.notBefore > now ? event.notBefore : now,
       };
     });
 

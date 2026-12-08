@@ -36,6 +36,11 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
   { table: 'OrderDocument', column: 'checksum', why: 'digest of the stored GST document' },
   { table: 'ImportJob', column: 'fileChecksum', why: 'digest of the validated import file' },
   { table: 'SearchDocument', column: 'checksum', why: 'index freshness digest' },
+  {
+    table: 'PageRevision',
+    column: 'contentHash',
+    why: 'digest of what a page revision shows customers (D3, A-052)',
+  },
   { table: 'Cart', column: 'lastQuoteContextHash', why: 'pricing context digest' },
   { table: 'CartItem', column: 'customizationHash', why: 'line identity digest' },
   { table: 'OrderItem', column: 'customizationHash', why: 'line identity digest' },

@@ -6,6 +6,7 @@ import { prisma } from '../src/config/prisma';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
 
+import { goLive } from './helpers/livePage';
 import { countQueries } from './helpers/queryCounter';
 
 /**
@@ -125,6 +126,8 @@ describe('home page hydration', () => {
     );
 
     try {
+      // D3: the home page renders its live revision, so the added rows are made live first.
+      await goLive('home');
       const after = await countQueries(() => pageRendererService.renderHome({ device: 'DESKTOP' }));
 
       expect(after.result.blocks.length).toBe(before.result.blocks.length + 5);
@@ -137,6 +140,7 @@ describe('home page hydration', () => {
       ).toBe(before.count);
     } finally {
       await prisma.pageBlock.deleteMany({ where: { id: { in: added.map((row) => row.id) } } });
+      await goLive('home');
     }
   });
 
@@ -195,6 +199,7 @@ describe('home page hydration', () => {
     });
 
     try {
+      await goLive('home');
       const desktop = await pageRendererService.renderHome({ device: 'DESKTOP' });
       const mobile = await pageRendererService.renderHome({ device: 'MOBILE' });
 
@@ -202,6 +207,7 @@ describe('home page hydration', () => {
       expect(mobile.blocks.some((entry) => entry.id === block.id)).toBe(true);
     } finally {
       await prisma.pageBlock.delete({ where: { id: block.id } });
+      await goLive('home');
     }
   });
 
@@ -232,6 +238,8 @@ describe('home page hydration', () => {
     });
 
     try {
+      // D3: block schedule windows still apply to the live revision, at render time.
+      await goLive('home');
       const page = await pageRendererService.renderHome({ device: 'DESKTOP' });
       const ids = page.blocks.map((block) => block.id);
 
@@ -240,6 +248,7 @@ describe('home page hydration', () => {
       expect(ids).not.toContain(future.id);
     } finally {
       await prisma.pageBlock.deleteMany({ where: { id: { in: [expired.id, future.id] } } });
+      await goLive('home');
     }
   });
 
@@ -258,12 +267,14 @@ describe('home page hydration', () => {
     });
 
     try {
+      await goLive('home');
       const page = await pageRendererService.renderHome({ device: 'DESKTOP' });
 
       expect(page.blocks.length).toBeGreaterThan(0);
       expect(page.blocks.some((block) => block.id === alien.id)).toBe(false);
     } finally {
       await prisma.pageBlock.delete({ where: { id: alien.id } });
+      await goLive('home');
     }
   });
 });
@@ -363,6 +374,7 @@ describe('one answer for every device (BC-8)', () => {
     );
 
     try {
+      await goLive('home');
       const all = await pageRendererService.renderHome({ device: 'ALL' });
       const desktop = await pageRendererService.renderHome({ device: 'DESKTOP' });
       const mobile = await pageRendererService.renderHome({ device: 'MOBILE' });
@@ -379,6 +391,7 @@ describe('one answer for every device (BC-8)', () => {
       expect(visibilityOf(desktop, only[1]!.id)).toBe('DESKTOP_ONLY');
     } finally {
       await prisma.pageBlock.deleteMany({ where: { id: { in: only.map((block) => block.id) } } });
+      await goLive('home');
     }
   });
 

@@ -10,6 +10,8 @@ import { helpRepository } from '../src/repositories/faq.repository';
 import { updateVersioned } from '../src/repositories/versioned';
 import { AppError } from '../src/utils/AppError';
 
+import { goLive } from './helpers/livePage';
+
 /**
  * Prompt B1 Task 4 - the two loose ends left by 10A.
  *
@@ -145,6 +147,8 @@ describe('published content is searchable', () => {
         noIndex: true,
       },
     });
+    // D3: live through its live revision, so the noIndex below is the live page's.
+    await goLive('b1-hidden-page');
 
     try {
       await searchIndexerService.indexPages();

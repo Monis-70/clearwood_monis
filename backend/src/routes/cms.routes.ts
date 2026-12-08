@@ -164,8 +164,10 @@ registry.registerPath({
   tags: ['Content'],
   summary: 'A published page, fully hydrated',
   description:
-    'A draft, scheduled-for-later or expired page answers 404, never 403. `device` as for the ' +
-    'home page, `ALL` included (BC-8).',
+    'The page as it was last published (D3): edits in the admin are a draft until it is ' +
+    'published again, and a renamed page keeps its live URL until then. A draft, ' +
+    'scheduled-for-later or expired page answers 404, never 403. `device` as for the home ' +
+    'page, `ALL` included (BC-8).',
   request: { params: cmsSlugParamSchema, query: contentPageQuerySchema },
   responses: {
     ...commonErrorResponses,
@@ -334,7 +336,9 @@ for (const entry of [
     summary: entry.summary,
     description:
       entry.path.endsWith('/publish') || entry.path.endsWith('/schedule')
-        ? 'Refuses with 422 PAGE_NOT_PUBLISHABLE and returns EVERY blocker at once, like the product publish gate.'
+        ? 'Freezes the draft into a revision (D3) - live now, or at `scheduledAt` (a live page ' +
+          'keeps showing what it showed until then). Refuses with 422 PAGE_NOT_PUBLISHABLE and ' +
+          'returns EVERY blocker at once, like the product publish gate.'
         : undefined,
     security: [{ adminBearer: [] }],
     request: {

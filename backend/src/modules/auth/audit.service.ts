@@ -225,6 +225,11 @@ export const auditService = {
     return toRow(fromRequest(req, entry));
   },
 
+  /** The row `record` would write, for a write outside a request (a job, the system) - S1. */
+  row(entry: AuditEntry): Prisma.AuditLogUncheckedCreateInput {
+    return toRow(entry);
+  },
+
   /**
    * UX-45 - a status change's audit row, written by the change's own transaction (S1): it commits
    * with the status and its history row or not at all, so a record's History lists every move its

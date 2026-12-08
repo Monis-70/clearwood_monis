@@ -9,7 +9,7 @@ import {
 import { logger } from '../../config/logger';
 import { storage } from '../../container';
 import { cmsHydrationRepository, type CmsMediaRow } from '../../repositories/cms.repository';
-import { pageRepository, type PageWithBlocks } from '../../repositories/page.repository';
+import { pageRepository } from '../../repositories/page.repository';
 import {
   storefrontRepository,
   type ProductCardRow,
@@ -17,6 +17,7 @@ import {
 import { categoryService } from '../../services/category.service';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 import { publicImageService } from '../media/publicImage.service';
 import { toProductCard } from '../storefront/card.mapper';
 import { loadMerchandising } from '../storefront/merchandising';
@@ -25,7 +26,8 @@ import { productQueryService } from '../storefront/productQuery.service';
 import { bannerService } from './banner.service';
 import { cmsCacheService } from './cmsCache.service';
 import { storeService } from './content.service';
-import { pageService } from './page.service';
+import { pageLive } from './pageLive';
+import type { RenderablePage } from './pageSnapshot';
 
 const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.configJson');
 
@@ -138,8 +140,10 @@ function asNumber(value: unknown, fallback: number): number {
 }
 
 export const pageRendererService = {
+  /** The live home page (D3, A-101): its live revision, inside its window. */
   async renderHome(options: RenderOptions = {}): Promise<RenderedPage> {
-    const page = await pageRepository.findHome();
+    const row = await pageRepository.findLiveHome(clock.now());
+    const page = row ? await pageLive.pageOf(row) : null;
     if (!page) throw AppError.notFound('No published home page');
 
     return this.hydrate(page, options);
@@ -154,22 +158,29 @@ export const pageRendererService = {
     return cmsCacheService.wrap(cacheKey, () => this.renderPage(slug, options));
   },
 
+  /**
+   * D3 (A-052): the public render is the page's LIVE revision, found by its live slug, never the
+   * draft an editor is changing. The admin preview (`preview`) renders the draft by its slug.
+   */
   async renderPage(slug: string, options: RenderOptions): Promise<RenderedPage> {
-    const page = await pageRepository.findBySlug(slug);
-    if (!page) throw AppError.notFound('Page not found', { slug });
-
-    if (!options.preview && !pageService.isLive(page)) {
-      // A scheduled page must be invisible before its time, and indistinguishable from absent.
-      throw AppError.notFound('Page not found', { slug });
+    if (options.preview) {
+      const draft = await pageRepository.findBySlug(slug);
+      if (!draft) throw AppError.notFound('Page not found', { slug });
+      return this.hydrate(draft, options);
     }
+
+    // A scheduled page must be invisible before its time, and indistinguishable from absent.
+    const row = await pageRepository.findLiveBySlug(slug, clock.now());
+    const page = row ? await pageLive.pageOf(row) : null;
+    if (!page) throw AppError.notFound('Page not found', { slug });
 
     return this.hydrate(page, options);
   },
 
   /* ------------------------------------------------------------ hydrate */
 
-  async hydrate(page: PageWithBlocks, options: RenderOptions = {}): Promise<RenderedPage> {
-    const now = new Date();
+  async hydrate(page: RenderablePage, options: RenderOptions = {}): Promise<RenderedPage> {
+    const now = clock.now();
     const device = options.device ?? 'DESKTOP';
 
     /* Phase 0 — decide which blocks are in play at all. */

@@ -24,6 +24,8 @@ import { searchIndexerService } from '../src/modules/storefront/searchIndexer.se
 import { outboxRepository } from '../src/repositories/outbox.repository';
 import { productStatRepository } from '../src/repositories/searchAnalytics.repository';
 
+import { goLive } from './helpers/livePage';
+
 /**
  * A-129 - the transactional outbox: a row written with the business write, delivered after the
  * commit by one leased path (the API's fast path and the worker's drain alike), acknowledged only
@@ -60,15 +62,18 @@ function expectOk(response: request.Response, status = 200) {
 async function newPage(): Promise<{ id: string; title: string }> {
   sequence += 1;
   const title = `Outbox probe ${TAG} number ${sequence}`;
-  return prisma.page.create({
+  const page = await prisma.page.create({
     data: {
       slug: `outbox-probe-${TAG}-${sequence}`,
       title,
       status: 'PUBLISHED',
       publishedAt: new Date(Date.now() - 60_000),
     },
-    select: { id: true, title: true },
+    select: { id: true, title: true, slug: true },
   });
+  // D3: live through its live revision, which these rows become (no outbox row is written).
+  await goLive(page.slug);
+  return { id: page.id, title: page.title };
 }
 
 async function searchable(page: { id: string; title: string }): Promise<boolean> {
