@@ -18,7 +18,7 @@ import { runInTransaction, type RunInTransactionOptions } from '../../events/out
 import { wishlistRepository, type WishlistWithItems } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
-import type { CartOwner } from '../cart/cartIdentity';
+import { isGuestActivityStale, type CartOwner } from '../cart/cartIdentity';
 import { cartService } from '../cart/cart.service';
 import { parseOptions } from '../cart/cartPricing.service';
 import { publicImageService } from '../media/publicImage.service';
@@ -64,6 +64,13 @@ export const wishlistService = {
   async list(owner: CartOwner): Promise<WishlistDto[]> {
     const lists = await wishlistRepository.findForOwner(owner);
     if (lists.length === 0) return [await this.toDto(await this.defaultList(owner))];
+
+    // A-114 - reading the lists slides a guest's cookie (the controller), so the read is the
+    // session's activity too, recorded at most once a step (cart.service `markGuestActive`).
+    const newest = Math.max(...lists.map((list) => list.updatedAt.getTime()));
+    if (!owner.customerId && isGuestActivityStale(new Date(newest))) {
+      await wishlistRepository.markSeen(lists[0]!.id);
+    }
 
     return Promise.all(lists.map((list) => this.toDto(list)));
   },

@@ -24,7 +24,7 @@ import { shippingService } from '../pricing/shipping.service';
 import { optionAvailabilityService } from '../storefront/optionAvailability.service';
 
 import type { CartOwner } from './cartIdentity';
-import { cartIdentity } from './cartIdentity';
+import { cartIdentity, isGuestActivityStale } from './cartIdentity';
 import { cartPricingService, parseOptions } from './cartPricing.service';
 import { cartValidationService, type LineFacts } from './cartValidation.service';
 import { buildLineKey, hashCustomization } from './lineKey';
@@ -60,7 +60,10 @@ export const cartService = {
 
     for (let attempt = 0; attempt < CONFLICT_RETRIES; attempt += 1) {
       const existing = await cartRepository.findActiveByOwnerKey(activeOwnerKey);
-      if (existing) return existing;
+      if (existing) {
+        await this.markGuestActive(owner, existing);
+        return existing;
+      }
 
       try {
         const cart = await cartRepository.create({
@@ -90,6 +93,17 @@ export const cartService = {
   async find(owner: CartOwner): Promise<CartWithItems | null> {
     if (!owner.customerId && !owner.sessionId) return null;
     return cartRepository.findActiveByOwnerKey(cartIdentity.ownerKey(owner));
+  },
+
+  /**
+   * A-114 - every guest request that opens the cart slides the guest's cookie, so it is the
+   * session's activity even when it changes nothing (validating, starting a checkout, a write that
+   * is refused). Recorded at most once a step: the retention purge measures a guest session by what
+   * it stored, and must never forget what a live cookie can still read.
+   */
+  async markGuestActive(owner: CartOwner, cart: CartWithItems): Promise<void> {
+    if (owner.customerId || !isGuestActivityStale(cart.updatedAt)) return;
+    await cartRepository.markSeen(cart.id);
   },
 
   expiryFor(owner: { customerId: string | null }): Date {

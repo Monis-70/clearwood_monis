@@ -69,6 +69,14 @@ export const cartRepository = {
     });
   },
 
+  /**
+   * A-114 - a guest came back without changing the cart: `updatedAt` only, so the visit never
+   * resets the abandoned-cart clock (`lastActivityAt`).
+   */
+  async markSeen(id: string): Promise<void> {
+    await prisma.cart.updateMany({ where: { id }, data: { updatedAt: new Date() } });
+  },
+
   async setStatus(
     id: string,
     status: CartStatus,
@@ -413,6 +421,11 @@ export const wishlistRepository = {
 
   async update(id: string, data: Prisma.WishlistUpdateInput): Promise<void> {
     await prisma.wishlist.update({ where: { id }, data });
+  },
+
+  /** A-114 - a guest read their lists: `updatedAt` only, never the `version` a writer compares. */
+  async markSeen(id: string): Promise<void> {
+    await prisma.wishlist.updateMany({ where: { id }, data: { updatedAt: new Date() } });
   },
 
   async softDelete(id: string, client: Prisma.TransactionClient = prisma): Promise<void> {

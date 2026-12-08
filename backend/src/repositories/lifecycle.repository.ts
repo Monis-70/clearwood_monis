@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import type { ImportStatus, JobKind, JobStatus, SearchIndexJobStatus } from '@shared/enums';
 
 import { prisma } from '../config/prisma';
@@ -9,7 +11,9 @@ import { prisma } from '../config/prisma';
  * past the cutoff through an index on their age, then deletes those ids with the age predicate
  * checked again. No statement locks more than `limit` rows or a range of the table, and a row that
  * changed since it was read (an expiry moved, a guard used again) stays. Each answers how many rows
- * went; the retention service calls again while a batch comes back full.
+ * went; the retention service calls again while a batch comes back full. A purge that skips rows
+ * it must keep (a guest session still in use) pages instead, and answers where its next batch
+ * starts (`PurgedPage`).
  *
  * Where the age index leads with a column of few values (a status, an event, an entity type), the
  * batch is filled one value at a time, so the index serves both the range and the order.
@@ -44,6 +48,70 @@ const REINDEXES_IN_PROGRESS: SearchIndexJobStatus[] = ['PENDING', 'RUNNING'];
 
 /** An admin job its runner still looks after (A-132): never purged, never the reaper's. */
 const LIVE_ADMIN_JOBS: JobStatus[] = ['QUEUED', 'RUNNING'];
+
+/**
+ * Where a purge that skips rows it must keep starts its next batch: just after the last row its
+ * previous batch looked at, in (age, id) order. Its index ends in the age column and InnoDB appends
+ * the id, so the next batch reads on from there instead of reading the kept rows again.
+ */
+export interface PurgeCursor {
+  at: Date;
+  id: string;
+}
+
+/** One batch of such a purge: how many rows went, and where the next batch starts (null: done). */
+export interface PurgedPage {
+  deleted: number;
+  next: PurgeCursor | null;
+}
+
+/**
+ * A guest list still shared by its link (`wishlistService.bySharedToken`): any browser holding the
+ * link reads it without the guest's cookie, so the guest purge never takes it.
+ */
+const SHARED_LIST = {
+  shareToken: { not: null },
+  isPublic: true,
+  deletedAt: null,
+} satisfies Prisma.WishlistWhereInput;
+
+/**
+ * The guest sessions among `sessionIds` with anything stored at or after `since`: a product viewed,
+ * a list or one of its items changed, a cart opened (cart.service `markGuestActive`). Every guest
+ * request that slides the cookie stores one of these, so a session with none has no live cookie.
+ */
+async function liveGuestSessions(
+  sessionIds: readonly (string | null)[],
+  since: Date,
+): Promise<Set<string>> {
+  const ids = [...new Set(sessionIds.filter((id): id is string => id !== null))];
+  if (ids.length === 0) return new Set();
+
+  const [views, lists, items, carts] = await Promise.all([
+    prisma.recentlyViewed.findMany({
+      where: { sessionId: { in: ids }, viewedAt: { gte: since } },
+      select: { sessionId: true },
+    }),
+    prisma.wishlist.findMany({
+      where: { sessionId: { in: ids }, updatedAt: { gte: since } },
+      select: { sessionId: true },
+    }),
+    prisma.wishlistItem.findMany({
+      where: { updatedAt: { gte: since }, wishlist: { sessionId: { in: ids } } },
+      select: { wishlist: { select: { sessionId: true } } },
+    }),
+    prisma.cart.findMany({
+      where: { sessionId: { in: ids }, updatedAt: { gte: since } },
+      select: { sessionId: true },
+    }),
+  ]);
+
+  return new Set(
+    [...views, ...lists, ...carts, ...items.map((item) => item.wishlist)]
+      .map((row) => row.sessionId)
+      .filter((id): id is string => id !== null),
+  );
+}
 
 export const retentionRepository = {
   async otpChallenges(expiredBefore: Date, limit: number): Promise<number> {
@@ -318,6 +386,101 @@ export const retentionRepository = {
       where: { id: { in: [...ids] } },
       select: { id: true, status: true, finishedAt: true, createdAt: true },
     });
+  },
+
+  /**
+   * A guest's recently viewed products (no customer) whose session stored nothing since
+   * `idleBefore`; through `(customerId, viewedAt)`. A row of a session still in use is skipped, and
+   * the next batch starts after it.
+   */
+  async guestRecentlyViewed(
+    idleBefore: Date,
+    limit: number,
+    after: PurgeCursor | null,
+  ): Promise<PurgedPage> {
+    const rows = await prisma.recentlyViewed.findMany({
+      where: {
+        customerId: null,
+        viewedAt: { lt: idleBefore, ...(after ? { gte: after.at } : {}) },
+        ...(after ? { OR: [{ viewedAt: { gt: after.at } }, { id: { gt: after.id } }] } : {}),
+      },
+      select: { id: true, sessionId: true, viewedAt: true },
+      orderBy: [{ viewedAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+    });
+    const last = rows[rows.length - 1];
+    if (!last) return { deleted: 0, next: null };
+
+    const live = await liveGuestSessions(
+      rows.map((row) => row.sessionId),
+      idleBefore,
+    );
+    const deleted = await deleteIds(
+      rows.filter((row) => !row.sessionId || !live.has(row.sessionId)).map((row) => row.id),
+      (ids) =>
+        prisma.recentlyViewed.deleteMany({
+          where: { id: { in: ids }, customerId: null, viewedAt: { lt: idleBefore } },
+        }),
+    );
+    return { deleted, next: rows.length < limit ? null : { at: last.viewedAt, id: last.id } };
+  },
+
+  /**
+   * A guest's lists (no customer), deleted or not, whose session stored nothing since `idleBefore`;
+   * their items go with them (cascade). Through `(customerId, updatedAt)` (migration
+   * 20261208210000). Never a list still shared by its link. A batch holds at most `limit` rows,
+   * lists and items together, and at least one list.
+   */
+  async guestWishlists(
+    idleBefore: Date,
+    limit: number,
+    after: PurgeCursor | null,
+  ): Promise<PurgedPage> {
+    const lists = await prisma.wishlist.findMany({
+      where: {
+        customerId: null,
+        updatedAt: { lt: idleBefore, ...(after ? { gte: after.at } : {}) },
+        ...(after ? { OR: [{ updatedAt: { gt: after.at } }, { id: { gt: after.id } }] } : {}),
+        NOT: SHARED_LIST,
+      },
+      select: { id: true, sessionId: true, updatedAt: true, itemCount: true },
+      orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+    });
+    if (lists.length === 0) return { deleted: 0, next: null };
+
+    const live = await liveGuestSessions(
+      lists.map((list) => list.sessionId),
+      idleBefore,
+    );
+    const ids: string[] = [];
+    let room = limit;
+    let more = lists.length === limit;
+    let last = lists[0]!;
+    for (const list of lists) {
+      if (!list.sessionId || !live.has(list.sessionId)) {
+        const rows = 1 + list.itemCount;
+        if (ids.length > 0 && rows > room) {
+          more = true;
+          break;
+        }
+        ids.push(list.id);
+        room -= rows;
+      }
+      last = list;
+    }
+
+    const deleted = await deleteIds(ids, (batch) =>
+      prisma.wishlist.deleteMany({
+        where: {
+          id: { in: batch },
+          customerId: null,
+          updatedAt: { lt: idleBefore },
+          NOT: SHARED_LIST,
+        },
+      }),
+    );
+    return { deleted, next: more ? { at: last.updatedAt, id: last.id } : null };
   },
 };
 

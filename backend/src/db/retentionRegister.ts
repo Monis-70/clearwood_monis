@@ -194,18 +194,18 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'Wishlist',
     class: 'CUSTOMER',
     retention:
-      "kept until the customer deletes it; deleted when the account is closed; a guest's list: none yet",
-    enforcedBy: 'account closure (BC-29)',
-    jobs: [],
+      "a customer's: kept until they delete it; deleted when the account is closed. A guest's (no customer), deleted or not: CART_GUEST_TTL_DAYS (30) and a day after its guest session last stored anything (a cart, a list, an item, a product viewed), when no browser has a cookie that reads it; never one still shared by its link",
+    enforcedBy: `account closure (BC-29); the ${PURGE_JOB} job for a guest's`,
+    jobs: [PURGE_JOB],
   },
   follows('WishlistItem', 'wishlist', 'CUSTOMER'),
   {
     model: 'RecentlyViewed',
     class: 'CUSTOMER',
     retention:
-      "the newest RECENTLY_VIEWED_MAX (24) per shopper; deleted when the account is closed; a guest's rows: none yet",
-    enforcedBy: 'account closure (BC-29)',
-    jobs: [],
+      "the newest RECENTLY_VIEWED_MAX (24) per shopper; a customer's are deleted when the account is closed; a guest's (no customer): CART_GUEST_TTL_DAYS (30) and a day after its guest session last stored anything, when no browser has a cookie that reads them",
+    enforcedBy: `account closure (BC-29); the ${PURGE_JOB} job for a guest's`,
+    jobs: [PURGE_JOB],
   },
   {
     model: 'Cart',

@@ -4,9 +4,14 @@ import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { privateStorage } from '../../container';
 import { purgeExpiredIdempotencyKeys } from '../../middleware/idempotency';
-import { retentionRepository } from '../../repositories/lifecycle.repository';
+import {
+  retentionRepository,
+  type PurgeCursor,
+  type PurgedPage,
+} from '../../repositories/lifecycle.repository';
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { clock } from '../../utils/clock';
+import { guestSessionsIdleBefore } from '../cart/cartIdentity';
 import {
   KEPT_IMPORT_FILE_PREFIX,
   keptImportJobIdOf,
@@ -15,12 +20,15 @@ import { COD_CAP_WINDOW_MS } from '../orders/codLimits';
 
 import { importsHeldByJobs } from './heldByJobs';
 
+export type { PurgeCursor, PurgedPage };
+
 /**
  * A-114, S8 - the `retention-purge` job (SYSTEM_DESIGN §9): every operational table loses the rows
- * past its retention, and the kept import files theirs, a bounded batch at a time.
+ * past its retention, the kept import files theirs, and a guest's wishlists and recently viewed
+ * products go once no browser can read them any more, a bounded batch at a time.
  * `src/db/retentionRegister.ts` says which these are and for how long, and
  * `tests/retention-register.test.ts` holds the two together. Statutory records, configuration and
- * a person's own data are never here.
+ * a customer's own data are never here.
  *
  * A run is fair and bounded: each target takes up to BATCHES_PER_TURN batches, then the next has
  * its turn, round after round until nothing expired is left or the run's time is up (what is left
@@ -40,8 +48,12 @@ export interface PurgeTarget {
    * files (`STORED_FILE_REGISTER`).
    */
   name: string;
-  /** Deletes one batch of at most `limit` rows (or files) past their retention; how many went. */
-  purge(now: Date, limit: number): Promise<number>;
+  /**
+   * Deletes one batch of at most `limit` rows (or files) past their retention: how many went. A
+   * target that skips rows it must keep (a guest session still in use) pages instead: it starts
+   * `after` the cursor its previous batch in this run returned, and returns the next one.
+   */
+  purge(now: Date, limit: number, after: PurgeCursor | null): Promise<number | PurgedPage>;
 }
 
 export const PURGE_TARGETS: readonly PurgeTarget[] = [
@@ -139,6 +151,17 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
     purge: (now, limit) =>
       retentionRepository.adminJobs(daysBefore(now, env.RETENTION_FINISHED_JOB_DAYS), limit),
   },
+  // A guest's (never a customer's: account closure, BC-29) once no browser can read them any more.
+  {
+    name: 'RecentlyViewed',
+    purge: (now, limit, after) =>
+      retentionRepository.guestRecentlyViewed(guestSessionsIdleBefore(now), limit, after),
+  },
+  {
+    name: 'Wishlist',
+    purge: (now, limit, after) =>
+      retentionRepository.guestWishlists(guestSessionsIdleBefore(now), limit, after),
+  },
   // After ImportJob: the file of an import purged in this run goes in this run too.
   { name: 'ImportJob kept file', purge: (now, limit) => purgeKeptImportFiles(now, limit) },
 ];
@@ -224,6 +247,7 @@ export const retentionService = {
     };
 
     let pending = [...targets];
+    const cursors = new Map<string, PurgeCursor | null>();
     while (pending.length > 0) {
       const again: PurgeTarget[] = [];
 
@@ -235,10 +259,20 @@ export const retentionService = {
           await options.keepAlive?.();
 
           try {
-            const deleted = await target.purge(now, options.batchSize);
+            const result = await target.purge(
+              now,
+              options.batchSize,
+              cursors.get(target.name) ?? null,
+            );
+            const deleted = typeof result === 'number' ? result : result.deleted;
             run.tables[target.name] = (run.tables[target.name] ?? 0) + deleted;
             run.deleted += deleted;
-            full = deleted >= options.batchSize;
+            if (typeof result === 'number') {
+              full = deleted >= options.batchSize;
+            } else {
+              cursors.set(target.name, result.next);
+              full = result.next !== null;
+            }
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             run.failed[target.name] = message.slice(0, 200);

@@ -21,7 +21,13 @@ import {
   keptImportFileKey,
 } from '../src/modules/catalog-admin/import-export/import.service';
 import type { ReapRun } from '../src/modules/lifecycle/reaper.service';
-import type { PurgeRun } from '../src/modules/lifecycle/retention.service';
+import {
+  PURGE_TARGETS,
+  retentionService,
+  type PurgeCursor,
+  type PurgedPage,
+  type PurgeRun,
+} from '../src/modules/lifecycle/retention.service';
 import { codLimits, guardKeysOf } from '../src/modules/orders/codLimits';
 import { searchAdminService } from '../src/modules/storefront/searchAdmin.service';
 import { idempotencyKeyRepository } from '../src/repositories/idempotencyKey.repository';
@@ -108,6 +114,55 @@ const loginAttempt = (createdAt: Date) =>
   prisma.loginAttempt.create({
     data: { realm: 'CUSTOMER', identifier: `retention-${unique()}`, success: false, createdAt },
   });
+
+/**
+ * How long a guest session's rows outlive its last activity: the cookie's lifetime from the request
+ * that last slid it, and the day by which a visit that changed nothing may be recorded late.
+ */
+const GUEST_WINDOW = env.CART_GUEST_TTL_DAYS * DAY + DAY;
+
+type Shopper = { customerId: string } | { sessionId: string };
+
+const viewed = (shopper: Shopper, viewedAt: Date) =>
+  prisma.recentlyViewed.create({
+    data: { ...shopper, productId: `product-${unique()}`, viewedAt, createdAt: viewedAt },
+  });
+
+const wishlist = (
+  shopper: Shopper,
+  updatedAt: Date,
+  options: { items?: number; shared?: boolean; deleted?: boolean } = {},
+) =>
+  prisma.wishlist.create({
+    data: {
+      ...shopper,
+      itemCount: options.items ?? 0,
+      createdAt: updatedAt,
+      updatedAt,
+      ...(options.shared ? { isPublic: true, shareToken: `share-${unique()}` } : {}),
+      ...(options.deleted ? { deletedAt: updatedAt } : {}),
+      items: {
+        create: Array.from({ length: options.items ?? 0 }, () => ({
+          productId: `product-${unique()}`,
+          lineKey: digest(),
+          createdAt: updatedAt,
+          updatedAt,
+        })),
+      },
+    },
+    include: { items: true },
+  });
+
+/** The guest cookie a response set (`<session>.<expiry>.<signature>`), and the session it names. */
+function guestCookieOf(response: request.Response): { cookie: string; sessionId: string } {
+  const raw = response.headers['set-cookie'] as string[] | string | undefined;
+  const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const cookie = cookies
+    .find((value) => value.startsWith(`${env.CART_COOKIE_NAME}=`))
+    ?.split(';')[0];
+  expect(cookie, 'the response set the guest cookie').toBeDefined();
+  return { cookie: cookie!, sessionId: cookie!.split('=')[1]!.split('.')[0]! };
+}
 
 /** Rows past their retention, and rows inside it, per table, as the purge must leave them. */
 async function seedEveryTable(): Promise<{
@@ -198,6 +253,34 @@ async function seedEveryTable(): Promise<{
     prisma.cartEvent.create({ data: { cartId: cart.id, type: 'ITEM_ADDED', createdAt } });
   add(expired, 'CartEvent', (await cartEvent(ago(181 * DAY))).id);
   add(kept, 'CartEvent', (await cartEvent(ago(179 * DAY))).id);
+
+  // A guest's rows go once nothing of their session changed for the cookie's lifetime and a day;
+  // a customer's never do (account closure, BC-29), nor a guest list still shared by its link.
+  const quiet = `quiet-${unique()}`;
+  const awake = `awake-${unique()}`;
+  add(
+    expired,
+    'RecentlyViewed',
+    (await viewed({ sessionId: quiet }, ago(GUEST_WINDOW + MINUTE))).id,
+  );
+  add(
+    kept,
+    'RecentlyViewed',
+    (await viewed({ sessionId: awake }, ago(GUEST_WINDOW - MINUTE))).id,
+    (await viewed({ customerId: `customer-${unique()}` }, ago(400 * DAY))).id,
+  );
+  add(
+    expired,
+    'Wishlist',
+    (await wishlist({ sessionId: quiet }, ago(GUEST_WINDOW + MINUTE), { items: 2 })).id,
+  );
+  add(
+    kept,
+    'Wishlist',
+    (await wishlist({ sessionId: awake }, ago(GUEST_WINDOW - MINUTE))).id,
+    (await wishlist({ sessionId: quiet }, ago(400 * DAY), { shared: true })).id,
+    (await wishlist({ customerId: `customer-${unique()}` }, ago(400 * DAY))).id,
+  );
 
   const webhook = (status: string, receivedAt: Date) =>
     prisma.webhookEvent.create({
@@ -474,6 +557,165 @@ describe('the retention purge (A-114)', () => {
     await purge();
 
     expect(await prisma.codGuard.findUnique({ where: { id: guard.id } })).not.toBeNull();
+  });
+});
+
+describe("a guest's wishlists and recently viewed products (A-114)", () => {
+  it('goes once no browser can read them: nothing of their session changed for the cookie lifetime and a day', async () => {
+    const old = ago(40 * DAY);
+    const recent = ago(2 * DAY);
+    const cookieless = (prefix: string): string => `${prefix}-${unique()}`;
+
+    // Sessions still in use somewhere: a cart, an item on a list, a product viewed.
+    const shopping = cookieless('shopping');
+    const shoppingView = await viewed({ sessionId: shopping }, old);
+    const shoppingList = await wishlist({ sessionId: shopping }, old, { items: 1 });
+    await prisma.cart.create({ data: { sessionId: shopping, updatedAt: recent } });
+
+    const editing = cookieless('editing');
+    const editingList = await wishlist({ sessionId: editing }, old, { items: 1 });
+    await prisma.wishlistItem.update({
+      where: { id: editingList.items[0]!.id },
+      data: { updatedAt: recent },
+    });
+
+    const browsing = cookieless('browsing');
+    const browsingOld = await viewed({ sessionId: browsing }, old);
+    const browsingList = await wishlist({ sessionId: browsing }, old);
+    await viewed({ sessionId: browsing }, recent);
+
+    // A session whose cookie is gone: its lists (deleted or not, with their items) and its views go;
+    // its cart is the cart clean-up's (A-051), and a list it shared stays readable by its link.
+    const gone = cookieless('gone');
+    const goneView = await viewed({ sessionId: gone }, old);
+    const goneList = await wishlist({ sessionId: gone }, old, { items: 2 });
+    const goneDeleted = await wishlist({ sessionId: gone }, old, { deleted: true });
+    const goneShared = await wishlist({ sessionId: gone }, old, { shared: true });
+    const goneCart = await prisma.cart.create({ data: { sessionId: gone, updatedAt: old } });
+    const nobodys = await prisma.recentlyViewed.create({
+      data: { productId: `product-${unique()}`, viewedAt: old },
+    });
+
+    // A customer's rows are never the purge's, however old (account closure, BC-29).
+    const customerId = `customer-${unique()}`;
+    const customerView = await viewed({ customerId }, ago(400 * DAY));
+    const customerList = await wishlist({ customerId }, ago(400 * DAY), { items: 1 });
+
+    const run = await purge();
+
+    expect(run.result!.failed).toEqual({});
+    const views = (ids: string[]) => prisma.recentlyViewed.count({ where: { id: { in: ids } } });
+    const lists = (ids: string[]) => prisma.wishlist.count({ where: { id: { in: ids } } });
+    const items = (ids: string[]) =>
+      prisma.wishlistItem.count({ where: { wishlistId: { in: ids } } });
+
+    expect(await views([shoppingView.id, browsingOld.id, customerView.id])).toBe(3);
+    expect(await lists([shoppingList.id, editingList.id, browsingList.id, customerList.id])).toBe(
+      4,
+    );
+    expect(await items([shoppingList.id, editingList.id, customerList.id])).toBe(3);
+
+    expect(await views([goneView.id, nobodys.id])).toBe(0);
+    expect(await lists([goneList.id, goneDeleted.id])).toBe(0);
+    expect(await items([goneList.id])).toBe(0);
+    expect(await lists([goneShared.id])).toBe(1);
+    expect(await prisma.cart.count({ where: { id: goneCart.id } })).toBe(1);
+  });
+
+  it('pages past the rows of sessions still in use within one run, a bounded batch at a time', async () => {
+    // The oldest rows belong to a session still in use: a batch that only counted what it deleted
+    // would stop there and never reach the rows behind them.
+    const live = `live-${unique()}`;
+    const liveViews = await Promise.all(
+      [62, 61, 60].map((days) => viewed({ sessionId: live }, ago(days * DAY))),
+    );
+    await viewed({ sessionId: live }, ago(DAY));
+    await Promise.all([62, 61, 60].map((days) => wishlist({ sessionId: live }, ago(days * DAY))));
+
+    const quiet = `quiet-${unique()}`;
+    const quietViews = await Promise.all(
+      [35, 34, 33].map((days) => viewed({ sessionId: quiet }, ago(days * DAY))),
+    );
+    // Each list weighs three rows with its items: more than a batch of two, so one a batch.
+    const quietLists = await Promise.all(
+      [35, 34, 33].map((days) => wishlist({ sessionId: quiet }, ago(days * DAY), { items: 2 })),
+    );
+
+    const pages: Record<string, PurgedPage[]> = { RecentlyViewed: [], Wishlist: [] };
+    const targets = PURGE_TARGETS.filter((target) => target.name in pages).map((target) => ({
+      name: target.name,
+      purge: async (now: Date, limit: number, after: PurgeCursor | null) => {
+        const page = (await target.purge(now, limit, after)) as PurgedPage;
+        pages[target.name]!.push(page);
+        return page;
+      },
+    }));
+
+    const run = await retentionService.purge({ batchSize: 2, targets });
+
+    expect(run.complete).toBe(true);
+    expect(run.failed).toEqual({});
+    const quietIds = quietLists.map((list) => list.id);
+    expect(
+      await prisma.recentlyViewed.count({ where: { id: { in: quietViews.map((row) => row.id) } } }),
+    ).toBe(0);
+    expect(await prisma.wishlist.count({ where: { id: { in: quietIds } } })).toBe(0);
+    expect(await prisma.wishlistItem.count({ where: { wishlistId: { in: quietIds } } })).toBe(0);
+    expect(
+      await prisma.recentlyViewed.count({ where: { id: { in: liveViews.map((row) => row.id) } } }),
+    ).toBe(3);
+    expect(await prisma.wishlist.count({ where: { sessionId: live } })).toBe(3);
+
+    expect(pages.RecentlyViewed!.length).toBeGreaterThanOrEqual(3);
+    for (const page of pages.RecentlyViewed!) expect(page.deleted).toBeLessThanOrEqual(2);
+    expect(pages.Wishlist!.length).toBeGreaterThanOrEqual(3);
+    for (const page of pages.Wishlist!) expect(page.deleted).toBeLessThanOrEqual(1);
+  });
+
+  it('counts a visit that slides the cookie and stores nothing as activity, written at most once a day', async () => {
+    // A first visit stores the default list and sets the cookie.
+    const first = await request(app).get('/api/v1/wishlists');
+    expect(first.status).toBe(200);
+    const { cookie, sessionId } = guestCookieOf(first);
+    const listId = (first.body as { data: { id: string }[] }).data[0]!.id;
+    const listUpdatedAt = async () =>
+      (await prisma.wishlist.findUniqueOrThrow({ where: { id: listId } })).updatedAt;
+
+    // Reading the lists slides the cookie: a list idle for more than a day records the visit...
+    await prisma.wishlist.update({ where: { id: listId }, data: { updatedAt: ago(3 * DAY) } });
+    expect((await request(app).get('/api/v1/wishlists').set('Cookie', cookie)).status).toBe(200);
+    expect((await listUpdatedAt()).getTime()).toBeGreaterThan(Date.now() - MINUTE);
+
+    // ...and one recorded within the day is not written again.
+    const withinTheDay = ago(2 * 60 * MINUTE);
+    await prisma.wishlist.update({ where: { id: listId }, data: { updatedAt: withinTheDay } });
+    expect((await request(app).get('/api/v1/wishlists').set('Cookie', cookie)).status).toBe(200);
+    expect(await listUpdatedAt()).toEqual(withinTheDay);
+
+    // Validating the cart slides it too; the visit never moves the abandoned-cart clock.
+    expect((await request(app).post('/api/v1/cart/validate').set('Cookie', cookie)).status).toBe(
+      200,
+    );
+    const cart = await prisma.cart.findFirstOrThrow({ where: { sessionId, status: 'ACTIVE' } });
+    const lastActivityAt = ago(3 * DAY);
+    await prisma.cart.update({
+      where: { id: cart.id },
+      data: { updatedAt: ago(3 * DAY), lastActivityAt },
+    });
+    expect((await request(app).post('/api/v1/cart/validate').set('Cookie', cookie)).status).toBe(
+      200,
+    );
+    const seen = await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } });
+    expect(seen.updatedAt.getTime()).toBeGreaterThan(Date.now() - MINUTE);
+    expect(seen.lastActivityAt).toEqual(lastActivityAt);
+
+    await prisma.cart.update({ where: { id: cart.id }, data: { updatedAt: withinTheDay } });
+    expect((await request(app).post('/api/v1/cart/validate').set('Cookie', cookie)).status).toBe(
+      200,
+    );
+    expect((await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } })).updatedAt).toEqual(
+      withinTheDay,
+    );
   });
 });
 

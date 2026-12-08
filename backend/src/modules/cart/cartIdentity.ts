@@ -53,6 +53,28 @@ function ttlMs(): number {
   return env.CART_GUEST_TTL_DAYS * 24 * 60 * 60 * 1000;
 }
 
+/**
+ * A-114 - how stale a guest's newest stored activity may be before a request that slides the cookie
+ * but stores nothing (reading the wishlists, validating the cart) records the visit. Such a request
+ * writes at most once a step, never on every read.
+ */
+export const GUEST_ACTIVITY_STEP_MS = 24 * 60 * 60 * 1000;
+
+/** Whether activity recorded `at` is too stale to stand for a guest request made `now`. */
+export function isGuestActivityStale(at: Date, now: Date = new Date()): boolean {
+  return at.getTime() < now.getTime() - GUEST_ACTIVITY_STEP_MS;
+}
+
+/**
+ * A-114 - a guest session with nothing stored at or after this instant has no cookie left that a
+ * browser can use: the cookie lives CART_GUEST_TTL_DAYS from the request that last slid it, and
+ * that request stored something, or found it stored, no more than a step before. The retention
+ * purge forgets such a session's wishlists and recently viewed products.
+ */
+export function guestSessionsIdleBefore(now: Date): Date {
+  return new Date(now.getTime() - ttlMs() - GUEST_ACTIVITY_STEP_MS);
+}
+
 /** `<sessionId>.<expiresAtMs>.<signature>` — parsed defensively, never trusted. */
 export function parseCartCookie(raw: string | undefined): string | null {
   if (!raw) return null;

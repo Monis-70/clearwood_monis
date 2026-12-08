@@ -1689,7 +1689,8 @@ model Wishlist {
 
   items WishlistItem[]
 
-  @@index([customerId])
+  // A-114 - also how the retention purge finds a guest's idle lists (customerId IS NULL) by age.
+  @@index([customerId, updatedAt])
   @@index([sessionId])
 }
 
