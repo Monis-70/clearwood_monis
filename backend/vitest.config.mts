@@ -23,6 +23,8 @@ export default defineConfig({
     // Prisma is imported. Pinning it here would override that and put every worker on one schema.
     env: {
       NODE_ENV: 'test',
+      // A-022: the suite proves the OTP flows by reading the echoed code.
+      OTP_DEV_CODE_ENABLED: 'true',
       DATABASE_PROVIDER: 'mysql',
       CACHE_DRIVER: 'memory',
       STORAGE_DRIVER: 'local',

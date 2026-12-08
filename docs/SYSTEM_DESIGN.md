@@ -402,7 +402,11 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
 - **Private documents** (invoices, credit notes) are written to a private root and served only
   through authenticated, owner-checked routes (A-009, Phase 1).
 - **Development-only surfaces** (`/api/v1/dev/outbox`) mount only when `NODE_ENV` is not
-  production **and** `DEV_OUTBOX_ENABLED=true`; `check:production` fails if it is on (BC-28).
+  production **and** `DEV_OUTBOX_ENABLED=true`; `check:production` fails if it is on (BC-28). The
+  same holds for the echoed one-time code (`OTP_DEV_CODE_ENABLED`) and the jobs in the API
+  (`JOBS_IN_PROCESS`). `NODE_ENV` itself has no default (A-022): a process started without it
+  refuses to boot, `check:production` refuses anything but `production`, and every process logs
+  its environment at boot, as a warning when it is not production.
 
 ---
 

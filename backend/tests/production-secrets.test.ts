@@ -1,11 +1,17 @@
 import path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+import { logEnvironmentAtBoot } from '../src/config/bootReport';
+import { resolveOtpDevCode } from '../src/config/env';
+import { logger } from '../src/config/logger';
 
 import {
   GUARDED_SECRETS,
   assertProductionSecrets,
+  findEnvironmentProblems,
   findPlaceholderSecrets,
+  findPreflightSecretProblems,
   readExamplePlaceholders,
 } from '../src/config/productionSecrets';
 import { MOCK_KEY_ID, MOCK_KEY_SECRET } from '../src/drivers/payment';
@@ -101,6 +107,76 @@ describe('production refuses to boot on a placeholder secret', () => {
     // G1: proves the boot reached app construction, not merely that nothing threw.
     const app = createApp();
     expect(typeof app.listen).toBe('function');
+  });
+});
+
+describe('production is a choice, never a default (A-022)', () => {
+  const real = Object.fromEntries(
+    GUARDED_SECRETS.map((key) => [
+      key,
+      key === 'ADMIN_SEED_EMAIL' ? 'owner@clearwoodfurnitures.com' : 'x'.repeat(48),
+    ]),
+  );
+
+  it('check:production refuses an environment that does not say production', () => {
+    for (const nodeEnv of [undefined, '', 'development', 'test', 'staging']) {
+      expect(findEnvironmentProblems({ NODE_ENV: nodeEnv }), String(nodeEnv)).toEqual([
+        { key: 'NODE_ENV', reason: 'must be production' },
+      ]);
+    }
+    expect(findEnvironmentProblems({ NODE_ENV: 'production' })).toEqual([]);
+  });
+
+  it('echoes an OTP code only when its own switch is on, and never in production', () => {
+    expect(resolveOtpDevCode('development', 'true')).toBe(true);
+    expect(resolveOtpDevCode('test', 'true')).toBe(true);
+    expect(resolveOtpDevCode('development', 'false')).toBe(false);
+    expect(resolveOtpDevCode('production', 'true')).toBe(false);
+
+    expect(findPlaceholderSecrets({ ...real, OTP_DEV_CODE_ENABLED: 'true' }, placeholders)).toEqual(
+      [{ key: 'OTP_DEV_CODE_ENABLED', reason: 'must be false in production' }],
+    );
+  });
+
+  it('says loudly at boot that a process is not production, naming the switches that are on', () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      logEnvironmentAtBoot('clearwood-api');
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      const [fields, message] = warn.mock.calls[0] as unknown as [Record<string, unknown>, string];
+      expect(fields).toMatchObject({ process: 'clearwood-api', nodeEnv: 'test' });
+      // The suite runs with the echoed code on (vitest.config.mts), so the report names it.
+      expect(fields.developmentSwitches).toContain('OTP_DEV_CODE_ENABLED');
+      expect(message).toContain('NODE_ENV=test');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('preflight refuses the development switches only for production', () => {
+    const switches = { DEV_OUTBOX_ENABLED: 'true', JOBS_IN_PROCESS: 'true' };
+
+    // G1: the switches are on in both cases; only NODE_ENV decides.
+    expect(
+      findPreflightSecretProblems({ ...real, ...switches, NODE_ENV: 'development' }, placeholders),
+    ).toEqual([]);
+    expect(
+      findPreflightSecretProblems({ ...real, ...switches, NODE_ENV: 'production' }, placeholders)
+        .map((problem) => problem.key)
+        .sort(),
+    ).toEqual(['DEV_OUTBOX_ENABLED', 'JOBS_IN_PROCESS']);
+    // A placeholder is refused whatever NODE_ENV says.
+    expect(
+      findPreflightSecretProblems(
+        {
+          ...real,
+          JWT_ACCESS_SECRET: placeholders.get('JWT_ACCESS_SECRET'),
+          NODE_ENV: 'development',
+        },
+        placeholders,
+      ).map((problem) => problem.key),
+    ).toEqual(['JWT_ACCESS_SECRET']);
   });
 });
 

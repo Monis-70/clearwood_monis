@@ -108,10 +108,10 @@ const otpResponseSchema = registry.register(
     channel: z.string(),
     expiresInSeconds: z.number().int(),
     resendAfterSeconds: z.number().int(),
-    devCode: z
-      .string()
-      .optional()
-      .openapi({ description: 'Development only — absent when NODE_ENV=production.' }),
+    devCode: z.string().optional().openapi({
+      description:
+        'Development and test only: present when OTP_DEV_CODE_ENABLED=true, never in production (A-022).',
+    }),
   }),
 );
 

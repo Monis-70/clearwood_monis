@@ -6,7 +6,11 @@ import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
 
 import { RELEASE_PATTERN, RELEASE_STAMP_NAME, resolveRelease } from '../src/config/buildIdentity';
-import { findPlaceholderSecrets, readExamplePlaceholders } from '../src/config/productionSecrets';
+import {
+  DEVELOPMENT_ONLY_FLAGS,
+  findPreflightSecretProblems,
+  readExamplePlaceholders,
+} from '../src/config/productionSecrets';
 import { CASE_SENSITIVE_COLLATION, compareWithRegister } from '../src/db/caseSensitiveColumns';
 
 /**
@@ -77,12 +81,17 @@ record(
   missing.length === 0 ? undefined : `not set: ${missing.join(', ')}`,
 );
 
-const unsafe = findPlaceholderSecrets(process.env, placeholders);
+const unsafe = findPreflightSecretProblems(process.env, placeholders);
+const switchesOn = DEVELOPMENT_ONLY_FLAGS.filter((key) => process.env[key] === 'true');
 
 record(
   'no guarded secret still holds its .env.example placeholder',
   unsafe.length === 0,
-  unsafe.length === 0 ? undefined : unsafe.map((problem) => problem.key).join(', '),
+  unsafe.length > 0
+    ? unsafe.map((problem) => problem.key).join(', ')
+    : switchesOn.length > 0
+      ? `development switches on (refused only for production): ${switchesOn.join(', ')}`
+      : undefined,
 );
 
 /* --------------------------------------------------------------- drivers */

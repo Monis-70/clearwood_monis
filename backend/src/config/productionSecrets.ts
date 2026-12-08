@@ -41,7 +41,11 @@ export const GUARDED_SECRETS = [
 export const OPTIONAL_GUARDED_SECRETS = ['INTERNAL_SSR_TOKEN'] as const;
 
 /** Development switches production must never run with (BC-28: the outbox publishes tokens). */
-export const DEVELOPMENT_ONLY_FLAGS = ['DEV_OUTBOX_ENABLED', 'JOBS_IN_PROCESS'] as const;
+export const DEVELOPMENT_ONLY_FLAGS = [
+  'DEV_OUTBOX_ENABLED',
+  'JOBS_IN_PROCESS',
+  'OTP_DEV_CODE_ENABLED',
+] as const;
 
 /**
  * D4 (Phase 3) - Razorpay switched on (`RAZORPAY_ENABLED=true`) needs its key pair and its webhook
@@ -94,7 +98,8 @@ export interface SecretProblem {
     | 'a development value committed to this repository'
     | 'too short to be a real secret'
     | 'not set'
-    | 'must be false in production';
+    | 'must be false in production'
+    | 'must be production';
 }
 
 export function findPlaceholderSecrets(
@@ -153,6 +158,29 @@ export function findPlaceholderSecrets(
   }
 
   return problems;
+}
+
+/**
+ * A-022: `npm run check:production` vets a PRODUCTION configuration, so it refuses one that does
+ * not say so: a missing NODE_ENV used to boot as development, with every production guard off.
+ */
+export function findEnvironmentProblems(env: NodeJS.ProcessEnv): SecretProblem[] {
+  return env.NODE_ENV === 'production' ? [] : [{ key: 'NODE_ENV', reason: 'must be production' }];
+}
+
+/**
+ * What `npm run preflight` refuses: every placeholder or short secret whatever NODE_ENV says, and
+ * the development switches only for production. The local stack runs with them on by design (the
+ * development outbox, the jobs in the API), and its preflight must still pass.
+ */
+export function findPreflightSecretProblems(
+  env: NodeJS.ProcessEnv,
+  placeholders: Map<string, string>,
+): SecretProblem[] {
+  const production = env.NODE_ENV === 'production';
+  return findPlaceholderSecrets(env, placeholders).filter(
+    (problem) => production || problem.reason !== 'must be false in production',
+  );
 }
 
 export function describeSecretProblems(problems: SecretProblem[]): string {

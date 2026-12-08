@@ -112,6 +112,7 @@ describe('the environment check at boot', () => {
       RAZORPAY_KEY_SECRET: 'dev_access_secret_change_me',
       DEV_OUTBOX_ENABLED: 'true',
       JOBS_IN_PROCESS: 'true',
+      OTP_DEV_CODE_ENABLED: 'true',
     });
 
     for (const line of [
@@ -127,8 +128,18 @@ describe('the environment check at boot', () => {
       'RAZORPAY_KEY_SECRET: must not use the development default in production',
       'DEV_OUTBOX_ENABLED: must be false in production',
       'JOBS_IN_PROCESS: must be false in production (the clearwood-worker runs the jobs)',
+      'OTP_DEV_CODE_ENABLED: must be false in production',
     ]) {
       expect(report).toContain(line);
     }
+  });
+
+  it('refuses to boot without NODE_ENV: nothing defaults to development (A-022)', async () => {
+    const report = await refusal({ NODE_ENV: '' });
+
+    expect(report).toContain('Invalid environment configuration:');
+    expect(report).toContain(
+      'NODE_ENV: required - set it to production, development or test; nothing defaults it',
+    );
   });
 });

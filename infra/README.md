@@ -89,7 +89,10 @@ chmod 600 .env
 ```
 
 Set `NODE_ENV=production` and a real `SITEMAP_BASE_URL`, `WEB_ORIGIN`, `ADMIN_ORIGIN` and
-`CORS_ORIGINS`.
+`CORS_ORIGINS`. `NODE_ENV` is required (A-022): PM2 sets it for the API and the worker, but the
+`npm run` scripts an operator runs by hand (`job`, `preflight`, `check:production`,
+`orders:refund-status`, the seeds) read it from this `.env`, and every process refuses to start
+without it rather than running as development.
 
 So admin edits show on the storefront at once instead of after its 1-5 minute caches, set
 `STOREFRONT_REVALIDATE_URL=http://localhost:7190/_cw/revalidate` (the storefront's own port; nginx

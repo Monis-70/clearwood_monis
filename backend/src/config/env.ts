@@ -84,7 +84,14 @@ const MIN_PRODUCTION_SECRET_LENGTH = 32;
 
 const envSchema = z
   .object({
-    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    /**
+     * A-022: required, with no default. A process started without it (a new process manager,
+     * `node dist/server.js` by hand) must not silently run as development: that echoed one-time
+     * codes and switched every production guard off.
+     */
+    NODE_ENV: z.enum(['development', 'test', 'production'], {
+      required_error: 'required - set it to production, development or test; nothing defaults it',
+    }),
     APP_NAME: z.string().min(1).default('ClearWood Furnitures'),
     /**
      * Bind address. Loopback by default: until a reverse proxy with TLS sits in front of the API,
@@ -283,6 +290,11 @@ const envSchema = z
      * clearwood-worker runs the jobs there, and web workers run no timers).
      */
     JOBS_IN_PROCESS: z.enum(['true', 'false']).default('false'),
+    /**
+     * A-022: `POST /auth/otp/request` echoes the code (`devCode`) only with this switch on, so a
+     * flow can be tested without an SMS provider. Off unless set; production refuses `true`.
+     */
+    OTP_DEV_CODE_ENABLED: z.enum(['true', 'false']).default('false'),
 
     PAYMENT_DRIVER: z.enum(PAYMENT_DRIVERS).default('mock'),
     /**
@@ -633,6 +645,15 @@ const envSchema = z
           message: 'must be false in production (the clearwood-worker runs the jobs)',
         });
       }
+
+      // A-022: an echoed one-time code would let anyone sign in as any customer.
+      if (value.OTP_DEV_CODE_ENABLED === 'true') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['OTP_DEV_CODE_ENABLED'],
+          message: 'must be false in production',
+        });
+      }
     }
   });
 
@@ -694,8 +715,14 @@ export function queryCountDebug(): boolean {
   return resolveQueryCountDebug(env.NODE_ENV, process.env.DEBUG_QUERY_COUNT);
 }
 
-/** The OTP code is echoed in the response so the flow is testable without an SMS provider. */
-export const otpDevCodeEnabled = env.NODE_ENV !== 'production';
+/**
+ * A-022: the OTP code is echoed in the response (`devCode`) so the flow is testable without an SMS
+ * provider - only when `OTP_DEV_CODE_ENABLED=true`, and never in production whatever it says.
+ */
+export function resolveOtpDevCode(nodeEnv: string, flag: string): boolean {
+  return nodeEnv !== 'production' && flag === 'true';
+}
+export const otpDevCodeEnabled = resolveOtpDevCode(env.NODE_ENV, env.OTP_DEV_CODE_ENABLED);
 /**
  * A-002, A-026 - whether a one-time code can reach anybody: never in production with the log
  * driver, which only writes the code to the server log.

@@ -1,3 +1,4 @@
+import { logEnvironmentAtBoot } from './config/bootReport';
 import { activeDrivers } from './config/env';
 import { logger } from './config/logger';
 import { disconnectPrisma } from './config/prisma';
@@ -23,6 +24,7 @@ logger.info(
   { owner: runner.owner, jobs: jobs.map((job) => job.code), drivers: activeDrivers },
   'clearwood-worker started',
 );
+logEnvironmentAtBoot('clearwood-worker');
 
 let shuttingDown = false;
 

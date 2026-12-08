@@ -1,6 +1,7 @@
 import type { Server } from 'node:http';
 
 import { createApp } from './app';
+import { logEnvironmentAtBoot } from './config/bootReport';
 import { activeDrivers, env, isProduction, jobsInProcess } from './config/env';
 import { logger } from './config/logger';
 import { disconnectPrisma } from './config/prisma';
@@ -26,6 +27,7 @@ const server: Server = app.listen(env.API_PORT, env.HOST, () => {
     },
     `${env.APP_NAME} API listening on http://${displayHost}:${env.API_PORT}`,
   );
+  logEnvironmentAtBoot('clearwood-api');
 
   if (isProduction && !LOOPBACK.has(env.HOST)) {
     logger.warn(
