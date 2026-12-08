@@ -19,6 +19,52 @@ interface NormalisedError {
   isOperational: boolean;
 }
 
+/**
+ * S5 / A-053: how long a client should wait before trying a request the server could not serve.
+ * Every 503 carries it; an error may name its own (`retryAfterSeconds`).
+ */
+const DEFAULT_RETRY_AFTER_SECONDS = 5;
+
+/**
+ * The database is unreachable, slow or out of connections: the server's failure, never the
+ * client's. Prisma's own codes, and MySQL's error numbers when a raw query fails (P2010).
+ */
+const UNAVAILABLE_PRISMA_CODES = new Set(['P1001', 'P1002', 'P1008', 'P1017', 'P2024', 'P2028']);
+const UNAVAILABLE_MYSQL_CODES = new Set(['1040', '1053', '2002', '2003', '2006', '2013']);
+/** Deadlock and lock-wait timeout: nothing committed, the same request may simply be retried. */
+const CONFLICT_MYSQL_CODES = new Set(['1205', '1213']);
+
+function serviceUnavailable(): NormalisedError {
+  return {
+    statusCode: 503,
+    code: 'SERVICE_UNAVAILABLE',
+    message: 'The service is briefly unavailable - try again in a moment',
+    details: null,
+    isOperational: true,
+  };
+}
+
+function writeConflict(): NormalisedError {
+  return {
+    statusCode: 409,
+    code: 'WRITE_CONFLICT',
+    message: 'Another change to the same record landed first - retry the request',
+    details: null,
+    isOperational: true,
+  };
+}
+
+/** The column a unique index covers, when it covers one: `Brand_slug_key` → `slug` (UX-58). */
+function uniqueField(meta: Record<string, unknown> | undefined): string | null {
+  const target = meta?.target;
+  if (Array.isArray(target)) return typeof target[0] === 'string' ? target[0] : null;
+  if (typeof target !== 'string') return null;
+  const model = typeof meta?.modelName === 'string' ? meta.modelName : '';
+  const name = target.startsWith(`${model}_`) ? target.slice(model.length + 1) : target;
+  const field = name.replace(/_key$/, '');
+  return /^[A-Za-z][A-Za-z0-9]*$/.test(field) ? field : null;
+}
+
 function fromZodError(error: ZodError): NormalisedError {
   return {
     statusCode: 422,
@@ -34,13 +80,15 @@ function fromZodError(error: ZodError): NormalisedError {
 }
 
 function fromPrismaKnownError(error: Prisma.PrismaClientKnownRequestError): NormalisedError {
+  if (UNAVAILABLE_PRISMA_CODES.has(error.code)) return serviceUnavailable();
+
   switch (error.code) {
     case 'P2002':
       return {
         statusCode: 409,
         code: 'DUPLICATE_RESOURCE',
         message: 'A record with these unique values already exists',
-        details: { target: error.meta?.target ?? null },
+        details: { target: error.meta?.target ?? null, field: uniqueField(error.meta) },
         isOperational: true,
       };
     case 'P2025':
@@ -59,24 +107,38 @@ function fromPrismaKnownError(error: Prisma.PrismaClientKnownRequestError): Norm
         details: { field: error.meta?.field_name ?? null },
         isOperational: true,
       };
+    // A value longer than its column: the caller's input, named so a form can show it.
+    case 'P2000':
+      return {
+        statusCode: 422,
+        code: 'VALUE_TOO_LONG',
+        message: 'A value is longer than this field allows',
+        details: { field: error.meta?.column_name ?? null },
+        isOperational: true,
+      };
     // A deadlock or write conflict: nothing was committed, so the same request can be retried.
     case 'P2034':
-      return {
-        statusCode: 409,
-        code: 'WRITE_CONFLICT',
-        message: 'Another change to the same record landed first - retry the request',
-        details: null,
-        isOperational: true,
-      };
+      return writeConflict();
+    // A raw query failed: MySQL's own error number says whose failure it is.
+    case 'P2010': {
+      const mysqlCode = String(error.meta?.code ?? '');
+      if (UNAVAILABLE_MYSQL_CODES.has(mysqlCode)) return serviceUnavailable();
+      if (CONFLICT_MYSQL_CODES.has(mysqlCode)) return writeConflict();
+      break;
+    }
     default:
-      return {
-        statusCode: 400,
-        code: 'DATABASE_ERROR',
-        message: 'The database rejected this operation',
-        details: { prismaCode: error.code },
-        isOperational: true,
-      };
+      break;
   }
+
+  // A missing table or column (a skipped migration) and any code nobody mapped are the server's
+  // failure: never a 400 that blames the client.
+  return {
+    statusCode: 500,
+    code: 'DATABASE_ERROR',
+    message: 'The database could not complete this operation',
+    details: { prismaCode: error.code },
+    isOperational: false,
+  };
 }
 
 function normalise(raw: unknown): NormalisedError {
@@ -96,13 +158,21 @@ function normalise(raw: unknown): NormalisedError {
 
   if (error instanceof Prisma.PrismaClientKnownRequestError) return fromPrismaKnownError(error);
 
+  if (
+    error instanceof Prisma.PrismaClientInitializationError ||
+    error instanceof Prisma.PrismaClientRustPanicError
+  ) {
+    return serviceUnavailable();
+  }
+
+  // The query the code built is invalid: a defect in the server, not the caller's input.
   if (error instanceof Prisma.PrismaClientValidationError) {
     return {
-      statusCode: 422,
-      code: 'VALIDATION_ERROR',
-      message: 'The query sent to the database was not valid',
+      statusCode: 500,
+      code: 'INTERNAL_SERVER_ERROR',
+      message: 'Something went wrong',
       details: null,
-      isOperational: true,
+      isOperational: false,
     };
   }
 
@@ -183,6 +253,15 @@ export function errorHandler(
   if (res.headersSent) {
     res.end();
     return;
+  }
+
+  if (normalised.statusCode === 503) {
+    const named = (error as { retryAfterSeconds?: unknown } | null)?.retryAfterSeconds;
+    const seconds =
+      typeof named === 'number' && Number.isInteger(named) && named > 0
+        ? named
+        : DEFAULT_RETRY_AFTER_SECONDS;
+    res.setHeader('Retry-After', String(seconds));
   }
 
   res.status(normalised.statusCode).json(body);

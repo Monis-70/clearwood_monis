@@ -2345,7 +2345,7 @@ The guest COD caps (2, 2, 3, 5) were raised through the admin API for the Phase 
 | 0.4  | The register: new BC ids                                              | done `ed0e0c9` (BC-46 – BC-64)                                                                                           |
 | 0.5  | Handoff pins                                                          | done (this commit: both clients' pushed pins are `a143814`, so `pinned-through` is `fc5f5e2` in both handoffs)           |
 | A1   | Time in IST (A-035, A-082)                                            | pending                                                                                                                  |
-| A2   | Errors (A-053; UX-58 `details.field`)                                 | pending                                                                                                                  |
+| A2   | Errors (A-053; UX-58 `details.field`)                                 | in progress (A-053 this commit)                                                                                          |
 | A3   | Request context (A-023)                                               | pending                                                                                                                  |
 | A4   | Fail-closed environment (A-022)                                       | pending                                                                                                                  |
 | A5   | Dependencies (A-024)                                                  | pending                                                                                                                  |
@@ -2388,6 +2388,13 @@ The guest COD caps (2, 2, 3, 5) were raised through the admin API for the Phase 
 | H2   | Sort allowlists and paging (A-106, A-115)                             | pending                                                                                                                  |
 | H3   | Exports (A-175, D7), A-150                                            | pending                                                                                                                  |
 | H4   | UX-16, UX-75, UX-62                                                   | pending                                                                                                                  |
+
+**Part A** - foundations (each failing-first run is kept with the phase report; the count is of the
+tests that failed without the fix):
+
+| Id    | Closed by     | Test that failed without the fix                                                                                                                                                                          | Notes                                                                                                                                                                                                      |
+| ----- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A-053 | (this commit) | `error-handler.test.ts`: 19 (unreachable, slow or exhausted databases answered 400 and were logged as warnings; no `Retry-After`; a too-long value, a missing table and an invalid query were 400 or 422) | 503 `SERVICE_UNAVAILABLE` with `Retry-After` on every 503; 422 `VALUE_TOO_LONG` with `details.field`; raw-query deadlocks 409 `WRITE_CONFLICT`; everything else the server's 500; SYSTEM_DESIGN §7 updated |
 
 ---
 
