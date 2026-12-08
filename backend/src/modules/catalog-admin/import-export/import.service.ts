@@ -1508,6 +1508,22 @@ export const importService = {
 };
 
 /**
+ * What staff read on a row the server failed to save (S5): never the server's own words, which
+ * name its source files and code. The details go to the log, with the job and the row.
+ */
+const ROW_SERVER_ERROR =
+  'This row could not be saved because of a server error. Try again; if it fails again, pass the job id to the technical team.';
+
+/** A refusal staff can act on: a cell's (RowError), or a business rule's (an operational AppError). */
+function rowRefusal(error: unknown): { column: string | null; message: string } | null {
+  if (error instanceof RowError) return { column: error.column, message: error.message };
+  if (error instanceof AppError && error.isOperational) {
+    return { column: null, message: error.message };
+  }
+  return null;
+}
+
+/**
  * Runs one chunk inside a transaction. A single bad row aborts the whole chunk, so a product is
  * never written half-way; the failing row is reported and the rest of the file continues. A
  * committed chunk's announcement commits with it (A-129).
@@ -1529,12 +1545,19 @@ async function runChunk(
           await writer(row, tx, dryRun, written);
           outcomes[index] = { ok: true };
         } catch (error) {
+          const refusal = rowRefusal(error);
+          if (!refusal) {
+            logger.error(
+              { err: error, importJobId: job.jobId, entity: job.entity, row: row.row },
+              'an import row could not be saved',
+            );
+          }
           outcomes[index] = {
             ok: false,
             error: {
               row: row.row,
-              column: error instanceof RowError ? error.column : null,
-              message: error instanceof Error ? error.message : 'Unknown error',
+              column: refusal?.column ?? null,
+              message: refusal?.message ?? ROW_SERVER_ERROR,
             },
           };
           throw error;
@@ -1544,19 +1567,34 @@ async function runChunk(
     });
     // Committed: only now does what the chunk wrote count towards the caches to drop.
     mergeTouched(touched, written);
-  } catch {
-    // Rows that had already succeeded inside the aborted transaction are reported as rolled back.
+  } catch (error) {
+    const rowFailed = outcomes.some((outcome) => outcome.error);
+    if (!rowFailed) {
+      // No row failed: the transaction did (its announcement, its commit, the database).
+      logger.error(
+        {
+          err: error,
+          importJobId: job.jobId,
+          entity: job.entity,
+          rows: `${chunk[0]!.row}-${chunk[chunk.length - 1]!.row}`,
+        },
+        'an import chunk could not be saved',
+      );
+    }
     for (const [index, outcome] of outcomes.entries()) {
-      if (outcome.ok) {
-        outcomes[index] = {
-          ok: false,
-          error: {
-            row: chunk[index]!.row,
-            column: null,
-            message: 'Rolled back because another row in this chunk failed',
-          },
-        };
-      }
+      if (outcome.error || (rowFailed && !outcome.ok)) continue;
+      // Rows that had succeeded inside the aborted transaction are rolled back with it; when no
+      // row failed, every row of the chunk is the server's failure.
+      outcomes[index] = {
+        ok: false,
+        error: {
+          row: chunk[index]!.row,
+          column: null,
+          message: rowFailed
+            ? 'Rolled back because another row in this chunk failed'
+            : ROW_SERVER_ERROR,
+        },
+      };
     }
   }
 

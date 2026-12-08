@@ -9,9 +9,11 @@ import type { ImportEntity } from '@shared/enums';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
+import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { privateStorage } from '../src/container';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { catalogOutbox } from '../src/events/catalogOutbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import {
   EXPORT_HEADERS,
@@ -1788,6 +1790,80 @@ describe('INVENTORY import', () => {
       [{ variantSku: variant.sku, stockQty: '4' }],
     );
     expect(await prisma.inventoryLedger.count({ where: { variantId: variant.id } })).toBe(0);
+  });
+});
+
+describe('a row the server fails to save', () => {
+  const GENERIC =
+    'This row could not be saved because of a server error. Try again; if it fails again, pass the job id to the technical team.';
+
+  it('is reported to staff in plain words, and logged at error with the job and the row', async () => {
+    const holder = await product('err-holder');
+    const variant = await prisma.productVariant.create({
+      data: { productId: holder.id, sku: `IX-ERR-${TAG}` },
+    });
+    // What Prisma says: the server's source path and code, words staff must never read.
+    const failure = new Error(
+      [
+        'Invalid `tx.productVariant.update()` invocation in',
+        'C:\\srv\\backend\\src\\modules\\catalog-admin\\inventory.service.ts:228:47',
+        '→ 228 const variant = await tx.productVariant.update(',
+        "Value out of range for the type: Out of range value for column 'stockQty' at row 1",
+      ].join('\n'),
+    );
+    vi.spyOn(catalogOutbox, 'inventory').mockRejectedValueOnce(failure);
+    const logged = vi.spyOn(logger, 'error');
+
+    const job = await commit('INVENTORY', ['variantSku,stockQty', `${variant.sku},5`]);
+    expect(job.status).toBe('FAILED');
+    expect(job.errors).toEqual([{ row: 2, column: null, message: GENERIC }]);
+    expect(JSON.stringify(await importService.get(job.id))).not.toMatch(
+      /invocation|inventory\.service|\.ts:|Out of range/,
+    );
+    expect(logged).toHaveBeenCalledWith(
+      expect.objectContaining({ err: failure, importJobId: job.id, entity: 'INVENTORY', row: 2 }),
+      'an import row could not be saved',
+    );
+    expect(
+      (await prisma.productVariant.findUniqueOrThrow({ where: { id: variant.id } })).stockQty,
+    ).toBe(0);
+  });
+
+  it('marks every row of a chunk whose transaction failed after its rows, and logs it once', async () => {
+    const first = await product('err-chunk-a');
+    const second = await product('err-chunk-b');
+    vi.spyOn(catalogOutbox, 'pricing').mockRejectedValueOnce(
+      new Error('Deadlock found when trying to get lock; try restarting transaction'),
+    );
+    const logged = vi.spyOn(logger, 'error');
+
+    const job = await commit('PRODUCT', [
+      'sku,name',
+      `${first.sku},IX Renamed A ${tag}`,
+      `${second.sku},IX Renamed B ${tag}`,
+    ]);
+    expect(job.status).toBe('FAILED');
+    // Neither row failed: the chunk's commit did, so neither is said to have failed for the other.
+    expect(job.errors).toEqual([
+      { row: 2, column: null, message: GENERIC },
+      { row: 3, column: null, message: GENERIC },
+    ]);
+    const messages = logged.mock.calls.map((call) => call[1]);
+    expect(messages.filter((message) => message === 'an import chunk could not be saved')).toEqual([
+      'an import chunk could not be saved',
+    ]);
+    expect(messages).not.toContain('an import row could not be saved');
+    expect(logged).toHaveBeenCalledWith(
+      expect.objectContaining({ importJobId: job.id, entity: 'PRODUCT', rows: '2-3' }),
+      'an import chunk could not be saved',
+    );
+    // The chunk rolled back: neither product was renamed.
+    expect((await prisma.product.findUniqueOrThrow({ where: { id: first.id } })).name).toBe(
+      first.name,
+    );
+    expect((await prisma.product.findUniqueOrThrow({ where: { id: second.id } })).name).toBe(
+      second.name,
+    );
   });
 });
 
