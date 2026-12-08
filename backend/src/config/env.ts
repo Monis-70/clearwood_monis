@@ -16,6 +16,7 @@ import {
 } from '@shared/enums';
 
 import { RELEASE_PATTERN } from './buildIdentity';
+import { findOriginConflicts } from './origins';
 import { assertProductionSecrets } from './productionSecrets';
 
 /**
@@ -120,11 +121,18 @@ const envSchema = z
     REQUEST_DEADLINE_MS: z.coerce.number().int().min(1_000).max(55_000).default(25_000),
     WEB_ORIGIN: z.string().url().default('http://localhost:7181'),
     ADMIN_ORIGIN: z.string().url().default('http://localhost:7182'),
+    /**
+     * A-021: the other origins the storefront (WEB_ORIGINS) and the admin panel (ADMIN_ORIGINS)
+     * are served from, comma-separated. Each realm answers browsers from its own origins only;
+     * CORS_ORIGINS, when set, narrows what is answered at all (config/origins.ts).
+     */
+    WEB_ORIGINS: z.string().default('').transform(csv),
+    ADMIN_ORIGINS: z.string().default('').transform(csv),
     CORS_ORIGINS: z
       .string()
-      .default('http://localhost:7181,http://localhost:7182')
       .transform(csv)
-      .pipe(z.array(z.string().url()).min(1)),
+      .pipe(z.array(z.string()).min(1, 'list at least one origin, or leave it empty'))
+      .optional(),
 
     DATABASE_PROVIDER: z.enum(DATABASE_PROVIDERS).default('sqlite'),
     DATABASE_URL: z
@@ -560,6 +568,11 @@ const envSchema = z
 
     if (value.CACHE_DRIVER === 'redis') {
       requireKey('REDIS_URL', value.REDIS_URL, 'when CACHE_DRIVER=redis');
+    }
+
+    // A-021: each origin belongs to one realm, and every one is exact.
+    for (const issue of findOriginConflicts(value)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [issue.key], message: issue.message });
     }
 
     // A-132: a provider call inside a request must end before the request does.

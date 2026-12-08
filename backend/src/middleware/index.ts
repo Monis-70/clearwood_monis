@@ -18,6 +18,7 @@ export {
 } from './requirePermission';
 export { getRequestId, requestId } from './requestId';
 export { queryCount } from './queryCount';
+export { realmCors } from './realmCors';
 export { createRequestDeadline, requestDeadline } from './requestDeadline';
 export { requestScopeContext } from './requestScope';
 export { validate } from './validate';

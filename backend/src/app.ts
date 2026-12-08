@@ -3,7 +3,6 @@ import path from 'node:path';
 
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
-import cors, { type CorsOptions } from 'cors';
 import express, { type Express } from 'express';
 import helmet from 'helmet';
 import hpp from 'hpp';
@@ -21,41 +20,16 @@ import {
   notFound,
   outboxRequestScope,
   queryCount,
+  realmCors,
   requestDeadline,
   requestId,
   requestScopeContext,
 } from './middleware';
 import { asyncHandler, refusePrivateMedia } from './middleware';
 import { seoRootController } from './controllers/content.controller';
+import { realmConfig } from './modules/auth/realm.config';
 import { apiRouter, healthRouter, webhookRouter } from './routes';
 import { AppError } from './utils/AppError';
-
-/** R10 — an explicit allowlist. `*` is never acceptable because we send credentials. */
-const corsOptions: CorsOptions = {
-  origin(origin, callback) {
-    // No Origin header: curl, the REST Client `.http` files, server-to-server, same-origin.
-    if (!origin) return callback(null, true);
-
-    if (env.CORS_ORIGINS.includes(origin)) return callback(null, true);
-
-    callback(new AppError(403, 'CORS_ORIGIN_NOT_ALLOWED', `Origin ${origin} is not allowed`));
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: [
-    'Content-Type',
-    'Authorization',
-    'X-Request-Id',
-    'X-CSRF-Token',
-    // Without this the browser cannot send the key at all, and a retried checkout would place a
-    // second order.
-    'Idempotency-Key',
-    // Cart writes may carry the version the shopper saw (BC-24).
-    'If-Match',
-  ],
-  exposedHeaders: ['X-Request-Id'],
-  maxAge: 600,
-};
 
 const swaggerCustomCss = `
   .swagger-ui .topbar { display: none }
@@ -92,7 +66,8 @@ export function createApp(): Express {
       crossOriginResourcePolicy: { policy: 'cross-origin' },
     }),
   );
-  app.use(cors(corsOptions));
+  // R10, A-021: credentialed CORS from each realm's own origins only.
+  app.use(realmCors);
   app.use(compression());
 
   /*
@@ -201,7 +176,17 @@ export function createApp(): Express {
   app.use(notFound);
   app.use(errorHandler);
 
-  logger.debug({ prefix: env.API_PREFIX, origins: env.CORS_ORIGINS }, 'express app created');
+  logger.debug(
+    {
+      prefix: env.API_PREFIX,
+      origins: {
+        admin: realmConfig('ADMIN').allowedOrigins,
+        web: realmConfig('CUSTOMER').allowedOrigins,
+        narrowedTo: env.CORS_ORIGINS ?? null,
+      },
+    },
+    'express app created',
+  );
 
   return app;
 }

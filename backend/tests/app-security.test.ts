@@ -11,8 +11,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
+import { prisma } from '../src/config/prisma';
 import { storage } from '../src/container';
 import { signKey } from '../src/drivers/storage';
+import { passwordService } from '../src/modules/auth/password.service';
 
 /**
  * The guards `app.ts` applies itself: the CORS allowlist (R10), the HMAC-verified `/media-signed/*`
@@ -37,7 +39,8 @@ function expectEnvelopeError(response: request.Response, status: number, code: s
 /* --------------------------------------------------------------------- CORS */
 
 describe('the CORS allowlist', () => {
-  const allowed = env.CORS_ORIGINS[0]!;
+  // A storefront page: `/health` answers either realm, `/me/addresses` is the storefront's.
+  const allowed = env.WEB_ORIGIN;
 
   it('answers an allowlisted origin with credentialed CORS headers', async () => {
     const response = await request(app).get('/health').set('Origin', allowed);
@@ -92,6 +95,82 @@ describe('the CORS allowlist', () => {
       .post(`${API}/auth/login`)
       .send({ identifier: email, password });
     expect(direct.status).toBe(200);
+  });
+});
+
+/* ------------------------------------------------------- realm isolation (A-021) */
+
+describe('each realm answers its own origins only (A-021)', () => {
+  const webOrigin = env.WEB_ORIGIN;
+  const adminOrigin = env.ADMIN_ORIGIN;
+  const email = `cors.admin.${randomUUID()}@clearwood.local`;
+  let adminCookie = '';
+
+  beforeAll(async () => {
+    const password = 'Rosewood-Teak-2026';
+    const role = await prisma.role.findUniqueOrThrow({ where: { code: 'CONTENT_MANAGER' } });
+    await prisma.adminUser.create({
+      data: {
+        email,
+        name: 'Cors Admin',
+        passwordHash: await passwordService.hash(password),
+        status: 'ACTIVE',
+        roles: { create: { roleId: role.id } },
+      },
+    });
+
+    const login = await request(app).post(`${API}/admin/auth/login`).send({ email, password });
+    expect(login.status).toBe(200);
+    adminCookie = setCookies(login)
+      .map((cookie) => cookie.split(';')[0])
+      .join('; ');
+  });
+
+  it('refuses GET /admin/auth/me from the storefront origin, valid admin cookie or not', async () => {
+    // G1: the cookie is valid - with no Origin (a server, curl) and from the admin it answers.
+    const direct = await request(app).get(`${API}/admin/auth/me`).set('Cookie', adminCookie);
+    expect(direct.status).toBe(200);
+    expect(direct.body.data.user.email).toBe(email);
+
+    const fromAdmin = await request(app)
+      .get(`${API}/admin/auth/me`)
+      .set('Cookie', adminCookie)
+      .set('Origin', adminOrigin);
+    expect(fromAdmin.status).toBe(200);
+    expect(fromAdmin.headers['access-control-allow-origin']).toBe(adminOrigin);
+    expect(fromAdmin.headers['access-control-allow-credentials']).toBe('true');
+
+    const fromStorefront = await request(app)
+      .get(`${API}/admin/auth/me`)
+      .set('Cookie', adminCookie)
+      .set('Origin', webOrigin);
+    expectEnvelopeError(fromStorefront, 403, 'CORS_ORIGIN_NOT_ALLOWED');
+    expect(fromStorefront.headers['access-control-allow-origin']).toBeUndefined();
+    expect(JSON.stringify(fromStorefront.body)).not.toContain(email);
+  });
+
+  it('refuses the preflight the same way', async () => {
+    const preflight = await request(app)
+      .options(`${API}/admin/auth/me`)
+      .set('Origin', webOrigin)
+      .set('Access-Control-Request-Method', 'GET');
+
+    expectEnvelopeError(preflight, 403, 'CORS_ORIGIN_NOT_ALLOWED');
+    expect(preflight.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it("refuses the admin's origin on a shopper's route, but answers the storefront reads the admin makes", async () => {
+    const signIn = await request(app)
+      .post(`${API}/auth/login`)
+      .set('Origin', adminOrigin)
+      .send({ identifier: 'nobody@example.com', password: 'Teakwood-Joinery-2026' });
+    expectEnvelopeError(signIn, 403, 'CORS_ORIGIN_NOT_ALLOWED');
+    expect(signIn.headers['access-control-allow-origin']).toBeUndefined();
+
+    // System status shows the API's version; the admin reads it from its own origin.
+    const version = await request(app).get(`${API}/version`).set('Origin', adminOrigin);
+    expect(version.status).toBe(200);
+    expect(version.headers['access-control-allow-origin']).toBe(adminOrigin);
   });
 });
 

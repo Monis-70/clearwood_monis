@@ -4,8 +4,9 @@
 
 @baseUrl = http://localhost:7180
 @apiPrefix = /api/v1
-@webOrigin = http://localhost:7181
-@adminOrigin = http://localhost:7182
+# A-021: the storefront's and the admin's origins, as backend/.env.example lists them.
+@webOrigin = http://localhost:3001
+@adminOrigin = http://localhost:3000
 
 ### 1. Liveness — 200, touches no dependency
 GET {{baseUrl}}/health
@@ -47,20 +48,34 @@ GET {{baseUrl}}{{apiPrefix}}/does-not-exist
 Accept: application/json
 x-request-id: manual-trace-id-0001
 
-### 10. CORS preflight from the storefront origin -> allowed
+### 10. CORS preflight from the storefront origin to a storefront route -> allowed
 OPTIONS {{baseUrl}}{{apiPrefix}}/settings/public
 Origin: {{webOrigin}}
 Access-Control-Request-Method: GET
 Access-Control-Request-Headers: content-type,x-request-id
 
-### 11. CORS preflight from the admin origin -> allowed
-OPTIONS {{baseUrl}}{{apiPrefix}}/settings/public
+### 11. CORS preflight from the admin origin to an admin route -> allowed
+OPTIONS {{baseUrl}}{{apiPrefix}}/admin/auth/me
 Origin: {{adminOrigin}}
 Access-Control-Request-Method: GET
 
 ### 12. CORS from an origin outside the allowlist -> 403 CORS_ORIGIN_NOT_ALLOWED (R10)
 GET {{baseUrl}}{{apiPrefix}}/settings/public
 Origin: http://evil.example.com
+
+### 12a. The storefront's origin on an admin route -> 403 CORS_ORIGIN_NOT_ALLOWED and no
+###      Access-Control-Allow-Origin, whatever cookie comes with it; a preflight the same (A-021)
+GET {{baseUrl}}{{apiPrefix}}/admin/auth/me
+Origin: {{webOrigin}}
+
+### 12b. The admin's origin on a storefront route -> 403 CORS_ORIGIN_NOT_ALLOWED (A-021)
+GET {{baseUrl}}{{apiPrefix}}/settings/public
+Origin: {{adminOrigin}}
+
+### 12c. ... except the four public storefront reads the admin makes (/version, /search,
+###      /catalog/resolve, /catalog/products/{slug}/gallery) -> 200 with its origin (A-021)
+GET {{baseUrl}}{{apiPrefix}}/version
+Origin: {{adminOrigin}}
 
 ### 13. Generated OpenAPI document (R7)
 GET {{baseUrl}}/openapi.json

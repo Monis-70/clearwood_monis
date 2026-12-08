@@ -1,6 +1,7 @@
 import type { AuthRealm, PrincipalType } from '@shared/enums';
 
 import { authCookieSecure, env } from '../../config/env';
+import { realmOrigins } from '../../config/origins';
 
 /**
  * PART A — two INDEPENDENT realms, ONE implementation.
@@ -35,10 +36,15 @@ export interface RealmConfig {
   secure: boolean;
   audience: string;
   issuer: string;
+  /**
+   * A-021: the browser origins this realm answers (`middleware/realmCors.ts`); the other realm's
+   * are refused with 403 `CORS_ORIGIN_NOT_ALLOWED`.
+   */
   allowedOrigins: string[];
 }
 
 const ADMIN_COOKIE_PATH = `${env.API_PREFIX}/admin`;
+const ORIGINS = realmOrigins(env);
 
 const REALM_CONFIG: Record<AuthRealm, RealmConfig> = {
   ADMIN: {
@@ -59,7 +65,7 @@ const REALM_CONFIG: Record<AuthRealm, RealmConfig> = {
     secure: authCookieSecure,
     audience: 'clearwood-admin',
     issuer: 'clearwood',
-    allowedOrigins: [env.ADMIN_ORIGIN],
+    allowedOrigins: ORIGINS.ADMIN,
   },
   CUSTOMER: {
     realm: 'CUSTOMER',
@@ -79,7 +85,7 @@ const REALM_CONFIG: Record<AuthRealm, RealmConfig> = {
     secure: authCookieSecure,
     audience: 'clearwood-web',
     issuer: 'clearwood',
-    allowedOrigins: [env.WEB_ORIGIN],
+    allowedOrigins: ORIGINS.CUSTOMER,
   },
 };
 

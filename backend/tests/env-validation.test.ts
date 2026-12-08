@@ -1,4 +1,10 @@
+import path from 'node:path';
+
+import type { Express } from 'express';
+import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { readExamplePlaceholders } from '../src/config/productionSecrets';
 
 /**
  * The API refuses to boot on a configuration that cannot work (`src/config/env.ts`): a driver
@@ -203,5 +209,134 @@ describe('the environment check at boot', () => {
     expect(report).toContain(
       'OTP_MAX_PER_HOUR: must be at most OTP_CLIENT_MAX_PER_HOUR (8), the budget of one client',
     );
+  });
+});
+
+/* ------------------------------------------------------- per-realm origins (A-021) */
+
+/** The local stack (admin_clearwood/local-stack/stack.ps1) copies .env.example into the API's environment. */
+const EXAMPLE = readExamplePlaceholders(path.resolve(__dirname, '..', '.env.example'));
+
+/** The origin keys as .env.example writes them; an empty string means "not provided". */
+function exampleOrigins(): Record<string, string> {
+  const keys = ['WEB_ORIGIN', 'WEB_ORIGINS', 'ADMIN_ORIGIN', 'ADMIN_ORIGINS', 'CORS_ORIGINS'];
+  return Object.fromEntries(keys.map((key) => [key, EXAMPLE.get(key) ?? '']));
+}
+
+function listed(...values: string[]): string[] {
+  const origins = values.flatMap((value) => value.split(',').map((entry) => entry.trim()));
+  return [...new Set(origins.filter(Boolean))];
+}
+
+/** The app as it boots with `overrides` (env.ts validates them first, at import). */
+async function appWith(overrides: Record<string, string>): Promise<Express> {
+  Object.assign(process.env, overrides);
+  vi.resetModules();
+  const { createApp } = await import('../src/app');
+  return createApp();
+}
+
+/** A browser's preflight from `origin`: what it is answered, and the origin it may read from. */
+async function preflight(app: Express, route: string, origin: string, method = 'GET') {
+  const response = await request(app)
+    .options(`/api/v1${route}`)
+    .set('Origin', origin)
+    .set('Access-Control-Request-Method', method);
+
+  return {
+    status: response.status,
+    allowOrigin: response.headers['access-control-allow-origin'] as string | undefined,
+    code: (response.body as { error?: { code?: string } } | undefined)?.error?.code,
+  };
+}
+
+const ANSWERED = (origin: string) => ({ status: 204, allowOrigin: origin, code: undefined });
+const REFUSED = { status: 403, allowOrigin: undefined, code: 'CORS_ORIGIN_NOT_ALLOWED' };
+
+describe('each realm answers its own origins only (A-021)', () => {
+  it('answers every local origin .env.example lists, for its own realm only', async () => {
+    const values = exampleOrigins();
+    const admin = listed(values.ADMIN_ORIGIN!, values.ADMIN_ORIGINS!);
+    const web = listed(values.WEB_ORIGIN!, values.WEB_ORIGINS!);
+
+    // G1: the table is the clients' local origins - the admin on :3000 (next dev), :7183
+    // (preview), :7184 (e2e:real) and :7186 (e2e:ratelimit); the storefront on :3001 (next dev),
+    // :3101 and :3102 (e2e:real).
+    expect(admin).toEqual(
+      expect.arrayContaining([3000, 7183, 7184, 7186].map((port) => `http://localhost:${port}`)),
+    );
+    expect(web).toEqual(
+      expect.arrayContaining([3001, 3101, 3102].map((port) => `http://localhost:${port}`)),
+    );
+
+    const app = await appWith(values);
+
+    for (const origin of admin) {
+      expect(await preflight(app, '/admin/auth/me', origin), origin).toEqual(ANSWERED(origin));
+      // "What customers see" and the live search test read the storefront's own routes.
+      expect(await preflight(app, '/catalog/products/a-sofa/gallery', origin), origin).toEqual(
+        ANSWERED(origin),
+      );
+      expect(await preflight(app, '/auth/login', origin, 'POST'), origin).toEqual(REFUSED);
+    }
+    for (const origin of web) {
+      expect(await preflight(app, '/auth/login', origin, 'POST'), origin).toEqual(ANSWERED(origin));
+      expect(await preflight(app, '/admin/auth/me', origin), origin).toEqual(REFUSED);
+    }
+  });
+
+  it('boots with the narrower CORS_ORIGINS the local stack sets, and still splits the realms', async () => {
+    // stack.ps1 `backend` (the API on :7181) overrides these three over .env.example's values.
+    const api = await appWith({
+      ...exampleOrigins(),
+      WEB_ORIGIN: 'http://localhost:3001',
+      ADMIN_ORIGIN: 'http://localhost:3000',
+      CORS_ORIGINS:
+        'http://localhost:3000,http://localhost:7183,http://localhost:7184,http://localhost:3001,http://localhost:3101',
+    });
+
+    expect(await preflight(api, '/admin/auth/me', 'http://localhost:7184')).toEqual(
+      ANSWERED('http://localhost:7184'),
+    );
+    expect(await preflight(api, '/auth/login', 'http://localhost:3101', 'POST')).toEqual(
+      ANSWERED('http://localhost:3101'),
+    );
+    expect(await preflight(api, '/admin/auth/me', 'http://localhost:3101')).toEqual(REFUSED);
+    // CORS_ORIGINS narrows: a storefront origin it does not list stays refused, as before.
+    expect(await preflight(api, '/auth/login', 'http://localhost:3102', 'POST')).toEqual(REFUSED);
+
+    // stack.ps1 `backend-ratelimit` (the API on :7185, for e2e:ratelimit) lists :7186 alone.
+    const rateLimited = await appWith({
+      ...exampleOrigins(),
+      WEB_ORIGIN: 'http://localhost:3001',
+      ADMIN_ORIGIN: 'http://localhost:3000',
+      CORS_ORIGINS: 'http://localhost:7186',
+    });
+    expect(
+      await preflight(rateLimited, '/admin/media/upload', 'http://localhost:7186', 'POST'),
+    ).toEqual(ANSWERED('http://localhost:7186'));
+    expect(
+      await preflight(rateLimited, '/admin/media/upload', 'http://localhost:3000', 'POST'),
+    ).toEqual(REFUSED);
+  });
+
+  it('refuses to boot on origins that contradict each other or are not exact', async () => {
+    const report = await refusal({
+      WEB_ORIGIN: 'http://localhost:3001',
+      ADMIN_ORIGIN: 'http://localhost:3000',
+      ADMIN_ORIGINS: 'http://localhost:3001',
+      WEB_ORIGINS: 'http://localhost:3101/,*',
+      CORS_ORIGINS: 'http://localhost:3000,http://localhost:9999',
+    });
+
+    expect(report).toContain('Invalid environment configuration:');
+    for (const line of [
+      'ADMIN_ORIGINS: http://localhost:3001 is also a storefront origin (WEB_ORIGIN, WEB_ORIGINS) - an origin belongs to one realm',
+      'WEB_ORIGINS: "http://localhost:3101/" is not an exact origin',
+      'WEB_ORIGINS: "*" is not an exact origin',
+      'CORS_ORIGINS: http://localhost:9999 is neither an admin nor a storefront origin - add it to ADMIN_ORIGINS or WEB_ORIGINS',
+    ]) {
+      expect(report).toContain(line);
+    }
   });
 });
