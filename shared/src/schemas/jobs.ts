@@ -50,6 +50,15 @@ export const cartCleanupJobOptionsSchema = z
   })
   .strict();
 
+/**
+ * `media.renditions.backfill` (D9, BC-46): gives every image uploaded before a rendition label
+ * existed the renditions it lacks (FULL_BLEED, MOBILE_LARGE), built from its stored original.
+ * `dryRun` - the default - writes nothing and reports what a real run would write.
+ */
+export const mediaRenditionsBackfillJobOptionsSchema = z
+  .object({ dryRun: z.boolean().default(true) })
+  .strict();
+
 export const adminJobCreateSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -79,6 +88,12 @@ export const adminJobCreateSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('carts.cleanup'),
       options: cartCleanupJobOptionsSchema.default({}),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('media.renditions.backfill'),
+      options: mediaRenditionsBackfillJobOptionsSchema.default({}),
     })
     .strict(),
 ]);

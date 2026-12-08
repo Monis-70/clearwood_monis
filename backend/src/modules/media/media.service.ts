@@ -44,7 +44,8 @@ import { validateUpload } from './upload.validator';
 
 const tagsColumn = jsonColumn<string[]>(undefined, 'Media.tagsJson');
 
-async function invalidateUsersOf(mediaIds: string[]): Promise<void> {
+/** Drops the cached payloads that render these media (product pages, cards, CMS pages). */
+export async function invalidateUsersOf(mediaIds: string[]): Promise<void> {
   const [productSlugs, references] = await Promise.all([
     productMediaRepository.productSlugsForMedia(mediaIds),
     mediaRepository.findReferences(mediaIds),
@@ -56,7 +57,7 @@ async function invalidateUsersOf(mediaIds: string[]): Promise<void> {
  * New bytes get new storage keys: with the same file name the keys would repeat, the clean-up
  * would delete the files just written, and caches keep the old `immutable` URLs for a year.
  */
-function revisedFileName(fileName: string): string {
+export function revisedFileName(fileName: string): string {
   return `r${randomBytes(4).toString('hex')}-${fileName}`;
 }
 
@@ -72,7 +73,7 @@ async function deleteStaleKeys(id: string, oldKeys: string[]): Promise<void> {
 const IMMUTABLE = 'public, max-age=31536000, immutable';
 
 /** The bytes of one attempt and where they go. */
-interface AttemptInput {
+export interface AttemptInput {
   buffer: Buffer;
   mimeType: string;
   /** The name storage keys are built from (a revised one for new bytes on an existing asset). */
@@ -84,7 +85,7 @@ interface AttemptInput {
 class AttemptSuperseded extends Error {}
 
 /** Files an attempt wrote and no row records: removed, never failing the caller (gc lists any left). */
-async function removeFiles(keys: string[]): Promise<void> {
+export async function removeFiles(keys: string[]): Promise<void> {
   const removable = keys.filter((key) => !key.startsWith('pending/'));
   if (removable.length === 0) return;
   try {
@@ -120,15 +121,20 @@ function originalColumns(put: PutResult, original: ProcessedOriginal) {
   };
 }
 
-/** Builds and stores every rendition, pushing each key to `written` as soon as it is stored. */
-async function putRenditions(
+/** Builds and stores renditions (only `labels`, when given), pushing each key to `written`. */
+export async function putRenditions(
   mediaId: string,
   input: AttemptInput,
   original: ProcessedOriginal,
   written: string[],
+  labels?: readonly string[],
 ) {
   const variants = [];
-  for (const rendition of await imageProcessor.buildRenditions(original, input.mimeType)) {
+  for (const rendition of await imageProcessor.buildRenditions(
+    original,
+    input.mimeType,
+    labels ? { labels } : {},
+  )) {
     const put = await storage.put(
       buildStorageKey({
         id: mediaId,
@@ -205,13 +211,13 @@ async function runUpload(
     stored = put.key;
 
     const variants = await putRenditions(mediaId, input, original, written);
-    const ready = await mediaRepository.completeProcessing(
+    const replaced = await mediaRepository.completeProcessing(
       mediaId,
       { path: put.key, status: 'PROCESSING' },
       { status: 'READY', isOptimized: supportsRenditions(input.mimeType), processingError: null },
       variants,
     );
-    if (!ready) throw new AttemptSuperseded();
+    if (replaced === null) throw new AttemptSuperseded();
   } catch (error) {
     if (error instanceof AttemptSuperseded) {
       await removeFiles(written);
@@ -339,6 +345,7 @@ async function switchFiles(
   identity: Prisma.MediaUncheckedUpdateManyInput = {},
 ): Promise<void> {
   const written: string[] = [];
+  let replaced: string[];
 
   try {
     const original = await imageProcessor.prepareOriginal(input.buffer, input.mimeType);
@@ -358,17 +365,16 @@ async function switchFiles(
       },
       variants,
     );
-    if (!switched) throw new AttemptSuperseded();
+    if (switched === null) throw new AttemptSuperseded();
+    replaced = switched;
   } catch (error) {
     await removeFiles(written);
     if (error instanceof AttemptSuperseded) throw mediaChanged(existing);
     throw error;
   }
 
-  await deleteStaleKeys(existing.id, [
-    existing.path,
-    ...existing.variants.map((variant) => variant.path),
-  ]);
+  // The renditions the switch replaced, read in its transaction: a backfilled one goes too.
+  await deleteStaleKeys(existing.id, [existing.path, ...replaced]);
 }
 
 /** A replace or reprocess never runs over an upload that is still processing the asset. */

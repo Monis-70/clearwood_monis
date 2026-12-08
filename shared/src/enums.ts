@@ -1854,6 +1854,8 @@ export const JOB_KINDS = [
   'retention.purge',
   /** E3 (A-172): the cart clean-up, now or as a dry run (what the hourly `cart-cleanup` job does). */
   'carts.cleanup',
+  /** D9 (BC-46): renditions an image uploaded before a label existed lacks, from its original. */
+  'media.renditions.backfill',
 ] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 export const JobKind = enumFrom(JOB_KINDS);

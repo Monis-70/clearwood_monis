@@ -74,8 +74,14 @@ registry.registerPath({
     'changes nothing and answers the counts the real run ' +
     'would report (`result`: `CartCleanupReportDto`); a threshold below the server\u2019s own is ' +
     '422 with `details.field` and `details.min`; FAILED with CART_CLEANUP_RUNNING while the hourly ' +
-    'run holds it, CART_CLEANUP_INCOMPLETE when carts could not be changed (`result.failed`). ' +
-    'Answers 202 ' +
+    'run holds it, CART_CLEANUP_INCOMPLETE when carts could not be changed (`result.failed`); ' +
+    '`media.renditions.backfill` (options `dryRun`, ' +
+    'default true; D9, BC-46) `media.asset.update`: gives images uploaded before the FULL_BLEED ' +
+    'and MOBILE_LARGE renditions existed the ones they lack, from each stored original - a dry run ' +
+    'writes nothing and reports in `result` how many renditions and roughly how many bytes a real ' +
+    'run would write; FAILED with MEDIA_RENDITIONS_INCOMPLETE when it stopped at its time (run it ' +
+    'again: done images are skipped) or MEDIA_RENDITIONS_FAILED naming the images it could not do ' +
+    'in `result.failed`. Answers 202 ' +
     'with the job at once; the job runner (the `admin-jobs` job, every 5 s) runs it. Poll ' +
     '`GET /admin/jobs/{id}` every 2 s while it is QUEUED or RUNNING. Asking again for the same work ' +
     'while it is queued or running answers that job (same id) instead of queueing another. CSRF; ' +

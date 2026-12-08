@@ -67,6 +67,11 @@ const withVariants = {
   variants: { orderBy: [{ width: 'asc' as const }] },
 } satisfies Prisma.MediaInclude;
 
+/** An image the rendition backfill may add to: live, READY, of a type that has renditions. */
+function renditionCandidate(mimeTypes: readonly string[]): Prisma.MediaWhereInput {
+  return { ...notDeleted, status: 'READY', kind: 'IMAGE', mimeType: { in: [...mimeTypes] } };
+}
+
 const withDetail = {
   variants: { orderBy: [{ width: 'asc' as const }] },
   usages: { orderBy: [{ createdAt: 'asc' as const }] },
@@ -206,29 +211,35 @@ export const mediaRepository = {
 
   /**
    * The last step of an attempt: the row's new state and its renditions, in one transaction, only
-   * while the row is still at `expected` (the key and status the attempt worked from). False: a
-   * newer attempt or a replace moved the row on, and nothing was written.
+   * while the row is still at `expected` (the key and status the attempt worked from). Null: a newer
+   * attempt or a replace moved the row on, and nothing was written. Otherwise the keys of the
+   * renditions it replaced, read in the transaction - so one the rendition backfill added a moment
+   * earlier is among them, and goes with the rest.
    */
   completeProcessing(
     id: string,
     expected: { path: string; status: string },
     data: Prisma.MediaUncheckedUpdateManyInput,
     variants: Omit<Prisma.MediaVariantUncheckedCreateInput, 'mediaId'>[],
-  ): Promise<boolean> {
+  ): Promise<string[] | null> {
     return prisma.$transaction(async (tx) => {
       const { count } = await tx.media.updateMany({
         where: { id, path: expected.path, status: expected.status },
         data: { ...data, updatedAt: new Date() },
       });
-      if (count !== 1) return false;
+      if (count !== 1) return null;
 
+      const replaced = await tx.mediaVariant.findMany({
+        where: { mediaId: id },
+        select: { path: true },
+      });
       await tx.mediaVariant.deleteMany({ where: { mediaId: id } });
       if (variants.length > 0) {
         await tx.mediaVariant.createMany({
           data: variants.map((variant) => ({ ...variant, mediaId: id })),
         });
       }
-      return true;
+      return replaced.map((variant) => variant.path);
     });
   },
 
@@ -239,6 +250,68 @@ export const mediaRepository = {
       data: { status: 'FAILED', processingError, updatedAt: new Date() },
     });
     return count === 1;
+  },
+
+  /**
+   * D9 - the images the rendition backfill looks at, a page at a time after `afterId` in id order:
+   * live READY images of a raster type, each with the renditions it has.
+   */
+  renditionCandidates(afterId: string | null, take: number, mimeTypes: readonly string[]) {
+    return prisma.media.findMany({
+      where: {
+        ...renditionCandidate(mimeTypes),
+        ...(afterId === null ? {} : { id: { gt: afterId } }),
+      },
+      select: {
+        id: true,
+        path: true,
+        folder: true,
+        originalName: true,
+        mimeType: true,
+        width: true,
+        height: true,
+        sizeBytes: true,
+        variants: {
+          select: { label: true, format: true, width: true, height: true, sizeBytes: true },
+        },
+      },
+      orderBy: { id: 'asc' },
+      take,
+    });
+  },
+
+  countRenditionCandidates(mimeTypes: readonly string[]): Promise<number> {
+    return prisma.media.count({ where: renditionCandidate(mimeTypes) });
+  },
+
+  /**
+   * D9 - adds renditions to an image whose original is still `expectedPath`. The row is locked for
+   * the insert (S3), so a replace or reprocess switching it waits, then replaces these too. Null:
+   * the image changed meanwhile (switched, failed or deleted) and nothing was added. Otherwise the
+   * keys now recorded for those labels: a rendition another write recorded first keeps its own.
+   */
+  addVariants(
+    mediaId: string,
+    expectedPath: string,
+    variants: Omit<Prisma.MediaVariantUncheckedCreateInput, 'mediaId'>[],
+  ): Promise<Set<string> | null> {
+    return prisma.$transaction(async (tx) => {
+      const held = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM Media
+        WHERE id = ${mediaId} AND status = 'READY' AND deletedAt IS NULL AND path = ${expectedPath}
+        FOR UPDATE`;
+      if (held.length === 0) return null;
+
+      await tx.mediaVariant.createMany({
+        data: variants.map((variant) => ({ ...variant, mediaId })),
+        skipDuplicates: true,
+      });
+      const recorded = await tx.mediaVariant.findMany({
+        where: { mediaId, label: { in: [...new Set(variants.map((variant) => variant.label))] } },
+        select: { path: true },
+      });
+      return new Set(recorded.map((variant) => variant.path));
+    });
   },
 
   async list(query: MediaListQuery): Promise<PageResult<MediaWithVariants>> {

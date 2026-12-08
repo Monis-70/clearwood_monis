@@ -97,6 +97,27 @@ X-CSRF-Token: {{csrf}}
 
 { "kind": "carts.cleanup", "options": { "abandonAfterHours": 48 } }
 
+### 4f. D9 (BC-46): give images uploaded before the FULL_BLEED (1920 - 2560 px) and MOBILE_LARGE
+### (1080 px) renditions existed the ones they lack, built from each stored original (needs
+### media.asset.update). A dry run first - the default - writes nothing: its `result` says how many
+### images and renditions a real run would write and roughly how many bytes (`bytes`, `byLabel`).
+POST {{admin}}/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "media.renditions.backfill", "options": { "dryRun": true } }
+
+### 4g. Then the real run. Run it again whenever you like: it only builds what is missing, so a
+### second run writes nothing. FAILED with MEDIA_RENDITIONS_INCOMPLETE when it stopped at its time
+### (run it again: images done are skipped), MEDIA_RENDITIONS_FAILED naming the images it could not
+### do (`result.failed`: reprocess or replace each, then run it again). Images too small for a label
+### never get it (never upscaled).
+POST {{admin}}/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "media.renditions.backfill", "options": { "dryRun": false } }
+
 ### 5. 422: an unknown kind, or an option the kind does not take
 POST {{admin}}/jobs
 Content-Type: application/json

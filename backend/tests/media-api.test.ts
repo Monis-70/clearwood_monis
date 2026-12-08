@@ -4,11 +4,16 @@ import sharp from 'sharp';
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import type { MediaRenditionBackfillResultDto } from '@shared/types/media';
+
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { storage } from '../src/container';
+import { adminJobsJob } from '../src/jobs/definitions';
+import { runJob } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
+import { adminJobKind } from '../src/modules/jobs/adminJobKinds';
 import { imageProcessor } from '../src/modules/media/image.processor';
 
 /**
@@ -1001,4 +1006,195 @@ describe('GET /api/v1/catalog/products/:slug/gallery', () => {
       }
     }
   });
+});
+
+describe('the rendition backfill job (D9, BC-46)', () => {
+  const D9_LABELS = ['FULL_BLEED', 'MOBILE_LARGE'];
+
+  afterEach(() => vi.restoreAllMocks());
+
+  /** An image as it stood before D9: no FULL_BLEED or MOBILE_LARGE, rows and files alike. */
+  async function uploadedBeforeD9(name: string, width: number, height: number, hex: string) {
+    const response = await request(app)
+      .post('/api/v1/admin/media/upload')
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach('files', await png(width, height, hex), name);
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    const id = response.body.data.uploaded[0].media.id as string;
+
+    const added = await prisma.mediaVariant.findMany({
+      where: { mediaId: id, label: { in: D9_LABELS } },
+    });
+    await storage.deleteMany(added.map((variant) => variant.path));
+    await prisma.mediaVariant.deleteMany({
+      where: { id: { in: added.map((variant) => variant.id) } },
+    });
+    return id;
+  }
+
+  const d9Of = async (mediaId: string) =>
+    (
+      await prisma.mediaVariant.findMany({
+        where: { mediaId, label: { in: D9_LABELS } },
+        orderBy: { label: 'asc' },
+      })
+    ).map((variant) => ({
+      key: `${variant.label}:${variant.format}:${variant.width}x${variant.height}`,
+      path: variant.path,
+    }));
+
+  /** Queues the job as media staff and runs the worker's tick, as the clearwood-worker would. */
+  async function backfill(dryRun: boolean) {
+    const queued = await request(app)
+      .post('/api/v1/admin/jobs')
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .send({ kind: 'media.renditions.backfill', options: { dryRun } });
+    expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+
+    await runJob(adminJobsJob, { owner: `backfill-${randomUUID()}` });
+    const job = await request(app)
+      .get(`/api/v1/admin/jobs/${queued.body.data.id}`)
+      .set('Cookie', catalogManager.header);
+    expect(job.status).toBe(200);
+    return job.body.data as {
+      status: string;
+      result: MediaRenditionBackfillResultDto;
+      error: { code: string; message: string } | null;
+    };
+  }
+
+  it('is media staff work: refused to someone who cannot edit media', async () => {
+    const refused = await request(app)
+      .post('/api/v1/admin/jobs')
+      .set('Cookie', orderManager.header)
+      .set('X-CSRF-Token', orderManager.csrf)
+      .send({ kind: 'media.renditions.backfill', options: {} });
+
+    expect(refused.status).toBe(403);
+    expect(refused.body.error.details.required).toEqual(['media.asset.update']);
+  });
+
+  it('reports in a dry run - the default - what a real run would write, and writes nothing', async () => {
+    const wide = await uploadedBeforeD9('d9-dry-wide.png', 2600, 1300, '#3B5E8A');
+    const variants = await prisma.mediaVariant.count();
+
+    const job = await backfill(true);
+
+    expect(job.status, JSON.stringify(job.error)).toBe('SUCCEEDED');
+    expect(job.result).toMatchObject({ dryRun: true, complete: true, failedCount: 0 });
+    // G1: it found this image's two missing renditions at least, and put a size on them.
+    expect(job.result.byLabel.FULL_BLEED!.renditions).toBeGreaterThanOrEqual(1);
+    expect(job.result.byLabel.MOBILE_LARGE!.renditions).toBeGreaterThanOrEqual(1);
+    expect(job.result.bytes).toBeGreaterThan(0);
+    expect(await prisma.mediaVariant.count()).toBe(variants);
+    expect(await d9Of(wide)).toEqual([]);
+  });
+
+  it('gives each image the renditions it lacks, never upscaled; a second run writes nothing', async () => {
+    const wide = await uploadedBeforeD9('d9-real-wide.png', 2600, 1300, '#8A3B5E');
+    const mid = await uploadedBeforeD9('d9-real-mid.png', 1500, 1000, '#5E8A3B');
+    const small = await uploadedBeforeD9('d9-real-small.png', 900, 600, '#3B8A5E');
+
+    const first = await backfill(false);
+
+    expect(first.status, JSON.stringify(first.error)).toBe('SUCCEEDED');
+    expect(first.result.dryRun).toBe(false);
+    expect(first.result.renditions).toBeGreaterThanOrEqual(3);
+    expect((await d9Of(wide)).map((variant) => variant.key)).toEqual([
+      'FULL_BLEED:WEBP:2560x1280',
+      'MOBILE_LARGE:WEBP:1080x540',
+    ]);
+    expect((await d9Of(mid)).map((variant) => variant.key)).toEqual(['MOBILE_LARGE:WEBP:1080x720']);
+    expect(await d9Of(small)).toEqual([]);
+    for (const variant of await d9Of(wide)) {
+      const served = await request(app).get(new URL(storage.url(variant.path)).pathname);
+      expect(served.status, variant.path).toBe(200);
+    }
+
+    const variants = await prisma.mediaVariant.count();
+    const second = await backfill(false);
+
+    expect(second.status, JSON.stringify(second.error)).toBe('SUCCEEDED');
+    expect(second.result.scanned).toBeGreaterThan(0);
+    expect(second.result).toMatchObject({ images: 0, renditions: 0, bytes: 0 });
+    expect(await prisma.mediaVariant.count()).toBe(variants);
+  }, 120_000);
+
+  it('reports an image it cannot do, by name, and carries on with the others', async () => {
+    const broken = await uploadedBeforeD9('d9-broken.png', 2400, 1200, '#8A8A3B');
+    const fine = await uploadedBeforeD9('d9-fine.png', 2400, 1200, '#3B8A8A');
+    const brokenPath = (await prisma.media.findUniqueOrThrow({ where: { id: broken } })).path;
+    const realGet = storage.get.bind(storage);
+    vi.spyOn(storage, 'get').mockImplementation(async (key) => {
+      if (key === brokenPath) throw new Error('ENOENT: no such file or directory');
+      return realGet(key);
+    });
+
+    const job = await backfill(false);
+
+    expect(job.status).toBe('FAILED');
+    expect(job.error?.code).toBe('MEDIA_RENDITIONS_FAILED');
+    expect(job.result.failedCount).toBe(1);
+    expect(job.result.failed).toEqual([
+      {
+        mediaId: broken,
+        name: 'd9-broken.png',
+        code: 'MEDIA_RENDITION_FAILED',
+        message: expect.stringContaining('Reprocess the image'),
+      },
+    ]);
+    expect(await d9Of(broken)).toEqual([]);
+    expect((await d9Of(fine)).map((variant) => variant.key.split(':')[0])).toEqual(D9_LABELS);
+  }, 120_000);
+
+  it('stops itself before its time, says how far it got, and the next run carries on', async () => {
+    await uploadedBeforeD9('d9-later.png', 2400, 1200, '#8A5E3B');
+    const definition = adminJobKind('media.renditions.backfill')!;
+    const timeoutSeconds = definition.timeoutSeconds;
+    // No time to spare after its first image.
+    definition.timeoutSeconds = 150;
+    try {
+      const stopped = await backfill(true);
+      expect(stopped.status).toBe('FAILED');
+      expect(stopped.error?.code).toBe('MEDIA_RENDITIONS_INCOMPLETE');
+      expect(stopped.result).toMatchObject({ complete: false, scanned: 1 });
+    } finally {
+      definition.timeoutSeconds = timeoutSeconds;
+    }
+
+    const finished = await backfill(true);
+    expect(finished.result.complete).toBe(true);
+    expect(finished.result.scanned).toBeGreaterThan(1);
+  });
+
+  it('leaves an image that was switched to a new file meanwhile as the switch left it (S3)', async () => {
+    const id = await uploadedBeforeD9('d9-switched.png', 2400, 1200, '#5E3B8A');
+    const row = await prisma.media.findUniqueOrThrow({ where: { id } });
+    const month = row.path.split('/').slice(0, 3).join('/');
+    const filesBefore = (await storage.list(`${month}/${id}-`)).keys.sort();
+
+    const realPut = storage.put.bind(storage);
+    let switched = false;
+    vi.spyOn(storage, 'put').mockImplementation(async (key, body, options) => {
+      if (!switched && key.includes(`/${id}-`)) {
+        switched = true;
+        // A reprocess switched the image to another original while the backfill built.
+        await prisma.media.update({ where: { id }, data: { path: `${month}/${id}-other.png` } });
+      }
+      return realPut(key, body, options);
+    });
+
+    try {
+      const job = await backfill(false);
+      expect(switched).toBe(true);
+      expect(job.result.skipped).toBeGreaterThanOrEqual(1);
+      expect(await d9Of(id)).toEqual([]);
+      // Nothing it built for that image was left behind.
+      expect((await storage.list(`${month}/${id}-`)).keys.sort()).toEqual(filesBefore);
+    } finally {
+      await prisma.media.update({ where: { id }, data: { path: row.path } });
+    }
+  }, 120_000);
 });

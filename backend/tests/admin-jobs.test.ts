@@ -110,10 +110,28 @@ async function drain(): Promise<void> {
 
 let catalogManager: Session;
 let contentManager: Session;
+let holdsNoKind: Session;
 
 beforeAll(async () => {
   catalogManager = await signIn('CATALOG_MANAGER');
   contentManager = await signIn('CONTENT_MANAGER');
+
+  // Every seeded role now holds some kind (media staff run D9's rendition backfill, order staff
+  // import stock): an admin who reads enquiries and nothing else holds none.
+  const enquiries = await prisma.permission.findUniqueOrThrow({
+    where: { code: 'lead.enquiry.read' },
+  });
+  const code = `NO_JOBS_${TAG.toUpperCase()}`;
+  await prisma.role.create({
+    data: {
+      code,
+      name: 'No job kinds',
+      description: 'Reads enquiries only',
+      position: 99,
+      permissions: { create: { permissionId: enquiries.id } },
+    },
+  });
+  holdsNoKind = await signIn(code);
 });
 
 afterEach(async () => {
@@ -209,16 +227,22 @@ describe('the job form (A-132, D12)', () => {
       code: 'FORBIDDEN',
       details: { required: ['catalog.collection.update'] },
     });
-    expect((await as(contentManager).get('/jobs')).status).toBe(403);
+    // A content manager runs the rendition backfill (media staff), so sees the list, not this kind.
+    expect((await as(contentManager).get('/jobs')).status).toBe(200);
+    expect((await as(contentManager).get(`/jobs?kind=${KIND}`)).status).toBe(403);
+    expect((await as(holdsNoKind).get('/jobs')).status).toBe(403);
     expect(
       await eventually(
         () =>
           prisma.auditLog.count({
-            where: { actorId: contentManager.id, action: 'PERMISSION_DENIED' },
+            where: {
+              actorId: { in: [contentManager.id, holdsNoKind.id] },
+              action: 'PERMISSION_DENIED',
+            },
           }),
-        (count) => count >= 2,
+        (count) => count >= 3,
       ),
-    ).toBeGreaterThanOrEqual(2);
+    ).toBeGreaterThanOrEqual(3);
 
     for (const body of [
       { kind: 'nothing.like.this' },

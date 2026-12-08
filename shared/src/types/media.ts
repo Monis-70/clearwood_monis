@@ -131,6 +131,35 @@ export interface MediaGarbageReportDto {
   scannedRows: number;
 }
 
+/**
+ * D9 (BC-46) - the `result` of a `media.renditions.backfill` job: the renditions images uploaded
+ * before a label existed were given, built from each stored original. A dry run writes nothing and
+ * says what a real run would write, its bytes estimated.
+ */
+export interface MediaRenditionBackfillResultDto {
+  dryRun: boolean;
+  /** Every image was looked at. False: the run stopped at its time limit; run it again. */
+  complete: boolean;
+  /** The labels it fills in. */
+  labels: string[];
+  /** Images looked at. */
+  scanned: number;
+  /** Images that lacked one of the labels and are wide enough for it. */
+  images: number;
+  /** Renditions written; in a dry run, how many a real run would write. */
+  renditions: number;
+  /** Bytes written; in a dry run, roughly how many a real run would write. */
+  bytes: number;
+  /** The same two counts for each label. */
+  byLabel: Record<string, { renditions: number; bytes: number }>;
+  /** Images replaced, reprocessed or deleted while they were being done: left as they are. */
+  skipped: number;
+  /** Images that could not be done. */
+  failedCount: number;
+  /** The first 100 of them, each with the reason. */
+  failed: { mediaId: string; name: string; code: string; message: string }[];
+}
+
 /* ------------------------------------------------------------ product media */
 
 export interface ProductMediaItemDto {

@@ -88,6 +88,10 @@ export function supportsRenditions(mimeType: string): boolean {
   return format !== null && format !== 'SVG' && format !== 'GIF';
 }
 
+/** Every stored type that has renditions (JPEG, PNG, WebP, AVIF). */
+export const RENDITION_MIME_TYPES: readonly string[] =
+  Object.keys(FORMAT_BY_MIME).filter(supportsRenditions);
+
 /**
  * Whether a source this wide gets the preset at all: never by upscaling. An `inside` preset needs
  * a source at least its `minWidth` (or `width`) wide; a `cover` crop is made from any source.
@@ -239,11 +243,13 @@ export const imageProcessor = {
   /**
    * One rendition per preset × format, skipping any that would upscale the source. A preset with
    * `minWidth` is made at the source's own width between `minWidth` and `width`; one with
-   * `formatsOnly` is made only in its listed formats (D9).
+   * `formatsOnly` is made only in its listed formats (D9). `labels` limits it to those presets
+   * (the rendition backfill builds only the labels an asset lacks).
    */
   async buildRenditions(
     original: ProcessedOriginal,
     mimeType: string,
+    options: { labels?: readonly string[] } = {},
   ): Promise<ProcessedRendition[]> {
     const sourceFormat = original.format;
     if (!supportsRenditions(mimeType) || !sourceFormat) return [];
@@ -251,6 +257,7 @@ export const imageProcessor = {
     const renditions: ProcessedRendition[] = [];
 
     for (const preset of RENDITION_PRESETS) {
+      if (options.labels && !options.labels.includes(preset.label)) continue;
       if (!presetFits(preset, original.width)) continue;
 
       for (const format of renditionFormats(preset, sourceFormat)) {

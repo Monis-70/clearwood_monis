@@ -6,6 +6,7 @@ import {
   cartCleanupJobOptionsSchema,
   evaluateAllJobOptionsSchema,
   importCommitJobOptionsSchema,
+  mediaRenditionsBackfillJobOptionsSchema,
   retentionPurgeJobOptionsSchema,
   searchReindexJobOptionsSchema,
 } from '@shared/schemas/jobs';
@@ -266,12 +267,56 @@ const cartsCleanup = define({
   },
 });
 
+/**
+ * D9 (BC-46) - gives images uploaded before the FULL_BLEED and MOBILE_LARGE renditions existed the
+ * ones they lack, from each stored original (src/modules/media/renditionBackfill.service.ts).
+ * `dryRun` (the default) writes nothing and reports what a real run would write; media staff
+ * (`media.asset.update`, the reprocess route's permission). It stops itself 150 s before its time
+ * so it can report how far it got; running it again carries on.
+ */
+const mediaRenditionsBackfill: AnyAdminJobKind = define({
+  kind: 'media.renditions.backfill',
+  options: mediaRenditionsBackfillJobOptionsSchema,
+  required: ['media.asset.update'],
+  auditSeverity: 'NOTICE',
+  timeoutSeconds: 1_800,
+  async run(context, options): Promise<AdminJobOutcome> {
+    // Loaded when it runs, like the other heavy services a kind reaches.
+    const { renditionBackfillService } = await import('../media/renditionBackfill.service');
+    const result = await renditionBackfillService.run(context, {
+      dryRun: options.dryRun,
+      budgetMs: Math.max(0, mediaRenditionsBackfill.timeoutSeconds - 150) * 1_000,
+    });
+
+    if (!result.complete) {
+      return {
+        result,
+        failure: {
+          code: 'MEDIA_RENDITIONS_INCOMPLETE',
+          message: `This run stopped after ${result.scanned} images to stay within its time. Run it again: the images already done are skipped.`,
+        },
+      };
+    }
+    if (result.failedCount > 0) {
+      return {
+        result,
+        failure: {
+          code: 'MEDIA_RENDITIONS_FAILED',
+          message: `${result.failedCount} images could not be given their new sizes; the result names them. Reprocess each one or replace its file, then run this again.`,
+        },
+      };
+    }
+    return { result };
+  },
+});
+
 const KINDS: Record<JobKind, AnyAdminJobKind> = {
   'search.reindex': searchReindex,
   'catalog.import.commit': importCommit,
   'collections.evaluate-all': evaluateAllCollections,
   'retention.purge': retentionPurge,
   'carts.cleanup': cartsCleanup,
+  'media.renditions.backfill': mediaRenditionsBackfill,
 };
 
 /** The definition of `kind`, or null for a kind this release does not know. */
