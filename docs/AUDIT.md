@@ -85,21 +85,44 @@ code that Phase 3 rewrites, and Razorpay stays off (`RAZORPAY_ENABLED=false`) un
 
 ### Phase plan
 
-| Phase                                                | Closes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0 — Audit                                            | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| 1 — P0 fixes                                         | A-001 – A-010, A-016, A-017; gate repairs A-160 and A-161 (found during Phase 1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| 2 — Storefront gaps (02B) and contract hygiene       | A-019, A-039 (P1, moved from Phase 5: BC-9 advertises the cancel, which until then kept a confirmed order's units off sale), A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests); A-176 (found by the Phase 2 system design); A-026 (part: BC-31)                                                                                                                                                                                                                                                                                                           |
-| 3 — Razorpay, production-complete behind the flag    | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026 (part: guest COD caps and verification), A-027, A-028 (the worker and the payment jobs), A-029, A-030 (P1, moved from Phase 5 on 2026-12-06 by lead decision D5: it is the admin's P0 ADM-08 and its fix exists), A-031 – A-034, A-036, A-037, A-038 (part: COD collected and offline COD refunds), A-040, A-075, A-076, A-078, A-080, A-083; A-163, A-164 (found during Phase 1); A-180 (found after the Phase 2 deploy); A-188 (found while checking this phase's audit rule) |
-| 4 — Shiprocket, production-complete behind the flags | A-041 – A-046, A-084 – A-091; A-166 (found during Phase 1); A-028 (part: tracking polls, with A-089) and A-038 (part: courier COD remittance) left by Phase 3; A-181, A-185 (found by the Phase 3 bug-class sweep)                                                                                                                                                                                                                                                                                                                                                                                       |
-| 5 — P1 correctness and reliability                   | every remaining P1; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1); A-179 (found during Phase 2); A-028 (part: cart clean-up with A-051, purges with A-114, which also purges A-026's COD guard rows) left by Phase 3; A-182, A-183, A-186, A-187 (found by the Phase 3 bug-class sweep)                                                                                                                                                                                                                  |
-| 6 — Performance and scalability                      | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135; A-177 (found by the Phase 2 system design)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| 7 — Observability, operations, security hardening    | A-060 – A-072, A-074, A-124 – A-128, A-133, A-134, A-136, A-144, A-162 (found during Phase 1); A-178 (found during Phase 2); A-026 (part: once A-134 ships an SMS driver and the lead picks a provider, switch `payment.cod.guest_verification` to OTP)                                                                                                                                                                                                                                                                                                                                                  |
-| 8 — API completeness, docs, handoff, P2 cleanup      | A-073, A-106, A-115, A-123, A-137 – A-141, A-148, A-149, A-151, A-152, A-154, A-156, A-158; A-169 (found during Phase 1); A-170, A-171, A-172, A-175 (from the admin's risk register, recorded in Phase 2); A-184 (found by the Phase 3 bug-class sweep)                                                                                                                                                                                                                                                                                                                                                 |
+| Phase                                                                                            | Closes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0 — Audit                                                                                        | this document; gate repairs that change no runtime behaviour: A-056, A-057, A-142, A-143, A-145, A-159                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| 1 — P0 fixes                                                                                     | A-001 – A-010, A-016, A-017; gate repairs A-160 and A-161 (found during Phase 1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| 2 — Storefront gaps (02B) and contract hygiene                                                   | A-019, A-039 (P1, moved from Phase 5: BC-9 advertises the cancel, which until then kept a confirmed order's units off sale), A-058, A-059, A-102, A-103, A-104, A-147, A-153, A-155, A-157 (+ BC-19 – BC-25 regression tests); A-176 (found by the Phase 2 system design); A-026 (part: BC-31)                                                                                                                                                                                                                                                                                                                                              |
+| 3 — Razorpay, production-complete behind the flag                                                | first A-011 – A-015 and A-018 (P0, moved from Phase 1: Razorpay driver and webhook code this phase rewrites), then A-026 (part: guest COD caps and verification), A-027, A-028 (the worker and the payment jobs), A-029, A-030 (P1, moved from Phase 5 on 2026-12-06 by lead decision D5: it is the admin's P0 ADM-08 and its fix exists), A-031 – A-034, A-036, A-037, A-038 (part: COD collected and offline COD refunds), A-040, A-075, A-076, A-078, A-080, A-083; A-163, A-164 (found during Phase 1); A-180 (found after the Phase 2 deploy); A-188 (found while checking this phase's audit rule)                                    |
+| 4 — Manual fulfilment, LIVE (re-planned 2026-12-08, lead decision D1 (Phases 4–5))               | A-041, A-042, A-043, A-084, A-085, A-087, A-088, A-090, A-185; A-089 (part: the MOCK courier is never seeded active, and never usable, in production); A-166 (part: what manual shipping reaches - a hand-entered AWB, an inactive pickup location, `force` on cancel); A-152 (delivery areas, pulled forward from Phase 8). Run together with Phase 5 as "Phases 4–5" (`clearwood-next/07`)                                                                                                                                                                                                                                                |
+| 5 — P1 correctness and reliability                                                               | every remaining P1 except those moved to Phase 10; A-077, A-079, A-081, A-082, A-092 – A-101, A-105, A-114, A-116, A-121, A-129, A-132, A-146, A-150; A-165, A-167, A-168 (found during Phase 1); A-179 (found during Phase 2); A-028 (part: cart clean-up with A-051, purges with A-114, which also purges A-026's COD guard rows) left by Phase 3; A-182, A-183, A-186, A-187 (found by the Phase 3 bug-class sweep). Pulled forward by lead decision D1 (Phases 4–5), because the clients' UI needs them: A-074, A-128, A-178 (from Phase 7); A-106, A-115, A-151, A-169, A-170, A-171, A-172, A-175 (from Phase 8); BC-39, BC-44, BC-45 |
+| 6 — Performance and scalability                                                                  | A-107 – A-113, A-117 – A-120, A-122, A-130, A-131, A-135; A-177 (found by the Phase 2 system design)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| 7 — Observability, operations, security hardening                                                | A-060 – A-072, A-124 – A-127, A-133, A-134, A-136, A-144, A-162 (found during Phase 1); A-026 (part: once A-134 ships an SMS driver and the lead picks a provider, switch `payment.cod.guest_verification` to OTP). A-074, A-128 and A-178 moved to Phase 5 (lead decision D1, Phases 4–5)                                                                                                                                                                                                                                                                                                                                                  |
+| 8 — API completeness, docs, handoff, P2 cleanup                                                  | A-073, A-123, A-137 – A-141, A-148, A-149, A-154, A-156, A-158; A-184 (found by the Phase 3 bug-class sweep). A-106, A-115, A-151, A-169 – A-172 and A-175 moved to Phase 5, A-152 to Phase 4 (lead decision D1, Phases 4–5)                                                                                                                                                                                                                                                                                                                                                                                                                |
+| 9 — Razorpay go-live (new, lead decision D1 (Phases 4–5))                                        | the owner's account, KYC and keys; Phase 3's test-mode rehearsal; live webhooks; the Route split (`SPLIT_ENABLED`, the secondary linked account, split rules in the admin, transfers and reversals proved in test mode); the storefront's Prompt 15 and the admin's integrations pass                                                                                                                                                                                                                                                                                                                                                       |
+| 10 — Shiprocket, production-complete behind its flags (new, lead decision D1 (Phases 4–5); last) | A-044, A-045, A-046, A-086, A-091, A-181 (each reachable only through the Shiprocket driver, a courier provider call or the courier webhook: checked against its Evidence on 2026-12-08 - the manual path, `manualAwb`, returns before any provider call); A-166 (rest: courier quotes, `courierStrategy`, `courierId`, the operation statuses); A-089 (rest: the courier webhook route and the leased poller); A-028 (part: tracking polls) and A-038 (part: courier COD remittance) left by Phase 3                                                                                                                                       |
 
 A-173 and A-174 wait for a product decision by the lead (`docs/BC_REGISTER.md` status `DECISION`);
 they have no phase until then. A-026's staff-confirmed COD hold is waived by lead decision D2
 (Phase 3) and has no phase unless the owner revisits it.
+
+Order from 2026-12-08 (lead decision D1, Phases 4–5): everything except the integrations first - Phases 4 and 5 together, then 6, 7 and 8 - and the integrations last: Phase 9 (Razorpay) and Phase 10 (Shiprocket).
+
+### Lead decisions for Phases 4–5 (2026-12-08)
+
+Cited as "lead decision Dn (Phases 4–5)" wherever they apply; the brief is `clearwood-next/07-BACKEND-PHASES-4-5-PROMPT.txt`.
+
+| Id  | Decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | The re-plan above: Phase 4 is manual fulfilment (LIVE), Phase 10 is Shiprocket and Phase 9 the Razorpay go-live, both last; A-074, A-106, A-115, A-128, A-151, A-152, A-169 – A-172, A-175, A-178 and BC-39, BC-44, BC-45 are pulled forward because the clients' UI needs them.                                                                                                                                                                                                                                                                                                                                                                                 |
+| D2  | Returns stay staff-operated (PROJECT_CONTEXT §22; `FEATURE_CUSTOMER_RETURNS=false`, the shopper's return routes 404). Staff raise a return (A-047) after the customer calls or writes; pickup is arranged outside the system and the return records who collects and when; a COD order is refunded offline (the payout reference recorded), an online one to source once Razorpay is live; no store credit. The shopper's order detail gains a read-only, shopper-safe `returns` summary.                                                                                                                                                                        |
+| D3  | CMS pages get a draft and a published version (A-052 with A-074): the editable rows are the draft; publish validates it, snapshots it into a PageRevision and points the page at it; schedule freezes the snapshot when scheduled; every public read uses only the live published revision; a draft slug change moves the live URL only on publish (with a redirect) and is reserved meanwhile; `hasUnpublishedChanges`, Discard changes, restore-to-draft through the sanitiser; pruning keeps the live and scheduled revisions; media usage counts the draft and every live or scheduled snapshot; the migration snapshots every PUBLISHED and SCHEDULED page. |
+| D4  | The outbox (A-129): an `OutboxEvent` row written with the business write (`outbox.enqueue(tx, …)`), one delivery path for the API (after the response, time-boxed, never worker-only topics) and the `outbox-drain` job (leased claim, fenced acknowledgement, back-off with jitter, DEAD plus an attention entry after a bounded number of attempts); handlers idempotent by key. The order follow-up (`Order.followUpAt`) stays the order's own outbox; the in-process bus survives only as a "drain now" hint.                                                                                                                                                |
+| D5  | Sign-in throttling (A-020): a failure never ends a session; per (account, client) cooldowns of 1, 2, 4 … 15 minutes after each 5 failures, the decision and the counter one atomic statement, the level decaying after 24 h; no account-wide lock (an attention entry when failures come from more than 10 clients in an hour); per-requester OTP budgets; audit rows and error logs from level 3; a SUPER_ADMIN or `npm run auth:clear-lock` clears a throttle; thresholds are env values.                                                                                                                                                                      |
+| D6  | Discount rules (A-167): CART-scope rules and FREE_SHIPPING are implemented; `appliedRuleIds` lists only rules that matched; no rule that cannot work is stored.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| D7  | Exports (A-175): customers, enquiries and the audit log as streamed, filtered, capped (422 `EXPORT_TOO_LARGE`), audited and rate-limited CSV with only what the list screens show.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| D8  | Enquiries and erasure (A-179): closed enquiries are anonymised 24 months after their last change by a leased job, and at account closure; `SearchQueryLog` gets a `customerId` index and closure removes or anonymises the customer's rows.                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| D9  | Renditions (storefront D76): new WebP-only labels for full-bleed slots (at least 1920 px, 2560 when the source allows) and a larger mobile one (about 1080 px), generated on upload and by a leased backfill job; a hero slide's optional portrait `mobileMediaId`.                                                                                                                                                                                                                                                                                                                                                                                              |
+| D10 | Allowed actions (UX-03): every order, shipment and return DTO in the admin carries `allowedActions`, computed from the transition tables the services enforce.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| D11 | Local jobs: `start-local-api.ps1` sets `JOBS_IN_PROCESS=true`, so every local API hosts the jobs until the admin's AG-4; production still refuses it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| D12 | Long work and compatibility: existing routes keep their status codes and shapes; the job form (`POST`/`GET /api/v1/admin/jobs`, `GET /api/v1/admin/jobs/{id}`, one `JobStatus` shape) is additive; older synchronous routes stay, deprecated until the admin's final pass (Phase 8).                                                                                                                                                                                                                                                                                                                                                                             |
 
 ---
 
@@ -150,9 +173,9 @@ they have no phase until then. A-026's staff-confirmed COD hold is waived by lea
 | [A-041](#a-041) | P1  | LIVE   | Shipment and return status writes are read-then-write; the compare-and-set helpers are never called                                                                | 4     |
 | [A-042](#a-042) | P1  | LIVE   | Two concurrent shipment creates ship the same units twice                                                                                                          | 4     |
 | [A-043](#a-043) | P1  | LIVE   | An RTO_DELIVERED or LOST parcel dead-ends the order                                                                                                                | 4     |
-| [A-044](#a-044) | P1  | LATENT | Late or out-of-order courier updates move a shipment backwards                                                                                                     | 4     |
-| [A-045](#a-045) | P1  | LATENT | Provider calls are retried blindly: the gateway's VALIDATION hole and the Shiprocket driver's POST retries                                                         | 4     |
-| [A-046](#a-046) | P1  | LATENT | The Shiprocket driver contradicts the published API (status codes, cancellation, order payload)                                                                    | 4     |
+| [A-044](#a-044) | P1  | LATENT | Late or out-of-order courier updates move a shipment backwards                                                                                                     | 10    |
+| [A-045](#a-045) | P1  | LATENT | Provider calls are retried blindly: the gateway's VALIDATION hole and the Shiprocket driver's POST retries                                                         | 10    |
+| [A-046](#a-046) | P1  | LATENT | The Shiprocket driver contradicts the published API (status codes, cancellation, order payload)                                                                    | 10    |
 | [A-047](#a-047) | P1  | LIVE   | No admin route can raise a return while customer returns are off, so the §22 process cannot run                                                                    | 5     |
 | [A-048](#a-048) | P1  | LATENT | After a return's refund executes, the order stays RETURN_REQUESTED and `paymentStatus` never moves                                                                 | 5     |
 | [A-049](#a-049) | P1  | LIVE   | A trashed product or deleted variant in a cart makes the whole cart, every cart write and checkout answer 404                                                      | 5     |
@@ -180,7 +203,7 @@ they have no phase until then. A-026's staff-confirmed COD hold is waived by lea
 | [A-071](#a-071) | P2  | LIVE   | The safe-link check is bypassed with a backslash (`/\evil.example`)                                                                                                | 7     |
 | [A-072](#a-072) | P2  | LIVE   | The password blocklist has 20 entries                                                                                                                              | 7     |
 | [A-073](#a-073) | P2  | LIVE   | R2 gaps: seven routes without a params schema, unvalidated queries, a 7-digit pincode, a coerced boolean                                                           | 8     |
-| [A-074](#a-074) | P2  | LIVE   | CMS revision restore skips the current sanitiser, writes the redirect before the rename, and blocks are unversioned                                                | 7     |
+| [A-074](#a-074) | P2  | LIVE   | CMS revision restore skips the current sanitiser, writes the redirect before the rename, and blocks are unversioned                                                | 5     |
 | [A-075](#a-075) | P2  | LATENT | Tax on successive partial refunds drifts above the line's tax                                                                                                      | 3     |
 | [A-076](#a-076) | P2  | LIVE   | CGST and SGST are not computed independently                                                                                                                       | 3     |
 | [A-077](#a-077) | P2  | LIVE   | `transition()` lets `context.data` override the target status; history is written outside the compare-and-set                                                      | 5     |
@@ -192,12 +215,12 @@ they have no phase until then. A-026's staff-confirmed COD hold is waived by lea
 | [A-083](#a-083) | P2  | LIVE   | Split persistence reads through the global client inside an interactive transaction (SUSPECTED pool pressure)                                                      | 3     |
 | [A-084](#a-084) | P2  | LIVE   | A failed order-status sync after a shipment write is never repaired                                                                                                | 4     |
 | [A-085](#a-085) | P2  | LIVE   | Duplicate shipped and delivered emails when two workers derive the same transition                                                                                 | 4     |
-| [A-086](#a-086) | P2  | LATENT | No provider-operation reconciliation; non-repeatable failures permanently block a shipment                                                                         | 4     |
+| [A-086](#a-086) | P2  | LATENT | No provider-operation reconciliation; non-repeatable failures permanently block a shipment                                                                         | 10    |
 | [A-087](#a-087) | P2  | LIVE   | `cancel()` promises CANCELLATION_REQUESTED for OUT_FOR_DELIVERY and UNDELIVERED, but the machine refuses it                                                        | 4     |
 | [A-088](#a-088) | P2  | LIVE   | NDRs are never resolved; acting on a stale one asks the courier to return a delivered parcel                                                                       | 4     |
-| [A-089](#a-089) | P2  | LATENT | The courier webhook is not mounted, the poller is never scheduled, and the MOCK courier is seeded active in production                                             | 4     |
+| [A-089](#a-089) | P2  | LATENT | The courier webhook is not mounted, the poller is never scheduled, and the MOCK courier is seeded active in production                                             | 4, 10 |
 | [A-090](#a-090) | P2  | LIVE   | Shipment timestamps are processing time; courier dates are parsed in the server's zone                                                                             | 4     |
-| [A-091](#a-091) | P2  | LATENT | Shiprocket NDR, AWB, manifest and serviceability mismatches; token memo, `Retry-After`, webhook URL keyword, scan dedupe keys                                      | 4     |
+| [A-091](#a-091) | P2  | LATENT | Shiprocket NDR, AWB, manifest and serviceability mismatches; token memo, `Retry-After`, webhook URL keyword, scan dedupe keys                                      | 10    |
 | [A-092](#a-092) | P2  | LIVE   | The cart `If-Match` check is check-then-write                                                                                                                      | 5     |
 | [A-093](#a-093) | P2  | LIVE   | Guest-to-customer cart merge is not atomic                                                                                                                         | 5     |
 | [A-094](#a-094) | P2  | LIVE   | `hashCustomization` drops nested keys                                                                                                                              | 5     |
@@ -212,7 +235,7 @@ they have no phase until then. A-026's staff-confirmed COD hold is waived by lea
 | [A-103](#a-103) | P2  | LIVE   | BC-6: the sitemap lists hidden, scheduled and unreachable pages; arbitrary page numbers fill the cache                                                             | 2     |
 | [A-104](#a-104) | P2  | LIVE   | BC-4, BC-11 and BC-12 (and optional BC-8, BC-9) are still open                                                                                                     | 2     |
 | [A-105](#a-105) | P2  | LIVE   | Trashed PRIMARY images still render on product cards                                                                                                               | 5     |
-| [A-106](#a-106) | P2  | LIVE   | Sixteen lists accept `sort`/`order` and ignore them                                                                                                                | 8     |
+| [A-106](#a-106) | P2  | LIVE   | Sixteen lists accept `sort`/`order` and ignore them                                                                                                                | 5     |
 | [A-107](#a-107) | P2  | LIVE   | The ordering helper's `id ASC` tie-break defeats indexes; `page` has no upper bound                                                                                | 6     |
 | [A-108](#a-108) | P2  | LIVE   | Missing indexes on request-path lookups (`Payment.providerOrderId`, `SlugRedirect.fromSlug`, `CouponRedemption`)                                                   | 6     |
 | [A-109](#a-109) | P2  | LIVE   | Admin list and report sort keys are unindexed; `Order.orderNumber` is indexed twice                                                                                | 6     |
@@ -221,7 +244,7 @@ they have no phase until then. A-026's staff-confirmed COD hold is waived by lea
 | [A-112](#a-112) | P2  | LIVE   | Per-row statements in admin bulk paths and jobs, including a database lookup in a controller                                                                       | 6     |
 | [A-113](#a-113) | P2  | LIVE   | Unbounded reads on growing tables                                                                                                                                  | 6     |
 | [A-114](#a-114) | P2  | LIVE   | No retention for operational tables; the purge helpers are never called; stuck jobs are never recovered                                                            | 5     |
-| [A-115](#a-115) | P2  | LIVE   | R5 gaps: lists without paging, silent caps, ignored paging parameters, two `totalPages` rules                                                                      | 8     |
+| [A-115](#a-115) | P2  | LIVE   | R5 gaps: lists without paging, silent caps, ignored paging parameters, two `totalPages` rules                                                                      | 5     |
 | [A-116](#a-116) | P2  | LIVE   | Cart cleanup can starve behind empty or long-TTL carts                                                                                                             | 5     |
 | [A-117](#a-117) | P2  | LIVE   | Unique keys that never fire because of NULL columns; AWB numbers are not unique                                                                                    | 6     |
 | [A-118](#a-118) | P2  | LATENT | `ON DELETE CASCADE` would erase payments, refunds, transfers and the stock ledger                                                                                  | 6     |
@@ -234,7 +257,7 @@ they have no phase until then. A-026's staff-confirmed COD hold is waived by lea
 | [A-125](#a-125) | P2  | LIVE   | The traceId is missing from service logs and is not propagated to outbound calls, events or jobs                                                                   | 7     |
 | [A-126](#a-126) | P2  | LIVE   | There are no metrics                                                                                                                                               | 7     |
 | [A-127](#a-127) | P2  | LIVE   | `/ready` checks no migrations, has no deadline and does not flip during shutdown                                                                                   | 7     |
-| [A-128](#a-128) | P2  | LIVE   | The audit trail is thin: 22 admin writes unaudited, few diffs, rows dropped on error                                                                               | 7     |
+| [A-128](#a-128) | P2  | LIVE   | The audit trail is thin: 22 admin writes unaudited, few diffs, rows dropped on error                                                                               | 5     |
 | [A-129](#a-129) | P2  | LIVE   | The in-process event bus has no outbox, retry or dead letter                                                                                                       | 5     |
 | [A-130](#a-130) | P2  | LIVE   | A slow Redis has no circuit breaker                                                                                                                                | 6     |
 | [A-131](#a-131) | P2  | LIVE   | Workers can serve staler data than §42 states                                                                                                                      | 6     |
@@ -257,8 +280,8 @@ they have no phase until then. A-026's staff-confirmed COD hold is waived by lea
 | [A-148](#a-148) | P2  | LIVE   | Business-rule refusals are sent as 403 `FORBIDDEN`                                                                                                                 | 8     |
 | [A-149](#a-149) | P2  | LIVE   | Error codes and statuses are inconsistent for the same condition                                                                                                   | 8     |
 | [A-150](#a-150) | P2  | LIVE   | A failing CSV export returns 200 with a header-only file                                                                                                           | 5     |
-| [A-151](#a-151) | P2  | LIVE   | Raw Prisma rows in responses; the CMS and content DTOs are not in `shared/`                                                                                        | 8     |
-| [A-152](#a-152) | P2  | LIVE   | Shipping pincode ranges are write-only, and overlapping ranges resolve nondeterministically                                                                        | 8     |
+| [A-151](#a-151) | P2  | LIVE   | Raw Prisma rows in responses; the CMS and content DTOs are not in `shared/`                                                                                        | 5     |
+| [A-152](#a-152) | P2  | LIVE   | Shipping pincode ranges are write-only, and overlapping ranges resolve nondeterministically                                                                        | 4     |
 | [A-153](#a-153) | P2  | LIVE   | The resolver answers 422 to a malformed path, which the storefront treats as an outage                                                                             | 2     |
 | [A-154](#a-154) | P2  | LIVE   | The OpenAPI document is invalid for auth and thin on errors and paging                                                                                             | 8     |
 | [A-155](#a-155) | P2  | LIVE   | OpenAPI debt is 172 routes (39 %) and the ratchet has four routes of slack                                                                                         | 2, 8  |
@@ -272,22 +295,22 @@ they have no phase until then. A-026's staff-confirmed COD hold is waived by lea
 | [A-163](#a-163) | P1  | LATENT | Route transfers are recorded PROCESSED unless Razorpay said `failed`, and transfer webhooks overwrite a leg's status in any order                                  | 3     |
 | [A-164](#a-164) | P2  | LIVE   | Split account and split rule edits check `version` on a read: two concurrent edits both land                                                                       | 3     |
 | [A-165](#a-165) | P2  | LIVE   | A refund's failed restock is only logged, and the refund is marked restocked all the same                                                                          | 5     |
-| [A-166](#a-166) | P2  | LATENT | Courier quotes and bookings ignore the admin's strategy, `force` and `courierId`; a failed quote is a 500; journal statuses outside the union                      | 4     |
+| [A-166](#a-166) | P2  | LATENT | Courier quotes and bookings ignore the admin's strategy, `force` and `courierId`; a failed quote is a 500; journal statuses outside the union                      | 4, 10 |
 | [A-167](#a-167) | P1  | LIVE   | CART-scope discount rules and FREE_SHIPPING rule actions are accepted and never applied; every loaded rule is reported as applied                                  | 5     |
 | [A-168](#a-168) | P2  | LIVE   | Cart, checkout and wishlist loose ends: a billing-only edit drops the saved shipping address, stats count deleted lists, a hard-coded 6 h                          | 5     |
-| [A-169](#a-169) | P2  | LIVE   | Recently viewed is never recorded through the API: its `record` handler has no route                                                                               | 8     |
-| [A-170](#a-170) | P2  | LIVE   | Navigation, product-relation and tier-price admin writes carry no version: the last save silently wins                                                             | 8     |
-| [A-171](#a-171) | P2  | LIVE   | `GET /admin/pricing/settings` does not return `shippingTaxClassCode`, which the PUT accepts                                                                        | 8     |
-| [A-172](#a-172) | P2  | LIVE   | Cart clean-up has no dry run: it changes carts at once, with thresholds as low as an hour                                                                          | 8     |
+| [A-169](#a-169) | P2  | LIVE   | Recently viewed is never recorded through the API: its `record` handler has no route                                                                               | 5     |
+| [A-170](#a-170) | P2  | LIVE   | Navigation, product-relation and tier-price admin writes carry no version: the last save silently wins                                                             | 5     |
+| [A-171](#a-171) | P2  | LIVE   | `GET /admin/pricing/settings` does not return `shippingTaxClassCode`, which the PUT accepts                                                                        | 5     |
+| [A-172](#a-172) | P2  | LIVE   | Cart clean-up has no dry run: it changes carts at once, with thresholds as low as an hour                                                                          | 5     |
 | [A-173](#a-173) | P2  | LIVE   | Business enquiries have no quote, no history and no link to the order they become (product decision)                                                               | —     |
 | [A-174](#a-174) | P2  | LIVE   | Staff cannot create an order: every order starts at the storefront checkout (product decision)                                                                     | —     |
-| [A-175](#a-175) | P2  | LIVE   | Three permission codes guard nothing: customer, enquiry and audit exports have no endpoint                                                                         | 8     |
+| [A-175](#a-175) | P2  | LIVE   | Three permission codes guard nothing: customer, enquiry and audit exports have no endpoint                                                                         | 5     |
 | [A-176](#a-176) | P2  | LIVE   | The cache's invalidation epoch never expires, and production Redis was set to evict rate-limit counters                                                            | 2     |
 | [A-177](#a-177) | P2  | LIVE   | Every rendition is stored twice, in the source format and as WebP; only WebP is shown                                                                              | 6     |
-| [A-178](#a-178) | P2  | LIVE   | The admin session list shows the latest renewal as the sign-in and never a last use; logout-all counts tokens                                                      | 7     |
+| [A-178](#a-178) | P2  | LIVE   | The admin session list shows the latest renewal as the sign-in and never a last use; logout-all counts tokens                                                      | 5     |
 | [A-179](#a-179) | P2  | LIVE   | Closing an account leaves the person's details in enquiries (no retention rule) and in logs nothing purges yet                                                     | 5     |
 | [A-180](#a-180) | P2  | LIVE   | A deploy serves the previous release's cached DTO shapes until their TTL runs out                                                                                  | 3     |
-| [A-181](#a-181) | P1  | LATENT | Courier webhook events repeat the flaws Phase 3 removed from Razorpay's: colliding duplicate ids, swallowed inserts, a replay that clears a live lock, no re-drive | 4     |
+| [A-181](#a-181) | P1  | LATENT | Courier webhook events repeat the flaws Phase 3 removed from Razorpay's: colliding duplicate ids, swallowed inserts, a replay that clears a live lock, no re-drive | 10    |
 | [A-182](#a-182) | P1  | LIVE   | Generated customer codes can collide or be guessed: coupon codes from `Math.random()` with a check-then-create, referral codes of 32 bits with no retry            | 5     |
 | [A-183](#a-183) | P2  | LIVE   | A cash-on-delivery order gets no confirmation email, and the only template says the payment was received                                                           | 5     |
 | [A-184](#a-184) | P2  | LIVE   | The test database template is fingerprinted without the code its seed runs, so a stale template can seed tests with old code                                       | 8     |
@@ -815,7 +838,7 @@ P1 · shipments · LIVE · CONFIRMED · Phase 4
 ### A-044
 
 **Late or out-of-order courier updates move a shipment backwards.**
-P1 · shipments · LATENT (courier webhooks and polls) · CONFIRMED · Phase 4
+P1 · shipments · LATENT (courier webhooks and polls) · CONFIRMED · Phase 10 (moved from Phase 4: lead decision D1, Phases 4–5; courier updates only)
 
 - **Evidence.** `backend/src/modules/fulfilment/shipmentStateMachine.ts:24`, `:26-28` allow backward edges (OUT_FOR_DELIVERY → IN_TRANSIT, RTO_INITIATED → IN_TRANSIT, …) and `:23` gives IN_TRANSIT no RTO_DELIVERED edge; `backend/src/modules/fulfilment/tracking.service.ts:241` stores our clock as the provider time and `:264` checks only the edge.
 - **Impact.** A late "in transit" scan lands after "RTO initiated" and is accepted; the next day "RTO delivered" is an illegal edge and is ignored, so the shipment is stuck IN_TRANSIT and the order SHIPPED forever; OUT_FOR_DELIVERY → IN_TRANSIT regressions are visible to the customer.
@@ -825,7 +848,7 @@ P1 · shipments · LATENT (courier webhooks and polls) · CONFIRMED · Phase 4
 ### A-045
 
 **Provider calls are retried blindly: the gateway's VALIDATION hole and the Shiprocket driver's POST retries.**
-P1 · shipping provider · LATENT · CONFIRMED · Phase 4
+P1 · shipping provider · LATENT · CONFIRMED · Phase 10 (moved from Phase 4: lead decision D1, Phases 4–5; provider calls only)
 
 - **Evidence.** `backend/src/modules/fulfilment/providerGateway.service.ts:189-195` treats a FAILED/VALIDATION journal row as "safe to repeat" and then runs the call unclaimed (`:206-209`, `:227-228`); `backend/src/drivers/shipping/shiprocket.shipping.driver.UNVERIFIED.ts:323`, `:353`, `:362-363`, `:370` retry every method up to `SHIPPING_MAX_RETRIES` (2) on TIMEOUT and TRANSPORT (`backend/src/drivers/shipping/shipping.driver.ts:48-50`, `backend/src/config/env.ts:320-321`); PROJECT_CONTEXT §19: "A timed-out shipping call is never retried blindly".
 - **Impact.** After one validation failure, a later timeout is retried with nothing recorded; within one journaled operation the driver re-sends create-order, AWB, pickup, cancel and NDR POSTs after a timeout — duplicate courier orders, AWBs and pickups ("a duplicate wardrobe on a lorry"), and up to ~61 s per request.
@@ -835,7 +858,7 @@ P1 · shipping provider · LATENT · CONFIRMED · Phase 4
 ### A-046
 
 **The Shiprocket driver contradicts the published API (status codes, cancellation, order payload).**
-P1 · Shiprocket · LATENT · CONFIRMED against apidocs.shiprocket.in (Appendix I) · Phase 4
+P1 · Shiprocket · LATENT · CONFIRMED against apidocs.shiprocket.in (Appendix I) · Phase 10 (moved from Phase 4: lead decision D1, Phases 4–5; the Shiprocket driver)
 
 - **Evidence.** Status map: `backend/src/modules/fulfilment/shipmentStateMachine.ts:106`, `:114`, `:117`, `:150` map 15 → UNDELIVERED and 19 → OUT_FOR_DELIVERY (published: 15 Pickup Rescheduled, 19 Out For Pickup) and the webhook reads `current_status_id` (`shiprocket.shipping.driver.UNVERIFIED.ts:786`), a different code space from the published table. Cancellation: `:683` treats any 2xx with a message as cancelled and a documented 204 No Content as refused (`shipment.service.ts:754-757`). Order payload: an empty `billing_email` for registered customers (`shipment.service.ts:930`, driver `:421`), the pickup location id instead of its name (`shipment.service.ts:936`, driver `:738`), 0.5 cm dimensions when none are given (`shipment.service.ts:362`, `shipping.driver.ts:302`; the docs require more than 0.5), `sub_total` ignoring `codAmountPaise` (driver `:446-447`), forward-order fields sent to the return-order endpoint (`:472`), country `IN` instead of `India` (`:420`).
 - **Impact.** "Out for pickup" scans tell customers the parcel is out for delivery; successful cancellations are reported as refused and messages are read as success; registered customers' orders are refused; COD parcels collect the wrong amount; return pickups cannot be created.
@@ -994,7 +1017,7 @@ P1 · pricing · LIVE · CONFIRMED · Phase 5 (found during the Phase 1 coverage
 
 ### A-181
 
-**Courier webhook events repeat the flaws Phase 3 removed from Razorpay's.** P1 · shipping, webhooks · LATENT (the courier webhook is not mounted yet, A-089) · CONFIRMED · Phase 4 (found by the Phase 3 bug-class sweep, classes 2, 3, 5, 7)
+**Courier webhook events repeat the flaws Phase 3 removed from Razorpay's.** P1 · shipping, webhooks · LATENT (the courier webhook is not mounted yet, A-089) · CONFIRMED · Phase 10 (moved from Phase 4: lead decision D1, Phases 4–5; the courier webhook) (found by the Phase 3 bug-class sweep, classes 2, 3, 5, 7)
 
 - **Evidence.** `backend/src/modules/fulfilment/tracking.service.ts:87` stores a redelivery as `${providerEventId}:dup:${Date.now()}` (two in one millisecond collide; A-012's sibling) and `:95` swallows that insert's failure (`.catch(() => undefined)`); `:111-114` answers a failed first insert `DUPLICATE`, so the courier stops redelivering an event never stored; `:134` replay writes RECEIVED and clears `processingLockedAt` with a plain update, taking a live worker's lock; `:145`, `:160-187` use the old `webhookEventRepository.claim`/`release` (`backend/src/repositories/payment.repository.ts:921-935`, an unpredicated status write, the one exception `tests/predicated-writes.test.ts` allows); nothing re-drives a courier event that failed or whose processor died (A-033's re-driver covers Razorpay only).
 - **Impact.** Once Shiprocket's webhook is mounted, courier updates can be lost (never stored, yet acknowledged), processed twice (a replay beside a live worker) or never retried, and parcels then show stale statuses.
@@ -1145,7 +1168,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-074
 
-**CMS revision restore skips the current sanitiser, writes the redirect before the rename, and blocks are unversioned.** P2 · CMS · LIVE · CONFIRMED · Phase 7
+**CMS revision restore skips the current sanitiser, writes the redirect before the rename, and blocks are unversioned.** P2 · CMS · LIVE · CONFIRMED · Phase 5 (moved from Phase 7: lead decision D1, Phases 4–5; with A-052)
 
 - **Evidence.** `backend/src/modules/cms/page.service.ts:470` replaces blocks with stored `configJson` without `blockValidator.validate` and today's iframe allowlist; `:451` records the slug redirect before the page update (unlike `update()`, `:125`); `:228` updates blocks without a version.
 - **Impact.** A security response (removing an iframe host) is undone by restoring an older revision; a failed restore leaves an orphan redirect; two editors on one block overwrite each other.
@@ -1253,7 +1276,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-086
 
-**No provider-operation reconciliation; non-repeatable failures permanently block a shipment.** P2 · shipping provider · LATENT · CONFIRMED · Phase 4
+**No provider-operation reconciliation; non-repeatable failures permanently block a shipment.** P2 · shipping provider · LATENT · CONFIRMED · Phase 10 (moved from Phase 4: lead decision D1, Phases 4–5; provider calls only)
 
 - **Evidence.** `backend/src/modules/fulfilment/providerGateway.service.ts:193`, `:299`; `backend/src/repositories/shipment.repository.ts:434` (`findUnfinished`, unused).
 - **Impact.** After a 429, 401 or DNS failure `createOrder` answers 409 forever although the courier did nothing; the only way out (cancel and re-create) causes the duplicate the journal exists to prevent; crashed calls stay PENDING forever.
@@ -1280,7 +1303,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-089
 
-**The courier webhook is not mounted, the poller is never scheduled, and the MOCK courier is seeded active in production.** P2 · shipping wiring · LATENT · CONFIRMED · Phase 4
+**The courier webhook is not mounted, the poller is never scheduled, and the MOCK courier is seeded active in production.** P2 · shipping wiring · LATENT · CONFIRMED · Phase 4 (the MOCK courier in production) and Phase 10 (the courier webhook and the poller): lead decision D1, Phases 4–5
 
 - **Evidence.** `backend/src/modules/fulfilment/tracking.service.ts:47` documents `POST /api/v1/webhooks/shipping/:providerCode`, but only `/razorpay` is mounted (`backend/src/routes/order.routes.ts:645`); `tracking.service.ts:373` `syncStale` has no caller; `backend/prisma/seed/32-shipping-providers.ts:24-27` seeds MOCK active in every environment with the public token `mock.shipping.driver.ts:42`; `backend/src/repositories/shipment.repository.ts:51-52` match AWB and reference without the provider.
 - **Impact.** No courier event can arrive (the go-live check "confirm a real webhook is received" cannot be met); an admin can pick a demo courier in production; once the route is mounted, anyone with the source can move any shipment through the MOCK token.
@@ -1298,7 +1321,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-091
 
-**Shiprocket NDR, AWB, manifest and serviceability mismatches; token memo, `Retry-After`, webhook URL keyword, scan dedupe keys.** P2 · Shiprocket · LATENT · CONFIRMED against the published collection · Phase 4
+**Shiprocket NDR, AWB, manifest and serviceability mismatches; token memo, `Retry-After`, webhook URL keyword, scan dedupe keys.** P2 · Shiprocket · LATENT · CONFIRMED against the published collection · Phase 10 (moved from Phase 4: lead decision D1, Phases 4–5; the Shiprocket driver)
 
 - **Evidence.** `backend/src/drivers/shipping/shiprocket.shipping.driver.UNVERIFIED.ts:155`, `:692`, `:700`, `:704`, `:710`, `:715`, `:724` (NDR path, fields, action values, 202 success); `:556-557` (AWB fields not in the response); `:488-494`, `:520` (serviceability without dimensions; a rating read as a capability); `:252` vs `providerGateway.service.ts:46`, `:97` (a 10-day token on a driver rebuilt every minute); `:302` (no `Retry-After`); seeded code `SHIPROCKET` in the planned URL (`32-shipping-providers.ts:32`) although the docs forbid the keyword; `:632` (dedupe key includes the row index of a newest-first list).
 - **Impact.** NDR decisions never reach the courier; shipping cost and ETA stay empty; pickups may be refused without a manifest; bulky parcels are under-quoted; needless logins; every poll duplicates the customer-visible timeline.
@@ -1433,7 +1456,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-106
 
-**Sixteen lists accept `sort`/`order` and ignore them.** P2 · API quality · LIVE · CONFIRMED · Phase 8
+**Sixteen lists accept `sort`/`order` and ignore them.** P2 · API quality · LIVE · CONFIRMED · Phase 5 (moved from Phase 8: lead decision D1, Phases 4–5; the admin needs it)
 
 - **Evidence.** `backend/src/modules/catalog-admin/collection.admin.service.ts:85` hard-codes its order although `collection.repository.ts:44` honours `sort`; same for brands (`brand.admin.service.ts:45`), pricing lists (`pricingAdmin.service.ts:76`), CMS pages (`page.repository.ts:56`) and others; meanwhile `repositories/helpers.ts:42` answers 422 for an unknown sort elsewhere. The admin's Collections sort does nothing (`admin_clearwood/src/features/catalog/collections/collections-screen.tsx:58`, `:75`).
 - **Impact.** Sort arrows over rows that do not move; collection pickers are not alphabetical; R5 is inconsistent.
@@ -1514,7 +1537,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-115
 
-**R5 gaps: lists without paging, silent caps, ignored paging parameters, two `totalPages` rules.** P2 · API (R5) · LIVE · CONFIRMED · Phase 8
+**R5 gaps: lists without paging, silent caps, ignored paging parameters, two `totalPages` rules.** P2 · API (R5) · LIVE · CONFIRMED · Phase 5 (moved from Phase 8: lead decision D1, Phases 4–5; the admin needs it)
 
 - **Evidence.** Silent caps: `pricingAdmin.service.ts:169` (500 members), `:624` (1,000 pincodes), `coupon.redemption.service.ts:133` (200), `payment.repository.ts:343-355` (200); `GET /admin/auth/sessions` (no paging, `shared/src/schemas/auth.ts:248-250`); validated then ignored: `shared/src/schemas/storefront.ts:205` with `storefront.facade.ts:357`, `variant.admin.service.ts:210`; public FAQs have `limit` without `page` (`shared/src/schemas/cms.ts:278`); `shared/src/types/api.ts:53` vs `storefront.controller.ts:74` disagree on an empty list's `totalPages`; 31 admin and 14 public array endpoints return no meta (Appendix F).
 - **Impact.** An admin sees the first 500 group members or 200 redemptions with no hint of more; FAQs beyond 100 are unreachable; clients cannot treat `meta` uniformly; the OpenAPI contract of `/catalog/collections` is false.
@@ -1631,7 +1654,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-128
 
-**The audit trail is thin: 22 admin writes unaudited, few diffs, rows dropped on error.** P2 · audit · LIVE · CONFIRMED · Phase 7
+**The audit trail is thin: 22 admin writes unaudited, few diffs, rows dropped on error.** P2 · audit · LIVE · CONFIRMED · Phase 5 (moved from Phase 7: lead decision D1, Phases 4–5; the admin needs it)
 
 - **Evidence.** Appendix E lists the 22 admin write routes with no audit call (shipping zones, rates and pincodes, return reject and receive, default variant, reindex, synonyms, collection evaluation, presign …); only 10 of 195 audit call sites carry `changes` and 7 of 86 updates have a before/after diff (`pricing.controller.ts:252-255`); the "before" is read outside the write (`catalogAdmin.controller.ts:538-539`); `audit.service.ts:130` `withAudit` has no caller; failures are swallowed (`audit.service.ts:101-104`); the list cannot filter by request id or IP (`auditLog.repository.ts:18`).
 - **Impact.** "Who changed this shipping rate, from what, from where" is unanswerable for many money-affecting writes.
@@ -1840,7 +1863,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-151
 
-**Raw Prisma rows in responses; the CMS and content DTOs are not in `shared/`.** P2 · contract · LIVE · CONFIRMED (live) · Phase 8
+**Raw Prisma rows in responses; the CMS and content DTOs are not in `shared/`.** P2 · contract · LIVE · CONFIRMED (live) · Phase 5 (moved from Phase 8: lead decision D1, Phases 4–5; BC-39)
 
 - **Evidence.** Live `/content/stores` rows carry `openingHoursJson` as a string, `mediaIdsJson`, `deletedAt`, `version`; both clients parse them (`frontend_clearwood/src/lib/cms/records.ts:118`, `admin_clearwood/src/features/pricing/promotions-api.ts:80`, `admin_clearwood/src/features/content/api.ts:8`); `shared/src/types` has no CMS, content or settings types (the storefront's DECISIONS D13 asks for them).
 - **Impact.** D3's storage format is the public API: renaming a column silently breaks both clients; internals leak.
@@ -1849,7 +1872,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-152
 
-**Shipping pincode ranges are write-only, and overlapping ranges resolve nondeterministically.** P2 · API · LIVE · CONFIRMED · Phase 8
+**Shipping pincode ranges are write-only, and overlapping ranges resolve nondeterministically.** P2 · API · LIVE · CONFIRMED · Phase 4 (moved from Phase 8: lead decision D1, Phases 4–5; the admin needs it, ADM-22)
 
 - **Evidence.** `backend/src/routes/pricing.routes.ts:673` is the only ranges route (POST); `admin_clearwood/src/features/pricing/delivery-dialogs.tsx:335` notes "the API has no list of ranges"; `backend/src/modules/pricing/shipping.service.ts:60`, `:65` pick the first active range with no order.
 - **Impact.** A mistaken range (zone, COD, ETA for a whole band) can be neither seen nor removed.
@@ -1967,7 +1990,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-166
 
-**Courier quotes and bookings ignore what the admin chose, and a failed quote is a server error.** P2 · fulfilment · LATENT (courier API paths; the seeded MOCK courier reaches them locally) · CONFIRMED · Phase 4 (found during the Phase 1 coverage work)
+**Courier quotes and bookings ignore what the admin chose, and a failed quote is a server error.** P2 · fulfilment · LATENT (courier API paths; the seeded MOCK courier reaches them locally) · CONFIRMED · Phase 4 (what manual shipping reaches: a hand-entered AWB, an inactive pickup location, `force` on cancel) and Phase 10 (courier quotes, `courierStrategy`, `courierId`, the operation statuses): lead decision D1, Phases 4–5 (found during the Phase 1 coverage work)
 
 - **Evidence**
   - `backend/src/modules/fulfilment/shipment.service.ts:472-476` — a failed quote is logged and the raw `ProviderError` rethrown, against the comment above it; it never passes `toAppError` (`providerGateway.service.ts:273`), so the API answers 500 `INTERNAL_SERVER_ERROR` with the courier's message in `details.hint` outside production (`backend/src/middleware/errorHandler.ts:170`).
@@ -1996,7 +2019,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-169
 
-**Recently viewed is never recorded through the API: its `record` handler has no route.** P2 · storefront API · LIVE · CONFIRMED · Phase 8 (found during the Phase 1 coverage work)
+**Recently viewed is never recorded through the API: its `record` handler has no route.** P2 · storefront API · LIVE · CONFIRMED · Phase 5 (moved from Phase 8: lead decision D1, Phases 4–5; the storefront needs it) (found during the Phase 1 coverage work)
 
 - **Evidence.** `backend/src/controllers/cart.controller.ts:359` defines `recentlyViewedController.record`; `backend/src/routes/cart.routes.ts:603`, `:609` mount only `list` and `clear`, and nothing else calls `recentlyViewedService.record`. The sign-in merge and the per-owner cap work on rows nothing can create.
 - **Impact.** The storefront's "recently viewed" list is always empty; the feature, its merge and its cap are dead code that tests can reach only by calling the service.
@@ -2005,7 +2028,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-170
 
-**Navigation, product-relation and tier-price admin writes carry no version: the last save silently wins.** P2 · admin API, concurrency · LIVE · CONFIRMED · Phase 8 (from the admin's risk register, recorded in Phase 2)
+**Navigation, product-relation and tier-price admin writes carry no version: the last save silently wins.** P2 · admin API, concurrency · LIVE · CONFIRMED · Phase 5 (moved from Phase 8: lead decision D1, Phases 4–5; the admin needs it)
 
 - **Evidence.** `PATCH /api/v1/admin/navigation/items/{id}` (`backend/src/routes/content.routes.ts:379-385`, `navigationItemUpdateSchema` at `shared/src/schemas/cms.ts:452`), `POST /api/v1/admin/navigation/{key}/reorder` (`content.routes.ts:411-417`, `cmsReorderSchema`), `PUT /api/v1/admin/catalog/products/{id}/relations` (`backend/src/routes/adminCatalog.routes.ts:1093-1099`, `productRelationsSchema` at `shared/src/schemas/catalogAdmin.ts:426`) and `PATCH /api/v1/admin/pricing/tier-prices/{id}` (`backend/src/routes/pricing.routes.ts:459-465`, `tierPriceUpdateSchema` at `shared/src/schemas/pricing.ts:256`) take no `version`, and `NavigationMenu`, `NavigationItem`, `ProductRelation` and `TierPrice` (`backend/prisma/schema.prisma:1068`, `:1079`, `:707`, `:892`) have no version column, while products, carts, wishlists and enquiries answer a stale write with 409 `STALE_RESOURCE` (`repositories/versioned.updateVersioned`). Reported by the admin as C4 (`admin_clearwood/docs/CURRENT_STATE.md` §5).
 - **Impact.** Two admins editing one menu, one product's related products or one tier price overwrite each other without a word; a reorder sent from a stale list can undo an item another admin just added or moved. Rare with few admins, but silent.
@@ -2014,7 +2037,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-171
 
-**`GET /admin/pricing/settings` does not return `shippingTaxClassCode`, which the PUT accepts.** P2 · admin API · LIVE · CONFIRMED · Phase 8 (from the admin's risk register, recorded in Phase 2)
+**`GET /admin/pricing/settings` does not return `shippingTaxClassCode`, which the PUT accepts.** P2 · admin API · LIVE · CONFIRMED · Phase 5 (moved from Phase 8: lead decision D1, Phases 4–5; the admin needs it)
 
 - **Evidence.** `shared/src/schemas/pricing.ts:493` — `pricingSettingsSchema.shippingTaxClassCode`, which `PUT /api/v1/admin/pricing/settings` stores as `pricing.shipping_tax_class_code` (`backend/src/modules/pricing/pricingAdmin.service.ts:722`); the GET answers `PricingSettings` (`shared/src/types/pricing.ts:120-130`), built by `backend/src/modules/pricing/pricingContext.loader.ts:93-110`, which resolves the class into `shippingTaxRateBp` and drops its code. Reported by the admin as C8.
 - **Impact.** The pricing settings form cannot show which tax class shipping uses, so a save either re-sends a guess or leaves the field out; the rate alone does not name the class.
@@ -2023,7 +2046,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-172
 
-**Cart clean-up has no dry run: it changes carts at once, with thresholds as low as an hour.** P2 · admin API, cart · LIVE · CONFIRMED · Phase 8 (from the admin's risk register, recorded in Phase 2)
+**Cart clean-up has no dry run: it changes carts at once, with thresholds as low as an hour.** P2 · admin API, cart · LIVE · CONFIRMED · Phase 5 (moved from Phase 8: lead decision D1, Phases 4–5; the admin needs it, ADM-40)
 
 - **Evidence.** `POST /api/v1/admin/carts/cleanup` (`backend/src/routes/cart.routes.ts:961-966`) validates `cartCleanupSchema` (`shared/src/schemas/cart.ts:208-212`: `abandonAfterHours` from 1, `expireGuestAfterDays` and `expireCustomerAfterDays` from 1, no `dryRun`) and runs `cartExpiryService.cleanup` (`backend/src/modules/cart/cartExpiry.service.ts:51-75`), which marks carts ABANDONED and EXPIRED in batches of 500 and answers only the counts. Nothing moves a cart back. Reported by the admin as C9 (accepted there behind an explicit acknowledgement).
 - **Impact.** One mistyped threshold changes thousands of carts before anyone sees a number; with A-051 (cleanup detaches every cart it marks from its owner) each of those shoppers comes back to an empty cart.
@@ -2050,7 +2073,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-175
 
-**Three permission codes guard nothing: customer, enquiry and audit exports have no endpoint.** P2 · RBAC · LIVE · CONFIRMED · Phase 8 (from the admin's risk register, recorded in Phase 2)
+**Three permission codes guard nothing: customer, enquiry and audit exports have no endpoint.** P2 · RBAC · LIVE · CONFIRMED · Phase 5 (moved from Phase 8: lead decision D1, Phases 4–5; D7, ADM-41)
 
 - **Evidence.** `shared/src/enums.ts:1427`, `:1449`, `:1461` define `order.customer.export`, `lead.enquiry.export` and `system.audit.export` in `PERMISSION_CODES`; no route requires any of them (`order.customer.block`, `:1426`, got its route with AG-1 in Phase 2, `fc5f5e2`). Reported by the admin as S2.
 - **Impact.** The role editor offers permissions that do nothing, so an admin who grants "export customers" believes it is controlled, and a future export would ship under a code roles already hold.
@@ -2077,7 +2100,7 @@ P2 items are written compactly: evidence, impact, fix, test.
 
 ### A-178
 
-**The admin session list shows the latest renewal as the sign-in and never a last use; logout-all counts tokens, not sessions.** P2 · sessions · LIVE · CONFIRMED · Phase 7 (found during Phase 2, BC-27)
+**The admin session list shows the latest renewal as the sign-in and never a last use; logout-all counts tokens, not sessions.** P2 · sessions · LIVE · CONFIRMED · Phase 5 (moved from Phase 7: lead decision D1, Phases 4–5; the admin needs it, UX-77) (found during Phase 2, BC-27)
 
 - **Evidence.** Rotation marks the presented token used and never revoked (`backend/src/repositories/refreshToken.repository.ts:39-44`), so a live session keeps one unrevoked row per renewal. `listFamilies` (`:74`) keeps each family's newest row, and `admin-auth.service.ts:550` and `:552` answer that row's `createdAt` as the session's `createdAt` and its `usedAt` - always null on the newest row - as `lastUsedAt`. `logoutAll` (`admin-auth.service.ts:352-358`) answers the `updateMany` row count as `sessionsRevoked` (`adminAuth.controller.ts:62`).
 - **Impact.** The admin's "where am I signed in" screen dates every renewed session from its latest renewal, never shows a last use, and logout-all reports more sessions ended than existed. Display only: no session survives that should not.
@@ -2289,6 +2312,82 @@ table of classes is in the phase report; findings outside them are A-181 – A-1
 | M8 (the gate)       | `af2a10f`            | `query-budgets.test.ts`: 2 (the admin order detail issued 49 queries over its ceiling of 48: two reversal aggregates per Route leg; checkout init was measured on a cold settings cache) | Found by the Phase 3 full-suite gate; no AUDIT id                                                                                                                    |
 | A-139 (part)        | `097e63a`            | the Phase 3 coverage run: `tax.service.ts` at 60 % of lines; what stayed uncovered had no caller                                                                                         | The place of supply is the engine's; the rest of A-139 stays in Phase 8                                                                                              |
 | coverage (the gate) | `9870b75`, `b9ba471` | the Phase 3 coverage run: `server.ts` and `worker.ts` 0 %, `jobs/definitions.ts` 78 %, `drivers/payment/index.ts` 79 %, the mock driver 82 %, `drivers/cache/index.ts` 73 %              | The entry points are booted as processes (`process-entry.test.ts`) and left out of in-process coverage; every other file Phase 3 touched is at 86 % of lines or more |
+
+### Phases 4–5 — the shop that runs today (from 2026-12-08)
+
+The brief is `clearwood-next/07-BACKEND-PHASES-4-5-PROMPT.txt`; the lead's decisions D1 – D12 are in
+§3. Work happens on branch `phase45` (worktree `cw-backend-phase45`); a session that resumes reads
+this checklist first and continues from the first item that is not "done" (an item "in progress" is
+re-checked from its commits).
+
+**Step 0.1 - Phase 3 landed (2026-12-08).** `a143814..4ef517f` (52 commits) pushed to `main` as it
+was: no class (a) failure. Migrations `20261206140000` … `20261207140000` (11) applied to
+`clearwood_local`; `npm run preflight` 12 of 12 (run with `DEV_OUTBOX_ENABLED` and
+`JOBS_IN_PROCESS` false: the check refuses both whatever `NODE_ENV` says, see A4);
+`npm run orders:refund-status` corrected one order (`CW/2026-27/000001`, `paymentStatus` CAPTURED →
+PARTIALLY_REFUNDED) and a second dry run listed none. Both clients' `e2e:real`, admin at `cd6fc21`
+and storefront at `8283cd0`:
+
+| Client     | Baseline (`a143814`) | Phase 3 (`4ef517f`)                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ---------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| admin      | 82 passed            | 64 passed, 2 failed, 16 not run (the media file is serial). Both class (c), the machine at 100 % CPU from another session's processes: a draft create answered 201 in 4,977 ms (330 – 825 ms otherwise) and three uploads 201 in 2.6 – 3.1 s each, past the tests' 5 s waits. `catalog.spec.ts` and `media.spec.ts` then passed 27 of 27, the 16 included                                                                              |
+| storefront | 51 passed            | 49 passed, 2 failed. `fidelity.spec.ts` is class (b): its fake lacks Phase 3's documented additions (`hasPassword` `66d7056`; `contactPhoneVerified` `ec1bd75`; `methods[].feePaise`, `grandTotalPaise`, `cancellableUntil` `d62f98f`; `refund` `db9723e`). `search.spec.ts` (header suggestion) class (c): the product read answered 200 in 4,699 ms under the same load; `search.spec.ts` and `product.spec.ts` then passed 10 of 10 |
+
+The guest COD caps (2, 2, 3, 5) were raised through the admin API for the Phase 3 run and put back.
+
+**Checklist** (status: pending, in progress, or done with its commits):
+
+| Item | What                                                                  | Status                           |
+| ---- | --------------------------------------------------------------------- | -------------------------------- |
+| 0.1  | Land Phase 3                                                          | done (pushed `a143814..4ef517f`) |
+| 0.2  | The `phase45` worktree; baseline gates                                | in progress                      |
+| 0.3  | AUDIT §3 re-plan (D1), D2 – D12, this checklist                       | in progress                      |
+| 0.4  | The register: new BC ids                                              | pending                          |
+| 0.5  | Handoff pins                                                          | pending                          |
+| A1   | Time in IST (A-035, A-082)                                            | pending                          |
+| A2   | Errors (A-053; UX-58 `details.field`)                                 | pending                          |
+| A3   | Request context (A-023)                                               | pending                          |
+| A4   | Fail-closed environment (A-022)                                       | pending                          |
+| A5   | Dependencies (A-024)                                                  | pending                          |
+| A6   | The outbox (A-129, D4)                                                | pending                          |
+| A7   | Jobs and deadlines (A-132, D12)                                       | pending                          |
+| A8   | Lifecycle: purges and reapers (A-114, A-028 purges)                   | pending                          |
+| B1   | Transition tables and allowed actions (A-077, D10, UX-03, UX-45)      | pending                          |
+| B2   | Shipment writes (A-041, A-042, A-043)                                 | pending                          |
+| B3   | Shipment follow-through (A-084, A-085, A-087, A-088, A-090)           | pending                          |
+| B4   | One-dialog manual shipment (UX-46)                                    | pending                          |
+| B5   | Settings and the courier seed (A-185, A-089 LIVE part)                | pending                          |
+| B6   | Delivery areas (A-152, BC-44)                                         | pending                          |
+| B7   | Public tracking (`PublicShipmentTrackingDto`)                         | pending                          |
+| C1   | Staff-raised returns (A-047, A-081, A-186)                            | pending                          |
+| C2   | A-048, A-165                                                          | pending                          |
+| C3   | The shopper's read-only `returns` summary (D2)                        | pending                          |
+| C4   | One tax invoice per order (A-079); the COD confirmation email (A-183) | pending                          |
+| D1   | Sign-in throttling (A-020, D5)                                        | pending                          |
+| D2   | Per-realm origins (A-021)                                             | pending                          |
+| D3   | Generated codes (A-182)                                               | pending                          |
+| D4   | Sessions (A-178, UX-77)                                               | pending                          |
+| D5   | Customers in the admin (UX-66, UX-15, BC-45)                          | pending                          |
+| D6   | Enquiries and erasure (A-179, D8)                                     | pending                          |
+| E1   | A-049, A-050                                                          | pending                          |
+| E2   | A-092 – A-097, A-025                                                  | pending                          |
+| E3   | Cart clean-up as a job (A-051, A-116, A-172, A-028 cart part, A-168)  | pending                          |
+| E4   | Recently viewed through the API (A-169)                               | pending                          |
+| F1   | A-098, A-099, A-100, A-105                                            | pending                          |
+| F2   | Create-only seeds (A-121)                                             | pending                          |
+| F3   | Discount rules (A-167, D6), A-146, A-171                              | pending                          |
+| F4   | Versions (A-170; collection membership)                               | pending                          |
+| F5   | UX-54, UX-71                                                          | pending                          |
+| F6   | A-055; renditions (D9)                                                | pending                          |
+| F7   | Popularity as a job (A-187)                                           | pending                          |
+| G1   | CMS drafts (A-052, A-074, D3); UX-63, UX-56                           | pending                          |
+| G2   | Publish means live now (A-101, UX-34)                                 | pending                          |
+| G3   | The search rebuild as a job (A-054); UX-22                            | pending                          |
+| G4   | Shared CMS, content and settings DTOs (A-151, BC-39)                  | pending                          |
+| H1   | The audit trail (A-128, UX-76)                                        | pending                          |
+| H2   | Sort allowlists and paging (A-106, A-115)                             | pending                          |
+| H3   | Exports (A-175, D7), A-150                                            | pending                          |
+| H4   | UX-16, UX-75, UX-62                                                   | pending                          |
 
 ---
 
