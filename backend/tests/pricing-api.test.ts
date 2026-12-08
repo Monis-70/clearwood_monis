@@ -1334,6 +1334,187 @@ describe('automatic discount rules (A-167, D6)', () => {
   });
 });
 
+describe('a pricing record that could never apply is refused (A-167 sibling)', () => {
+  const unique = (prefix: string) =>
+    `${prefix}_${Date.now().toString(36).toUpperCase()}${Math.floor(Math.random() * 1_000)}`;
+  const MARCH = '2098-03-01T00:00:00.000Z';
+  const APRIL = '2098-04-01T00:00:00.000Z';
+  const FEBRUARY = '2098-02-01T00:00:00.000Z';
+
+  function expectRefused(response: request.Response, field: 'endsAt' | 'maxQty'): void {
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: { field } });
+  }
+
+  it('refuses a discount rule or a price list whose window ends before it starts, on create and on change', async () => {
+    const inverted = { startsAt: MARCH, endsAt: FEBRUARY };
+    const ruleBody = {
+      name: 'Window probe',
+      scope: 'CART',
+      conditions: {
+        match: 'ALL',
+        conditions: [{ field: 'cartItemCount', operator: 'GREATER_OR_EQUAL', value: 1 }],
+      },
+      actions: [{ type: 'PERCENT', valueBp: 500 }],
+    };
+
+    const ruleCode = unique('WINDOW');
+    expectRefused(
+      await as(superAdmin)
+        .post('/api/v1/admin/pricing/discount-rules')
+        .send({ ...ruleBody, code: ruleCode, ...inverted }),
+      'endsAt',
+    );
+    expect(await prisma.discountRule.count({ where: { code: ruleCode } })).toBe(0);
+
+    const listCode = unique('WINDOW');
+    expectRefused(
+      await as(superAdmin)
+        .post('/api/v1/admin/pricing/price-lists')
+        .send({ code: listCode, name: 'Window probe', ...inverted }),
+      'endsAt',
+    );
+    expect(await prisma.priceList.count({ where: { code: listCode } })).toBe(0);
+
+    const rule = await as(superAdmin)
+      .post('/api/v1/admin/pricing/discount-rules')
+      .send({ ...ruleBody, code: unique('WINDOW'), startsAt: MARCH, endsAt: APRIL });
+    expect(rule.status, JSON.stringify(rule.body)).toBe(201);
+    const list = await as(superAdmin)
+      .post('/api/v1/admin/pricing/price-lists')
+      .send({ code: unique('WINDOW'), name: 'Window probe', startsAt: MARCH, endsAt: APRIL });
+    expect(list.status, JSON.stringify(list.body)).toBe(201);
+
+    try {
+      // One end moved past the other end as stored.
+      const ruleUrl = `/api/v1/admin/pricing/discount-rules/${rule.body.data.id}`;
+      const { version } = rule.body.data;
+      expectRefused(
+        await as(superAdmin).patch(ruleUrl).send({ endsAt: FEBRUARY, version }),
+        'endsAt',
+      );
+      expectRefused(
+        await as(superAdmin).patch(ruleUrl).send({ startsAt: APRIL, version }),
+        'endsAt',
+      );
+      expectRefused(
+        await as(superAdmin)
+          .patch(`/api/v1/admin/pricing/price-lists/${list.body.data.id}`)
+          .send({ endsAt: FEBRUARY, version: list.body.data.version }),
+        'endsAt',
+      );
+      expect(
+        await prisma.priceList.findUniqueOrThrow({ where: { id: list.body.data.id } }),
+      ).toMatchObject({ endsAt: new Date(APRIL), version: list.body.data.version });
+
+      // Both ends moved together is a window.
+      const moved = await as(superAdmin)
+        .patch(ruleUrl)
+        .send({ startsAt: APRIL, endsAt: '2098-05-01T00:00:00.000Z', version });
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+      expect(moved.body.data.startsAt).toBe(APRIL);
+    } finally {
+      await as(superAdmin).delete(`/api/v1/admin/pricing/discount-rules/${rule.body.data.id}`);
+      await as(superAdmin).delete(`/api/v1/admin/pricing/price-lists/${list.body.data.id}`);
+    }
+  });
+
+  it('refuses a coupon change or a generated batch whose window ends before it starts', async () => {
+    const coupon = await as(superAdmin)
+      .post('/api/v1/admin/pricing/coupons')
+      .send({
+        code: unique('WINDOW'),
+        name: 'Window probe',
+        type: 'FIXED',
+        valuePaise: 50_000,
+        startsAt: MARCH,
+        endsAt: APRIL,
+      });
+    expect(coupon.status, JSON.stringify(coupon.body)).toBe(201);
+
+    try {
+      expectRefused(
+        await as(superAdmin)
+          .patch(`/api/v1/admin/pricing/coupons/${coupon.body.data.id}`)
+          .send({ endsAt: FEBRUARY, version: coupon.body.data.version }),
+        'endsAt',
+      );
+      expect(
+        await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.body.data.id } }),
+      ).toMatchObject({ endsAt: new Date(APRIL), version: coupon.body.data.version });
+    } finally {
+      await as(superAdmin).delete(`/api/v1/admin/pricing/coupons/${coupon.body.data.id}`);
+    }
+
+    const prefix = unique('W').replace(/_/g, '').slice(0, 12);
+    expectRefused(
+      await as(superAdmin)
+        .post('/api/v1/admin/pricing/coupons/bulk-generate')
+        .send({
+          prefix,
+          count: 2,
+          template: {
+            name: 'Window probe',
+            type: 'PERCENT',
+            valueBp: 500,
+            startsAt: MARCH,
+            endsAt: FEBRUARY,
+          },
+        }),
+      'endsAt',
+    );
+    expect(await prisma.coupon.count({ where: { code: { startsWith: prefix } } })).toBe(0);
+  });
+
+  it('refuses a price rule whose quantity band or window is empty, on create and on change', async () => {
+    const ruleBody = {
+      scope: 'PRODUCT',
+      adjustmentType: 'FIXED_AMOUNT',
+      basis: 'RUNNING_SUBTOTAL',
+      valuePaise: -100,
+      productId: demoProductId,
+      isActive: false,
+    };
+
+    const name = unique('Band probe');
+    expectRefused(
+      await as(superAdmin)
+        .post('/api/v1/admin/catalog/price-adjustments')
+        .send({ ...ruleBody, name, minQty: 5, maxQty: 2 }),
+      'maxQty',
+    );
+    expect(await prisma.priceAdjustment.count({ where: { name } })).toBe(0);
+
+    const created = await as(superAdmin)
+      .post('/api/v1/admin/catalog/price-adjustments')
+      .send({
+        ...ruleBody,
+        name: unique('Band probe'),
+        minQty: 2,
+        maxQty: 5,
+        startsAt: MARCH,
+        endsAt: APRIL,
+      });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const url = `/api/v1/admin/catalog/price-adjustments/${created.body.data.id}`;
+    const { version } = created.body.data;
+
+    try {
+      expectRefused(await as(superAdmin).patch(url).send({ maxQty: 1, version }), 'maxQty');
+      expectRefused(await as(superAdmin).patch(url).send({ endsAt: FEBRUARY, version }), 'endsAt');
+      expect(
+        await prisma.priceAdjustment.findUniqueOrThrow({ where: { id: created.body.data.id } }),
+      ).toMatchObject({ maxQty: 5, endsAt: new Date(APRIL), version });
+
+      const widened = await as(superAdmin).patch(url).send({ maxQty: 10, version });
+      expect(widened.status, JSON.stringify(widened.body)).toBe(200);
+      expect(widened.body.data.maxQty).toBe(10);
+    } finally {
+      await as(superAdmin).delete(url);
+    }
+  });
+});
+
 describe('pricing rows name their product (UX-71, BC-62)', () => {
   interface Labelled {
     productId: string | null;

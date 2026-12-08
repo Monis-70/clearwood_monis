@@ -64,6 +64,7 @@ import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { isUniqueViolation } from '../../utils/prismaErrors';
+import { assertWindow } from '../../utils/ranges';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 
 import { pricingContextLoader } from './pricingContext.loader';
@@ -275,6 +276,7 @@ export const priceListService = {
   },
 
   async create(input: PriceListCreateInput): Promise<PriceList> {
+    assertWindow(input);
     const clash = await prisma.priceList.count({ where: { code: input.code } });
     if (clash > 0) {
       throw AppError.conflict('That price list code is in use', {
@@ -300,7 +302,7 @@ export const priceListService = {
   },
 
   async update(id: string, input: PriceListUpdateInput): Promise<PriceList> {
-    await this.get(id);
+    assertWindow(input, await this.get(id));
     const { version, ...rest } = input;
 
     const data: Record<string, unknown> = {};
@@ -535,7 +537,7 @@ export const couponAdminService = {
   },
 
   async update(id: string, input: CouponUpdateInput): Promise<Coupon> {
-    await this.get(id);
+    assertWindow(input, await this.get(id));
     const { version, appliesTo, ...rest } = input;
 
     const data: Record<string, unknown> = {};
@@ -567,6 +569,8 @@ export const couponAdminService = {
    * the other's later codes all sort above it, so two batches queue instead of deadlocking.
    */
   async bulkGenerate(input: CouponBulkGenerateInput): Promise<string[]> {
+    // The template is the create shape without its refinement: its window is judged here.
+    assertWindow(input.template);
     const codes: string[] = [];
     while (codes.length < input.count) codes.push(drawFor(codes, codes.length, input.prefix));
     codes.sort();
@@ -652,6 +656,7 @@ export const discountRuleService = {
 
   async create(input: DiscountRuleCreateInput): Promise<DiscountRule> {
     assertApplicable(input);
+    assertWindow(input);
     const clash = await prisma.discountRule.count({ where: { code: input.code } });
     if (clash > 0) {
       throw AppError.conflict('That rule code is already in use', {
@@ -691,6 +696,7 @@ export const discountRuleService = {
         actions: actions ?? ruleActionsColumn.parse(stored.actionsJson, []),
       });
     }
+    assertWindow(input, stored);
 
     const data: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(rest)) {

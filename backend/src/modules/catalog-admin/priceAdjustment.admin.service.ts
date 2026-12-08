@@ -19,6 +19,7 @@ import {
 import { updateVersioned } from '../../repositories/versioned';
 import { withProductLabels, type ProductLabelFields } from '../../services/productLabels.service';
 import { AppError } from '../../utils/AppError';
+import { assertQtyBand, assertWindow } from '../../utils/ranges';
 
 import { catalogCacheService } from './catalogCache.service';
 
@@ -119,6 +120,7 @@ export const priceAdjustmentAdminService = {
 
   async create(input: PriceAdjustmentCreateInput): Promise<PriceAdjustment> {
     assertScopeTarget(input);
+    assertQtyBand(input);
 
     const created = await runInTransaction(async (tx) => {
       const rule = await tx.priceAdjustment.create({
@@ -153,6 +155,8 @@ export const priceAdjustmentAdminService = {
 
   async update(id: string, input: PriceAdjustmentUpdateInput): Promise<PriceAdjustment> {
     const before = await this.get(id);
+    assertQtyBand(input, before);
+    assertWindow(input, before);
     const { version, ...rest } = input;
 
     const data: Record<string, unknown> = {};

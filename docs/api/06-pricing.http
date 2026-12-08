@@ -222,6 +222,23 @@ X-CSRF-Token: {{csrf}}
   "version": {{newCoupon.response.body.data.version}}
 }
 
+### 16b. A window that ends at or before it starts is never live, so it is refused: 422
+### VALIDATION_ERROR with `details.field` endsAt. Discount rules and price lists on create and on a
+### change; coupons on a change and in the template of POST /admin/pricing/coupons/bulk-generate
+### (their create already refused it); price rules (/admin/catalog/price-adjustments) on a change.
+### A change of one end is judged against the other end as stored; moving both together is fine.
+### A price rule's quantity band that ends below its start (maxQty < minQty) is refused the same
+### way, `details.field` maxQty, on create and on a change.
+PATCH {{api}}/admin/pricing/coupons/{{couponId}}
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{
+  "startsAt": "2027-03-01T00:00:00.000Z",
+  "endsAt": "2027-02-01T00:00:00.000Z",
+  "version": {{newCoupon.response.body.data.version}}
+}
+
 ### 17. Re-run the public quote — the cache must already be invalidated
 POST {{api}}/pricing/quote
 Content-Type: application/json
