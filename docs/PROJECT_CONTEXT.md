@@ -2298,6 +2298,22 @@ round-trips a deliberately awkward instant and re-reads a SEED_EPOCH-derived row
 It also settled an open question from B2: `pricing-fixture.test.ts` was failing because of this,
 not because of an unordered query. The fixture was not re-recorded.
 
+**What a person reads is IST, and only that is interpreted (S4, A-035, A-082, Phases 4–5).**
+Instants stay uninterpreted UTC everywhere they are stored or compared. Only the dates people read
+and the date filters they type are interpreted, by plain +05:30 arithmetic in one pure module,
+`shared/src/time.ts` (India keeps no daylight saving; no `toLocale*`, no host zone):
+
+- every date a person reads - a tax document, a financial year (`financialYearKey`), a report or
+  CSV day, an email's order date, an analytics day, a file name - goes through `istDateString`,
+  `formatIstDate`, `financialYearKey` or `istParts`;
+- every date filter goes through `istRangeStartSchema` / `istRangeEndSchema`: a date-only
+  `YYYY-MM-DD` is that IST day, a date-time without a zone is IST wall-clock time, an instant is
+  used as given, a day or time that does not exist is 422, and the end is exclusive (`lt` in the
+  repository);
+- a courier's wall-clock time goes through `istLocalToInstant`;
+- the backend reads "now" for these from `backend/src/utils/clock.ts` (`clock.now()`), which a test
+  may stop at any instant (`setClock`), never by faking `Date` for the whole process.
+
 ## 36. No test may render a connection string (Prompt 17A)
 
 `repo-hygiene.test.ts` interpolated `DATABASE_URL` into an assertion message. On SQLite that was a
@@ -2799,7 +2815,8 @@ expiring if its holder dies. One process works; the others return at once. A pas
 
 1. products reached by PriceAdjustment / PriceList windows that opened (`startsAt` in the span) or
    closed (`endsAt` in `[from, to)`) for the default audience, and weekday-conditioned rules at each
-   UTC midnight; a GLOBAL rule, or a pending rebuild request, re-prices everything;
+   IST midnight (the weekday is India's, S4; it was UTC midnight before Phases 4–5); a GLOBAL rule,
+   or a pending rebuild request, re-prices everything;
 2. products MySQL itself says are stale - no row, or a product/variant row written after its index
    row was computed (up to 2,000 per pass) - which repairs lost or forgotten events;
 3. then prunes rows nothing can list, drops the price-bearing caches, and advances the watermark -
