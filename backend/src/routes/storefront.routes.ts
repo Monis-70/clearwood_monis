@@ -520,6 +520,28 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
+  path: `${ADMIN_PREFIX}/collections/evaluate-all`,
+  tags: ['Storefront'],
+  summary: 'Admin: materialise every AUTOMATIC collection in the request (deprecated)',
+  description:
+    'Deprecated (A-132, lead decision D12): use `POST /api/v1/admin/jobs` with kind ' +
+    '`collections.evaluate-all`, which runs in the job runner. This route keeps its status code ' +
+    "and shape until the admin's final pass (Phase 8) removes it.",
+  deprecated: true,
+  security: [{ adminCookie: [] }],
+  responses: {
+    200: jsonContent(
+      successBodySchema(z.array(anyObject)),
+      'One evaluation summary per automatic collection',
+    ),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
   path: `${ADMIN_PREFIX}/collections/rules/preview`,
   tags: ['Storefront'],
   summary: 'Admin: dry-run a collection rule tree',

@@ -588,6 +588,26 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: 'post',
+  path: path('/catalog/import/jobs/{id}/commit'),
+  tags: ['Admin catalog'],
+  summary: 'Commit a validated import in the request, re-attaching its CSV (deprecated)',
+  description:
+    'Deprecated (A-132, lead decision D12): use `POST /api/v1/admin/jobs` with kind ' +
+    '`catalog.import.commit` and `options.importJobId`, which commits the file kept by the dry ' +
+    "run in the job runner. This route keeps its status codes and shape until the admin's final " +
+    'pass (Phase 8) removes it. Multipart: the same CSV in `files`; `Idempotency-Key` honoured.',
+  deprecated: true,
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(importJobSchema), 'The import job after its commit'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
   method: 'get',
   path: path('/catalog/export/{entity}'),
   tags: ['Admin catalog'],
