@@ -193,7 +193,7 @@ const PURGE_TIMEOUT_SECONDS = 600;
 export const retentionPurgeJob: JobDefinition<PurgeRun> = {
   code: JOB_CODES.retentionPurge,
   description:
-    'Deletes operational rows past their retention (tokens, logs, journals, finished jobs), a bounded batch at a time; statutory records are never touched.',
+    'Deletes what is past its retention (tokens, logs, journals, finished jobs, settled outbox events, idle guest wishlists and views), a bounded batch at a time; statutory records are never touched.',
   intervalSeconds: 3_600,
   jitterSeconds: 300,
   leaseSeconds: 900,

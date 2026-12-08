@@ -151,6 +151,15 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
     purge: (now, limit) =>
       retentionRepository.adminJobs(daysBefore(now, env.RETENTION_FINISHED_JOB_DAYS), limit),
   },
+  {
+    name: 'OutboxEvent',
+    purge: (now, limit) =>
+      retentionRepository.outboxEvents(
+        daysBefore(now, env.RETENTION_OUTBOX_DONE_DAYS),
+        daysBefore(now, env.RETENTION_OUTBOX_DEAD_DAYS),
+        limit,
+      ),
+  },
   // A guest's (never a customer's: account closure, BC-29) once no browser can read them any more.
   {
     name: 'RecentlyViewed',

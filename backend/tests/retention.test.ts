@@ -418,6 +418,43 @@ async function seedEveryTable(): Promise<{
     (await adminJob('RUNNING', ago(100 * DAY), false)).id,
   );
 
+  // An outbox event goes 7 days after its delivery (its last change when it records none), a DEAD
+  // one 90 days after it died; a PENDING one never does, however old (A-129).
+  const outboxEvent = (
+    status: string,
+    at: { due: Date; delivered?: Date | null; updated?: Date },
+  ) =>
+    prisma.outboxEvent.create({
+      data: {
+        topic: 'product.changed',
+        aggregateType: 'Product',
+        aggregateId: `product-${unique()}`,
+        payloadJson: '{}',
+        dedupeKey: `retention-${unique()}`,
+        status,
+        nextAttemptAt: at.due,
+        deliveredAt: at.delivered ?? null,
+        createdAt: at.due,
+        updatedAt: at.updated ?? at.delivered ?? at.due,
+      },
+    });
+  add(
+    expired,
+    'OutboxEvent',
+    (await outboxEvent('DONE', { due: ago(8 * DAY), delivered: ago(8 * DAY) })).id,
+    (await outboxEvent('DONE', { due: ago(9 * DAY), delivered: null, updated: ago(8 * DAY) })).id,
+    (await outboxEvent('DEAD', { due: ago(91 * DAY) })).id,
+  );
+  add(
+    kept,
+    'OutboxEvent',
+    (await outboxEvent('DONE', { due: ago(6 * DAY), delivered: ago(6 * DAY) })).id,
+    // Due before the window but delivered inside it (the worker was away): the delivery counts.
+    (await outboxEvent('DONE', { due: ago(10 * DAY), delivered: ago(6 * DAY) })).id,
+    (await outboxEvent('DEAD', { due: ago(89 * DAY) })).id,
+    (await outboxEvent('PENDING', { due: ago(400 * DAY) })).id,
+  );
+
   return { expired, kept };
 }
 

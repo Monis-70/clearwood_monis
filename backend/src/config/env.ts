@@ -335,6 +335,10 @@ const envSchema = z
     RETENTION_COD_GUARD_DAYS: z.coerce.number().int().min(1).max(3_650).default(30),
     /** ImportJob, SearchIndexJob, AdminJob: days kept after they finish. */
     RETENTION_FINISHED_JOB_DAYS: z.coerce.number().int().min(1).max(3_650).default(90),
+    /** OutboxEvent (A-129): days a delivered event is kept after its delivery. */
+    RETENTION_OUTBOX_DONE_DAYS: z.coerce.number().int().min(1).max(3_650).default(7),
+    /** A DEAD outbox event: days after it died, on the attention queue until then. */
+    RETENTION_OUTBOX_DEAD_DAYS: z.coerce.number().int().min(7).max(3_650).default(90),
     /** A passed dry run's file, kept privately for its commit (A-132): days after the dry run. */
     RETENTION_IMPORT_FILE_DAYS: z.coerce.number().int().min(1).max(365).default(7),
     /** An import, reindex, upload or notification silent this long was stopped by a crash. */

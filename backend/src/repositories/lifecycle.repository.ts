@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import type { ImportStatus, JobKind, JobStatus, SearchIndexJobStatus } from '@shared/enums';
 
 import { prisma } from '../config/prisma';
@@ -362,6 +364,40 @@ export const retentionRepository = {
           status: { notIn: LIVE_ADMIN_JOBS },
         },
       }),
+    );
+  },
+
+  /**
+   * A-129's outbox events, through its `(status, nextAttemptAt)` index, one status at a time. A DEAD
+   * event's `nextAttemptAt` is when it died, so DEAD ones go by it directly. A delivered (DONE) one
+   * goes by its `deliveredAt` (its `updatedAt` if it records none); its `nextAttemptAt` is when the
+   * claim that delivered it became due, never later than the delivery, so the index range holds
+   * every DONE event delivered before the cutoff and the delivery decides. PENDING never goes.
+   */
+  async outboxEvents(deliveredBefore: Date, diedBefore: Date, limit: number): Promise<number> {
+    const delivered = {
+      status: 'DONE',
+      nextAttemptAt: { lt: deliveredBefore },
+      OR: [
+        { deliveredAt: { lt: deliveredBefore } },
+        { deliveredAt: null, updatedAt: { lt: deliveredBefore } },
+      ],
+    } satisfies Prisma.OutboxEventWhereInput;
+    const died = {
+      status: 'DEAD',
+      nextAttemptAt: { lt: diedBefore },
+    } satisfies Prisma.OutboxEventWhereInput;
+
+    const ids = await collect([died, delivered], limit, (where, take) =>
+      prisma.outboxEvent.findMany({
+        where,
+        select: { id: true },
+        orderBy: { nextAttemptAt: 'asc' },
+        take,
+      }),
+    );
+    return deleteIds(ids, (batch) =>
+      prisma.outboxEvent.deleteMany({ where: { id: { in: batch }, OR: [died, delivered] } }),
     );
   },
 

@@ -282,14 +282,6 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     jobs: [PURGE_JOB, REAPER_JOB],
   },
   purged('CheckoutSession', 'RETENTION_CHECKOUT_SESSION_DAYS (30) days after it expires'),
-  {
-    model: 'OutboxEvent',
-    class: 'OPERATIONAL',
-    retention:
-      'the drain delivers a PENDING event, or makes it DEAD after OUTBOX_MAX_ATTEMPTS (A-129); TARGET: a delivered (DONE) one 7 days after its delivery, a DEAD one 90 days after it died',
-    enforcedBy: 'the outbox-drain job',
-    jobs: ['outbox-drain'],
-  },
   purged(
     'CodGuard',
     "RETENTION_COD_GUARD_DAYS (30) days once the caps' one-day window has passed since a placement last used it",
@@ -303,6 +295,14 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
       "RETENTION_FINISHED_JOB_DAYS (90) days after it finishes, never while QUEUED or RUNNING; a dead worker's job is queued again or given up (A-132)",
     enforcedBy: `the ${PURGE_JOB} job and the admin-jobs runner`,
     jobs: [PURGE_JOB, 'admin-jobs'],
+  },
+  {
+    model: 'OutboxEvent',
+    class: 'OPERATIONAL',
+    retention:
+      'delivered (DONE): RETENTION_OUTBOX_DONE_DAYS (7) days after its delivery; DEAD: RETENTION_OUTBOX_DEAD_DAYS (90) days after it died, on the attention queue until then; never while PENDING (the drain delivers it, or it goes DEAD after OUTBOX_MAX_ATTEMPTS)',
+    enforcedBy: `the ${PURGE_JOB} job and the outbox-drain job`,
+    jobs: [PURGE_JOB, 'outbox-drain'],
   },
 ];
 
