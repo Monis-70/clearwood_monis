@@ -6,7 +6,14 @@
  */
 
 const DIACRITICS = /[\u0300-\u036f]/g;
-const PUNCTUATION = /[^\p{L}\p{N}\s]+/gu;
+/** A-189 - zero-width (non-)joiners shape Devanagari conjuncts; they are never word breaks. */
+const JOINERS = /[\u200c\u200d]/g;
+/*
+ * Letters, combining marks and digits make words. The marks must stay: in Devanagari the vowel
+ * signs, the virama and the nukta are marks (`\p{M}`), and dropping them split "सोफा" into "स फ".
+ * Latin accents are folded first (NFD, then DIACRITICS), so "café" still matches "cafe".
+ */
+const PUNCTUATION = /[^\p{L}\p{M}\p{N}\s]+/gu;
 const WHITESPACE = /\s+/g;
 
 /** Spelling variants Indian furniture shoppers actually type. Applied before synonym expansion. */
@@ -35,6 +42,7 @@ export function normalise(input: string): string {
   return input
     .normalize('NFD')
     .replace(DIACRITICS, '')
+    .replace(JOINERS, '')
     .toLowerCase()
     .replace(PUNCTUATION, ' ')
     .replace(WHITESPACE, ' ')

@@ -12,7 +12,7 @@ import type {
   SearchResult,
   SearchSuggestion,
 } from '../src/drivers/search';
-import { SqlSearchDriver } from '../src/drivers/search';
+import { SqlSearchDriver, normalise, tokenise } from '../src/drivers/search';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
@@ -126,6 +126,44 @@ describe('relevance', () => {
 
     expect(top).toBeDefined();
     expect(top!.matchedFields).toContain('title');
+  });
+});
+
+describe('Hindi text (A-189)', () => {
+  it('keeps Devanagari vowel signs, the virama and the nukta, so a Hindi word stays one token', () => {
+    expect(normalise('सोफा')).toBe('सोफा');
+    expect(normalise('पलंग')).toBe('पलंग');
+    expect(tokenise('कुर्सी सोफा')).toEqual(['कुर्सी', 'सोफा']);
+    // A zero-width joiner shapes a conjunct; it never splits the word.
+    expect(normalise('क्\u200dष')).toBe('क्ष');
+    // Latin accents still fold, as before.
+    expect(normalise('Café Crème')).toBe('cafe creme');
+  });
+
+  it('finds a product by its Hindi name, and not by another word that shares a letter', async () => {
+    const product = await prisma.product.findFirstOrThrow({
+      where: { slug: 'nilgiri-rocking-chair' },
+    });
+
+    const rename = await as(superAdmin)
+      .patch(`${API}/admin/catalog/products/${product.id}`)
+      .send({ name: 'Nilgiri आराम कुर्सी', version: product.version });
+    expect(rename.status, JSON.stringify(rename.body)).toBe(200);
+    await catalogEvents.settled();
+
+    try {
+      const found = await searchFor('कुर्सी');
+      expect(found.normalizedQuery).toBe('कुर्सी');
+      expect(found.slugs).toContain('nilgiri-rocking-chair');
+
+      // "कीमत" (price) shares only the letter क with "कुर्सी" (chair).
+      const unrelated = await searchFor('कीमत');
+      expect(unrelated.normalizedQuery).toBe('कीमत');
+      expect(unrelated.slugs).not.toContain('nilgiri-rocking-chair');
+    } finally {
+      await prisma.product.update({ where: { id: product.id }, data: { name: product.name } });
+      await searchIndexerService.indexProduct(product.id);
+    }
   });
 });
 
