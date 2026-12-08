@@ -45,6 +45,11 @@ export interface OutboxEventInput<K extends OutboxTopic = OutboxTopic> {
    * source row; omitted, the key is unique to this call.
    */
   dedupeKey?: string;
+  /**
+   * Only the worker delivers this row, never the API's fast path (S7): the write decided its work
+   * may run long (a category move, a large subtree). A worker-only topic is the worker's anyway.
+   */
+  workerOnly?: boolean;
 }
 
 export interface RunInTransactionOptions {
@@ -195,6 +200,7 @@ export const outbox = {
         aggregateId: event.aggregateId,
         payloadJson,
         dedupeKey,
+        workerOnly: event.workerOnly ?? false,
         nextAttemptAt: now,
       };
     });

@@ -8,6 +8,7 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { cache } from '../src/container';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { deliver } from '../src/events/outboxDelivery';
 import { IDENTIFY, rateLimitKey } from '../src/middleware/authRateLimit';
 import { passwordService } from '../src/modules/auth/password.service';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
@@ -53,6 +54,21 @@ async function settle(): Promise<void> {
   await catalogEvents.settled();
   await listingReconciler.idle();
   await catalogEvents.settled();
+}
+
+/**
+ * The worker's drain for what the API leaves it (A-129, S7: a category move, a large subtree): no
+ * worker runs beside these tests, so the test delivers those rows as `outbox-drain` would.
+ */
+async function drainWorkerOnly(): Promise<void> {
+  const rows = await prisma.outboxEvent.findMany({
+    where: { status: 'PENDING', workerOnly: true },
+    select: { id: true },
+  });
+  if (rows.length > 0) {
+    await deliver({ owner: 'worker', includeWorkerOnly: true, ids: rows.map((row) => row.id) });
+  }
+  await settle();
 }
 
 /* ---------------------------------------------------------------- sessions */
@@ -751,6 +767,8 @@ describe('the category contract', () => {
       .send({ parentId: null, version: shelf.version });
     expect(out.status, JSON.stringify(out.body)).toBe(200);
     await settle();
+    // A-129 (S7): a move is the worker's to deliver, not the API's; its drain, as in production.
+    await drainWorkerOnly();
     expect(await counts()).toEqual({ a: 1, b: 0, new: 0 });
   });
 

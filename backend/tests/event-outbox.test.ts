@@ -11,6 +11,7 @@ import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { search } from '../src/container';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { CATEGORY_FAST_PATH_LIMIT } from '../src/events/catalogOutbox';
 import { outbox, runInTransaction, type OutboxEventInput } from '../src/events/outbox';
 import { deliver, retryDelayMs, startOutboxDelivery } from '../src/events/outboxDelivery';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -42,6 +43,8 @@ const admin = {
     request(app).get(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`),
   post: (url: string, body: object = {}) =>
     request(app).post(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
+  patch: (url: string, body: object = {}) =>
+    request(app).patch(`${API}/admin${url}`).set('Authorization', `Bearer ${token}`).send(body),
 };
 
 function expectOk(response: request.Response, status = 200) {
@@ -230,6 +233,7 @@ describe('delivery (A-129)', () => {
     const now = new Date();
     const lease = env.OUTBOX_LEASE_SECONDS * 1_000;
     const topics = ['content.changed'];
+    const scope = { topics, includeWorkerOnly: true, ids: [id!] };
 
     expect(
       await outboxRepository.claim({
@@ -237,8 +241,7 @@ describe('delivery (A-129)', () => {
         now,
         leaseUntil: new Date(now.getTime() + lease),
         limit: 1,
-        topics,
-        ids: [id!],
+        ...scope,
       }),
     ).toBe(1);
 
@@ -249,8 +252,7 @@ describe('delivery (A-129)', () => {
         now,
         leaseUntil: new Date(now.getTime() + lease),
         limit: 1,
-        topics,
-        ids: [id!],
+        ...scope,
       }),
     ).toBe(0);
 
@@ -262,8 +264,7 @@ describe('delivery (A-129)', () => {
         now: later,
         leaseUntil: new Date(later.getTime() + lease),
         limit: 1,
-        topics,
-        ids: [id!],
+        ...scope,
       }),
     ).toBe(1);
 
@@ -556,5 +557,91 @@ describe('a DEAD row on the attention queue (A-129)', () => {
       }),
     );
     expect(attention.total).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('the fast path never runs a long category handler (A-129)', () => {
+  /** A root category with `children` children, written straight to MySQL. */
+  async function subtree(name: string, children: number) {
+    const slug = `outbox-${name}-${TAG}`;
+    const root = await prisma.category.create({
+      data: { name: `Outbox ${name} ${TAG}`, slug, path: slug, depth: 0 },
+      select: { id: true, version: true },
+    });
+    if (children > 0) {
+      await prisma.category.createMany({
+        data: Array.from({ length: children }, (_, n) => ({
+          name: `Outbox ${name} ${n} ${TAG}`,
+          slug: `${slug}-${n}`,
+          parentId: root.id,
+          path: `${slug}/${slug}-${n}`,
+          depth: 1,
+        })),
+      });
+    }
+    return root;
+  }
+
+  function announced(categoryId: string) {
+    return prisma.outboxEvent.findFirstOrThrow({
+      where: { aggregateType: 'Category', aggregateId: categoryId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  it('leaves a root move to the worker, which delivers it', async () => {
+    const moved = await subtree('moved', 2);
+    const parent = await subtree('parent', 0);
+
+    expectOk(
+      await admin.post(`/catalog/categories/${moved.id}/move`, {
+        parentId: parent.id,
+        version: moved.version,
+      }),
+    );
+    await catalogEvents.settled();
+
+    // The API answered and delivered none of it: re-indexing a moved subtree is the worker's.
+    const waiting = await announced(moved.id);
+    expect(waiting).toMatchObject({
+      topic: 'category.changed',
+      workerOnly: true,
+      status: 'PENDING',
+      attempts: 0,
+    });
+
+    const drain = await deliver({ owner: 'worker', includeWorkerOnly: true, ids: [waiting.id] });
+    expect(drain.delivered).toBe(1);
+    expect(await row(waiting.id)).toMatchObject({ status: 'DONE', attempts: 1 });
+  });
+
+  it('leaves a subtree above the bound to the worker, and still delivers a small one at once', async () => {
+    const large = await subtree('large', CATEGORY_FAST_PATH_LIMIT);
+    const small = await subtree('small', 1);
+
+    expectOk(
+      await admin.patch(`/catalog/categories/${large.id}`, {
+        name: `Outbox large renamed ${TAG}`,
+        version: large.version,
+      }),
+    );
+    expectOk(
+      await admin.patch(`/catalog/categories/${small.id}`, {
+        name: `Outbox small renamed ${TAG}`,
+        version: small.version,
+      }),
+    );
+    await catalogEvents.settled();
+
+    expect(await announced(large.id)).toMatchObject({
+      workerOnly: true,
+      status: 'PENDING',
+      attempts: 0,
+    });
+    expect(await announced(small.id)).toMatchObject({
+      workerOnly: false,
+      status: 'DONE',
+      attempts: 1,
+    });
   });
 });

@@ -1052,9 +1052,10 @@ async function announceChunk(
       return;
     case 'CATEGORY':
       // As the admin API does: a created or moved node changes the tree (and which products a
-      // CATEGORY price rule reaches); a rename or a flag only that node's details.
+      // CATEGORY price rule reaches); a rename or a flag only that node's details. A chunk that
+      // changed the tree is the worker's to re-index (S7, as a move through the API is).
       if (written.categoryTreeChanged) {
-        await catalogOutbox.category(tx, job, 'tree', [...written.categoryIds]);
+        await catalogOutbox.category(tx, job, 'tree', [...written.categoryIds], { moved: true });
       } else if (written.categoryIds.size > 0) {
         await catalogOutbox.category(tx, job, 'detail', [...written.categoryIds]);
       }

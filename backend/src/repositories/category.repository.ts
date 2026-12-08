@@ -255,6 +255,24 @@ export const categoryRepository = {
     return prisma.category.count({ where: { path: { startsWith: `${path}/` }, ...notDeleted } });
   },
 
+  /**
+   * A-129 - how many categories the subtrees of these nodes hold, the nodes included (deleted ones
+   * too): what decides whether re-indexing them is small enough for the API's fast path.
+   */
+  async countSubtrees(ids: string[], client: Prisma.TransactionClient = prisma): Promise<number> {
+    if (ids.length === 0) return 0;
+    const roots = await client.category.findMany({
+      where: { id: { in: ids } },
+      select: { path: true },
+    });
+    if (roots.length === 0) return 0;
+    return client.category.count({
+      where: {
+        OR: roots.flatMap(({ path }) => [{ path }, { path: { startsWith: `${path}/` } }]),
+      },
+    });
+  },
+
   countProducts(categoryId: string): Promise<number> {
     return prisma.productCategory.count({
       where: { categoryId, product: { ...notDeleted } },

@@ -35,7 +35,7 @@ export interface DeliverOptions {
   limit?: number;
   /** Stops claiming (and running) further rows once this much time has passed. */
   timeBudgetMs?: number;
-  /** False: the API's fast path, which leaves worker-only topics to the worker. */
+  /** False: the API's fast path, which leaves worker-only topics and rows to the worker. */
   includeWorkerOnly: boolean;
   /** Only these rows (what one request or one transaction wrote). */
   ids?: string[];
@@ -208,6 +208,7 @@ export async function deliver(options: DeliverOptions): Promise<DeliveryRun> {
         leaseUntil: new Date(claimedAt.getTime() + env.OUTBOX_LEASE_SECONDS * 1_000),
         limit: chunk,
         topics,
+        includeWorkerOnly: options.includeWorkerOnly,
         ...(ids ? { ids } : {}),
       })
       .catch((error: unknown) => {

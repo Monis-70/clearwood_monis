@@ -1,3 +1,5 @@
+import { categoryRepository } from '../repositories/category.repository';
+
 import { outbox, type OutboxTx } from './outbox';
 
 /**
@@ -14,6 +16,12 @@ export interface Aggregate {
   type: string;
   id: string;
 }
+
+/**
+ * The most categories whose products the API re-indexes itself after a response (S7); a write
+ * reaching more is delivered by the worker.
+ */
+export const CATEGORY_FAST_PATH_LIMIT = 50;
 
 /** Products per row (`pricing.changed`, `wishlist.changed`): bounded handler work, and a payload
  * its column holds. */
@@ -96,12 +104,17 @@ export const catalogOutbox = {
    * products a CATEGORY rule reaches); `detail`: renamed or re-flagged. `categoryIds`: the nodes
    * whose subtree changed, whose products' documents are rebuilt ([]: none); omitted: any node may
    * have, so every product's (by the worker).
+   *
+   * S7: the API's fast path never runs a long handler. A write that `moved` a node (a new parent),
+   * or whose nodes' subtrees hold more than CATEGORY_FAST_PATH_LIMIT categories, is decided here to
+   * be the worker's: its row is written worker-only.
    */
   async category(
     tx: OutboxTx,
     aggregate: Aggregate,
     reason: 'tree' | 'detail',
     categoryIds?: string[],
+    options: { moved?: boolean } = {},
   ): Promise<void> {
     if (!categoryIds) {
       await outbox.enqueue(tx, {
@@ -112,11 +125,17 @@ export const catalogOutbox = {
       });
       return;
     }
+    const ids = [...new Set(categoryIds)];
+    const workerOnly =
+      options.moved === true ||
+      ids.length > CATEGORY_FAST_PATH_LIMIT ||
+      (await categoryRepository.countSubtrees(ids, tx)) > CATEGORY_FAST_PATH_LIMIT;
     await outbox.enqueue(tx, {
       topic: 'category.changed',
       aggregateType: aggregate.type,
       aggregateId: aggregate.id,
-      payload: { categoryIds: [...new Set(categoryIds)], reason },
+      payload: { categoryIds: ids, reason },
+      workerOnly,
     });
   },
 

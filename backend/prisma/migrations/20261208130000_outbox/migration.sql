@@ -15,6 +15,7 @@ CREATE TABLE `OutboxEvent` (
     `aggregateId` VARCHAR(64) NOT NULL,
     `payloadJson` TEXT NOT NULL,
     `dedupeKey` VARCHAR(191) COLLATE utf8mb4_bin NOT NULL,
+    `workerOnly` BOOLEAN NOT NULL DEFAULT false,
     `status` VARCHAR(16) NOT NULL DEFAULT 'PENDING',
     `attempts` INTEGER NOT NULL DEFAULT 0,
     `nextAttemptAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),

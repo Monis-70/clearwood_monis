@@ -1535,6 +1535,8 @@ model OutboxEvent {
   payloadJson    String    @db.Text
   /// A second enqueue with the same key is skipped; a counter's key names its source row.
   dedupeKey      String    @unique @db.VarChar(191)
+  /// Only the worker's drain delivers it, never the API's fast path (S7: its work may run long).
+  workerOnly     Boolean   @default(false)
   /// PENDING | DONE | DEAD (OUTBOX_STATUSES in shared/src/enums.ts)
   status         String    @default("PENDING") @db.VarChar(16)
   /// Claims so far; the claim counts it before the handler runs.

@@ -313,7 +313,8 @@ export const categoryAdminService = {
         depth: newDepth,
       });
       await categoryPathService.recomputeSubtree(id, tx);
-      await catalogOutbox.category(tx, { type: 'Category', id }, 'tree', [id]);
+      // A new parent: the moved subtree's documents are the worker's to rebuild (S7).
+      await catalogOutbox.category(tx, { type: 'Category', id }, 'tree', [id], { moved: true });
     });
     await catalogCacheService.invalidateCategoryTree();
 
@@ -472,10 +473,14 @@ export const categoryAdminService = {
         }
       }
 
-      await catalogOutbox.category(tx, { type: 'Category', id }, 'tree', [
-        ...ids,
-        ...children.map((child) => child.id),
-      ]);
+      // Children given a new parent are a move, the worker's to re-index (S7).
+      await catalogOutbox.category(
+        tx,
+        { type: 'Category', id },
+        'tree',
+        [...ids, ...children.map((child) => child.id)],
+        { moved: children.length > 0 },
+      );
     });
 
     await catalogCacheService.invalidateCategoryTree();

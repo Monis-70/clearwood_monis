@@ -21,6 +21,8 @@ export interface OutboxInsert {
   aggregateId: string;
   payloadJson: string;
   dedupeKey: string;
+  /** Only the worker's drain claims it (S7). */
+  workerOnly: boolean;
   /** The application clock, like every time a claim compares (never the database's own). */
   nextAttemptAt: Date;
 }
@@ -42,6 +44,8 @@ export interface OutboxClaim {
   /** The topics this deliverer handles: the fast path leaves worker-only ones, and a release
    * that does not know a topic yet (a deploy in progress) leaves it to one that does. */
   topics: string[];
+  /** False (the API's fast path): rows written worker-only are left to the worker. */
+  includeWorkerOnly: boolean;
   /** Only these rows (the fast path: what one request wrote). */
   ids?: string[];
 }
@@ -82,6 +86,9 @@ export const outboxRepository = {
   async claim(claim: OutboxClaim): Promise<number> {
     if (claim.topics.length === 0 || (claim.ids && claim.ids.length === 0)) return 0;
     const onlyIds = claim.ids ? Prisma.sql`AND id IN (${Prisma.join(claim.ids)})` : Prisma.empty;
+    const notWorkerOnly = claim.includeWorkerOnly
+      ? Prisma.empty
+      : Prisma.sql`AND workerOnly = FALSE`;
 
     const [taken] = await prisma.$transaction(
       [
@@ -91,7 +98,7 @@ export const outboxRepository = {
             attempts = attempts + 1, updatedAt = ${claim.now}
           WHERE status = 'PENDING' AND nextAttemptAt <= ${claim.now}
             AND (leaseExpiresAt IS NULL OR leaseExpiresAt < ${claim.now})
-            AND topic IN (${Prisma.join(claim.topics)}) ${onlyIds}
+            AND topic IN (${Prisma.join(claim.topics)}) ${notWorkerOnly} ${onlyIds}
           ORDER BY nextAttemptAt
           LIMIT ${claim.limit}`,
       ],
