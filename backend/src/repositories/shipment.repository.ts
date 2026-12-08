@@ -303,6 +303,9 @@ export const shipmentEventRepository = {
 
 /* ------------------------------------------------------------------- NDR */
 
+/** A-088 - a delivery problem still waiting on an outcome: open, decided, or sent back. */
+const NDR_WAITING_STATUSES = ['OPEN', 'ACTION_REQUESTED', 'RTO'] as const;
+
 export const ndrRepository = {
   findById(id: string) {
     return prisma.ndrRecord.findUnique({ where: { id }, include: { shipment: true } });
@@ -340,7 +343,7 @@ export const ndrRepository = {
     data: Prisma.NdrRecordUpdateManyMutationInput,
   ) {
     const { count } = await tx.ndrRecord.updateMany({
-      where: { id, status: { in: ['OPEN', 'ACTION_REQUESTED', 'RTO'] } },
+      where: { id, status: { in: [...NDR_WAITING_STATUSES] } },
       data,
     });
     return count === 1 ? tx.ndrRecord.findUniqueOrThrow({ where: { id } }) : null;
@@ -354,18 +357,52 @@ export const ndrRepository = {
   },
 
   /**
-   * A-088 - a parcel that reached its end settles every delivery problem still waiting on an
-   * outcome (open, decided, or sent back): RESOLVED when it was delivered after all, CLOSED
-   * otherwise.
+   * A-088 - the delivery problems of a parcel still waiting on an outcome (open, decided, or sent
+   * back), read in the caller's transaction.
    */
-  settleFor(
-    shipmentId: string,
+  waitingFor(shipmentId: string, tx: Prisma.TransactionClient) {
+    return tx.ndrRecord.findMany({
+      where: { shipmentId, status: { in: [...NDR_WAITING_STATUSES] } },
+      orderBy: { raisedAt: 'asc' },
+      select: { id: true, status: true },
+    });
+  },
+
+  /**
+   * A-088 - settles one delivery problem by compare-and-set on a status still waiting on an
+   * outcome: false when it was settled already, and then nothing is written.
+   */
+  async settleIn(
+    tx: Prisma.TransactionClient,
+    id: string,
     status: 'RESOLVED' | 'CLOSED',
-    tx: Prisma.TransactionClient = prisma,
-  ) {
-    return tx.ndrRecord.updateMany({
-      where: { shipmentId, status: { in: ['OPEN', 'ACTION_REQUESTED', 'RTO'] } },
+  ): Promise<boolean> {
+    const { count } = await tx.ndrRecord.updateMany({
+      where: { id, status: { in: [...NDR_WAITING_STATUSES] } },
       data: { status },
+    });
+    return count === 1;
+  },
+
+  /**
+   * A-088 - a page of delivery problems still waiting on an outcome whose parcel already ended
+   * (`endedStatuses`): what `ndr:settle` repairs. Keyset on the id, strictly after `after` (never a
+   * Prisma cursor: the row it would stand on has just been settled and left the filter).
+   */
+  listUnsettled(endedStatuses: readonly string[], take: number, after?: string) {
+    return prisma.ndrRecord.findMany({
+      where: {
+        status: { in: [...NDR_WAITING_STATUSES] },
+        shipment: { status: { in: [...endedStatuses] } },
+        ...(after ? { id: { gt: after } } : {}),
+      },
+      select: {
+        id: true,
+        status: true,
+        shipment: { select: { id: true, shipmentNumber: true, status: true, orderId: true } },
+      },
+      orderBy: { id: 'asc' },
+      take,
     });
   },
 

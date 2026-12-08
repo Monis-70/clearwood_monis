@@ -35,6 +35,7 @@ import { auditService } from '../auth/audit.service';
 import { orderStateMachine } from '../orders/orderStateMachine';
 
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
+import { ndrSettlementService } from './ndrSettlement.service';
 import { providerGateway } from './providerGateway.service';
 import {
   assertTransition,
@@ -1385,9 +1386,18 @@ export const shipmentService = {
     }
 
     // A-088 - a parcel at its end has no delivery problem left to decide: delivered after all, or
-    // closed with it (back with us, cancelled, lost).
+    // closed with it (back with us, cancelled, lost), each with its audit row.
     if (isTerminal(to)) {
-      await ndrRepository.settleFor(shipment.id, to === 'DELIVERED' ? 'RESOLVED' : 'CLOSED', tx);
+      await ndrSettlementService.settleIn(
+        tx,
+        {
+          id: shipment.id,
+          status: to,
+          shipmentNumber: shipment.shipmentNumber,
+          orderId: shipment.orderId,
+        },
+        move.actor,
+      );
     }
 
     // A-043 - goods a live refund already paid back stay off the shipping when their parcel came

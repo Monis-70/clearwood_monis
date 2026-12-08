@@ -1142,6 +1142,27 @@ describe('a delivery problem ends with its parcel, and is decided only while it 
     expect((await ndrOf(parcel.shipmentNumber)).status).toBe('CLOSED');
   });
 
+  it("puts the settling of a parcel's NDR in the NDR's History, with the parcel's end", async () => {
+    const parcel = await parcelThrough([
+      'PICKED_UP',
+      'OUT_FOR_DELIVERY',
+      'UNDELIVERED',
+      'OUT_FOR_DELIVERY',
+      'DELIVERED',
+    ]);
+    const ndr = await ndrOf(parcel.shipmentNumber);
+    expect(ndr.status).toBe('RESOLVED');
+
+    const rows = await prisma.auditLog.findMany({
+      where: { entity: 'NdrRecord', entityId: ndr.id },
+    });
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]!.changesJson ?? '{}')).toMatchObject({
+      before: { status: 'OPEN' },
+      after: { status: 'RESOLVED' },
+    });
+  });
+
   it('refuses a decision for a parcel no longer waiting on one, and asks nothing of anybody', async () => {
     // The courier went out again on its own: the parcel is on its way, its NDR still open.
     const parcel = await parcelThrough([

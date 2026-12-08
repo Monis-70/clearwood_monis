@@ -25,6 +25,7 @@
     "listing:reconcile": "tsx scripts/reconcile-listing.ts",
     "documents:privatise": "tsx scripts/privatise-documents.ts",
     "orders:refund-status": "tsx scripts/correct-refund-status.ts",
+    "ndr:settle": "tsx scripts/settle-ndrs.ts",
     "catalog:backfill-category-attributes": "tsx scripts/backfill-category-attributes.ts",
     "docs:handoff": "tsx scripts/handoff-sync.ts",
     "postinstall": "node scripts/ensure-env.cjs && node scripts/sync-prisma-provider.cjs && prisma generate",
