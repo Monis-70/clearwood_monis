@@ -116,6 +116,24 @@ export const pageRepository = {
     return count === 1;
   },
 
+  /**
+   * BC-60: a write to the page's draft (a block) moves the page row: its `updatedAt` and who
+   * edited it last. First in the writer's transaction, so it also takes the page's lock. Null
+   * when the page does not exist.
+   */
+  async touch(
+    id: string,
+    actorId: string | null,
+    tx: Prisma.TransactionClient,
+  ): Promise<{ slug: string; title: string } | null> {
+    const { count } = await tx.page.updateMany({
+      where: { id, deletedAt: null },
+      data: { lastEditedById: actorId, updatedAt: new Date() },
+    });
+    if (count === 0) return null;
+    return tx.page.findUnique({ where: { id }, select: { slug: true, title: true } });
+  },
+
   /** This page's revision pointers as they stand in the caller's transaction. */
   pointersOf(id: string, tx: Prisma.TransactionClient) {
     return tx.page.findUnique({
@@ -269,18 +287,20 @@ export const pageBlockRepository = {
     return client.pageBlock.delete({ where: { id } });
   },
 
-  listForPage(pageId: string) {
-    return prisma.pageBlock.findMany({ where: { pageId }, orderBy: { position: 'asc' } });
+  listForPage(pageId: string, client: Client = prisma) {
+    return client.pageBlock.findMany({ where: { pageId }, orderBy: { position: 'asc' } });
   },
 
-  nextPosition(pageId: string): Promise<number> {
-    return prisma.pageBlock
+  /** The types of a page's blocks, read in the caller's transaction (the caps). */
+  async typesOf(pageId: string, client: Client = prisma): Promise<string[]> {
+    const rows = await client.pageBlock.findMany({ where: { pageId }, select: { type: true } });
+    return rows.map((row) => row.type);
+  },
+
+  nextPosition(pageId: string, client: Client = prisma): Promise<number> {
+    return client.pageBlock
       .aggregate({ where: { pageId }, _max: { position: true } })
       .then((result) => (result._max.position ?? -1) + 1);
-  },
-
-  countForPage(pageId: string): Promise<number> {
-    return prisma.pageBlock.count({ where: { pageId } });
   },
 
   /** Reorder is one transaction (the caller's): a half-applied order is a visibly broken page. */

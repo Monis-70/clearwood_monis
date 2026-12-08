@@ -1173,3 +1173,92 @@ describe('publish means live now, an ended window is refused, the answer says th
     }
   });
 });
+
+/* ------------------------------ BC-60 (UX-63), BC-57 (UX-56): block edits and the page */
+
+describe('a block edit moves the page and leaves its audit row, in one transaction (BC-60, BC-57)', () => {
+  const rowsFor = async (pageId: string) =>
+    (
+      await prisma.auditLog.findMany({
+        where: { entity: 'Page', entityId: pageId },
+        orderBy: { createdAt: 'asc' },
+      })
+    )
+      .map((row) => JSON.parse(row.meta ?? '{}') as Record<string, unknown>)
+      .filter((meta) => typeof meta.blockId === 'string');
+  const updatedAt = async (id: string) =>
+    (await prisma.page.findUniqueOrThrow({ where: { id } })).updatedAt.getTime();
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 15));
+
+  it('adding, editing, moving and removing a block each name the page and the block', async () => {
+    const page = await publishedPage('Audited blocks');
+    const paragraph = (await draft(page.id)).blocks[0]!;
+
+    let before = await updatedAt(page.id);
+    await pause();
+    const added = expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks`, {
+        type: 'SPACER',
+        config: BLOCK_REGISTRY.SPACER.defaultConfig,
+      }),
+      201,
+    );
+    expect(added.hasUnpublishedChanges).toBe(true);
+    expect(await updatedAt(page.id)).toBeGreaterThan(before);
+    const spacer = (added.blocks as { id: string; type: string }[]).find(
+      (block) => block.type === 'SPACER',
+    )!;
+
+    before = await updatedAt(page.id);
+    await pause();
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>Edited words</p>'),
+      }),
+    );
+    expect(await updatedAt(page.id)).toBeGreaterThan(before);
+
+    before = await updatedAt(page.id);
+    await pause();
+    expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks/reorder`, {
+        order: [
+          { id: spacer.id, position: 0 },
+          { id: paragraph.id, position: 1 },
+        ],
+      }),
+    );
+    expect(await updatedAt(page.id)).toBeGreaterThan(before);
+
+    before = await updatedAt(page.id);
+    await pause();
+    expectOk(await as.delete(`/cms/pages/${page.id}/blocks/${spacer.id}`));
+    expect(await updatedAt(page.id)).toBeGreaterThan(before);
+
+    const rows = await rowsFor(page.id);
+    expect(rows.map((meta) => [meta.change, meta.blockId, meta.blockType])).toEqual([
+      ['BLOCK_ADDED', paragraph.id, 'RICH_TEXT'],
+      ['BLOCK_ADDED', spacer.id, 'SPACER'],
+      ['BLOCK_EDITED', paragraph.id, 'RICH_TEXT'],
+      ['BLOCK_MOVED', spacer.id, 'SPACER'],
+      ['BLOCK_MOVED', paragraph.id, 'RICH_TEXT'],
+      ['BLOCK_REMOVED', spacer.id, 'SPACER'],
+    ]);
+    for (const meta of rows) expect(meta).toMatchObject({ slug: page.slug, title: page.title });
+  });
+
+  it('writes nothing when its audit row cannot be written', async () => {
+    const page = await publishedPage('Audit or nothing');
+    const blocks = (await draft(page.id)).blocks.length;
+
+    vi.spyOn(auditLogRepository, 'create').mockRejectedValue(new Error('audit table offline'));
+    const response = await as.post(`/cms/pages/${page.id}/blocks`, {
+      type: 'SPACER',
+      config: BLOCK_REGISTRY.SPACER.defaultConfig,
+    });
+    vi.restoreAllMocks();
+
+    expect(response.status).toBeGreaterThanOrEqual(500);
+    expect((await draft(page.id)).blocks.length).toBe(blocks);
+  });
+});

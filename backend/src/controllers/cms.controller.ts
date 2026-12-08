@@ -324,62 +324,31 @@ export const adminPageController = {
 
   /* ------------------------------------------------------------ blocks */
 
+  /**
+   * BC-57, BC-60: each block write moves its page and writes its audit row (entity Page, naming
+   * the block) in its own transaction.
+   */
   async addBlock(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const page = await pageService.addBlock(id, req.body as BlockCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'PageBlock',
-      entityId: id,
-      severity: 'NOTICE',
-      meta: { action: 'add', type: (req.body as BlockCreateInput).type },
-    });
-
-    created(res, await adminPage(page));
+    const input = req.body as BlockCreateInput;
+    created(res, await adminPage(await pageService.addBlock(id, input, actorOf(req))));
   },
 
   async updateBlock(req: Request, res: Response): Promise<void> {
     const { id, blockId } = req.params as { id: string; blockId: string };
-    const page = await pageService.updateBlock(id, blockId, req.body as BlockUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'PageBlock',
-      entityId: blockId,
-      severity: 'NOTICE',
-    });
-
-    ok(res, await adminPage(page));
+    const input = req.body as BlockUpdateInput;
+    ok(res, await adminPage(await pageService.updateBlock(id, blockId, input, actorOf(req))));
   },
 
   async removeBlock(req: Request, res: Response): Promise<void> {
     const { id, blockId } = req.params as { id: string; blockId: string };
-    const page = await pageService.removeBlock(id, blockId);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'PageBlock',
-      entityId: blockId,
-      severity: 'NOTICE',
-    });
-
-    ok(res, await adminPage(page));
+    ok(res, await adminPage(await pageService.removeBlock(id, blockId, actorOf(req))));
   },
 
   async reorderBlocks(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const page = await pageService.reorderBlocks(id, req.body as BlockReorderInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'PageBlock',
-      entityId: id,
-      severity: 'NOTICE',
-      meta: { action: 'reorder' },
-    });
-
-    ok(res, await adminPage(page));
+    const input = req.body as BlockReorderInput;
+    ok(res, await adminPage(await pageService.reorderBlocks(id, input, actorOf(req))));
   },
 
   /* --------------------------------------------------------- revisions */

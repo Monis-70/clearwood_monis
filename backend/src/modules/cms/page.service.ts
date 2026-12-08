@@ -12,6 +12,7 @@ import type { BlockType } from '@shared/enums';
 import { env } from '../../config/env';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
+import { auditLogRepository } from '../../repositories/auditLog.repository';
 import {
   pageBlockRepository,
   pageRepository,
@@ -26,7 +27,7 @@ import { mediaUsageService } from '../media/media-usage.service';
 
 import { blockValidator } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
-import type { Actor } from './pageAudit';
+import { auditRowFor, SYSTEM_ACTOR, type Actor } from './pageAudit';
 import { parseSnapshot } from './pageSnapshot';
 
 export type { Actor } from './pageAudit';
@@ -174,26 +175,76 @@ export const pageService = {
 
   /* ------------------------------------------------------------- blocks */
 
-  async addBlock(pageId: string, input: BlockCreateInput): Promise<PageWithBlocks> {
-    const page = await this.get(pageId);
-    const count = await pageBlockRepository.countForPage(pageId);
+  /**
+   * BC-60, BC-57 (UX-63, UX-56): a block write is a write to its page. It takes the page row
+   * first (the lock every page writer takes, so a publish never freezes half of it), moves the
+   * page's `updatedAt`, and writes its audit row - naming the page and the block - in the same
+   * transaction. On a live page the draft then differs from it: `hasUnpublishedChanges`.
+   */
+  async writeBlocks<T>(
+    pageId: string,
+    actor: Actor,
+    write: (tx: OutboxTx, page: { slug: string; title: string }) => Promise<T>,
+  ): Promise<T> {
+    return writePage(pageId, async (tx) => {
+      const page = await pageRepository.touch(pageId, actor.actorId, tx);
+      if (!page) throw AppError.notFound('Page not found', { id: pageId });
+      return write(tx, page);
+    });
+  },
 
-    if (count >= env.CMS_MAX_BLOCKS_PER_PAGE) {
-      throw AppError.validation(`A page may hold at most ${env.CMS_MAX_BLOCKS_PER_PAGE} blocks`, {
-        max: env.CMS_MAX_BLOCKS_PER_PAGE,
-      });
-    }
+  async blockAudit(
+    tx: OutboxTx,
+    actor: Actor,
+    page: { slug: string; title: string },
+    pageId: string,
+    change: 'BLOCK_ADDED' | 'BLOCK_EDITED' | 'BLOCK_MOVED' | 'BLOCK_REMOVED',
+    block: { id: string; type: string },
+    detail: Record<string, unknown> = {},
+  ): Promise<void> {
+    await auditLogRepository.create(
+      auditRowFor(actor, {
+        action: 'UPDATE',
+        entity: 'Page',
+        entityId: pageId,
+        severity: 'NOTICE',
+        meta: {
+          change,
+          blockId: block.id,
+          blockType: block.type,
+          slug: page.slug,
+          title: page.title,
+          ...detail,
+        },
+      }),
+      tx,
+    );
+  },
 
-    const existing = page.blocks.map((block) => ({ type: block.type as BlockType }));
-    blockValidator.assertWithinPerTypeCaps([...existing, { type: input.type }]);
-
+  async addBlock(
+    pageId: string,
+    input: BlockCreateInput,
+    actor: Actor = SYSTEM_ACTOR,
+  ): Promise<PageWithBlocks> {
     const validated = blockValidator.validate(input.type, input.config, {
       iframeHosts: await cmsCacheService.iframeHosts(),
     });
 
-    const position = input.position ?? (await pageBlockRepository.nextPosition(pageId));
-    await writePage(pageId, (tx) =>
-      pageBlockRepository.create(
+    await this.writeBlocks(pageId, actor, async (tx, page) => {
+      // Counted behind the page's lock: two adds cannot both take the last place.
+      const existing = await pageBlockRepository.typesOf(pageId, tx);
+      if (existing.length >= env.CMS_MAX_BLOCKS_PER_PAGE) {
+        throw AppError.validation(`A page may hold at most ${env.CMS_MAX_BLOCKS_PER_PAGE} blocks`, {
+          max: env.CMS_MAX_BLOCKS_PER_PAGE,
+        });
+      }
+      blockValidator.assertWithinPerTypeCaps([
+        ...existing.map((type) => ({ type: type as BlockType })),
+        { type: input.type },
+      ]);
+
+      const position = input.position ?? (await pageBlockRepository.nextPosition(pageId, tx));
+      const block = await pageBlockRepository.create(
         {
           pageId,
           type: validated.type,
@@ -208,8 +259,9 @@ export const pageService = {
           cssClass: input.cssClass ?? null,
         },
         tx,
-      ),
-    );
+      );
+      await this.blockAudit(tx, actor, page, pageId, 'BLOCK_ADDED', block, { position });
+    });
 
     return this.afterBlockChange(pageId);
   },
@@ -218,6 +270,7 @@ export const pageService = {
     pageId: string,
     blockId: string,
     input: BlockUpdateInput,
+    actor: Actor = SYSTEM_ACTOR,
   ): Promise<PageWithBlocks> {
     const block = await pageBlockRepository.findById(blockId);
     if (!block || block.pageId !== pageId) throw AppError.notFound('Block not found', { blockId });
@@ -244,30 +297,58 @@ export const pageService = {
       data.rawConfigJson = validated.rawConfig ? JSON.stringify(validated.rawConfig) : null;
     }
 
-    // A-074: with the version it was read at, an edit is a compare-and-set on that version.
-    await writePage(pageId, async (tx) => {
+    const fields = Object.keys(data);
+    const change = fields.length === 1 && fields[0] === 'position' ? 'BLOCK_MOVED' : 'BLOCK_EDITED';
+
+    await this.writeBlocks(pageId, actor, async (tx, page) => {
+      // A-074: with the version it was read at, an edit is a compare-and-set on that version.
       if (input.version === undefined) {
         await pageBlockRepository.update(blockId, { ...data, version: { increment: 1 } }, tx);
       } else {
         await updateVersioned(tx.pageBlock, 'PageBlock', blockId, input.version, data);
       }
+      await this.blockAudit(tx, actor, page, pageId, change, { id: blockId, type }, { fields });
     });
 
     return this.afterBlockChange(pageId);
   },
 
-  async removeBlock(pageId: string, blockId: string): Promise<PageWithBlocks> {
+  async removeBlock(
+    pageId: string,
+    blockId: string,
+    actor: Actor = SYSTEM_ACTOR,
+  ): Promise<PageWithBlocks> {
     const block = await pageBlockRepository.findById(blockId);
     if (!block || block.pageId !== pageId) throw AppError.notFound('Block not found', { blockId });
 
-    await writePage(pageId, (tx) => pageBlockRepository.remove(blockId, tx));
+    await this.writeBlocks(pageId, actor, async (tx, page) => {
+      await pageBlockRepository.remove(blockId, tx);
+      await this.blockAudit(tx, actor, page, pageId, 'BLOCK_REMOVED', block);
+    });
 
     return this.afterBlockChange(pageId);
   },
 
-  async reorderBlocks(pageId: string, input: BlockReorderInput): Promise<PageWithBlocks> {
-    await this.get(pageId);
-    await writePage(pageId, (tx) => pageBlockRepository.reorder(pageId, input.order, tx));
+  /** One audit row per block whose position the reorder changed. */
+  async reorderBlocks(
+    pageId: string,
+    input: BlockReorderInput,
+    actor: Actor = SYSTEM_ACTOR,
+  ): Promise<PageWithBlocks> {
+    await this.writeBlocks(pageId, actor, async (tx, page) => {
+      const before = new Map(
+        (await pageBlockRepository.listForPage(pageId, tx)).map((block) => [block.id, block]),
+      );
+      await pageBlockRepository.reorder(pageId, input.order, tx);
+      for (const entry of input.order) {
+        const block = before.get(entry.id);
+        if (!block || block.position === entry.position) continue;
+        await this.blockAudit(tx, actor, page, pageId, 'BLOCK_MOVED', block, {
+          from: block.position,
+          to: entry.position,
+        });
+      }
+    });
 
     return this.afterBlockChange(pageId);
   },
