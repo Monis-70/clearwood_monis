@@ -436,10 +436,9 @@ describe('closing my account (BC-29)', () => {
         .status,
     ).toBe(403);
     expect((await close(holder, { ...body, confirm: 'close it' })).status).toBe(422);
-    expectRefused(
-      await close(holder, { ...body, password: 'Wrong-Password-2026' }),
-      'INVALID_CREDENTIALS',
-    );
+    const wrongPassword = await close(holder, { ...body, password: 'Wrong-Password-2026' });
+    expectRefused(wrongPassword, 'INVALID_CREDENTIALS');
+    expect(wrongPassword.body.error.details).toEqual({ field: 'password' });
     expect((await prisma.customer.findUniqueOrThrow({ where: { id } })).email).toBe(holder.email);
 
     const closed = await close(holder, { ...body, confirm: ' close my account ' });
@@ -609,7 +608,12 @@ describe('changing the password (POST /auth/change-password)', () => {
     expect(response.status).toBe(401);
     expect(response.body).toMatchObject({
       success: false,
-      error: { code: 'INVALID_CREDENTIALS', message: 'Your current password is incorrect' },
+      error: {
+        code: 'INVALID_CREDENTIALS',
+        message: 'Your current password is incorrect',
+        // UX-58: the refusal names the field the form shows it under.
+        details: { field: 'currentPassword' },
+      },
     });
     expect((await login(session.email, PASSWORD)).status).toBe(200);
     expect((await login(session.email, NEW_PASSWORD)).status).toBe(401);
@@ -626,7 +630,8 @@ describe('changing the password (POST /auth/change-password)', () => {
     expect(response.status).toBe(422);
     expect(response.body.error).toMatchObject({
       code: 'VALIDATION_ERROR',
-      details: { field: 'password', issues: expect.arrayContaining(['is too common']) },
+      // The field the request sent: this form has no `password`.
+      details: { field: 'newPassword', issues: expect.arrayContaining(['is too common']) },
     });
     expect((await login(session.email, PASSWORD)).status).toBe(200);
   });
@@ -692,7 +697,7 @@ describe('resetting a forgotten password', () => {
     expect(weak.status).toBe(422);
     expect(weak.body.error).toMatchObject({
       code: 'VALIDATION_ERROR',
-      details: { field: 'password' },
+      details: { field: 'newPassword' },
     });
 
     const reset = await resetPassword(token, NEW_PASSWORD);

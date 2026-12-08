@@ -115,13 +115,22 @@ export const otpService = {
     };
   },
 
-  /** Consumes the challenge on success; increments attempts and blocks after the cap on failure. */
-  async verify(destination: string, code: string, purpose: OtpPurpose): Promise<void> {
+  /**
+   * Consumes the challenge on success; increments attempts and blocks after the cap on failure.
+   * `field` is the request key the code arrived in (`code`, or `emailCode`/`phoneCode` on a
+   * profile change), which a wrong code names (UX-58).
+   */
+  async verify(
+    destination: string,
+    code: string,
+    purpose: OtpPurpose,
+    field = 'code',
+  ): Promise<void> {
     const normalised = destination.trim().toLowerCase();
     const challenge = await otpChallengeRepository.findActive(normalised, purpose);
 
     if (!challenge) {
-      throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired');
+      throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired', { field });
     }
 
     // A-002 — the attempt is spent BEFORE the code is compared, by one conditional increment, so
@@ -133,7 +142,7 @@ export const otpService = {
       if (current && current.attempts >= current.maxAttempts) {
         throw new AppError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many attempts — request a new code');
       }
-      throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired');
+      throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired', { field });
     }
 
     if (!equals(challenge.codeHash, hashCode(code, normalised))) {
@@ -143,12 +152,13 @@ export const otpService = {
       }
       throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired', {
         attemptsRemaining: challenge.maxAttempts - attempt,
+        field,
       });
     }
 
     // Success is a compare-and-set as well: the right code sent twice at once is used once.
     if (!(await otpChallengeRepository.consume(challenge.id))) {
-      throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired');
+      throw new AppError(400, 'OTP_INVALID', 'That code is invalid or has expired', { field });
     }
   },
 };

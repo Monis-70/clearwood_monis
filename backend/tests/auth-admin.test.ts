@@ -1183,3 +1183,59 @@ describe('admin invites', () => {
     }
   });
 });
+
+/* ------------------------------------------------------ field-level refusals */
+
+describe('a refusal about one field names it (UX-58)', () => {
+  it('names a taken email, an unknown role, a taken role code and each password field', async () => {
+    const email = 'field-names@clearwood.local';
+    await createAdmin(email, 'SUPER_ADMIN');
+    const session = await loginAs(email);
+    const post = (path: string, body: object) =>
+      request(app).post(`/api/v1/admin${path}`).set(bearer(session.accessToken)).send(body);
+    const fieldOf = (response: request.Response, status: number): unknown => {
+      expect(response.status, JSON.stringify(response.body)).toBe(status);
+      return (response.body.error.details as { field?: unknown } | null)?.field;
+    };
+
+    expect(
+      fieldOf(await post('/users', { email, name: 'Taken Email', roleCodes: ['ADMIN'] }), 409),
+    ).toBe('email');
+    expect(
+      fieldOf(
+        await post('/users', {
+          email: 'unknown-role@clearwood.local',
+          name: 'Unknown Role',
+          roleCodes: ['NO_SUCH_ROLE'],
+        }),
+        422,
+      ),
+    ).toBe('roleCodes');
+    expect(fieldOf(await post('/roles', { code: 'CATALOG_MANAGER', name: 'Copy' }), 409)).toBe(
+      'code',
+    );
+
+    expect(
+      fieldOf(
+        await post('/auth/change-password', {
+          currentPassword: 'Not-The-Password-9',
+          newPassword: 'Sheesham-Walnut-2032',
+        }),
+        401,
+      ),
+    ).toBe('currentPassword');
+    // The policy names the field this form sent, which has no `password`.
+    expect(
+      fieldOf(
+        await post('/auth/change-password', {
+          currentPassword: TEST_PASSWORD,
+          newPassword: DEV_ADMIN_PASSWORD,
+        }),
+        422,
+      ),
+    ).toBe('newPassword');
+    expect(await prisma.adminUser.count({ where: { email: 'unknown-role@clearwood.local' } })).toBe(
+      0,
+    );
+  });
+});

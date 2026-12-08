@@ -384,7 +384,9 @@ export const adminAuthService = {
 
     if (!(await passwordService.verify(user.passwordHash, input.currentPassword))) {
       await countWrongCurrentPassword(req, user);
-      throw new AppError(401, 'INVALID_CREDENTIALS', 'Your current password is incorrect');
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Your current password is incorrect', {
+        field: 'currentPassword',
+      });
     }
 
     // Clearing mustChangePassword while keeping the same secret would make the flag cosmetic.
@@ -394,7 +396,11 @@ export const adminAuthService = {
       });
     }
 
-    passwordService.assertPolicy(input.newPassword, { email: user.email, phone: user.phone });
+    passwordService.assertPolicy(
+      input.newPassword,
+      { email: user.email, phone: user.phone },
+      'newPassword',
+    );
 
     await adminUserRepository.update(user.id, {
       passwordHash: await passwordService.hash(input.newPassword),
@@ -497,7 +503,11 @@ export const adminAuthService = {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
     }
 
-    passwordService.assertPolicy(input.newPassword, { email: user.email, phone: user.phone });
+    passwordService.assertPolicy(
+      input.newPassword,
+      { email: user.email, phone: user.phone },
+      'newPassword',
+    );
 
     await adminUserRepository.update(user.id, {
       passwordHash: await passwordService.hash(input.newPassword),

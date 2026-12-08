@@ -40,11 +40,15 @@ function underSuperAdminLock<T>(work: (tx: Prisma.TransactionClient) => Promise<
 async function loadRoles(codes: string[]): Promise<RoleWithPermissions[]> {
   const roles = await Promise.all(codes.map((code) => roleRepository.findByCode(code)));
   const missing = codes.filter((_, index) => !roles[index]);
-  if (missing.length > 0) throw AppError.validation('Unknown role', { roleCodes: missing });
+  if (missing.length > 0) {
+    throw AppError.validation('Unknown role', { roleCodes: missing, field: 'roleCodes' });
+  }
 
   // An inactive role confers nothing, so granting one would only look like it worked.
   const inactive = codes.filter((_, index) => roles[index]?.isActive === false);
-  if (inactive.length > 0) throw AppError.validation('Inactive role', { roleCodes: inactive });
+  if (inactive.length > 0) {
+    throw AppError.validation('Inactive role', { roleCodes: inactive, field: 'roleCodes' });
+  }
 
   return roles as RoleWithPermissions[];
 }
@@ -137,7 +141,9 @@ export const adminUserService = {
    */
   async create(req: Request, input: AdminUserCreateInput): Promise<AdminUserDto> {
     const existing = await adminUserRepository.findByEmail(input.email);
-    if (existing) throw AppError.conflict('An admin with that email already exists');
+    if (existing) {
+      throw AppError.conflict('An admin with that email already exists', { field: 'email' });
+    }
 
     if (input.password) {
       passwordService.assertPolicy(input.password, { email: input.email, phone: input.phone });
@@ -298,7 +304,11 @@ export const adminUserService = {
     const current = await adminUserRepository.findById(id);
     if (!current) throw AppError.notFound('Admin user not found', { id });
 
-    passwordService.assertPolicy(newPassword, { email: current.email, phone: current.phone });
+    passwordService.assertPolicy(
+      newPassword,
+      { email: current.email, phone: current.phone },
+      'newPassword',
+    );
     const passwordHash = await passwordService.hash(newPassword);
 
     const target = await underSuperAdminLock(async (tx) => {

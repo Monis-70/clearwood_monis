@@ -362,8 +362,8 @@ Content-Type: application/json
 POST {{api}}/checkout/{{sessionId}}/contact/code
 
 ### 26j. Send it back: the session answers contactPhoneVerified true and COD is offered. 400
-### OTP_INVALID (details.attemptsRemaining), 429 OTP_ATTEMPTS_EXCEEDED. Changing the number by
-### PATCH un-confirms it.
+### OTP_INVALID (details.field code, details.attemptsRemaining), 429 OTP_ATTEMPTS_EXCEEDED.
+### Changing the number by PATCH un-confirms it.
 POST {{api}}/checkout/{{sessionId}}/contact/verify
 Content-Type: application/json
 

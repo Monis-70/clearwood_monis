@@ -91,6 +91,8 @@ describe('customer OTP flow', () => {
         .send({ destination, code: '000000', purpose: 'LOGIN' });
       expect(response.status).toBe(400);
       expect(response.body.error.details.attemptsRemaining).toBe(5 - attempt);
+      // UX-58: the refusal names the field it is about.
+      expect(response.body.error.details.field).toBe('code');
     }
 
     const fifth = await request(app)
@@ -133,6 +135,7 @@ describe('customer OTP flow', () => {
 
     expect(response.status).toBe(400);
     expect(response.body.error.code).toBe('OTP_INVALID');
+    expect(response.body.error.details).toEqual({ field: 'code' });
   });
 
   it('refuses to sign in a blocked customer', async () => {
@@ -465,9 +468,38 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
 
       expect(response.status).toBe(422);
       expect(response.body.error.code).toBe('PASSWORD_REQUIRED');
+      expect(response.body.error.details).toEqual({ field: 'password' });
       expect(clientOf(response).cookie).not.toContain('cw_cus_rt=');
     }
     expect(await prisma.customer.count({ where: { OR: [{ phone }, { email }] } })).toBe(0);
+  });
+
+  it('names the field of an email or a phone number another account holds (UX-58)', async () => {
+    const holderEmail = `holder.${unique()}@example.com`;
+    const holderPhone = `9194${unique()}5`.slice(0, 12);
+    await register({ email: holderEmail, phone: holderPhone });
+
+    const again = await request(app)
+      .post('/api/v1/auth/register')
+      .send({ name: 'Second Holder', email: holderEmail, password: PASSWORD });
+    expect(again.status).toBe(409);
+    expect(again.body.error.details).toEqual({ field: 'email' });
+
+    const me = await register({ email: `mover.${unique()}@example.com` });
+    const patch = (body: Record<string, unknown>) =>
+      request(app)
+        .patch('/api/v1/auth/me')
+        .set('Cookie', me.cookie)
+        .set('X-CSRF-Token', me.csrf)
+        .send(body);
+
+    const email = await patch({ email: holderEmail });
+    expect(email.status).toBe(409);
+    expect(email.body.error.details).toEqual({ field: 'email' });
+
+    const phone = await patch({ phone: holderPhone });
+    expect(phone.status).toBe(409);
+    expect(phone.body.error.details).toEqual({ field: 'phone' });
   });
 
   it('stores a new email or phone on the profile only with a code sent to it', async () => {
@@ -512,6 +544,8 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
     const wrong = await patch({ phone: newPhone, phoneCode: '000000' });
     expect(wrong.status).toBe(400);
     expect(wrong.body.error.code).toBe('OTP_INVALID');
+    // UX-58: the code that was wrong is the phone's, so the refusal sits under that field.
+    expect(wrong.body.error.details).toMatchObject({ field: 'phoneCode' });
 
     const moved = await patch({ phone: newPhone, phoneCode: code });
     expect(moved.status, JSON.stringify(moved.body)).toBe(200);

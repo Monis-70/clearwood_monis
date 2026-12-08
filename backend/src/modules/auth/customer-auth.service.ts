@@ -246,7 +246,7 @@ async function proveNewContact(
       { field, purpose: 'CONTACT_CHANGE' },
     );
   }
-  await otpService.verify(destination, code, 'CONTACT_CHANGE');
+  await otpService.verify(destination, code, 'CONTACT_CHANGE', `${field}Code`);
 }
 
 export const customerAuthService = {
@@ -265,7 +265,9 @@ export const customerAuthService = {
     },
   ): Promise<SignedIn> {
     if (!input.email && !input.phone) {
-      throw AppError.validation('An email address or a phone number is required');
+      throw AppError.validation('An email address or a phone number is required', {
+        field: 'email',
+      });
     }
 
     // A-001: without a password the only key to the account would be an identifier nobody has
@@ -275,6 +277,7 @@ export const customerAuthService = {
         422,
         'PASSWORD_REQUIRED',
         'Choose a password to create an account, or sign up with a one-time code instead',
+        { field: 'password' },
       );
     }
 
@@ -283,7 +286,9 @@ export const customerAuthService = {
       : await customerRepository.findByPhone(input.phone!);
 
     if (existing) {
-      throw AppError.conflict('An account with those details already exists');
+      throw AppError.conflict('An account with those details already exists', {
+        field: input.email ? 'email' : 'phone',
+      });
     }
 
     passwordService.assertPolicy(input.password, { email: input.email, phone: input.phone });
@@ -682,7 +687,9 @@ export const customerAuthService = {
       }
       if (!(await passwordService.verify(customer.passwordHash, input.password))) {
         await countWrongCurrentPassword(req, customer);
-        throw new AppError(401, 'INVALID_CREDENTIALS', 'That password is not right');
+        throw new AppError(401, 'INVALID_CREDENTIALS', 'That password is not right', {
+          field: 'password',
+        });
       }
       via = 'PASSWORD';
     } else {
@@ -748,11 +755,15 @@ export const customerAuthService = {
 
     if (emailChanged) {
       const clash = await customerRepository.findByEmail(email);
-      if (clash) throw AppError.conflict('That email address is already in use');
+      if (clash) {
+        throw AppError.conflict('That email address is already in use', { field: 'email' });
+      }
     }
     if (phoneChanged) {
       const clash = await customerRepository.findByPhone(input.phone!);
-      if (clash) throw AppError.conflict('That phone number is already in use');
+      if (clash) {
+        throw AppError.conflict('That phone number is already in use', { field: 'phone' });
+      }
     }
 
     if (emailChanged) await proveNewContact(email, input.emailCode, 'email');
@@ -791,14 +802,17 @@ export const customerAuthService = {
     if (customer.passwordHash) {
       if (!(await passwordService.verify(customer.passwordHash, input.currentPassword))) {
         await countWrongCurrentPassword(req, customer);
-        throw new AppError(401, 'INVALID_CREDENTIALS', 'Your current password is incorrect');
+        throw new AppError(401, 'INVALID_CREDENTIALS', 'Your current password is incorrect', {
+          field: 'currentPassword',
+        });
       }
     }
 
-    passwordService.assertPolicy(input.newPassword, {
-      email: customer.email,
-      phone: customer.phone,
-    });
+    passwordService.assertPolicy(
+      input.newPassword,
+      { email: customer.email, phone: customer.phone },
+      'newPassword',
+    );
 
     await customerRepository.update(customer.id, {
       passwordHash: await passwordService.hash(input.newPassword),
@@ -866,10 +880,11 @@ export const customerAuthService = {
     if (!customer)
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
 
-    passwordService.assertPolicy(input.newPassword, {
-      email: customer.email,
-      phone: customer.phone,
-    });
+    passwordService.assertPolicy(
+      input.newPassword,
+      { email: customer.email, phone: customer.phone },
+      'newPassword',
+    );
 
     await customerRepository.update(customer.id, {
       passwordHash: await passwordService.hash(input.newPassword),

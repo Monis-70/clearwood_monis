@@ -112,11 +112,14 @@ export const passwordService = {
 
   /**
    * Contextual strength policy. The length rule also lives in Zod so the client sees it, but this
-   * is the authority because it can compare against the account's own email and phone.
+   * is the authority because it can compare against the account's own email and phone. `field` is
+   * the request key the password arrived in (`password`, or `newPassword` on a change or a reset),
+   * so the refusal names the input it is about (UX-58).
    */
   assertPolicy(
     password: string,
     context: { email?: string | null; phone?: string | null } = {},
+    field: 'password' | 'newPassword' = 'password',
   ): void {
     const issues: string[] = [];
     const normalised = password.trim().toLowerCase();
@@ -148,7 +151,7 @@ export const passwordService = {
 
     if (issues.length > 0) {
       throw AppError.validation(`Password ${issues[0]}`, {
-        field: 'password',
+        field,
         issues,
       });
     }

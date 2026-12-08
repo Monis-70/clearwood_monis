@@ -38,7 +38,9 @@ async function resolvePermissionIds(codes: string[]): Promise<string[]> {
   const found = new Set(rows.map((row) => row.code));
   const missing = codes.filter((code) => !found.has(code));
 
-  if (missing.length > 0) throw AppError.validation('Unknown permission', { permissions: missing });
+  if (missing.length > 0) {
+    throw AppError.validation('Unknown permission', { permissions: missing, field: 'permissions' });
+  }
   return rows.map((row) => row.id);
 }
 
@@ -115,7 +117,7 @@ export const roleService = {
 
   async create(req: Request, input: RoleCreateInput): Promise<RoleDto> {
     if (await roleRepository.findByCode(input.code)) {
-      throw AppError.conflict('A role with that code already exists');
+      throw AppError.conflict('A role with that code already exists', { field: 'code' });
     }
 
     const permissionIds = await resolvePermissionIds(input.permissions);

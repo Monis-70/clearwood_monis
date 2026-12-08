@@ -37,7 +37,8 @@ GET {{api}}/admin/catalog/categories?depth=1
 Authorization: Bearer {{adminToken}}
 
 ### 1b. Change it. The same session keeps working; the new password must differ from the current
-###     one and can never be the published placeholder (422 otherwise).
+###     one and can never be the published placeholder (422 otherwise, details.field newPassword;
+###     a wrong current password is 401 INVALID_CREDENTIALS with details.field currentPassword).
 POST {{api}}/admin/auth/change-password
 Authorization: Bearer {{adminToken}}
 Content-Type: application/json
@@ -86,7 +87,8 @@ Authorization: Bearer {{adminToken}}
 
 ### ------------------------------------------------------- 403 / RBAC PROOF ---
 
-### 9. Create a CATALOG_MANAGER (system.user.create). Re-running returns 409 — that is fine.
+### 9. Create a CATALOG_MANAGER (system.user.create). Re-running returns 409 with details.field
+###    email — that is fine. An unknown or inactive role is 422 with details.field roleCodes.
 POST {{api}}/admin/users
 Authorization: Bearer {{adminToken}}
 Content-Type: application/json
@@ -351,7 +353,9 @@ Content-Type: application/json
 
 { "phone": "919810000003", "purpose": "LOGIN" }
 
-### 27a. A-001 — no account without a password: 422 PASSWORD_REQUIRED (sign up with a code instead)
+### 27a. A-001 — no account without a password: 422 PASSWORD_REQUIRED, details.field password
+### (sign up with a code instead). An email or a phone another account holds is 409 CONFLICT
+### with details.field email or phone, here and on PATCH /auth/me.
 POST {{api}}/auth/register
 Content-Type: application/json
 
@@ -410,6 +414,8 @@ Content-Type: application/json
 ### 28d. A-019 — change-password is limited per account, and a wrong current password counts toward
 ### the sign-in lock: after the fifth (LOGIN_MAX_ATTEMPTS) the account is locked for
 ### LOGIN_LOCK_MINUTES and every request answers 401 ACCOUNT_LOCKED. Uses the demo customer (24).
+### Each wrong one is 401 INVALID_CREDENTIALS with details.field currentPassword; a weak new one is
+### 422 VALIDATION_ERROR with details.field newPassword.
 POST {{api}}/auth/change-password
 Authorization: Bearer {{customerLogin.response.body.$.data.tokens.accessToken}}
 Content-Type: application/json
