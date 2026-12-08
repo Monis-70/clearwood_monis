@@ -1,0 +1,698 @@
+import { randomBytes } from 'node:crypto';
+
+import request from 'supertest';
+import { beforeAll, describe, expect, it } from 'vitest';
+
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { passwordService } from '../src/modules/auth/password.service';
+
+/**
+ * Prompt 10A - FAQs and the help centre as staff edit them and shoppers read them, over HTTP:
+ * FAQ categories and FAQs (edits checked against their version, deletes, reordering, targeting a
+ * catalog category), help categories (the nesting cap, moves that carry their branch, deletes
+ * refused while sub-categories hang off them) and help articles (edits that re-render the body
+ * and keep the first publish date, a taken slug, related articles, deletes and reordering).
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const PASSWORD = 'Rosewood-Teak-2026';
+const TAG = randomBytes(3).toString('hex');
+
+let token = '';
+
+const admin = {
+  get: (path: string) =>
+    request(app).get(`${API}/admin${path}`).set('Authorization', `Bearer ${token}`),
+  post: (path: string, body: object = {}) =>
+    request(app).post(`${API}/admin${path}`).set('Authorization', `Bearer ${token}`).send(body),
+  patch: (path: string, body: object) =>
+    request(app).patch(`${API}/admin${path}`).set('Authorization', `Bearer ${token}`).send(body),
+  delete: (path: string) =>
+    request(app).delete(`${API}/admin${path}`).set('Authorization', `Bearer ${token}`),
+};
+
+const shop = {
+  get: (path: string) => request(app).get(`${API}${path}`),
+  post: (path: string, body: object) => request(app).post(`${API}${path}`).send(body),
+};
+
+/** The `data` of a success with this status (a JSON body, so untyped). */
+function data(response: request.Response, status = 200) {
+  expect(response.status, JSON.stringify(response.body).slice(0, 600)).toBe(status);
+  return response.body.data;
+}
+
+/** The `details` of a refusal with this status and code. */
+function refused(response: request.Response, status: number, code: string): unknown {
+  expect(response.status, JSON.stringify(response.body).slice(0, 600)).toBe(status);
+  expect(response.body.error.code).toBe(code);
+  return response.body.error.details;
+}
+
+const ids = (rows: { id: string }[]): string[] => rows.map((row) => row.id);
+
+interface TreeNode {
+  id: string;
+  children: TreeNode[];
+}
+
+const treeIds = (nodes: TreeNode[]): string[] =>
+  nodes.flatMap((node) => [node.id, ...treeIds(node.children)]);
+
+beforeAll(async () => {
+  const email = `faq.cov.${TAG}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'CONTENT_MANAGER' } });
+  await prisma.adminUser.create({
+    data: {
+      email,
+      name: 'FAQ coverage',
+      passwordHash: await passwordService.hash(PASSWORD),
+      status: 'ACTIVE',
+      roles: { create: { roleId: role.id } },
+    },
+  });
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: PASSWORD });
+  token = data(login).tokens.accessToken as string;
+  expect(token.length).toBeGreaterThan(20);
+});
+
+/* -------------------------------------------------------------------- FAQ */
+
+describe('FAQ categories', () => {
+  it('creates, edits and deletes a category, which leaves the public list once hidden', async () => {
+    const slug = `cov-assembly-${TAG}`;
+    const created = data(
+      await admin.post('/cms/faq-categories', {
+        name: 'Assembly',
+        slug,
+        description: 'Putting it together',
+      }),
+      201,
+    );
+    expect(created).toMatchObject({
+      slug,
+      name: 'Assembly',
+      description: 'Putting it together',
+      iconMediaId: null,
+      isActive: true,
+      version: 0,
+    });
+    const shown = async () => ids(data(await shop.get('/content/faq-categories')));
+    const listed = async () => ids(data(await admin.get('/cms/faq-categories')));
+    expect(await shown()).toContain(created.id);
+
+    const hidden = data(
+      await admin.patch(`/cms/faq-categories/${created.id}`, {
+        name: 'Assembly and fitting',
+        isActive: false,
+        version: created.version,
+      }),
+    );
+    expect(hidden).toMatchObject({
+      id: created.id,
+      name: 'Assembly and fitting',
+      isActive: false,
+      version: created.version + 1,
+    });
+    // Hidden from shoppers; staff still see it.
+    expect(await shown()).not.toContain(created.id);
+    expect(await listed()).toContain(created.id);
+
+    // An edit made from the version before is refused, naming both versions.
+    expect(
+      refused(
+        await admin.patch(`/cms/faq-categories/${created.id}`, {
+          name: 'Stale',
+          version: created.version,
+        }),
+        409,
+        'STALE_RESOURCE',
+      ),
+    ).toMatchObject({ entity: 'FaqCategory', id: created.id, yourVersion: 0, currentVersion: 1 });
+
+    expect(data(await admin.delete(`/cms/faq-categories/${created.id}`))).toBeNull();
+    expect(await listed()).not.toContain(created.id);
+    expect(
+      refused(await admin.delete(`/cms/faq-categories/${created.id}`), 404, 'NOT_FOUND'),
+    ).toEqual({ id: created.id });
+    expect(
+      refused(
+        await admin.patch(`/cms/faq-categories/${created.id}`, { name: 'Again', version: 1 }),
+        404,
+        'NOT_FOUND',
+      ),
+    ).toEqual({ id: created.id });
+  });
+});
+
+describe('FAQs, as staff edit them', () => {
+  it('edits a FAQ: the answer is kept as text, targets are replaced or cleared, the version is checked', async () => {
+    const [product, category] = await Promise.all([
+      prisma.product.findFirstOrThrow({
+        where: { status: 'ACTIVE', deletedAt: null },
+        select: { id: true },
+      }),
+      prisma.category.findFirstOrThrow({
+        where: { isActive: true, deletedAt: null },
+        select: { id: true, slug: true },
+      }),
+    ]);
+    const created = data(
+      await admin.post('/cms/faqs', {
+        question: `Can I oil it myself? ${TAG}`,
+        answer: 'Yes.',
+        visibility: 'CARE',
+        targetProductIds: [product.id],
+      }),
+      201,
+    );
+    expect(JSON.parse(created.targetProductIdsJson as string)).toEqual([product.id]);
+
+    const edited = data(
+      await admin.patch(`/cms/faqs/${created.id}`, {
+        answer: '<p>Yes, with <strong>teak oil</strong>, twice a year.</p>',
+        targetProductIds: null,
+        targetCategoryIds: [category.id],
+        version: created.version,
+      }),
+    );
+    expect(edited).toMatchObject({
+      id: created.id,
+      question: created.question,
+      answer: 'Yes, with teak oil, twice a year.',
+      targetProductIdsJson: null,
+      targetCategoryIdsJson: JSON.stringify([category.id]),
+      version: created.version + 1,
+    });
+
+    // Shoppers find it on its category now.
+    const here = `/content/faqs?categorySlug=${category.slug}&limit=100`;
+    expect(ids(data(await shop.get(here)))).toContain(created.id);
+
+    // An edit that leaves the answer and the targets out keeps them.
+    const hidden = data(
+      await admin.patch(`/cms/faqs/${created.id}`, {
+        isActive: false,
+        position: 7,
+        version: edited.version,
+      }),
+    );
+    expect(hidden).toMatchObject({
+      answer: edited.answer,
+      targetProductIdsJson: null,
+      targetCategoryIdsJson: edited.targetCategoryIdsJson,
+      isActive: false,
+      position: 7,
+    });
+    expect(ids(data(await shop.get(here)))).not.toContain(created.id);
+    expect(ids(data(await admin.get('/cms/faqs?visibility=CARE')))).toContain(created.id);
+
+    expect(
+      refused(
+        await admin.patch(`/cms/faqs/${created.id}`, {
+          question: 'Stale?',
+          version: created.version,
+        }),
+        409,
+        'STALE_RESOURCE',
+      ),
+    ).toMatchObject({
+      entity: 'Faq',
+      yourVersion: created.version,
+      currentVersion: created.version + 2,
+    });
+  });
+
+  it('deletes a FAQ: gone for staff and shoppers, and a vote for it is a 404', async () => {
+    const created = data(
+      await admin.post('/cms/faqs', {
+        question: `Is delivery free within the city? ${TAG}`,
+        answer: 'Within city limits, yes.',
+        visibility: 'SHIPPING',
+      }),
+      201,
+    );
+    const shown = async () =>
+      ids(data(await shop.get('/content/faqs?visibility=SHIPPING&limit=100')));
+    expect(await shown()).toContain(created.id);
+
+    expect(data(await admin.delete(`/cms/faqs/${created.id}`))).toBeNull();
+
+    expect(await shown()).not.toContain(created.id);
+    expect(ids(data(await admin.get('/cms/faqs')))).not.toContain(created.id);
+    expect(
+      refused(
+        await shop.post(`/content/faqs/${created.id}/helpful`, { helpful: true }),
+        404,
+        'NOT_FOUND',
+      ),
+    ).toEqual({ id: created.id });
+    expect(refused(await admin.delete(`/cms/faqs/${created.id}`), 404, 'NOT_FOUND')).toEqual({
+      id: created.id,
+    });
+    expect(
+      refused(
+        await admin.patch(`/cms/faqs/${created.id}`, { question: 'Back?', version: 0 }),
+        404,
+        'NOT_FOUND',
+      ),
+    ).toEqual({ id: created.id });
+    // The row is kept, marked deleted, and the refused vote counted nothing.
+    expect(await prisma.faq.findUniqueOrThrow({ where: { id: created.id } })).toMatchObject({
+      helpfulYes: 0,
+      deletedAt: expect.any(Date),
+    });
+  });
+
+  it('reorders FAQs, and staff and shoppers both read the new order', async () => {
+    const group = data(
+      await admin.post('/cms/faq-categories', { name: 'Reorder', slug: `cov-reorder-${TAG}` }),
+      201,
+    );
+    const make = async (question: string, position: number): Promise<string> =>
+      data(
+        await admin.post('/cms/faqs', {
+          faqCategoryId: group.id,
+          question: `${question} ${TAG}`,
+          answer: 'An answer.',
+          visibility: 'WARRANTY',
+          position,
+        }),
+        201,
+      ).id as string;
+    const first = await make('First?', 0);
+    const second = await make('Second?', 1);
+    const third = await make('Third?', 2);
+    const mine = [first, second, third];
+
+    const inGroup = async () => ids(data(await admin.get(`/cms/faqs?categoryId=${group.id}`)));
+    expect(await inGroup()).toEqual([first, second, third]);
+
+    expect(
+      data(
+        await admin.post('/cms/faqs/reorder', {
+          order: [
+            { id: third, position: 0 },
+            { id: first, position: 1 },
+            { id: second, position: 2 },
+          ],
+        }),
+      ),
+    ).toBeNull();
+
+    expect(await inGroup()).toEqual([third, first, second]);
+    const shown = ids(data(await shop.get('/content/faqs?visibility=WARRANTY&limit=100')));
+    expect(shown.filter((id) => mine.includes(id))).toEqual([third, first, second]);
+  });
+});
+
+describe('FAQs, as shoppers read them', () => {
+  it('narrows to a catalog category by its slug: untargeted FAQs stay, other targets do not', async () => {
+    const [here, there] = await prisma.category.findMany({
+      where: { isActive: true, deletedAt: null },
+      select: { id: true, slug: true },
+      orderBy: { slug: 'asc' },
+      take: 2,
+    });
+    expect(there).toBeDefined();
+    const ask = async (question: string, targetCategoryIds?: string[]) =>
+      data(
+        await admin.post('/cms/faqs', {
+          question: `${question} ${TAG}`,
+          answer: 'Yes.',
+          ...(targetCategoryIds ? { targetCategoryIds } : {}),
+        }),
+        201,
+      ).id as string;
+    const mine = await ask('Is this about here?', [here!.id]);
+    const theirs = await ask('Is this about there?', [there!.id]);
+    const everywhere = await ask('Is this about anywhere?');
+
+    const listed = ids(data(await shop.get(`/content/faqs?categorySlug=${here!.slug}&limit=100`)));
+    expect(listed).toContain(mine);
+    expect(listed).toContain(everywhere);
+    expect(listed).not.toContain(theirs);
+
+    // A slug no category has leaves the FAQs that apply everywhere.
+    const nowhere = ids(
+      data(await shop.get(`/content/faqs?categorySlug=no-such-category-${TAG}&limit=100`)),
+    );
+    expect(nowhere).toContain(everywhere);
+    expect(nowhere).not.toContain(mine);
+    expect(nowhere).not.toContain(theirs);
+
+    // The limit caps the answer.
+    expect(data(await shop.get(`/content/faqs?categorySlug=${here!.slug}&limit=2`))).toHaveLength(
+      2,
+    );
+  });
+});
+
+/* ------------------------------------------------------------ help centre */
+
+describe('help categories', () => {
+  const create = async (name: string, slug: string, parentId?: string) =>
+    data(
+      await admin.post('/cms/help/categories', {
+        name,
+        slug: `${slug}-${TAG}`,
+        ...(parentId ? { parentId } : {}),
+      }),
+      201,
+    );
+
+  it('refuses a sub-category under a missing parent, or below the third level, on its parentId', async () => {
+    const missing = 'cnosuchhelpcategory000000';
+    expect(
+      refused(
+        await admin.post('/cms/help/categories', {
+          name: 'Orphan',
+          slug: `cov-orphan-${TAG}`,
+          parentId: missing,
+        }),
+        404,
+        'NOT_FOUND',
+      ),
+    ).toEqual({ parentId: missing });
+
+    const root = await create('Care', 'cov-care');
+    const child = await create('Wood', 'cov-wood', root.id);
+    const grandchild = await create('Teak', 'cov-teak', child.id);
+    expect([root.depth, child.depth, grandchild.depth]).toEqual([0, 1, 2]);
+    expect(grandchild.path).toBe(`cov-care-${TAG}/cov-wood-${TAG}/cov-teak-${TAG}`);
+
+    const tooDeep = await admin.post('/cms/help/categories', {
+      name: 'Oil',
+      slug: `cov-oil-${TAG}`,
+      parentId: grandchild.id,
+    });
+    expect(refused(tooDeep, 422, 'VALIDATION_ERROR')).toEqual({
+      depth: 3,
+      max: 2,
+      field: 'parentId',
+    });
+    expect(tooDeep.body.error.message).toBe('Help categories may nest 3 levels deep');
+    expect(
+      await prisma.helpCategory.count({
+        where: { slug: { in: [`cov-orphan-${TAG}`, `cov-oil-${TAG}`] } },
+      }),
+    ).toBe(0);
+  });
+
+  it('refuses to delete a category with sub-categories, and deletes it once they are gone', async () => {
+    const root = await create('Delivery days', 'cov-days');
+    const child = await create('Weekends', 'cov-weekends', root.id);
+    const tree = async () => treeIds(data(await admin.get('/cms/help/categories')) as TreeNode[]);
+    expect(await tree()).toEqual(expect.arrayContaining([root.id, child.id]));
+
+    expect(
+      refused(
+        await admin.delete(`/cms/help/categories/${root.id}`),
+        409,
+        'HELP_CATEGORY_HAS_CHILDREN',
+      ),
+    ).toEqual({ children: 1 });
+    expect(await tree()).toContain(root.id);
+
+    expect(data(await admin.delete(`/cms/help/categories/${child.id}`))).toBeNull();
+    expect(data(await admin.delete(`/cms/help/categories/${root.id}`))).toBeNull();
+
+    const after = await tree();
+    expect(after.length).toBeGreaterThan(0);
+    expect(after).not.toContain(root.id);
+    expect(after).not.toContain(child.id);
+    expect(
+      refused(await admin.delete(`/cms/help/categories/${root.id}`), 404, 'NOT_FOUND'),
+    ).toEqual({ id: root.id });
+    expect((await shop.get(`/content/help/${root.slug}`)).status).toBe(404);
+  });
+
+  it('moves a branch with its sub-categories: every descendant follows', async () => {
+    const from = await create('From', 'cov-from');
+    const to = await create('To', 'cov-to');
+    const branch = await create('Branch', 'cov-branch', from.id);
+    const leaf = await create('Leaf', 'cov-leaf', branch.id);
+    expect(leaf.path).toBe(`${from.slug}/${branch.slug}/${leaf.slug}`);
+    const leafRow = () => prisma.helpCategory.findUniqueOrThrow({ where: { id: leaf.id } });
+
+    const moved = data(
+      await admin.patch(`/cms/help/categories/${branch.id}`, {
+        parentId: to.id,
+        version: branch.version,
+      }),
+    );
+    expect(moved).toMatchObject({ parentId: to.id, path: `${to.slug}/${branch.slug}`, depth: 1 });
+    expect(await leafRow()).toMatchObject({
+      parentId: branch.id,
+      path: `${to.slug}/${branch.slug}/${leaf.slug}`,
+      depth: 2,
+    });
+
+    // To the top: the leaf comes up a level with it.
+    const lifted = data(
+      await admin.patch(`/cms/help/categories/${branch.id}`, {
+        parentId: null,
+        version: moved.version,
+      }),
+    );
+    expect(lifted).toMatchObject({ parentId: null, path: branch.slug, depth: 0 });
+    expect(await leafRow()).toMatchObject({ path: `${branch.slug}/${leaf.slug}`, depth: 1 });
+  });
+
+  it('refuses a move under a deleted category, and leaves the category where it was', async () => {
+    const gone = await create('Gone', 'cov-gone-parent');
+    const staying = await create('Staying', 'cov-staying');
+    expect(data(await admin.delete(`/cms/help/categories/${gone.id}`))).toBeNull();
+
+    expect(
+      refused(
+        await admin.patch(`/cms/help/categories/${staying.id}`, {
+          parentId: gone.id,
+          version: staying.version,
+        }),
+        404,
+        'NOT_FOUND',
+      ),
+    ).toEqual({ parentId: gone.id });
+
+    expect(
+      await prisma.helpCategory.findUniqueOrThrow({ where: { id: staying.id } }),
+    ).toMatchObject({ parentId: null, path: staying.slug, depth: 0 });
+  });
+});
+
+describe('help articles', () => {
+  let shelf: { id: string; slug: string };
+
+  beforeAll(async () => {
+    shelf = data(
+      await admin.post('/cms/help/categories', { name: 'Care guides', slug: `cov-guides-${TAG}` }),
+      201,
+    );
+  });
+
+  const write = async (slug: string, body: Record<string, unknown> = {}) =>
+    data(
+      await admin.post('/cms/help/articles', {
+        helpCategoryId: shelf.id,
+        slug: `${slug}-${TAG}`,
+        title: slug,
+        bodyMarkdown: `About ${slug}.`,
+        ...body,
+      }),
+      201,
+    );
+
+  it('refuses an article in a category that does not exist', async () => {
+    const missing = 'cnosuchhelpcategory000000';
+    expect(
+      refused(
+        await admin.post('/cms/help/articles', {
+          helpCategoryId: missing,
+          slug: `cov-lost-${TAG}`,
+          title: 'Lost',
+          bodyMarkdown: 'Nowhere to go.',
+        }),
+        404,
+        'NOT_FOUND',
+      ),
+    ).toEqual({ id: missing });
+    expect(await prisma.helpArticle.count({ where: { slug: `cov-lost-${TAG}` } })).toBe(0);
+  });
+
+  it('edits an article: re-renders its body, links related articles, keeps its first publish date', async () => {
+    const draft = await write('cov-oiling', { title: 'Oiling', bodyMarkdown: 'Draft.' });
+    const other = await write('cov-polishing', {
+      title: 'Polishing',
+      bodyMarkdown: 'Use a soft cloth.',
+      status: 'PUBLISHED',
+    });
+    expect(draft.publishedAt).toBeNull();
+
+    // Another article's slug is refused on its field; its own is no clash.
+    expect(
+      refused(
+        await admin.patch(`/cms/help/articles/${draft.id}`, {
+          slug: other.slug,
+          version: draft.version,
+        }),
+        409,
+        'SLUG_TAKEN',
+      ),
+    ).toMatchObject({ field: 'slug', slug: other.slug });
+
+    const published = data(
+      await admin.patch(`/cms/help/articles/${draft.id}`, {
+        slug: draft.slug,
+        bodyMarkdown: '# Oiling\n\nTwice a year, with **teak oil**.',
+        status: 'PUBLISHED',
+        relatedArticleIds: [other.id],
+        version: draft.version,
+      }),
+    );
+    expect(published.bodyHtml).toContain('<h1>Oiling</h1>');
+    expect(published.bodyHtml).toContain('<strong>teak oil</strong>');
+    expect(published.publishedAt).not.toBeNull();
+    expect(JSON.parse(published.relatedArticleIdsJson as string)).toEqual([other.id]);
+
+    // Shoppers read it with its related article.
+    const read = data(await shop.get(`/content/help/articles/${draft.slug}`));
+    expect(read).toMatchObject({
+      id: draft.id,
+      title: 'Oiling',
+      bodyHtml: published.bodyHtml,
+      publishedAt: published.publishedAt,
+    });
+    expect(read.related).toEqual([
+      { id: other.id, slug: other.slug, title: 'Polishing', excerpt: 'Use a soft cloth.' },
+    ]);
+
+    // A later edit keeps the date it was first published, and the body it did not touch.
+    const retitled = data(
+      await admin.patch(`/cms/help/articles/${draft.id}`, {
+        title: 'Oiling teak',
+        status: 'PUBLISHED',
+        version: published.version,
+      }),
+    );
+    expect(retitled).toMatchObject({
+      title: 'Oiling teak',
+      publishedAt: published.publishedAt,
+      bodyHtml: published.bodyHtml,
+      relatedArticleIdsJson: published.relatedArticleIdsJson,
+    });
+
+    // A free slug is taken, and shoppers find the article there.
+    const moved = data(
+      await admin.patch(`/cms/help/articles/${draft.id}`, {
+        slug: `cov-oiling-teak-${TAG}`,
+        version: retitled.version,
+      }),
+    );
+    expect(moved.slug).toBe(`cov-oiling-teak-${TAG}`);
+    expect(data(await shop.get(`/content/help/articles/cov-oiling-teak-${TAG}`)).id).toBe(draft.id);
+
+    expect(
+      refused(
+        await admin.patch(`/cms/help/articles/${draft.id}`, {
+          title: 'Stale',
+          version: retitled.version,
+        }),
+        409,
+        'STALE_RESOURCE',
+      ),
+    ).toMatchObject({
+      entity: 'HelpArticle',
+      yourVersion: retitled.version,
+      currentVersion: moved.version,
+    });
+    const nobody = 'cnosucharticle00000000000';
+    expect(
+      refused(
+        await admin.patch(`/cms/help/articles/${nobody}`, { title: 'Nobody', version: 0 }),
+        404,
+        'NOT_FOUND',
+      ),
+    ).toEqual({ id: nobody });
+  });
+
+  it('deletes an article: shoppers get a 404, staff no longer list it, and a vote for it is a 404', async () => {
+    const article = await write('cov-soon-gone', { status: 'PUBLISHED' });
+    const listed = async () =>
+      ids(data(await admin.get(`/cms/help/articles?categoryId=${shelf.id}`)));
+    expect(await listed()).toContain(article.id);
+    expect(data(await shop.get(`/content/help/articles/${article.slug}`)).id).toBe(article.id);
+
+    expect(data(await admin.delete(`/cms/help/articles/${article.id}`))).toBeNull();
+
+    expect(await listed()).not.toContain(article.id);
+    expect(
+      refused(await shop.get(`/content/help/articles/${article.slug}`), 404, 'NOT_FOUND'),
+    ).toEqual({ slug: article.slug });
+    expect(
+      refused(
+        await shop.post(`/content/help/articles/${article.id}/helpful`, { helpful: true }),
+        404,
+        'NOT_FOUND',
+      ),
+    ).toEqual({ id: article.id });
+    expect(
+      refused(await admin.delete(`/cms/help/articles/${article.id}`), 404, 'NOT_FOUND'),
+    ).toEqual({ id: article.id });
+  });
+
+  it('reorders articles, and the category page follows the new order', async () => {
+    const rack = data(
+      await admin.post('/cms/help/categories', { name: 'Rack', slug: `cov-rack-${TAG}` }),
+      201,
+    );
+    const make = async (slug: string, position: number, status = 'PUBLISHED') =>
+      data(
+        await admin.post('/cms/help/articles', {
+          helpCategoryId: rack.id,
+          slug: `${slug}-${TAG}`,
+          title: slug,
+          bodyMarkdown: `About ${slug}.`,
+          status,
+          position,
+        }),
+        201,
+      ).id as string;
+    const a = await make('cov-first', 0);
+    const b = await make('cov-second', 1);
+    const c = await make('cov-third', 2);
+    const draft = await make('cov-unfinished', 3, 'DRAFT');
+
+    const shown = async () =>
+      ids(data(await shop.get(`/content/help/${rack.slug}`)).articles as { id: string }[]);
+    expect(await shown()).toEqual([a, b, c]);
+
+    expect(
+      data(
+        await admin.post('/cms/help/articles/reorder', {
+          order: [
+            { id: c, position: 0 },
+            { id: a, position: 1 },
+            { id: b, position: 2 },
+          ],
+        }),
+      ),
+    ).toBeNull();
+
+    expect(await shown()).toEqual([c, a, b]);
+    // Staff read the same order, drafts included, and can narrow to the drafts.
+    expect(ids(data(await admin.get(`/cms/help/articles?categoryId=${rack.id}`)))).toEqual([
+      c,
+      a,
+      b,
+      draft,
+    ]);
+    expect(
+      ids(data(await admin.get(`/cms/help/articles?categoryId=${rack.id}&status=DRAFT`))),
+    ).toEqual([draft]);
+  });
+});
