@@ -26,7 +26,8 @@ import { providerRefusal } from './providerGateway.service';
  *
  * The courier automation the seed also stores (`fulfilment.courier_strategy`,
  * `fulfilment.auto_ndr_policy`, `fulfilment.tracking_poll_minutes`) is Phase 10's, with Shiprocket:
- * nothing reads it before then, so nothing here offers it.
+ * nothing reads it before then, so nothing here offers it (the register in
+ * tests/settings-register.test.ts names the AUDIT item that will).
  *
  * The window is cached under the settings namespace, so any settings write
  * (`settingService.invalidate`) drops it at once; with the memory cache another process may serve

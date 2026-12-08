@@ -51,16 +51,18 @@ describe('GET /api/v1/settings/public', () => {
 
     const settings = response.body.data;
     expect(settings['site.name']).toBe('ClearWood Furnitures');
-    expect(settings['site.currency']).toBe('INR');
     expect(settings['site.usp_line']).toBe('100% in-house manufacturing. Zero outsourcing.');
     // valueType drives the decoding, so numbers and booleans are not strings (D3).
-    expect(settings['site.gst_percent']).toBe(18);
     // A-147: stored as 'INT' it was served as "7"; and the dead second free-shipping figure is gone.
     expect(settings['fulfilment.return_window_days']).toBe(7);
     expect(settings).not.toHaveProperty('site.free_shipping_threshold');
     expect(settings['pricing.free_shipping_threshold_paise']).toEqual(expect.any(Number));
     // Prompt 1 shipped this as a false placeholder; Prompt 9A turned the Route split on.
     expect(settings['payment.split.enabled']).toBe(true);
+    // A-185: settings nothing reads are no longer created on a new install.
+    for (const retired of ['site.currency', 'site.gst_percent', 'address.indian_states']) {
+      expect(settings).not.toHaveProperty(retired);
+    }
   });
 
   it('supports the optional group filter', async () => {

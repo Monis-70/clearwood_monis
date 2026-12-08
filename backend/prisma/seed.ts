@@ -26,7 +26,6 @@ import { seedStorefrontSettings } from './seed/20-storefront-settings';
 import { seedSearchSynonyms } from './seed/21-search-synonyms';
 import { seedSearchIndex } from './seed/22-search-index';
 import { seedCollectionMembership } from './seed/23-collection-evaluate';
-import { seedIndianStates } from './seed/24-indian-states';
 import { seedDemoCarts } from './seed/25-demo-carts';
 import { seedDemoAddresses } from './seed/26-demo-addresses';
 import { seedDemoWishlists } from './seed/27-demo-wishlists';
@@ -58,8 +57,9 @@ import { backfillProductMediaUsage, purgeLegacySvgSeedMedia } from './seed/media
  * groups, brands, synonyms), every setting (value and metadata), and the money and logistics
  * configuration (split accounts and rules, shipping zones, pincodes, ranges and rates, providers,
  * the pickup location; AUDIT A-008). Families the admin API hard-deletes or lets the admin re-key
- * are written once and remembered by a private `seed.*` marker setting. The one resynced row is
- * `address.indian_states`, reference data no admin API can write.
+ * are written once and remembered by a private `seed.*` marker setting. Nothing is resynced: the
+ * one row that was, `address.indian_states`, is no longer written (A-185: nothing read it - the
+ * states are `INDIAN_STATES` in shared/, which the server and both clients use).
  * The demo steps (SEED_DEMO, development only) may reset their own demo rows.
  */
 
@@ -82,8 +82,6 @@ async function main(): Promise<void> {
   // Storefront page sizes, the popularity formula and query synonyms are structural too.
   await seedStorefrontSettings();
   await seedSearchSynonyms();
-  // Reference data for addresses and for the GST place-of-supply decision.
-  await seedIndianStates();
   // Payout accounts, the split policy and the payment switches are all structural too.
   await seedSplitAccounts();
   await seedSplitRules();

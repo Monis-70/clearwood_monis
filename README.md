@@ -141,20 +141,21 @@ Expected output:
   "fulfilment.return_window_days":7,
   "payment.split.enabled":true,
   "pricing.free_shipping_threshold_paise":5000000,
-  "site.currency":"INR",
-  "site.email":"care@clearwood.local",
-  "site.gst_percent":18,
+  "site.contact_phone":"+91 99999 99999",
   "site.name":"ClearWood Furnitures",
-  "site.phone":"+91 99999 99999",
+  "site.support_email":"care@clearwood.local",
   "site.usp_line":"100% in-house manufacturing. Zero outsourcing.",
-  "site.whatsapp":"919999999999"},"meta":null}
+  "site.whatsapp_number":"919999999999"},"meta":null}
 ```
 
-Note that `site.gst_percent` and `fulfilment.return_window_days` are **numbers** and
-`payment.split.enabled` is a **boolean** — the `valueType` column drives the decoding, which is how
-settings stay typed without a JSON column (D3). `pricing.free_shipping_threshold_paise` is
-**5000000 paise = ₹50,000**, the threshold the pricing engine applies (D5: money is always integer
-paise); the old `site.free_shipping_threshold` was retired (A-147).
+Note that `fulfilment.return_window_days` is a **number** and `payment.split.enabled` is a
+**boolean** — the `valueType` column drives the decoding, which is how settings stay typed without
+a JSON column (D3). `pricing.free_shipping_threshold_paise` is **5000000 paise = ₹50,000**, the
+threshold the pricing engine applies (D5: money is always integer paise); the old
+`site.free_shipping_threshold` was retired (A-147). The contact details are the CMS keys, first
+seeded from `SUPPORT_PHONE`, `WHATSAPP_NUMBER` and `SUPPORT_EMAIL`; `site.phone`, `site.whatsapp`
+and `site.email` are deprecated copies of them until Phase 8, and `site.currency`,
+`site.gst_percent` and `address.indian_states` are no longer created (A-185: nothing read them).
 
 ### 3. The error envelope
 

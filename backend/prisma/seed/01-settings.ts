@@ -32,20 +32,12 @@ const settings: SeedSetting[] = [
   // the CMS keys (37-cms-settings, which takes their first values from this env), and the API
   // answers the old names as deprecated copies of them until Phase 8 removes them. Migration
   // 20261208131000 copied an old value into a CMS key that was empty.
-  {
-    key: 'site.currency',
-    value: 'INR',
-    group: 'site',
-    valueType: 'string',
-    isPublic: true,
-  },
-  {
-    key: 'site.gst_percent',
-    value: '18',
-    group: 'site',
-    valueType: 'number',
-    isPublic: true,
-  },
+  //
+  // `site.currency` and `site.gst_percent` were retired too (A-185): nothing read them. Money is
+  // INR paise everywhere (a breakdown says `currency: 'INR'`), and GST comes per tax class in every
+  // breakdown, so a single public percentage could only contradict it. Older installs keep
+  // answering their rows until Phase 8.
+  //
   // `site.free_shipping_threshold` was retired (A-147): the engine reads
   // `pricing.free_shipping_threshold_paise` (15-pricing-settings), and a second public figure
   // contradicted it. Migration 20261206100000 removes it from existing installs.

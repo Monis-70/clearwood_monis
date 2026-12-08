@@ -18,19 +18,21 @@ const publicSettingsSchema = registry.register(
   z.record(z.any()).openapi({
     description:
       'Flat key/value map of every AppSetting with isPublic=true. R8/R9 — the storefront reads its ' +
-      'phone number, GST percent, USP line and so on from here, never from hardcoded values. Two ' +
-      'keys are present only while an admin has set them (BC-35, BC-38): ' +
+      'contact details, USP lines, free-delivery threshold and so on from here, never from ' +
+      'hardcoded values. Two keys are present only while an admin has set them (BC-35, BC-38): ' +
       '`checkout.assisted_enquiry_form`, the lead form key the assisted-order panel offers, and ' +
       '`shipping.typical_eta_days`, `{min, max}` whole days shown until a pincode gives the exact ' +
       'estimate. DEPRECATED (A-185, removed in Phase 8): `site.phone`, `site.whatsapp` and ' +
       '`site.email` are copies of `site.contact_phone`, `site.whatsapp_number` and ' +
-      '`site.support_email`, empty when they are; read those instead. No HTTP caching: the map is ' +
-      'kept server-side for 60 s and every admin settings write invalidates it at once.',
+      '`site.support_email`, empty when they are; read those instead. `site.currency`, ' +
+      '`site.gst_percent` and `address.indian_states` are no longer created (nothing read them); ' +
+      'an older install still answers its rows. No HTTP caching: the map is kept server-side for ' +
+      '60 s and every admin settings write invalidates it at once.',
     example: {
       'site.name': 'ClearWood Furnitures',
-      'site.currency': 'INR',
-      'site.gst_percent': 18,
+      'site.contact_phone': '+91 99999 99999',
       'site.usp_line': '100% in-house manufacturing. Zero outsourcing.',
+      'fulfilment.return_window_days': 7,
       'checkout.assisted_enquiry_form': 'bulk-order',
       'shipping.typical_eta_days': { min: 3, max: 6 },
     },
