@@ -184,18 +184,17 @@ export const seoService = {
       }
 
       case 'pages': {
-        // The live revision's URL (D3), and noIndex in the query itself, so the count and the
-        // listing agree and no page of the section comes up short.
+        // The URL customers use (D3: the live revision's, or the rows' before the page's
+        // snapshot), and noIndex in the query itself, so the count and the listing agree and no
+        // page of the section comes up short.
         const rows = await pageRepository.listPublished(now, skip, take);
 
-        entries = rows
-          .filter((row): row is typeof row & { liveSlug: string } => row.liveSlug !== null)
-          .map((row) => ({
-            loc: row.liveType === 'HOME' ? `${base}/` : `${base}/${row.liveSlug}`,
-            lastmod: iso(row.liveAt ?? row.updatedAt),
-            changefreq: 'monthly',
-            priority: row.liveType === 'HOME' ? '1.0' : '0.5',
-          }));
+        entries = rows.map((row) => ({
+          loc: row.type === 'HOME' ? `${base}/` : `${base}/${row.slug}`,
+          lastmod: iso(row.liveAt),
+          changefreq: 'monthly',
+          priority: row.type === 'HOME' ? '1.0' : '0.5',
+        }));
         break;
       }
 

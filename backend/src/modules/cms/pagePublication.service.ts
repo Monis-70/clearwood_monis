@@ -32,6 +32,7 @@ import { blockValidator, type ValidatedBlock } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
 import { pageService } from './page.service';
 import { auditRowFor, SYSTEM_ACTOR, type Actor } from './pageAudit';
+import { liveFromRows } from './pageLive';
 import {
   blockRowsOf,
   contentHash,
@@ -232,18 +233,21 @@ function publicationOf(
   now: Date,
 ): PagePublicationFacts {
   const listed = page.status === 'PUBLISHED' || page.status === 'SCHEDULED';
-  if (!listed || (!page.publishedRevisionId && !page.scheduledRevisionId)) {
+  // D3: with no pointer, a page the previous release published is shown from its rows, by its rule.
+  const fromRows = !page.publishedRevisionId && !page.scheduledRevisionId;
+  if (!listed || (fromRows && page.status === 'SCHEDULED' && !page.publishedAt)) {
     return { state: 'NOT_LIVE', liveFrom: null, liveUntil: null };
   }
   if (page.expiresAt && page.expiresAt <= now) {
     return { state: 'ENDED', liveFrom: page.publishedAt, liveUntil: page.expiresAt };
   }
-  if (page.publishedRevisionId && (!page.publishedAt || page.publishedAt <= now)) {
+  const shown = page.publishedRevisionId !== null || fromRows;
+  if (shown && (!page.publishedAt || page.publishedAt <= now)) {
     return { state: 'LIVE', liveFrom: page.publishedAt, liveUntil: page.expiresAt };
   }
   return {
     state: 'SCHEDULED',
-    liveFrom: page.publishedRevisionId ? page.publishedAt : page.scheduledAt,
+    liveFrom: shown ? page.publishedAt : page.scheduledAt,
     liveUntil: page.expiresAt,
   };
 }
@@ -340,6 +344,105 @@ async function enqueueActivation(
   });
 }
 
+/** What settling a page did (`settleLocked`); null: nothing to do. */
+type SettleOutcome = 'live' | 'scheduled' | 'cleared' | null;
+
+/**
+ * D3 - settles a page the previous release left out of step with its revision pointers (the
+ * repository's `DRIFT`), behind its lock in the caller's transaction:
+ *   - PUBLISHED with no live revision, or published again by the previous release since its live
+ *     revision was taken (a 'published' revision with no content hash, newer than `liveAt`): its
+ *     rows become its live revision;
+ *   - SCHEDULED with no scheduled revision (the previous release's schedule): its rows become the
+ *     scheduled revision, live at once if its time has passed;
+ *   - anything else carrying live or scheduled columns (unpublished by the previous release):
+ *     cleared.
+ * A page with no pointer was shown from these same rows, so customers see no change. One that
+ * already had a live revision now shows the previous release's later publish, which is announced
+ * (its search document, the caches).
+ */
+async function settleLocked(page: PageWithBlocks, tx: OutboxTx): Promise<SettleOutcome> {
+  const now = clock.now();
+  const outcome = await settleRows(page, tx, now);
+  if (outcome !== null && outcome !== 'cleared' && page.publishedRevisionId !== null) {
+    await announce(tx, page.id, page.expiresAt, now);
+  }
+  return outcome;
+}
+
+async function settleRows(page: PageWithBlocks, tx: OutboxTx, now: Date): Promise<SettleOutcome> {
+  if (page.status === 'PUBLISHED') {
+    const legacy = await pageRevisionRepository.findLegacyPublish(page.id, tx);
+    const republished =
+      page.publishedRevisionId !== null &&
+      legacy !== null &&
+      (page.liveAt === null || legacy.createdAt > page.liveAt);
+    if (page.publishedRevisionId && !republished) return null;
+
+    // At or after the previous release's last publish (its clock and ours may differ), so a
+    // second run finds nothing newer: idempotent. A page shown from its rows showed `updatedAt`,
+    // and shows the same from its revision.
+    const liveAt = legacy && legacy.createdAt > page.updatedAt ? legacy.createdAt : page.updatedAt;
+    const { revision, snapshot } = await freeze(page, SYSTEM_ACTOR, 'live at deploy', tx);
+    await move(
+      page,
+      'PUBLISHED',
+      { ...liveColumnsOf(revision, snapshot, liveAt), ...NOT_SCHEDULED },
+      tx,
+    );
+    return 'live';
+  }
+
+  if (page.status === 'SCHEDULED') {
+    if (page.scheduledRevisionId) return null;
+
+    const start = page.publishedAt ?? page.scheduledAt;
+    const { revision, snapshot } = await freeze(page, SYSTEM_ACTOR, 'scheduled at deploy', tx);
+    if (!start || start <= now) {
+      await move(
+        page,
+        'PUBLISHED',
+        { ...liveColumnsOf(revision, snapshot, start ?? now), ...NOT_SCHEDULED },
+        tx,
+      );
+      return 'live';
+    }
+    await move(
+      page,
+      'SCHEDULED',
+      {
+        ...NOT_LIVE,
+        scheduledRevisionId: revision.id,
+        scheduledSlug: snapshot.slug,
+        scheduledAt: start,
+        publishedAt: start,
+      },
+      tx,
+    );
+    await enqueueActivation(tx, page.id, revision.id, start);
+    return 'scheduled';
+  }
+
+  const stale =
+    page.publishedRevisionId !== null ||
+    page.scheduledRevisionId !== null ||
+    page.liveSlug !== null;
+  if (!stale) return null;
+  await move(page, page.status as PageStatus, { ...NOT_LIVE, ...NOT_SCHEDULED }, tx);
+  return 'cleared';
+}
+
+/**
+ * A page behind its lock for a publication write (S3), settled first when the previous release
+ * left it out of step (D3, `settleLocked`), so the write starts from what customers are shown.
+ */
+async function lockSettled(id: string, tx: OutboxTx): Promise<PageWithBlocks | null> {
+  const page = await pageRepository.lockForWrite(id, tx);
+  if (!page || !(await pageRepository.isDrifted(id, tx))) return page;
+  await settleLocked(page, tx);
+  return pageRepository.findById(id, tx);
+}
+
 export const pagePublicationService = {
   transitions: PAGE_TRANSITIONS,
 
@@ -350,9 +453,11 @@ export const pagePublicationService = {
       publishedAt: Date | null;
       expiresAt: Date | null;
       publishedRevisionId: string | null;
+      scheduledRevisionId: string | null;
     },
     now = clock.now(),
   ): boolean {
+    if (liveFromRows(page, now)) return true;
     if (page.status !== 'PUBLISHED' && page.status !== 'SCHEDULED') return false;
     if (!page.publishedRevisionId) return false;
     if (page.publishedAt && page.publishedAt > now) return false;
@@ -427,7 +532,7 @@ export const pagePublicationService = {
     const now = clock.now();
 
     await runInTransaction(async (tx) => {
-      const page = await pageRepository.lockForWrite(id, tx);
+      const page = await lockSettled(id, tx);
       if (!page) throw AppError.notFound('Page not found', { id });
 
       const to = targetOf(page, 'PUBLISH');
@@ -489,7 +594,7 @@ export const pagePublicationService = {
     const expiresAt = input.expiresAt ?? null;
 
     await runInTransaction(async (tx) => {
-      const page = await pageRepository.lockForWrite(id, tx);
+      const page = await lockSettled(id, tx);
       if (!page) throw AppError.notFound('Page not found', { id });
 
       targetOf(page, 'SCHEDULE');
@@ -559,7 +664,7 @@ export const pagePublicationService = {
     const now = clock.now();
 
     await runInTransaction(async (tx) => {
-      const page = await pageRepository.lockForWrite(id, tx);
+      const page = await lockSettled(id, tx);
       if (!page) throw AppError.notFound('Page not found', { id });
       // Already off the storefront: the same answer twice, not a conflict.
       if (page.status === 'DRAFT') return;
@@ -591,7 +696,7 @@ export const pagePublicationService = {
     let discarded = false;
 
     await runInTransaction(async (tx) => {
-      const page = await pageRepository.lockForWrite(id, tx);
+      const page = await lockSettled(id, tx);
       if (!page) throw AppError.notFound('Page not found', { id });
 
       const baselineId = baselineIdOf(page);
@@ -654,7 +759,7 @@ export const pagePublicationService = {
     const iframeHosts = await cmsCacheService.iframeHosts();
 
     await runInTransaction(async (tx) => {
-      const page = await pageRepository.lockForWrite(pageId, tx);
+      const page = await lockSettled(pageId, tx);
       if (!page) throw AppError.notFound('Page not found', { id: pageId });
 
       const revision = await pageRevisionRepository.find(pageId, version, tx);
@@ -883,24 +988,39 @@ export const pagePublicationService = {
   /* -------------------------------------------------- the deploy snapshot (D3) */
 
   /**
-   * The post-deploy command (`npm run cms:snapshot-live`) and the seed: every page the previous
-   * release published, scheduled or unpublished is given the revision pointers the new release
-   * reads, from its current rows - so nothing a customer sees changes on deploy. Idempotent (a page
-   * it settled is not visited again) and batched by id.
+   * The deploy snapshot: every page the previous release published, scheduled or unpublished is
+   * given the revision pointers this release reads, from its current rows (`settleLegacyPage`).
+   * Until then such a page is served from its rows (`livePageWhere`), so nothing a customer sees
+   * changes on deploy whenever this runs. The seed and `npm run cms:snapshot-live` run it; a
+   * page's first write settles that page (`settleForWrite`). Idempotent: a settled page is not
+   * visited again, so a run with nothing to settle is one indexed read. Each page is isolated: one
+   * that cannot be settled is logged and counted, and stays served from its rows.
    */
-  async snapshotLegacyPages(
-    options: { batchSize?: number } = {},
-  ): Promise<{ visited: number; live: number; scheduled: number; cleared: number }> {
+  async snapshotLegacyPages(options: { batchSize?: number } = {}): Promise<{
+    visited: number;
+    live: number;
+    scheduled: number;
+    cleared: number;
+    failed: number;
+  }> {
     const batchSize = Math.max(1, options.batchSize ?? 100);
-    const outcome = { visited: 0, live: 0, scheduled: 0, cleared: 0 };
+    const outcome = { visited: 0, live: 0, scheduled: 0, cleared: 0, failed: 0 };
     let afterId: string | null = null;
 
     for (;;) {
       const rows = await pageRepository.findPublicationDrift(afterId, batchSize);
       for (const row of rows) {
         outcome.visited += 1;
-        const result = await this.settleLegacyPage(row.id);
-        if (result) outcome[result] += 1;
+        try {
+          const result = await this.settleLegacyPage(row.id);
+          if (result) outcome[result] += 1;
+        } catch (error) {
+          outcome.failed += 1;
+          logger.error(
+            { err: error, pageId: row.id },
+            'cms: a page could not be given its revision',
+          );
+        }
       }
       if (rows.length < batchSize) break;
       afterId = rows[rows.length - 1]!.id;
@@ -909,81 +1029,24 @@ export const pagePublicationService = {
     return outcome;
   },
 
-  /**
-   * One page, behind its lock:
-   *   - PUBLISHED with no live revision, or published again by the previous release since its
-   *     live revision was taken (a 'published' revision with no content hash, newer than `liveAt`):
-   *     its rows become its live revision;
-   *   - SCHEDULED with no scheduled revision (the previous release's schedule): its rows become the
-   *     scheduled revision, live at once if its time has passed;
-   *   - anything else carrying live or scheduled columns (unpublished by the previous release):
-   *     cleared.
-   */
-  async settleLegacyPage(pageId: string): Promise<'live' | 'scheduled' | 'cleared' | null> {
+  /** One page, settled behind its lock in a transaction of its own (`settleLocked`). */
+  async settleLegacyPage(pageId: string): Promise<SettleOutcome> {
     return runInTransaction(async (tx) => {
       const page = await pageRepository.lockForWrite(pageId, tx);
-      if (!page) return null;
-      const now = clock.now();
-
-      if (page.status === 'PUBLISHED') {
-        const legacy = await pageRevisionRepository.findLegacyPublish(page.id, tx);
-        const republished =
-          page.publishedRevisionId !== null &&
-          legacy !== null &&
-          (page.liveAt === null || legacy.createdAt > page.liveAt);
-        if (page.publishedRevisionId && !republished) return null;
-
-        // At or after the previous release's last publish (its clock and ours may differ), so a
-        // second run finds nothing newer: idempotent.
-        const liveAt =
-          legacy && legacy.createdAt > page.updatedAt ? legacy.createdAt : page.updatedAt;
-        const { revision, snapshot } = await freeze(page, SYSTEM_ACTOR, 'live at deploy', tx);
-        await move(
-          page,
-          'PUBLISHED',
-          { ...liveColumnsOf(revision, snapshot, liveAt), ...NOT_SCHEDULED },
-          tx,
-        );
-        return 'live';
-      }
-
-      if (page.status === 'SCHEDULED') {
-        if (page.scheduledRevisionId) return null;
-
-        const start = page.publishedAt ?? page.scheduledAt;
-        const { revision, snapshot } = await freeze(page, SYSTEM_ACTOR, 'scheduled at deploy', tx);
-        if (!start || start <= now) {
-          await move(
-            page,
-            'PUBLISHED',
-            { ...liveColumnsOf(revision, snapshot, start ?? now), ...NOT_SCHEDULED },
-            tx,
-          );
-          return 'live';
-        }
-        await move(
-          page,
-          'SCHEDULED',
-          {
-            ...NOT_LIVE,
-            scheduledRevisionId: revision.id,
-            scheduledSlug: snapshot.slug,
-            scheduledAt: start,
-            publishedAt: start,
-          },
-          tx,
-        );
-        await enqueueActivation(tx, page.id, revision.id, start);
-        return 'scheduled';
-      }
-
-      const stale =
-        page.publishedRevisionId !== null ||
-        page.scheduledRevisionId !== null ||
-        page.liveSlug !== null;
-      if (!stale) return null;
-      await move(page, page.status as PageStatus, { ...NOT_LIVE, ...NOT_SCHEDULED }, tx);
-      return 'cleared';
+      return page ? settleLocked(page, tx) : null;
     });
+  },
+
+  /**
+   * D3 - before anything writes a page's draft, a page the previous release left out of step is
+   * settled, in the writer's transaction and behind the page's lock: the rows customers are shown
+   * become its revision first. So an edit never goes live through the row fallback, and no later
+   * snapshot freezes an edit made since. Two reads when there is nothing to settle.
+   */
+  async settleForWrite(pageId: string, tx: OutboxTx): Promise<void> {
+    await pageRepository.lock(pageId, tx);
+    if (!(await pageRepository.isDrifted(pageId, tx))) return;
+    const page = await pageRepository.findById(pageId, tx);
+    if (page) await settleLocked(page, tx);
   },
 };

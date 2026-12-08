@@ -7,6 +7,7 @@ import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
+import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { outbox } from '../src/events/outbox';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -119,6 +120,61 @@ async function activate(pageId: string, now: Date): Promise<number> {
   await outbox.settled();
   await catalogCacheService.invalidateCmsPages();
   return run.delivered;
+}
+
+/**
+ * A page as the previous release left it (D3): its rows, published or scheduled by that release,
+ * with no revision pointer - what every page is between the migration and its snapshot.
+ */
+async function legacyPage(
+  status: string,
+  words: string,
+  publishedAt: Date | null,
+  options: { type?: string; blocks?: { type: string; config: object }[] } = {},
+) {
+  sequence += 1;
+  return prisma.page.create({
+    data: {
+      slug: `d3-legacy-${TAG}-${sequence}`,
+      title: `Legacy ${sequence}`,
+      type: options.type ?? 'STANDARD',
+      status,
+      publishedAt,
+      blocks: {
+        create: [
+          { type: 'RICH_TEXT', position: 0, configJson: JSON.stringify(text(`<p>${words}</p>`)) },
+          ...(options.blocks ?? []).map((block, index) => ({
+            type: block.type,
+            position: index + 1,
+            configJson: JSON.stringify(block.config),
+          })),
+        ],
+      },
+    },
+  });
+}
+
+/**
+ * The previous release, still serving during the deploy, publishes a change of a page's rows: it
+ * writes the rows and its own revision ('published', no content hash), a moment after now.
+ */
+async function republishAsPreviousRelease(pageId: string, words: string): Promise<void> {
+  await prisma.pageBlock.updateMany({
+    where: { pageId },
+    data: { configJson: JSON.stringify(text(`<p>${words}</p>`)) },
+  });
+  const version =
+    ((await prisma.pageRevision.aggregate({ where: { pageId }, _max: { version: true } }))._max
+      .version ?? 0) + 1;
+  await prisma.pageRevision.create({
+    data: {
+      pageId,
+      version,
+      snapshotJson: '{}',
+      note: 'published',
+      createdAt: new Date(Date.now() + 1_000),
+    },
+  });
 }
 
 beforeAll(async () => {
@@ -499,25 +555,6 @@ describe('parallel publishes and edits keep the live revision whole (S1, S3)', (
 /* ----------------------------------------------------- the post-deploy snapshot */
 
 describe('the deploy snapshot gives the previous release pages their live revision (D3)', () => {
-  async function legacyPage(status: string, words: string, publishedAt: Date | null) {
-    sequence += 1;
-    return prisma.page.create({
-      data: {
-        slug: `d3-legacy-${TAG}-${sequence}`,
-        title: `Legacy ${sequence}`,
-        status,
-        publishedAt,
-        blocks: {
-          create: {
-            type: 'RICH_TEXT',
-            position: 0,
-            configJson: JSON.stringify(text(`<p>${words}</p>`)),
-          },
-        },
-      },
-    });
-  }
-
   it('snapshots what the previous release showed, once, and takes up its later publish', async () => {
     const { pagePublicationService } = await import('../src/modules/cms/pagePublication.service');
     const published = await legacyPage('PUBLISHED', 'Live under the old release', new Date());
@@ -529,7 +566,10 @@ describe('the deploy snapshot gives the previous release pages their live revisi
     // The previous release unpublished a page the snapshot had already given a revision.
     const unpublished = await legacyPage('PUBLISHED', 'Unpublished by the old release', new Date());
 
-    expect((await shown(published.slug)).status).toBe(404);
+    // Before its snapshot a page is shown from its rows, as the previous release showed it.
+    expect(JSON.stringify((await shown(published.slug)).body.data.blocks)).toContain(
+      'Live under the old release',
+    );
 
     const first = await pagePublicationService.snapshotLegacyPages({ batchSize: 2 });
     expect(first.live).toBeGreaterThanOrEqual(2);
@@ -547,26 +587,7 @@ describe('the deploy snapshot gives the previous release pages their live revisi
 
     // During the deploy window the previous release published a change of its rows, writing its
     // own revision (no content hash), and unpublished another page.
-    await prisma.pageBlock.updateMany({
-      where: { pageId: published.id },
-      data: { configJson: JSON.stringify(text('<p>Republished by the old release</p>')) },
-    });
-    const version =
-      ((
-        await prisma.pageRevision.aggregate({
-          where: { pageId: published.id },
-          _max: { version: true },
-        })
-      )._max.version ?? 0) + 1;
-    await prisma.pageRevision.create({
-      data: {
-        pageId: published.id,
-        version,
-        snapshotJson: '{}',
-        note: 'published',
-        createdAt: new Date(Date.now() + 1_000),
-      },
-    });
+    await republishAsPreviousRelease(published.id, 'Republished by the old release');
     await prisma.page.update({ where: { id: unpublished.id }, data: { status: 'DRAFT' } });
 
     const after = await pagePublicationService.snapshotLegacyPages();
@@ -584,6 +605,160 @@ describe('the deploy snapshot gives the previous release pages their live revisi
       scheduled: 0,
       cleared: 0,
     });
+  });
+});
+
+/* ---------------------------------- D3: no snapshot yet - the rows, as they were served */
+
+describe('a page not yet given its revision is served from its rows (D3)', () => {
+  const formKey = `d3-rows-form-${TAG}`;
+  const submit = () =>
+    request(app)
+      .post(`${API}/enquiries`)
+      .send({ formKey, name: 'Asha Rao', email: `asha.rows.${TAG}@example.com` });
+
+  it('renders, resolves, is listed and found as before, and the same from its revision', async () => {
+    const { pagePublicationService } = await import('../src/modules/cms/pagePublication.service');
+    const words = `Served from its rows ${TAG}`;
+    const page = await legacyPage('PUBLISHED', words, new Date(Date.now() - HOUR), {
+      blocks: [
+        {
+          type: 'LEAD_FORM_CTA',
+          config: {
+            ...(BLOCK_REGISTRY.LEAD_FORM_CTA.defaultConfig as Record<string, unknown>),
+            leadFormKey: formKey,
+            headline: 'Talk to us',
+            buttonLabel: 'Ask',
+          },
+        },
+      ],
+    });
+    const home = await legacyPage('PUBLISHED', `A home page from its rows ${TAG}`, new Date(), {
+      type: 'HOME',
+    });
+    const due = await legacyPage('SCHEDULED', 'Scheduled and due', new Date(Date.now() - 60_000));
+    const waiting = await legacyPage('SCHEDULED', 'Not due yet', new Date(Date.now() + HOUR));
+    const warn = vi.spyOn(logger, 'warn');
+
+    /** Every public read of these pages, caches dropped first. */
+    const read = async () => {
+      await catalogCacheService.invalidateCmsPages();
+      const rendered = await shown(page.slug);
+      await searchIndexerService.indexPages();
+      return {
+        status: rendered.status,
+        page: rendered.body.data as Record<string, unknown>,
+        home: (await request(app).get(`${API}/content/home?device=ALL`)).body.data as {
+          id: string;
+        },
+        resolved: await resolve(`/${page.slug}`),
+        listed: (await sitemapPaths()).has(`/${page.slug}`),
+        document: await prisma.searchDocument.findFirst({
+          where: { entityType: 'PAGE', entityId: page.id },
+          select: { title: true, slug: true, bodyText: true, checksum: true },
+        }),
+        meta: expectOk(await as.get(`/seo/preview/PAGE/${page.id}`)) as Record<string, unknown>,
+        due: (await shown(due.slug)).status,
+        waiting: (await shown(waiting.slug)).status,
+      };
+    };
+
+    const fromRows = await read();
+    expect(fromRows.status).toBe(200);
+    expect(fromRows.page).toMatchObject({ id: page.id, slug: page.slug, title: page.title });
+    expect(JSON.stringify(fromRows.page.blocks)).toContain(words);
+    expect(fromRows.home.id).toBe(home.id);
+    expect(fromRows.resolved).toMatchObject({
+      type: 'PAGE',
+      entity: { slug: page.slug, name: page.title },
+    });
+    expect(fromRows.listed).toBe(true);
+    expect(fromRows.document).toMatchObject({ title: page.title, slug: page.slug });
+    expect(fromRows.document!.bodyText).toContain(words);
+    expect(fromRows.meta).toMatchObject({ noIndex: false });
+    expect(String(fromRows.meta.canonical)).toContain(`/${page.slug}`);
+    expect([fromRows.due, fromRows.waiting]).toEqual([200, 404]);
+    // The form its rows show is a form customers are offered.
+    expect((await submit()).status).toBe(201);
+    // The admin says what customers see: live, and nothing waiting to be published.
+    expect(expectOk(await as.get(`/cms/pages/${page.id}`))).toMatchObject({
+      state: 'LIVE',
+      hasUnpublishedChanges: false,
+    });
+    // Logged once at warn, however many reads served it.
+    const warned = warn.mock.calls.filter(
+      ([context]) => (context as { pageId?: string } | undefined)?.pageId === page.id,
+    );
+    expect(warned).toHaveLength(1);
+
+    const settled = await pagePublicationService.snapshotLegacyPages();
+    expect(settled.live).toBeGreaterThanOrEqual(3);
+    expect(await prisma.page.findUniqueOrThrow({ where: { id: page.id } })).toMatchObject({
+      publishedRevisionId: expect.any(String),
+      liveSlug: page.slug,
+    });
+
+    // Served from its revision now, and nothing a customer sees has changed.
+    expect(await read()).toEqual(fromRows);
+    expect((await submit()).status).toBe(201);
+
+    expectOk(await as.post(`/cms/pages/${home.id}/unpublish`));
+  });
+
+  it('keeps a staff edit to it off the storefront until it is published', async () => {
+    const words = `Shown before the edit ${TAG}`;
+    const page = await legacyPage('PUBLISHED', words, new Date(Date.now() - HOUR));
+    const paragraph = (await draft(page.id)).blocks[0]!;
+
+    // The write takes the rows customers see as the page's live revision first, then edits.
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>Edited after the deploy</p>'),
+      }),
+    );
+    const renamed = expectOk(
+      await as.patch(`/cms/pages/${page.id}`, {
+        title: `Retitled after the deploy ${TAG}`,
+        version: (await draft(page.id)).version,
+      }),
+    );
+    expect(renamed).toMatchObject({ hasUnpublishedChanges: true, state: 'LIVE' });
+
+    await catalogCacheService.invalidateCmsPages();
+    const live = (await shown(page.slug)).body.data as { title: string; blocks: unknown };
+    expect(live.title).toBe(page.title);
+    expect(JSON.stringify(live.blocks)).toContain(words);
+    expect(JSON.stringify(live.blocks)).not.toContain('Edited after the deploy');
+
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+    const published = (await shown(page.slug)).body.data as { title: string; blocks: unknown };
+    expect(published.title).toBe(`Retitled after the deploy ${TAG}`);
+    expect(JSON.stringify(published.blocks)).toContain('Edited after the deploy');
+  });
+
+  it("takes up the previous release's publish during the deploy before a staff edit, never the edit", async () => {
+    const { pagePublicationService } = await import('../src/modules/cms/pagePublication.service');
+    const page = await legacyPage('PUBLISHED', 'First under the old release', new Date());
+    await pagePublicationService.snapshotLegacyPages();
+    await republishAsPreviousRelease(page.id, 'Republished during the deploy');
+
+    const paragraph = (await draft(page.id)).blocks[0]!;
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>A staff draft</p>'),
+      }),
+    );
+
+    const shownNow = async () => {
+      await catalogCacheService.invalidateCmsPages();
+      return JSON.stringify((await shown(page.slug)).body.data.blocks);
+    };
+    expect(await shownNow()).toContain('Republished during the deploy');
+    expect(await shownNow()).not.toContain('A staff draft');
+
+    // A later snapshot finds nothing of the previous release's left, and never takes the draft.
+    await pagePublicationService.snapshotLegacyPages();
+    expect(await shownNow()).not.toContain('A staff draft');
   });
 });
 

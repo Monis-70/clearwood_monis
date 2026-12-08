@@ -71,6 +71,17 @@ async function auditPage(tx: OutboxTx, actor: Actor, entry: AuditEntry): Promise
 }
 
 /**
+ * D3 - a draft write first settles a page the previous release left out of step with its revision
+ * (`pagePublicationService.settleForWrite`, which takes the page's lock): the rows customers are
+ * shown become its revision, so the edit waits for a publish like any other. Imported when
+ * called, because the publication service imports this one.
+ */
+async function settleForWrite(pageId: string, tx: OutboxTx): Promise<void> {
+  const { pagePublicationService } = await import('./pagePublication.service');
+  await pagePublicationService.settleForWrite(pageId, tx);
+}
+
+/**
  * Pages and blocks: the DRAFT (D3). What customers see is the page's live revision, which only
  * `pagePublicationService` (publish, schedule, unpublish) moves.
  */
@@ -133,6 +144,7 @@ export const pageService = {
 
     // D3: a rename is in the draft; its redirect is written when the new slug goes live.
     await writePage(id, async (tx) => {
+      await settleForWrite(id, tx);
       await updateVersioned(tx.page, 'Page', id, version, {
         ...data,
         lastEditedById: actor.actorId,
@@ -210,9 +222,10 @@ export const pageService = {
 
   /**
    * BC-60, BC-57 (UX-63, UX-56): a block write is a write to its page. It takes the page row
-   * first (the lock every page writer takes, so a publish never freezes half of it), moves the
-   * page's `updatedAt`, and writes its audit row - naming the page and the block - in the same
-   * transaction. On a live page the draft then differs from it: `hasUnpublishedChanges`.
+   * first (the lock every page writer takes, so a publish never freezes half of it; D3: settling a
+   * page the previous release left without its revision first), moves the page's `updatedAt`, and
+   * writes its audit row - naming the page and the block - in the same transaction. On a live page
+   * the draft then differs from it: `hasUnpublishedChanges`.
    */
   async writeBlocks<T>(
     pageId: string,
@@ -220,6 +233,7 @@ export const pageService = {
     write: (tx: OutboxTx, page: { slug: string; title: string }) => Promise<T>,
   ): Promise<T> {
     return writePage(pageId, async (tx) => {
+      await settleForWrite(pageId, tx);
       const page = await pageRepository.touch(pageId, actor.actorId, tx);
       if (!page) throw AppError.notFound('Page not found', { id: pageId });
       return write(tx, page);

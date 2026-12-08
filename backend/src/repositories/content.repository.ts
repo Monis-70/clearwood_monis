@@ -148,17 +148,22 @@ export const navigationAdminRepository = {
     });
   },
 
-  /** The page live at this URL (D3): a menu link must open what customers can see. */
+  /**
+   * The page live at this URL (D3): a menu link must open what customers can see - a page by its
+   * live revision's slug, or one the previous release published, before its snapshot, by its own.
+   */
   async publishedPage(slug: string) {
     const page = await prisma.page.findFirst({
       where: {
-        liveSlug: slug,
         deletedAt: null,
         status: { in: ['PUBLISHED', 'SCHEDULED'] },
-        publishedRevisionId: { not: null },
+        OR: [
+          { liveSlug: slug, publishedRevisionId: { not: null } },
+          { slug, publishedRevisionId: null, scheduledRevisionId: null },
+        ],
       },
-      select: { id: true, liveSlug: true, status: true, publishedAt: true },
+      select: { id: true, slug: true, liveSlug: true, status: true, publishedAt: true },
     });
-    return page ? { ...page, slug: page.liveSlug ?? slug } : null;
+    return page ? { ...page, slug: page.liveSlug ?? page.slug } : null;
   },
 };

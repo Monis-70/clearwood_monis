@@ -2,7 +2,7 @@ import { Prisma, type SearchIndexJob, type SearchQueryLog } from '@prisma/client
 
 import { prisma } from '../config/prisma';
 
-import { livePageWhere } from './page.repository';
+import { pageRepository } from './page.repository';
 import { liveCollectionWhere } from './storefront.repository';
 
 /** R1 — Prisma access for the Prompt 7 analytics, popularity and reindex jobs. */
@@ -310,15 +310,12 @@ export const resolveRepository = {
   },
 
   /**
-   * The page live at this slug now (D3): its live revision's slug and title, by the one live
-   * predicate every public page read uses (`livePageWhere`).
+   * The page live at this slug now (D3): the slug and title customers see - its live revision's,
+   * or its rows' before its snapshot - by the one live read every public page read uses.
    */
   async findLivePageBySlug(slug: string, now: Date) {
-    const page = await prisma.page.findFirst({
-      where: { liveSlug: slug, ...livePageWhere(now) },
-      select: { id: true, liveSlug: true, liveTitle: true },
-    });
-    return page ? { id: page.id, slug: page.liveSlug ?? slug, title: page.liveTitle ?? '' } : null;
+    const page = await pageRepository.findLiveBySlug(slug, now);
+    return page ? { id: page.id, slug: page.slug, title: page.title } : null;
   },
 };
 

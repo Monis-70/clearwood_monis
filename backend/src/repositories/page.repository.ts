@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
 
@@ -30,19 +30,58 @@ export interface PageListQuery {
  */
 export const LIVE_PAGE_STATUSES = ['PUBLISHED', 'SCHEDULED'];
 
+/** Inside its window: started (or no start) and not ended. */
+function windowOpen(now: Date): Prisma.PageWhereInput[] {
+  return [
+    { OR: [{ publishedAt: null }, { publishedAt: { lte: now } }] },
+    { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+  ];
+}
+
+/** What narrows a live read: the URL, the type and whether it may be indexed. */
+export interface LiveFilter {
+  slug?: string;
+  type?: string;
+  indexable?: boolean;
+}
+
 /**
- * Live now (D3, A-101): a published revision, a live status, inside its window, not deleted. The
- * one predicate every public read of a page uses: the render, the home page, the resolver, the
- * sitemap and the search documents.
+ * Live now (D3, A-101). The one predicate every public read of a page uses: the render, the home
+ * page, the resolver, the sitemap, the search documents, the SEO meta and the enquiry check.
+ *
+ * - From its published revision: a live status, a published revision, inside its window; found
+ *   by the live revision's slug, type and noIndex.
+ * - From its rows: a page the previous release published or scheduled that has no revision
+ *   pointer yet (neither the deploy snapshot, `npm run cms:snapshot-live`, nor a write has
+ *   reached it), by that release's own rule (PUBLISHED from `publishedAt`, or at once; SCHEDULED
+ *   from `publishedAt`), until `expiresAt`; found by its own slug, type and noIndex. Nothing a
+ *   customer sees changes on deploy, whether or not the snapshot has run.
  */
-export function livePageWhere(now: Date): Prisma.PageWhereInput {
+export function livePageWhere(now: Date, filter: LiveFilter = {}): Prisma.PageWhereInput {
+  const { slug, type, indexable } = filter;
   return {
     deletedAt: null,
-    status: { in: LIVE_PAGE_STATUSES },
-    publishedRevisionId: { not: null },
-    AND: [
-      { OR: [{ publishedAt: null }, { publishedAt: { lte: now } }] },
-      { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+    OR: [
+      {
+        status: { in: LIVE_PAGE_STATUSES },
+        publishedRevisionId: { not: null },
+        AND: windowOpen(now),
+        ...(slug === undefined ? {} : { liveSlug: slug }),
+        ...(type === undefined ? {} : { liveType: type }),
+        ...(indexable ? { liveNoIndex: false } : {}),
+      },
+      {
+        publishedRevisionId: null,
+        scheduledRevisionId: null,
+        OR: [
+          { status: 'PUBLISHED', OR: [{ publishedAt: null }, { publishedAt: { lte: now } }] },
+          { status: 'SCHEDULED', publishedAt: { lte: now } },
+        ],
+        AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }],
+        ...(slug === undefined ? {} : { slug }),
+        ...(type === undefined ? {} : { type }),
+        ...(indexable ? { noIndex: false } : {}),
+      },
     ],
   };
 }
@@ -51,15 +90,100 @@ const liveRowSelect = {
   id: true,
   status: true,
   publishedAt: true,
-  liveAt: true,
   publishedRevisionId: true,
+  liveAt: true,
+  liveSlug: true,
+  liveTitle: true,
+  liveType: true,
+  liveNoIndex: true,
+  slug: true,
+  title: true,
+  type: true,
+  noIndex: true,
+  updatedAt: true,
 } satisfies Prisma.PageSelect;
 
-export type LivePageRecord = Prisma.PageGetPayload<{ select: typeof liveRowSelect }>;
+type LiveRow = Prisma.PageGetPayload<{ select: typeof liveRowSelect }>;
+
+/** A live page as customers find it: from its live revision, or from its rows (D3). */
+export interface LivePageRecord {
+  id: string;
+  status: string;
+  publishedAt: Date | null;
+  /** Null: shown from its rows, as the previous release showed it. */
+  publishedRevisionId: string | null;
+  slug: string;
+  title: string;
+  type: string;
+  noIndex: boolean;
+  /** When what customers see went live; a page shown from its rows: its last change. */
+  liveAt: Date;
+}
+
+function liveRecordOf(row: LiveRow): LivePageRecord {
+  const frozen = row.publishedRevisionId !== null;
+  return {
+    id: row.id,
+    status: row.status,
+    publishedAt: row.publishedAt,
+    publishedRevisionId: row.publishedRevisionId,
+    slug: frozen ? (row.liveSlug ?? row.slug) : row.slug,
+    title: frozen ? (row.liveTitle ?? row.title) : row.title,
+    type: frozen ? (row.liveType ?? row.type) : row.type,
+    noIndex: frozen ? (row.liveNoIndex ?? row.noIndex) : row.noIndex,
+    liveAt: frozen ? (row.liveAt ?? row.updatedAt) : row.updatedAt,
+  };
+}
+
+/**
+ * D3 - a page out of step with its revision pointers, as only the previous release leaves one:
+ * published or scheduled by it with no pointer; published again by it after its revision was
+ * taken (a 'published' revision with no content hash, newer than `liveAt`); or unpublished by it
+ * with its pointers still set. What the deploy snapshot settles, and what a write settles first.
+ */
+const DRIFT = Prisma.sql`(
+  (p.\`status\` = 'PUBLISHED' AND p.\`publishedRevisionId\` IS NULL)
+  OR (p.\`status\` = 'SCHEDULED' AND p.\`scheduledRevisionId\` IS NULL)
+  OR (
+    p.\`status\` NOT IN ('PUBLISHED', 'SCHEDULED')
+    AND (
+      p.\`publishedRevisionId\` IS NOT NULL
+      OR p.\`scheduledRevisionId\` IS NOT NULL
+      OR p.\`liveSlug\` IS NOT NULL
+    )
+  )
+  OR (
+    p.\`status\` = 'PUBLISHED'
+    AND EXISTS (
+      SELECT 1 FROM \`PageRevision\` r
+      WHERE r.\`pageId\` = p.\`id\`
+        AND r.\`note\` = 'published'
+        AND r.\`contentHash\` IS NULL
+        AND (p.\`liveAt\` IS NULL OR r.\`createdAt\` > p.\`liveAt\`)
+    )
+  )
+)`;
+
+/**
+ * A locking read of the page row only: the first statement of a page write, so every consistent
+ * read the transaction makes after it already sees what the writers before it committed.
+ */
+async function lockRow(id: string, tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$queryRaw`SELECT \`id\` FROM \`Page\` WHERE \`id\` = ${id} FOR UPDATE`;
+}
 
 export const pageRepository = {
-  findById(id: string): Promise<PageWithBlocks | null> {
-    return prisma.page.findFirst({ where: { id, deletedAt: null }, include: withBlocks });
+  findById(id: string, client: Client = prisma): Promise<PageWithBlocks | null> {
+    return client.page.findFirst({ where: { id, deletedAt: null }, include: withBlocks });
+  },
+
+  /** These pages with their blocks (a live page shown from its rows, D3). */
+  findManyByIds(ids: string[]): Promise<PageWithBlocks[]> {
+    if (ids.length === 0) return Promise.resolve([]);
+    return prisma.page.findMany({
+      where: { id: { in: ids }, deletedAt: null },
+      include: withBlocks,
+    });
   },
 
   /** The DRAFT behind a slug (the admin preview); the public reads use `findLiveBySlug`. */
@@ -68,25 +192,36 @@ export const pageRepository = {
   },
 
   /** The page live at this URL now (D3): its live revision's slug, not the draft's. */
-  findLiveBySlug(slug: string, now: Date): Promise<LivePageRecord | null> {
-    return prisma.page.findFirst({
-      where: { liveSlug: slug, ...livePageWhere(now) },
+  async findLiveBySlug(slug: string, now: Date): Promise<LivePageRecord | null> {
+    const row = await prisma.page.findFirst({
+      where: livePageWhere(now, { slug }),
       select: liveRowSelect,
     });
+    return row ? liveRecordOf(row) : null;
   },
 
   /** The live home page (A-101): inside its window; the most recently started one wins. */
-  findLiveHome(now: Date): Promise<LivePageRecord | null> {
-    return prisma.page.findFirst({
-      where: { liveType: 'HOME', ...livePageWhere(now) },
+  async findLiveHome(now: Date): Promise<LivePageRecord | null> {
+    const row = await prisma.page.findFirst({
+      where: livePageWhere(now, { type: 'HOME' }),
       select: liveRowSelect,
       orderBy: [{ publishedAt: 'desc' }, { liveAt: 'desc' }, { id: 'asc' }],
     });
+    return row ? liveRecordOf(row) : null;
   },
 
   /** This page, if it is live now. */
-  findLiveById(id: string, now: Date): Promise<LivePageRecord | null> {
-    return prisma.page.findFirst({ where: { id, ...livePageWhere(now) }, select: liveRowSelect });
+  async findLiveById(id: string, now: Date): Promise<LivePageRecord | null> {
+    const row = await prisma.page.findFirst({
+      where: { id, ...livePageWhere(now) },
+      select: liveRowSelect,
+    });
+    return row ? liveRecordOf(row) : null;
+  },
+
+  /** Takes the page row's lock for this transaction (S3), reading nothing. */
+  async lock(id: string, tx: Prisma.TransactionClient): Promise<void> {
+    await lockRow(id, tx);
   },
 
   /**
@@ -95,8 +230,16 @@ export const pageRepository = {
    * freezes a whole draft and never half of one.
    */
   async lockForWrite(id: string, tx: Prisma.TransactionClient): Promise<PageWithBlocks | null> {
-    await tx.$queryRaw`SELECT \`id\` FROM \`Page\` WHERE \`id\` = ${id} FOR UPDATE`;
+    await lockRow(id, tx);
     return tx.page.findFirst({ where: { id, deletedAt: null }, include: withBlocks });
+  },
+
+  /** Is this page out of step with its revision pointers (`DRIFT`)? Read after its lock. */
+  async isDrifted(id: string, tx: Prisma.TransactionClient): Promise<boolean> {
+    const rows = await tx.$queryRaw<{ id: string }[]>`
+      SELECT p.\`id\` FROM \`Page\` p
+      WHERE p.\`id\` = ${id} AND p.\`deletedAt\` IS NULL AND ${DRIFT}`;
+    return rows.length > 0;
   },
 
   /**
@@ -207,22 +350,26 @@ export const pageRepository = {
     });
   },
 
-  /** Live, indexable pages - the set the sitemap lists (BC-6, A-101): the live slug and type. */
-  listPublished(now: Date, skip: number, take: number) {
-    return prisma.page.findMany({
-      where: { ...livePageWhere(now), liveNoIndex: false },
-      select: { liveSlug: true, liveType: true, liveAt: true, updatedAt: true },
-      orderBy: { liveSlug: 'asc' },
+  /**
+   * Live, indexable pages - the set the sitemap lists (BC-6, A-101): each at the URL customers
+   * use, its live revision's or, before its snapshot, its rows' (D3).
+   */
+  async listPublished(now: Date, skip: number, take: number): Promise<LivePageRecord[]> {
+    const rows = await prisma.page.findMany({
+      where: livePageWhere(now, { indexable: true }),
+      select: liveRowSelect,
+      orderBy: [{ liveSlug: 'asc' }, { slug: 'asc' }],
       skip,
       take,
     });
+    return rows.map(liveRecordOf);
   },
 
   countPublished(now: Date): Promise<number> {
-    return prisma.page.count({ where: { ...livePageWhere(now), liveNoIndex: false } });
+    return prisma.page.count({ where: livePageWhere(now, { indexable: true }) });
   },
 
-  /** Every live page and the revision it shows (the search documents, D3). */
+  /** Every live page and the revision it shows, none for one shown from its rows (D3). */
   listLive(now: Date) {
     return prisma.page.findMany({
       where: livePageWhere(now),
@@ -232,33 +379,18 @@ export const pageRepository = {
   },
 
   /**
-   * The rows the post-deploy snapshot visits (D3): pages the previous release may have published,
-   * scheduled or unpublished without a revision pointer. `afterId` pages through them.
+   * The pages out of step with their revision pointers (`DRIFT`), the next `take` after
+   * `afterId`: what the deploy snapshot settles. None once every page is settled, so an idle
+   * run is this one indexed read.
    */
-  findPublicationDrift(afterId: string | null, take: number) {
-    return prisma.page.findMany({
-      where: {
-        deletedAt: null,
-        ...(afterId ? { id: { gt: afterId } } : {}),
-        OR: [
-          { status: 'PUBLISHED' },
-          { status: 'SCHEDULED' },
-          { publishedRevisionId: { not: null } },
-          { scheduledRevisionId: { not: null } },
-          { liveSlug: { not: null } },
-        ],
-      },
-      select: {
-        id: true,
-        status: true,
-        publishedRevisionId: true,
-        scheduledRevisionId: true,
-        liveSlug: true,
-        liveAt: true,
-      },
-      orderBy: { id: 'asc' },
-      take,
-    });
+  findPublicationDrift(afterId: string | null, take: number): Promise<{ id: string }[]> {
+    return prisma.$queryRaw<{ id: string }[]>`
+      SELECT p.\`id\` FROM \`Page\` p
+      WHERE p.\`deletedAt\` IS NULL
+        ${afterId === null ? Prisma.empty : Prisma.sql`AND p.\`id\` > ${afterId}`}
+        AND ${DRIFT}
+      ORDER BY p.\`id\` ASC
+      LIMIT ${take}`;
   },
 
   incrementView(id: string): Promise<unknown> {
@@ -289,6 +421,19 @@ export const pageBlockRepository = {
 
   listForPage(pageId: string, client: Client = prisma) {
     return client.pageBlock.findMany({ where: { pageId }, orderBy: { position: 'asc' } });
+  },
+
+  /** Active blocks of these pages, of this type, whose config holds `text` (a pre-filter). */
+  findActiveHolding(
+    pageIds: string[],
+    type: string,
+    text: string,
+  ): Promise<{ type: string; isActive: boolean; configJson: string }[]> {
+    if (pageIds.length === 0) return Promise.resolve([]);
+    return prisma.pageBlock.findMany({
+      where: { pageId: { in: pageIds }, type, isActive: true, configJson: { contains: text } },
+      select: { type: true, isActive: true, configJson: true },
+    });
   },
 
   /** The types of a page's blocks, read in the caller's transaction (the caps). */
