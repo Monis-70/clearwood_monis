@@ -799,6 +799,130 @@ describe('replacing and reprocessing the file of an asset', () => {
     expect(response.status).toBe(200);
     for (const url of urlsOf(response.body.data)) expect(await served(url), url).toBe(200);
   });
+
+  /** The asset's row as it stands, and every stored file that carries its id. */
+  async function stateOf(id: string) {
+    const row = await prisma.media.findUniqueOrThrow({
+      where: { id },
+      include: { variants: true },
+    });
+    const keys = [row.path, ...row.variants.map((variant) => variant.path)].sort();
+    const month = row.path.split('/').slice(0, 3).join('/');
+    const files = (await storage.list(`${month}/${id}-`)).keys.sort();
+    return { row, keys, files };
+  }
+
+  const replaceWith = (id: string, bytes: Buffer, name: string) =>
+    request(app)
+      .post(`/api/v1/admin/media/${id}/replace`)
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach('files', bytes, name);
+  const reprocess = (id: string) =>
+    request(app)
+      .post(`/api/v1/admin/media/${id}/reprocess`)
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf);
+
+  /** storage.put that stores the first file of a run (its original) and fails the second. */
+  function failSecondPut(): void {
+    const realPut = storage.put.bind(storage);
+    let puts = 0;
+    vi.spyOn(storage, 'put').mockImplementation(async (key, body, options) => {
+      puts += 1;
+      if (puts === 2) throw new Error('ENOSPC: no space left on device');
+      return realPut(key, body, options);
+    });
+  }
+
+  it('leaves the asset exactly as it was when a replace fails, and keeps none of its new files (A-055 class)', async () => {
+    const asset = await uploadAs('steady-replace.png', '#4F6B2F');
+    const before = await stateOf(asset.id);
+    expect(before.row.status).toBe('READY');
+    expect(before.files).toEqual(before.keys);
+
+    failSecondPut();
+    const response = await replaceWith(asset.id, await png(900, 900, '#6B4F2F'), 'new.png');
+    vi.restoreAllMocks();
+
+    expect(response.status).toBeGreaterThanOrEqual(500);
+    const after = await stateOf(asset.id);
+    expect(after.row).toMatchObject({
+      status: 'READY',
+      path: before.row.path,
+      checksumSha256: before.row.checksumSha256,
+      processingError: null,
+    });
+    expect(after.keys).toEqual(before.keys);
+    expect(after.files).toEqual(before.keys);
+    for (const url of urlsOf(asset)) expect(await served(url), url).toBe(200);
+  });
+
+  it('leaves the asset exactly as it was when a reprocess fails (A-055 class)', async () => {
+    const asset = await uploadAs('steady-reprocess.png', '#2F4F6B');
+    const before = await stateOf(asset.id);
+
+    failSecondPut();
+    const response = await reprocess(asset.id);
+    vi.restoreAllMocks();
+
+    expect(response.status).toBeGreaterThanOrEqual(500);
+    const after = await stateOf(asset.id);
+    expect(after.row).toMatchObject({ status: 'READY', path: before.row.path });
+    expect(after.keys).toEqual(before.keys);
+    expect(after.files).toEqual(before.keys);
+    for (const url of urlsOf(asset)) expect(await served(url), url).toBe(200);
+  });
+
+  it('lets one of two reprocesses at once switch the asset, and refuses the other (real MySQL)', async () => {
+    const asset = await uploadAs('twice-reprocessed.png', '#6B2F5A');
+    const realPrepare = imageProcessor.prepareOriginal.bind(imageProcessor);
+    vi.spyOn(imageProcessor, 'prepareOriginal').mockImplementation(async (buffer, mime) => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return realPrepare(buffer, mime);
+    });
+
+    const answers = await Promise.all([reprocess(asset.id), reprocess(asset.id)]);
+    vi.restoreAllMocks();
+
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+    expect(answers.find((answer) => answer.status === 409)!.body.error).toMatchObject({
+      code: 'MEDIA_CHANGED',
+      details: { id: asset.id, name: 'twice-reprocessed.png' },
+    });
+    const after = await stateOf(asset.id);
+    expect(after.row.status).toBe('READY');
+    expect(after.keys.length).toBeGreaterThan(1);
+    // The loser's files went with it; the winner's replaced the first upload's.
+    expect(after.files).toEqual(after.keys);
+    for (const url of urlsOf(asset)) expect(await served(url), url).toBe(404);
+  });
+
+  it('refuses to reprocess an upload whose file was never stored, saying to upload it again', async () => {
+    const checksum = createHash('sha256').update(randomUUID()).digest('hex');
+    const never = await prisma.media.create({
+      data: {
+        disk: storage.name,
+        path: `pending/${checksum}`,
+        kind: 'IMAGE',
+        status: 'FAILED',
+        mimeType: 'image/png',
+        originalName: 'never-stored.png',
+        sizeBytes: 1024,
+        checksum,
+        checksumSha256: checksum,
+        processingError: 'Storing this file failed (ENOSPC). Upload the file again.',
+      },
+    });
+
+    const response = await reprocess(never.id);
+
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(response.body.error).toMatchObject({
+      code: 'MEDIA_NOT_STORED',
+      details: { id: never.id, name: 'never-stored.png' },
+    });
+  });
 });
 
 describe('GET /api/v1/catalog/products/:slug/gallery', () => {

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import type { Media } from '@prisma/client';
+import type { Media, Prisma } from '@prisma/client';
 
 import { RENDITION_PRESETS } from '@shared/constants';
 import type {
@@ -315,94 +315,68 @@ function toDetailDto(media: MediaWithDetail): MediaDetailDto {
   };
 }
 
-/** Stores the original plus every rendition, updating the row as it goes. */
-async function storeAsset(
-  mediaId: string,
-  input: {
-    buffer: Buffer;
-    mimeType: string;
-    kind: MediaKind;
-    fileName: string;
-    folderPath: string;
-  },
-): Promise<{ path: string; sizeBytes: number; width: number | null; height: number | null }> {
-  const original = await imageProcessor.prepareOriginal(input.buffer, input.mimeType);
+/** 409 for a replace or reprocess whose asset another write moved on while it ran. */
+function mediaChanged(media: MediaWithVariants): AppError {
+  return new AppError(
+    409,
+    'MEDIA_CHANGED',
+    `"${media.originalName}" was changed while its file was being processed, so nothing was ` +
+      'saved. Reload it and try again.',
+    { id: media.id, name: media.originalName },
+  );
+}
 
-  const key = buildStorageKey({
-    id: mediaId,
-    folderPath: input.folderPath,
-    originalName: input.fileName,
-    mimeType: input.mimeType,
-  });
+/**
+ * A-055 (class) - new bytes, or the stored original again, for an existing asset, all or nothing.
+ * Every file goes under a new key while the asset keeps serving its old ones; then one transaction
+ * switches the row and its renditions, only if the row is still at the key and status this run
+ * started from; then the old files go. A failure removes what the run wrote and leaves the asset
+ * exactly as it was (the error goes on); a run the row moved on under stops with 409 MEDIA_CHANGED.
+ */
+async function switchFiles(
+  existing: MediaWithVariants,
+  input: AttemptInput,
+  identity: Prisma.MediaUncheckedUpdateManyInput = {},
+): Promise<void> {
+  const written: string[] = [];
 
-  const stored = await storage.put(key, original.buffer, {
-    contentType: input.mimeType,
-    cacheControl: 'public, max-age=31536000, immutable',
-  });
-
-  await mediaRepository.update(mediaId, {
-    path: stored.key,
-    url: stored.url,
-    sizeBytes: stored.size,
-    width: original.width || null,
-    height: original.height || null,
-    dominantColorHex: original.dominantColorHex,
-    blurhash: original.blurhash,
-    lqipDataUri: original.lqipDataUri,
-  });
-
-  // A rendition failure must never lose the original: the asset is marked FAILED and kept.
   try {
-    const renditions = await imageProcessor.buildRenditions(original, input.mimeType);
-    const variants = [];
+    const original = await imageProcessor.prepareOriginal(input.buffer, input.mimeType);
+    const put = await putOriginal(existing.id, input, original);
+    written.push(put.key);
+    const variants = await putRenditions(existing.id, input, original, written);
 
-    for (const rendition of renditions) {
-      const renditionKey = buildStorageKey({
-        id: mediaId,
-        folderPath: input.folderPath,
-        originalName: input.fileName,
-        mimeType: input.mimeType,
-        label: rendition.label,
-        extension: rendition.extension,
-      });
-
-      const put = await storage.put(renditionKey, rendition.buffer, {
-        contentType: `image/${rendition.extension === 'jpg' ? 'jpeg' : rendition.extension}`,
-        cacheControl: 'public, max-age=31536000, immutable',
-      });
-
-      variants.push({
-        label: rendition.label,
-        path: put.key,
-        width: rendition.width,
-        height: rendition.height,
-        sizeBytes: put.size,
-        format: rendition.format,
-        isDefault: rendition.isDefault,
-        deviceTarget: rendition.deviceTarget,
-      });
-    }
-
-    await mediaRepository.replaceVariants(mediaId, variants);
-    await mediaRepository.update(mediaId, {
-      status: 'READY',
-      isOptimized: supportsRenditions(input.mimeType),
-      processingError: null,
-    });
+    const switched = await mediaRepository.completeProcessing(
+      existing.id,
+      { path: existing.path, status: existing.status },
+      {
+        ...identity,
+        ...originalColumns(put, original),
+        status: 'READY',
+        isOptimized: supportsRenditions(input.mimeType),
+        processingError: null,
+      },
+      variants,
+    );
+    if (!switched) throw new AttemptSuperseded();
   } catch (error) {
-    logger.error({ err: error, mediaId }, 'rendition pipeline failed — original retained');
-    await mediaRepository.update(mediaId, {
-      status: 'FAILED',
-      processingError: error instanceof Error ? error.message : 'rendition pipeline failed',
-    });
+    await removeFiles(written);
+    if (error instanceof AttemptSuperseded) throw mediaChanged(existing);
+    throw error;
   }
 
-  return {
-    path: stored.key,
-    sizeBytes: stored.size,
-    width: original.width || null,
-    height: original.height || null,
-  };
+  await deleteStaleKeys(existing.id, [
+    existing.path,
+    ...existing.variants.map((variant) => variant.path),
+  ]);
+}
+
+/** A replace or reprocess never runs over an upload that is still processing the asset. */
+function assertNotUploading(media: MediaWithVariants): void {
+  const staleBefore = clock.now().getTime() - env.MEDIA_UPLOAD_STALE_SECONDS * 1_000;
+  if (media.status === 'PROCESSING' && media.updatedAt.getTime() >= staleBefore) {
+    throw uploadInProgress(media.id, media.originalName);
+  }
 }
 
 export const mediaService = {
@@ -553,36 +527,37 @@ export const mediaService = {
     return toMediaDto(updated, folder?.path ?? null);
   },
 
-  /** Keeps the same media id (and therefore every reference) while swapping the bytes. */
+  /**
+   * Keeps the same media id (and therefore every reference) while swapping the bytes - all or
+   * nothing: until the new files are all stored the asset keeps its old ones (A-055 class).
+   */
   async replace(
     id: string,
     file: { buffer: Buffer; originalName: string },
   ): Promise<MediaAssetDto> {
     const existing = await mediaRepository.findById(id, true);
     if (!existing) throw AppError.notFound('Media not found', { id });
+    assertNotUploading(existing);
 
     const validated = await validateUpload(file);
-    const oldKeys = [existing.path, ...existing.variants.map((variant) => variant.path)];
+    const checksum = sha256(validated.buffer);
 
-    await mediaRepository.update(id, {
-      status: 'PROCESSING',
-      mimeType: validated.mimeType,
-      kind: validated.kind,
-      originalName: validated.fileName,
-      checksum: sha256(validated.buffer),
-      checksumSha256: sha256(validated.buffer),
-      processingError: null,
-    });
-
-    await storeAsset(id, {
-      buffer: validated.buffer,
-      mimeType: validated.mimeType,
-      kind: validated.kind,
-      fileName: revisedFileName(validated.fileName),
-      folderPath: existing.folder,
-    });
-
-    await deleteStaleKeys(id, oldKeys);
+    await switchFiles(
+      existing,
+      {
+        buffer: validated.buffer,
+        mimeType: validated.mimeType,
+        fileName: revisedFileName(validated.fileName),
+        folderPath: existing.folder,
+      },
+      {
+        mimeType: validated.mimeType,
+        kind: validated.kind,
+        originalName: validated.fileName,
+        checksum,
+        checksumSha256: checksum,
+      },
+    );
     // Cached payloads still point at the storage keys just deleted.
     await invalidateUsersOf([id]);
 
@@ -590,22 +565,32 @@ export const mediaService = {
     return toMediaDto(media!);
   },
 
-  /** Re-runs the pipeline from the stored original — used after a preset change. */
+  /**
+   * Re-runs the pipeline from the stored original - after a preset change, or to rebuild an asset
+   * whose renditions failed. All or nothing, like a replace. An upload whose file was never stored
+   * has nothing to rebuild from: 409 MEDIA_NOT_STORED.
+   */
   async reprocess(id: string): Promise<MediaAssetDto> {
     const existing = await mediaRepository.findById(id, true);
     if (!existing) throw AppError.notFound('Media not found', { id });
+    assertNotUploading(existing);
+    if (existing.path.startsWith('pending/')) {
+      throw new AppError(
+        409,
+        'MEDIA_NOT_STORED',
+        `"${existing.originalName}" was never stored, so there is nothing to reprocess. Upload the ` +
+          'file again.',
+        { id, name: existing.originalName },
+      );
+    }
 
     const buffer = await storage.get(existing.path);
-    const oldKeys = [existing.path, ...existing.variants.map((variant) => variant.path)];
-
-    await storeAsset(id, {
+    await switchFiles(existing, {
       buffer,
       mimeType: existing.mimeType,
-      kind: existing.kind as MediaKind,
       fileName: revisedFileName(existing.originalName),
       folderPath: existing.folder,
     });
-    await deleteStaleKeys(id, oldKeys);
     await invalidateUsersOf([id]);
 
     const media = await mediaRepository.findById(id);

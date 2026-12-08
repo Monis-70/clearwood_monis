@@ -51,6 +51,10 @@ Content-Type: image/png
 ### same media id, READY. While another upload of the same bytes is still processing: 409
 ### MEDIA_UPLOAD_IN_PROGRESS, details { id, name }. An upload that fails answers 5xx and leaves its
 ### asset FAILED with `processingError`, never PROCESSING.
+### POST /admin/media/{id}/replace and /reprocess are all or nothing: a failure answers 5xx and
+### leaves the asset exactly as it was; 409 MEDIA_CHANGED (details { id, name }) when another write
+### switched the asset first; 409 MEDIA_UPLOAD_IN_PROGRESS while an upload is processing it;
+### reprocess answers 409 MEDIA_NOT_STORED for an upload whose file was never stored.
 
 ### 5. Browse the library (R5 pagination meta, filters, search)
 GET {{api}}/admin/media?page=1&limit=20&status=READY&sort=createdAt&order=desc

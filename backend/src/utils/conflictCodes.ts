@@ -29,6 +29,8 @@ export const CONTENTION_CODES = [
   'WRITE_CONFLICT',
   /** A-055: another upload of the same bytes holds the asset (claimed it first, or took it over). */
   'MEDIA_UPLOAD_IN_PROGRESS',
+  /** A-055 (class): a replace or reprocess whose asset another write switched first. */
+  'MEDIA_CHANGED',
 ] as const;
 
 export type ContentionCode = (typeof CONTENTION_CODES)[number];

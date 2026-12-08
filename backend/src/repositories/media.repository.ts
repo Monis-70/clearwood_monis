@@ -281,18 +281,6 @@ export const mediaRepository = {
 
   /* ------------------------------------------------------------ variants */
 
-  async replaceVariants(
-    mediaId: string,
-    variants: Omit<Prisma.MediaVariantUncheckedCreateInput, 'mediaId'>[],
-  ): Promise<void> {
-    await prisma.mediaVariant.deleteMany({ where: { mediaId } });
-    if (variants.length > 0) {
-      await prisma.mediaVariant.createMany({
-        data: variants.map((variant) => ({ ...variant, mediaId })),
-      });
-    }
-  },
-
   findVariants(mediaId: string): Promise<MediaVariant[]> {
     return prisma.mediaVariant.findMany({ where: { mediaId }, orderBy: [{ width: 'asc' }] });
   },
