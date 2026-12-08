@@ -745,4 +745,35 @@ describe("a product's gallery", () => {
     expect((await prisma.media.findUniqueOrThrow({ where: { id: image.id } })).usageCount).toBe(0);
     expect((await gallery()).some((item) => item.mediaId === image.id)).toBe(false);
   });
+
+  it("drops an owner's usage row once none of its own rows shows the asset, whatever another owner keeps", async () => {
+    const image = await asset();
+    const [plain] = await attached([{ mediaId: image.id }]);
+    const [perVariant] = await attached([{ mediaId: image.id, variantId }]);
+    expect(await usage(image.id, 'PRODUCT', productId)).toBe(1);
+    expect(await usage(image.id, 'PRODUCT_VARIANT', variantId)).toBe(1);
+
+    // The variant no longer shows the asset; the product still does, through its own row.
+    await write('delete', `/products/${productId}/media/${perVariant!.id}`).expect(200);
+    expect(await usage(image.id, 'PRODUCT_VARIANT', variantId)).toBe(0);
+    expect(await usage(image.id, 'PRODUCT', productId)).toBe(1);
+    expect((await prisma.media.findUniqueOrThrow({ where: { id: image.id } })).usageCount).toBe(1);
+
+    await write('delete', `/products/${productId}/media/${plain!.id}`).expect(200);
+    // Nothing shows the asset any more, so nothing holds it.
+    expect(await prisma.productMedia.count({ where: { mediaId: image.id } })).toBe(0);
+    expect(await prisma.mediaUsage.count({ where: { mediaId: image.id } })).toBe(0);
+    expect((await prisma.media.findUniqueOrThrow({ where: { id: image.id } })).usageCount).toBe(0);
+
+    // The other way round: the product's own row goes first while the variant still shows it.
+    const second = await asset();
+    const [ownRow] = await attached([{ mediaId: second.id }]);
+    const [variantRow] = await attached([{ mediaId: second.id, variantId }]);
+    await write('delete', `/products/${productId}/media/${ownRow!.id}`).expect(200);
+    expect(await usage(second.id, 'PRODUCT', productId)).toBe(0);
+    expect(await usage(second.id, 'PRODUCT_VARIANT', variantId)).toBe(1);
+    await write('delete', `/products/${productId}/media/${variantRow!.id}`).expect(200);
+    expect(await prisma.mediaUsage.count({ where: { mediaId: second.id } })).toBe(0);
+    expect((await prisma.media.findUniqueOrThrow({ where: { id: second.id } })).usageCount).toBe(0);
+  });
 });

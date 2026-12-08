@@ -295,18 +295,9 @@ export const productMediaService = {
 
     await productMediaRepository.delete(id);
 
-    // Only drop the usage row when nothing else on this product still points at the asset.
-    const remaining = await prisma.productMedia.count({
-      where: { productId, mediaId: existing.mediaId },
-    });
-    if (remaining === 0) {
-      await mediaUsageService.detach({
-        mediaId: existing.mediaId,
-        usageType: existing.variantId ? 'PRODUCT_VARIANT' : 'PRODUCT',
-        entityId: existing.variantId ?? productId,
-        field: 'gallery',
-      });
-    }
+    // The removed row's owner (its variant, or the product) keeps its usage row only while
+    // another of its own rows still shows the asset: a row of another owner never holds it.
+    await detachIfUnused(productId, existing.mediaId, existing.variantId);
 
     await invalidateGallery(productId);
   },
