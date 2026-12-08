@@ -354,19 +354,26 @@ export const helpService = {
     const moving = newParentId !== existing.parentId;
     const renaming = data.slug !== undefined && data.slug !== existing.slug;
 
-    await writeHelp({ type: 'HelpCategory', id }, async (tx) => {
-      await updateVersioned(tx.helpCategory, 'HelpCategory', id, version, data);
+    await writeHelp(
+      { type: 'HelpCategory', id },
+      async (tx) => {
+        await updateVersioned(tx.helpCategory, 'HelpCategory', id, version, data);
 
-      if (moving) {
-        // Checked first: a parent that never existed would otherwise fail on its foreign key.
-        if (newParentId && !(await helpRepository.findCategory(newParentId, tx))) {
-          throw AppError.notFound('Parent help category not found', { parentId: newParentId });
+        if (moving) {
+          // S3 - share-locked to the commit, as on create: a parent being deleted is waited for,
+          // then refused (404), and a parent that never existed never reaches its foreign key.
+          if (newParentId && !(await helpRepository.lockCategory(newParentId, 'share', tx))) {
+            throw AppError.notFound('Parent help category not found', { parentId: newParentId });
+          }
+          await helpRepository.updateCategory(id, { parentId: newParentId }, tx);
         }
-        await helpRepository.updateCategory(id, { parentId: newParentId }, tx);
-      }
 
-      if (moving || renaming) await recomputeSubtree(id, helpPathAdapter(tx), HELP_PATH_OPTIONS);
-    });
+        if (moving || renaming) {
+          await recomputeSubtree(id, helpPathAdapter(tx), HELP_PATH_OPTIONS);
+        }
+      },
+      LOCKING,
+    );
 
     await cmsCacheService.invalidateHelp();
 
@@ -498,32 +505,53 @@ export const helpService = {
     return article;
   },
 
+  /**
+   * As a help category's edit: one transaction, the version predicate first. A new category is
+   * share-locked before the article moves into it (S3): one being deleted is waited for and then
+   * refused, like one deleted or never made (404 on helpCategoryId); nothing of the edit is saved.
+   */
   async updateArticle(id: string, input: HelpArticleUpdateInput) {
     const existing = await this.getArticle(id);
-    const { version, relatedArticleIds, ...rest } = input;
+    const { version, relatedArticleIds, helpCategoryId, ...rest } = input;
+    const moving = helpCategoryId !== undefined && helpCategoryId !== existing.helpCategoryId;
 
     if (rest.slug && rest.slug !== existing.slug) {
       const clash = await helpRepository.slugExists(rest.slug, id);
       if (clash) {
         throw new AppError(409, 'SLUG_TAKEN', `Another article uses "${rest.slug}"`, {
           ...rest,
+          ...(helpCategoryId !== undefined ? { helpCategoryId } : {}),
           field: 'slug',
         });
       }
     }
 
     const bodyHtml = rest.bodyMarkdown ? await this.renderBody(rest.bodyMarkdown) : undefined;
-    await writeHelp({ type: 'HelpArticle', id }, (tx) =>
-      updateVersioned(tx.helpArticle, 'HelpArticle', id, version, {
-        ...rest,
-        ...(bodyHtml !== undefined ? { bodyHtml } : {}),
-        ...(relatedArticleIds !== undefined
-          ? { relatedArticleIdsJson: idList.serialize(relatedArticleIds ?? null) }
-          : {}),
-        ...(rest.status === 'PUBLISHED' && !existing.publishedAt
-          ? { publishedAt: new Date() }
-          : {}),
-      }),
+    await writeHelp(
+      { type: 'HelpArticle', id },
+      async (tx) => {
+        await updateVersioned(tx.helpArticle, 'HelpArticle', id, version, {
+          ...rest,
+          ...(bodyHtml !== undefined ? { bodyHtml } : {}),
+          ...(relatedArticleIds !== undefined
+            ? { relatedArticleIdsJson: idList.serialize(relatedArticleIds ?? null) }
+            : {}),
+          ...(rest.status === 'PUBLISHED' && !existing.publishedAt
+            ? { publishedAt: new Date() }
+            : {}),
+        });
+
+        if (moving) {
+          if (!(await helpRepository.lockCategory(helpCategoryId, 'share', tx))) {
+            throw AppError.notFound('Help category not found', {
+              id: helpCategoryId,
+              field: 'helpCategoryId',
+            });
+          }
+          await helpRepository.moveArticle(id, helpCategoryId, tx);
+        }
+      },
+      LOCKING,
     );
 
     await cmsCacheService.invalidateHelp();

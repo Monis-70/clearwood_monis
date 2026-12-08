@@ -810,4 +810,115 @@ describe('a help category deleted while something is put in it (S3)', () => {
     expect(await prisma.helpCategory.count({ where: { id: shelf.id, deletedAt: null } })).toBe(1);
     expect(await orphansUnder(shelf.id)).toBe(0);
   });
+
+  /** An admin request, as the help-centre screen sends it. */
+  const adminRequest = (method: 'post' | 'patch', path: string, body: object) =>
+    request(app)
+      [method](`${ADMIN_API}${path}`)
+      .set('Cookie', superAdmin.header)
+      .set('X-CSRF-Token', superAdmin.csrf)
+      .send(body);
+
+  /** A published article in a fresh category of its own. */
+  async function articleIn(slug: string) {
+    const home = await category(`${slug}-home`);
+    return helpService.createArticle({
+      helpCategoryId: home.id,
+      slug,
+      title: `Article ${slug}`,
+      bodyMarkdown: 'Moved around.',
+      status: 'PUBLISHED',
+      position: 0,
+    });
+  }
+
+  it('moves an article into a live category, and refuses a deleted one or one never made, on helpCategoryId', async () => {
+    const moving = await articleIn('b1-move-article');
+    const gone = await category('b1-move-gone');
+    await helpService.removeCategory(gone.id);
+
+    for (const target of [gone.id, 'cnosuchhelpcategory000000']) {
+      const moved = await adminRequest('patch', `/cms/help/articles/${moving.id}`, {
+        helpCategoryId: target,
+        title: 'Retitled by a refused move',
+        version: moving.version,
+      });
+
+      expect(moved.status, `${target}: ${JSON.stringify(moved.body)}`).toBe(404);
+      expect(moved.body.error).toMatchObject({
+        code: 'NOT_FOUND',
+        message: 'Help category not found',
+        details: { id: target, field: 'helpCategoryId' },
+      });
+      // Nothing of the edit was saved.
+      expect(
+        await prisma.helpArticle.findUniqueOrThrow({ where: { id: moving.id } }),
+      ).toMatchObject({
+        helpCategoryId: moving.helpCategoryId,
+        title: 'Article b1-move-article',
+        version: moving.version,
+      });
+    }
+    expect(await orphansUnder(gone.id)).toBe(0);
+
+    // A live category takes it, with the rest of the edit.
+    const shelf = await category('b1-move-shelf');
+    const moved = await adminRequest('patch', `/cms/help/articles/${moving.id}`, {
+      helpCategoryId: shelf.id,
+      title: 'Moved to its shelf',
+      version: moving.version,
+    });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect(moved.body.data).toMatchObject({
+      helpCategoryId: shelf.id,
+      title: 'Moved to its shelf',
+      version: moving.version + 1,
+    });
+    expect(shelf.id).not.toBe(moving.helpCategoryId);
+  });
+
+  it('refuses to move a category or an article into a category being deleted', async () => {
+    const doomed = await category('b1-race-move-doomed');
+    const mover = await category('b1-race-mover');
+    const moving = await articleIn('b1-race-moving-article');
+    const held = holdDeleteOf(doomed.id);
+
+    const deleting = settled(helpService.removeCategory(doomed.id));
+    await held.reached;
+    const movingCategory = settled(
+      helpService.updateCategory(mover.id, { parentId: doomed.id, version: mover.version }),
+    );
+    const movingArticle = settled(
+      helpService.updateArticle(moving.id, { helpCategoryId: doomed.id, version: moving.version }),
+    );
+    await raceAgainst(held, [movingCategory, movingArticle]);
+
+    expect(await deleting).toEqual({ value: undefined });
+    expect(await movingCategory).toEqual({
+      refused: {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: 'Parent help category not found',
+        details: { parentId: doomed.id },
+      },
+    });
+    expect(await movingArticle).toEqual({
+      refused: {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: 'Help category not found',
+        details: { id: doomed.id, field: 'helpCategoryId' },
+      },
+    });
+    expect(await orphansUnder(doomed.id)).toBe(0);
+    // Both stayed where they were, their versions unspent.
+    expect(await prisma.helpCategory.findUniqueOrThrow({ where: { id: mover.id } })).toMatchObject({
+      parentId: null,
+      version: mover.version,
+    });
+    expect(await prisma.helpArticle.findUniqueOrThrow({ where: { id: moving.id } })).toMatchObject({
+      helpCategoryId: moving.helpCategoryId,
+      version: moving.version,
+    });
+  });
 });

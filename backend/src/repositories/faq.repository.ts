@@ -201,6 +201,11 @@ export const helpRepository = {
     return client.helpArticle.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
+  /** Into another category: only after the caller has share-locked it (`lockCategory`). */
+  moveArticle(id: string, helpCategoryId: string, client: Prisma.TransactionClient) {
+    return client.helpArticle.update({ where: { id }, data: { helpCategoryId } });
+  },
+
   voteArticle(id: string, helpful: boolean) {
     return prisma.helpArticle.updateMany({
       where: { id, deletedAt: null },
