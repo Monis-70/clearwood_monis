@@ -2,6 +2,7 @@ import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 import { seoService } from '../src/modules/cms/seo.service';
@@ -308,6 +309,86 @@ describe('content settings', () => {
 
     expect(response.status).toBe(422);
     expect(JSON.stringify(response.body)).toContain('not editable');
+  });
+});
+
+/* ------------------------------------------- the retired contact keys (A-185) */
+
+describe('the retired contact keys (A-185)', () => {
+  const RETIRED: Record<string, string> = {
+    'site.phone': 'site.contact_phone',
+    'site.whatsapp': 'site.whatsapp_number',
+    'site.email': 'site.support_email',
+  };
+
+  const putSettings = (body: Record<string, unknown>) =>
+    request(app)
+      .put(`${ADMIN_API}/content/settings`)
+      .set('Cookie', superAdmin.header)
+      .set('X-CSRF-Token', superAdmin.csrf)
+      .send(body);
+
+  const publicSettings = async () =>
+    (await request(app).get(`${API}/settings/public`)).body.data as Record<string, unknown>;
+
+  /** The storefront's rule: the CMS key when it has a value, else the old one. */
+  const shown = (map: Record<string, unknown>, cms: string, old: string) =>
+    [map[cms], map[old]].find((value) => typeof value === 'string' && value.trim() !== '') ?? null;
+
+  it('are not stored on a new install, and are answered as copies of the CMS keys', async () => {
+    const map = await publicSettings();
+
+    for (const [old, cms] of Object.entries(RETIRED)) {
+      expect(await prisma.appSetting.findUnique({ where: { key: old } }), old).toBeNull();
+      // G1: a real value is copied, not an absence.
+      expect(String(map[cms]).length, cms).toBeGreaterThan(5);
+      expect(map[old], old).toBe(map[cms]);
+    }
+    // The env gives the CMS keys their first value instead.
+    expect(map['site.contact_phone']).toBe(env.SUPPORT_PHONE);
+    expect(map['site.whatsapp_number']).toBe(env.WHATSAPP_NUMBER);
+    expect(map['site.support_email']).toBe(env.SUPPORT_EMAIL);
+
+    // Under the old keys' own group too.
+    const site = (await request(app).get(`${API}/settings/public?group=site`)).body.data;
+    expect(site['site.phone']).toBe(map['site.contact_phone']);
+  });
+
+  it('lets an admin remove a contact detail an older install still has an old key for', async () => {
+    const before = await publicSettings();
+    // An install seeded before the retirement keeps the old rows, holding the env's values.
+    for (const key of Object.keys(RETIRED)) {
+      await prisma.appSetting.upsert({
+        where: { key },
+        update: { value: `old value of ${key}` },
+        create: {
+          key,
+          value: `old value of ${key}`,
+          group: 'site',
+          valueType: 'string',
+          isPublic: true,
+        },
+      });
+    }
+
+    try {
+      const emptied = await putSettings(
+        Object.fromEntries(Object.values(RETIRED).map((cms) => [cms, ''])),
+      );
+      expect(emptied.status, JSON.stringify(emptied.body)).toBe(200);
+
+      const map = await publicSettings();
+      for (const [old, cms] of Object.entries(RETIRED)) {
+        expect(map[cms], cms).toBe('');
+        expect(map[old], old).toBe('');
+        expect(shown(map, cms, old), cms).toBeNull();
+      }
+    } finally {
+      await putSettings(
+        Object.fromEntries(Object.values(RETIRED).map((cms) => [cms, before[cms]])),
+      );
+      await prisma.appSetting.deleteMany({ where: { key: { in: Object.keys(RETIRED) } } });
+    }
   });
 });
 

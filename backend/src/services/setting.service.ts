@@ -11,6 +11,21 @@ export type PublicSettings = Record<string, JsonValue>;
 const CACHE_PREFIX = 'settings:';
 const TTL_SECONDS = 60;
 
+/**
+ * A-185 - retired public keys, answered as copies of the CMS contact keys until Phase 8 removes
+ * them. The storefront read them as a fallback, so an emptied CMS key brought the env's value
+ * back; as copies they say exactly what the CMS key says, empty included. New installs never store
+ * them, and the rows older installs keep are no longer read.
+ */
+export const DEPRECATED_SETTING_ALIASES: Readonly<Record<string, string>> = {
+  'site.phone': 'site.contact_phone',
+  'site.whatsapp': 'site.whatsapp_number',
+  'site.email': 'site.support_email',
+};
+
+/** The group the retired keys were stored in, for `GET /settings/public?group=site`. */
+const DEPRECATED_ALIAS_GROUP = 'site';
+
 const jsonSetting = jsonColumn<JsonValue>(undefined, 'AppSetting.value');
 
 /** D3 — `value` is a String column; `valueType` tells us how to hand it to the client. */
@@ -37,10 +52,24 @@ export const settingService = {
 
     return cache.wrap(key, TTL_SECONDS, async () => {
       const rows = await settingRepository.findPublic(group);
-      return rows.reduce<PublicSettings>((accumulator, row) => {
+      const settings = rows.reduce<PublicSettings>((accumulator, row) => {
         accumulator[row.key] = decode(row);
         return accumulator;
       }, {});
+
+      if (group === undefined || group === DEPRECATED_ALIAS_GROUP) {
+        const sources = group
+          ? await settingRepository.findByKeys(Object.values(DEPRECATED_SETTING_ALIASES))
+          : rows;
+        const byKey = new Map(sources.filter((row) => row.isPublic).map((row) => [row.key, row]));
+
+        for (const [alias, source] of Object.entries(DEPRECATED_SETTING_ALIASES)) {
+          const row = byKey.get(source);
+          if (row) settings[alias] = decode(row);
+        }
+      }
+
+      return settings;
     });
   },
 

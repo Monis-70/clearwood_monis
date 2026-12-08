@@ -22,8 +22,10 @@ const publicSettingsSchema = registry.register(
       'keys are present only while an admin has set them (BC-35, BC-38): ' +
       '`checkout.assisted_enquiry_form`, the lead form key the assisted-order panel offers, and ' +
       '`shipping.typical_eta_days`, `{min, max}` whole days shown until a pincode gives the exact ' +
-      'estimate. No HTTP caching: the map is kept server-side for 60 s and every admin settings ' +
-      'write invalidates it at once.',
+      'estimate. DEPRECATED (A-185, removed in Phase 8): `site.phone`, `site.whatsapp` and ' +
+      '`site.email` are copies of `site.contact_phone`, `site.whatsapp_number` and ' +
+      '`site.support_email`, empty when they are; read those instead. No HTTP caching: the map is ' +
+      'kept server-side for 60 s and every admin settings write invalidates it at once.',
     example: {
       'site.name': 'ClearWood Furnitures',
       'site.currency': 'INR',

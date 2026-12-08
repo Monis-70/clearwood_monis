@@ -78,3 +78,55 @@ describe('the public settings migration (A-147)', () => {
     expect(await settings()).toEqual(before);
   });
 });
+
+describe('the retired contact keys (A-185)', () => {
+  const RETIRE = '20261208131000_retire_site_contact_settings';
+
+  async function values(): Promise<Record<string, string>> {
+    const [rows] = await db.query<mysql.RowDataPacket[]>(
+      'SELECT `key`, value FROM AppSetting WHERE `key` IN (?) ORDER BY `key`',
+      [
+        [
+          'site.phone',
+          'site.whatsapp',
+          'site.email',
+          'site.contact_phone',
+          'site.whatsapp_number',
+          'site.support_email',
+        ],
+      ],
+    );
+    return Object.fromEntries(rows.map((row) => [String(row.key), String(row.value)]));
+  }
+
+  it('copies an old value into its CMS key only where the CMS key is empty', async () => {
+    // An install seeded before the retirement: the env's values in the old keys, one CMS key
+    // emptied (the storefront showed the old value instead), one CMS key the admin set.
+    await db.query(`
+      INSERT INTO AppSetting (id, \`key\`, value, \`group\`, valueType, isPublic, updatedAt) VALUES
+        ('c1', 'site.phone', '+91 98450 11223', 'site', 'string', TRUE, NOW(3)),
+        ('c2', 'site.whatsapp', '919845011223', 'site', 'string', TRUE, NOW(3)),
+        ('c3', 'site.email', 'care@clearwood.example', 'site', 'string', TRUE, NOW(3)),
+        ('c4', 'site.contact_phone', '  ', 'content', 'string', TRUE, NOW(3)),
+        ('c5', 'site.whatsapp_number', '919000000001', 'content', 'string', TRUE, NOW(3)),
+        ('c6', 'site.support_email', '', 'content', 'string', TRUE, NOW(3));
+    `);
+
+    await db.query(sql(RETIRE));
+
+    expect(await values()).toEqual({
+      'site.contact_phone': '+91 98450 11223',
+      'site.email': 'care@clearwood.example',
+      'site.phone': '+91 98450 11223',
+      'site.support_email': 'care@clearwood.example',
+      // The admin's own value stands.
+      'site.whatsapp': '919845011223',
+      'site.whatsapp_number': '919000000001',
+    });
+
+    // Idempotent: every CMS key has a value now, so a second run changes nothing.
+    const before = await values();
+    await db.query(sql(RETIRE));
+    expect(await values()).toEqual(before);
+  });
+});

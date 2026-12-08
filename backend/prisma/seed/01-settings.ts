@@ -28,27 +28,10 @@ const settings: SeedSetting[] = [
     valueType: 'string',
     isPublic: true,
   },
-  {
-    key: 'site.phone',
-    value: env.SUPPORT_PHONE,
-    group: 'site',
-    valueType: 'string',
-    isPublic: true,
-  },
-  {
-    key: 'site.whatsapp',
-    value: env.WHATSAPP_NUMBER,
-    group: 'site',
-    valueType: 'string',
-    isPublic: true,
-  },
-  {
-    key: 'site.email',
-    value: env.SUPPORT_EMAIL,
-    group: 'site',
-    valueType: 'string',
-    isPublic: true,
-  },
+  // `site.phone`, `site.whatsapp` and `site.email` were retired (A-185): the contact details are
+  // the CMS keys (37-cms-settings, which takes their first values from this env), and the API
+  // answers the old names as deprecated copies of them until Phase 8 removes them. Migration
+  // 20261208131000 copied an old value into a CMS key that was empty.
   {
     key: 'site.currency',
     value: 'INR',

@@ -502,6 +502,11 @@ const envSchema = z
      */
     INTERNAL_SSR_TOKEN: z.string().min(32).optional(),
 
+    /**
+     * A-185 - the first values of the CMS contact settings (`site.whatsapp_number`,
+     * `site.contact_phone`, `site.support_email`) on a new install; the content settings screen
+     * decides after that. SUPPORT_EMAIL is also the OpenAPI contact.
+     */
     WHATSAPP_NUMBER: z.string().min(1).default('919999999999'),
     SUPPORT_PHONE: z.string().min(1).default('+91 99999 99999'),
     SUPPORT_EMAIL: z.string().min(1).default('care@clearwood.local'),

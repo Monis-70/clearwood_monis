@@ -1,3 +1,5 @@
+import { env } from '../../src/config/env';
+
 import { log, prisma } from './context';
 
 /**
@@ -6,6 +8,10 @@ import { log, prisma } from './context';
  * These are the values a shop owner changes without a deploy: the phone number on every page, the
  * WhatsApp link, the title template. Public ones are served through the EXISTING
  * /api/v1/settings/public endpoint — there is no second settings API.
+ *
+ * The contact details take their first value on a new install from SUPPORT_PHONE, WHATSAPP_NUMBER
+ * and SUPPORT_EMAIL (A-185: they used to go to `site.phone`, `site.whatsapp` and `site.email`,
+ * which shadowed these).
  */
 
 interface Setting {
@@ -19,21 +25,21 @@ interface Setting {
 const SETTINGS: Setting[] = [
   {
     key: 'site.contact_phone',
-    value: '+91 99999 99999',
+    value: env.SUPPORT_PHONE,
     valueType: 'string',
     group: 'content',
     isPublic: true,
   },
   {
     key: 'site.whatsapp_number',
-    value: '919999999999',
+    value: env.WHATSAPP_NUMBER,
     valueType: 'string',
     group: 'content',
     isPublic: true,
   },
   {
     key: 'site.support_email',
-    value: 'care@clearwood.in',
+    value: env.SUPPORT_EMAIL,
     valueType: 'string',
     group: 'content',
     isPublic: true,
