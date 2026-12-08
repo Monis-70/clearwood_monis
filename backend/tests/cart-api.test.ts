@@ -485,6 +485,54 @@ describe('concurrency', () => {
     expect(cart.lines[0].qty).toBe(10);
   });
 
+  it('answers ten simultaneous first adds of one configuration with 201 each and one line of ten (A-096)', async () => {
+    const guest = new Guest();
+    // The cart exists, the line does not: the line's first insert is among the ten.
+    await guest.post('/cart/items', { productId: table.id, variantId: table.variantA, qty: 1 });
+
+    const answers = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        request(app)
+          .post(`${API}/cart/items`)
+          .set('Cookie', guest.cookie)
+          .send({ productId: sofa.id, variantId: sofa.variantB, qty: 1 }),
+      ),
+    );
+
+    expect(
+      answers.map((answer) => answer.status),
+      JSON.stringify(answers.find((answer) => answer.status !== 201)?.body ?? null),
+    ).toEqual(Array.from({ length: 10 }, () => 201));
+    const lines = (
+      (await guest.get('/cart')).body.data.lines as { productId: string; qty: number }[]
+    ).filter((line) => line.productId === sofa.id);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.qty).toBe(10);
+  });
+
+  it('gives a signed-in shopper with no cart one cart and one line from ten simultaneous adds (A-096)', async () => {
+    const session = await customer(`cart.a096.${Date.now().toString(36)}@example.com`);
+
+    const answers = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        as(session)
+          .post(`${API}/cart/items`)
+          .send({ productId: sofa.id, variantId: sofa.variantB, qty: 1 }),
+      ),
+    );
+
+    expect(
+      answers.map((answer) => answer.status),
+      JSON.stringify(answers.find((answer) => answer.status !== 201)?.body ?? null),
+    ).toEqual(Array.from({ length: 10 }, () => 201));
+    const carts = await prisma.cart.findMany({
+      where: { customerId: session.id, status: 'ACTIVE' },
+      include: { items: true },
+    });
+    expect(carts).toHaveLength(1);
+    expect(carts[0]!.items.map((item) => item.qty)).toEqual([10]);
+  });
+
   it('never loses one of two simultaneous quantity updates', async () => {
     const guest = new Guest();
     const added = await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA });

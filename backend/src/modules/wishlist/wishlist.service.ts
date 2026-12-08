@@ -177,8 +177,10 @@ export const wishlistService = {
 
     const position = list.items.length;
 
-    // A-129: the item, the list's count and the product's recount commit together.
+    // A-129: the item, the list's count and the product's recount commit together. A-096: on the
+    // list's row lock, so a simultaneous save of the same product tops up rather than collides.
     await runInTransaction(async (tx) => {
+      await wishlistRepository.lock(list.id, tx);
       await wishlistRepository.upsertItem(
         list.id,
         resolved.lineKey,

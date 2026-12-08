@@ -453,6 +453,28 @@ describe('wishlist items', () => {
     expect(found).toMatchObject({ id: item.id, wishlistId: list.id, productId: table.id });
     expect(await wishlistRepository.findItemByKey(other.id, item.lineKey)).toBeNull();
   });
+
+  it('saves ten simultaneous saves of one product once, answering each with 201 (A-096)', async () => {
+    const shopper = await customer('hearts');
+    const list = await createList(shopper, 'Tapped twice');
+    const pouffe = await product('goli-pouffe');
+
+    const answers = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        as(shopper)
+          .post(`/wishlists/${list.id}/items`)
+          .send({ productId: pouffe.id, variantId: pouffe.variantId }),
+      ),
+    );
+
+    expect(
+      answers.map((answer) => answer.status),
+      JSON.stringify(answers.find((answer) => answer.status !== 201)?.body ?? null),
+    ).toEqual(Array.from({ length: 10 }, () => 201));
+    const rows = await prisma.wishlistItem.findMany({ where: { wishlistId: list.id } });
+    expect(rows.map((row) => row.productId)).toEqual([pouffe.id]);
+    expect((await prisma.wishlist.findUniqueOrThrow({ where: { id: list.id } })).itemCount).toBe(1);
+  });
 });
 
 /* -------------------------------------------------------------- ownership */

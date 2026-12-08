@@ -841,6 +841,23 @@ describe('recently viewed', () => {
     expect((await guest.get('/me/recently-viewed')).body.data).toStrictEqual([]);
   });
 
+  it('counts ten simultaneous views of one product on one row, none of them refused (A-096)', async () => {
+    const [viewed] = await products(1);
+    const { guest } = await guestWith('bindu-side-table');
+    const owner = { customerId: null, sessionId: guest.sessionId, isNewSession: false };
+
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 10 }, () => recentlyViewedService.record(owner, viewed!, null)),
+    );
+
+    expect(
+      outcomes.filter((outcome) => outcome.status === 'rejected'),
+      'a view was refused',
+    ).toEqual([]);
+    const rows = await prisma.recentlyViewed.findMany({ where: { sessionId: guest.sessionId } });
+    expect(rows.map((row) => [row.productId, row.viewCount])).toEqual([[viewed, 10]]);
+  });
+
   it('moves a guest’s views into the account at sign-in, one row per product', async () => {
     const [onlyGuest, both, onlyMember] = await products(3);
     const { guest } = await guestWith('bindu-side-table');

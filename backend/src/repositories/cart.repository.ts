@@ -140,13 +140,28 @@ export const cartRepository = {
     return prisma.cartItem.findFirst({ where: { id: lineId, cartId } });
   },
 
-  findItemByKey(cartId: string, lineKey: string): Promise<CartItem | null> {
-    return prisma.cartItem.findUnique({ where: { cartId_lineKey: { cartId, lineKey } } });
+  /**
+   * A-096 - every write to a cart's lines queues on the cart row (held to the commit), so of two
+   * simultaneous adds the second sees the first's line and tops it up, instead of both racing the
+   * `(cartId, lineKey)` key into a duplicate or a deadlock.
+   */
+  async lockCart(id: string, tx: Prisma.TransactionClient): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM Cart WHERE id = ${id} FOR UPDATE`;
+  },
+
+  findItemByKey(
+    cartId: string,
+    lineKey: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<CartItem | null> {
+    return client.cartItem.findUnique({ where: { cartId_lineKey: { cartId, lineKey } } });
   },
 
   /**
-   * The atomic add. `upsert` on `(cartId, lineKey)` plus an `increment` is what makes ten parallel
-   * adds of the same configuration produce one line with qty 10 instead of ten lines.
+   * The atomic add, in a transaction holding the cart row (`lockCart`, A-096): `upsert` on
+   * `(cartId, lineKey)` plus an `increment` is what makes ten parallel adds of the same
+   * configuration produce one line with qty 10 instead of ten lines. On MySQL Prisma emulates the
+   * upsert (a read, then an insert or an update), so the lock is what makes it one writer.
    */
   upsertItem(
     cartId: string,
@@ -206,8 +221,8 @@ export const cartRepository = {
     return items.length;
   },
 
-  async maxPosition(cartId: string): Promise<number> {
-    const row = await prisma.cartItem.findFirst({
+  async maxPosition(cartId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
+    const row = await client.cartItem.findFirst({
       where: { cartId },
       orderBy: { position: 'desc' },
       select: { position: true },
@@ -456,6 +471,14 @@ export const wishlistRepository = {
     await prisma.wishlist.updateMany({ where: { id }, data: { updatedAt: new Date() } });
   },
 
+  /**
+   * A-096 - writes to one list's items queue on the list row (held to the commit): of two
+   * simultaneous saves of one product the second finds the first's item, never a duplicate key.
+   */
+  async lock(id: string, tx: Prisma.TransactionClient): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM Wishlist WHERE id = ${id} FOR UPDATE`;
+  },
+
   async softDelete(id: string, client: Prisma.TransactionClient = prisma): Promise<void> {
     await client.wishlist.update({
       where: { id },
@@ -662,6 +685,11 @@ export const recentlyViewedRepository = {
     });
   },
 
+  /**
+   * One row per (owner, product), counted. A-096: on MySQL Prisma emulates the upsert (a read, then
+   * an insert), so of two simultaneous first views one meets the other's row at the unique key; it
+   * reads again and counts itself on that row instead of failing the view.
+   */
   async record(
     owner: { customerId: string | null; sessionId: string | null },
     productId: string,
@@ -671,17 +699,24 @@ export const recentlyViewedRepository = {
       ? { customerId_productId: { customerId: owner.customerId, productId } }
       : { sessionId_productId: { sessionId: owner.sessionId!, productId } };
 
-    await prisma.recentlyViewed.upsert({
-      where,
-      create: {
-        customerId: owner.customerId,
-        sessionId: owner.sessionId,
-        productId,
-        variantId,
-        viewedAt: new Date(),
-      },
-      update: { viewCount: { increment: 1 }, viewedAt: new Date(), variantId },
-    });
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await prisma.recentlyViewed.upsert({
+          where,
+          create: {
+            customerId: owner.customerId,
+            sessionId: owner.sessionId,
+            productId,
+            variantId,
+            viewedAt: new Date(),
+          },
+          update: { viewCount: { increment: 1 }, viewedAt: new Date(), variantId },
+        });
+        return;
+      } catch (error) {
+        if ((error as { code?: string }).code !== 'P2002' || attempt >= 3) throw error;
+      }
+    }
   },
 
   /** Keeps the newest N rows for an owner and drops the rest. */

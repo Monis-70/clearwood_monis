@@ -138,8 +138,6 @@ export const cartService = {
       env.CART_MAX_QTY_PER_LINE,
     );
     const requested = Math.max(input.qty, resolved.minOrderQty);
-
-    const position = known?.position ?? (await cartRepository.maxPosition(cart.id)) + 1;
     const qty = Math.min(requested, ceiling);
 
     // A-129: the line, the cart's count, the add's event row and the counter it moves commit
@@ -148,6 +146,11 @@ export const cartService = {
     // these were separate statements: the recount reads every line committed by then.
     const lineId = await runInTransaction(
       async (tx) => {
+        // A-096 - one writer per cart: a simultaneous add of this line waits here, then tops it up.
+        await cartRepository.lockCart(cart.id, tx);
+        const existing = await cartRepository.findItemByKey(cart.id, resolved.lineKey, tx);
+        const position = existing?.position ?? (await cartRepository.maxPosition(cart.id, tx)) + 1;
+
         const item = await cartRepository.upsertItem(
           cart.id,
           resolved.lineKey,
@@ -176,7 +179,7 @@ export const cartService = {
         await cartRepository.recount(cart.id, tx);
         const eventId = await cartRepository.recordEvent(
           cart.id,
-          known ? 'ITEM_UPDATED' : 'ITEM_ADDED',
+          existing ? 'ITEM_UPDATED' : 'ITEM_ADDED',
           { lineKey: resolved.lineKey, productId: resolved.productId, qty: item.qty },
           tx,
         );
