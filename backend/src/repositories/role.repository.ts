@@ -89,33 +89,6 @@ export const roleRepository = {
     return prisma.permission.findMany({ where: { code: { in: codes } } });
   },
 
-  upsertPermission(data: {
-    code: string;
-    name: string;
-    group: string;
-    isDangerous: boolean;
-  }): Promise<Permission> {
-    return prisma.permission.upsert({
-      where: { code: data.code },
-      update: { group: data.group, isDangerous: data.isDangerous },
-      create: data,
-    });
-  },
-
-  upsertRole(data: {
-    code: string;
-    name: string;
-    description: string;
-    isSystem: boolean;
-    position: number;
-  }): Promise<Role> {
-    return prisma.role.upsert({
-      where: { code: data.code },
-      update: { isSystem: data.isSystem, position: data.position },
-      create: data,
-    });
-  },
-
   /** Every permission code granted to an admin user, across all of their roles. */
   async permissionCodesFor(
     adminUserId: string,
