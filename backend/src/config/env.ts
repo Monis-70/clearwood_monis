@@ -462,6 +462,10 @@ const envSchema = z
       .max(8)
       .regex(/^[A-Z]+$/)
       .default('CRN'),
+    /**
+     * A-185 - the first value of the `fulfilment.return_window_days` setting on a new install (and
+     * while the row is missing); the admin's shipping settings decide after that.
+     */
     RETURN_WINDOW_DAYS: z.coerce.number().int().min(0).max(365).default(7),
     /**
      * Customer-initiated returns.

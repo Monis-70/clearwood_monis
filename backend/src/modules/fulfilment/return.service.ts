@@ -9,7 +9,6 @@ import type {
   ReturnRejectInput,
 } from '@shared/schemas/fulfilment';
 
-import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
@@ -31,6 +30,7 @@ import {
   returnAllowedActions,
   withinReturnWindow,
 } from './returnStateMachine';
+import { shippingSettingsService } from './shippingSettings.service';
 
 export { RETURN_TRANSITIONS };
 
@@ -41,9 +41,10 @@ export { RETURN_TRANSITIONS };
  *
  *  1. **Only what was delivered can come back.** A return is checked against the frozen order lines
  *     minus anything already returned, so the same chair cannot be returned twice.
- *  2. **The window is real.** Outside `RETURN_WINDOW_DAYS` - whole IST days from the delivery day,
- *     dated when the goods arrived (A-090) - a customer cannot raise one; an admin
- *     still can, because goodwill is a business decision and the system should not forbid it.
+ *  2. **The window is real.** Outside the return window (`fulfilment.return_window_days`, the
+ *     admin's setting the storefront shows) - whole IST days from the delivery day, dated when the
+ *     goods arrived (A-090) - a customer cannot raise one; an admin still can, because goodwill is
+ *     a business decision and the system should not forbid it.
  *  3. **Approval decides quantities, inspection decides condition.** They are separate steps
  *     because they happen at different times and by different people — approving is a promise,
  *     inspecting is what we found in the box.
@@ -226,7 +227,11 @@ export const returnService = {
    * (A-090, `withinReturnWindow`), never 24-hour periods from when a delivery was recorded.
    */
   async isWithinWindow(order: OrderWithDetail, now = clock.now()): Promise<boolean> {
-    return withinReturnWindow(await this.deliveredAt(order), env.RETURN_WINDOW_DAYS, now);
+    return withinReturnWindow(
+      await this.deliveredAt(order),
+      await shippingSettingsService.returnWindowDays(),
+      now,
+    );
   },
 
   /* ----------------------------------------------------------- creation */
@@ -256,13 +261,17 @@ export const returnService = {
     }
 
     // The window binds customers, not staff: an admin accepting a late return is a business call.
-    if (actor.actorType === 'CUSTOMER' && !(await this.isWithinWindow(order))) {
-      throw new AppError(
-        422,
-        'RETURN_WINDOW_CLOSED',
-        `Returns close ${env.RETURN_WINDOW_DAYS} days after delivery`,
-        { windowDays: env.RETURN_WINDOW_DAYS },
-      );
+    if (actor.actorType === 'CUSTOMER') {
+      const windowDays = await shippingSettingsService.returnWindowDays();
+
+      if (!withinReturnWindow(await this.deliveredAt(order), windowDays, clock.now())) {
+        throw new AppError(
+          422,
+          'RETURN_WINDOW_CLOSED',
+          `Returns close ${windowDays} days after delivery`,
+          { windowDays },
+        );
+      }
     }
 
     const returnable = await this.returnableQuantities(order);

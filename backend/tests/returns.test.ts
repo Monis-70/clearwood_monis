@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
@@ -8,6 +9,7 @@ import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.se
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
+import { settingService } from '../src/services/setting.service';
 
 import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
@@ -145,6 +147,51 @@ describe('raising a return', () => {
     // An admin may still accept it: goodwill is a business decision.
     const staffRaised = await raiseReturn(order, 1, ADMIN);
     expect(staffRaised.status).toBe('REQUESTED');
+  });
+
+  it('keeps the window the admin set in fulfilment.return_window_days, not the env (A-185)', async () => {
+    const DAY = 86_400_000;
+    const deliveredDaysAgo = async (order: PaidOrderFixture, days: number) =>
+      prisma.orderStatusHistory.updateMany({
+        where: { orderId: order.orderId, toStatus: 'DELIVERED' },
+        data: { createdAt: new Date(Date.now() - days * DAY) },
+      });
+    const setWindow = async (days: number) => {
+      await prisma.appSetting.update({
+        where: { key: 'fulfilment.return_window_days' },
+        data: { value: String(days) },
+      });
+      await settingService.invalidate();
+    };
+
+    // G1: the env's window is neither of the two the admin sets below.
+    expect([2, 30]).not.toContain(env.RETURN_WINDOW_DAYS);
+
+    try {
+      // Widened to 30 days: a delivery 10 days ago is still returnable.
+      await setWindow(30);
+      const late = await deliveredOrder(1);
+      await deliveredDaysAgo(late, 10);
+      expect(
+        await returnService.isWithinWindow((await orderRepository.findById(late.orderId))!),
+      ).toBe(true);
+      expect((await raiseReturn(late, 1, CUSTOMER)).status).toBe('REQUESTED');
+
+      // Narrowed to 2 days: a delivery 3 days ago is not, and the refusal names the 2 days.
+      await setWindow(2);
+      const closed = await deliveredOrder(1);
+      await deliveredDaysAgo(closed, 3);
+      expect(
+        await returnService.isWithinWindow((await orderRepository.findById(closed.orderId))!),
+      ).toBe(false);
+      await expect(raiseReturn(closed, 1, CUSTOMER)).rejects.toMatchObject({
+        statusCode: 422,
+        code: 'RETURN_WINDOW_CLOSED',
+        details: { windowDays: 2 },
+      });
+    } finally {
+      await setWindow(env.RETURN_WINDOW_DAYS);
+    }
   });
 });
 
