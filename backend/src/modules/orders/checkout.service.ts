@@ -40,6 +40,10 @@ import { inventoryService, type ReserveOutcome } from '../catalog-admin/inventor
 import type { BuyerContact } from '../pricing/buyer';
 import { couponRedemptionService } from '../pricing/coupon.redemption.service';
 import { discountService } from '../pricing/discount.service';
+import {
+  DISCOUNT_RULE_USED_UP,
+  discountRuleRedemptionService,
+} from '../pricing/discountRuleRedemption.service';
 import { shippingService } from '../pricing/shipping.service';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
 import { refundService } from '../payments/refund/refund.service';
@@ -60,6 +64,8 @@ import { paymentRepository, refundRepository } from '../../repositories/payment.
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { auditService } from '../auth/audit.service';
+import { jsonColumn } from '../../utils/jsonColumn';
+import { requestScope } from '../../utils/requestScope';
 import { otpService } from '../auth/otp.service';
 
 import { codLimits, isPhoneVerified, maskPhone, type CodCapKind } from './codLimits';
@@ -130,6 +136,9 @@ function placementInProgress(sessionId: string): AppError {
  */
 const PLACEMENT_TX_MAX_WAIT_MS = 10_000;
 const PLACEMENT_TX_TIMEOUT_MS = 15_000;
+
+/** The ids of the rules (and the coupon) an order's price applied, as the order froze them. */
+const appliedIdsColumn = jsonColumn<string[]>(undefined, 'Order.appliedRuleIdsJson');
 
 export interface CheckoutOwner {
   customerId: string | null;
@@ -722,6 +731,18 @@ export const checkoutService = {
       meta,
       settings,
       codIdentity: cod.identity,
+    }).catch(async (error: unknown) => {
+      // F2 - an order placed at the same moment took the last use of a rule this one was priced
+      // with: this placement rolled back whole, and is priced again without it, as any other
+      // price change is (L1/L2). A fresh request scope, so the rules are read again rather than
+      // taken from this request's memo of them.
+      if (!(error instanceof AppError) || error.code !== DISCOUNT_RULE_USED_UP) throw error;
+      const current = await requestScope.run(() => this.quote(cart, owner.customerId, contact));
+      throw new AppError(409, 'PRICE_CHANGED', 'The price changed while you were checking out', {
+        previousTotalPaise: session.quotedTotalPaise,
+        currentTotalPaise: current.grandTotalPaise,
+        breakdown: current,
+      });
     });
 
     if (provider === 'COD') return this.confirmCod(order, owner);
@@ -1136,12 +1157,13 @@ export const checkoutService = {
       }
     }
 
-    // A-029 (S2) - the coupon spent and the cart converted are this confirmation's to finish:
-    // both are tried, and a failure fails the step, so the order's follow-up runs it again after
-    // its back-off instead of leaving the coupon held and the cart open for good.
+    // A-029 (S2) - the coupon and discount rules spent (F2) and the cart converted are this
+    // confirmation's to finish: both are tried, and a failure fails the step, so the order's
+    // follow-up runs it again after its back-off instead of leaving them held and the cart open
+    // for good.
     const failures: unknown[] = [];
     for (const settle of [
-      () => this.settleCoupon(order, 'CONFIRM'),
+      () => this.settleDiscounts(order, 'CONFIRM'),
       () => this.markCartConverted(order),
     ]) {
       await settle().catch((error: unknown) => failures.push(error));
@@ -1166,10 +1188,26 @@ export const checkoutService = {
         );
     }
 
-    await this.settleCoupon(order, 'RELEASE');
+    await this.settleDiscounts(order, 'RELEASE');
   },
 
-  async settleCoupon(order: OrderWithDetail, action: 'CONFIRM' | 'RELEASE'): Promise<void> {
+  /**
+   * The order's coupon slot and the uses of its discount rules (F2) settle together, on every path
+   * that confirms or lets go of the order: kept on confirmation, handed back exactly once on
+   * release. One that fails is logged; the other still settles.
+   */
+  async settleDiscounts(order: OrderWithDetail, action: 'CONFIRM' | 'RELEASE'): Promise<void> {
+    await (
+      action === 'CONFIRM'
+        ? discountRuleRedemptionService.confirm(order.id)
+        : discountRuleRedemptionService.release(order.id)
+    ).catch((error: unknown) =>
+      logger.error(
+        { err: error, orderId: order.id, action },
+        'discount rule uses could not settle',
+      ),
+    );
+
     if (!order.couponCode) return;
 
     const redemption = await prisma.couponRedemption.findFirst({
@@ -2153,10 +2191,11 @@ export const checkoutService = {
   },
 
   /**
-   * Reserves stock and the coupon slot, inside the placement's transaction (A-027): they commit
-   * with the order or not at all, so a failure here - stock gone, the coupon's last use taken -
-   * leaves nothing held and nothing to give back. Variants are locked in one order (by id), so
-   * two placements can never deadlock on each other's rows. A hold that flips a variant's
+   * Reserves stock, the coupon slot and the discount rules' uses (F2), inside the placement's
+   * transaction (A-027): they commit with the order or not at all, so a failure here - stock gone,
+   * the coupon's or a rule's last use taken - leaves nothing held and nothing to give back.
+   * Variants are locked in one order (by id), then the coupon, then the rules (by id), so two
+   * placements can never deadlock on each other's rows. A hold that flips a variant's
    * availability is announced in the same transaction (A-129).
    */
   async takeHolds(
@@ -2199,6 +2238,15 @@ export const checkoutService = {
         tx,
       );
     }
+
+    // F2 - each automatic discount rule the order's price used takes one of its uses here too,
+    // after the coupon's slot (one lock order for every placement), so two placements can never
+    // both spend a rule's last use.
+    await discountRuleRedemptionService.reserveIn(
+      tx,
+      order.id,
+      appliedIdsColumn.parse(order.appliedRuleIdsJson, []),
+    );
 
     return outcomes;
   },

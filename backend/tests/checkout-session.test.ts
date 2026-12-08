@@ -59,6 +59,7 @@ interface Breakdown {
   shippingPaise: number;
   taxPaise: number;
   appliedCouponCode?: string;
+  appliedRuleIds?: string[];
   placeOfSupply: { buyerStateCode: string; isIntraState: boolean };
   taxSplit: { cgstPaise: number; sgstPaise: number; igstPaise: number };
 }
@@ -1926,6 +1927,143 @@ describe('coupon redemptions', () => {
     expect(redemptions.map((row) => [row.orderId, row.status])).toStrictEqual([
       [earlyResponse.body.data.orderId, 'RESERVED'],
     ]);
+  });
+});
+
+describe('the uses of an automatic discount rule (F2)', () => {
+  const anyCart = JSON.stringify({
+    match: 'ALL',
+    conditions: [{ field: 'cartItemCount', operator: 'GREATER_OR_EQUAL', value: 1 }],
+  });
+
+  /** A whole-cart rule every cart meets, live only during the test that makes it. */
+  const ruleFor = (code: string, usageLimit: number, valuePaise: number) =>
+    prisma.discountRule.create({
+      data: {
+        code: `${code}_${TAG}`.toUpperCase(),
+        name: `Rule uses ${code}`,
+        scope: 'CART',
+        conditionsJson: anyCart,
+        actionsJson: JSON.stringify([{ type: 'FIXED', valuePaise }]),
+        usageLimit,
+      },
+    });
+
+  const retire = (id: string) =>
+    prisma.discountRule.update({ where: { id }, data: { isActive: false, deletedAt: new Date() } });
+
+  const usedCountOf = async (id: string) =>
+    (await prisma.discountRule.findUniqueOrThrow({ where: { id } })).usedCount;
+
+  const usesOf = async (ruleId: string) =>
+    (
+      await prisma.discountRuleRedemption.findMany({
+        where: { ruleId },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      })
+    ).map((row) => [row.orderId, row.status]);
+
+  it("gives a rule's last use to one of two racing checkouts; the other is priced again without it", async () => {
+    const rule = await ruleFor('LASTRULE', 1, 20_000);
+    try {
+      // Both checkouts were quoted while the rule still had its one use.
+      const late = await readySession('konark-storage-bench');
+      const early = await readySession('neel-single-seater-sofa');
+      expect(late.session.breakdown.appliedRuleIds).toContain(rule.id);
+      expect(early.session.breakdown.appliedRuleIds).toContain(rule.id);
+      const lateBefore = await variantRow(late.line.variantId);
+
+      // The late placement has priced the rule and created its order; hold it before its holds.
+      const realTakeHolds = checkoutService.takeHolds.bind(checkoutService);
+      let lateInside!: () => void;
+      const lateReached = new Promise<void>((resolve) => (lateInside = resolve));
+      let resume!: () => void;
+      const gate = new Promise<void>((resolve) => (resume = resolve));
+      vi.spyOn(checkoutService, 'takeHolds').mockImplementationOnce(async (...args) => {
+        lateInside();
+        await gate;
+        return realTakeHolds(...args);
+      });
+
+      const lateResponse = place(late.shopper, late.session.id, 'RAZORPAY');
+      await lateReached;
+      const earlyResponse = await place(early.shopper, early.session.id, 'RAZORPAY');
+      resume();
+      const lost = await lateResponse;
+
+      // One order is discounted: the winner's.
+      expect(earlyResponse.status, JSON.stringify(earlyResponse.body)).toBe(201);
+      const won = await prisma.order.findUniqueOrThrow({
+        where: { id: earlyResponse.body.data.orderId },
+      });
+      expect(JSON.parse(won.appliedRuleIdsJson ?? '[]')).toContain(rule.id);
+      expect(won.discountPaise).toBeGreaterThanOrEqual(20_000);
+
+      // The other was priced with a use that is gone: nothing placed, priced again without it.
+      expect(lost.status, JSON.stringify(lost.body)).toBe(409);
+      expect(lost.body.error.code).toBe('PRICE_CHANGED');
+      const { details } = lost.body.error;
+      expect(details.breakdown.appliedRuleIds).not.toContain(rule.id);
+      expect(details.currentTotalPaise).toBeGreaterThan(details.previousTotalPaise);
+      expect(
+        (await prisma.checkoutSession.findUniqueOrThrow({ where: { id: late.session.id } }))
+          .orderId,
+      ).toBeNull();
+      expect((await variantRow(late.line.variantId)).reservedQty).toBe(lateBefore.reservedQty);
+
+      expect(await usedCountOf(rule.id)).toBe(1);
+      expect(await usesOf(rule.id)).toStrictEqual([[won.id, 'RESERVED']]);
+
+      // The next quote no longer offers it.
+      const quoted = await request(app)
+        .post(`${API}/pricing/quote`)
+        .send({ items: [{ slug: 'konark-storage-bench', qty: 1 }] });
+      expect(quoted.status, JSON.stringify(quoted.body)).toBe(200);
+      expect(quoted.body.data.appliedRuleIds).not.toContain(rule.id);
+    } finally {
+      await retire(rule.id);
+    }
+  });
+
+  it("keeps a confirmed order's use, and hands an unpaid order's back once however many releases race", async () => {
+    const rule = await ruleFor('KEPTRULE', 5, 10_000);
+    try {
+      const paidCheckout = await readySession('veda-armchair');
+      const paid = await place(paidCheckout.shopper, paidCheckout.session.id, 'RAZORPAY');
+      expect(paid.status, JSON.stringify(paid.body)).toBe(201);
+      const verified = await paidCheckout.shopper.post(
+        '/checkout/verify',
+        mock.simulateCheckout(paid.body.data.providerOrderId as string),
+      );
+      expect(verified.status, JSON.stringify(verified.body)).toBe(200);
+
+      const unpaidCheckout = await readySession('karya-office-chair');
+      const unpaid = await place(unpaidCheckout.shopper, unpaidCheckout.session.id, 'RAZORPAY');
+      expect(unpaid.status, JSON.stringify(unpaid.body)).toBe(201);
+
+      expect(await usedCountOf(rule.id)).toBe(2);
+      expect(await usesOf(rule.id)).toStrictEqual([
+        [paid.body.data.orderId, 'CONFIRMED'],
+        [unpaid.body.data.orderId, 'RESERVED'],
+      ]);
+
+      // The path that hands a coupon back, five times at once: the use goes back once.
+      const unpaidOrder = (await orderRepository.findById(unpaid.body.data.orderId))!;
+      await Promise.all(
+        Array.from({ length: 5 }, () => checkoutService.releaseHolds(unpaidOrder, 'CANCELLED')),
+      );
+      // A confirmed order's use is spent: letting go of its holds keeps it.
+      const paidOrder = (await orderRepository.findById(paid.body.data.orderId))!;
+      await checkoutService.releaseHolds(paidOrder, 'CANCELLED');
+
+      expect(await usedCountOf(rule.id)).toBe(1);
+      expect(await usesOf(rule.id)).toStrictEqual([
+        [paid.body.data.orderId, 'CONFIRMED'],
+        [unpaid.body.data.orderId, 'RELEASED'],
+      ]);
+    } finally {
+      await retire(rule.id);
+    }
   });
 });
 

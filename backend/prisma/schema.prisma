@@ -990,7 +990,30 @@ model DiscountRule {
   updatedAt        DateTime  @updatedAt
   deletedAt        DateTime?
 
+  redemptions DiscountRuleRedemption[]
+
   @@index([isActive, scope, priority])
+}
+
+/// F2 (Phases 4-5) - one order's use of an automatic discount rule, A-005's pattern as
+/// `CouponRedemption`. The use is claimed with the order, in its placement's transaction, by a
+/// predicated increment of `DiscountRule.usedCount` (RESERVED); it is kept when the order is
+/// confirmed (CONFIRMED) and handed back exactly once when the order lets go of its holds
+/// (RELEASED). Kept with the order it belongs to.
+model DiscountRuleRedemption {
+  id          String    @id @default(cuid()) @db.VarChar(64)
+  ruleId      String    @db.VarChar(64)
+  orderId     String    @db.VarChar(64)
+  status      String    @default("RESERVED") @db.VarChar(16)
+  confirmedAt DateTime?
+  releasedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  rule DiscountRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleId, orderId])
+  @@index([orderId, status])
 }
 
 model ShippingZone {

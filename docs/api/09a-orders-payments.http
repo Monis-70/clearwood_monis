@@ -126,9 +126,14 @@ Content-Type: application/json
 { "paymentProvider": "RAZORPAY", "amountPaise": 1, "grandTotalPaise": 1 }
 
 ### 7. Place it properly. The order, its items, its address snapshots, its stock holds and their
-### reservation rows, its coupon slot, its split allocations and the session's link to it are all
-### written in ONE transaction (A-027): a failure leaves nothing held. The split is computed before
-### it opens, so it holds one connection (A-083); the provider order comes after it commits.
+### reservation rows, its coupon slot, its discount rules' uses, its split allocations and the
+### session's link to it are all written in ONE transaction (A-027): a failure leaves nothing held.
+### F2: each automatic discount rule the price used takes one of its uses (`usageLimit`) here; when
+### another order took a rule's last use at the same moment, nothing is placed and the answer is 409
+### PRICE_CHANGED with the price without that rule (`currentTotalPaise`, `breakdown`), as for any
+### other price change. The uses are kept when the order is confirmed and handed back when it is
+### cancelled or expires unpaid. The split is computed before the transaction opens, so it holds
+### one connection (A-083); the provider order comes after it commits.
 # @name placed
 POST {{api}}/checkout/{{sessionId}}/place
 Content-Type: application/json

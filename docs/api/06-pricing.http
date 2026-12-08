@@ -132,7 +132,10 @@ GET {{api}}/settings/public?group=pricing
 ### 13c. A-167 (lead decision D6): an automatic CART rule, ₹2,000 off a cart of ₹50,000 or more.
 ### Judged after the line rules on the cart they left, taken from the lines its conditions hold for
 ### and spread across them like a coupon (`RULE_<code>` components, meta.scope CART). A
-### non-stackable coupon then does not combine with it.
+### non-stackable coupon then does not combine with it. F2: `usageLimit` (here 100) counts orders -
+### each placed order whose price used the rule takes one use (`usedCount`), kept when the order is
+### confirmed, handed back when it is cancelled or expires unpaid; once none is left, no quote
+### offers the rule.
 # @name cartRule
 POST {{api}}/admin/pricing/discount-rules
 Content-Type: application/json
@@ -146,7 +149,8 @@ X-CSRF-Token: {{csrf}}
     "match": "ALL",
     "conditions": [{ "field": "cartSubtotalPaise", "operator": "GREATER_OR_EQUAL", "value": 5000000 }]
   },
-  "actions": [{ "type": "FIXED", "valuePaise": 200000 }]
+  "actions": [{ "type": "FIXED", "valuePaise": 200000 }],
+  "usageLimit": 100
 }
 
 ### 13d. The rule test prices a sample cart with the same engine: `appliedRuleIds` names only the
