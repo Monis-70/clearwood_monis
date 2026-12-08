@@ -42,7 +42,11 @@ export interface MediaReferences {
 const SWATCH_MEDIA_IDS = Prisma.sql`SELECT av.swatchMediaId FROM AttributeValue av
   WHERE av.swatchMediaId IS NOT NULL AND av.deletedAt IS NULL`;
 
-/** Live, READY media and only the requested renditions, in ONE statement (PROJECT_CONTEXT §51). */
+/**
+ * Live, READY images and only the requested renditions, in ONE statement (PROJECT_CONTEXT §51).
+ * Only IMAGE media: a document or a video chosen for an image slot resolves to nothing, as a gone
+ * image does, rather than to a broken picture (A-024's sibling: both upload since then).
+ */
 function publicImages<Row extends PublicImageRow>(
   scope: Prisma.Sql,
   labels: readonly string[],
@@ -55,7 +59,7 @@ function publicImages<Row extends PublicImageRow>(
            v.width AS variantWidth, v.height AS variantHeight${extraColumns}
     FROM Media m
     LEFT JOIN MediaVariant v ON v.mediaId = m.id AND v.label IN (${Prisma.join([...labels])})
-    WHERE m.deletedAt IS NULL AND m.status = 'READY' AND ${scope}
+    WHERE m.deletedAt IS NULL AND m.status = 'READY' AND m.kind = 'IMAGE' AND ${scope}
     ORDER BY m.id, v.width, v.format`;
 }
 

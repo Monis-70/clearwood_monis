@@ -1,4 +1,4 @@
-import type { DeviceTarget, MediaRole } from '@shared/enums';
+import type { DeviceTarget, MediaKind, MediaRole } from '@shared/enums';
 import type {
   ProductMediaAttachInput,
   ProductMediaReorderInput,
@@ -79,6 +79,28 @@ async function assertVariantBelongs(productId: string, variantId: string): Promi
   }
 }
 
+/**
+ * A-024's sibling: the roles each kind of file can fill. A document is a dimension sheet; a video
+ * plays in the VIDEO or 360° slot; an image fills every slot that shows a picture. Anything else
+ * renders broken on the storefront (a PDF as the primary image of every card).
+ */
+const ROLES_BY_KIND: Record<MediaKind, readonly MediaRole[]> = {
+  IMAGE: ['PRIMARY', 'HOVER', 'GALLERY', 'LIFESTYLE', 'DIMENSION_SHEET', 'THREE_SIXTY'],
+  VIDEO: ['VIDEO', 'THREE_SIXTY'],
+  DOCUMENT: ['DIMENSION_SHEET'],
+};
+
+function assertKindFitsRole(media: { id: string; kind: string }, role: MediaRole): void {
+  const allowed = ROLES_BY_KIND[media.kind as MediaKind] ?? [];
+  if (allowed.includes(role)) return;
+  throw new AppError(
+    422,
+    'MEDIA_KIND_NOT_ALLOWED',
+    `A ${media.kind.toLowerCase()} cannot be the product's ${role.toLowerCase().replace('_', ' ')}`,
+    { mediaId: media.id, kind: media.kind, role, allowedRoles: allowed, field: 'role' },
+  );
+}
+
 /** Product galleries need raster images of at least MIN_PRODUCT_IMAGE_DIMENSION on the shortest side. */
 function assertProductImageSize(media: {
   id: string;
@@ -112,10 +134,13 @@ export const productMediaService = {
     });
     if (!product) throw AppError.notFound('Product not found', { productId });
 
-    // Items are written one by one, so every size refusal is raised before the first write.
+    // Items are written one by one, so every refusal is raised before the first write.
     for (const item of input.items) {
       const media = await mediaRepository.findById(item.mediaId);
-      if (media) assertProductImageSize(media);
+      if (media) {
+        assertKindFitsRole(media, item.role);
+        assertProductImageSize(media);
+      }
     }
 
     let nextPosition = await productMediaRepository.maxPosition(productId);
@@ -186,6 +211,7 @@ export const productMediaService = {
       throw AppError.notFound('Gallery item not found', { id });
     }
 
+    if (input.role !== undefined) assertKindFitsRole(existing.media, input.role);
     if (input.attributeValueId)
       await assertAttributeValueBelongs(productId, input.attributeValueId);
     if (input.variantId) await assertVariantBelongs(productId, input.variantId);

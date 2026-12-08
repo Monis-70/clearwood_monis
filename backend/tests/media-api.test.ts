@@ -373,6 +373,92 @@ describe('metadata, usage and deletion', () => {
       .expect(200);
   });
 
+  /**
+   * A-024's sibling: once PDFs and videos upload, each may fill only the slots its kind can - a PDF
+   * shown as the product's primary image is a broken image on every card.
+   */
+  it('attaches a document or a video only to a role its kind can fill', async () => {
+    const upload = async (head: string, name: string) => {
+      const response = await request(app)
+        .post('/api/v1/admin/media/upload')
+        .set('Cookie', catalogManager.header)
+        .set('X-CSRF-Token', catalogManager.csrf)
+        .attach(
+          'files',
+          Buffer.concat([Buffer.from(head, 'latin1'), Buffer.from(randomUUID())]),
+          name,
+        );
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      return response.body.data.uploaded[0].media.id as string;
+    };
+    const pdf = await upload('%PDF-1.4\n%%EOF\n', 'dimension-sheet.pdf');
+    const video = await upload('\u0000\u0000\u0000\u0018ftypisom', 'assembly.mp4');
+    const product = await prisma.product.findFirstOrThrow({ where: { deletedAt: null } });
+    const before = await prisma.productMedia.count({ where: { productId: product.id } });
+
+    const attach = (mediaId: string, role: string) =>
+      request(app)
+        .post(`/api/v1/admin/products/${product.id}/media`)
+        .set('Cookie', catalogManager.header)
+        .set('X-CSRF-Token', catalogManager.csrf)
+        .send({ items: [{ mediaId, role }] });
+
+    for (const [mediaId, kind, role] of [
+      [pdf, 'DOCUMENT', 'PRIMARY'],
+      [pdf, 'DOCUMENT', 'GALLERY'],
+      [video, 'VIDEO', 'PRIMARY'],
+      [video, 'VIDEO', 'DIMENSION_SHEET'],
+    ] as const) {
+      const refused = await attach(mediaId, role);
+      expect(refused.status, `${kind} as ${role}`).toBe(422);
+      expect(refused.body.error).toMatchObject({
+        code: 'MEDIA_KIND_NOT_ALLOWED',
+        details: { mediaId, kind, role, field: 'role' },
+      });
+    }
+    expect(await prisma.productMedia.count({ where: { productId: product.id } })).toBe(before);
+
+    const sheet = await attach(pdf, 'DIMENSION_SHEET');
+    expect(sheet.status, JSON.stringify(sheet.body)).toBe(201);
+    const clip = await attach(video, 'VIDEO');
+    expect(clip.status, JSON.stringify(clip.body)).toBe(201);
+
+    for (const row of [...sheet.body.data, ...clip.body.data] as { id: string }[]) {
+      await request(app)
+        .delete(`/api/v1/admin/products/${product.id}/media/${row.id}`)
+        .set('Cookie', catalogManager.header)
+        .set('X-CSRF-Token', catalogManager.csrf)
+        .expect(200);
+    }
+  });
+
+  it('never resolves a document or a video into an image slot', async () => {
+    const response = await request(app)
+      .post('/api/v1/admin/media/upload')
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach(
+        'files',
+        Buffer.concat([Buffer.from('%PDF-1.4\n%%EOF\n', 'latin1'), Buffer.from(randomUUID())]),
+        'not-a-banner.pdf',
+      );
+    expect(response.status).toBe(201);
+    const pdf = response.body.data.uploaded[0].media.id as string;
+    const photo = await request(app)
+      .post('/api/v1/admin/media/upload')
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach('files', await png(64, 64, '#3B6B5A'), 'a-real-image.png');
+    const image = photo.body.data.uploaded[0].media.id as string;
+
+    const { publicImageService } = await import('../src/modules/media/publicImage.service');
+    const resolved = await publicImageService.load([{ ids: [pdf, image], labels: ['THUMB'] }]);
+
+    // G1: the photo resolves, so an empty answer for the PDF is the kind check, not a dead query.
+    expect(resolved.get(image, ['THUMB'])?.mediaId).toBe(image);
+    expect(resolved.get(pdf, ['THUMB'])).toBeNull();
+  });
+
   it('publishes the product-image minimum in the upload config (default 1024 px)', async () => {
     const response = await request(app)
       .get('/api/v1/admin/media/config')
