@@ -4100,3 +4100,19 @@ payload, dedupeKey }) })`, or through the catalogue's helpers in `events/catalog
   on the request field that made it too long.
 - **Fail closed (S6).** Production refuses at boot, and `npm run check:production` refuses,
   `CSRF_ENABLED` other than `true` and `SEED_DEMO=true`, beside the development switches (A-022).
+
+### A-114 - every table has a lifecycle (S8)
+
+- Every Prisma model has an entry in `backend/src/db/retentionRegister.ts`: its class (operational,
+  customer, statutory, configuration, derived), its retention and what enforces it.
+  `tests/retention-register.test.ts` fails on a model without one, so a new table ships with its
+  retention; a table whose purge is not built yet says so as a TARGET under the job that runs it.
+- Operational rows are deleted by `retention-purge`: a `PURGE_TARGETS` entry
+  (`modules/lifecycle/retention.service.ts`, `repositories/lifecycle.repository.ts`) deleting in
+  bounded batches by id, with its window as an env value (`RETENTION_*`) and a test that the expired
+  rows go and the live ones stay (a row in use is never "expired": a live session's sign-in row, a
+  COD guard a placement just prepared, a PENDING outbox event).
+- Work a crash can leave in progress (RUNNING, IMPORTING, PROCESSING, QUEUED) is recovered by its own
+  job's lease or by `stuck-job-reaper`, and settled with words that say what to do; never a row
+  stuck forever, and never work a live lease still holds.
+- Customer data is anonymised at account closure (BC-29); statutory records are never deleted.

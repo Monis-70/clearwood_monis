@@ -638,6 +638,30 @@ status`: PENDING drains to about 0 within seconds; a DEAD row is listed under `o
   Rows still PENDING are then lost work: run a full search reindex (`POST /api/v1/admin/jobs
 {"kind":"search.reindex"}`) and let the listing reconciler rebuild prices.
 
+## 4aa. `20261208200000_retention_indexes` (production program Phases 4–5, AUDIT A-114)
+
+Additive: `CartEvent_createdAt_idx` and `LoginAttempt_createdAt_idx`, read only by the
+`retention-purge` job, which deletes those rows by age.
+
+- Online safety: MySQL 8 builds both in place without locking the tables (`ALGORITHM=INPLACE,
+LOCK=NONE`); the previous release never reads them.
+- After deploying: keep `clearwood-worker` running. It runs `retention-purge` hourly and
+  `stuck-job-reaper` every 5 minutes, and creates their `MaintenanceTask` rows if the seed has not.
+  The first runs work through the backlog 500 rows per statement and stop within 9 minutes;
+  `npm run job --workspace backend -- retention-purge --force` runs one at once. Nothing by hand.
+- Rollback: drop both indexes; the purge then scans those two tables.
+
+## 4ab. `20261208210000_guest_wishlist_age_index` (production program Phases 4–5, AUDIT A-114)
+
+Creates `Wishlist_customerId_updatedAt_idx` on (`customerId`, `updatedAt`), then drops
+`Wishlist_customerId_idx`, which the new index's leftmost column replaces (for the customer foreign
+key too). The purge finds a guest's lists by age through it (`customerId` NULL).
+
+- Online safety: the create is in place without a lock and the drop is a metadata change; every
+  query of the previous release by `customerId` uses the new index.
+- After deploying: nothing to run.
+- Rollback: create `Wishlist_customerId_idx` on (`customerId`) again, then drop the new index.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
