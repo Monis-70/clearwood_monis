@@ -10,7 +10,6 @@ import type {
 import type { BlockType } from '@shared/enums';
 
 import { env } from '../../config/env';
-import { logger } from '../../config/logger';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import {
@@ -28,7 +27,6 @@ import { mediaUsageService } from '../media/media-usage.service';
 import { blockValidator } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
 import type { Actor } from './pageAudit';
-import { contentHash, parseSnapshot, toSnapshot } from './pageSnapshot';
 
 export type { Actor } from './pageAudit';
 
@@ -232,7 +230,14 @@ export const pageService = {
       data.rawConfigJson = validated.rawConfig ? JSON.stringify(validated.rawConfig) : null;
     }
 
-    await writePage(pageId, (tx) => pageBlockRepository.update(blockId, data, tx));
+    // A-074: with the version it was read at, an edit is a compare-and-set on that version.
+    await writePage(pageId, async (tx) => {
+      if (input.version === undefined) {
+        await pageBlockRepository.update(blockId, { ...data, version: { increment: 1 } }, tx);
+      } else {
+        await updateVersioned(tx.pageBlock, 'PageBlock', blockId, input.version, data);
+      }
+    });
 
     return this.afterBlockChange(pageId);
   },
@@ -283,96 +288,14 @@ export const pageService = {
 
   /* --------------------------------------------------------- revisions */
 
-  listRevisions(pageId: string) {
-    return pageRevisionRepository.listForPage(pageId);
-  },
-
-  async writeRevision(page: PageWithBlocks, actor: Actor, note: string): Promise<number> {
-    const version = await pageRevisionRepository.nextVersion(page.id);
-    const frozen = toSnapshot(page);
-
-    await pageRevisionRepository.create({
-      pageId: page.id,
-      version,
-      snapshotJson: JSON.stringify(frozen),
-      contentHash: contentHash(frozen),
-      editedById: actor.actorId,
-      editedByName: actor.actorName,
-      note,
-    });
-
-    const pruned = await pageRevisionRepository.prune(page.id, env.CMS_MAX_REVISIONS);
-    if (pruned > 0) logger.debug({ pageId: page.id, pruned }, 'cms: pruned old page revisions');
-
-    return version;
-  },
-
-  /**
-   * Restoring writes a NEW revision rather than rewinding to an old one, so the history stays
-   * append-only and "who changed it back, and when" remains answerable.
-   */
-  async restoreRevision(pageId: string, version: number, actor: Actor): Promise<PageWithBlocks> {
-    const current = await this.get(pageId);
-    const revision = await pageRevisionRepository.find(pageId, version);
-
-    if (!revision) throw AppError.notFound('Revision not found', { pageId, version });
-
-    const restored = parseSnapshot(revision.snapshotJson);
-    if (!restored) throw AppError.validation('That revision is unreadable', { pageId, version });
-
-    // Snapshot what is there NOW before overwriting it, or the restore is unreversible.
-    await this.writeRevision(current, actor, `before restoring v${version}`);
-
-    if (restored.slug !== current.slug) await this.assertSlugFree(restored.slug, pageId);
-
-    // The page, its blocks, the slug's redirect and the announcement commit together.
-    await writePage(pageId, async (tx) => {
-      if (restored.slug !== current.slug) {
-        await slugRedirectService.recordSlugChange('PAGE', pageId, current.slug, restored.slug, tx);
-      }
-
-      await pageRepository.update(
-        pageId,
-        {
-          slug: restored.slug,
-          title: restored.title,
-          type: restored.type,
-          template: restored.template,
-          excerpt: restored.excerpt,
-          heroMediaId: restored.heroMediaId,
-          ogMediaId: restored.ogMediaId,
-          seoTitle: restored.seoTitle,
-          seoDescription: restored.seoDescription,
-          seoKeywords: restored.seoKeywords,
-          canonicalUrl: restored.canonicalUrl,
-          noIndex: restored.noIndex,
-          lastEditedById: actor.actorId,
-        },
-        tx,
-      );
-
-      await pageBlockRepository.replaceAll(
-        pageId,
-        restored.blocks.map((block) => ({
-          pageId,
-          type: block.type,
-          position: block.position,
-          isActive: block.isActive,
-          deviceVisibility: block.deviceVisibility,
-          configJson: block.configJson,
-          rawConfigJson: block.rawConfigJson,
-          startsAt: block.startsAt ? new Date(block.startsAt) : null,
-          endsAt: block.endsAt ? new Date(block.endsAt) : null,
-          anchorId: block.anchorId,
-          cssClass: block.cssClass,
-        })),
-        tx,
-      );
-    });
-
-    await this.writeRevision(await this.get(pageId), actor, `restored v${version}`);
-
-    return this.afterBlockChange(pageId);
+  /** The page's history, newest first; the published and the scheduled revision are marked (D3). */
+  async listRevisions(page: PageWithBlocks) {
+    const revisions = await pageRevisionRepository.listForPage(page.id);
+    return revisions.map((revision) => ({
+      ...revision,
+      isPublished: revision.id === page.publishedRevisionId,
+      isScheduled: revision.id === page.scheduledRevisionId,
+    }));
   },
 
   /* --------------------------------------------------------- duplicate */

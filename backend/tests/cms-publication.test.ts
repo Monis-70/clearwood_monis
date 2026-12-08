@@ -796,3 +796,142 @@ describe('a renamed page keeps its live URL until it is published, then redirect
     expect(await redirectsFrom(page.slug)).toMatchObject([{ toSlug: next, entityId: page.id }]);
   });
 });
+
+/* ----------------------------------------- A-074: restore, the sanitiser and versions */
+
+describe('restoring a revision fills the draft through today\u2019s rules (A-074)', () => {
+  const HOST = `maps-${TAG}.example.test`;
+  const setIframeHosts = async (hosts: string) =>
+    expectOk(
+      await request(app)
+        .put(`${API}/admin/content/settings`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ 'cms.whitelisted_iframe_hosts': hosts }),
+    );
+
+  it('strips an iframe whose host was removed from the allowlist since', async () => {
+    await setIframeHosts(`www.youtube.com,${HOST}`);
+    try {
+      sequence += 1;
+      const created = expectOk(
+        await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: 'Embedded map' }),
+        201,
+      );
+      const withMap = expectOk(
+        await as.post(`/cms/pages/${created.id}/blocks`, {
+          type: 'CUSTOM_HTML',
+          config: { html: `<p>Find us</p><iframe src="https://${HOST}/embed"></iframe>` },
+        }),
+        201,
+      );
+      // G1: the iframe was allowed when it was saved, or stripping it later proves nothing.
+      expect(JSON.stringify(withMap.blocks[0].config)).toContain(HOST);
+      const published = expectOk(await as.post(`/cms/pages/${created.id}/publish`));
+      const revisions = expectOk(await as.get(`/cms/pages/${published.id}/revisions`)) as {
+        version: number;
+      }[];
+
+      await setIframeHosts('www.youtube.com');
+      const restored = expectOk(
+        await as.post(`/cms/pages/${created.id}/revisions/${revisions[0]!.version}/restore`),
+      );
+
+      const block = restored.blocks[0] as { config: { html: string }; rawConfig: { html: string } };
+      expect(block.config.html).toContain('Find us');
+      expect(block.config.html).not.toContain(HOST);
+      // What the editor wrote is kept, so they can see what was removed.
+      expect(block.rawConfig.html).toContain(HOST);
+    } finally {
+      await setIframeHosts('www.youtube.com,www.youtube-nocookie.com,player.vimeo.com');
+    }
+  });
+
+  it('restores into the draft only: no redirect and no change to the live page until a publish', async () => {
+    const page = await publishedPage('Restored later');
+    const versions = (
+      expectOk(await as.get(`/cms/pages/${page.id}/revisions`)) as { version: number }[]
+    ).map((revision) => revision.version);
+    const renamed = `${page.slug}-second`;
+    expectOk(await as.patch(`/cms/pages/${page.id}`, { slug: renamed, version: page.version }));
+    const paragraph = (await draft(page.id)).blocks[0]!;
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        config: text('<p>The second version</p>'),
+      }),
+    );
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+    const redirectsBefore = await prisma.slugRedirect.count({ where: { entityId: page.id } });
+
+    const restored = expectOk(
+      await as.post(`/cms/pages/${page.id}/revisions/${versions[0]}/restore`),
+    );
+    expect(restored).toMatchObject({ slug: page.slug, hasUnpublishedChanges: true });
+    expect(JSON.stringify(restored.blocks)).toContain('Restored later');
+
+    // The live page is untouched, and no redirect was written for a slug that is not live.
+    expect(JSON.stringify((await shown(renamed)).body.data.blocks)).toContain('The second version');
+    expect(await prisma.slugRedirect.count({ where: { entityId: page.id } })).toBe(redirectsBefore);
+    expect(
+      await prisma.slugRedirect.count({ where: { entityType: 'PAGE', fromSlug: renamed } }),
+    ).toBe(0);
+
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+    expect(JSON.stringify((await shown(page.slug)).body.data.blocks)).toContain('Restored later');
+    expect(
+      await prisma.slugRedirect.findFirst({ where: { entityType: 'PAGE', fromSlug: renamed } }),
+    ).toMatchObject({ toSlug: page.slug });
+  });
+
+  it('refuses a revision whose blocks today\u2019s rules no longer accept', async () => {
+    const page = await publishedPage('Holding a strange block');
+    const latest = await prisma.pageRevision.findFirstOrThrow({
+      where: { pageId: page.id },
+      orderBy: { version: 'desc' },
+    });
+    const snapshot = JSON.parse(latest.snapshotJson) as { blocks: Record<string, unknown>[] };
+    snapshot.blocks.push({ ...snapshot.blocks[0], id: undefined, type: 'BLOCK_FROM_THE_FUTURE' });
+    await prisma.pageRevision.create({
+      data: {
+        pageId: page.id,
+        version: latest.version + 1,
+        snapshotJson: JSON.stringify(snapshot),
+        note: 'from a newer release',
+      },
+    });
+
+    const refused = await as.post(`/cms/pages/${page.id}/revisions/${latest.version + 1}/restore`);
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'REVISION_NOT_RESTORABLE',
+      details: { version: latest.version + 1 },
+    });
+    expect(JSON.stringify(refused.body.error.details.blocks)).toContain('BLOCK_FROM_THE_FUTURE');
+  });
+
+  it('versions a block, so a second edit from the same version is refused', async () => {
+    const page = await publishedPage('Versioned block');
+    const block = (await draft(page.id)).blocks[0] as AdminPage['blocks'][number] & {
+      version: number;
+    };
+    expect(block.version).toBe(0);
+
+    const first = expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${block.id}`, {
+        config: text('<p>First editor</p>'),
+        version: block.version,
+      }),
+    );
+    expect(first.blocks[0].version).toBe(1);
+
+    const second = await as.patch(`/cms/pages/${page.id}/blocks/${block.id}`, {
+      config: text('<p>Second editor</p>'),
+      version: block.version,
+    });
+    expect(second.status).toBe(409);
+    expect(second.body.error).toMatchObject({
+      code: 'STALE_RESOURCE',
+      details: { entity: 'PageBlock', id: block.id, currentVersion: 1 },
+    });
+    expect(JSON.stringify((await draft(page.id)).blocks)).toContain('First editor');
+  });
+});

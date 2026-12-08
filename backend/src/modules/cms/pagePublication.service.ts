@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 
 import type { PageScheduleInput } from '@shared/schemas/cms';
-import { PAGE_ACTIONS, type PageAction, type PageStatus } from '@shared/enums';
+import { PAGE_ACTIONS, type BlockType, type PageAction, type PageStatus } from '@shared/enums';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
@@ -121,6 +121,7 @@ const NOT_SCHEDULED = {
 } satisfies Prisma.PageUncheckedUpdateManyInput;
 
 const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.configJson');
+const rawConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.rawConfigJson');
 
 /** The live revision's routing facts, written beside its pointer. */
 function liveColumnsOf(
@@ -554,6 +555,122 @@ export const pagePublicationService = {
 
     const page = await this.reload(id);
     if (discarded) await pageService.syncPageMedia(page);
+    return page;
+  },
+
+  /**
+   * A-074, D3 - restoring copies an old revision into the DRAFT, never onto the live page, and
+   * through today's rules: every block re-validated and re-sanitised with the current settings
+   * (from what the editor wrote, `rawConfigJson`, where sanitising had changed it), the per-type
+   * caps and the block cap; a revision those rules no longer accept is refused (422
+   * REVISION_NOT_RESTORABLE, every failing block named). A slug it brings back must be free; no
+   * redirect is written (that happens when a slug goes live). The draft it replaces is kept as a
+   * revision first, so the restore can itself be undone.
+   */
+  async restore(pageId: string, version: number, actor: Actor = SYSTEM_ACTOR) {
+    const iframeHosts = await cmsCacheService.iframeHosts();
+
+    await runInTransaction(async (tx) => {
+      const page = await pageRepository.lockForWrite(pageId, tx);
+      if (!page) throw AppError.notFound('Page not found', { id: pageId });
+
+      const revision = await pageRevisionRepository.find(pageId, version, tx);
+      if (!revision) throw AppError.notFound('Revision not found', { pageId, version });
+      const restored = parseSnapshot(revision.snapshotJson);
+      if (!restored) throw AppError.validation('That revision is unreadable', { pageId, version });
+
+      const problems: { position: number; type: string; detail: unknown }[] = [];
+      const rows: Prisma.PageBlockCreateManyInput[] = [];
+      for (const block of restored.blocks) {
+        const source = {
+          ...blockConfig.parse(block.configJson, {}),
+          ...rawConfig.parse(block.rawConfigJson, {}),
+        };
+        try {
+          const validated = blockValidator.validate(block.type, source, { iframeHosts });
+          rows.push({
+            pageId,
+            type: validated.type,
+            position: block.position,
+            isActive: block.isActive,
+            deviceVisibility: block.deviceVisibility,
+            configJson: JSON.stringify(validated.config),
+            rawConfigJson: validated.rawConfig ? JSON.stringify(validated.rawConfig) : null,
+            startsAt: block.startsAt ? new Date(block.startsAt) : null,
+            endsAt: block.endsAt ? new Date(block.endsAt) : null,
+            anchorId: block.anchorId,
+            cssClass: block.cssClass,
+          });
+        } catch (error) {
+          problems.push({
+            position: block.position,
+            type: block.type,
+            detail: error instanceof AppError ? error.details : String(error),
+          });
+        }
+      }
+      if (rows.length > env.CMS_MAX_BLOCKS_PER_PAGE) {
+        problems.push({
+          position: -1,
+          type: 'PAGE',
+          detail: { max: env.CMS_MAX_BLOCKS_PER_PAGE, count: rows.length },
+        });
+      }
+      if (problems.length === 0) {
+        try {
+          blockValidator.assertWithinPerTypeCaps(
+            rows.map((row) => ({ type: row.type as BlockType })),
+          );
+        } catch (error) {
+          problems.push({
+            position: -1,
+            type: 'PAGE',
+            detail: error instanceof AppError ? error.details : String(error),
+          });
+        }
+      }
+      if (problems.length > 0) {
+        throw new AppError(
+          422,
+          'REVISION_NOT_RESTORABLE',
+          `Version ${version} cannot be restored: some of its blocks are not accepted any more`,
+          { pageId, version, blocks: problems },
+        );
+      }
+
+      if (restored.slug !== page.slug) await pageService.assertSlugFree(restored.slug, pageId);
+
+      const { revision: kept } = await freeze(
+        page,
+        actor,
+        `draft before restoring v${version}`,
+        tx,
+      );
+      await pageRepository.update(
+        pageId,
+        { ...draftFieldsOf(restored), version: { increment: 1 }, lastEditedById: actor.actorId },
+        tx,
+      );
+      await pageBlockRepository.replaceAll(pageId, rows, tx);
+      await this.prune(pageId, tx);
+
+      await audit(tx, actor, {
+        action: 'UPDATE',
+        entity: 'Page',
+        entityId: pageId,
+        severity: 'NOTICE',
+        meta: {
+          change: 'REVISION_RESTORED',
+          restoredVersion: version,
+          keptAsRevision: kept.version,
+          slug: restored.slug,
+          title: restored.title,
+        },
+      });
+    });
+
+    const page = await this.reload(pageId);
+    await pageService.syncPageMedia(page);
     return page;
   },
 

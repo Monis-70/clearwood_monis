@@ -276,15 +276,28 @@ X-CSRF-Token: {{csrf}}
 ### 12b. ...and the old one answers REDIRECT, statusCode 301.
 GET {{api}}/catalog/resolve?path=/monsoon-sale
 
-### 13. Revisions. Publishing wrote one.
+### 13. Revisions, newest first: every publish and schedule froze one. `isPublished` marks the
+### one customers see, `isScheduled` one waiting for its time.
 GET {{admin}}/cms/pages/{{pageId}}/revisions
 
-### 14. Restore v1. This writes a NEW revision rather than rewinding history.
+### 14. Restore v1 (A-074, D3): into the DRAFT only, every block through today's validator and
+### sanitiser (an iframe host removed from cms.whitelisted_iframe_hosts since is stripped), no
+### redirect. The live page changes only when you publish. 422 REVISION_NOT_RESTORABLE names any
+### block today's rules refuse.
 POST {{admin}}/cms/pages/{{pageId}}/revisions/1/restore
 X-CSRF-Token: {{csrf}}
 
-### 15. There are now more revisions than before, not fewer.
+### 15. There are now more revisions than before, not fewer: the draft the restore replaced was
+### kept, so the restore can be undone.
 GET {{admin}}/cms/pages/{{pageId}}/revisions
+
+### 15a. (A-074) A block edit may carry the block's `version` from the page answer: an edit from
+### an older version is 409 STALE_RESOURCE instead of overwriting a colleague's edit.
+PATCH {{admin}}/cms/pages/{{pageId}}/blocks/BLOCK_ID_RICH_TEXT
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "config": { "html": "<p>Offer ends 30 September.</p>" }, "version": 0 }
 
 ################################################################################
 # ADMIN — navigation

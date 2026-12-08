@@ -387,7 +387,14 @@ for (const entry of [
 }
 
 for (const entry of [
-  { method: 'patch' as const, summary: 'Admin: update a block', body: blockUpdateSchema },
+  {
+    method: 'patch' as const,
+    summary: 'Admin: update a block',
+    body: blockUpdateSchema,
+    description:
+      'Edits the DRAFT (D3). With the block\u2019s `version` (optional, A-074) the edit is a ' +
+      'compare-and-set: an edit from an older version is 409 STALE_RESOURCE.',
+  },
   { method: 'delete' as const, summary: 'Admin: remove a block', body: undefined },
 ]) {
   registry.registerPath({
@@ -395,6 +402,7 @@ for (const entry of [
     path: `${ADMIN_PREFIX}/cms/pages/{id}/blocks/{blockId}`,
     tags: ['Admin CMS'],
     summary: entry.summary,
+    description: 'description' in entry ? entry.description : undefined,
     security: [{ adminBearer: [] }],
     request: {
       params: z.object({ id: z.string(), blockId: z.string() }),
@@ -412,6 +420,9 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/cms/pages/{id}/revisions`,
   tags: ['Admin CMS'],
   summary: 'Admin: list a page\u2019s revisions',
+  description:
+    'Newest first. `isPublished` marks the revision customers are shown (while the page is live), ' +
+    '`isScheduled` the one waiting for its time (D3).',
   security: [{ adminBearer: [] }],
   request: { params: idParamSchema },
   responses: {
@@ -425,7 +436,12 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/cms/pages/{id}/revisions/{version}/restore`,
   tags: ['Admin CMS'],
   summary: 'Admin: restore a revision',
-  description: 'Writes a NEW revision rather than rewinding, so the history stays append-only.',
+  description:
+    'Copies the revision into the DRAFT only (D3): customers keep seeing the published revision ' +
+    'until a publish, and no redirect is written. Every block goes through today\u2019s validator ' +
+    'and sanitiser with the current settings (A-074); 422 REVISION_NOT_RESTORABLE names each ' +
+    'block today\u2019s rules refuse (`details.blocks`). The draft it replaces is kept as a new ' +
+    'revision, so the history stays append-only and the restore can be undone.',
   security: [{ adminBearer: [] }],
   request: { params: z.object({ id: z.string(), version: z.string() }) },
   responses: {

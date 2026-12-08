@@ -116,6 +116,8 @@ function pageDto(page: PageView) {
       endsAt: block.endsAt?.toISOString() ?? null,
       anchorId: block.anchorId,
       cssClass: block.cssClass,
+      // A-074: sent back with an edit, it makes the edit a compare-and-set.
+      version: block.version,
     })),
   };
 }
@@ -378,11 +380,11 @@ export const adminPageController = {
 
   async listRevisions(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await pageService.get(id);
+    const page = await pageService.get(id);
 
     ok(
       res,
-      (await pageService.listRevisions(id)).map((revision) => ({
+      (await pageService.listRevisions(page)).map((revision) => ({
         ...revision,
         createdAt: revision.createdAt.toISOString(),
       })),
@@ -397,15 +399,8 @@ export const adminPageController = {
       throw AppError.validation('Revision version must be a positive integer', { version });
     }
 
-    const page = await pageService.restoreRevision(id, parsed, actorOf(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Page',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { restoredVersion: parsed },
-    });
+    // D3, A-074: into the draft only, through today's rules; its audit row in the same transaction.
+    const page = await pagePublicationService.restore(id, parsed, actorOf(req));
 
     ok(res, await adminPage(page));
   },

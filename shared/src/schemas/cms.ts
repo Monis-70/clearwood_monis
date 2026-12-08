@@ -146,7 +146,14 @@ export const blockCreateSchema = z
   .strict();
 export type BlockCreateInput = z.infer<typeof blockCreateSchema>;
 
-export const blockUpdateSchema = blockCreateSchema.partial().strict();
+/**
+ * A-074: `version` (optional, additive) is the block's version as it was read: an edit from an
+ * older one is 409 STALE_RESOURCE instead of overwriting a colleague's edit.
+ */
+export const blockUpdateSchema = blockCreateSchema
+  .partial()
+  .extend({ version: z.number().int().min(0).optional() })
+  .strict();
 export type BlockUpdateInput = z.infer<typeof blockUpdateSchema>;
 
 export const blockReorderSchema = z
