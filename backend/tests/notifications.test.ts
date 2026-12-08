@@ -508,6 +508,38 @@ describe('admin notification routes', () => {
     }
   });
 
+  it('names the order of every row that belongs to one, and only those (UX-16)', async () => {
+    await placeAndPayOrder({ qty: 1, slug: SLUG });
+    // A row tied to no order, as an account email writes.
+    await prisma.notificationLog.create({
+      data: { event: 'ORDER_CONFIRMED', channel: 'EMAIL', recipient: '', status: 'SKIPPED' },
+    });
+
+    const response = await get(superAdmin, '/notifications/logs?page=1&limit=100');
+    expect(response.status).toBe(200);
+
+    const rows = response.body.data as { orderId: string | null; orderNumber?: string | null }[];
+    const tied = rows.filter((row) => row.orderId !== null);
+    const untied = rows.filter((row) => row.orderId === null);
+    expect(tied.length).toBeGreaterThan(0);
+    expect(untied.length).toBeGreaterThan(0);
+
+    const orders = await prisma.order.findMany({
+      where: { id: { in: tied.map((row) => row.orderId!) } },
+      select: { id: true, orderNumber: true },
+    });
+    const numbers = new Map(orders.map((order) => [order.id, order.orderNumber]));
+    expect(tied.some((row) => numbers.has(row.orderId!))).toBe(true);
+    for (const row of tied) {
+      const number = numbers.get(row.orderId!);
+      // A row can name an order that does not exist (a dispatch for a bad id logs its failure).
+      if (number === undefined) expect(row.orderNumber).toBeNull();
+      else expect(row.orderNumber).toBe(number);
+    }
+    expect([...numbers.values()].every((number) => number.startsWith('CW/'))).toBe(true);
+    for (const row of untied) expect(row.orderNumber).toBeNull();
+  });
+
   it('filters the log by status', async () => {
     const response = await get(superAdmin, '/notifications/logs?status=SENT&limit=5');
 

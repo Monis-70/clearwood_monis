@@ -65,6 +65,12 @@ const logSchema = registry.register(
       status: z.string().openapi({ example: 'SENT' }),
       error: z.string().nullable(),
       orderId: z.string().nullable(),
+      orderNumber: z
+        .string()
+        .nullable()
+        .describe('The number of the order the message was about; null when it was about none.')
+        .openapi({ example: 'CW/2026-27/000123' }),
+      shipmentId: z.string().nullable(),
       sentAt: z.string().nullable(),
       createdAt: z.string(),
     })

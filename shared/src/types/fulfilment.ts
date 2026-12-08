@@ -354,8 +354,12 @@ export interface NotificationLogDto {
   event: NotificationEvent;
   channel: NotificationChannel;
   recipient: string;
+  /** The subject as sent (clipped to its column), null for channels without one. */
+  subject?: string | null;
   status: NotificationStatus;
   orderId: string | null;
+  /** UX-16 - the number of the order the message was about; null when it was about none. */
+  orderNumber?: string | null;
   shipmentId: string | null;
   error: string | null;
   sentAt: string | null;
