@@ -14,6 +14,7 @@ import type { CourierOptionDto, ShipmentTrackingDto } from '@shared/types/fulfil
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import type { CreateShipmentOrderInput, ProviderAddress } from '../../drivers/shipping';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
 import {
@@ -53,6 +54,15 @@ const SHIPMENT_NOTIFICATIONS: Record<
   OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
   DELIVERED: 'ORDER_DELIVERED',
 };
+
+/** A-084 - the message a committed order move owes the customer, sent after the commit. */
+interface OrderNews {
+  event: 'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED';
+  orderId: string;
+  shipmentId: string | undefined;
+  trackingNumber: string;
+  courierName: string;
+}
 
 /**
  * Shipments: the bridge between a paid order and a parcel that physically moves.
@@ -487,7 +497,7 @@ export const shipmentService = {
 
     const { number: shipmentNumber } = await fulfilmentNumberService.shipment();
 
-    const shipment = await prisma.$transaction(async (tx) => {
+    const drafted = await runInTransaction(async (tx) => {
       // A-007 — the order lock first: two drafts at once cannot both decide they collect it all.
       await shipmentRepository.lockOrder(order.id, tx);
 
@@ -556,18 +566,23 @@ export const shipmentService = {
       );
 
       await this.allocateCod(order.id, tx);
-      return created;
+
+      await shipmentEventRepository.append(
+        {
+          shipmentId: created.id,
+          status: 'DRAFT',
+          description: `Shipment ${shipmentNumber} created with ${lines.length} line(s)`,
+          source: actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM',
+          isCustomerVisible: false,
+        },
+        tx,
+      );
+
+      // A-084 - the order follows its new parcel in the same transaction.
+      return { created, news: await this.followParcelsIn(tx, order.id, actor) };
     });
 
-    await shipmentEventRepository.append({
-      shipmentId: shipment.id,
-      status: 'DRAFT',
-      description: `Shipment ${shipmentNumber} created with ${lines.length} line(s)`,
-      source: actor.actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM',
-      isCustomerVisible: false,
-    });
-
-    await this.syncOrderStatus(order.id, actor);
+    await this.tell(drafted.news);
 
     logger.info({ shipmentNumber, orderNumber, provider: provider.row.code }, 'shipment drafted');
 
@@ -959,10 +974,11 @@ export const shipmentService = {
    * The one writer of a parcel's status (A-041, S1): a compare-and-set on the status the move was
    * decided from, in ONE transaction that takes the order's row first (A-007: every change to an
    * order's parcels queues on it) and writes, with the status, its timeline entry, its audit row
-   * (UX-45), its delivery problem and the cash-on-delivery allocation. A move that lost a race
-   * wrote nothing: staff get 409 SHIPMENT_CHANGED with what the parcel is now; a courier update
-   * reads it again and makes the move only if it still can. Asking for the status it already has
-   * writes nothing.
+   * (UX-45), its delivery problem, the cash-on-delivery allocation and the order that follows its
+   * parcels (A-084: the parcel and its order never disagree, whatever fails). A move that lost a
+   * race wrote nothing: staff get 409 SHIPMENT_CHANGED with what the parcel is now; a courier
+   * update reads it again and makes the move only if it still can. Asking for the status it
+   * already has moves no parcel, but the order still follows its parcels (a repeat repairs).
    */
   async move(
     shipment: ShipmentWithDetail,
@@ -976,19 +992,23 @@ export const shipmentService = {
     }
 
     let current = shipment;
+    let news: OrderNews | null = null;
 
     for (let attempt = 1; ; attempt += 1) {
       const from = current.status as ShipmentStatus;
       assertTransition(current.shipmentNumber, from, to);
 
       const parcel = current;
-      const won = await prisma.$transaction(async (tx) => {
+      const won = await runInTransaction(async (tx) => {
         await shipmentRepository.lockOrder(parcel.orderId, tx);
-        if (!(await this.moveIn(tx, parcel, to, move))) return false;
+        if (!(await this.moveIn(tx, parcel, to, move))) return null;
         await this.allocateCod(parcel.orderId, tx, move.dispatching ? parcel.id : null);
-        return true;
+        return { news: await this.followParcelsIn(tx, parcel.orderId, move.actor) };
       });
-      if (won) break;
+      if (won) {
+        news = won.news;
+        break;
+      }
 
       const actual = await this.getByNumber(current.shipmentNumber);
       // Somebody made this very move first: that is the answer, not a conflict.
@@ -1015,7 +1035,7 @@ export const shipmentService = {
       );
     }
 
-    await this.syncOrderStatus(current.orderId, move.actor);
+    await this.tell(news);
 
     return this.getByNumber(current.shipmentNumber);
   },
@@ -1127,27 +1147,44 @@ export const shipmentService = {
   },
 
   /**
-   * Recomputes the ORDER's status from its shipments.
+   * Recomputes the ORDER's status from its shipments, in one transaction under the order lock.
    *
-   * Called after every shipment change. The order is a summary of its parcels, so it is always
-   * derived and never set directly — which is what keeps "delivered" honest when one of three boxes
-   * is still in transit.
+   * The order is a summary of its parcels, so it is always derived and never set directly — which
+   * is what keeps "delivered" honest when one of three boxes is still in transit. A parcel move
+   * does this inside its own transaction (`move`); this is the same work for a change made
+   * elsewhere (a refund that took units off the shipping) and for a repeat that moved no parcel,
+   * which repairs an order left behind. Idempotent: nothing to change writes nothing.
    */
   async syncOrderStatus(orderId: string, actor: Actor): Promise<void> {
-    const order = await orderRepository.findById(orderId);
-    if (!order) return;
+    const news = await runInTransaction(async (tx) => {
+      await shipmentRepository.lockOrder(orderId, tx);
+      // A-007 — a courier update or a manual move may have voided the parcel carrying the COD.
+      await this.allocateCod(orderId, tx);
+      return this.followParcelsIn(tx, orderId, actor);
+    });
 
-    const shipments = await shipmentRepository.listForOrder(orderId);
-    if (shipments.length === 0) return;
+    await this.tell(news);
+  },
 
-    // A-007 — a courier update or a manual move may have voided the parcel carrying the COD.
-    await this.reallocateCod(orderId);
+  /**
+   * A-084 - the order follows its parcels inside the caller's transaction, which holds the order
+   * lock (taken first): the lines' fulfilled quantities and the fulfilment status, then the order
+   * status derived from the parcels (`deriveOrderStatus`). Returns what the customer is owed a
+   * message about, for the caller to send once its transaction committed - only the transaction
+   * that moved the order has any.
+   */
+  async followParcelsIn(tx: OutboxTx, orderId: string, actor: Actor): Promise<OrderNews | null> {
+    const order = await orderRepository.findById(orderId, tx);
+    if (!order) return null;
+
+    const shipments = await shipmentRepository.listForOrder(orderId, tx);
+    if (shipments.length === 0) return null;
 
     // Fulfilment is written first: it is a fact about goods, independent of whether the order's
     // own status is allowed to move.
-    await this.syncFulfillment(orderId);
+    await this.syncFulfillmentIn(tx, order, shipments);
 
-    const remaining = await this.remainingQuantities(order);
+    const remaining = await this.remainingQuantities(order, tx);
     const allItemsShipped = remaining.every((entry) => entry.remaining === 0);
 
     const derived = deriveOrderStatus(
@@ -1155,15 +1192,12 @@ export const shipmentService = {
       allItemsShipped,
     );
 
-    if (!derived || derived === order.status) return;
+    if (!derived || derived === order.status) return null;
 
     // A REVERSE-only situation, or a refund already in flight, must not drag the order backwards.
-    if (!orderStateMachine.canTransition(order.status as never, derived as never)) return;
+    if (!orderStateMachine.canTransition(order.status as never, derived as never)) return null;
 
-    // A-043 - an order going back (its parcels came back or went out again) is not news to send.
-    const back = isParcelOnlyEdge(order.status as OrderStatus, derived);
-
-    await orderStateMachine.transition(order, derived as never, {
+    const moved = await orderStateMachine.moveIn(tx, order, derived, {
       note: 'Derived from shipment progress',
       actorType: actor.actorType,
       actorId: actor.actorId ?? null,
@@ -1173,42 +1207,68 @@ export const shipmentService = {
       isCustomerVisible: true,
       followsParcels: true,
     });
+    if (!moved) return null;
+    logger.info({ orderId, from: order.status, to: derived }, 'order status changed');
 
-    /**
-     * Telling the customer is the last thing that happens, after the status is committed, and it
-     * cannot fail the sync. Driven off the DERIVED status rather than the individual shipment so
-     * a three-parcel order gets one "delivered" email when the last box lands, not three.
-     */
-    const event = back ? undefined : SHIPMENT_NOTIFICATIONS[derived];
-    if (event) {
-      const forward = shipments.find((shipment) => shipment.direction === 'FORWARD');
-      await notificationService.dispatch(
-        event,
-        { orderId, shipmentId: forward?.id },
-        {
-          trackingNumber: forward?.awbNumber ?? 'not yet allocated',
-          courierName: forward?.providerCourierName ?? 'our courier',
-        },
-      );
-    }
+    // A-043 - an order going back (its parcels came back or went out again) is not news to send.
+    const event = isParcelOnlyEdge(order.status as OrderStatus, derived)
+      ? undefined
+      : SHIPMENT_NOTIFICATIONS[derived];
+    if (!event) return null;
+
+    const forward = shipments.find((shipment) => shipment.direction === 'FORWARD');
+    return {
+      event,
+      orderId,
+      shipmentId: forward?.id,
+      trackingNumber: forward?.awbNumber ?? 'not yet allocated',
+      courierName: forward?.providerCourierName ?? 'our courier',
+    };
   },
 
   /**
-   * Recomputes `Order.fulfillmentStatus` and each line's `fulfilledQty` from the shipments.
-   *
-   * Both were declared in Prompt 9A and read by the order DTOs, but nothing ever wrote them. They
-   * are derived here for the same reason the order status is: a counter that is incremented as
-   * events arrive drifts the first time an event is replayed or a shipment is cancelled.
+   * Telling the customer is the last thing that happens, after the status is committed, and it
+   * cannot fail the move. Driven off the DERIVED status rather than the individual shipment so a
+   * three-parcel order gets one "delivered" email when the last box lands, not three.
+   */
+  async tell(news: OrderNews | null): Promise<void> {
+    if (!news) return;
+    await notificationService.dispatch(
+      news.event,
+      { orderId: news.orderId, shipmentId: news.shipmentId },
+      { trackingNumber: news.trackingNumber, courierName: news.courierName },
+    );
+  },
+
+  /**
+   * Recomputes `Order.fulfillmentStatus` and each line's `fulfilledQty` from the shipments, in its
+   * own transaction under the order lock (`syncFulfillmentIn`).
    */
   async syncFulfillment(orderId: string): Promise<void> {
-    const order = await orderRepository.findById(orderId);
-    if (!order) return;
+    await prisma.$transaction(async (tx) => {
+      // The order row first, like every transaction that changes this order's parcels (A-007),
+      // so this one and a shipment create can never hold each other's rows.
+      await shipmentRepository.lockOrder(orderId, tx);
+      const order = await orderRepository.findById(orderId, tx);
+      if (!order) return;
+      await this.syncFulfillmentIn(tx, order, await shipmentRepository.listForOrder(orderId, tx));
+    });
+  },
 
-    const shipments = await shipmentRepository.listForOrder(orderId);
-
+  /**
+   * Both were declared in Prompt 9A and read by the order DTOs, but nothing ever wrote them. They
+   * are derived here for the same reason the order status is: a counter that is incremented as
+   * events arrive drifts the first time an event is replayed or a shipment is cancelled. The
+   * caller holds the order lock.
+   */
+  async syncFulfillmentIn(
+    tx: Prisma.TransactionClient,
+    order: OrderWithDetail,
+    shipments: ShipmentWithDetail[],
+  ): Promise<void> {
     const fulfilledByItem = deriveFulfilledQuantities(shipments);
     // A-078 - units a live refund took off the shipping were never going to be dispatched.
-    const withdrawn = await refundRepository.withdrawnByOrderItem(orderId);
+    const withdrawn = await refundRepository.withdrawnByOrderItem(order.id, tx);
 
     const shippableByItem = new Map(
       order.items.map((item) => [
@@ -1223,27 +1283,21 @@ export const shipmentService = {
       order.status,
     );
 
-    await prisma.$transaction(async (tx) => {
-      // The order row first, like every transaction that changes this order's parcels (A-007),
-      // so this one and a shipment create can never hold each other's rows.
-      await shipmentRepository.lockOrder(orderId, tx);
+    for (const item of order.items) {
+      const shippable = shippableByItem.get(item.id) ?? 0;
+      const qty = Math.min(fulfilledByItem.get(item.id) ?? 0, shippable);
 
-      for (const item of order.items) {
-        const shippable = shippableByItem.get(item.id) ?? 0;
-        const qty = Math.min(fulfilledByItem.get(item.id) ?? 0, shippable);
+      if (qty === item.fulfilledQty) continue;
 
-        if (qty === item.fulfilledQty) continue;
+      await tx.orderItem.update({ where: { id: item.id }, data: { fulfilledQty: qty } });
+    }
 
-        await tx.orderItem.update({ where: { id: item.id }, data: { fulfilledQty: qty } });
-      }
-
-      if (fulfillmentStatus !== order.fulfillmentStatus) {
-        await tx.order.update({
-          where: { id: orderId },
-          data: { fulfillmentStatus, version: { increment: 1 } },
-        });
-      }
-    });
+    if (fulfillmentStatus !== order.fulfillmentStatus) {
+      await tx.order.update({
+        where: { id: order.id },
+        data: { fulfillmentStatus, version: { increment: 1 } },
+      });
+    }
   },
 
   /* ---------------------------------------------------------- internals */

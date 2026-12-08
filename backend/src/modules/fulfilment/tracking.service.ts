@@ -264,6 +264,9 @@ export const trackingService = {
 
     if (target === current) {
       await shipmentRepository.update(shipment.id, baseUpdate);
+      // A-084 - the courier repeating itself (a retried webhook, the next poll) moves no parcel,
+      // but the order still follows it: one left behind is repaired here.
+      await shipmentService.syncOrderStatus(shipment.orderId, SYSTEM_ACTOR);
       return { changed: appended > 0 };
     }
 

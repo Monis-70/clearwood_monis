@@ -7,6 +7,7 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
+import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
 import { shipmentService } from '../src/modules/fulfilment/shipment.service';
@@ -655,5 +656,88 @@ describe('a parcel that came back or was lost leaves the order a way forward (A-
     const after = await orderOf(booked.orderId);
     expect(after.status).toBe('PROCESSING');
     expect(after.actions).toEqual(expect.arrayContaining(['SHIP', 'CANCEL']));
+  });
+});
+
+/* ------------------------------------- A-084: the order follows its parcels, every time */
+
+describe('the order follows its parcels in the same transaction, and on every repeat (A-084)', () => {
+  /** What a courier poll says when the parcel was delivered. */
+  const deliveredWord = {
+    providerStatus: 'DELIVERED',
+    providerStatusCode: null,
+    scans: [],
+  };
+
+  const orderRow = (orderId: string) =>
+    prisma.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: { status: true, fulfillmentStatus: true },
+    });
+
+  it('writes nothing when the order cannot follow, and the courier repeating itself delivers both', async () => {
+    const out = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY']);
+
+    // The order's half of the move fails once, after the parcel's half was written.
+    const real = auditService.recordStatusChangeIn.bind(auditService);
+    let failed = false;
+    vi.spyOn(auditService, 'recordStatusChangeIn').mockImplementation(async (tx, change) => {
+      if (change.entity === 'Order' && !failed) {
+        failed = true;
+        throw new Error('the order could not be written');
+      }
+      return real(tx, change);
+    });
+
+    const first = shipmentService
+      .getByNumber(out.shipmentNumber)
+      .then((parcel) => trackingService.applyUpdate(parcel, deliveredWord, 'PROVIDER_POLL'));
+    await expect(first).rejects.toThrow('the order could not be written');
+    expect(failed).toBe(true);
+    vi.restoreAllMocks();
+
+    // The parcel and its order agree: neither moved.
+    const parcel = await prisma.shipment.findUniqueOrThrow({
+      where: { shipmentNumber: out.shipmentNumber },
+    });
+    expect([parcel.status, (await orderRow(out.orderId)).status]).toEqual([
+      'OUT_FOR_DELIVERY',
+      'OUT_FOR_DELIVERY',
+    ]);
+
+    // The same word again (a webhook retried, the next poll): both move.
+    await trackingService.applyUpdate(
+      await shipmentService.getByNumber(out.shipmentNumber),
+      deliveredWord,
+      'PROVIDER_POLL',
+    );
+    expect(await orderRow(out.orderId)).toEqual({
+      status: 'DELIVERED',
+      fulfillmentStatus: 'FULFILLED',
+    });
+  });
+
+  it('repairs an order a lost sync left behind when the courier repeats a status the parcel has', async () => {
+    const out = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY']);
+    // The parcel delivered and its order left behind, as a sync that died before this fix left
+    // them (the repository's own compare-and-set, no raw SQL).
+    const parcel = await shipmentService.getByNumber(out.shipmentNumber);
+    expect(
+      await shipmentRepository.transitionStatus(parcel.id, 'OUT_FOR_DELIVERY', {
+        status: 'DELIVERED',
+        deliveredAt: new Date(),
+      }),
+    ).toBe(true);
+    expect((await orderRow(out.orderId)).status).toBe('OUT_FOR_DELIVERY');
+
+    await trackingService.applyUpdate(
+      await shipmentService.getByNumber(out.shipmentNumber),
+      deliveredWord,
+      'PROVIDER_POLL',
+    );
+    expect(await orderRow(out.orderId)).toEqual({
+      status: 'DELIVERED',
+      fulfillmentStatus: 'FULFILLED',
+    });
   });
 });

@@ -56,8 +56,9 @@ type Db = Prisma.TransactionClient | typeof prisma;
 const ADMIN_SORTABLE = ['createdAt', 'placedAt', 'grandTotalPaise', 'orderNumber'] as const;
 
 export const orderRepository = {
-  findById(id: string): Promise<OrderWithDetail | null> {
-    return prisma.order.findUnique({ where: { id }, include: withDetail });
+  /** Pass the transaction to read the order as it sees it (under the order lock it holds). */
+  findById(id: string, db: Db = prisma): Promise<OrderWithDetail | null> {
+    return db.order.findUnique({ where: { id }, include: withDetail });
   },
 
   findByNumber(orderNumber: string): Promise<OrderWithDetail | null> {

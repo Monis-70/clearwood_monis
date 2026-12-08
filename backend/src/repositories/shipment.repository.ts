@@ -59,8 +59,11 @@ export const shipmentRepository = {
     return prisma.shipment.findFirst({ where: { OR: clauses }, include: withDetail });
   },
 
-  listForOrder(orderId: string): Promise<ShipmentWithDetail[]> {
-    return prisma.shipment.findMany({
+  listForOrder(
+    orderId: string,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<ShipmentWithDetail[]> {
+    return tx.shipment.findMany({
       where: { orderId },
       include: withDetail,
       orderBy: { createdAt: 'asc' },
