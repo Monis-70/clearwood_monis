@@ -203,6 +203,13 @@ export const recentlyViewedQuerySchema = z.object({
 });
 export type RecentlyViewedQuery = z.infer<typeof recentlyViewedQuerySchema>;
 
+/** A-169: the product page's beacon - the product the shopper is viewing, and the variant shown. */
+export const recentlyViewedRecordSchema = z.object({
+  productId: idSchema,
+  variantId: idSchema.nullish(),
+});
+export type RecentlyViewedRecordInput = z.infer<typeof recentlyViewedRecordSchema>;
+
 /* ------------------------------------------------------------ admin carts */
 
 export const adminCartListQuerySchema = listQuerySchema.extend({

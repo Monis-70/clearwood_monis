@@ -299,6 +299,14 @@ DELETE {{api}}/wishlists/{{listId}}/share
 
 ### -------------------------------------------------- recently viewed
 
+### 28a. A-169: the product page's beacon. Guest or customer, CSRF and a per-shopper rate limit like
+### every shopper write. A product with no page of its own, or a variant it does not sell, is 404.
+### Viewing it again moves it to the front and counts on its one row (`viewCount`).
+POST {{api}}/me/recently-viewed
+Content-Type: application/json
+
+{ "productId": "{{productId}}", "variantId": "{{beigeVelvet}}" }
+
 ### 29. What this shopper has been looking at.
 GET {{api}}/me/recently-viewed?limit=12
 

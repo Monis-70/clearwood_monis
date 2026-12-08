@@ -895,6 +895,84 @@ describe('recently viewed', () => {
   });
 });
 
+/* ------------------------------------- A-169: recently viewed, recorded through the API */
+
+describe('recently viewed, recorded through the API (A-169)', () => {
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 3));
+
+  async function viewable(count: number): Promise<Line[]> {
+    const rows = await prisma.product.findMany({
+      where: { deletedAt: null, status: 'ACTIVE', visibility: 'PUBLIC' },
+      orderBy: { slug: 'desc' },
+      take: count,
+      select: { slug: true },
+    });
+    expect(rows).toHaveLength(count);
+    return Promise.all(rows.map((row) => lineOf(row.slug)));
+  }
+
+  type Viewed = { productId: string; variantId: string | null; viewCount: number };
+
+  it('lists two products a guest viewed, newest first', async () => {
+    const [first, second] = await viewable(2);
+    const guest = new Guest();
+
+    const one = await guest.post('/me/recently-viewed', { productId: first!.productId });
+    expect(one.status, JSON.stringify(one.body)).toBe(202);
+    await pause();
+    const two = await guest.post('/me/recently-viewed', { productId: second!.productId });
+    expect(two.status, JSON.stringify(two.body)).toBe(202);
+
+    const listed = await guest.get('/me/recently-viewed');
+    expect((listed.body.data as Viewed[]).map((row) => row.productId)).toStrictEqual([
+      second!.productId,
+      first!.productId,
+    ]);
+  });
+
+  it('counts a repeated view on one row, and refuses what has no page of its own', async () => {
+    const [viewed, other] = await viewable(2);
+    const guest = new Guest();
+
+    for (let view = 0; view < 3; view += 1) {
+      const recorded = await guest.post('/me/recently-viewed', viewed);
+      expect(recorded.status, JSON.stringify(recorded.body)).toBe(202);
+    }
+    const rows = await prisma.recentlyViewed.findMany({ where: { sessionId: guest.sessionId } });
+    expect(rows.map((row) => [row.productId, row.variantId, row.viewCount])).toEqual([
+      [viewed!.productId, viewed!.variantId, 3],
+    ]);
+
+    const refusals = [
+      await guest.post('/me/recently-viewed', { productId: 'cnothingbythisid000000000' }),
+      // Another product's variant is not an option of this one.
+      await guest.post('/me/recently-viewed', {
+        productId: viewed!.productId,
+        variantId: other!.variantId,
+      }),
+    ];
+    expect(refusals.map((refusal) => refusal.status)).toEqual([404, 404]);
+    expect((await guest.post('/me/recently-viewed', { productId: 'not an id' })).status).toBe(422);
+    expect(await prisma.recentlyViewed.count({ where: { sessionId: guest.sessionId } })).toBe(1);
+  });
+
+  it('records a signed-in customer’s view on the account, behind the CSRF check', async () => {
+    const [viewed] = await viewable(1);
+    const shopper = await customer('beacon');
+
+    const refused = await request(app)
+      .post(`${API}/me/recently-viewed`)
+      .set('Cookie', shopper.header)
+      .send(viewed);
+    expect(refused.status).toBe(403);
+
+    const recorded = await as(shopper).post('/me/recently-viewed').send(viewed);
+    expect(recorded.status, JSON.stringify(recorded.body)).toBe(202);
+    const rows = (await as(shopper).get('/me/recently-viewed')).body.data as Viewed[];
+    expect(rows).toEqual([expect.objectContaining({ ...viewed, viewCount: 1 })]);
+  });
+});
+
 /* ------------------------------------------- the cart compare-and-set */
 
 describe('the cart compare-and-set every cart write claims (A-092)', () => {

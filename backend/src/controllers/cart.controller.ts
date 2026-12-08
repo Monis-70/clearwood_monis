@@ -17,6 +17,7 @@ import type {
   CartUpdateItemInput,
   CartValidateQuery,
   RecentlyViewedQuery,
+  RecentlyViewedRecordInput,
   WishlistAddItemInput,
   WishlistCreateInput,
   WishlistMoveToCartInput,
@@ -400,10 +401,10 @@ export const recentlyViewedController = {
     ok(res, { cleared: await recentlyViewedService.clear(owner) });
   },
 
-  /** Called by the PDP beacon; records against whoever is browsing, guest or customer. */
+  /** A-169: the PDP beacon; records against whoever is browsing, guest or customer. */
   async record(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
-    const { productId, variantId } = req.body as { productId: string; variantId?: string | null };
+    const { productId, variantId } = req.body as RecentlyViewedRecordInput;
 
     await recentlyViewedService.record(owner, productId, variantId ?? null);
     ok(res, { recorded: true }, null, 202);

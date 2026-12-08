@@ -20,6 +20,7 @@ import {
   moveToWishlistSchema,
   pincodeParamLookupSchema,
   recentlyViewedQuerySchema,
+  recentlyViewedRecordSchema,
   shareTokenParamSchema,
   wishlistAddItemSchema,
   wishlistCreateSchema,
@@ -728,6 +729,26 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: 'post',
+  path: `${API_PREFIX}/me/recently-viewed`,
+  tags: ['Cart'],
+  summary: 'Record that the caller is viewing a product (the product page beacon)',
+  description:
+    'A-169. Guest or customer (a guest is identified by the `cw_cart` cookie, minted here when ' +
+    'absent); CSRF like every shopper write; rate limited per shopper (`recently-viewed`). The ' +
+    'product must have a page of its own and `variantId`, when given, must be one of its options ' +
+    'on sale, else 404 NOT_FOUND. A repeated view moves the product to the front and counts on ' +
+    'its one row (`viewCount`); the list keeps the newest RECENTLY_VIEWED_MAX and moves into the ' +
+    'account at sign-in.',
+  request: { body: jsonContent(recentlyViewedRecordSchema, 'The product viewed') },
+  responses: {
+    202: jsonContent(successBodySchema(z.object({ recorded: z.literal(true) })), 'Recorded'),
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/carts`,
   tags: ['Cart'],
@@ -1029,6 +1050,15 @@ cartRouter.delete(
   '/me/recently-viewed',
   ...guestGuard,
   asyncHandler(recentlyViewedController.clear),
+);
+
+cartRouter.post(
+  '/me/recently-viewed',
+  ...guestGuard,
+  // BC-5: one budget per shopper (customer, verified guest cart, else IP), like the view beacon.
+  authRateLimit('recently-viewed', { keyBy: 'principal' }),
+  validate({ body: recentlyViewedRecordSchema }),
+  asyncHandler(recentlyViewedController.record),
 );
 
 /* ---------------------------------------------------------- admin routes */

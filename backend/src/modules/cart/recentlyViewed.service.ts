@@ -3,6 +3,7 @@ import type { RecentlyViewedDto } from '@shared/types/cart';
 import { env } from '../../config/env';
 import { recentlyViewedRepository } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
+import { AppError } from '../../utils/AppError';
 import { publicImageService } from '../media/publicImage.service';
 import { toProductCard } from '../storefront/card.mapper';
 import { loadMerchandising } from '../storefront/merchandising';
@@ -16,8 +17,17 @@ import type { CartOwner } from './cartIdentity';
  */
 
 export const recentlyViewedService = {
+  /**
+   * A-169 - the product page's beacon (`POST /me/recently-viewed`): only a product with a page of
+   * its own (§45), and a variant it sells, is recorded. A repeated view moves the product to the
+   * front and counts on its one row.
+   */
   async record(owner: CartOwner, productId: string, variantId: string | null): Promise<void> {
     if (!owner.customerId && !owner.sessionId) return;
+
+    if (!(await storefrontRepository.isViewable(productId, variantId))) {
+      throw AppError.notFound('That product is not available', { productId, variantId });
+    }
 
     await recentlyViewedRepository.record(owner, productId, variantId);
     await recentlyViewedRepository.trim(owner, env.RECENTLY_VIEWED_MAX);

@@ -247,6 +247,23 @@ export const storefrontRepository = {
     return prisma.product.findFirst({ where: { id, ...reachableWhere() }, include: indexInclude });
   },
 
+  /**
+   * A-169 - whether a shopper can be viewing this product: it has a page of its own (§45) and,
+   * when a variant is named, that variant is one of its options on sale.
+   */
+  async isViewable(productId: string, variantId: string | null): Promise<boolean> {
+    const found = await prisma.product.count({
+      where: {
+        id: productId,
+        ...reachableWhere(),
+        ...(variantId
+          ? { variants: { some: { id: variantId, isActive: true, deletedAt: null } } }
+          : {}),
+      },
+    });
+    return found > 0;
+  },
+
   countIndexable(): Promise<number> {
     return prisma.product.count({ where: searchableWhere() });
   },
