@@ -443,7 +443,11 @@ describe('an audit row (A-023)', () => {
 });
 
 describe('a sign-in identifier longer than its column (A-023, the same class)', () => {
-  /** A valid address (the schemas take 200 characters) that no 191-character column can hold. */
+  /**
+   * A valid address that no 191-character column can hold. The customer's sign-in `identifier`
+   * takes 200 characters, so it reaches the service; every `email` field takes 191 since the Part A
+   * sweep (`2a470a8`: a cap never looser than its column), so the admin's sign-in refuses it first.
+   */
   const LONG_EMAIL = `${TAG}${'a'.repeat(180 - TAG.length)}@clearwood.local`;
   const CLIPPED_EMAIL = LONG_EMAIL.slice(0, 191);
 
@@ -452,25 +456,22 @@ describe('a sign-in identifier longer than its column (A-023, the same class)', 
     expect(CLIPPED_EMAIL).toHaveLength(191);
   });
 
-  it('answers an admin 401 like any unknown account, and the attempt and LOGIN_FAILED are kept', async () => {
+  it('answers an admin 422 on the email, before any account is read or any attempt stored', async () => {
     const response = await request(app)
       .post(`${API}/admin/auth/login`)
       .send({ email: LONG_EMAIL, password: 'Not-The-Password-2026' });
-    expect(response.status, JSON.stringify(response.body)).toBe(401);
-    expect(response.body.error.code).toBe('INVALID_CREDENTIALS');
-
-    const attempt = await prisma.loginAttempt.findFirstOrThrow({
-      where: { realm: 'ADMIN', identifier: CLIPPED_EMAIL },
-    });
-    expect(attempt).toMatchObject({ success: false, reason: 'NO_SUCH_ACCOUNT' });
-    const audited = await vi.waitFor(
-      () =>
-        prisma.auditLog.findFirstOrThrow({
-          where: { action: 'LOGIN_FAILED', actorEmail: CLIPPED_EMAIL },
-        }),
-      WAIT,
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error.code).toBe('VALIDATION_ERROR');
+    expect(response.body.error.details).toContainEqual(
+      expect.objectContaining({ path: 'email', code: 'too_big', maximum: 191 }),
     );
-    expect(audited.entityId).toBeNull();
+
+    // No admin can hold the address, so nothing about it is worth a row.
+    expect(
+      await prisma.loginAttempt.count({
+        where: { realm: 'ADMIN', identifier: { startsWith: CLIPPED_EMAIL.slice(0, 40) } },
+      }),
+    ).toBe(0);
   });
 
   it('answers a customer 401 like any unknown account, and the attempt is kept', async () => {
