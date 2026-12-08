@@ -528,10 +528,15 @@ export const wishlistRepository = {
     return prisma.wishlistItem.findFirst({ where: { id: itemId, wishlistId } });
   },
 
-  findItemByKey(wishlistId: string, lineKey: string) {
-    return prisma.wishlistItem.findUnique({
+  findItemByKey(wishlistId: string, lineKey: string, client: Prisma.TransactionClient = prisma) {
+    return client.wishlistItem.findUnique({
       where: { wishlistId_lineKey: { wishlistId, lineKey } },
     });
+  },
+
+  /** A-097's class - what a save's item cap is decided on, read under the list's lock. */
+  countItems(wishlistId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
+    return client.wishlistItem.count({ where: { wishlistId } });
   },
 
   upsertItem(

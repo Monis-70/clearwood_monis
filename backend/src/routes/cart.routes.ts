@@ -557,6 +557,11 @@ registry.registerPath({
     201: jsonContent(successBodySchema(wishlistSchema), 'Wishlist'),
     ...notFoundResponse,
     ...commonErrorResponses,
+    422: jsonContent(
+      errorBodySchema,
+      'WISHLIST_FULL: the list already holds WISHLIST_MAX_ITEMS items (`details { max, limit, ' +
+        'field: "items" }`). Saving an item the list already holds is never refused for it.',
+    ),
   },
 });
 

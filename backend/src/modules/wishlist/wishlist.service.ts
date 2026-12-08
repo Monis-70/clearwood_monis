@@ -90,6 +90,15 @@ function emptyDefault(): WishlistDto {
   };
 }
 
+function wishlistFull(): AppError {
+  return new AppError(
+    422,
+    'WISHLIST_FULL',
+    `A list can hold at most ${env.WISHLIST_MAX_ITEMS} items`,
+    { max: env.WISHLIST_MAX_ITEMS, limit: env.WISHLIST_MAX_ITEMS, field: 'items' },
+  );
+}
+
 export const wishlistService = {
   /** The owner's default list as stored (the one flagged default, else its oldest), or null. */
   async storedDefault(owner: CartOwner): Promise<WishlistWithItems | null> {
@@ -240,21 +249,16 @@ export const wishlistService = {
 
     const list = id ? await this.ownedForWrite(owner, id) : await this.defaultList(owner);
 
-    if (list.itemCount >= env.WISHLIST_MAX_ITEMS) {
-      throw new AppError(
-        422,
-        'WISHLIST_FULL',
-        `A list can hold at most ${env.WISHLIST_MAX_ITEMS} items`,
-        { max: env.WISHLIST_MAX_ITEMS },
-      );
-    }
-
-    const position = list.items.length;
-
     // A-129: the item, the list's count and the product's recount commit together. A-096: on the
     // list's row lock, so a simultaneous save of the same product tops up rather than collides.
+    // A-097's class: the cap is counted under that lock too, so two saves never both take the
+    // last place; a save of an item the list already holds takes none.
     await runInTransaction(async (tx) => {
       await wishlistRepository.lock(list.id, tx);
+      const held = await wishlistRepository.findItemByKey(list.id, resolved.lineKey, tx);
+      const count = await wishlistRepository.countItems(list.id, tx);
+      if (!held && count >= env.WISHLIST_MAX_ITEMS) throw wishlistFull();
+
       await wishlistRepository.upsertItem(
         list.id,
         resolved.lineKey,
@@ -266,7 +270,7 @@ export const wishlistService = {
           note: input.note ?? null,
           addedPricePaise: resolved.unitPricePaise,
           lastSeenPricePaise: resolved.unitPricePaise,
-          position,
+          position: count,
         },
         tx,
       );

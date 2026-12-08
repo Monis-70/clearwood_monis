@@ -448,6 +448,67 @@ describe('wishlist items', () => {
     ).toBe(0);
   });
 
+  it('keeps the cap when two saves take the last place at the same moment (A-097)', async () => {
+    const shopper = await customer('last-place');
+    const list = await createList(shopper, 'One place left');
+    // Not the chair: the admin stats test below counts who wished for it.
+    const pouffe = await product('goli-pouffe');
+    await prisma.wishlistItem.createMany({
+      data: Array.from({ length: env.WISHLIST_MAX_ITEMS - 1 }, (_, index) => ({
+        wishlistId: list.id,
+        productId: table.id,
+        variantId: table.variantId,
+        lineKey: `last-${TAG}-${index}`,
+        addedPricePaise: 100_000,
+        position: index,
+      })),
+    });
+    await wishlistRepository.recount(list.id);
+
+    // Both saves reach the list's lock before either has written.
+    const real = wishlistRepository.lock.bind(wishlistRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(wishlistRepository, 'lock').mockImplementation(async (id, tx) => {
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return real(id, tx);
+    });
+
+    try {
+      const answers = await Promise.all(
+        [sofa, pouffe].map((item) =>
+          as(shopper)
+            .post(`/wishlists/${list.id}/items`)
+            .send({ productId: item.id, variantId: item.variantId }),
+        ),
+      );
+      expect(answers.map((answer) => answer.status).sort()).toEqual([201, 422]);
+      expect(answers.find((answer) => answer.status === 422)!.body.error).toMatchObject({
+        code: 'WISHLIST_FULL',
+        details: { limit: env.WISHLIST_MAX_ITEMS, field: 'items' },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(await prisma.wishlistItem.count({ where: { wishlistId: list.id } })).toBe(
+      env.WISHLIST_MAX_ITEMS,
+    );
+
+    // A save of what the full list already holds takes no place.
+    const held = await prisma.wishlistItem.findFirstOrThrow({
+      where: { wishlistId: list.id, productId: { not: table.id } },
+    });
+    const again = await as(shopper)
+      .post(`/wishlists/${list.id}/items`)
+      .send({ productId: held.productId, variantId: held.variantId, note: 'Still keen' });
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+  });
+
   it('finds a saved item by its line key only within its own list', async () => {
     const shopper = await customer('linekey');
     const list = await createList(shopper, 'Keyed');
