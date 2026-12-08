@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { createServer, type AddressInfo, type Socket } from 'node:net';
 import path from 'node:path';
 
 import sharp from 'sharp';
@@ -555,4 +556,55 @@ describe.each<
       code: 'STORAGE_UNAVAILABLE',
     });
   });
+});
+
+describe('the S3 driver and a bucket that never answers (A-133, S7)', () => {
+  it('gives up within its deadline and calls the store unavailable, instead of hanging an upload', async () => {
+    // Takes every connection and every byte, and never answers.
+    const sockets = new Set<Socket>();
+    const bucket = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('data', () => undefined);
+    });
+    await new Promise<void>((resolve) => bucket.listen(0, '127.0.0.1', resolve));
+    const { port } = bucket.address() as AddressInfo;
+
+    const driver = new S3StorageDriver({
+      bucket: 'clearwood-test',
+      region: 'ap-south-1',
+      prefix: '',
+      publicBaseUrl: 'https://cdn.example.test',
+      acl: 'private',
+      forcePathStyle: true,
+      endpoint: `http://127.0.0.1:${port}`,
+      accessKeyId: 'local-fake-key',
+      secretAccessKey: 'local-fake-secret',
+      defaultSignedTtlSeconds: 300,
+      timeouts: { connectionMs: 500, socketMs: 300 },
+    });
+
+    try {
+      const startedAt = Date.now();
+      let waited: NodeJS.Timeout | undefined;
+      const outcome = await Promise.race([
+        driver.put('deadline/2026/01/stalled.png', Buffer.from('teak')).then(
+          () => 'stored',
+          (error: unknown) => error,
+        ),
+        new Promise((resolve) => {
+          waited = setTimeout(() => resolve('still waiting after 10 s'), 10_000);
+        }),
+      ]);
+      clearTimeout(waited);
+
+      expect(outcome).toMatchObject({ statusCode: 503, code: 'STORAGE_UNAVAILABLE' });
+      expect(String((outcome as Error).cause)).toMatch(/TimeoutError/);
+      // Each attempt the SDK makes ends at the deadline: 300 ms of silence.
+      expect(Date.now() - startedAt).toBeLessThan(10_000);
+      expect(sockets.size).toBeGreaterThan(0);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => bucket.close(resolve));
+    }
+  }, 20_000);
 });

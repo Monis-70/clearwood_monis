@@ -29,6 +29,15 @@ const MULTIPART_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
 
 /**
+ * A-133, S7 - every bucket call has a deadline: a connection within 3 s, then never 30 s without a
+ * byte either way. A stalled bucket ends the call (after the SDK's own retries) as a timeout, which
+ * is STORAGE_UNAVAILABLE, instead of hanging an upload. An idle limit rather than a total one, so a
+ * large upload that keeps moving is never cut off. (The handler's `requestTimeout` only warns unless
+ * `throwOnRequestTimeout` is set, so it is not the deadline.)
+ */
+const DEFAULT_TIMEOUTS = { connectionMs: 3_000, socketMs: 30_000 };
+
+/**
  * S5 - what a bucket call fails with when the store, not the request, is at fault: a 5xx or a
  * throttle (after the SDK's own retries), a call past its deadline, a connection that failed.
  * A 4xx (a missing object, a refused credential) is not: it goes on as it is.
@@ -86,6 +95,8 @@ export interface S3StorageOptions {
   accessKeyId?: string;
   secretAccessKey?: string;
   defaultSignedTtlSeconds: number;
+  /** The deadlines of every call (DEFAULT_TIMEOUTS); shorter in tests. */
+  timeouts?: { connectionMs: number; socketMs: number };
   /** Injected in tests so the driver is exercised without network access. */
   client?: S3Client;
 }
@@ -101,9 +112,14 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   private clientConfig(): S3ClientConfig {
+    const timeouts = this.options.timeouts ?? DEFAULT_TIMEOUTS;
     return {
       region: this.options.region,
       forcePathStyle: this.options.forcePathStyle,
+      requestHandler: {
+        connectionTimeout: timeouts.connectionMs,
+        socketTimeout: timeouts.socketMs,
+      },
       ...(this.options.endpoint ? { endpoint: this.options.endpoint } : {}),
       ...(this.options.accessKeyId && this.options.secretAccessKey
         ? {
