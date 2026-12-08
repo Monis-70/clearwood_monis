@@ -12,6 +12,7 @@ import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
+import { publicTimeline } from '../src/modules/fulfilment/publicTracking';
 import {
   shipmentEventRepository,
   shipmentRepository,
@@ -595,6 +596,109 @@ describe('public tracking by AWB (BC-47)', () => {
       const tracking = publicShipmentTrackingDtoSchema.parse((await track(awb)).data);
       expect(tracking).toMatchObject({ awbNumber: awb, status, deliveredAt: null });
     }
+  });
+
+  it('never shows what staff typed: a manual description or location, an NDR note, a cancel reason', async () => {
+    const run = tag();
+    const typed = {
+      description: `DESC-${run} rerouted after a call with the buyer`,
+      location: `LOC-${run} Bhiwandi yard`,
+      undelivered: `UNDEL-${run} buyer not home, neighbour refused`,
+      note: `NOTE-${run} buyer asked us to take it back`,
+      reason: `REASON-${run} buyer refused to pay`,
+    };
+
+    // One parcel goes out, fails a delivery and comes back on an NDR decision.
+    const returning = `PUB-${tag()}`;
+    const { shipmentNumber: back } = await parcelAt(returning, ['PICKED_UP']);
+    await moveTo(back, 'IN_TRANSIT', { description: typed.description, location: typed.location });
+    await moveTo(back, 'OUT_FOR_DELIVERY');
+    await moveTo(back, 'UNDELIVERED', { description: typed.undelivered });
+    const ndr = await prisma.ndrRecord.findFirstOrThrow({
+      where: { shipment: { shipmentNumber: back } },
+    });
+    const acted = await post(`/ndr/${ndr.id}/action`, { action: 'RETURN', note: typed.note });
+    expect(acted.status, JSON.stringify(acted.body)).toBe(200);
+
+    // Another is cancelled after the courier had it.
+    const cancelledAwb = `PUB-${tag()}`;
+    const { shipmentNumber: stopped } = await parcelAt(cancelledAwb, ['PICKED_UP']);
+    const cancelled = await post(`/shipments/${enc(stopped)}/cancel`, { reason: typed.reason });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+
+    const answers = [(await track(returning)).data, (await track(cancelledAwb)).data];
+    // Every word staff typed carries this run's tag: none of it may reach the public answer.
+    expect(JSON.stringify(answers)).not.toContain(run);
+
+    // Each entry staff wrote says the standard words for its status, and no place.
+    const [rto, cancel] = answers.map((answer) => publicShipmentTrackingDtoSchema.parse(answer));
+    const said = (status: string) =>
+      [...rto!.timeline, ...cancel!.timeline].filter((event) => event.status === status);
+    expect(said('IN_TRANSIT')).toEqual([
+      expect.objectContaining({ description: 'Your parcel is on its way.', location: null }),
+    ]);
+    expect(said('OUT_FOR_DELIVERY')).toEqual([
+      expect.objectContaining({ description: 'Your parcel is out for delivery today.' }),
+    ]);
+    expect(said('RTO_INITIATED')).toEqual([
+      expect.objectContaining({
+        description: 'This parcel is on its way back to us. We’ll be in touch.',
+      }),
+    ]);
+    expect(said('CANCELLATION_REQUESTED')).toEqual([
+      expect.objectContaining({ description: 'This shipment is being cancelled.' }),
+    ]);
+    expect([...rto!.timeline, ...cancel!.timeline].every((event) => event.location === null)).toBe(
+      true,
+    );
+
+    // G1: the admin's own view keeps every word staff typed.
+    const internal = JSON.stringify([(await detail(back)).events, (await detail(stopped)).events]);
+    for (const words of Object.values(typed)) expect(internal, words).toContain(words);
+  });
+
+  it('keeps a courier scan in the courier’s words, and drops what has nothing standard to say', () => {
+    const at = new Date('2026-12-08T09:30:00.000Z');
+    const event = (overrides: Partial<Parameters<typeof publicTimeline>[0][number]>) => ({
+      status: 'IN_TRANSIT',
+      description: 'typed by staff',
+      location: 'Bhiwandi yard',
+      source: 'ADMIN',
+      occurredAt: at,
+      isCustomerVisible: true,
+      ...overrides,
+    });
+
+    expect(
+      publicTimeline([
+        event({ source: 'PROVIDER_POLL', description: 'Reached Pune hub', location: 'Pune' }),
+        event({ source: 'PROVIDER_WEBHOOK', status: null, description: 'Bagged', location: null }),
+        event({ source: 'ADMIN' }),
+        event({ source: 'SYSTEM', status: 'DELIVERED' }),
+        event({ source: 'ADMIN', status: null }),
+        event({ source: 'PROVIDER_POLL', isCustomerVisible: false }),
+      ]),
+    ).toEqual([
+      {
+        status: 'IN_TRANSIT',
+        description: 'Reached Pune hub',
+        location: 'Pune',
+        occurredAt: at.toISOString(),
+      },
+      { status: null, description: 'Bagged', location: null, occurredAt: at.toISOString() },
+      {
+        status: 'IN_TRANSIT',
+        description: 'Your parcel is on its way.',
+        location: null,
+        occurredAt: at.toISOString(),
+      },
+      {
+        status: 'DELIVERED',
+        description: 'Your parcel was delivered.',
+        location: null,
+        occurredAt: at.toISOString(),
+      },
+    ]);
   });
 
   it('refuses a tracking number its rule refuses with 422, and an unknown one with 404', async () => {

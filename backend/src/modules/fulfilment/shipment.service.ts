@@ -41,6 +41,7 @@ import { orderStateMachine } from '../orders/orderStateMachine';
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
 import { ndrSettlementService } from './ndrSettlement.service';
 import { providerGateway } from './providerGateway.service';
+import { publicTimeline } from './publicTracking';
 import {
   assertTransition,
   cancelTargetFor,
@@ -449,7 +450,7 @@ export const shipmentService = {
   /**
    * Public AWB lookup (BC-47): the shared `PublicShipmentTrackingDto` - the parcel's progress and
    * nothing that identifies the buyer: no shipment or order number, no items, no address, no name,
-   * no amount.
+   * no amount, and nothing staff typed (`publicTimeline`).
    */
   toPublicTrackingDto(shipment: ShipmentWithDetail, awbNumber: string): PublicShipmentTrackingDto {
     return {
@@ -458,14 +459,7 @@ export const shipmentService = {
       courierName: shipment.providerCourierName,
       estimatedDeliveryAt: shipment.estimatedDeliveryAt?.toISOString() ?? null,
       deliveredAt: shipment.deliveredAt?.toISOString() ?? null,
-      timeline: shipment.events
-        .filter((event) => event.isCustomerVisible)
-        .map((event) => ({
-          status: event.status as ShipmentStatus | null,
-          description: event.description,
-          location: event.location,
-          occurredAt: event.occurredAt.toISOString(),
-        })),
+      timeline: publicTimeline(shipment.events),
     };
   },
 

@@ -279,7 +279,11 @@ export interface PublicShipmentTrackingDto {
   estimatedDeliveryAt: string | null;
   /** Set once the parcel was delivered. */
   deliveredAt: string | null;
-  /** The customer-visible events, oldest first. */
+  /**
+   * The customer-visible events, oldest first. An entry staff or the system wrote says the standard
+   * words for its status and no `location` (a cancel reason, a manual description or place, an NDR
+   * note never appear); a courier's scan keeps the courier's own words and place.
+   */
   timeline: {
     status: ShipmentStatus | null;
     description: string;
