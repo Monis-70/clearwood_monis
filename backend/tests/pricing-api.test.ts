@@ -1341,7 +1341,10 @@ describe('a pricing record that could never apply is refused (A-167 sibling)', (
   const APRIL = '2098-04-01T00:00:00.000Z';
   const FEBRUARY = '2098-02-01T00:00:00.000Z';
 
-  function expectRefused(response: request.Response, field: 'endsAt' | 'maxQty'): void {
+  function expectRefused(
+    response: request.Response,
+    field: 'endsAt' | 'maxQty' | 'pricePaise' | 'valuePaise',
+  ): void {
     expect(response.status, JSON.stringify(response.body)).toBe(422);
     expect(response.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: { field } });
   }
@@ -1509,6 +1512,86 @@ describe('a pricing record that could never apply is refused (A-167 sibling)', (
       const widened = await as(superAdmin).patch(url).send({ maxQty: 10, version });
       expect(widened.status, JSON.stringify(widened.body)).toBe(200);
       expect(widened.body.data.maxQty).toBe(10);
+    } finally {
+      await as(superAdmin).delete(url);
+    }
+  });
+
+  it('refuses a tier price change that leaves it both a price and a discount, or neither (F6)', async () => {
+    const created = await as(superAdmin)
+      .post('/api/v1/admin/pricing/tier-prices')
+      .send({ productId: demoProductId, minQty: 500, pricePaise: 100_000 });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const url = `/api/v1/admin/pricing/tier-prices/${created.body.data.id}`;
+
+    try {
+      expectRefused(await as(superAdmin).patch(url).send({ discountBp: 500 }), 'pricePaise');
+      expectRefused(await as(superAdmin).patch(url).send({ pricePaise: null }), 'pricePaise');
+      expect(
+        await prisma.tierPrice.findUniqueOrThrow({ where: { id: created.body.data.id } }),
+      ).toMatchObject({ pricePaise: 100_000, discountBp: null });
+
+      // Turning the price into a discount is one change of both.
+      const switched = await as(superAdmin).patch(url).send({ pricePaise: null, discountBp: 500 });
+      expect(switched.status, JSON.stringify(switched.body)).toBe(200);
+      expect(switched.body.data).toMatchObject({ pricePaise: null, discountBp: 500 });
+    } finally {
+      await as(superAdmin).delete(url);
+    }
+  });
+
+  it('refuses a tier price change made on a version another change has replaced (F6)', async () => {
+    const created = await as(superAdmin)
+      .post('/api/v1/admin/pricing/tier-prices')
+      .send({ productId: demoProductId, minQty: 501, pricePaise: 100_000 });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const url = `/api/v1/admin/pricing/tier-prices/${created.body.data.id}`;
+    const { version } = created.body.data as { version: number };
+
+    try {
+      const first = await as(superAdmin).patch(url).send({ pricePaise: 90_000, version });
+      expect(first.status, JSON.stringify(first.body)).toBe(200);
+      expect(first.body.data.version).toBe(version + 1);
+
+      const stale = await as(superAdmin).patch(url).send({ pricePaise: 80_000, version });
+      expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+      expect(stale.body.error).toMatchObject({
+        code: 'STALE_RESOURCE',
+        details: { entity: 'TierPrice', yourVersion: version, currentVersion: version + 1 },
+      });
+      expect(
+        (await prisma.tierPrice.findUniqueOrThrow({ where: { id: created.body.data.id } }))
+          .pricePaise,
+      ).toBe(90_000);
+    } finally {
+      await as(superAdmin).delete(url);
+    }
+  });
+
+  it('refuses a price rule change that leaves it without a value (F6)', async () => {
+    const created = await as(superAdmin)
+      .post('/api/v1/admin/catalog/price-adjustments')
+      .send({
+        name: unique('Value probe'),
+        scope: 'PRODUCT',
+        adjustmentType: 'FIXED_AMOUNT',
+        basis: 'RUNNING_SUBTOTAL',
+        valuePaise: -100,
+        productId: demoProductId,
+        isActive: false,
+      });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const url = `/api/v1/admin/catalog/price-adjustments/${created.body.data.id}`;
+    const { version } = created.body.data;
+
+    try {
+      expectRefused(
+        await as(superAdmin).patch(url).send({ valuePaise: null, version }),
+        'valuePaise',
+      );
+      expect(
+        await prisma.priceAdjustment.findUniqueOrThrow({ where: { id: created.body.data.id } }),
+      ).toMatchObject({ valuePaise: -100, valueBp: null, version });
     } finally {
       await as(superAdmin).delete(url);
     }

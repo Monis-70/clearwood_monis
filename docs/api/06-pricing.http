@@ -182,7 +182,25 @@ X-CSRF-Token: {{csrf}}
 
 ### 13g. UX-71: tier prices (and price-list items, GET /admin/pricing/price-lists/{id}/items) name
 ### their product beside the ids: `productName`, `productSku`, and `variantSku` for a variant row.
+# @name tiers
 GET {{api}}/admin/pricing/tier-prices?productId={{productId}}
+
+### 13g2. F6: a tier price change carries the `version` it read (each row answers one; it moves on
+### every change): another change made since answers 409 STALE_RESOURCE. Optional until the
+### admin's final pass (Phase 8). A tier replaces the price or discounts it - exactly one of
+### `pricePaise` and `discountBp` on the row the change leaves, else 422 VALIDATION_ERROR with
+### `details.field` pricePaise; turning one into the other sends both (here, the price cleared). A
+### price rule's change (PATCH /admin/catalog/price-adjustments/{id}) is refused the same way when
+### it would leave neither `valuePaise` nor `valueBp` (`details.field` valuePaise).
+PATCH {{api}}/admin/pricing/tier-prices/{{tiers.response.body.data.0.id}}
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{
+  "pricePaise": null,
+  "discountBp": 500,
+  "version": {{tiers.response.body.data.0.version}}
+}
 
 ### 13h. UX-71: the automatic discounts list filters and pages (R5). `status` ACTIVE, SCHEDULED,
 ### ENDED, OFF or USED_UP (the rule's state now); `scope` LINE or CART; `action` PERCENT, FIXED or

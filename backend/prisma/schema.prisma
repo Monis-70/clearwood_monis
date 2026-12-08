@@ -907,6 +907,8 @@ model TierPrice {
   pricePaise      Int?
   discountBp      Int?
   isActive        Boolean   @default(true)
+  /// F6 - the optimistic lock a change may carry (409 STALE_RESOURCE when it is not current).
+  version         Int       @default(0)
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
   deletedAt       DateTime?

@@ -274,6 +274,12 @@ export const tierPriceUpdateSchema = z.object({
   discountBp: z.number().int().min(0).max(10_000).nullish(),
   customerGroupId: idSchema.nullish(),
   isActive: z.boolean().optional(),
+  /**
+   * F6 - the tier's `version` as last read: a change made since answers 409 STALE_RESOURCE.
+   * Optional until the admin's final pass (Phase 8), so a client that does not send it yet keeps
+   * working; every change moves the version either way.
+   */
+  version: versionSchema.optional(),
 });
 
 export const tierPriceListQuerySchema = listQuerySchema.extend({

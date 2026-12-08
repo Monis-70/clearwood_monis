@@ -157,6 +157,13 @@ export const priceAdjustmentAdminService = {
     const before = await this.get(id);
     assertQtyBand(input, before);
     assertWindow(input, before);
+    // F6 - a rule needs a value: the create's body refuses neither, and so does the row a change
+    // leaves.
+    const valuePaise = input.valuePaise === undefined ? before.valuePaise : input.valuePaise;
+    const valueBp = input.valueBp === undefined ? before.valueBp : input.valueBp;
+    if (valuePaise === null && valueBp === null) {
+      throw AppError.validation('Provide either valuePaise or valueBp', { field: 'valuePaise' });
+    }
     const { version, ...rest } = input;
 
     const data: Record<string, unknown> = {};

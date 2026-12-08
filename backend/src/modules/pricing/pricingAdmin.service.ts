@@ -410,16 +410,32 @@ export const tierPriceService = {
   async update(id: string, input: TierPriceUpdateInput): Promise<TierPrice> {
     const existing = await prisma.tierPrice.findFirst({ where: { id, ...notDeleted } });
     if (!existing) throw AppError.notFound('Tier price not found', { id });
+    const { version, ...rest } = input;
+
+    // F6 - a tier replaces the price or discounts it, never both and never neither: judged on the
+    // row the change leaves, as the create's body is.
+    const price = rest.pricePaise === undefined ? existing.pricePaise : rest.pricePaise;
+    const discount = rest.discountBp === undefined ? existing.discountBp : rest.discountBp;
+    if ((price === null) === (discount === null)) {
+      throw AppError.validation('Provide exactly one of pricePaise or discountBp', {
+        field: 'pricePaise',
+      });
+    }
 
     const data: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(input)) {
+    for (const [key, value] of Object.entries(rest)) {
       if (value !== undefined) data[key] = value;
     }
 
     const updated = await runInTransaction(async (tx) => {
-      const tier = await tx.tierPrice.update({ where: { id }, data });
+      // F6 - a change that carries the version it read is refused when another came first.
+      if (version === undefined) {
+        await tx.tierPrice.update({ where: { id }, data: { ...data, version: { increment: 1 } } });
+      } else {
+        await updateVersioned(tx.tierPrice, 'TierPrice', id, version, data);
+      }
       await repriceAll(tx, { type: 'TierPrice', id });
-      return tier;
+      return tx.tierPrice.findUniqueOrThrow({ where: { id } });
     });
     await touched();
     return updated;
