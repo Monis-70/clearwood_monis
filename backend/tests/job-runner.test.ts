@@ -4,6 +4,7 @@ import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
+import { logger } from '../src/config/logger';
 import { prisma, withConnectionLimit } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import { ProviderCallError } from '../src/drivers/payment';
@@ -171,6 +172,40 @@ describe('the job runner (A-028)', () => {
       { status: 'DONE', attempts: 1 },
     ]);
     expect(await taskRow(JOB_CODES.outboxDrain)).toMatchObject({ leaseOwner: null });
+  });
+
+  it('logs a run that found nothing to do at debug, and one that did something at info (A-129)', async () => {
+    const job = scheduledJobs().find((entry) => entry.code === JOB_CODES.outboxDrain)!;
+    await catalogEvents.settled();
+    await prisma.outboxEvent.deleteMany({ where: { status: 'PENDING' } });
+    const info = vi.spyOn(logger, 'info');
+    const debug = vi.spyOn(logger, 'debug');
+    const completed = (spy: typeof info) =>
+      spy.mock.calls.filter(
+        ([context, message]) =>
+          message === 'job run completed' && (context as { job?: string }).job === job.code,
+      ).length;
+
+    const idle = await runJob(job, { force: true });
+    expect(idle.result).toMatchObject({ claimed: 0, delivered: 0 });
+    expect(completed(debug)).toBe(1);
+    expect(completed(info)).toBe(0);
+
+    await runInTransaction(
+      (tx) =>
+        outbox.enqueue(tx, {
+          topic: 'pricing.changed.all',
+          aggregateType: 'PriceList',
+          aggregateId: `pl-log-${TAG}`,
+          payload: { reason: 'pricing-write' },
+        }),
+      { deliverAfterCommit: false },
+    );
+    vi.spyOn(listingReconciler, 'requestRebuild').mockResolvedValue();
+    const busy = await runJob(job, { force: true });
+    expect(busy.result).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(completed(info)).toBe(1);
+    expect(completed(debug)).toBe(1);
   });
 
   it('ends a checkout session past its expiry when checkout-session-expiry runs', async () => {

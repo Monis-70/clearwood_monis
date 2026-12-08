@@ -18,7 +18,8 @@ import { maintenanceTaskRepository } from '../repositories/maintenanceTask.repos
  * and stops the run (JobTimeoutError) once its time is up, so a slow run never outlives its lease
  * and overlaps the next. Items are isolated by the job itself; a run that throws is counted and
  * logged, frees its lease, and is retried at its next interval. Every run leaves its metric on the
- * row (duration, what it did, failures) and one log line.
+ * row (duration, what it did, failures) and one log line: at debug for a run that found nothing to
+ * do (`reportsNothing`), at info or error otherwise.
  */
 
 /** What a run may do between items. */
@@ -74,6 +75,20 @@ export const PROCESS_OWNER = `${hostname()}:${process.pid}:${randomUUID().slice(
 function summarise(result: unknown): string {
   const text = JSON.stringify(result ?? null) ?? 'null';
   return text.length > 4_000 ? `${text.slice(0, 3_990)}…(cut)` : text;
+}
+
+/**
+ * A-129 - whether a run's result reports nothing done: every count zero, every flag false, every
+ * list empty, nothing named (an id or a status is something). Such a run - most runs of a job that
+ * polls every few seconds - logs at debug, so the log keeps the runs that did something.
+ */
+export function reportsNothing(result: unknown): boolean {
+  if (result === null || result === undefined) return true;
+  if (typeof result === 'number') return result === 0;
+  if (typeof result === 'boolean') return !result;
+  if (Array.isArray(result)) return result.length === 0;
+  if (typeof result === 'object') return Object.values(result).every(reportsNothing);
+  return false;
 }
 
 /**
@@ -137,7 +152,8 @@ export async function runJob<TResult, TInput>(
       resultJson,
     });
     if (!recorded) logger.warn({ job: job.code, owner }, 'job finished after losing its lease');
-    logger.info({ job: job.code, owner, durationMs, result: resultJson }, 'job run completed');
+    const level = reportsNothing(result) ? 'debug' : 'info';
+    logger[level]({ job: job.code, owner, durationMs, result: resultJson }, 'job run completed');
     return { ran: true, owner, result, durationMs };
   } catch (error) {
     const durationMs = Date.now() - start;

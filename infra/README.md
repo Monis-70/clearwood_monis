@@ -317,7 +317,8 @@ one `MaintenanceTask` row (seeded, create-only): a run takes the row's lease wit
 UPDATE, so exactly one process runs a job at a time and once per interval, and a run stops itself
 at its timeout (shorter than its lease) between items. Every run leaves its metric on the row
 (`runCount`, `failCount`, `lastDurationMs`, `lastResultJson`, `lastError`, `nextRunAt`) and one log
-line (`job run completed` / `job run failed`).
+line (`job run completed` / `job run failed`); a run that found nothing to do logs it at debug, so
+at the default level only the runs that did something show.
 
 | Job (row name)            | Does                                                                                                                                                                                                                                                      | Every          | Lease                 | Timeout               | Batch |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | --------------------- | --------------------- | ----- |
@@ -360,7 +361,7 @@ stopped they wait, stored and never lost. An event that fails `OUTBOX_MAX_ATTEMP
 DEAD: logged at error and listed under `outbox` in `GET /api/v1/admin/payments/attention`.
 
 ```bash
-pm2 logs clearwood-worker --lines 50     # one "job run completed" line per run
+pm2 logs clearwood-worker --lines 50     # one "job run completed" line per run that did something
 ```
 
 **The cron alternative.** A host that runs no worker schedules one-shot runs instead; each takes the
