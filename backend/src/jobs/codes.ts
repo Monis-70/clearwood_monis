@@ -11,6 +11,11 @@ export const JOB_CODES = {
   orderFollowUp: 'order-follow-up',
   /** The listing reconciler leases this row itself ('listing-index'); the runner schedules it. */
   listingReconcile: 'listing-index',
+  /**
+   * A-132 - the admin jobs staff queue; each AdminJob row carries its own lease, and this row the
+   * runner's metric.
+   */
+  adminJobs: 'admin-jobs',
 } as const;
 
 export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];

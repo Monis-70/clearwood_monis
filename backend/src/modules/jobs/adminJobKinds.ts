@@ -1,0 +1,141 @@
+import type { Prisma } from '@prisma/client';
+import type { z } from 'zod';
+
+import type { AuditSeverity, JobKind, Permission } from '@shared/enums';
+import { evaluateAllJobOptionsSchema } from '@shared/schemas/jobs';
+import type { JobErrorDto } from '@shared/types/jobs';
+import type { CollectionEvaluationDto } from '@shared/types/storefront';
+
+import type { AuthContext } from '../../types/express';
+import { AppError } from '../../utils/AppError';
+import { rbacService } from '../auth/rbac.service';
+import { collectionRulesService } from '../storefront/collectionRules.service';
+
+/**
+ * A-132 (lead decision D12) - the kinds of long admin work the job runner does instead of a
+ * request. Each kind names the permission of the route it replaces, its options (validated again
+ * when it runs), the longest a run may take (S7), and how to run it: in batches, calling
+ * `keepAlive` between them (which renews the job's lease and stops a run past its time) and
+ * `progress` as it goes. One item's failure never fails its batch; a run that ended with items
+ * refused reports a `failure` beside its result.
+ */
+
+/** What a running kind may do. */
+export interface AdminJobContext {
+  readonly jobId: string;
+  /** 1 on the first run; more when a dead worker's job is run again. */
+  readonly attempt: number;
+  /**
+   * Between batches: renews the job's lease when due; throws JobLeaseLostError (the job was taken
+   * from this runner) or JobTimeoutError (past the kind's time) - the run must let both through.
+   */
+  keepAlive(): Promise<void>;
+  /** Before a final write: proves the lease is still held now (throws JobLeaseLostError if not). */
+  assertLease(): Promise<void>;
+  /** How far the run is; stored at most once a second, and at the end. */
+  progress(processed: number, total: number | null): Promise<void>;
+}
+
+export interface AdminJobOutcome {
+  result: unknown;
+  /** The run reached its end, but not everything succeeded: the job is FAILED with this. */
+  failure?: JobErrorDto;
+}
+
+export interface AdminJobKindDefinition<TOptions extends Record<string, unknown>> {
+  kind: JobKind;
+  options: z.ZodType<TOptions, z.ZodTypeDef, unknown>;
+  /** The permissions of the route this kind replaces: holding them shows its jobs. */
+  required: readonly Permission[];
+  /** Whether `auth` may see and request jobs of this kind (default: holds every `required`). */
+  visibleTo?(auth: AuthContext): boolean;
+  /** Checks the options need (the record exists, can run, needs a further permission). */
+  authorise?(auth: AuthContext, options: TOptions): Promise<void>;
+  /** The audit row of a request for this kind. */
+  auditSeverity: AuditSeverity;
+  /** S7 - the longest one run may take; past it the run stops at its next `keepAlive`. */
+  timeoutSeconds: number;
+  /** Rows that belong to the job, written in the transaction that queues it. */
+  prepare?(
+    tx: Prisma.TransactionClient,
+    jobId: string,
+    options: TOptions,
+    requestedById: string | null,
+  ): Promise<void>;
+  run(context: AdminJobContext, options: TOptions): Promise<AdminJobOutcome>;
+  /** The job was given up (its workers died on every attempt): settle the kind's own records. */
+  abandoned?(jobId: string, options: TOptions): Promise<void>;
+}
+
+export type AnyAdminJobKind = AdminJobKindDefinition<Record<string, unknown>>;
+
+function define<TOptions extends Record<string, unknown>>(
+  definition: AdminJobKindDefinition<TOptions>,
+): AnyAdminJobKind {
+  return definition as unknown as AnyAdminJobKind;
+}
+
+/** The error a failed item is reported with: its own code when it has one. */
+function itemError(error: unknown): JobErrorDto {
+  return error instanceof AppError
+    ? { code: error.code, message: error.message }
+    : { code: 'INTERNAL_SERVER_ERROR', message: 'Something went wrong' };
+}
+
+/** `POST /api/v1/admin/collections/evaluate-all`, as a job. */
+const evaluateAllCollections = define({
+  kind: 'collections.evaluate-all',
+  options: evaluateAllJobOptionsSchema,
+  required: ['catalog.collection.update'],
+  auditSeverity: 'NOTICE',
+  timeoutSeconds: 900,
+  async run(context): Promise<AdminJobOutcome> {
+    const failed: ({ collectionId: string } & JobErrorDto)[] = [];
+    const evaluated: CollectionEvaluationDto[] = await collectionRulesService.evaluateAll({
+      keepAlive: context.keepAlive,
+      progress: context.progress,
+      failed: (collectionId, error) => failed.push({ collectionId, ...itemError(error) }),
+    });
+
+    const result = { evaluated, failed };
+    if (failed.length === 0) return { result };
+    return {
+      result,
+      failure: {
+        code: 'COLLECTIONS_NOT_EVALUATED',
+        message: `${failed.length} of ${failed.length + evaluated.length} automatic collections could not be evaluated; the result names them.`,
+      },
+    };
+  },
+});
+
+const KINDS: Record<JobKind, AnyAdminJobKind> = {
+  'collections.evaluate-all': evaluateAllCollections,
+};
+
+/** The definition of `kind`, or null for a kind this release does not know. */
+export function adminJobKind(kind: string): AnyAdminJobKind | null {
+  return Object.prototype.hasOwnProperty.call(KINDS, kind) ? KINDS[kind as JobKind] : null;
+}
+
+/** Whether `auth` may see and request jobs of `definition`'s kind. */
+export function mayRunKind(definition: AnyAdminJobKind, auth: AuthContext): boolean {
+  return definition.visibleTo
+    ? definition.visibleTo(auth)
+    : definition.required.every((permission) => rbacService.can(auth, permission));
+}
+
+/** Every kind `auth` may see. */
+export function kindsVisibleTo(auth: AuthContext): JobKind[] {
+  return (Object.keys(KINDS) as JobKind[]).filter((kind) => mayRunKind(KINDS[kind], auth));
+}
+
+/** What a caller holding no kind at all is told it needs: any one kind's permissions. */
+export function anyKindRequires(): Permission[] {
+  return [...new Set(Object.values(KINDS).flatMap((definition) => definition.required))];
+}
+
+/** The longest any kind may run: the job runner's own timeout. */
+export const ADMIN_JOB_MAX_TIMEOUT_SECONDS = Math.max(
+  ...Object.values(KINDS).map((definition) => definition.timeoutSeconds),
+);

@@ -1,0 +1,47 @@
+### ClearWood Furnitures - A-132 (lead decision D12): the admin job form
+### VS Code REST Client. Long admin work is queued for the job runner and polled, never run inside
+### the request. Locally the API runs the jobs itself when JOBS_IN_PROCESS=true (the local stack
+### sets it); otherwise run `npm run dev:worker`, or one tick with `npm run job -- admin-jobs`.
+
+@host = http://localhost:7180
+@api = {{host}}/api/v1
+@admin = {{api}}/admin
+
+### 1. Sign in as an admin (keeps the cw_adm_* cookies; copy cw_adm_csrf into @csrf)
+# @name login
+POST {{admin}}/auth/login
+Content-Type: application/json
+
+{ "email": "admin@clearwood.local", "password": "ChangeMe@12345" }
+
+###
+@csrf = REPLACE_WITH_THE_cw_adm_csrf_COOKIE
+
+### 2. Queue every automatic collection's evaluation (needs catalog.collection.update).
+### 202 at once: `status` QUEUED, `progress` null. Asking again while it is QUEUED or RUNNING
+### answers the same job (same id) - try it twice.
+# @name queued
+POST {{admin}}/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "collections.evaluate-all", "options": {} }
+
+###
+@jobId = {{queued.response.body.data.id}}
+
+### 3. Poll it every 2 s while QUEUED or RUNNING. RUNNING shows `progress` { processed, total };
+### SUCCEEDED has `result` { evaluated[], failed[] }; FAILED has `error` { code, message }
+### (COLLECTIONS_NOT_EVALUATED names the collections in `result.failed`; JOB_TIMED_OUT,
+### JOB_WORKER_LOST: start it again).
+GET {{admin}}/jobs/{{jobId}}
+
+### 4. The jobs of the kinds you hold, newest first (R5 paging; filter by kind and status)
+GET {{admin}}/jobs?kind=collections.evaluate-all&status=SUCCEEDED&page=1&limit=20
+
+### 5. 422: an unknown kind, or an option the kind does not take
+POST {{admin}}/jobs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "kind": "collections.evaluate-all", "options": { "force": true } }

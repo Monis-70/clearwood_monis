@@ -1478,6 +1478,46 @@ model MaintenanceTask {
   updatedAt          DateTime  @updatedAt
 }
 
+/// A-132 (lead decision D12) - long admin work the job runner does instead of a request: queued by
+/// `POST /api/v1/admin/jobs` (or a route it replaced), run by the `admin-jobs` job one per kind at
+/// a time on a lease renewed between batches, polled through `GET /api/v1/admin/jobs/{id}`. A
+/// worker that dies leaves a lease that expires: the job is queued again, or FAILED once it has
+/// used its attempts.
+model AdminJob {
+  id             String    @id @default(cuid()) @db.VarChar(64)
+  /// JOB_KINDS (shared/src/enums.ts, D2).
+  kind           String    @db.VarChar(64)
+  /// JOB_STATUSES: QUEUED, RUNNING, SUCCEEDED, FAILED.
+  status         String    @default("QUEUED") @db.VarChar(16)
+  /// The kind's validated options (D3).
+  optionsJson    String    @db.Text
+  /// `{ processed, total | null }`, written by the run.
+  progressJson   String?   @db.Text
+  resultJson     String?   @db.LongText
+  /// `{ code, message }`: why it failed, in a stable code.
+  errorJson      String?   @db.Text
+  requestedById  String?   @db.VarChar(64)
+  queuedAt       DateTime  @default(now())
+  /// The latest run's start (a job a dead worker left is run again).
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  /// Runs started, the first included; bounded (`ADMIN_JOB_MAX_ATTEMPTS` in src/jobs).
+  attempts       Int       @default(0)
+  leaseOwner     String?   @db.VarChar(191)
+  leaseExpiresAt DateTime?
+  /// sha256 of the kind and its options while QUEUED or RUNNING, NULL once finished: a second
+  /// request for the same work finds this job instead of queueing another. utf8mb4_bin.
+  dedupeHash     String?   @unique @db.Char(64)
+  /// The kind while RUNNING, NULL otherwise: unique, so one job of a kind runs at a time.
+  runningKind    String?   @unique @db.VarChar(64)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, queuedAt])
+  @@index([kind, status, queuedAt])
+  @@index([queuedAt])
+}
+
 /// Reindexing runs synchronously in chunks today; the row exists so Prompt 17 can move it to a
 /// queue without a migration.
 model SearchIndexJob {

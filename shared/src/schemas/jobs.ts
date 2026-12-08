@@ -1,0 +1,55 @@
+import { z } from 'zod';
+
+import { JOB_KINDS, JOB_STATUSES } from '../enums';
+import { idSchema, listQuerySchema } from './common';
+
+/**
+ * A-132 (lead decision D12) - the job form: `POST /api/v1/admin/jobs` queues long admin work for
+ * the job runner and answers 202 with a `JobStatusDto`; `GET /api/v1/admin/jobs/{id}` is polled.
+ * Each kind validates its own options; an unknown kind or a stray option is 422.
+ */
+
+/** `collections.evaluate-all`: every AUTOMATIC collection, materialised again. No options. */
+export const evaluateAllJobOptionsSchema = z.object({}).strict();
+
+export const adminJobCreateSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('collections.evaluate-all'),
+      options: evaluateAllJobOptionsSchema.default({}),
+    })
+    .strict(),
+]);
+export type AdminJobCreateInput = z.infer<typeof adminJobCreateSchema>;
+
+/** R5 - the jobs list, newest first; only the kinds the caller may run are listed. */
+export const adminJobListQuerySchema = listQuerySchema.extend({
+  kind: z.enum(JOB_KINDS).optional(),
+  status: z.enum(JOB_STATUSES).optional(),
+  sort: z.enum(['queuedAt', 'startedAt', 'finishedAt']).optional(),
+});
+export type AdminJobListQuery = z.infer<typeof adminJobListQuerySchema>;
+
+/** The Zod twin of `JobStatusDto` (types/jobs.ts): what a client may parse an answer with. */
+export const jobProgressDtoSchema = z.object({
+  processed: z.number().int().min(0),
+  total: z.number().int().min(0).nullable(),
+});
+
+export const jobErrorDtoSchema = z.object({
+  code: z.string(),
+  message: z.string(),
+});
+
+export const jobStatusDtoSchema = z.object({
+  id: idSchema,
+  kind: z.enum(JOB_KINDS),
+  status: z.enum(JOB_STATUSES),
+  options: z.record(z.unknown()),
+  progress: jobProgressDtoSchema.nullable(),
+  queuedAt: z.string().datetime(),
+  startedAt: z.string().datetime().nullable(),
+  finishedAt: z.string().datetime().nullable(),
+  result: z.unknown(),
+  error: jobErrorDtoSchema.nullable(),
+});

@@ -147,4 +147,28 @@ export const maintenanceTaskRepository = {
         leaseOwner = NULL, leaseExpiresAt = NULL, updatedAt = ${failed.at}
       WHERE name = ${name} AND leaseOwner = ${owner}`;
   },
+
+  /**
+   * A-132 - the metric of a run of a job that leases its own rows (`admin-jobs` leases each
+   * AdminJob): no lease of this row is involved, so it is recorded as it is.
+   */
+  async recordRun(
+    name: string,
+    run: {
+      startedAt: Date;
+      completedAt: Date;
+      durationMs: number;
+      resultJson: string;
+      error: string | null;
+    },
+  ): Promise<void> {
+    await prisma.$executeRaw`
+      UPDATE MaintenanceTask
+      SET lastStartedAt = ${run.startedAt}, lastCompletedAt = ${run.completedAt},
+        lastDurationMs = ${run.durationMs}, lastResultJson = ${run.resultJson},
+        lastError = ${run.error === null ? null : run.error.slice(0, 1000)},
+        runCount = runCount + 1, failCount = failCount + ${run.error === null ? 0 : 1},
+        updatedAt = ${run.completedAt}
+      WHERE name = ${name}`;
+  },
 };

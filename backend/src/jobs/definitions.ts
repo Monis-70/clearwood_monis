@@ -7,7 +7,9 @@ import { reconciliationService } from '../modules/orders/reconciliation.service'
 import { webhookService, type WebhookRun } from '../modules/orders/webhook.service';
 import { refundService } from '../modules/payments/refund/refund.service';
 import { listingReconciler } from '../modules/storefront/listingReconciler.service';
+import { ADMIN_JOB_MAX_TIMEOUT_SECONDS } from '../modules/jobs/adminJobKinds';
 
+import { ADMIN_JOB_LEASE_SECONDS, adminJobRunner, type AdminJobTick } from './adminJobRunner';
 import { JOB_CODES } from './codes';
 import type { JobDefinition } from './jobRunner';
 
@@ -133,6 +135,25 @@ export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
   run: async () => ({ ran: (await listingReconciler.run()).ran }),
 };
 
+/**
+ * A-132 (D12) - the admin jobs staff queued (`POST /api/v1/admin/jobs`): a dead worker's job is
+ * queued again, then the oldest queued job of a kind with none running is claimed and run, one per
+ * tick, on a lease of its own renewed between its batches (`adminJobRunner`).
+ */
+export const adminJobsJob: JobDefinition<AdminJobTick> = {
+  code: JOB_CODES.adminJobs,
+  description:
+    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection.',
+  intervalSeconds: 5,
+  jitterSeconds: 2,
+  // Each AdminJob row's own lease; a run is bounded by its kind's timeout.
+  leaseSeconds: ADMIN_JOB_LEASE_SECONDS,
+  timeoutSeconds: ADMIN_JOB_MAX_TIMEOUT_SECONDS,
+  batchSize: 1,
+  selfLeased: true,
+  run: (context) => adminJobRunner.tick(context.owner),
+};
+
 /** Every job the runner offers; a listing interval of 0 switches that one off. */
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
@@ -141,6 +162,7 @@ export function scheduledJobs(): JobDefinition<unknown, never>[] {
     paymentReconciliationJob as JobDefinition<unknown, never>,
     refundVerificationJob as JobDefinition<unknown, never>,
     checkoutSessionExpiryJob as JobDefinition<unknown, never>,
+    adminJobsJob as JobDefinition<unknown, never>,
   ];
   if (env.LISTING_RECONCILE_INTERVAL_SECONDS > 0) {
     jobs.push(listingReconcileJob as JobDefinition<unknown, never>);

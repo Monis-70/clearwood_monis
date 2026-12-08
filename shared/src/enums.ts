@@ -1701,3 +1701,17 @@ export const CONTENT_DEVICES = [...DEVICE_KINDS, 'ALL'] as const;
 export type ContentDevice = (typeof CONTENT_DEVICES)[number];
 export const ContentDevice = enumFrom(CONTENT_DEVICES);
 export const isContentDevice = guard(CONTENT_DEVICES);
+
+/* ----------------------------------------------- admin jobs (A-132, lead decision D12) */
+
+/** An admin job's life: QUEUED, then RUNNING, then SUCCEEDED or FAILED. */
+export const JOB_STATUSES = ['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED'] as const;
+export type JobStatus = (typeof JOB_STATUSES)[number];
+export const JobStatus = enumFrom(JOB_STATUSES);
+export const isJobStatus = guard(JOB_STATUSES);
+
+/** The long admin work the job runner does instead of a request (`POST /api/v1/admin/jobs`). */
+export const JOB_KINDS = ['collections.evaluate-all'] as const;
+export type JobKind = (typeof JOB_KINDS)[number];
+export const JobKind = enumFrom(JOB_KINDS);
+export const isJobKind = guard(JOB_KINDS);

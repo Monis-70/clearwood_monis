@@ -43,6 +43,11 @@ export const CASE_SENSITIVE_COLUMNS: CaseSensitiveColumn[] = [
   { table: 'CheckoutSession', column: 'quoteHash', why: 'quote digest' },
   { table: 'SplitAllocation', column: 'computedAtHash', why: 'split determinism digest' },
   { table: 'CodGuard', column: 'keyHash', why: 'digest of a key a COD cap counts, unique' },
+  {
+    table: 'AdminJob',
+    column: 'dedupeHash',
+    why: 'digest of a job kind and its options, unique while the job is queued or running',
+  },
 
   // --- credentials and signatures ---
   { table: 'AdminUser', column: 'passwordHash', why: 'argon2 hash' },

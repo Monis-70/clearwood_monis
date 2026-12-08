@@ -164,6 +164,8 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/enquiries',
       '/api/v1/admin/enquiries/assignees',
       '/api/v1/admin/enquiries/{id}',
+      '/api/v1/admin/jobs',
+      '/api/v1/admin/jobs/{id}',
       '/api/v1/admin/media',
       '/api/v1/admin/media-folders',
       '/api/v1/admin/media/config',

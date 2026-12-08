@@ -1,0 +1,458 @@
+import { createHash, randomBytes } from 'node:crypto';
+
+import request from 'supertest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { JOB_KINDS } from '@shared/enums';
+import { jobStatusDtoSchema } from '@shared/schemas/jobs';
+
+import { createApp } from '../src/app';
+import { prisma } from '../src/config/prisma';
+import { ADMIN_JOB_MAX_ATTEMPTS, adminJobRunner } from '../src/jobs/adminJobRunner';
+import { JOB_CODES } from '../src/jobs/codes';
+import { adminJobsJob, scheduledJobs } from '../src/jobs/definitions';
+import { runJob } from '../src/jobs/jobRunner';
+import { passwordService } from '../src/modules/auth/password.service';
+import { adminJobService } from '../src/modules/jobs/adminJob.service';
+import { adminJobKind } from '../src/modules/jobs/adminJobKinds';
+import { collectionRulesService } from '../src/modules/storefront/collectionRules.service';
+import { adminJobRepository } from '../src/repositories/adminJob.repository';
+import { AppError } from '../src/utils/AppError';
+
+/**
+ * A-132 (lead decision D12) - the job form. Long admin work is queued (`POST /admin/jobs`, 202 at
+ * once) and run by the `admin-jobs` job in the worker - never inside the request - one job of a
+ * kind at a time, on a lease of its own; the admin polls `GET /admin/jobs/{id}`. In these tests the
+ * worker's tick is run explicitly (`runJob(adminJobsJob)`), as the clearwood-worker would.
+ */
+
+const app = createApp();
+const API = '/api/v1';
+const PASSWORD = 'Rosewood-Teak-2026';
+const TAG = randomBytes(4).toString('hex');
+const KIND = 'collections.evaluate-all';
+
+interface Session {
+  cookie: string;
+  csrf: string;
+  id: string;
+}
+
+async function signIn(roleCode: string): Promise<Session> {
+  const email = `jobs.${roleCode.toLowerCase()}.${TAG}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
+  const user = await prisma.adminUser.create({
+    data: {
+      email,
+      name: `Jobs ${roleCode}`,
+      passwordHash: await passwordService.hash(PASSWORD),
+      status: 'ACTIVE',
+      roles: { create: { roleId: role.id } },
+    },
+  });
+
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: PASSWORD });
+  expect(login.status, JSON.stringify(login.body)).toBe(200);
+  const raw = login.headers['set-cookie'];
+  const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return {
+    id: user.id,
+    cookie: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+    csrf:
+      cookies
+        .find((cookie) => cookie.startsWith('cw_adm_csrf='))
+        ?.split(';')[0]
+        ?.split('=')[1] ?? '',
+  };
+}
+
+function as(session: Session) {
+  return {
+    post: (body: unknown, headers: Record<string, string> = {}) => {
+      let req = request(app)
+        .post(`${API}/admin/jobs`)
+        .set('Cookie', session.cookie)
+        .set('X-CSRF-Token', session.csrf);
+      for (const [name, value] of Object.entries(headers)) req = req.set(name, value);
+      return req.send(body as object);
+    },
+    get: (path: string) => request(app).get(`${API}/admin${path}`).set('Cookie', session.cookie),
+  };
+}
+
+/** The worker's tick, as the clearwood-worker runs it. */
+function workerTick(owner: string) {
+  return runJob(adminJobsJob, { owner });
+}
+
+/** Audit rows are written after the answer (fire-and-forget): wait for them, briefly. */
+async function eventually<T>(read: () => Promise<T>, done: (value: T) => boolean): Promise<T> {
+  let value = await read();
+  for (let attempt = 0; attempt < 40 && !done(value); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    value = await read();
+  }
+  return value;
+}
+
+/** Leaves no evaluate-all job queued or running, so the next test starts from nothing. */
+async function drain(): Promise<void> {
+  for (let tick = 0; tick < 5; tick += 1) {
+    const active = await prisma.adminJob.count({
+      where: { kind: KIND, status: { in: ['QUEUED', 'RUNNING'] } },
+    });
+    if (active === 0) return;
+    await adminJobRunner.tick(`drain-${tick}`);
+  }
+}
+
+let catalogManager: Session;
+let contentManager: Session;
+
+beforeAll(async () => {
+  catalogManager = await signIn('CATALOG_MANAGER');
+  contentManager = await signIn('CONTENT_MANAGER');
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await drain();
+});
+
+describe('the job form (A-132, D12)', () => {
+  it('answers 202 before the work runs; the worker runs it and the poll shows progress, then the result', async () => {
+    const realEvaluate = collectionRulesService.evaluate.bind(collectionRulesService);
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(collectionRulesService, 'evaluate').mockImplementation(async (id, options) => {
+      calls += 1;
+      if (calls === 2) await gate;
+      return realEvaluate(id, options);
+    });
+
+    const queued = await as(catalogManager).post({ kind: KIND });
+
+    expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+    expect(jobStatusDtoSchema.safeParse(queued.body.data).success).toBe(true);
+    expect(queued.body.data).toMatchObject({
+      kind: KIND,
+      status: 'QUEUED',
+      options: {},
+      progress: null,
+      startedAt: null,
+      finishedAt: null,
+      result: null,
+      error: null,
+    });
+    // Nothing ran inside the request.
+    expect(calls).toBe(0);
+    const id = queued.body.data.id as string;
+
+    // The worker runs it; the admin polls every few milliseconds here (every 2 s in the admin).
+    const tick = workerTick('worker-a');
+    const seen: { status: string; processed: number | null }[] = [];
+    let done: Record<string, unknown> | null = null;
+    for (let poll = 0; poll < 400 && !done; poll += 1) {
+      const answer = await as(catalogManager).get(`/jobs/${id}`);
+      expect(answer.status).toBe(200);
+      const job = answer.body.data as {
+        status: string;
+        progress: { processed: number; total: number } | null;
+      };
+      seen.push({ status: job.status, processed: job.progress?.processed ?? null });
+      if (job.status === 'RUNNING' && job.progress?.processed === 1) release();
+      if (job.status === 'SUCCEEDED' || job.status === 'FAILED') done = answer.body.data;
+      else await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    release();
+    const run = await tick;
+
+    expect(seen).toContainEqual({ status: 'RUNNING', processed: 1 });
+    expect(done).not.toBeNull();
+    expect(jobStatusDtoSchema.safeParse(done).success).toBe(true);
+    const finished = done as {
+      status: string;
+      progress: { processed: number; total: number };
+      result: { evaluated: { collectionId: string }[]; failed: unknown[] };
+      error: unknown;
+      startedAt: string | null;
+      finishedAt: string | null;
+    };
+    expect(finished.status).toBe('SUCCEEDED');
+    // G1: there was more than one collection to evaluate, and every one was.
+    expect(finished.progress.total).toBeGreaterThan(1);
+    expect(finished.progress.processed).toBe(finished.progress.total);
+    expect(finished.result.evaluated).toHaveLength(finished.progress.total);
+    expect(finished.result.failed).toEqual([]);
+    expect(finished.error).toBeNull();
+    expect(finished.startedAt).not.toBeNull();
+    expect(finished.finishedAt).not.toBeNull();
+    expect(run.result?.ran).toEqual({ id, kind: KIND, outcome: 'SUCCEEDED' });
+
+    // The runner's metric is on its MaintenanceTask row.
+    const task = await prisma.maintenanceTask.findUniqueOrThrow({
+      where: { name: JOB_CODES.adminJobs },
+    });
+    expect(task.runCount).toBeGreaterThanOrEqual(1);
+    expect(JSON.parse(task.lastResultJson!)).toMatchObject({ ran: { id, outcome: 'SUCCEEDED' } });
+  });
+
+  it("refuses an admin without the kind's permission (403), an unknown kind and a stray option (422)", async () => {
+    const before = await prisma.adminJob.count();
+
+    const refused = await as(contentManager).post({ kind: KIND });
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toMatchObject({
+      code: 'FORBIDDEN',
+      details: { required: ['catalog.collection.update'] },
+    });
+    expect((await as(contentManager).get('/jobs')).status).toBe(403);
+    expect(
+      await eventually(
+        () =>
+          prisma.auditLog.count({
+            where: { actorId: contentManager.id, action: 'PERMISSION_DENIED' },
+          }),
+        (count) => count >= 2,
+      ),
+    ).toBeGreaterThanOrEqual(2);
+
+    for (const body of [
+      { kind: 'nothing.like.this' },
+      { kind: KIND, options: { force: true } },
+      { options: {} },
+      { kind: KIND, extra: 1 },
+    ]) {
+      const invalid = await as(catalogManager).post(body);
+      expect(invalid.status, JSON.stringify(body)).toBe(422);
+      expect(invalid.body.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    expect((await as(catalogManager).get('/jobs/cnosuchjob0000000000000000')).status).toBe(404);
+    expect((await as(catalogManager).get('/jobs?sort=kind')).status).toBe(422);
+    expect(await prisma.adminJob.count()).toBe(before);
+  });
+
+  it('answers a second request for the same work with the job already queued, even two at once', async () => {
+    const before = await prisma.adminJob.count();
+
+    const [first, second] = await Promise.all([
+      as(catalogManager).post({ kind: KIND }),
+      as(catalogManager).post({ kind: KIND, options: {} }),
+    ]);
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    expect(second.body.data.id).toBe(first.body.data.id);
+    expect(await prisma.adminJob.count()).toBe(before + 1);
+
+    // Both requests are audited; one of them queued the job.
+    const audited = await eventually(
+      () =>
+        prisma.auditLog.findMany({
+          where: { entity: 'AdminJob', entityId: first.body.data.id, action: 'CREATE' },
+        }),
+      (rows) => rows.length >= 2,
+    );
+    expect(audited.map((row) => JSON.parse(row.meta!).queued).sort()).toEqual([false, true]);
+
+    // A retried request with its Idempotency-Key replays the answer it got.
+    const key = `jobs-${TAG}-replay`;
+    const keyed = await as(catalogManager).post({ kind: KIND }, { 'Idempotency-Key': key });
+    const replayed = await as(catalogManager).post({ kind: KIND }, { 'Idempotency-Key': key });
+    expect(replayed.status).toBe(202);
+    expect(replayed.headers['idempotent-replay']).toBe('true');
+    expect(replayed.body.data.id).toBe(keyed.body.data.id);
+
+    // Once the work has run, asking again queues it anew.
+    expect((await workerTick('worker-b')).result?.ran?.outcome).toBe('SUCCEEDED');
+    const again = await as(catalogManager).post({ kind: KIND });
+    expect(again.status).toBe(202);
+    expect(again.body.data.id).not.toBe(first.body.data.id);
+    expect(again.body.data.status).toBe('QUEUED');
+  });
+
+  it('runs one job of a kind at a time, however many runners race for it', async () => {
+    // Two queued jobs of one kind (as two requests with different options would leave).
+    const queue = (seed: string) =>
+      adminJobRepository.queue({
+        kind: KIND,
+        optionsJson: '{}',
+        dedupeHash: createHash('sha256').update(`${TAG}:${seed}`).digest('hex'),
+        requestedById: null,
+      });
+    const one = await queue('race-one');
+    const two = await queue('race-two');
+
+    const realEvaluate = collectionRulesService.evaluate.bind(collectionRulesService);
+    let inside!: () => void;
+    const running = new Promise<void>((resolve) => (inside = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    vi.spyOn(collectionRulesService, 'evaluate').mockImplementation(async (id, options) => {
+      calls += 1;
+      if (calls === 1) {
+        inside();
+        await gate;
+      }
+      return realEvaluate(id, options);
+    });
+
+    const ticks = [adminJobRunner.tick('runner-a'), adminJobRunner.tick('runner-b')];
+    await running;
+    // The runner that did not get the kind has nothing to run; the other is mid-job.
+    const loser = await Promise.race(ticks);
+    expect(loser.ran).toBeNull();
+
+    const rows = await prisma.adminJob.findMany({ where: { id: { in: [one.id, two.id] } } });
+    expect(rows.map((row) => row.status).sort()).toEqual(['QUEUED', 'RUNNING']);
+    expect(rows.find((row) => row.status === 'RUNNING')).toMatchObject({
+      runningKind: KIND,
+      attempts: 1,
+    });
+
+    release();
+    const results = await Promise.all(ticks);
+    expect(results.filter((tick) => tick.ran?.outcome === 'SUCCEEDED')).toHaveLength(1);
+
+    // The other job runs on a later tick, never beside the first.
+    const later = await adminJobRunner.tick('runner-b');
+    expect(later.ran?.outcome).toBe('SUCCEEDED');
+    expect(
+      (await prisma.adminJob.findMany({ where: { id: { in: [one.id, two.id] } } })).map(
+        (row) => row.status,
+      ),
+    ).toEqual(['SUCCEEDED', 'SUCCEEDED']);
+  });
+
+  it("queues a dead worker's job again, and gives it up once its workers died on every attempt", async () => {
+    const { job } = await adminJobService.enqueue({ kind: KIND, options: {}, requestedById: null });
+    // A worker took it and died: its lease ran out a second ago.
+    expect(
+      await adminJobRepository.claim(
+        job.id,
+        KIND,
+        'worker-that-died',
+        new Date(Date.now() - 61_000),
+        new Date(Date.now() - 1_000),
+      ),
+    ).toBe(true);
+
+    const tick = await adminJobRunner.tick('worker-alive');
+    expect(tick.requeued).toBe(1);
+    expect(tick.ran).toEqual({ id: job.id, kind: KIND, outcome: 'SUCCEEDED' });
+    expect(await prisma.adminJob.findUniqueOrThrow({ where: { id: job.id } })).toMatchObject({
+      status: 'SUCCEEDED',
+      attempts: 2,
+      leaseOwner: null,
+      runningKind: null,
+      dedupeHash: null,
+    });
+
+    const { job: doomed } = await adminJobService.enqueue({
+      kind: KIND,
+      options: {},
+      requestedById: null,
+    });
+    expect(doomed.id).not.toBe(job.id);
+    await adminJobRepository.claim(
+      doomed.id,
+      KIND,
+      'worker-that-died',
+      new Date(Date.now() - 61_000),
+      new Date(Date.now() - 1_000),
+    );
+    await prisma.adminJob.update({
+      where: { id: doomed.id },
+      data: { attempts: ADMIN_JOB_MAX_ATTEMPTS },
+    });
+
+    const given = await adminJobRunner.tick('worker-alive');
+    expect(given.givenUp).toBe(1);
+    expect(given.ran).toBeNull();
+    const failed = await as(catalogManager).get(`/jobs/${doomed.id}`);
+    expect(failed.body.data).toMatchObject({
+      status: 'FAILED',
+      error: { code: 'JOB_WORKER_LOST' },
+    });
+    expect(await prisma.adminJob.findUniqueOrThrow({ where: { id: doomed.id } })).toMatchObject({
+      runningKind: null,
+      dedupeHash: null,
+      leaseOwner: null,
+    });
+  });
+
+  it("finishes past one collection's failure, and fails the job with a stable code that names it", async () => {
+    const realEvaluate = collectionRulesService.evaluate.bind(collectionRulesService);
+    let failedId: string | null = null;
+    vi.spyOn(collectionRulesService, 'evaluate').mockImplementation(async (id, options) => {
+      if (!failedId) {
+        failedId = id;
+        throw new AppError(422, 'COLLECTION_RULES_INVALID', 'The stored rules are not valid');
+      }
+      return realEvaluate(id, options);
+    });
+
+    const queued = await as(catalogManager).post({ kind: KIND });
+    await workerTick('worker-c');
+    const job = (await as(catalogManager).get(`/jobs/${queued.body.data.id}`)).body.data;
+
+    expect(job.status).toBe('FAILED');
+    expect(job.error.code).toBe('COLLECTIONS_NOT_EVALUATED');
+    expect(job.result.failed).toEqual([
+      {
+        collectionId: failedId,
+        code: 'COLLECTION_RULES_INVALID',
+        message: 'The stored rules are not valid',
+      },
+    ]);
+    // G1: the others were evaluated, every one of them.
+    expect(job.result.evaluated.length).toBeGreaterThan(0);
+    expect(job.result.evaluated.length).toBe(job.progress.total - 1);
+  });
+
+  it('stops a run past its time at its next batch, as JOB_TIMED_OUT', async () => {
+    const definition = adminJobKind(KIND)!;
+    const timeoutSeconds = definition.timeoutSeconds;
+    definition.timeoutSeconds = 0;
+    try {
+      const queued = await as(catalogManager).post({ kind: KIND });
+      await workerTick('worker-d');
+
+      const job = (await as(catalogManager).get(`/jobs/${queued.body.data.id}`)).body.data;
+      expect(job.status).toBe('FAILED');
+      expect(job.error.code).toBe('JOB_TIMED_OUT');
+      // It stopped after the first collection, and says how far it got.
+      expect(job.progress.processed).toBe(1);
+      expect(job.progress.total).toBeGreaterThan(1);
+    } finally {
+      definition.timeoutSeconds = timeoutSeconds;
+    }
+  });
+
+  it('lists the jobs of the kinds the caller holds, newest first and paged', async () => {
+    for (let index = 0; index < 3; index += 1) {
+      await as(catalogManager).post({ kind: KIND });
+      await workerTick(`worker-list-${index}`);
+    }
+
+    const page = await as(catalogManager).get(`/jobs?kind=${KIND}&status=SUCCEEDED&limit=2`);
+    expect(page.status).toBe(200);
+    expect(page.body.data).toHaveLength(2);
+    expect(page.body.meta).toMatchObject({ page: 1, limit: 2, hasNext: true });
+    expect(page.body.meta.total).toBeGreaterThanOrEqual(3);
+    const queuedAt = (page.body.data as { queuedAt: string }[]).map((job) => job.queuedAt);
+    expect([...queuedAt].sort().reverse()).toEqual(queuedAt);
+    for (const job of page.body.data) {
+      expect(jobStatusDtoSchema.safeParse(job).success).toBe(true);
+      expect(job).toMatchObject({ kind: KIND, status: 'SUCCEEDED' });
+    }
+
+    // Every kind is a kind the job runner offers to run.
+    expect(scheduledJobs().map((job) => job.code)).toContain(JOB_CODES.adminJobs);
+    expect(JOB_KINDS).toContain(KIND);
+  });
+});

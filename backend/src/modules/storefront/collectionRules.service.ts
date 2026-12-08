@@ -311,17 +311,30 @@ export const collectionRulesService = {
     };
   },
 
-  /** Every AUTOMATIC collection, in one pass. Run at seed time and on demand. */
-  async evaluateAll(): Promise<CollectionEvaluationDto[]> {
+  /**
+   * Every AUTOMATIC collection, in one pass. Run at seed time, on demand and by the job runner
+   * (A-132), which renews its lease (`keepAlive`) and records progress between collections. One
+   * collection's failure is logged (and handed to `failed`) and never stops the others.
+   */
+  async evaluateAll(
+    hooks: {
+      keepAlive?: () => Promise<void>;
+      progress?: (processed: number, total: number) => Promise<void>;
+      failed?: (collectionId: string, error: unknown) => void;
+    } = {},
+  ): Promise<CollectionEvaluationDto[]> {
     const collections = await storefrontRepository.findAutomaticCollectionIds();
 
     const results: CollectionEvaluationDto[] = [];
-    for (const collection of collections) {
+    for (const [index, collection] of collections.entries()) {
       try {
         results.push(await this.evaluate(collection.id));
       } catch (error) {
         logger.warn({ err: error, collectionId: collection.id }, 'collection evaluation failed');
+        hooks.failed?.(collection.id, error);
       }
+      await hooks.progress?.(index + 1, collections.length);
+      await hooks.keepAlive?.();
     }
     return results;
   },
