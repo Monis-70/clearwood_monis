@@ -413,6 +413,8 @@ Content-Type: application/json
 ### (30) from this client in all - so nobody else can use up this number's codes; every client
 ### together stops at OTP_DESTINATION_MAX_PER_HOUR (20), and staff holding order.customer.read then
 ### see OTP_CEILING_REACHED on GET /admin/payments/attention. Each refusal is 429 OTP_RATE_LIMITED.
+### The cooldown and the budgets hold for requests sent at once: a send decides and writes its code
+### under a lock of its number and its client (S3).
 POST {{api}}/auth/otp/request
 Content-Type: application/json
 
