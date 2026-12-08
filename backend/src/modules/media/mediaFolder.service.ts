@@ -6,7 +6,7 @@ import type { MediaFolderDto } from '@shared/types/media';
 
 import { runInTransaction } from '../../events/outbox';
 import { mediaFolderRepository } from '../../repositories/mediaFolder.repository';
-import { AppError } from '../../utils/AppError';
+import { AppError, isAppError } from '../../utils/AppError';
 import {
   assertDepthWithinCap,
   assertNoCycle,
@@ -33,6 +33,18 @@ function loader(client?: Prisma.TransactionClient) {
       ? { id: row.id, slug: row.slug, parentId: row.parentId, path: row.path, depth: row.depth }
       : null;
   };
+}
+
+/** An upload names its folders in `folderPath`: a segment that makes no slug is refused there. */
+async function uploadFolderSlug(segment: string): Promise<string> {
+  try {
+    return await ensureUniqueSlug(mediaFolderRepository, segment);
+  } catch (error) {
+    if (isAppError(error) && error.code === 'VALIDATION_ERROR') {
+      throw AppError.validation(error.message, { value: segment, field: 'folderPath' });
+    }
+    throw error;
+  }
 }
 
 function toDto(
@@ -102,7 +114,7 @@ export const mediaFolderService = {
 
         current = await mediaFolderRepository.create({
           name: segment,
-          slug: await ensureUniqueSlug(mediaFolderRepository, segment),
+          slug: await uploadFolderSlug(segment),
           parentId,
           path: segmentPath,
           depth,

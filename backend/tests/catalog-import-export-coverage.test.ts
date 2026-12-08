@@ -727,6 +727,33 @@ describe('reading an import file', () => {
   });
 });
 
+describe('a name with no letter or digit, in the admin API', () => {
+  it('is refused with 422 on slug when a slug would be made from it, never a 500', async () => {
+    const before = await Promise.all([prisma.product.count(), prisma.category.count()]);
+    for (const [url, body] of [
+      ['/admin/catalog/products', { sku: `IX-BANGS-${TAG}`, name: '!!' }],
+      ['/admin/catalog/categories', { name: '!!' }],
+    ] as const) {
+      const refused = await post(url).send(body);
+      expect(refused.status, url).toBe(422);
+      expect(refused.body.error, url).toMatchObject({
+        code: 'VALIDATION_ERROR',
+        message: '"!!" has no letter or digit to make a slug from',
+        details: { value: '!!', field: 'slug' },
+      });
+    }
+    expect(await Promise.all([prisma.product.count(), prisma.category.count()])).toEqual(before);
+
+    // With a slug of its own, the same name is taken.
+    const named = await post('/admin/catalog/categories').send({
+      name: '!!',
+      slug: `ix-bangs-${tag}`,
+    });
+    expect(named.status, JSON.stringify(named.body)).toBe(201);
+    expect(named.body.data).toMatchObject({ name: '!!', slug: `ix-bangs-${tag}` });
+  });
+});
+
 describe('number cells', () => {
   it('refuse at the dry run, on their column, a number past the admin API limits or the column', async () => {
     const host = await product('num-host');

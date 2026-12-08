@@ -208,6 +208,30 @@ describe('the media folder tree', () => {
     expect(second.id).not.toBe(first.id);
   });
 
+  it('refuses a name with no letter or digit to make a slug from with 422 on slug, never a 500', async () => {
+    const before = await prisma.mediaFolder.count();
+    const refused = await write('post', '/media-folders', { name: '!!' });
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: '"!!" has no letter or digit to make a slug from',
+      details: { value: '!!', field: 'slug' },
+    });
+    expect(await prisma.mediaFolder.count()).toBe(before);
+
+    // Given a slug of its own, the same name is taken.
+    const named = await write('post', '/media-folders', { name: '!!', slug: `bangs-${tag}` });
+    expect(named.status, JSON.stringify(named.body)).toBe(201);
+    expect(named.body.data).toMatchObject({ name: '!!', slug: `bangs-${tag}` });
+
+    // An upload that names such a folder is refused on the field it named it in.
+    await expect(mediaFolderService.resolveByPath('!!!')).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'VALIDATION_ERROR',
+      details: { value: '!!!', field: 'folderPath' },
+    });
+  });
+
   it('refuses an unknown parent with 404, and a folder below the depth cap with 422 on parentId', async () => {
     const orphan = await write('post', '/media-folders', {
       name: `Cov Orphan ${tag}`,
