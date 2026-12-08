@@ -2337,57 +2337,57 @@ The guest COD caps (2, 2, 3, 5) were raised through the admin API for the Phase 
 
 **Checklist** (status: pending, in progress, or done with its commits):
 
-| Item | What                                                                  | Status                           |
-| ---- | --------------------------------------------------------------------- | -------------------------------- |
-| 0.1  | Land Phase 3                                                          | done (pushed `a143814..4ef517f`) |
-| 0.2  | The `phase45` worktree; baseline gates                                | in progress                      |
-| 0.3  | AUDIT §3 re-plan (D1), D2 – D12, this checklist                       | in progress                      |
-| 0.4  | The register: new BC ids                                              | pending                          |
-| 0.5  | Handoff pins                                                          | pending                          |
-| A1   | Time in IST (A-035, A-082)                                            | pending                          |
-| A2   | Errors (A-053; UX-58 `details.field`)                                 | pending                          |
-| A3   | Request context (A-023)                                               | pending                          |
-| A4   | Fail-closed environment (A-022)                                       | pending                          |
-| A5   | Dependencies (A-024)                                                  | pending                          |
-| A6   | The outbox (A-129, D4)                                                | pending                          |
-| A7   | Jobs and deadlines (A-132, D12)                                       | pending                          |
-| A8   | Lifecycle: purges and reapers (A-114, A-028 purges)                   | pending                          |
-| B1   | Transition tables and allowed actions (A-077, D10, UX-03, UX-45)      | pending                          |
-| B2   | Shipment writes (A-041, A-042, A-043)                                 | pending                          |
-| B3   | Shipment follow-through (A-084, A-085, A-087, A-088, A-090)           | pending                          |
-| B4   | One-dialog manual shipment (UX-46)                                    | pending                          |
-| B5   | Settings and the courier seed (A-185, A-089 LIVE part)                | pending                          |
-| B6   | Delivery areas (A-152, BC-44)                                         | pending                          |
-| B7   | Public tracking (`PublicShipmentTrackingDto`)                         | pending                          |
-| C1   | Staff-raised returns (A-047, A-081, A-186)                            | pending                          |
-| C2   | A-048, A-165                                                          | pending                          |
-| C3   | The shopper's read-only `returns` summary (D2)                        | pending                          |
-| C4   | One tax invoice per order (A-079); the COD confirmation email (A-183) | pending                          |
-| D1   | Sign-in throttling (A-020, D5)                                        | pending                          |
-| D2   | Per-realm origins (A-021)                                             | pending                          |
-| D3   | Generated codes (A-182)                                               | pending                          |
-| D4   | Sessions (A-178, UX-77)                                               | pending                          |
-| D5   | Customers in the admin (UX-66, UX-15, BC-45)                          | pending                          |
-| D6   | Enquiries and erasure (A-179, D8)                                     | pending                          |
-| E1   | A-049, A-050                                                          | pending                          |
-| E2   | A-092 – A-097, A-025                                                  | pending                          |
-| E3   | Cart clean-up as a job (A-051, A-116, A-172, A-028 cart part, A-168)  | pending                          |
-| E4   | Recently viewed through the API (A-169)                               | pending                          |
-| F1   | A-098, A-099, A-100, A-105                                            | pending                          |
-| F2   | Create-only seeds (A-121)                                             | pending                          |
-| F3   | Discount rules (A-167, D6), A-146, A-171                              | pending                          |
-| F4   | Versions (A-170; collection membership)                               | pending                          |
-| F5   | UX-54, UX-71                                                          | pending                          |
-| F6   | A-055; renditions (D9)                                                | pending                          |
-| F7   | Popularity as a job (A-187)                                           | pending                          |
-| G1   | CMS drafts (A-052, A-074, D3); UX-63, UX-56                           | pending                          |
-| G2   | Publish means live now (A-101, UX-34)                                 | pending                          |
-| G3   | The search rebuild as a job (A-054); UX-22                            | pending                          |
-| G4   | Shared CMS, content and settings DTOs (A-151, BC-39)                  | pending                          |
-| H1   | The audit trail (A-128, UX-76)                                        | pending                          |
-| H2   | Sort allowlists and paging (A-106, A-115)                             | pending                          |
-| H3   | Exports (A-175, D7), A-150                                            | pending                          |
-| H4   | UX-16, UX-75, UX-62                                                   | pending                          |
+| Item | What                                                                  | Status                                                                                                                   |
+| ---- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 0.1  | Land Phase 3                                                          | done (pushed `a143814..4ef517f`)                                                                                         |
+| 0.2  | The `phase45` worktree; baseline gates                                | done (from `4ef517f`: typecheck, lint, format; 1,814 passed and 8 skipped in 118 files with real Redis; 90.5 % of lines) |
+| 0.3  | AUDIT §3 re-plan (D1), D2 – D12, this checklist                       | done `f349e15`                                                                                                           |
+| 0.4  | The register: new BC ids                                              | done (this commit: BC-46 – BC-64)                                                                                        |
+| 0.5  | Handoff pins                                                          | pending                                                                                                                  |
+| A1   | Time in IST (A-035, A-082)                                            | pending                                                                                                                  |
+| A2   | Errors (A-053; UX-58 `details.field`)                                 | pending                                                                                                                  |
+| A3   | Request context (A-023)                                               | pending                                                                                                                  |
+| A4   | Fail-closed environment (A-022)                                       | pending                                                                                                                  |
+| A5   | Dependencies (A-024)                                                  | pending                                                                                                                  |
+| A6   | The outbox (A-129, D4)                                                | pending                                                                                                                  |
+| A7   | Jobs and deadlines (A-132, D12)                                       | pending                                                                                                                  |
+| A8   | Lifecycle: purges and reapers (A-114, A-028 purges)                   | pending                                                                                                                  |
+| B1   | Transition tables and allowed actions (A-077, D10, UX-03, UX-45)      | pending                                                                                                                  |
+| B2   | Shipment writes (A-041, A-042, A-043)                                 | pending                                                                                                                  |
+| B3   | Shipment follow-through (A-084, A-085, A-087, A-088, A-090)           | pending                                                                                                                  |
+| B4   | One-dialog manual shipment (UX-46)                                    | pending                                                                                                                  |
+| B5   | Settings and the courier seed (A-185, A-089 LIVE part)                | pending                                                                                                                  |
+| B6   | Delivery areas (A-152, BC-44)                                         | pending                                                                                                                  |
+| B7   | Public tracking (`PublicShipmentTrackingDto`)                         | pending                                                                                                                  |
+| C1   | Staff-raised returns (A-047, A-081, A-186)                            | pending                                                                                                                  |
+| C2   | A-048, A-165                                                          | pending                                                                                                                  |
+| C3   | The shopper's read-only `returns` summary (D2)                        | pending                                                                                                                  |
+| C4   | One tax invoice per order (A-079); the COD confirmation email (A-183) | pending                                                                                                                  |
+| D1   | Sign-in throttling (A-020, D5)                                        | pending                                                                                                                  |
+| D2   | Per-realm origins (A-021)                                             | pending                                                                                                                  |
+| D3   | Generated codes (A-182)                                               | pending                                                                                                                  |
+| D4   | Sessions (A-178, UX-77)                                               | pending                                                                                                                  |
+| D5   | Customers in the admin (UX-66, UX-15, BC-45)                          | pending                                                                                                                  |
+| D6   | Enquiries and erasure (A-179, D8)                                     | pending                                                                                                                  |
+| E1   | A-049, A-050                                                          | pending                                                                                                                  |
+| E2   | A-092 – A-097, A-025                                                  | pending                                                                                                                  |
+| E3   | Cart clean-up as a job (A-051, A-116, A-172, A-028 cart part, A-168)  | pending                                                                                                                  |
+| E4   | Recently viewed through the API (A-169)                               | pending                                                                                                                  |
+| F1   | A-098, A-099, A-100, A-105                                            | pending                                                                                                                  |
+| F2   | Create-only seeds (A-121)                                             | pending                                                                                                                  |
+| F3   | Discount rules (A-167, D6), A-146, A-171                              | pending                                                                                                                  |
+| F4   | Versions (A-170; collection membership)                               | pending                                                                                                                  |
+| F5   | UX-54, UX-71                                                          | pending                                                                                                                  |
+| F6   | A-055; renditions (D9)                                                | pending                                                                                                                  |
+| F7   | Popularity as a job (A-187)                                           | pending                                                                                                                  |
+| G1   | CMS drafts (A-052, A-074, D3); UX-63, UX-56                           | pending                                                                                                                  |
+| G2   | Publish means live now (A-101, UX-34)                                 | pending                                                                                                                  |
+| G3   | The search rebuild as a job (A-054); UX-22                            | pending                                                                                                                  |
+| G4   | Shared CMS, content and settings DTOs (A-151, BC-39)                  | pending                                                                                                                  |
+| H1   | The audit trail (A-128, UX-76)                                        | pending                                                                                                                  |
+| H2   | Sort allowlists and paging (A-106, A-115)                             | pending                                                                                                                  |
+| H3   | Exports (A-175, D7), A-150                                            | pending                                                                                                                  |
+| H4   | UX-16, UX-75, UX-62                                                   | pending                                                                                                                  |
 
 ---
 
