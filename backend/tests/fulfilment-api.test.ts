@@ -524,6 +524,7 @@ describe('the customer surface', () => {
       estimatedDeliveryAt: true,
       shippedAt: true,
       deliveredAt: true,
+      trackingUrl: true,
       items: true,
       timeline: true,
     } satisfies Record<keyof ShipmentTrackingDto, true>;

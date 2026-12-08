@@ -47,6 +47,33 @@ export const shipmentPackageSchema = z.object({
   packagingType: z.enum(PACKAGING_TYPES).optional(),
 });
 
+/**
+ * B4 (UX-46) - a docket or air waybill number as couriers print it, trimmed and upper-cased
+ * (couriers read them without regard to case, and the same docket typed twice must compare equal):
+ * a letter or a digit first, then letters, digits, spaces and `. / _ -`.
+ */
+export const awbNumberSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .min(3)
+  .max(60)
+  .regex(
+    /^[A-Z0-9][A-Z0-9 ./_-]*$/,
+    'An AWB is letters, digits, spaces and . / _ - only, starting with a letter or a digit',
+  );
+
+/** B4 - the page where the customer follows a hand-arranged parcel: an https link only. */
+export const trackingUrlSchema = z
+  .string()
+  .trim()
+  .max(500)
+  .url()
+  .refine((value) => /^https:\/\//i.test(value), 'A tracking link must start with https://');
+
+/** B4 - the fields that book a manual parcel in the same call that drafts it. */
+const ONE_STEP_BOOKING = ['courierName', 'awbNumber', 'trackingUrl'] as const;
+
 export const shipmentCreateSchema = z
   .object({
     /** Omitted means "everything still unfulfilled". */
@@ -56,11 +83,55 @@ export const shipmentCreateSchema = z
     package: shipmentPackageSchema.optional(),
     /** Skip the provider entirely and record a shipment somebody arranged by hand. */
     manual: z.boolean().default(false),
+    /**
+     * B4 (UX-46) - a manual parcel booked in the same call: the courier it went with and its docket
+     * (both or neither), and optionally where the customer can follow it. The parcel is then
+     * packed and booked at once (AWB_ASSIGNED); without them it stays a DRAFT for the AWB route.
+     */
+    courierName: z.string().trim().min(2).max(80).optional(),
+    awbNumber: awbNumberSchema.optional(),
+    trackingUrl: trackingUrlSchema.optional(),
     courierId: z.string().trim().max(60).optional(),
     note: z.string().trim().max(500).optional(),
   })
   .strict();
 export type ShipmentCreateInput = z.infer<typeof shipmentCreateSchema>;
+
+/**
+ * B4 (UX-46) - what `POST /admin/orders/{orderNumber}/shipments` validates: the object above, and
+ * the one-step booking's rule - `courierName` and `awbNumber` together (a `trackingUrl` with
+ * them), and only on a manual shipment; each refusal names its field. Kept apart so
+ * `shipmentCreateSchema` stays an object a form can extend.
+ */
+export const shipmentCreateBodySchema = shipmentCreateSchema.superRefine((value, ctx) => {
+  const booking = ONE_STEP_BOOKING.filter((key) => value[key] !== undefined);
+  if (booking.length === 0) return;
+
+  if (!value.manual) {
+    for (const key of booking) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key],
+        message: 'Only a manual shipment is booked here: a courier booking assigns its own AWB',
+      });
+    }
+    return;
+  }
+  if (!value.courierName) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['courierName'],
+      message: 'An AWB needs the courier it belongs to',
+    });
+  }
+  if (!value.awbNumber) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['awbNumber'],
+      message: 'A courier and a tracking link go with the AWB they belong to',
+    });
+  }
+});
 
 export const serviceabilityQuerySchema = z
   .object({
@@ -77,8 +148,11 @@ export type ServiceabilityQuery = z.infer<typeof serviceabilityQuerySchema>;
 export const assignAwbSchema = z
   .object({
     courierId: z.string().trim().min(1).max(60).optional(),
-    /** Recording an AWB that was arranged outside the system. */
-    manualAwb: z.string().trim().min(3).max(60).optional(),
+    /**
+     * Recording an AWB that was arranged outside the system: trimmed and upper-cased, as the
+     * one-step booking keeps it (B4).
+     */
+    manualAwb: awbNumberSchema.optional(),
     manualCourierName: z.string().trim().min(2).max(80).optional(),
   })
   .strict()

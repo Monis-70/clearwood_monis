@@ -82,6 +82,29 @@ export const shipmentRepository = {
     return _max.deliveredAt ?? null;
   },
 
+  /**
+   * B4 - the live parcel that already carries this docket for this courier (the courier's name
+   * compared without regard to case), other than `exceptId`. A cancelled parcel released its
+   * docket. A LOCKING read, so it sees every commit whatever the caller's transaction read before:
+   * the caller holds the provider's lock (`shippingProviderRepository.lockByCodeIn`), which every
+   * manual docket write takes, so of two parcels booking one docket the second sees the first.
+   */
+  async awbHolderIn(
+    tx: Prisma.TransactionClient,
+    holder: { providerCode: string; courierName: string; awbNumber: string; exceptId: string },
+  ): Promise<{ shipmentNumber: string; orderId: string } | null> {
+    const rows = await tx.$queryRaw<{ shipmentNumber: string; orderId: string }[]>`
+      SELECT shipmentNumber, orderId FROM Shipment
+      WHERE awbNumber = ${holder.awbNumber}
+        AND providerCode = ${holder.providerCode}
+        AND providerCourierName = ${holder.courierName}
+        AND status <> 'CANCELLED'
+        AND id <> ${holder.exceptId}
+      LIMIT 1
+      FOR SHARE`;
+    return rows[0] ?? null;
+  },
+
   create(
     data: Prisma.ShipmentCreateInput,
     tx: Prisma.TransactionClient = prisma,
@@ -346,6 +369,14 @@ export type ProviderWithConfigs = Prisma.ShippingProviderGetPayload<{
 export const shippingProviderRepository = {
   findByCode(code: string): Promise<ProviderWithConfigs | null> {
     return prisma.shippingProvider.findUnique({ where: { code }, include: withConfigs });
+  },
+
+  /**
+   * B4 - takes the provider's row lock for the rest of the caller's transaction: every manual
+   * docket written for its parcels queues on it, after the order's lock (always first).
+   */
+  async lockByCodeIn(tx: Prisma.TransactionClient, code: string): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM ShippingProvider WHERE code = ${code} FOR UPDATE`;
   },
 
   findById(id: string): Promise<ProviderWithConfigs | null> {

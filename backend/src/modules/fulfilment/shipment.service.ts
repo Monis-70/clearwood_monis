@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client';
+import { z } from 'zod';
 
 import type { OrderStatus, ShipmentEventSource, ShipmentStatus } from '@shared/enums';
 import type {
@@ -22,10 +23,12 @@ import {
   pickupLocationRepository,
   shipmentEventRepository,
   shipmentRepository,
+  shippingProviderRepository,
   type ShipmentWithDetail,
 } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
+import { jsonColumn } from '../../utils/jsonColumn';
 import type { RequestContext } from '../../utils/requestContext';
 import { auditService } from '../auth/audit.service';
 import { notificationService } from '../notifications/notification.service';
@@ -129,6 +132,28 @@ export interface ShipmentMove {
    * update reads the parcel again and makes the move only if it still can (`reevaluate`).
    */
   onLostRace?: 'refuse' | 'reevaluate';
+  /**
+   * B4 - what must still hold, under the order's lock, before the parcel moves (a docket no other
+   * live parcel carries). It throws to refuse, and then nothing is written.
+   */
+  guard?: (tx: Prisma.TransactionClient) => Promise<void>;
+}
+
+/** B4 (UX-46) - a docket somebody arranged by hand, and where the customer can follow it. */
+interface ManualDocket {
+  awbNumber: string;
+  courierName: string | null;
+  trackingUrl: string | null;
+}
+
+/** B4 - what a parcel keeps in `providerMetadataJson` (D3): the tracking link staff gave. */
+const shipmentMetadata = jsonColumn(
+  z.object({ trackingUrl: z.string().url().optional() }).passthrough(),
+  'Shipment.providerMetadataJson',
+);
+
+function trackingUrlOf(shipment: { providerMetadataJson: string | null }): string | null {
+  return shipmentMetadata.parseOrNull(shipment.providerMetadataJson)?.trackingUrl ?? null;
 }
 
 /** Moves the audit trail flags: a parcel stopped, or gone. */
@@ -272,6 +297,8 @@ export const shipmentService = {
         (ndr) => ndr.status === 'OPEN' || ndr.status === 'ACTION_REQUESTED',
       ).length,
       createdAt: shipment.createdAt.toISOString(),
+      // B4 (UX-46) - the courier's page staff gave for a hand-arranged parcel.
+      trackingUrl: trackingUrlOf(shipment),
       // D10 - what staff can do to this parcel now, from the shipment table.
       allowedActions: shipmentAllowedActions(shipment),
     };
@@ -292,6 +319,7 @@ export const shipmentService = {
       estimatedDeliveryAt: shipment.estimatedDeliveryAt?.toISOString() ?? null,
       shippedAt: shipment.shippedAt?.toISOString() ?? null,
       deliveredAt: shipment.deliveredAt?.toISOString() ?? null,
+      trackingUrl: trackingUrlOf(shipment),
       items: shipment.items.map((item) => ({
         qty: item.qty,
         sku: item.sku,
@@ -503,9 +531,25 @@ export const shipmentService = {
 
     const { number: shipmentNumber } = await fulfilmentNumberService.shipment();
 
+    // B4 (UX-46) - a manual parcel booked in this same call (the schema allows it only for one).
+    const booking =
+      input.manual && input.awbNumber && input.courierName
+        ? {
+            awbNumber: input.awbNumber,
+            courierName: input.courierName,
+            trackingUrl: input.trackingUrl ?? null,
+            field: 'awbNumber' as const,
+          }
+        : null;
+
     const drafted = await runInTransaction(async (tx) => {
       // A-007 — the order lock first: two drafts at once cannot both decide they collect it all.
       await shipmentRepository.lockOrder(order.id, tx);
+
+      // B4 - then, for a booking, the provider's lock (`assertAwbFreeIn`), BEFORE the parcel's row
+      // is inserted: the insert's foreign-key check holds the provider row shared until the
+      // commit, and two bookings that each held it shared would deadlock asking for it outright.
+      if (booking) await shippingProviderRepository.lockByCodeIn(tx, provider.row.code);
 
       // A-042 - everything the draft depends on is decided again under that lock, from what the
       // order is now: a cancel or a return that landed since the reading above wins.
@@ -583,6 +627,11 @@ export const shipmentService = {
         },
         tx,
       );
+
+      // B4 (UX-46) - a manual parcel booked in the same call: packed and given its docket at once
+      // (the moves the AWB route makes, in this transaction), unless another live parcel of the
+      // courier carries that docket.
+      if (booking) await this.bookManuallyIn(tx, created, booking, actor);
 
       // A-084 - the order follows its new parcel in the same transaction.
       return { created, news: await this.followParcelsIn(tx, order.id, actor) };
@@ -733,19 +782,15 @@ export const shipmentService = {
      * reaches READY and can then only be CANCELLED — it could never be dispatched at all.
      */
     if (input.manualAwb) {
-      const courierName = input.manualCourierName ?? null;
+      const docket = {
+        awbNumber: input.manualAwb,
+        courierName: input.manualCourierName ?? null,
+        trackingUrl: null,
+      };
       return this.move(readied, 'AWB_ASSIGNED', {
-        actor,
-        data: {
-          awbNumber: input.manualAwb,
-          providerCourierName: courierName,
-          providerUpdatedAt: new Date(),
-        },
-        audit: { awbNumber: input.manualAwb, courierName },
-        event: {
-          description: `AWB ${input.manualAwb} recorded for ${courierName ?? 'manual dispatch'}`,
-          isCustomerVisible: true,
-        },
+        ...this.manualBooking(docket, actor),
+        // B4 - refused while another live parcel of the courier carries the docket.
+        guard: (tx) => this.assertAwbFreeIn(tx, readied, { ...docket, field: 'manualAwb' }),
         dispatching: true,
       });
     }
@@ -974,6 +1019,102 @@ export const shipmentService = {
     });
   },
 
+  /* ---------------------------------------------- a docket booked by hand */
+
+  /** B4 - the AWB_ASSIGNED move of a docket somebody arranged by hand (both dialogs). */
+  manualBooking(docket: ManualDocket, actor: Actor): ShipmentMove {
+    return {
+      actor,
+      data: {
+        awbNumber: docket.awbNumber,
+        providerCourierName: docket.courierName,
+        providerUpdatedAt: new Date(),
+        ...(docket.trackingUrl
+          ? {
+              providerMetadataJson: shipmentMetadata.serialize({ trackingUrl: docket.trackingUrl }),
+            }
+          : {}),
+      },
+      audit: {
+        awbNumber: docket.awbNumber,
+        courierName: docket.courierName,
+        ...(docket.trackingUrl ? { trackingUrl: docket.trackingUrl } : {}),
+      },
+      event: {
+        description: `AWB ${docket.awbNumber} recorded for ${docket.courierName ?? 'manual dispatch'}`,
+        isCustomerVisible: true,
+      },
+    };
+  },
+
+  /**
+   * B4 (UX-46) - books a DRAFT manual parcel inside the caller's transaction, which holds the
+   * order's lock: the docket checked free, then DRAFT -> READY -> AWB_ASSIGNED through `moveIn`
+   * (each with its timeline entry and audit row), the parcel handed over collecting whatever is
+   * still due on delivery (A-007) - all of it with the draft, or none of it.
+   */
+  async bookManuallyIn(
+    tx: Prisma.TransactionClient,
+    parcel: ShipmentWithDetail,
+    docket: ManualDocket & { courierName: string; field: 'awbNumber' | 'manualAwb' },
+    actor: Actor,
+  ): Promise<void> {
+    await this.assertAwbFreeIn(tx, parcel, docket);
+
+    const packed = await this.moveIn(tx, parcel, 'READY', {
+      actor,
+      event: { description: 'Packed and ready for the courier', isCustomerVisible: false },
+    });
+    const booked =
+      packed &&
+      (await this.moveIn(tx, { ...parcel, status: 'READY' }, 'AWB_ASSIGNED', {
+        ...this.manualBooking(docket, actor),
+      }));
+    // The parcel was drafted in this very transaction: nobody else can have moved it.
+    if (!booked) throw AppError.internal('A parcel drafted in this transaction moved under it');
+
+    await this.allocateCod(parcel.orderId, tx, parcel.id);
+  },
+
+  /**
+   * B4 - refuses a docket another live parcel of the same courier carries: 409 AWB_TAKEN naming
+   * that parcel and its order, `field` the request field that carried it. Under the provider's
+   * lock, taken after the order's (which the caller holds): every manual docket write queues on
+   * it, so of two parcels booking one docket at once the second sees the first.
+   */
+  async assertAwbFreeIn(
+    tx: Prisma.TransactionClient,
+    parcel: { id: string; providerCode: string },
+    docket: { awbNumber: string; courierName: string | null; field: 'awbNumber' | 'manualAwb' },
+  ): Promise<void> {
+    // A docket is the courier's: without a courier there is nothing to compare it with.
+    if (!docket.courierName) return;
+
+    await shippingProviderRepository.lockByCodeIn(tx, parcel.providerCode);
+    const holder = await shipmentRepository.awbHolderIn(tx, {
+      providerCode: parcel.providerCode,
+      courierName: docket.courierName,
+      awbNumber: docket.awbNumber,
+      exceptId: parcel.id,
+    });
+    if (!holder) return;
+
+    // Read outside this transaction: the holder committed, and its order before it.
+    const orderNumber = (await orderRepository.numbersFor([holder.orderId])).get(holder.orderId);
+    throw new AppError(
+      409,
+      'AWB_TAKEN',
+      `AWB ${docket.awbNumber} of ${docket.courierName} is already on shipment ${holder.shipmentNumber}`,
+      {
+        field: docket.field,
+        awbNumber: docket.awbNumber,
+        courierName: docket.courierName,
+        shipmentNumber: holder.shipmentNumber,
+        orderNumber: orderNumber ?? null,
+      },
+    );
+  },
+
   /* ------------------------------------------------------ the one writer */
 
   /**
@@ -1007,6 +1148,7 @@ export const shipmentService = {
       const parcel = current;
       const won = await runInTransaction(async (tx) => {
         await shipmentRepository.lockOrder(parcel.orderId, tx);
+        if (move.guard) await move.guard(tx);
         if (!(await this.moveIn(tx, parcel, to, move))) return null;
         await this.allocateCod(parcel.orderId, tx, move.dispatching ? parcel.id : null);
         return { news: await this.followParcelsIn(tx, parcel.orderId, move.actor) };

@@ -906,3 +906,176 @@ describe('a manual step is dated when it happened, and the return window counts 
     ).toBe('OUT_FOR_DELIVERY');
   });
 });
+
+/* ----------------------- B4 (UX-46, BC-55): a hand-arranged parcel is shipped in one dialog */
+
+describe('one dialog ships a hand-arranged parcel: courier, AWB and tracking link at once (B4, UX-46)', () => {
+  let sequence = 0;
+  /** A docket nobody else has used: upper case, as it is stored. */
+  const docket = () => {
+    sequence += 1;
+    return `B4-${Date.now().toString(36).toUpperCase()}-${sequence}`;
+  };
+
+  const shipInOne = (orderNumber: string, body: Record<string, unknown>) => {
+    sequence += 1;
+    return post(
+      `/orders/${enc(orderNumber)}/shipments`,
+      { manual: true, ...body },
+      { 'Idempotency-Key': `b4-${sequence}-${orderNumber}` },
+    );
+  };
+
+  it('drafts, packs and books the parcel in one call, the AWB trimmed and upper-cased', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const awb = docket();
+
+    const shipped = await shipInOne(paid.orderNumber, {
+      courierName: 'Safexpress',
+      awbNumber: `  ${awb.toLowerCase()}  `,
+      trackingUrl: `https://track.safexpress.example/${awb}`,
+    });
+    expect(shipped.status, JSON.stringify(shipped.body)).toBe(201);
+    expect(shipped.body.data).toMatchObject({
+      status: 'AWB_ASSIGNED',
+      awbNumber: awb,
+      courierName: 'Safexpress',
+      trackingUrl: `https://track.safexpress.example/${awb}`,
+    });
+    expect((shipped.body.data.events as { status: string }[]).map((event) => event.status)).toEqual(
+      ['DRAFT', 'READY', 'AWB_ASSIGNED'],
+    );
+    expect((await orderRepository.findById(paid.orderId))!.status).toBe('READY_TO_SHIP');
+
+    // The customer can follow it on the courier's own page.
+    const parcel = await shipmentService.getByNumber(shipped.body.data.shipmentNumber as string);
+    expect(shipmentService.toCustomerDto(parcel).trackingUrl).toBe(
+      `https://track.safexpress.example/${awb}`,
+    );
+  });
+
+  it('refuses what a one-step booking cannot take, naming the field, and drafts nothing', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const cases: [Record<string, unknown>, string][] = [
+      [
+        { courierName: 'Own truck', awbNumber: docket(), trackingUrl: 'http://x.example/1' },
+        'trackingUrl',
+      ],
+      [{ awbNumber: docket() }, 'courierName'],
+      [{ courierName: 'Own truck', awbNumber: 'not a docket!' }, 'awbNumber'],
+      [{ manual: false, courierName: 'Own truck', awbNumber: docket() }, 'awbNumber'],
+    ];
+
+    for (const [body, field] of cases) {
+      const refused = await shipInOne(paid.orderNumber, body);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.error.code).toBe('VALIDATION_ERROR');
+      expect(
+        (refused.body.error.details as { path: string }[]).map((issue) => issue.path),
+        JSON.stringify(body),
+      ).toContain(field);
+    }
+    expect(await prisma.shipment.count({ where: { orderId: paid.orderId } })).toBe(0);
+  });
+
+  it('refuses a docket a live parcel of the same courier carries, naming that parcel (AWB_TAKEN)', async () => {
+    const first = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const second = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const awb = docket();
+
+    const taken = await shipInOne(first.orderNumber, { courierName: 'Own truck', awbNumber: awb });
+    expect(taken.status, JSON.stringify(taken.body)).toBe(201);
+    const holder = taken.body.data.shipmentNumber as string;
+
+    // The same courier however it is written, and the docket however it is typed.
+    const again = await shipInOne(second.orderNumber, {
+      courierName: 'own TRUCK',
+      awbNumber: awb.toLowerCase(),
+    });
+    expect(again.status, JSON.stringify(again.body)).toBe(409);
+    expect(again.body.error).toMatchObject({
+      code: 'AWB_TAKEN',
+      details: {
+        field: 'awbNumber',
+        awbNumber: awb,
+        shipmentNumber: holder,
+        orderNumber: first.orderNumber,
+      },
+    });
+    expect(await prisma.shipment.count({ where: { orderId: second.orderId } })).toBe(0);
+
+    // The second dialog says the same, about its own field.
+    const draft = await post(
+      `/orders/${enc(second.orderNumber)}/shipments`,
+      { manual: true },
+      { 'Idempotency-Key': `b4-draft-${second.orderId}` },
+    );
+    expect(draft.status, JSON.stringify(draft.body)).toBe(201);
+    const booked = await post(`/shipments/${enc(draft.body.data.shipmentNumber)}/awb`, {
+      manualAwb: awb,
+      manualCourierName: 'Own Truck',
+    });
+    expect(booked.status, JSON.stringify(booked.body)).toBe(409);
+    expect(booked.body.error).toMatchObject({
+      code: 'AWB_TAKEN',
+      details: { field: 'manualAwb', shipmentNumber: holder },
+    });
+
+    // Another courier's docket of the same number is another parcel.
+    const third = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const otherCourier = await shipInOne(third.orderNumber, {
+      courierName: 'Safexpress',
+      awbNumber: awb,
+    });
+    expect(otherCourier.status, JSON.stringify(otherCourier.body)).toBe(201);
+
+    // A cancelled parcel's docket is free again.
+    const cancelled = await post(`/shipments/${enc(holder)}/cancel`, {
+      reason: 'Booked on the wrong order',
+    });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    const freed = await post(`/shipments/${enc(draft.body.data.shipmentNumber)}/awb`, {
+      manualAwb: awb,
+      manualCourierName: 'Own truck',
+    });
+    expect(freed.status, JSON.stringify(freed.body)).toBe(200);
+    expect(freed.body.data.awbNumber).toBe(awb);
+  });
+
+  it('gives a docket to one of two orders booking it at the same moment', async () => {
+    const orders = [
+      await placeAndPayOrder({ qty: 1, slug: SLUG }),
+      await placeAndPayOrder({ qty: 1, slug: SLUG }),
+    ];
+    const awb = docket();
+
+    // Both bookings are inside their transactions before either asks for the provider's lock, so
+    // the race is real every time.
+    const lock = shippingProviderRepository.lockByCodeIn.bind(shippingProviderRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(shippingProviderRepository, 'lockByCodeIn').mockImplementation(async (tx, code) => {
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return lock(tx, code);
+    });
+
+    const booked = await Promise.all(
+      orders.map((order) =>
+        shipInOne(order.orderNumber, { courierName: 'Own truck', awbNumber: awb }),
+      ),
+    );
+    vi.restoreAllMocks();
+
+    expect(arrived, 'both bookings reached the lock').toBe(2);
+    expect(booked.map((response) => response.status).sort()).toEqual([201, 409]);
+    expect(booked.find((response) => response.status === 409)!.body.error.code).toBe('AWB_TAKEN');
+    expect(
+      await prisma.shipment.count({ where: { awbNumber: awb, status: { not: 'CANCELLED' } } }),
+    ).toBe(1);
+  });
+});

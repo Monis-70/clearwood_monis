@@ -226,6 +226,8 @@ export interface ShipmentDto {
   events: ShipmentEventDto[];
   version: number;
   createdAt: string;
+  /** B4 (UX-46): where the customer follows a hand-arranged parcel, when staff gave a link. */
+  trackingUrl?: string | null;
   /** D10 (UX-03, BC-49): what the admin can do to this parcel now, from the shipment table. */
   allowedActions?: ShipmentAllowedAction[];
 }
@@ -248,6 +250,11 @@ export interface ShipmentTrackingDto {
   estimatedDeliveryAt: string | null;
   shippedAt: string | null;
   deliveredAt: string | null;
+  /**
+   * B4 (UX-46): the courier's own tracking page for a hand-arranged parcel, an https link; null
+   * when staff gave none (track by `awbNumber` then).
+   */
+  trackingUrl?: string | null;
   items: { qty: number; sku: string; productName: string; variantName: string | null }[];
   /** The customer-visible events, oldest first. */
   timeline: {

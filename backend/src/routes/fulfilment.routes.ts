@@ -22,7 +22,7 @@ import {
   schedulePickupSchema,
   serviceabilityQuerySchema,
   shipmentCancelSchema,
-  shipmentCreateSchema,
+  shipmentCreateBodySchema,
   shipmentNumberParamSchema,
   shipmentStatusSchema,
 } from '@shared/schemas/fulfilment';
@@ -86,6 +86,10 @@ const shipmentSchema = registry.register(
       providerCode: z.string(),
       awbNumber: z.string().nullable(),
       courierName: z.string().nullable(),
+      trackingUrl: z
+        .string()
+        .nullable()
+        .describe('B4: the courier page staff gave for a hand-arranged parcel'),
       items: z.array(anyObject),
       events: z.array(anyObject).describe('The tracking timeline, oldest first'),
     })
@@ -103,6 +107,12 @@ const shipmentTrackingSchema = registry.register(
     estimatedDeliveryAt: z.string().nullable(),
     shippedAt: z.string().nullable(),
     deliveredAt: z.string().nullable(),
+    trackingUrl: z
+      .string()
+      .nullable()
+      .describe(
+        'B4: the courier page for a hand-arranged parcel (https); null when none was given',
+      ),
     items: z.array(
       z.object({
         qty: z.number().int(),
@@ -219,11 +229,17 @@ registry.registerPath({
     'An order may ship from CONFIRMED through DELIVERED (a unit owed again after its refund ' +
     'failed) and from PARTIALLY_REFUNDED (an order a refund stopped before Phase 3). On a COD ' +
     'order, `codAmountPaise` is decided under the order lock: the parcels still going to the ' +
-    'customer collect exactly what is due, on one parcel (A-007).',
+    'customer collect exactly what is due, on one parcel (A-007). ' +
+    'B4 (UX-46): with `manual: true`, `courierName` and `awbNumber` (both or neither) and an ' +
+    'optional https `trackingUrl` book the parcel in the same call - drafted, packed and ' +
+    'AWB_ASSIGNED in one transaction, the AWB trimmed and upper-cased. Those fields without ' +
+    '`manual: true`, or one without the other, are 422 VALIDATION_ERROR naming the field. A ' +
+    'docket another live parcel of the same courier carries is 409 AWB_TAKEN (details { field: ' +
+    "'awbNumber', awbNumber, courierName, shipmentNumber, orderNumber }) and nothing is drafted.",
   security: [{ adminBearer: [] }],
   request: {
     ...orderNumberParam,
-    body: { content: { 'application/json': { schema: shipmentCreateSchema } } },
+    body: { content: { 'application/json': { schema: shipmentCreateBodySchema } } },
   },
   responses: {
     ...commonErrorResponses,
@@ -252,7 +268,11 @@ registry.registerPath({
   summary: 'Admin: assign an AWB',
   description:
     'Registers the shipment with the courier and books a tracking number. Supply `manualAwb` to ' +
-    'record a docket arranged by hand \u2014 the only route for manual dispatch, which has no courier API. ' +
+    'record a docket arranged by hand (manual dispatch has no courier API; a manual parcel can ' +
+    'also be booked when it is drafted, B4): it is trimmed and upper-cased, and refused with 409 ' +
+    'AWB_TAKEN while another live parcel of the same courier carries it (details { field: ' +
+    "'manualAwb', awbNumber, courierName, shipmentNumber, orderNumber }). A parcel that has an AWB " +
+    'answers the same AWB again as a repeat, and another one with 409 AWB_ALREADY_ASSIGNED. ' +
     'On a COD order the first parcel handed to a courier takes everything still due, before the ' +
     'courier is told the amount (A-007).',
   security: [{ adminBearer: [] }],
@@ -698,7 +718,7 @@ adminFulfilmentRouter.post(
   // A-042: a parcel takes goods out of the warehouse, so a retried click must replay the parcel
   // it drafted, never draft a second one.
   idempotency('shipment-create', { required: true }),
-  validate({ params: orderNumberParamSchema, body: shipmentCreateSchema }),
+  validate({ params: orderNumberParamSchema, body: shipmentCreateBodySchema }),
   asyncHandler(adminShipmentController.create),
 );
 

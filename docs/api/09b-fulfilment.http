@@ -40,6 +40,25 @@ Idempotency-Key: draft-second-line-0001
 
 { "manual": true, "items": [{ "orderItemId": "{{secondLine}}", "qty": 1 }] }
 
+### 3a. B4 (UX-46): a hand-arranged parcel shipped in ONE call - drafted, packed and booked
+### (AWB_ASSIGNED) at once, the AWB trimmed and upper-cased ("DOCKET-B4-1"), the https tracking
+### link shown to the customer. `courierName` and `awbNumber` go together and only with
+### `manual: true` (422 naming the field otherwise); a docket another live parcel of the same
+### courier carries is 409 AWB_TAKEN naming that parcel and its order, and nothing is drafted.
+### Uses another paid order with nothing shipped yet: paste its number.
+@oneDialogOrderNumber = CW/2026-27/000007
+
+POST {{api}}/admin/orders/{{oneDialogOrderNumber}}/shipments
+Content-Type: application/json
+Idempotency-Key: ship-in-one-dialog-0001
+
+{
+  "manual": true,
+  "courierName": "Safexpress",
+  "awbNumber": " docket-b4-1 ",
+  "trackingUrl": "https://www.safexpress.com/track/DOCKET-B4-1"
+}
+
 ### 4. Cancel the parcel carrying the cash. In the same transaction its amount moves to the
 ### parcel still going to the customer (step 3's), which now shows the whole amount.
 POST {{api}}/admin/shipments/{{s1.response.body.data.shipmentNumber}}/cancel
