@@ -1,4 +1,5 @@
 import { catalogCacheService } from '../modules/catalog-admin/catalogCache.service';
+import { notificationService } from '../modules/notifications/notification.service';
 import { listingIndexService } from '../modules/storefront/listingIndex.service';
 import { listingReconciler } from '../modules/storefront/listingReconciler.service';
 import { searchIndexerService } from '../modules/storefront/searchIndexer.service';
@@ -63,7 +64,23 @@ export interface OutboxPayloads {
    * line (`order.confirmed:<orderItemId>`).
    */
   'order.confirmed': { productId: string; variantId: string | null; qty: number };
+  /**
+   * A-085 - the message an order's status change owes its customer (shipped, out for delivery,
+   * delivered, cancelled), written in the change's transaction and keyed by the writer
+   * `notify:<event>:<orderId>`: each is sent once per order, however many moves reach it.
+   * `shipmentId` names a live parcel (never a cancelled one); `context` fills the template.
+   */
+  'notification.order': {
+    event: OrderNotificationEvent;
+    orderId: string;
+    shipmentId: string | null;
+    context: Record<string, string>;
+  };
 }
+
+/** A-085 - the order messages a status change sends through the outbox. */
+export type OrderNotificationEvent =
+  'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED' | 'ORDER_CANCELLED';
 
 export type OutboxTopic = keyof OutboxPayloads;
 
@@ -281,6 +298,23 @@ export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPa
         aggregateId: productId,
         payload: { productId, reason: 'order-confirmed' },
       });
+    },
+  },
+
+  /*
+   * At least once, like every message: a lease lost mid-send could send it twice, as a crash
+   * after a send always could. `dispatch` never throws - a failed send is a FAILED log row the
+   * notification queue shows - so the row is never retried into a second message.
+   */
+  'notification.order': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ event, orderId, shipmentId, context }) {
+      await notificationService.dispatch(
+        event,
+        { orderId, ...(shipmentId ? { shipmentId } : {}) },
+        context,
+      );
     },
   },
 };

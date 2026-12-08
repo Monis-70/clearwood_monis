@@ -9,6 +9,7 @@ import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
+import { outbox } from '../src/events/outbox';
 import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
@@ -637,6 +638,7 @@ describe('a parcel that came back or was lost leaves the order a way forward (A-
 
   it('follows a failed delivery attempt back to SHIPPED, and tells the customer once', async () => {
     const attempt = await parcelThrough(['PICKED_UP', 'OUT_FOR_DELIVERY', 'UNDELIVERED']);
+    await outbox.settled();
 
     expect((await orderOf(attempt.orderId)).status).toBe('SHIPPED');
     expect(
@@ -1076,6 +1078,116 @@ describe('one dialog ships a hand-arranged parcel: courier, AWB and tracking lin
     expect(booked.find((response) => response.status === 409)!.body.error.code).toBe('AWB_TAKEN');
     expect(
       await prisma.shipment.count({ where: { awbNumber: awb, status: { not: 'CANCELLED' } } }),
+    ).toBe(1);
+  });
+});
+
+/* -------------------- A-085: one message per order, written with the move that owes it */
+
+describe('an order status change owes its customer one message, written with the change (A-085)', () => {
+  /** The messages an order's moves wrote: their outbox rows, by dedupe key. */
+  const messageRows = (orderId: string, event: string) =>
+    prisma.outboxEvent.findMany({ where: { dedupeKey: `notify:${event}:${orderId}` } });
+
+  it('writes one "delivered" message when both parcels of an order are delivered at once', async () => {
+    const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    const parcels: string[] = [];
+    for (const index of [1, 2]) {
+      const parcel = await shipmentService.create(
+        paid.orderNumber,
+        { manual: true, items: [{ orderItemId: paid.itemId, qty: 1 }] },
+        STAFF,
+      );
+      await shipmentService.assignAwb(
+        parcel.shipmentNumber,
+        { manualAwb: `A085-${Date.now()}-${index}`, manualCourierName: 'Own truck' },
+        STAFF,
+      );
+      for (const status of ['PICKED_UP', 'OUT_FOR_DELIVERY'] as const) {
+        await trackingService.setStatus(
+          parcel.shipmentNumber,
+          { status, isCustomerVisible: true },
+          STAFF,
+        );
+      }
+      parcels.push(parcel.shipmentNumber);
+    }
+
+    // Both deliveries are decided from their readings before either writes.
+    bothReadFirst(shipmentRepository);
+    await Promise.all(
+      parcels.map((shipmentNumber) =>
+        trackingService.setStatus(
+          shipmentNumber,
+          { status: 'DELIVERED', isCustomerVisible: true },
+          STAFF,
+        ),
+      ),
+    );
+    vi.restoreAllMocks();
+    await outbox.settled();
+
+    expect((await orderRepository.findById(paid.orderId))!.status).toBe('DELIVERED');
+    expect(await messageRows(paid.orderId, 'ORDER_DELIVERED')).toHaveLength(1);
+    expect(
+      await prisma.notificationLog.count({
+        where: { orderId: paid.orderId, event: 'ORDER_DELIVERED' },
+      }),
+      'one "delivered" message',
+    ).toBe(1);
+  });
+
+  it('names the parcel that left, never one cancelled before it got a tracking number', async () => {
+    const paid = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    // The first parcel drafted is cancelled: it never had an AWB.
+    const first = await shipmentService.create(
+      paid.orderNumber,
+      { manual: true, items: [{ orderItemId: paid.itemId, qty: 1 }] },
+      STAFF,
+    );
+    await shipmentService.cancel(
+      first.shipmentNumber,
+      { reason: 'Packed the wrong colour', force: false },
+      STAFF,
+    );
+    const live = await shipmentService.create(paid.orderNumber, { manual: true }, STAFF);
+    const awb = `A085-LIVE-${Date.now()}`;
+    await shipmentService.assignAwb(
+      live.shipmentNumber,
+      { manualAwb: awb, manualCourierName: 'Own truck' },
+      STAFF,
+    );
+    await trackingService.setStatus(
+      live.shipmentNumber,
+      { status: 'PICKED_UP', isCustomerVisible: true },
+      STAFF,
+    );
+    await outbox.settled();
+
+    const [row] = await messageRows(paid.orderId, 'ORDER_SHIPPED');
+    expect(JSON.parse(row!.payloadJson)).toMatchObject({
+      event: 'ORDER_SHIPPED',
+      shipmentId: live.id,
+      context: { trackingNumber: awb, courierName: 'Own truck' },
+    });
+    const logs = await prisma.notificationLog.findMany({
+      where: { orderId: paid.orderId, event: 'ORDER_SHIPPED' },
+    });
+    expect(logs.map((log) => log.shipmentId)).toEqual([live.id]);
+  });
+
+  it("writes an admin cancel's message with the cancel", async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+
+    const cancelled = await post(`/orders/${paid.orderId}/cancel`, { reason: 'CUSTOMER_REQUEST' });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    await outbox.settled();
+
+    expect(await messageRows(paid.orderId, 'ORDER_CANCELLED')).toHaveLength(1);
+    expect(
+      await prisma.notificationLog.count({
+        where: { orderId: paid.orderId, event: 'ORDER_CANCELLED' },
+      }),
     ).toBe(1);
   });
 });

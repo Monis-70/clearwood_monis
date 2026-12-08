@@ -7,6 +7,7 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { mailer, payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
+import { outbox } from '../src/events/outbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import { maskRecipient } from '../src/modules/notifications/maskRecipient';
 import {
@@ -431,6 +432,8 @@ describe('dispatch on shipment progress', () => {
 
     expect(moved.status, JSON.stringify(moved.body)).toBe(200);
 
+    // A-085 - the message is an outbox row of the move, delivered once the response is sent.
+    await outbox.settled();
     const logs = await prisma.notificationLog.findMany({
       where: { orderId: order.orderId, event: 'ORDER_SHIPPED' },
     });

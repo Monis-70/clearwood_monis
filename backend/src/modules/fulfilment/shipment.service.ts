@@ -15,7 +15,7 @@ import type { CourierOptionDto, ShipmentTrackingDto } from '@shared/types/fulfil
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import type { CreateShipmentOrderInput, ProviderAddress } from '../../drivers/shipping';
-import { runInTransaction, type OutboxTx } from '../../events/outbox';
+import { outbox, runInTransaction, type OutboxTx } from '../../events/outbox';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
 import {
@@ -31,7 +31,6 @@ import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
 import type { RequestContext } from '../../utils/requestContext';
 import { auditService } from '../auth/audit.service';
-import { notificationService } from '../notifications/notification.service';
 import { isParcelOnlyEdge, orderStateMachine } from '../orders/orderStateMachine';
 
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
@@ -46,6 +45,7 @@ import {
   deriveFulfillmentStatus,
   deriveOrderStatus,
   isTerminal,
+  isVoid,
   NOT_CANCELLABLE_STATUSES,
   shipmentAllowedActions,
 } from './shipmentStateMachine';
@@ -60,13 +60,22 @@ const SHIPMENT_NOTIFICATIONS: Record<
   DELIVERED: 'ORDER_DELIVERED',
 };
 
-/** A-084 - the message a committed order move owes the customer, sent after the commit. */
-interface OrderNews {
-  event: 'ORDER_SHIPPED' | 'OUT_FOR_DELIVERY' | 'ORDER_DELIVERED';
-  orderId: string;
-  shipmentId: string | undefined;
-  trackingNumber: string;
-  courierName: string;
+/**
+ * A-085 - the parcel an order's message names: the one the move was about while it is live, else
+ * the latest live forward parcel with a tracking number, else the latest live one. Never a
+ * cancelled, returned or lost parcel (`shipments` oldest first, as `listForOrder` reads them).
+ */
+function parcelToName(
+  shipments: ShipmentWithDetail[],
+  movedId: string | null,
+): ShipmentWithDetail | null {
+  const live = shipments.filter(
+    (shipment) => shipment.direction === 'FORWARD' && !isVoid(shipment.status),
+  );
+  const moved = movedId ? live.find((shipment) => shipment.id === movedId) : undefined;
+  if (moved) return moved;
+  const latestFirst = [...live].reverse();
+  return latestFirst.find((shipment) => shipment.awbNumber) ?? latestFirst[0] ?? null;
 }
 
 /**
@@ -542,7 +551,7 @@ export const shipmentService = {
           }
         : null;
 
-    const drafted = await runInTransaction(async (tx) => {
+    await runInTransaction(async (tx) => {
       // A-007 — the order lock first: two drafts at once cannot both decide they collect it all.
       await shipmentRepository.lockOrder(order.id, tx);
 
@@ -633,11 +642,10 @@ export const shipmentService = {
       // courier carries that docket.
       if (booking) await this.bookManuallyIn(tx, created, booking, actor);
 
-      // A-084 - the order follows its new parcel in the same transaction.
-      return { created, news: await this.followParcelsIn(tx, order.id, actor) };
+      // A-084 - the order follows its new parcel in the same transaction (A-085: with the
+      // message that owes the customer, if any).
+      await this.followParcelsIn(tx, order.id, actor, created.id);
     });
-
-    await this.tell(drafted.news);
 
     logger.info({ shipmentNumber, orderNumber, provider: provider.row.code }, 'shipment drafted');
 
@@ -1139,7 +1147,6 @@ export const shipmentService = {
     }
 
     let current = shipment;
-    let news: OrderNews | null = null;
 
     for (let attempt = 1; ; attempt += 1) {
       const from = current.status as ShipmentStatus;
@@ -1149,14 +1156,12 @@ export const shipmentService = {
       const won = await runInTransaction(async (tx) => {
         await shipmentRepository.lockOrder(parcel.orderId, tx);
         if (move.guard) await move.guard(tx);
-        if (!(await this.moveIn(tx, parcel, to, move))) return null;
+        if (!(await this.moveIn(tx, parcel, to, move))) return false;
         await this.allocateCod(parcel.orderId, tx, move.dispatching ? parcel.id : null);
-        return { news: await this.followParcelsIn(tx, parcel.orderId, move.actor) };
+        await this.followParcelsIn(tx, parcel.orderId, move.actor, parcel.id);
+        return true;
       });
-      if (won) {
-        news = won.news;
-        break;
-      }
+      if (won) break;
 
       const actual = await this.getByNumber(current.shipmentNumber);
       // Somebody made this very move first: that is the answer, not a conflict.
@@ -1182,8 +1187,6 @@ export const shipmentService = {
         { shipmentNumber: current.shipmentNumber, from, to, actual: actual.status },
       );
     }
-
-    await this.tell(news);
 
     return this.getByNumber(current.shipmentNumber);
   },
@@ -1311,29 +1314,34 @@ export const shipmentService = {
    * which repairs an order left behind. Idempotent: nothing to change writes nothing.
    */
   async syncOrderStatus(orderId: string, actor: Actor): Promise<void> {
-    const news = await runInTransaction(async (tx) => {
+    await runInTransaction(async (tx) => {
       await shipmentRepository.lockOrder(orderId, tx);
       // A-007 — a courier update or a manual move may have voided the parcel carrying the COD.
       await this.allocateCod(orderId, tx);
-      return this.followParcelsIn(tx, orderId, actor);
+      await this.followParcelsIn(tx, orderId, actor, null);
     });
-
-    await this.tell(news);
   },
 
   /**
    * A-084 - the order follows its parcels inside the caller's transaction, which holds the order
    * lock (taken first): the lines' fulfilled quantities and the fulfilment status, then the order
-   * status derived from the parcels (`deriveOrderStatus`). Returns what the customer is owed a
-   * message about, for the caller to send once its transaction committed - only the transaction
-   * that moved the order has any.
+   * status derived from the parcels (`deriveOrderStatus`). A-085 - the message a forward move owes
+   * the customer is an outbox row of the same transaction, keyed `notify:<event>:<orderId>`: only
+   * the transaction that moved the order writes one, at most one per order and event, naming a
+   * live parcel (`movedId`, the parcel the caller moved, when it is one). Driven off the DERIVED
+   * status, so a three-parcel order gets one "delivered" message when the last box lands.
    */
-  async followParcelsIn(tx: OutboxTx, orderId: string, actor: Actor): Promise<OrderNews | null> {
+  async followParcelsIn(
+    tx: OutboxTx,
+    orderId: string,
+    actor: Actor,
+    movedId: string | null,
+  ): Promise<void> {
     const order = await orderRepository.findById(orderId, tx);
-    if (!order) return null;
+    if (!order) return;
 
     const shipments = await shipmentRepository.listForOrder(orderId, tx);
-    if (shipments.length === 0) return null;
+    if (shipments.length === 0) return;
 
     // Fulfilment is written first: it is a fact about goods, independent of whether the order's
     // own status is allowed to move.
@@ -1347,10 +1355,10 @@ export const shipmentService = {
       allItemsShipped,
     );
 
-    if (!derived || derived === order.status) return null;
+    if (!derived || derived === order.status) return;
 
     // A REVERSE-only situation, or a refund already in flight, must not drag the order backwards.
-    if (!orderStateMachine.canTransition(order.status as never, derived as never)) return null;
+    if (!orderStateMachine.canTransition(order.status as never, derived as never)) return;
 
     const moved = await orderStateMachine.moveIn(tx, order, derived, {
       note: 'Derived from shipment progress',
@@ -1362,37 +1370,31 @@ export const shipmentService = {
       isCustomerVisible: true,
       followsParcels: true,
     });
-    if (!moved) return null;
+    if (!moved) return;
     logger.info({ orderId, from: order.status, to: derived }, 'order status changed');
 
     // A-043 - an order going back (its parcels came back or went out again) is not news to send.
     const event = isParcelOnlyEdge(order.status as OrderStatus, derived)
       ? undefined
       : SHIPMENT_NOTIFICATIONS[derived];
-    if (!event) return null;
+    if (!event) return;
 
-    const forward = shipments.find((shipment) => shipment.direction === 'FORWARD');
-    return {
-      event,
-      orderId,
-      shipmentId: forward?.id,
-      trackingNumber: forward?.awbNumber ?? 'not yet allocated',
-      courierName: forward?.providerCourierName ?? 'our courier',
-    };
-  },
-
-  /**
-   * Telling the customer is the last thing that happens, after the status is committed, and it
-   * cannot fail the move. Driven off the DERIVED status rather than the individual shipment so a
-   * three-parcel order gets one "delivered" email when the last box lands, not three.
-   */
-  async tell(news: OrderNews | null): Promise<void> {
-    if (!news) return;
-    await notificationService.dispatch(
-      news.event,
-      { orderId: news.orderId, shipmentId: news.shipmentId },
-      { trackingNumber: news.trackingNumber, courierName: news.courierName },
-    );
+    const named = parcelToName(shipments, movedId);
+    await outbox.enqueue(tx, {
+      topic: 'notification.order',
+      aggregateType: 'Order',
+      aggregateId: orderId,
+      payload: {
+        event,
+        orderId,
+        shipmentId: named?.id ?? null,
+        context: {
+          trackingNumber: named?.awbNumber ?? 'not yet allocated',
+          courierName: named?.providerCourierName ?? 'our courier',
+        },
+      },
+      dedupeKey: `notify:${event}:${orderId}`,
+    });
   },
 
   /**

@@ -41,6 +41,7 @@ import type { PriceBreakdown, PriceComponent } from '@shared/types/pricing';
 import { API_PREFIX } from '@shared/constants';
 
 import { prisma } from '../../config/prisma';
+import { outbox } from '../../events/outbox';
 import {
   CANCELLATION_REFUND_SUFFIX,
   orderRepository,
@@ -58,7 +59,6 @@ import { type StatusActor } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import { invoiceable } from '../documents/invoiceRules';
 import { shipmentService } from '../fulfilment/shipment.service';
-import { notificationService } from '../notifications/notification.service';
 import { codCollectionRefusal } from '../payments/codCollection.service';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
 import { refundService } from '../payments/refund/refund.service';
@@ -494,14 +494,20 @@ export const orderService = {
           actor,
         );
         await refundRepository.markRestockedByCancel(order.id, tx);
+        // A-085 - the customer's message is written with the cancel, once per order (S2).
+        await outbox.enqueue(tx, {
+          topic: 'notification.order',
+          aggregateType: 'Order',
+          aggregateId: order.id,
+          payload: { event: 'ORDER_CANCELLED', orderId: order.id, shipmentId: null, context: {} },
+          dedupeKey: `notify:ORDER_CANCELLED:${order.id}`,
+        });
       },
     });
 
     await checkoutService.releaseHolds(cancelled, 'CANCELLED');
 
     if (cancelled.paidPaise > 0) await this.requestRefundFor(cancelled, input);
-
-    await notificationService.dispatch('ORDER_CANCELLED', { orderId: cancelled.id });
 
     return this.toDto(cancelled, undefined, await refundRepository.forOrder(cancelled.id));
   },
