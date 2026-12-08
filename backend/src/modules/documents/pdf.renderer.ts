@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 
 import PDFDocument from 'pdfkit';
 
+import { formatIstDate } from '@shared/time';
+
 /**
  * The PDF renderer.
  *
@@ -101,12 +103,6 @@ function bp(basisPoints: number): string {
   return `${(basisPoints / 100).toFixed(basisPoints % 100 === 0 ? 0 : 2)}%`;
 }
 
-function formatDate(date: Date): string {
-  const day = String(date.getUTCDate()).padStart(2, '0');
-  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-  return `${day}/${month}/${date.getUTCFullYear()}`;
-}
-
 export function renderInvoicePdf(data: InvoiceDocumentData): Promise<RenderedDocument> {
   const doc = new PDFDocument({
     size: 'A4',
@@ -153,15 +149,16 @@ export function renderInvoicePdf(data: InvoiceDocumentData): Promise<RenderedDoc
   doc.fontSize(9).font('Helvetica-Bold').text('Document No:', MARGIN, top);
   doc.font('Helvetica').text(data.documentNumber, MARGIN + 80, top);
 
+  // Every date a document prints is its IST calendar day (A-035), whatever zone the host is in.
   doc.font('Helvetica-Bold').text('Date:', MARGIN + 300, top);
-  doc.font('Helvetica').text(formatDate(data.issuedAt), MARGIN + 340, top);
+  doc.font('Helvetica').text(formatIstDate(data.issuedAt), MARGIN + 340, top);
 
   doc.font('Helvetica-Bold').text('Order No:', MARGIN, top + 14);
   doc.font('Helvetica').text(data.orderNumber, MARGIN + 80, top + 14);
 
   if (data.orderPlacedAt) {
     doc.font('Helvetica-Bold').text('Order Date:', MARGIN + 300, top + 14);
-    doc.font('Helvetica').text(formatDate(data.orderPlacedAt), MARGIN + 370, top + 14);
+    doc.font('Helvetica').text(formatIstDate(data.orderPlacedAt), MARGIN + 370, top + 14);
   }
 
   if (data.againstDocumentNumber) {

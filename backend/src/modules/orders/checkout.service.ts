@@ -53,6 +53,7 @@ import {
 } from '../../repositories/order.repository';
 import { paymentRepository, refundRepository } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 import { otpService } from '../auth/otp.service';
 import { notificationService } from '../notifications/notification.service';
 
@@ -1709,7 +1710,9 @@ export const checkoutService = {
     const lineDtos = await cartService.linesToDto(cart, 'IN_CART', byLineId);
     const lineDtoById = new Map(lineDtos.map((line) => [line.id, line]));
 
-    const { orderNumber } = await orderNumberService.allocate();
+    // One instant for the order's number and its date, so the two agree on its financial year.
+    const placedAt = clock.now();
+    const { orderNumber } = await orderNumberService.allocate(placedAt);
 
     const orderItems: Prisma.OrderItemUncheckedCreateWithoutOrderInput[] = items.map(
       (item, index) => {
@@ -1763,7 +1766,6 @@ export const checkoutService = {
       },
     );
 
-    const placedAt = new Date();
     // A-037 - the admin's hold, not the env's.
     const expiresAt = paymentSettingsService.holdUntil(settings, placedAt);
 

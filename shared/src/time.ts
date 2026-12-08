@@ -1,0 +1,158 @@
+import { z } from 'zod';
+
+/**
+ * S4 — time as a person in India reads it.
+ *
+ * Instants are stored and compared in UTC. Whatever a person reads as a DATE — a tax document, a
+ * financial year, a report day, a shipment date, "today" — is the date in India Standard Time, and
+ * it is computed here and nowhere else. India keeps no daylight saving, so IST is a fixed
+ * UTC+05:30 and every function below is arithmetic on UTC fields: no clock, no I/O and no host
+ * zone. A UTC server, an IST laptop and a browser anywhere get the same answer.
+ *
+ * A date-only input (`YYYY-MM-DD`) means that IST calendar day, and a range is half-open: it
+ * starts at 00:00 IST on `from` and ends just before 00:00 IST on the day after `to`.
+ */
+
+export const IST_OFFSET_MINUTES = 330;
+
+const OFFSET_MS = IST_OFFSET_MINUTES * 60_000;
+const DAY_MS = 86_400_000;
+
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+const LOCAL_DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
+
+/** 00:00 UTC on a calendar date, or NaN when the date does not exist (`2027-02-30`). */
+function utcMidnight(year: number, month: number, day: number): number {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  return date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+    ? date.getTime()
+    : Number.NaN;
+}
+
+function dateOnlyMidnight(value: unknown): number {
+  if (typeof value !== 'string') return Number.NaN;
+  const match = DATE_ONLY.exec(value);
+  return match ? utcMidnight(Number(match[1]), Number(match[2]), Number(match[3])) : Number.NaN;
+}
+
+/** The instant moved onto IST wall-clock time, so its UTC fields read as IST. */
+function onIstWallClock(instant: Date): Date {
+  const time = instant.getTime();
+  if (Number.isNaN(time)) throw new RangeError('Invalid instant');
+  return new Date(time + OFFSET_MS);
+}
+
+const pad = (value: number, width = 2): string => String(value).padStart(width, '0');
+
+/** Exactly `YYYY-MM-DD`, and a day that exists. */
+export function isDateOnly(value: unknown): value is string {
+  return !Number.isNaN(dateOnlyMidnight(value));
+}
+
+/** The instant an IST calendar day begins: `2027-04-01` → `2027-03-31T18:30:00.000Z`. */
+export function istDayStart(dateOnly: string): Date {
+  const midnight = dateOnlyMidnight(dateOnly);
+  if (Number.isNaN(midnight)) throw new RangeError(`Not a YYYY-MM-DD day: ${dateOnly}`);
+  return new Date(midnight - OFFSET_MS);
+}
+
+/** The instant the NEXT IST day begins: the exclusive end of a range that keeps all of this one. */
+export function istNextDayStart(dateOnly: string): Date {
+  return new Date(istDayStart(dateOnly).getTime() + DAY_MS);
+}
+
+export interface IstParts {
+  year: number;
+  /** 1 – 12. */
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+}
+
+/** An instant's calendar fields in IST. */
+export function istParts(instant: Date): IstParts {
+  const wall = onIstWallClock(instant);
+  return {
+    year: wall.getUTCFullYear(),
+    month: wall.getUTCMonth() + 1,
+    day: wall.getUTCDate(),
+    hour: wall.getUTCHours(),
+    minute: wall.getUTCMinutes(),
+  };
+}
+
+/** The IST calendar day as `YYYY-MM-DD`: `2027-03-31T19:00:00Z` → `2027-04-01`. */
+export function istDateString(instant: Date): string {
+  const { year, month, day } = istParts(instant);
+  return `${pad(year, 4)}-${pad(month)}-${pad(day)}`;
+}
+
+/** The IST calendar day as Indian documents print it: `DD/MM/YYYY`. */
+export function formatIstDate(instant: Date): string {
+  const { year, month, day } = istParts(instant);
+  return `${pad(day)}/${pad(month)}/${pad(year, 4)}`;
+}
+
+/**
+ * The Indian financial year (April to March) of an instant's IST date: `2027-28` from 00:00 IST
+ * on 1 April 2027 (`2027-03-31T18:30:00Z`).
+ */
+export function financialYearKey(instant: Date): string {
+  const { year, month } = istParts(instant);
+  const startYear = month >= 4 ? year : year - 1;
+  return `${startYear}-${pad((startYear + 1) % 100)}`;
+}
+
+/**
+ * A wall-clock time in India written without a zone — `2022-07-19 11:37:00`, `2022-07-19T11:37` —
+ * as the instant it names (`2022-07-19T06:07:00.000Z`). Null for anything else, including a
+ * time that carries its own zone, which is already an instant.
+ */
+export function istLocalToInstant(value: string): Date | null {
+  const match = LOCAL_DATE_TIME.exec(value);
+  if (!match) return null;
+
+  const midnight = utcMidnight(Number(match[1]), Number(match[2]), Number(match[3]));
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6] ?? '0');
+  const millisecond = Number((match[7] ?? '0').padEnd(3, '0'));
+  if (Number.isNaN(midnight) || hour > 23 || minute > 59 || second > 59) return null;
+
+  return new Date(
+    midnight + ((hour * 60 + minute) * 60 + second) * 1_000 + millisecond - OFFSET_MS,
+  );
+}
+
+/* ------------------------------------------------------------ range bounds */
+
+function rangeBound(edge: 'start' | 'end') {
+  return (value: unknown): unknown => {
+    if (typeof value !== 'string') return value;
+    const text = value.trim();
+
+    if (DATE_ONLY.test(text)) {
+      // A day that does not exist is refused, never rolled into the next month.
+      if (!isDateOnly(text)) return new Date(Number.NaN);
+      return edge === 'start' ? istDayStart(text) : istNextDayStart(text);
+    }
+
+    return istLocalToInstant(text) ?? text;
+  };
+}
+
+/**
+ * The START of a date range (inclusive). A date-only `YYYY-MM-DD` is 00:00 IST that day, a
+ * date-time without a zone is IST wall-clock time, and an ISO 8601 instant passes unchanged.
+ */
+export const istRangeStartSchema = z.preprocess(rangeBound('start'), z.coerce.date());
+
+/**
+ * The END of a date range, always EXCLUSIVE. A date-only `YYYY-MM-DD` keeps that whole IST day
+ * (the range stops at 00:00 IST on the day after); an instant is the first moment left out.
+ */
+export const istRangeEndSchema = z.preprocess(rangeBound('end'), z.coerce.date());

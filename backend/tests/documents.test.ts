@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { S3Client } from '@aws-sdk/client-s3';
+import PDFDocument from 'pdfkit';
 import request from 'supertest';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -32,6 +33,7 @@ import { orderService } from '../src/modules/orders/order.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 import { documentSequenceRepository } from '../src/repositories/document.repository';
+import { resetClock, setClock } from '../src/utils/clock';
 
 import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
 import { expectLedgerOk } from './helpers/ledger';
@@ -403,6 +405,81 @@ describe('credit notes', () => {
 
     expect(response.status).toBe(422);
     expect(response.body.error.code).toBe('CREDIT_NOTE_NOT_ISSUABLE');
+  });
+});
+
+/* ------------------------------------------- documents are dated in IST (A-035) */
+
+describe('a document is dated and numbered by its IST issue date (A-035)', () => {
+  /** 1 April 2027, 00:30 IST: still 31 March on a server whose zone is UTC. */
+  const ISSUED = new Date('2027-03-31T19:00:00.000Z');
+  /** 31 March 2027, 01:30 IST: still 30 March in UTC. */
+  const PLACED = new Date('2027-03-30T20:00:00.000Z');
+
+  /**
+   * Issues a document at ISSUED on a UTC host and returns what the PDF printed: every string the
+   * renderer wrote, in order, so a value can be read beside its label.
+   */
+  async function issueOnUtcHost(issue: () => Promise<request.Response>) {
+    const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const written = vi.spyOn(PDFDocument.prototype, 'text');
+    process.env.TZ = 'UTC';
+    setClock(ISSUED);
+    try {
+      // G1: this process really reads 31 March here, so an IST date is not the host's date.
+      expect([ISSUED.getMonth(), ISSUED.getDate()]).toEqual([2, 31]);
+
+      const response = await issue();
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+
+      const lines = written.mock.calls.map((call) => String(call[0]));
+      const after = (label: string) => lines[lines.indexOf(label) + 1];
+      return { document: response.body.data as OrderDocumentDto, after };
+    } finally {
+      resetClock();
+      process.env.TZ = before;
+      written.mockRestore();
+    }
+  }
+
+  it('prints a tax invoice issued at 00:30 IST on 1 April as 01/04/2027, in FY 2027-28', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    await prisma.order.update({ where: { id: order.orderId }, data: { placedAt: PLACED } });
+
+    const { document, after } = await issueOnUtcHost(() =>
+      post(superAdmin, `/orders/${enc(order.orderNumber)}/documents/invoice`),
+    );
+
+    // The number's year and the printed date come from the one issue instant ...
+    expect(document.documentNumber).toMatch(/^INV\/2027-28\/\d{6}$/);
+    expect(document.issuedAt).toBe(ISSUED.toISOString());
+    expect(after('Date:')).toBe('01/04/2027');
+    // ... and the order date is the IST day it was placed, not the UTC one.
+    expect(after('Order Date:')).toBe('31/03/2027');
+  });
+
+  it('dates and numbers a credit note by its own issue instant', async () => {
+    const { order } = await invoicedOrder(2);
+    const refund = await refundService.request(
+      order.orderNumber,
+      {
+        lines: [{ orderItemId: order.itemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      { actorType: 'ADMIN', actorId: null },
+    );
+    await refundService.approve(refund.id, { actorType: 'ADMIN' });
+    await refundService.execute(refund.id);
+
+    const { document, after } = await issueOnUtcHost(() =>
+      post(superAdmin, `/refunds/${refund.id}/credit-note`),
+    );
+
+    expect(document.documentNumber).toMatch(/^[A-Z]+\/2027-28\/\d{6}$/);
+    expect(document.issuedAt).toBe(ISSUED.toISOString());
+    expect(after('Date:')).toBe('01/04/2027');
   });
 });
 

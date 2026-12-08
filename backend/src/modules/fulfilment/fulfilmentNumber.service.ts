@@ -1,7 +1,8 @@
+import { financialYearKey } from '@shared/time';
+
 import { env } from '../../config/env';
 import { documentSequenceRepository } from '../../repositories/document.repository';
-
-import { financialYearKey } from '../orders/orderNumber.service';
+import { clock } from '../../utils/clock';
 
 /**
  * Numbering for everything Prompt 9B issues.
@@ -9,7 +10,8 @@ import { financialYearKey } from '../orders/orderNumber.service';
  * Shipments and returns are numbered per financial year like orders (`CWS/2026-27/000001`), because
  * that is the boundary Indian bookkeeping works to. Tax invoices and credit notes use the same
  * scheme for the same reason but with their own series, since GST requires an invoice series to be
- * unbroken and unique on its own — sharing a counter with shipments would put holes in it.
+ * unbroken and unique on its own — sharing a counter with shipments would put holes in it. The
+ * year is the one of the IST date (A-035), read from the clock unless the caller names an instant.
  *
  * All four allocate through `DocumentSequence`'s compare-and-set, so concurrency cannot hand out a
  * duplicate and cannot leave a gap.
@@ -36,21 +38,21 @@ async function allocate(
 export const fulfilmentNumberService = {
   financialYearKey,
 
-  shipment(now = new Date()) {
+  shipment(now = clock.now()) {
     return allocate(env.SHIPMENT_NUMBER_PREFIX, 'shipment', now);
   },
 
-  return(now = new Date()) {
+  return(now = clock.now()) {
     return allocate(env.RETURN_NUMBER_PREFIX, 'return', now);
   },
 
   /** The GST tax invoice series. Never reused, never regenerated. */
-  invoice(now = new Date()) {
+  invoice(now = clock.now()) {
     return allocate(env.INVOICE_NUMBER_PREFIX, 'invoice', now);
   },
 
   /** Its own series: a credit note corrects an invoice, it does not replace it. */
-  creditNote(now = new Date()) {
+  creditNote(now = clock.now()) {
     return allocate(env.CREDIT_NOTE_PREFIX, 'credit-note', now);
   },
 

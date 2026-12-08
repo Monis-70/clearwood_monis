@@ -8,6 +8,7 @@ import type { MockPaymentDriver } from '../src/drivers/payment';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
 import { inventoryService } from '../src/modules/catalog-admin/inventory.service';
+import { fulfilmentNumberService } from '../src/modules/fulfilment/fulfilmentNumber.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderNumberService } from '../src/modules/orders/orderNumber.service';
@@ -19,6 +20,7 @@ import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { orderRepository } from '../src/repositories/order.repository';
+import { resetClock, setClock } from '../src/utils/clock';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { expectLedgerOk } from './helpers/ledger';
@@ -296,6 +298,50 @@ describe('order numbers', () => {
   it('uses the Indian financial year', () => {
     expect(orderNumberService.financialYearKey(new Date('2026-04-01'))).toBe('2026-27');
     expect(orderNumberService.financialYearKey(new Date('2026-03-31'))).toBe('2025-26');
+  });
+
+  /** 1 April 2027, 00:30 IST: still 31 March on a server whose zone is UTC. */
+  const NEW_YEAR = new Date('2027-03-31T19:00:00.000Z');
+
+  /** Runs `fn` with the process in another zone, as the VPS runs (its TZ is not pinned). */
+  async function inZone<T>(zone: string, fn: () => T | Promise<T>): Promise<T> {
+    const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = zone;
+    try {
+      return await fn();
+    } finally {
+      process.env.TZ = before;
+    }
+  }
+
+  it('keys the financial year by the IST date on a UTC host (A-035)', async () => {
+    await inZone('UTC', () => {
+      // G1: this process really reads 31 March 19:00 here, so the IST answer is not the host's.
+      expect([NEW_YEAR.getMonth(), NEW_YEAR.getDate(), NEW_YEAR.getHours()]).toEqual([2, 31, 19]);
+
+      expect(orderNumberService.financialYearKey(NEW_YEAR)).toBe('2027-28');
+      expect(orderNumberService.financialYearKey(new Date('2027-03-31T18:29:59.999Z'))).toBe(
+        '2026-27',
+      );
+    });
+  });
+
+  it('numbers an order, a shipment and a return from the clock in the IST financial year (A-035)', async () => {
+    await inZone('UTC', async () => {
+      setClock(NEW_YEAR);
+      try {
+        const order = await orderNumberService.allocate();
+        const shipment = await fulfilmentNumberService.shipment();
+        const ret = await fulfilmentNumberService.return();
+
+        expect(order.key).toBe('2027-28');
+        expect(order.orderNumber).toMatch(/^[A-Z]+\/2027-28\/\d{6}$/);
+        expect(shipment.number).toMatch(/^[A-Z]+\/2027-28\/\d{6}$/);
+        expect(ret.number).toMatch(/^[A-Z]+\/2027-28\/\d{6}$/);
+      } finally {
+        resetClock();
+      }
+    });
   });
 
   it('hands 200 concurrent callers 200 distinct numbers', async () => {

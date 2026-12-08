@@ -1,4 +1,5 @@
 import type { DocumentType } from '@shared/enums';
+import { financialYearKey } from '@shared/time';
 
 import { logger } from '../../config/logger';
 import { privateStorage } from '../../container';
@@ -8,9 +9,9 @@ import {
 } from '../../repositories/document.repository';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { notificationService } from '../notifications/notification.service';
-import { financialYearKey } from '../orders/orderNumber.service';
 
 import { amountInWords } from './amountInWords';
 import { documentStorageKey, readDocumentBytes } from './documentStorage';
@@ -34,6 +35,10 @@ import {
  *     `DocumentSequence` allocates by compare-and-set so concurrency cannot skip or repeat one.
  *  3. **Everything comes from the FROZEN order snapshot.** An invoice re-derived from today's
  *     catalog would change when a price changes, which is precisely what an invoice must not do.
+ *
+ * A document is dated by its ISSUE instant, read once from the clock: the number's financial year,
+ * the printed date (IST, A-035), the PDF's own dates and the stored `issuedAt` all come from it,
+ * so the four can never disagree at a month or year boundary.
  *
  * CGST/SGST vs IGST is decided by the place of supply on the order, not by re-deciding it here.
  */
@@ -202,12 +207,12 @@ function addressParty(address: {
 }
 
 export const invoiceService = {
-  /** `INV/2026-27/000001`, gapless within the financial year. */
-  async allocateNumber(type: DocumentType, now = new Date()): Promise<string> {
+  /** `INV/2026-27/000001`, gapless within the financial year of the IST issue date. */
+  async allocateNumber(type: DocumentType, issuedAt = clock.now()): Promise<string> {
     const { env } = await import('../../config/env');
 
     const prefix = type === 'CREDIT_NOTE' ? env.CREDIT_NOTE_PREFIX : env.INVOICE_NUMBER_PREFIX;
-    const fy = financialYearKey(now);
+    const fy = financialYearKey(issuedAt);
     const sequence = await documentSequenceRepository.next(`${PREFIX[type] ?? type}:${fy}`, prefix);
 
     return `${prefix}/${fy}/${String(sequence).padStart(6, '0')}`;
@@ -249,8 +254,9 @@ export const invoiceService = {
       );
     }
 
-    const documentNumber = await this.allocateNumber('TAX_INVOICE');
-    const data = await this.buildInvoiceData(order, documentNumber, 'TAX_INVOICE');
+    const issuedAt = clock.now();
+    const documentNumber = await this.allocateNumber('TAX_INVOICE', issuedAt);
+    const data = await this.buildInvoiceData(order, documentNumber, 'TAX_INVOICE', issuedAt);
     const rendered = await renderInvoicePdf(data);
 
     // Private storage: an invoice carries the customer's address and GSTIN (A-009).
@@ -267,6 +273,7 @@ export const invoiceService = {
       checksum: rendered.checksum,
       totalPaise: data.totalPaise,
       taxPaise: data.cgstPaise + data.sgstPaise + data.igstPaise,
+      issuedAt,
     });
 
     logger.info(
@@ -342,12 +349,14 @@ export const invoiceService = {
 
     const invoice = await documentRepository.findForOrder(order.id, 'TAX_INVOICE');
 
-    const documentNumber = await this.allocateNumber('CREDIT_NOTE');
+    const issuedAt = clock.now();
+    const documentNumber = await this.allocateNumber('CREDIT_NOTE', issuedAt);
     const data = await this.buildCreditNoteData(
       order,
       documentNumber,
       refund,
       invoice?.documentNumber ?? null,
+      issuedAt,
     );
     const rendered = await renderInvoicePdf(data);
 
@@ -365,6 +374,7 @@ export const invoiceService = {
       checksum: rendered.checksum,
       totalPaise: data.totalPaise,
       taxPaise: data.cgstPaise + data.sgstPaise + data.igstPaise,
+      issuedAt,
     });
 
     logger.info(
@@ -381,6 +391,7 @@ export const invoiceService = {
     order: OrderWithDetail,
     documentNumber: string,
     kind: 'TAX_INVOICE',
+    issuedAt = clock.now(),
   ): Promise<InvoiceDocumentData> {
     const seller = await sellerParty();
 
@@ -412,7 +423,8 @@ export const invoiceService = {
     return {
       kind,
       documentNumber,
-      issuedAt: order.placedAt ?? order.createdAt,
+      // The issue instant, not the order's: the number's year was allocated from it (A-035).
+      issuedAt,
       orderNumber: order.orderNumber,
       orderPlacedAt: order.placedAt,
       seller,
@@ -443,6 +455,7 @@ export const invoiceService = {
     documentNumber: string,
     refund: CreditNoteRefund,
     againstDocumentNumber: string | null,
+    issuedAt = clock.now(),
   ): Promise<InvoiceDocumentData> {
     const seller = await sellerParty();
 
@@ -457,7 +470,7 @@ export const invoiceService = {
     return {
       kind: 'CREDIT_NOTE',
       documentNumber,
-      issuedAt: new Date(),
+      issuedAt,
       orderNumber: order.orderNumber,
       orderPlacedAt: order.placedAt,
       againstDocumentNumber,

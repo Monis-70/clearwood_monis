@@ -1,12 +1,16 @@
+import { financialYearKey } from '@shared/time';
+
 import { env } from '../../config/env';
 import { orderSequenceRepository } from '../../repositories/order.repository';
+import { clock } from '../../utils/clock';
 
 /**
  * Order numbers: `CW/2026-27/000001`.
  *
  * The financial year is the Indian one (April to March), because that is the boundary every
  * accountant, GST return and auditor in the country works to — a calendar-year sequence would have
- * to be reconciled by hand every April.
+ * to be reconciled by hand every April. It is the year of the IST date (A-035): an order placed at
+ * 00:30 IST on 1 April opens the new series on a UTC server too.
  *
  * Allocation is a compare-and-set on `OrderSequence.lastNumber`, the same pattern inventory already
  * uses, so two concurrent checkouts can never be handed the same number. There is no lock and no
@@ -15,18 +19,15 @@ import { orderSequenceRepository } from '../../repositories/order.repository';
 
 const PAD = 6;
 
-/** April 2026 → "2026-27"; March 2026 → "2025-26". */
-export function financialYearKey(date: Date): string {
-  const year = date.getFullYear();
-  const startYear = date.getMonth() >= 3 ? year : year - 1;
-  return `${startYear}-${String((startYear + 1) % 100).padStart(2, '0')}`;
-}
+/** April 2026 → "2026-27"; March 2026 → "2025-26", by the IST date. */
+export { financialYearKey };
 
 export const orderNumberService = {
   financialYearKey,
 
+  /** `now` is the instant the order is placed at, so its number and its date agree. */
   async allocate(
-    now = new Date(),
+    now = clock.now(),
   ): Promise<{ orderNumber: string; sequence: number; key: string }> {
     const key = financialYearKey(now);
     const sequence = await orderSequenceRepository.next(key);

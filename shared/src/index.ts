@@ -1,6 +1,7 @@
 export * from './constants';
 export * from './enums';
 export * from './money';
+export * from './time';
 export * from './types/api';
 export * from './types/catalog';
 export * from './types/auth';
