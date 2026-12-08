@@ -21,6 +21,7 @@ import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import type { RequestContext } from '../../utils/requestContext';
+import { pageLive } from '../cms/pageLive';
 
 /**
  * Enquiries: contract work, custom furniture, interiors, bulk orders - what a customer asks for
@@ -73,7 +74,11 @@ export const enquiryService = {
     const live = await categoryService.liveIds();
     const offeredAtCheckout =
       (await settingService.getValue(ASSISTED_ENQUIRY_FORM_SETTING)) === input.formKey;
-    if (!offeredAtCheckout && !(await enquiryRepository.isOfferedFormKey(input.formKey, live))) {
+    const offered =
+      offeredAtCheckout ||
+      (await enquiryRepository.isOfferedFormKey(input.formKey, live)) ||
+      (await pageLive.offersFormKey(input.formKey, new Date()));
+    if (!offered) {
       throw AppError.validation('This form is not available', {
         formKey: input.formKey,
         field: 'formKey',

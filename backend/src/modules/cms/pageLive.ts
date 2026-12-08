@@ -4,8 +4,11 @@ import {
   pageRevisionRepository,
   type LivePageRecord,
 } from '../../repositories/page.repository';
+import { jsonColumn } from '../../utils/jsonColumn';
 
 import { livePage, parseSnapshot, type PageSnapshot, type RenderablePage } from './pageSnapshot';
+
+const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.configJson');
 
 /**
  * D3 (A-052) - reading what customers are shown: a live page as its revision froze it.
@@ -46,5 +49,24 @@ export const pageLive = {
       const snapshot = revision ? parseSnapshot(revision.snapshotJson) : null;
       return snapshot ? [{ id: row.id, viewCount: row.viewCount, snapshot }] : [];
     });
+  },
+
+  /**
+   * Does a live page show an active LEAD_FORM_CTA block for this form (an enquiry is accepted
+   * only for a form customers are offered)? Only revisions whose text holds the key are read.
+   */
+  async offersFormKey(formKey: string, now: Date): Promise<boolean> {
+    const rows = await pageRepository.listLive(now);
+    const revisions = await pageRevisionRepository.findByIdsContaining(
+      rows.map((row) => row.publishedRevisionId).filter((id): id is string => id !== null),
+      formKey,
+    );
+
+    return revisions.some((revision) =>
+      (parseSnapshot(revision.snapshotJson)?.blocks ?? []).some((block) => {
+        if (block.type !== 'LEAD_FORM_CTA' || !block.isActive) return false;
+        return blockConfig.parse(block.configJson, {}).leadFormKey === formKey;
+      }),
+    );
   },
 };

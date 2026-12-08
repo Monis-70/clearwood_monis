@@ -1262,3 +1262,47 @@ describe('a block edit moves the page and leaves its audit row, in one transacti
     expect((await draft(page.id)).blocks.length).toBe(blocks);
   });
 });
+
+/* -------------------------- D3 sibling: a lead form a page offers is the live page's */
+
+describe('an enquiry form offered by a page block is offered by the live page (D3)', () => {
+  const submit = (formKey: string) =>
+    request(app)
+      .post(`${API}/enquiries`)
+      .send({ formKey, name: 'Asha Rao', email: `asha.${TAG}.${formKey}@example.com` });
+  const cta = (leadFormKey: string) => ({
+    type: 'LEAD_FORM_CTA',
+    config: {
+      ...(BLOCK_REGISTRY.LEAD_FORM_CTA.defaultConfig as Record<string, unknown>),
+      leadFormKey,
+      headline: 'Talk to us',
+      buttonLabel: 'Ask',
+    },
+  });
+
+  it('refuses a form only a draft offers, and keeps one a live page still shows', async () => {
+    const draftOnly = `d3-draft-form-${TAG}`;
+    sequence += 1;
+    const unpublished = expectOk(
+      await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: 'Unpublished form' }),
+      201,
+    );
+    expectOk(await as.post(`/cms/pages/${unpublished.id}/blocks`, cta(draftOnly)), 201);
+    expect((await submit(draftOnly)).status).toBe(422);
+
+    const liveForm = `d3-live-form-${TAG}`;
+    const page = await publishedPage('A page with a form');
+    const added = expectOk(await as.post(`/cms/pages/${page.id}/blocks`, cta(liveForm)), 201);
+    // Not offered until the page that shows it is published.
+    expect((await submit(liveForm)).status).toBe(422);
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+    expect((await submit(liveForm)).status).toBe(201);
+
+    // Removed from the draft only: customers still see the form, so it is still accepted.
+    const block = (added.blocks as { id: string; type: string }[]).find(
+      (entry) => entry.type === 'LEAD_FORM_CTA',
+    )!;
+    expectOk(await as.delete(`/cms/pages/${page.id}/blocks/${block.id}`));
+    expect((await submit(liveForm)).status).toBe(201);
+  });
+});

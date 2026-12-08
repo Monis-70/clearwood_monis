@@ -372,6 +372,15 @@ export const pageRevisionRepository = {
     return client.pageRevision.findMany({ where: { id: { in: ids } }, select: revisionSelect });
   },
 
+  /** Those of these revisions whose stored text holds `text` (a pre-filter; callers parse). */
+  findByIdsContaining(ids: string[], text: string): Promise<{ snapshotJson: string }[]> {
+    if (ids.length === 0) return Promise.resolve([]);
+    return prisma.pageRevision.findMany({
+      where: { id: { in: ids }, snapshotJson: { contains: text } },
+      select: { snapshotJson: true },
+    });
+  },
+
   /** Only the content hashes (the admin's page list compares drafts against them). */
   findHashes(ids: string[]): Promise<{ id: string; contentHash: string | null }[]> {
     if (ids.length === 0) return Promise.resolve([]);

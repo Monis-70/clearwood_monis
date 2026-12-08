@@ -181,9 +181,13 @@ export const enquiryRepository = {
     };
   },
 
-  /** A form key is live while some active surface offers it (checked before anything is stored). */
+  /**
+   * A form key is live while some active surface offers it (checked before anything is stored):
+   * a menu item or an effectively live category here; a block on a live page is the page
+   * revision's (`pageLive.offersFormKey`, D3).
+   */
   async isOfferedFormKey(formKey: string, liveCategoryIds: Set<string>): Promise<boolean> {
-    const [navigation, categories, block] = await Promise.all([
+    const [navigation, categories] = await Promise.all([
       prisma.navigationItem.findFirst({
         where: { type: 'LEAD_FORM', leadFormKey: formKey, isActive: true },
         select: { id: true },
@@ -192,20 +196,8 @@ export const enquiryRepository = {
         where: { leadFormKey: formKey, ...notDeleted, isActive: true },
         select: { id: true },
       }),
-      prisma.pageBlock.findFirst({
-        where: {
-          type: 'LEAD_FORM_CTA',
-          isActive: true,
-          configJson: { contains: `"leadFormKey":"${formKey}"` },
-        },
-        select: { id: true },
-      }),
     ]);
-    return (
-      navigation !== null ||
-      block !== null ||
-      categories.some((category) => liveCategoryIds.has(category.id))
-    );
+    return navigation !== null || categories.some((category) => liveCategoryIds.has(category.id));
   },
 
   findActiveAdmin(id: string): Promise<{ id: string } | null> {
