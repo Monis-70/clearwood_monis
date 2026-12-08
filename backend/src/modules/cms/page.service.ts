@@ -149,7 +149,10 @@ export const pageService = {
   async assertSlugFree(slug: string, exceptId: string | null): Promise<void> {
     const clash = await pageRepository.slugExists(slug, exceptId);
     if (clash) {
-      throw new AppError(409, 'SLUG_TAKEN', `Another page already uses "${slug}"`, { slug });
+      throw new AppError(409, 'SLUG_TAKEN', `Another page already uses "${slug}"`, {
+        slug,
+        field: 'slug',
+      });
     }
 
     // Pages share the storefront's root namespace with products, categories and collections.

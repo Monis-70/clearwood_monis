@@ -370,7 +370,12 @@ export const helpService = {
     }
 
     const clash = await helpRepository.slugExists(input.slug, null);
-    if (clash) throw new AppError(409, 'SLUG_TAKEN', `Another article uses "${input.slug}"`, input);
+    if (clash) {
+      throw new AppError(409, 'SLUG_TAKEN', `Another article uses "${input.slug}"`, {
+        ...input,
+        field: 'slug',
+      });
+    }
 
     const { relatedArticleIds, ...rest } = input;
     const bodyHtml = await this.renderBody(rest.bodyMarkdown);
@@ -395,7 +400,12 @@ export const helpService = {
 
     if (rest.slug && rest.slug !== existing.slug) {
       const clash = await helpRepository.slugExists(rest.slug, id);
-      if (clash) throw new AppError(409, 'SLUG_TAKEN', `Another article uses "${rest.slug}"`, rest);
+      if (clash) {
+        throw new AppError(409, 'SLUG_TAKEN', `Another article uses "${rest.slug}"`, {
+          ...rest,
+          field: 'slug',
+        });
+      }
     }
 
     await updateVersioned(prisma.helpArticle, 'HelpArticle', id, version, {

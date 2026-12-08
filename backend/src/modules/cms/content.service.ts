@@ -152,7 +152,12 @@ export const storeService = {
 
   async create(input: StoreCreateInput) {
     const clash = await storeRepository.slugExists(input.slug, null);
-    if (clash) throw new AppError(409, 'SLUG_TAKEN', `Another store uses "${input.slug}"`, input);
+    if (clash) {
+      throw new AppError(409, 'SLUG_TAKEN', `Another store uses "${input.slug}"`, {
+        ...input,
+        field: 'slug',
+      });
+    }
 
     const { openingHours, mediaIds, ...rest } = input;
 
@@ -178,7 +183,12 @@ export const storeService = {
 
     if (rest.slug && rest.slug !== existing.slug) {
       const clash = await storeRepository.slugExists(rest.slug, id);
-      if (clash) throw new AppError(409, 'SLUG_TAKEN', `Another store uses "${rest.slug}"`, rest);
+      if (clash) {
+        throw new AppError(409, 'SLUG_TAKEN', `Another store uses "${rest.slug}"`, {
+          ...rest,
+          field: 'slug',
+        });
+      }
     }
 
     await updateVersioned(prisma.storeLocation, 'StoreLocation', id, version, {

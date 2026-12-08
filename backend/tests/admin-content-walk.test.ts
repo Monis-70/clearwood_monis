@@ -380,3 +380,64 @@ describe('SEO tools', () => {
     expect((await request(app).get('/robots.txt')).status).toBe(200);
   });
 });
+
+describe('a slug clash names its field, so the form can show it on the slug (UX-58)', () => {
+  const pageIds: string[] = [];
+  const storeIds: string[] = [];
+  const articleSlugs: string[] = [];
+
+  afterAll(async () => {
+    await prisma.page.deleteMany({ where: { id: { in: pageIds } } });
+    await prisma.storeLocation.deleteMany({ where: { id: { in: storeIds } } });
+    await prisma.helpArticle.deleteMany({ where: { slug: { in: articleSlugs } } });
+  });
+
+  const expectSlugTaken = (response: request.Response) => {
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(response.body.error.code).toBe('SLUG_TAKEN');
+    expect(response.body.error.details).toMatchObject({ field: 'slug' });
+  };
+
+  it('on a page, created or renamed onto a slug another page holds', async () => {
+    const slug = `clash-page-${tag}`;
+    const first = expectOk(await as.post('/cms/pages', { slug, title: 'First' }), 201);
+    pageIds.push(first.id);
+    const second = expectOk(
+      await as.post('/cms/pages', { slug: `${slug}-b`, title: 'Second' }),
+      201,
+    );
+    pageIds.push(second.id);
+
+    expectSlugTaken(await as.post('/cms/pages', { slug, title: 'Third' }));
+    expectSlugTaken(await as.patch(`/cms/pages/${second.id}`, { slug, version: second.version }));
+  });
+
+  it('on a store', async () => {
+    const store = {
+      name: `Clash store ${tag}`,
+      slug: `clash-store-${tag}`,
+      addressLine1: '12 Workshop Lane',
+      city: 'Jodhpur',
+      state: 'Rajasthan',
+      stateCode: 'RJ',
+      pincode: '342001',
+    };
+    storeIds.push(expectOk(await as.post('/cms/stores', store), 201).id);
+
+    expectSlugTaken(await as.post('/cms/stores', { ...store, name: `${store.name} 2` }));
+  });
+
+  it('on a help article', async () => {
+    const category = await prisma.helpCategory.findFirstOrThrow({ where: { deletedAt: null } });
+    const article = {
+      helpCategoryId: category.id,
+      slug: `clash-article-${tag}`,
+      title: 'Clash article',
+      bodyMarkdown: 'Text.',
+    };
+    articleSlugs.push(article.slug);
+    expectOk(await as.post('/cms/help/articles', article), 201);
+
+    expectSlugTaken(await as.post('/cms/help/articles', { ...article, title: 'Again' }));
+  });
+});
