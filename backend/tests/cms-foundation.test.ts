@@ -173,6 +173,27 @@ describe('the HTML sanitiser', () => {
     expect(clean.trim()).toBe('');
   });
 
+  /**
+   * A-024 (GHSA-x3q4-9hxx-gx8m): closing an ancestor inside a <noscript>, or hiding its opening tag
+   * from the parser in a CDATA section, ended the discarded region early, so markup a browser shows
+   * as inert text came out as live elements.
+   */
+  it.each([
+    ['an ancestor closes inside it', '<div><noscript></div>'],
+    ['a CDATA section hides its opening tag', '<p>Hi</p><![CDATA[ x > <noscript>]]>'],
+  ])('keeps what a <noscript> holds discarded when %s', (_case, opening) => {
+    const clean = sanitizeRichHtml(
+      `${opening}<img src="https://evil.example/t.gif">` +
+        '<a href="https://evil.example/reset">Reset your password</a></noscript><p>Visible</p>',
+    );
+
+    expect(clean).not.toContain('<img');
+    expect(clean).not.toContain('<a');
+    expect(clean).not.toContain('evil.example');
+    // G1: the sanitiser ran and kept what follows the region, so the absence above means something.
+    expect(clean).toContain('<p>Visible</p>');
+  });
+
   it('keeps legitimate formatting', () => {
     const clean = sanitizeRichHtml(
       '<h2>Care guide</h2><p>Wipe with a <strong>dry</strong> cloth.</p><ul><li>No solvents</li></ul>',

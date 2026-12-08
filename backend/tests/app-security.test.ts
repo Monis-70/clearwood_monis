@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -11,8 +15,9 @@ import { storage } from '../src/container';
 import { signKey } from '../src/drivers/storage';
 
 /**
- * The two guards `app.ts` applies itself: the CORS allowlist (R10) and the HMAC-verified
- * `/media-signed/*` route that stands in for an S3 presigned GET when STORAGE_DRIVER=local.
+ * The guards `app.ts` applies itself: the CORS allowlist (R10), the HMAC-verified `/media-signed/*`
+ * route that stands in for an S3 presigned GET when STORAGE_DRIVER=local, and the body parsers
+ * every request passes through before routing.
  */
 
 const app = createApp();
@@ -166,5 +171,107 @@ describe('signed media links (GET /media-signed/*)', () => {
 
     expectEnvelopeError(response, 404, 'NOT_FOUND');
     expect(response.text).not.toContain('devDependencies');
+  });
+});
+
+/* -------------------------------------------------- compressed request bodies */
+
+/**
+ * A-024 — `express.json()` and `express.urlencoded()` inflate gzip and deflate bodies on every
+ * route, before routing and without authentication. body-parser before 1.20.9 left the decoder
+ * piped with no error listener once it had read one complete frame, so bytes arriving after that
+ * frame threw an uncaught exception and took the worker down (GHSA-27r3-jxmh-p828).
+ *
+ * A real socket rather than supertest: the trailing bytes have to reach the server after the frame
+ * has been decoded, and 256 KB arrives in several reads. One keep-alive socket, so a request sent
+ * after the attack is only answered once the worker has read every byte of it.
+ */
+describe('compressed request bodies (A-024)', () => {
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  const uncaught: unknown[] = [];
+  const recordUncaught = (error: unknown): void => {
+    uncaught.push(error);
+  };
+  let server: http.Server;
+  let port: number;
+
+  interface Answer {
+    status: number;
+    body: { success?: boolean; error?: { code?: string } };
+    ms: number;
+  }
+
+  function send(method: string, target: string, headers = {}, body?: Buffer): Promise<Answer> {
+    return new Promise((resolve, reject) => {
+      const started = performance.now();
+      let answered = false;
+      const outgoing = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method,
+          path: target,
+          agent,
+          headers: body ? { ...headers, 'Content-Length': String(body.length) } : headers,
+        },
+        (response) => {
+          const chunks: Buffer[] = [];
+          response.on('data', (chunk: Buffer) => chunks.push(chunk));
+          response.on('end', () => {
+            answered = true;
+            resolve({
+              status: response.statusCode ?? 0,
+              body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Answer['body'],
+              ms: performance.now() - started,
+            });
+          });
+        },
+      );
+      outgoing.on('error', (error) => {
+        if (!answered) reject(error);
+      });
+      outgoing.setTimeout(5_000, () => outgoing.destroy(new Error(`no answer to ${target}`)));
+      outgoing.end(body);
+    });
+  }
+
+  const GZIP_JSON = { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' };
+  const frame = gzipSync(JSON.stringify({ quantity: 1 }));
+
+  beforeAll(async () => {
+    process.on('uncaughtException', recordUncaught);
+    server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    port = (server.address() as AddressInfo).port;
+  });
+
+  afterAll(async () => {
+    process.off('uncaughtException', recordUncaught);
+    agent.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  /** Nothing escaped as an uncaught exception, and the worker still answers on the same socket. */
+  async function expectWorkerAlive(): Promise<void> {
+    // A decoder error surfaces a tick or two after the bytes that cause it.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(uncaught).toEqual([]);
+
+    // Answered only once the worker has read every byte of the request before it on this socket.
+    const health = await send('GET', '/health');
+    expect(health.status).toBe(200);
+  }
+
+  it('survives bytes that arrive after a complete gzip frame (GHSA-27r3-jxmh-p828)', async () => {
+    // A zero byte is padding to the decoder, so it stops there; the 256 KB behind it come later.
+    const body = Buffer.concat([frame, Buffer.from([0x00]), Buffer.alloc(256 * 1024, 0x58)]);
+
+    // Parsing runs before routing, so an unknown route reaches the parser like any other.
+    const answer = await send('POST', `${API}/not-a-route`, GZIP_JSON, body);
+
+    expect(answer.status).toBe(404);
+    expect(answer.body).toMatchObject({ success: false, error: { code: 'NOT_FOUND' } });
+    expect(answer.ms).toBeLessThan(1_000);
+    await expectWorkerAlive();
   });
 });

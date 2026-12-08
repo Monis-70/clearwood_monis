@@ -1,5 +1,5 @@
 import { encode as encodeBlurhash } from 'blurhash';
-import sharp from 'sharp';
+import sharp, { type Sharp } from 'sharp';
 
 import { RENDITION_PRESETS, type RenditionPreset } from '@shared/constants';
 import type { DeviceTarget, ImageFormat, RenditionLabel } from '@shared/enums';
@@ -69,7 +69,7 @@ function toHex(r: number, g: number, b: number): string {
   return `#${[r, g, b].map((value) => value.toString(16).padStart(2, '0')).join('')}`.toUpperCase();
 }
 
-function encodeTo(pipeline: sharp.Sharp, format: ImageFormat, quality: number): sharp.Sharp {
+function encodeTo(pipeline: Sharp, format: ImageFormat, quality: number): Sharp {
   switch (format) {
     case 'PNG':
       return pipeline.png({ compressionLevel: 9, palette: true });

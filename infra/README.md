@@ -16,12 +16,14 @@ end.
 | Redis   | **7.x**                                    | shared cache and rate limits for the four PM2 workers ([2b](#2b-redis)) |
 | pm2     | latest                                     | process manager                                                         |
 
-`sharp` and `argon2` are **native modules**. They compile against the platform they are installed
-on.
+`sharp` and `argon2` are **native modules**: `npm ci` installs the prebuilt binary for the server's
+platform. sharp's binary carries its own libvips, so the libvips that runs is the one
+`package-lock.json` pins, never a system copy; on x64 it needs glibc 2.28 or newer and a CPU with
+SSE4.2. The build tools below are only argon2's fallback when no prebuilt binary matches.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential python3 pkg-config libvips-dev
+sudo apt-get install -y build-essential python3
 ```
 
 > **Never copy `node_modules` from a development machine.** A Windows or macOS build of `sharp` or
