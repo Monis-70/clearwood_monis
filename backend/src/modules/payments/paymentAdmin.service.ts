@@ -429,7 +429,7 @@ export const paymentAdminService = {
           attempts: row.attempts,
           error: row.lastError,
           failedAt: row.nextAttemptAt.toISOString(),
-          reason: `A background update failed after ${row.attempts} tries: ${row.topic} for ${row.aggregateType} ${row.aggregateId}. The search index or the storefront may be stale until it is retried. Pass the error on to the technical team; for a catalogue or content record, saving it again also sends a fresh update.`,
+          reason: `A background update failed after ${row.attempts} tries: ${row.topic} for ${row.aggregateType} ${row.aggregateId}. Nothing retries it, so the search index, the storefront or a count may stay out of date. Pass the error on to the technical team; for a catalogue or content record, saving the record again sends a fresh update.`,
           canRetry: false,
         };
       }),

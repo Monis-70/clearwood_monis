@@ -545,7 +545,7 @@ describe('a DEAD row on the attention queue (A-129)', () => {
       error: expect.stringContaining('index offline'),
       failedAt: expect.any(String),
       reason: expect.stringContaining(
-        `A background update failed after ${env.OUTBOX_MAX_ATTEMPTS} tries: content.changed for Page ${page.id}. The search index or the storefront may be stale until it is retried.`,
+        `A background update failed after ${env.OUTBOX_MAX_ATTEMPTS} tries: content.changed for Page ${page.id}. Nothing retries it, so the search index, the storefront or a count may stay out of date.`,
       ),
       canRetry: false,
     });
