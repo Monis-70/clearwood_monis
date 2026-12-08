@@ -250,9 +250,15 @@ export const cartMergeService = {
     report: CartMergeReportDto,
   ): Promise<void> {
     const merged = await cartService.reload(customerCart.id);
-    const candidates = [customerCart.couponCode, guestCart.couponCode].filter(
-      (code): code is string => Boolean(code),
-    );
+    // Each code with where it came from: the outcome names the cart whose coupon the account keeps,
+    // never a position in this list (an account with no coupon leaves the guest's first).
+    const candidates: { code: string; outcome: 'KEPT_CUSTOMER' | 'TOOK_GUEST' }[] = [];
+    if (customerCart.couponCode) {
+      candidates.push({ code: customerCart.couponCode, outcome: 'KEPT_CUSTOMER' });
+    }
+    if (guestCart.couponCode) {
+      candidates.push({ code: guestCart.couponCode, outcome: 'TOOK_GUEST' });
+    }
 
     if (candidates.length === 0) {
       report.couponOutcome = 'NONE';
@@ -271,7 +277,8 @@ export const cartMergeService = {
       return;
     }
 
-    for (const [index, code] of candidates.entries()) {
+    for (const [index, candidate] of candidates.entries()) {
+      const { code } = candidate;
       const result = await pricingFacade.validateCoupon(code, request).catch((error: unknown) => {
         logger.warn({ err: error, code }, 'coupon revalidation failed during merge');
         return null;
@@ -284,7 +291,7 @@ export const cartMergeService = {
             cartRepository.updateCart(customerCart.id, { couponCode: result.code }, tx),
           );
         }
-        report.couponOutcome = index === 0 ? 'KEPT_CUSTOMER' : 'TOOK_GUEST';
+        report.couponOutcome = candidate.outcome;
         report.couponReason = null;
         return;
       }

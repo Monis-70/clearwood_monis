@@ -1190,6 +1190,28 @@ describe('merge on login', () => {
     expect(lines.filter((line) => line.productId === sofa.id).map((line) => line.qty)).toEqual([2]);
   });
 
+  it('reports the guest’s coupon as taken when the account had none', async () => {
+    const code = `MRG${Date.now().toString(36)}`.toUpperCase();
+    await prisma.coupon.create({
+      data: { code, name: 'Merge coupon', type: 'FIXED', valuePaise: 10_000 },
+    });
+    const session = await customer(`cart.merge.coupon.${Date.now().toString(36)}@example.com`);
+    const guest = new Guest();
+    await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA });
+    const applied = await guest.post('/cart/coupon', { code });
+    expect(applied.body.data.coupon).toMatchObject({ code, applied: true });
+
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${session.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', session.csrf)
+      .send({});
+
+    expect(merged.status, JSON.stringify(merged.body)).toBe(200);
+    expect(merged.body.data.couponOutcome).toBe('TOOK_GUEST');
+    expect((await as(session).get(`${API}/cart`)).body.data.coupon).toMatchObject({ code });
+  });
+
   it('is a no-op the second time', async () => {
     const session = await customer('cart.merge.idempotent@example.com');
     const guest = new Guest();
