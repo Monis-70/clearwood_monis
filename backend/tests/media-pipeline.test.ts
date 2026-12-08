@@ -182,6 +182,30 @@ describe('image decoders (A-024)', () => {
     );
     expect(await imageProcessor.probe(tiff)).toEqual({ width: null, height: null });
   });
+
+  /** The sniffer files every ISO-BMFF brand but AVIF under video/mp4, a HEIC container included. */
+  it('hands a video or a document back untouched instead of decoding it as an image', async () => {
+    const heicAsVideo = Buffer.concat([
+      Buffer.from([0, 0, 0, 24]),
+      Buffer.from('ftypheic\u0000\u0000\u0000\u0000mif1heic', 'latin1'),
+      Buffer.alloc(64),
+    ]);
+    const pdf = Buffer.from('%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n');
+
+    for (const [buffer, mimeType] of [
+      [heicAsVideo, 'video/mp4'],
+      [pdf, 'application/pdf'],
+    ] as const) {
+      expect((await validateUpload({ buffer, originalName: 'clip' })).mimeType).toBe(mimeType);
+      expect(supportsRenditions(mimeType)).toBe(false);
+
+      const original = await imageProcessor.prepareOriginal(buffer, mimeType);
+
+      expect(original.buffer.equals(buffer)).toBe(true);
+      expect(original).toMatchObject({ width: 0, height: 0, format: null, blurhash: null });
+      expect(await imageProcessor.buildRenditions(original, mimeType)).toEqual([]);
+    }
+  });
 });
 
 describe('storage keys and signed URLs', () => {

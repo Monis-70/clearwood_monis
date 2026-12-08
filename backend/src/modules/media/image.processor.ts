@@ -30,7 +30,8 @@ export interface ProcessedOriginal {
   buffer: Buffer;
   width: number;
   height: number;
-  format: ImageFormat;
+  /** Null for a video or a document, which is stored exactly as uploaded. */
+  format: ImageFormat | null;
   dominantColorHex: string | null;
   blurhash: string | null;
   lqipDataUri: string | null;
@@ -73,9 +74,13 @@ export function extensionForFormat(format: ImageFormat): string {
   return EXTENSION_BY_FORMAT[format];
 }
 
-/** SVG has no renditions and an animated GIF is passed through untouched. */
+/**
+ * Raster images only: SVG has no renditions, an animated GIF passes through untouched, and so does
+ * anything that is not an image at all.
+ */
 export function supportsRenditions(mimeType: string): boolean {
-  return !['image/svg+xml', 'image/gif'].includes(mimeType.toLowerCase());
+  const format = imageFormatFor(mimeType);
+  return format !== null && format !== 'SVG' && format !== 'GIF';
 }
 
 function toHex(r: number, g: number, b: number): string {
@@ -150,7 +155,20 @@ export const imageProcessor = {
   },
 
   async prepareOriginal(buffer: Buffer, mimeType: string): Promise<ProcessedOriginal> {
-    const format = imageFormatFor(mimeType) ?? 'JPEG';
+    const format = imageFormatFor(mimeType);
+
+    // A video or a document is stored exactly as uploaded: no image decoder ever reads its bytes.
+    if (!format) {
+      return {
+        buffer,
+        width: 0,
+        height: 0,
+        format: null,
+        dominantColorHex: null,
+        blurhash: null,
+        lqipDataUri: null,
+      };
+    }
 
     if (!supportsRenditions(mimeType)) {
       const probed = await this.probe(buffer);
@@ -195,10 +213,10 @@ export const imageProcessor = {
     original: ProcessedOriginal,
     mimeType: string,
   ): Promise<ProcessedRendition[]> {
-    if (!supportsRenditions(mimeType)) return [];
+    const sourceFormat = original.format;
+    if (!supportsRenditions(mimeType) || !sourceFormat) return [];
 
     const renditions: ProcessedRendition[] = [];
-    const sourceFormat = original.format;
 
     const formatsFor = (preset: RenditionPreset): ImageFormat[] => {
       const extra = preset.formats.filter(

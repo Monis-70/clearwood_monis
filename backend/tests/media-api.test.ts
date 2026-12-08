@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import sharp from 'sharp';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -5,6 +7,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { storage } from '../src/container';
 import { passwordService } from '../src/modules/auth/password.service';
 
 /**
@@ -186,6 +189,29 @@ describe('POST /api/v1/admin/media/upload', () => {
     });
     expect(await prisma.media.count()).toBe(before);
   });
+
+  /** Both types are on the default allowlists; the image pipeline threw on them and answered 500. */
+  it.each([
+    ['a PDF', 'care-guide.pdf', 'DOCUMENT', 'application/pdf', '%PDF-1.4\n%%EOF\n'],
+    ['a video', 'assembly.mp4', 'VIDEO', 'video/mp4', '\u0000\u0000\u0000\u0018ftypisom'],
+  ])(
+    'stores %s as uploaded, with no image processing (A-024)',
+    async (_name, fileName, kind, mimeType, head) => {
+      const bytes = Buffer.concat([Buffer.from(head, 'latin1'), Buffer.from(randomUUID())]);
+
+      const response = await request(app)
+        .post('/api/v1/admin/media/upload')
+        .set('Cookie', catalogManager.header)
+        .set('X-CSRF-Token', catalogManager.csrf)
+        .attach('files', bytes, fileName);
+
+      expect(response.status).toBe(201);
+      const media = response.body.data.uploaded[0].media;
+      expect(media).toMatchObject({ kind, mimeType, status: 'READY', width: null, height: null });
+      expect(media.variants).toEqual([]);
+      expect((await storage.get(media.path)).equals(bytes)).toBe(true);
+    },
+  );
 
   it('requires the CSRF header', async () => {
     const response = await request(app)
