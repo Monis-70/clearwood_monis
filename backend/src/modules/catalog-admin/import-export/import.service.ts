@@ -110,10 +110,20 @@ export function mayImportAnything(granted: readonly string[]): boolean {
 /**
  * A-132 - where the bytes that passed validation are kept, so the job form's commit
  * (`catalog.import.commit`) commits exactly them with nothing attached again. Private storage:
- * an import file is business data and never has a public URL. Removed once committed.
+ * an import file is business data and never has a public URL. Removed once committed; the
+ * retention purge removes one left behind (A-114).
  */
+export const KEPT_IMPORT_FILE_PREFIX = 'imports/';
+
 export function keptImportFileKey(importJobId: string): string {
-  return `imports/${importJobId}.csv`;
+  return `${KEPT_IMPORT_FILE_PREFIX}${importJobId}.csv`;
+}
+
+/** The import a kept file belongs to, or null for a key that is not a kept import file. */
+export function keptImportJobIdOf(key: string): string | null {
+  if (!key.startsWith(KEPT_IMPORT_FILE_PREFIX) || !key.endsWith('.csv')) return null;
+  const id = key.slice(KEPT_IMPORT_FILE_PREFIX.length, -'.csv'.length);
+  return id && !id.includes('/') ? id : null;
 }
 
 /** What a commit run by the job runner may do between chunks. */

@@ -42,6 +42,9 @@ async function deleteIds(
 const IMPORTS_IN_PROGRESS: ImportStatus[] = ['PENDING', 'VALIDATING', 'IMPORTING'];
 const REINDEXES_IN_PROGRESS: SearchIndexJobStatus[] = ['PENDING', 'RUNNING'];
 
+/** An admin job its runner still looks after (A-132): never purged, never the reaper's. */
+const LIVE_ADMIN_JOBS: JobStatus[] = ['QUEUED', 'RUNNING'];
+
 export const retentionRepository = {
   async otpChallenges(expiredBefore: Date, limit: number): Promise<number> {
     const rows = await prisma.otpChallenge.findMany({
@@ -281,13 +284,45 @@ export const retentionRepository = {
       }),
     );
   },
+
+  /** Job-form jobs that finished before `finishedBefore`; through `(status, queuedAt)`. */
+  async adminJobs(finishedBefore: Date, limit: number): Promise<number> {
+    const statuses = (await prisma.adminJob.groupBy({ by: ['status'] }))
+      .map((row) => row.status)
+      .filter((status) => !LIVE_ADMIN_JOBS.includes(status as JobStatus));
+    const ids = await collect(statuses, limit, (status, take) =>
+      prisma.adminJob.findMany({
+        where: { status, queuedAt: { lt: finishedBefore }, finishedAt: { lt: finishedBefore } },
+        select: { id: true },
+        orderBy: { queuedAt: 'asc' },
+        take,
+      }),
+    );
+    return deleteIds(ids, (batch) =>
+      prisma.adminJob.deleteMany({
+        where: {
+          id: { in: batch },
+          finishedAt: { lt: finishedBefore },
+          status: { notIn: LIVE_ADMIN_JOBS },
+        },
+      }),
+    );
+  },
+
+  /** The imports kept files belong to: what decides how long each file stays (A-132). */
+  importJobsFor(
+    ids: readonly string[],
+  ): Promise<{ id: string; status: string; finishedAt: Date | null; createdAt: Date }[]> {
+    if (ids.length === 0) return Promise.resolve([]);
+    return prisma.importJob.findMany({
+      where: { id: { in: [...ids] } },
+      select: { id: true, status: true, finishedAt: true, createdAt: true },
+    });
+  },
 };
 
 /** The states a running import writes, and so the ones a crash can leave behind. */
 const RUNNING_IMPORTS: ImportStatus[] = ['VALIDATING', 'IMPORTING'];
-
-/** An admin job its runner still looks after (A-132). */
-const LIVE_ADMIN_JOBS: JobStatus[] = ['QUEUED', 'RUNNING'];
 
 /** media.service names an upload's row `pending/<sha256>` until its file is stored. */
 const UNSTORED_MEDIA_PREFIX = 'pending/';

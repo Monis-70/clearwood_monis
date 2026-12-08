@@ -1,4 +1,3 @@
-import { importCommitJobOptionsSchema } from '@shared/schemas/jobs';
 import type { ImportRowErrorDto } from '@shared/types/catalogAdmin';
 
 import { env } from '../../config/env';
@@ -7,6 +6,8 @@ import { stuckWorkRepository } from '../../repositories/lifecycle.repository';
 import { maintenanceTaskRepository } from '../../repositories/maintenanceTask.repository';
 import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
+
+import { importsHeldByJobs, reindexesHeldByJobs } from './heldByJobs';
 
 /**
  * A-114 - the `stuck-job-reaper` job: work a crash, a deploy or a restart left in progress is
@@ -24,7 +25,6 @@ import { jsonColumn } from '../../utils/jsonColumn';
 
 const importErrors = jsonColumn<ImportRowErrorDto[]>(undefined, 'ImportJob.errorsJson');
 const reindexErrors = jsonColumn<string[]>(undefined, 'SearchIndexJob.errorsJson');
-const importCommitOptions = jsonColumn(importCommitJobOptionsSchema, 'AdminJob.optionsJson');
 
 /** What staff read on the failed row: why it stopped, and what to do now. */
 export const STUCK_WORK_MESSAGES = {
@@ -63,19 +63,6 @@ export interface ReapRun {
 /** An import's failure as its one row error: row 0 is the file as a whole. */
 function wholeFile(message: string): string {
   return importErrors.serialize([{ row: 0, column: null, message }]) ?? '[]';
-}
-
-/** The imports a queued or running `catalog.import.commit` will resume. */
-async function importsHeldByJobs(): Promise<string[]> {
-  const jobs = await stuckWorkRepository.heldByAdminJobs(['catalog.import.commit']);
-  return jobs
-    .map((job) => importCommitOptions.parseOrNull(job.optionsJson)?.importJobId)
-    .filter((id): id is string => typeof id === 'string');
-}
-
-/** The reindexes a queued or running `search.reindex` will run on: its row shares the job's id. */
-async function reindexesHeldByJobs(): Promise<string[]> {
-  return (await stuckWorkRepository.heldByAdminJobs(['search.reindex'])).map((job) => job.id);
 }
 
 export const reaperService = {

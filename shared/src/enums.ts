@@ -1733,6 +1733,8 @@ export const JOB_KINDS = [
   'search.reindex',
   'catalog.import.commit',
   'collections.evaluate-all',
+  /** A-114: the retention purge, now (what the hourly `retention-purge` job does). */
+  'retention.purge',
 ] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 export const JobKind = enumFrom(JOB_KINDS);

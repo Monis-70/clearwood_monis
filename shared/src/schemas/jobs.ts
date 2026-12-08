@@ -29,6 +29,12 @@ export const evaluateAllJobOptionsSchema = z.object({}).strict();
  */
 export const importCommitJobOptionsSchema = z.object({ importJobId: idSchema }).strict();
 
+/**
+ * `retention.purge` (A-114): what the hourly `retention-purge` job does, now - every operational
+ * row and kept import file past its retention goes. No options.
+ */
+export const retentionPurgeJobOptionsSchema = z.object({}).strict();
+
 export const adminJobCreateSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -46,6 +52,12 @@ export const adminJobCreateSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('collections.evaluate-all'),
       options: evaluateAllJobOptionsSchema.default({}),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('retention.purge'),
+      options: retentionPurgeJobOptionsSchema.default({}),
     })
     .strict(),
 ]);

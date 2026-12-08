@@ -3,7 +3,12 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { PURGE_JOB, RETENTION_CLASSES, RETENTION_REGISTER } from '../src/db/retentionRegister';
+import {
+  PURGE_JOB,
+  RETENTION_CLASSES,
+  RETENTION_REGISTER,
+  STORED_FILE_REGISTER,
+} from '../src/db/retentionRegister';
 import { JOB_CODES } from '../src/jobs/codes';
 import { scheduledJobs } from '../src/jobs/definitions';
 import { PURGE_TARGETS } from '../src/modules/lifecycle/retention.service';
@@ -58,6 +63,12 @@ describe('the retention register (S8, A-114)', () => {
       ),
       'The register promises a job the worker never runs.',
     ).toEqual([]);
+    expect(
+      STORED_FILE_REGISTER.filter(
+        (entry) => entry.jobs.length === 0 || entry.jobs.some((job) => !scheduled.has(job)),
+      ).map((entry) => entry.name),
+      'Files kept outside the database need a scheduled job too.',
+    ).toEqual([]);
   });
 
   it('never lets a job delete a statutory record', () => {
@@ -71,14 +82,20 @@ describe('the retention register (S8, A-114)', () => {
     );
   });
 
-  it('purges exactly the tables the register says it purges', () => {
-    const promised = RETENTION_REGISTER.filter((entry) => entry.jobs.includes(PURGE_JOB))
-      .map((entry) => entry.model)
-      .sort();
+  it('purges exactly the tables and kept files the register says it purges', () => {
+    const promised = [
+      ...RETENTION_REGISTER.filter((entry) => entry.jobs.includes(PURGE_JOB)).map(
+        (entry) => entry.model,
+      ),
+      ...STORED_FILE_REGISTER.filter((entry) => entry.jobs.includes(PURGE_JOB)).map(
+        (entry) => entry.name,
+      ),
+    ].sort();
 
     expect(PURGE_JOB).toBe(JOB_CODES.retentionPurge);
-    // G1: the purge has real work to do.
+    // G1: the purge has real work to do, in the database and in storage.
     expect(promised.length).toBeGreaterThan(10);
-    expect(PURGE_TARGETS.map((target) => target.model).sort()).toEqual(promised);
+    expect(STORED_FILE_REGISTER.length).toBeGreaterThan(0);
+    expect(PURGE_TARGETS.map((target) => target.name).sort()).toEqual(promised);
   });
 });

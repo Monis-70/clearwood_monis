@@ -1,15 +1,25 @@
 import { randomBytes } from 'node:crypto';
+import { utimes } from 'node:fs/promises';
+import path from 'node:path';
 
+import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { istDateString } from '@shared/time';
 
+import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { privateStorage } from '../src/container';
+import { privateLocalDir } from '../src/drivers/storage/private.storage';
 import { JOB_CODES } from '../src/jobs/codes';
-import { scheduledJobs } from '../src/jobs/definitions';
+import { adminJobsJob, scheduledJobs } from '../src/jobs/definitions';
 import { runJob, type JobDefinition } from '../src/jobs/jobRunner';
-import { importService } from '../src/modules/catalog-admin/import-export/import.service';
+import { passwordService } from '../src/modules/auth/password.service';
+import {
+  importService,
+  keptImportFileKey,
+} from '../src/modules/catalog-admin/import-export/import.service';
 import type { ReapRun } from '../src/modules/lifecycle/reaper.service';
 import type { PurgeRun } from '../src/modules/lifecycle/retention.service';
 import { codLimits, guardKeysOf } from '../src/modules/orders/codLimits';
@@ -27,6 +37,9 @@ import { refreshTokenRepository } from '../src/repositories/refreshToken.reposit
 const TAG = randomBytes(4).toString('hex');
 const MINUTE = 60_000;
 const DAY = 86_400_000;
+const PASSWORD = 'Rosewood-Teak-2026';
+
+const app = createApp();
 
 const ago = (ms: number): Date => new Date(Date.now() - ms);
 const ahead = (ms: number): Date => new Date(Date.now() + ms);
@@ -294,6 +307,32 @@ async function seedEveryTable(): Promise<{
     (await reindex('RUNNING', ago(100 * DAY), false)).id,
   );
 
+  // A job-form job goes 90 days after it finishes; one still queued or running never does.
+  const adminJob = (status: string, at: Date, finished: boolean) =>
+    prisma.adminJob.create({
+      data: {
+        kind: 'collections.evaluate-all',
+        status,
+        optionsJson: '{}',
+        queuedAt: at,
+        startedAt: at,
+        finishedAt: finished ? at : null,
+      },
+    });
+  add(
+    expired,
+    'AdminJob',
+    (await adminJob('SUCCEEDED', ago(91 * DAY), true)).id,
+    (await adminJob('FAILED', ago(91 * DAY), true)).id,
+  );
+  add(
+    kept,
+    'AdminJob',
+    (await adminJob('SUCCEEDED', ago(89 * DAY), true)).id,
+    (await adminJob('QUEUED', ago(100 * DAY), false)).id,
+    (await adminJob('RUNNING', ago(100 * DAY), false)).id,
+  );
+
   return { expired, kept };
 }
 
@@ -332,6 +371,8 @@ describe('the retention purge (A-114)', () => {
     });
     expect(row).toMatchObject({ leaseOwner: null, lastError: null });
     expect(JSON.parse(row.lastResultJson!)).toMatchObject({ complete: true });
+    // Nothing for a later test's worker tick to pick up.
+    await prisma.adminJob.deleteMany({ where: { id: { in: kept.AdminJob! } } });
   });
 
   it('keeps the sign-in of a session that is still alive, so its sign-in time stays true (BC-27)', async () => {
@@ -518,6 +559,10 @@ describe('the stuck-job reaper (A-114)', () => {
     expect(
       (await prisma.searchIndexJob.findUniqueOrThrow({ where: { id: reindex.id } })).status,
     ).toBe('RUNNING');
+    // Nothing for a later test's worker tick to pick up.
+    await prisma.adminJob.deleteMany({
+      where: { kind: { in: ['catalog.import.commit', 'search.reindex'] }, status: 'QUEUED' },
+    });
   });
 
   it('never takes an import that is still working, however long it has run', async () => {
@@ -532,18 +577,8 @@ describe('the stuck-job reaper (A-114)', () => {
         updatedAt: ago(45 * MINUTE),
       },
     });
-    const transaction = prisma.$transaction.bind(prisma);
     let chunks = 0;
     let whileRunning: string | null = null;
-    vi.spyOn(prisma, '$transaction').mockImplementation((async (...args: unknown[]) => {
-      chunks += 1;
-      // The reaper runs between the first chunk and the second: it must see a live import.
-      if (chunks === 2) {
-        await reap();
-        whileRunning = (await prisma.importJob.findUniqueOrThrow({ where: { id: job.id } })).status;
-      }
-      return (transaction as (...rest: unknown[]) => Promise<unknown>)(...args);
-    }) as never);
     const chunkSize = env.IMPORT_CHUNK_SIZE;
     (env as { IMPORT_CHUNK_SIZE: number }).IMPORT_CHUNK_SIZE = 1;
 
@@ -556,6 +591,17 @@ describe('the stuck-job reaper (A-114)', () => {
         ],
         'CATEGORY',
         true,
+        {
+          // Called after each chunk: the reaper runs between the first chunk and the second, and
+          // must see a live import.
+          keepAlive: async () => {
+            chunks += 1;
+            if (chunks !== 1) return;
+            await reap();
+            whileRunning = (await prisma.importJob.findUniqueOrThrow({ where: { id: job.id } }))
+              .status;
+          },
+        },
       );
     } finally {
       (env as { IMPORT_CHUNK_SIZE: number }).IMPORT_CHUNK_SIZE = chunkSize;
@@ -663,5 +709,150 @@ describe('the stuck-job reaper (A-114)', () => {
       where: { name: JOB_CODES.stuckJobReaper },
     });
     expect(JSON.parse(row.lastResultJson!).leases).toContain(dead.name);
+  });
+});
+
+describe('the import files a dry run keeps (A-114, A-132)', () => {
+  it('forgets one 7 days after its dry run, and at once when its import ended or is gone, never one a commit still needs', async () => {
+    const importJob = (status: string, finishedAt: Date | null) =>
+      prisma.importJob.create({
+        data: {
+          entity: 'CATEGORY',
+          status,
+          dryRun: status === 'VALIDATED',
+          fileName: 'kept.csv',
+          startedAt: finishedAt ?? new Date(),
+          finishedAt,
+        },
+      });
+    const stale = await importJob('VALIDATED', ago(8 * DAY));
+    const recent = await importJob('VALIDATED', ago(6 * DAY));
+    const completed = await importJob('COMPLETED', ago(60 * MINUTE));
+    const failed = await importJob('FAILED', ago(60 * MINUTE));
+    const importing = await importJob('IMPORTING', null);
+    const queued = await importJob('VALIDATED', ago(8 * DAY));
+    // A commit staff queued for it is still waiting for the runner: its file is what it commits.
+    const commit = await prisma.adminJob.create({
+      data: {
+        kind: 'catalog.import.commit',
+        status: 'QUEUED',
+        optionsJson: JSON.stringify({ importJobId: queued.id }),
+      },
+    });
+    const goneLongAgo = `gone-${unique()}`;
+    const goneJustNow = `gone-${unique()}`;
+
+    const ids = [
+      stale.id,
+      recent.id,
+      completed.id,
+      failed.id,
+      importing.id,
+      queued.id,
+      goneLongAgo,
+      goneJustNow,
+    ];
+    for (const id of ids) {
+      await privateStorage.put(keptImportFileKey(id), 'slug,name\nteak-chairs,Teak chairs\n', {
+        contentType: 'text/csv',
+      });
+    }
+    // A file with no import is as old as the file itself.
+    const longAgo = ago(8 * DAY);
+    await utimes(
+      path.join(privateLocalDir(env.LOCAL_UPLOAD_DIR), keptImportFileKey(goneLongAgo)),
+      longAgo,
+      longAgo,
+    );
+    const kept = (id: string) => privateStorage.exists(keptImportFileKey(id));
+    // G1: every file is really there before the run.
+    for (const id of ids) expect(await kept(id), id).toBe(true);
+
+    try {
+      const run = await purge();
+
+      expect(run.result!.tables['ImportJob kept file']).toBeGreaterThanOrEqual(4);
+      expect(await kept(stale.id)).toBe(false);
+      expect(await kept(completed.id)).toBe(false);
+      expect(await kept(failed.id)).toBe(false);
+      expect(await kept(goneLongAgo)).toBe(false);
+      expect(await kept(recent.id)).toBe(true);
+      expect(await kept(importing.id)).toBe(true);
+      expect(await kept(queued.id)).toBe(true);
+      expect(await kept(goneJustNow)).toBe(true);
+    } finally {
+      for (const id of ids) await privateStorage.delete(keptImportFileKey(id)).catch(() => {});
+      await prisma.adminJob.delete({ where: { id: commit.id } });
+    }
+  });
+});
+
+describe('the retention purge as a job-form kind (A-114, A-132)', () => {
+  async function signIn(roleCode: string): Promise<{ cookie: string; csrf: string }> {
+    const email = `retention.${roleCode.toLowerCase()}.${unique()}@clearwood.local`;
+    const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
+    await prisma.adminUser.create({
+      data: {
+        email,
+        name: `Retention ${roleCode}`,
+        passwordHash: await passwordService.hash(PASSWORD),
+        status: 'ACTIVE',
+        roles: { create: { roleId: role.id } },
+      },
+    });
+    const login = await request(app)
+      .post('/api/v1/admin/auth/login')
+      .send({ email, password: PASSWORD });
+    expect(login.status, JSON.stringify(login.body)).toBe(200);
+    const raw = login.headers['set-cookie'];
+    const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    return {
+      cookie: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+      csrf:
+        cookies
+          .find((cookie) => cookie.startsWith('cw_adm_csrf='))
+          ?.split(';')[0]
+          ?.split('=')[1] ?? '',
+    };
+  }
+
+  const queue = (session: { cookie: string; csrf: string }) =>
+    request(app)
+      .post('/api/v1/admin/jobs')
+      .set('Cookie', session.cookie)
+      .set('X-CSRF-Token', session.csrf)
+      .send({ kind: 'retention.purge' });
+
+  it('runs in the worker for an admin who may change settings, and is refused to one who may not', async () => {
+    const admin = await signIn('ADMIN');
+    const cataloguer = await signIn('CATALOG_MANAGER');
+    const attempt = await loginAttempt(ago(91 * DAY));
+
+    const refused = await queue(cataloguer);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect(refused.body.error.details).toMatchObject({ required: ['system.setting.update'] });
+
+    const queued = await queue(admin);
+    expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+    expect(queued.body.data).toMatchObject({ kind: 'retention.purge', status: 'QUEUED' });
+    const id = queued.body.data.id as string;
+
+    // The worker's ticks, as the clearwood-worker runs them: one job per tick.
+    for (let tick = 0; tick < 5; tick += 1) {
+      const job = await prisma.adminJob.findUniqueOrThrow({ where: { id } });
+      if (job.status !== 'QUEUED' && job.status !== 'RUNNING') break;
+      await runJob(adminJobsJob, { owner: `worker-${tick}` });
+    }
+
+    const polled = await request(app).get(`/api/v1/admin/jobs/${id}`).set('Cookie', admin.cookie);
+    expect(polled.status, JSON.stringify(polled.body)).toBe(200);
+    expect(polled.body.data).toMatchObject({
+      kind: 'retention.purge',
+      status: 'SUCCEEDED',
+      error: null,
+      result: { complete: true, failed: {} },
+    });
+    expect(polled.body.data.result.tables.LoginAttempt).toBeGreaterThanOrEqual(1);
+    expect(await prisma.loginAttempt.findUnique({ where: { id: attempt.id } })).toBeNull();
   });
 });

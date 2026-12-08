@@ -97,7 +97,17 @@ export function reportsNothing(result: unknown): boolean {
  */
 export async function runJob<TResult, TInput>(
   job: JobDefinition<TResult, TInput>,
-  options: { owner?: string; force?: boolean; batchSize?: number; input?: TInput } = {},
+  options: {
+    owner?: string;
+    force?: boolean;
+    batchSize?: number;
+    input?: TInput;
+    /**
+     * Also called between items: a run the job form started (A-132) renews its admin job's
+     * lease here, and stops when that is lost or past its time.
+     */
+    keepAlive?: () => Promise<void>;
+  } = {},
 ): Promise<JobRun<TResult>> {
   const owner = options.owner ?? PROCESS_OWNER;
   const batchSize = Math.max(1, Math.min(options.batchSize ?? job.batchSize, job.batchSize));
@@ -111,6 +121,7 @@ export async function runJob<TResult, TInput>(
     owner,
     batchSize,
     keepAlive: async () => {
+      await options.keepAlive?.();
       const now = Date.now();
       if (now > deadline) throw new JobTimeoutError(job.code, job.timeoutSeconds);
       if (job.selfLeased || now - renewedAt < leaseMs / 3) return;

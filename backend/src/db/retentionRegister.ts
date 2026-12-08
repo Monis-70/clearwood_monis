@@ -293,8 +293,31 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'AdminJob',
     class: 'OPERATIONAL',
     retention:
-      "a dead worker's job is queued again or given up (A-132); TARGET: RETENTION_FINISHED_JOB_DAYS (90) days after it finishes",
-    enforcedBy: 'the admin-jobs runner',
-    jobs: ['admin-jobs'],
+      "RETENTION_FINISHED_JOB_DAYS (90) days after it finishes, never while QUEUED or RUNNING; a dead worker's job is queued again or given up (A-132)",
+    enforcedBy: `the ${PURGE_JOB} job and the admin-jobs runner`,
+    jobs: [PURGE_JOB, 'admin-jobs'],
+  },
+];
+
+/** A set of files kept outside the database: like a table, it has a retention (S8). */
+export interface StoredFileEntry {
+  /** The name the purge reports them by. */
+  name: string;
+  /** Where they are kept. */
+  location: string;
+  retention: string;
+  enforcedBy: string;
+  jobs: readonly string[];
+}
+
+export const STORED_FILE_REGISTER: readonly StoredFileEntry[] = [
+  {
+    name: 'ImportJob kept file',
+    location:
+      'private storage, imports/<importJobId>.csv: the file a passed dry run keeps for its commit (A-132)',
+    retention:
+      'RETENTION_IMPORT_FILE_DAYS (7) days after its dry run; at once when its import is COMPLETED or FAILED; a file whose import is gone once it is that old; never while its import is in progress or a commit job holds it',
+    enforcedBy: `the ${PURGE_JOB} job`,
+    jobs: [PURGE_JOB],
   },
 ];

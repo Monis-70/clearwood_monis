@@ -64,7 +64,10 @@ registry.registerPath({
     '`catalog.import.commit` (options `importJobId`, an import that passed validation: the file ' +
     'it validated is kept, so nothing is attached; the import entity\u2019s own permissions; 409 ' +
     'IMPORT_NOT_VALIDATED, or IMPORT_FILE_MISSING for a job validated before files were kept), ' +
-    '`collections.evaluate-all` (no options) `catalog.collection.update`. Answers 202 ' +
+    '`collections.evaluate-all` (no options) `catalog.collection.update`, `retention.purge` (no ' +
+    'options, A-114) `system.setting.update`: the hourly retention purge, now - FAILED with ' +
+    'RETENTION_PURGE_RUNNING while the hourly run holds it, RETENTION_PURGE_INCOMPLETE naming the ' +
+    'tables it could not purge in `result.failed`. Answers 202 ' +
     'with the job at once; the job runner (the `admin-jobs` job, every 5 s) runs it. Poll ' +
     '`GET /admin/jobs/{id}` every 2 s while it is QUEUED or RUNNING. Asking again for the same work ' +
     'while it is queued or running answers that job (same id) instead of queueing another. CSRF; ' +

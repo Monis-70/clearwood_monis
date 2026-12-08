@@ -5,11 +5,13 @@ import type { AuditSeverity, JobKind, Permission } from '@shared/enums';
 import {
   evaluateAllJobOptionsSchema,
   importCommitJobOptionsSchema,
+  retentionPurgeJobOptionsSchema,
   searchReindexJobOptionsSchema,
 } from '@shared/schemas/jobs';
 import type { JobErrorDto } from '@shared/types/jobs';
 import type { CollectionEvaluationDto } from '@shared/types/storefront';
 
+import { runJob } from '../../jobs/jobRunner';
 import type { AuthContext } from '../../types/express';
 import { AppError } from '../../utils/AppError';
 import { rbacService } from '../auth/rbac.service';
@@ -161,10 +163,55 @@ const evaluateAllCollections = define({
   },
 });
 
+/**
+ * A-114 - the retention purge, now: what the hourly `retention-purge` job does (every operational
+ * row and kept import file past its retention), under that job's own lease, so it never runs beside
+ * the hourly run; system maintenance, so `system.setting.update`. Tables that could not be purged
+ * end it FAILED, with the run as its result.
+ */
+const retentionPurge = define({
+  kind: 'retention.purge',
+  options: retentionPurgeJobOptionsSchema,
+  required: ['system.setting.update'],
+  auditSeverity: 'WARNING',
+  // Longer than the purge's own timeout (600 s): the purge stops itself first.
+  timeoutSeconds: 900,
+  async run(context): Promise<AdminJobOutcome> {
+    // Loaded when it runs: src/jobs/definitions.ts reads this module's kinds as it loads.
+    const { retentionPurgeJob } = await import('../../jobs/definitions');
+    const run = await runJob(retentionPurgeJob, {
+      owner: `admin-job:${context.jobId}`,
+      force: true,
+      keepAlive: context.keepAlive,
+    });
+    if (!run.ran || !run.result) {
+      return {
+        result: null,
+        failure: {
+          code: 'RETENTION_PURGE_RUNNING',
+          message:
+            'The hourly retention purge is running right now and doing this work. There is nothing more to start.',
+        },
+      };
+    }
+
+    const failed = Object.keys(run.result.failed);
+    if (failed.length === 0) return { result: run.result };
+    return {
+      result: run.result,
+      failure: {
+        code: 'RETENTION_PURGE_INCOMPLETE',
+        message: `${failed.length} of ${Object.keys(run.result.tables).length} tables could not be purged; the result names them. The hourly purge tries them again.`,
+      },
+    };
+  },
+});
+
 const KINDS: Record<JobKind, AnyAdminJobKind> = {
   'search.reindex': searchReindex,
   'catalog.import.commit': importCommit,
   'collections.evaluate-all': evaluateAllCollections,
+  'retention.purge': retentionPurge,
 };
 
 /** The definition of `kind`, or null for a kind this release does not know. */

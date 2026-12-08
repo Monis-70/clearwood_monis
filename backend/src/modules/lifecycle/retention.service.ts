@@ -2,22 +2,29 @@ import { istDateString } from '@shared/time';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
+import { privateStorage } from '../../container';
 import { purgeExpiredIdempotencyKeys } from '../../middleware/idempotency';
 import { retentionRepository } from '../../repositories/lifecycle.repository';
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
 import { clock } from '../../utils/clock';
+import {
+  KEPT_IMPORT_FILE_PREFIX,
+  keptImportJobIdOf,
+} from '../catalog-admin/import-export/import.service';
 import { COD_CAP_WINDOW_MS } from '../orders/codLimits';
+
+import { importsHeldByJobs } from './heldByJobs';
 
 /**
  * A-114, S8 - the `retention-purge` job (SYSTEM_DESIGN §9): every operational table loses the rows
- * past its retention, a bounded batch at a time. `src/db/retentionRegister.ts` says which tables
- * these are and for how long, and `tests/retention-register.test.ts` holds the two together.
- * Statutory records, configuration and a person's own data are never here.
+ * past its retention, and the kept import files theirs, a bounded batch at a time.
+ * `src/db/retentionRegister.ts` says which these are and for how long, and
+ * `tests/retention-register.test.ts` holds the two together. Statutory records, configuration and
+ * a person's own data are never here.
  *
- * A run is fair and bounded: each table takes up to BATCHES_PER_TURN batches, then the next table
- * has its turn, round after round until no table has an expired row left or the run's time is up
- * (what is left waits for the next run). One table's failure is recorded and logged, and the
- * others go on.
+ * A run is fair and bounded: each target takes up to BATCHES_PER_TURN batches, then the next has
+ * its turn, round after round until nothing expired is left or the run's time is up (what is left
+ * waits for the next run). One target's failure is recorded and logged, and the others go on.
  */
 
 const DAY_MS = 86_400_000;
@@ -28,43 +35,46 @@ const BATCHES_PER_TURN = 10;
 const daysBefore = (now: Date, days: number): Date => new Date(now.getTime() - days * DAY_MS);
 
 export interface PurgeTarget {
-  /** The Prisma model the target empties, as the retention register names it. */
-  model: string;
-  /** Deletes one batch of at most `limit` rows past their retention at `now`; how many went. */
+  /**
+   * What the target empties, as the retention register names it: a Prisma model, or a set of kept
+   * files (`STORED_FILE_REGISTER`).
+   */
+  name: string;
+  /** Deletes one batch of at most `limit` rows (or files) past their retention; how many went. */
   purge(now: Date, limit: number): Promise<number>;
 }
 
 export const PURGE_TARGETS: readonly PurgeTarget[] = [
   // At its own expiry: IDEMPOTENCY_TTL_HOURS after it was created.
-  { model: 'IdempotencyKey', purge: (now, limit) => purgeExpiredIdempotencyKeys(now, limit) },
+  { name: 'IdempotencyKey', purge: (now, limit) => purgeExpiredIdempotencyKeys(now, limit) },
   {
-    model: 'RefreshToken',
+    name: 'RefreshToken',
     purge: (now, limit) =>
       refreshTokenRepository.deleteExpired(daysBefore(now, env.RETENTION_TOKEN_DAYS), limit),
   },
   {
-    model: 'OtpChallenge',
+    name: 'OtpChallenge',
     purge: (now, limit) =>
       retentionRepository.otpChallenges(daysBefore(now, env.RETENTION_TOKEN_DAYS), limit),
   },
   {
-    model: 'VerificationToken',
+    name: 'VerificationToken',
     purge: (now, limit) =>
       retentionRepository.verificationTokens(daysBefore(now, env.RETENTION_TOKEN_DAYS), limit),
   },
   {
-    model: 'LoginAttempt',
+    name: 'LoginAttempt',
     purge: (now, limit) =>
       retentionRepository.loginAttempts(daysBefore(now, env.RETENTION_LOGIN_ATTEMPT_DAYS), limit),
   },
   {
-    model: 'SearchQueryLog',
+    name: 'SearchQueryLog',
     purge: (now, limit) =>
       retentionRepository.searchQueryLogs(daysBefore(now, env.RETENTION_ANALYTICS_DAYS), limit),
   },
   {
     // A day's counter goes once its whole IST day is past the retention.
-    model: 'ContentView',
+    name: 'ContentView',
     purge: (now, limit) =>
       retentionRepository.contentViews(
         istDateString(daysBefore(now, env.RETENTION_ANALYTICS_DAYS)),
@@ -72,17 +82,17 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
       ),
   },
   {
-    model: 'CartEvent',
+    name: 'CartEvent',
     purge: (now, limit) =>
       retentionRepository.cartEvents(daysBefore(now, env.RETENTION_ANALYTICS_DAYS), limit),
   },
   {
-    model: 'WebhookEvent',
+    name: 'WebhookEvent',
     purge: (now, limit) =>
       retentionRepository.webhookEvents(daysBefore(now, env.RETENTION_PROVIDER_LOG_DAYS), limit),
   },
   {
-    model: 'ProviderOperation',
+    name: 'ProviderOperation',
     purge: (now, limit) =>
       retentionRepository.providerOperations(
         daysBefore(now, env.RETENTION_PROVIDER_LOG_DAYS),
@@ -90,7 +100,7 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
       ),
   },
   {
-    model: 'NotificationLog',
+    name: 'NotificationLog',
     purge: (now, limit) =>
       retentionRepository.notificationLogs(
         daysBefore(now, env.RETENTION_NOTIFICATION_LOG_DAYS),
@@ -98,7 +108,7 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
       ),
   },
   {
-    model: 'CheckoutSession',
+    name: 'CheckoutSession',
     purge: (now, limit) =>
       retentionRepository.checkoutSessions(
         daysBefore(now, env.RETENTION_CHECKOUT_SESSION_DAYS),
@@ -107,7 +117,7 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
   },
   {
     // Unused for the caps' longest window, then the retention on top of it.
-    model: 'CodGuard',
+    name: 'CodGuard',
     purge: (now, limit) =>
       retentionRepository.codGuards(
         new Date(daysBefore(now, env.RETENTION_COD_GUARD_DAYS).getTime() - COD_CAP_WINDOW_MS),
@@ -115,16 +125,73 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
       ),
   },
   {
-    model: 'ImportJob',
+    name: 'ImportJob',
     purge: (now, limit) =>
       retentionRepository.importJobs(daysBefore(now, env.RETENTION_FINISHED_JOB_DAYS), limit),
   },
   {
-    model: 'SearchIndexJob',
+    name: 'SearchIndexJob',
     purge: (now, limit) =>
       retentionRepository.searchIndexJobs(daysBefore(now, env.RETENTION_FINISHED_JOB_DAYS), limit),
   },
+  {
+    name: 'AdminJob',
+    purge: (now, limit) =>
+      retentionRepository.adminJobs(daysBefore(now, env.RETENTION_FINISHED_JOB_DAYS), limit),
+  },
+  // After ImportJob: the file of an import purged in this run goes in this run too.
+  { name: 'ImportJob kept file', purge: (now, limit) => purgeKeptImportFiles(now, limit) },
 ];
+
+const IMPORT_IN_PROGRESS = new Set(['PENDING', 'VALIDATING', 'IMPORTING']);
+const IMPORT_ENDED = new Set(['COMPLETED', 'FAILED']);
+
+/**
+ * A-132 - the files a passed dry run keeps privately for its commit (`imports/<id>.csv`). One goes
+ * RETENTION_IMPORT_FILE_DAYS after its dry run, and at once when its import is COMPLETED or FAILED
+ * (nothing commits it from the file again); a file whose import is gone goes once the file itself
+ * is that old (the store may hold files of other databases, so a missing row alone proves
+ * nothing). Never one whose import is in progress, or that a queued or running commit job will
+ * read. At most `limit` files a call.
+ */
+async function purgeKeptImportFiles(now: Date, limit: number): Promise<number> {
+  const cutoff = daysBefore(now, env.RETENTION_IMPORT_FILE_DAYS);
+  const files = (await privateStorage.list(KEPT_IMPORT_FILE_PREFIX)).keys.flatMap((key) => {
+    const importJobId = keptImportJobIdOf(key);
+    return importJobId ? [{ key, importJobId }] : [];
+  });
+  if (files.length === 0) return 0;
+
+  const imports = new Map(
+    (await retentionRepository.importJobsFor(files.map((file) => file.importJobId))).map((job) => [
+      job.id,
+      job,
+    ]),
+  );
+  const held = new Set(await importsHeldByJobs());
+
+  let deleted = 0;
+  for (const file of files) {
+    if (deleted >= limit) break;
+    if (held.has(file.importJobId)) continue;
+
+    const job = imports.get(file.importJobId);
+    let expired: boolean;
+    if (!job) {
+      const stored = await privateStorage.stat(file.key);
+      expired = stored?.lastModified ? stored.lastModified < cutoff : false;
+    } else if (IMPORT_IN_PROGRESS.has(job.status)) {
+      expired = false;
+    } else {
+      expired = IMPORT_ENDED.has(job.status) || (job.finishedAt ?? job.createdAt) < cutoff;
+    }
+    if (!expired) continue;
+
+    await privateStorage.delete(file.key);
+    deleted += 1;
+  }
+  return deleted;
+}
 
 /** What one run did: the job's metric (MaintenanceTask.lastResultJson). */
 export interface PurgeRun {
@@ -152,7 +219,7 @@ export const retentionService = {
     const run: PurgeRun = {
       complete: false,
       deleted: 0,
-      tables: Object.fromEntries(targets.map((target) => [target.model, 0])),
+      tables: Object.fromEntries(targets.map((target) => [target.name, 0])),
       failed: {},
     };
 
@@ -169,20 +236,20 @@ export const retentionService = {
 
           try {
             const deleted = await target.purge(now, options.batchSize);
-            run.tables[target.model] = (run.tables[target.model] ?? 0) + deleted;
+            run.tables[target.name] = (run.tables[target.name] ?? 0) + deleted;
             run.deleted += deleted;
             full = deleted >= options.batchSize;
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            run.failed[target.model] = message.slice(0, 200);
+            run.failed[target.name] = message.slice(0, 200);
             logger.error(
-              { err: error, table: target.model },
+              { err: error, table: target.name },
               'retention purge failed for one table; the others go on',
             );
             full = false;
           }
         }
-        if (full && !(target.model in run.failed)) again.push(target);
+        if (full && !(target.name in run.failed)) again.push(target);
       }
 
       pending = again;

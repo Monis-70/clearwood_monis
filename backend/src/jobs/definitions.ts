@@ -146,7 +146,7 @@ export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
 export const adminJobsJob: JobDefinition<AdminJobTick> = {
   code: JOB_CODES.adminJobs,
   description:
-    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection.',
+    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection, the retention purge.',
   intervalSeconds: 5,
   jitterSeconds: 2,
   // Each AdminJob row's own lease; a run is bounded by its kind's timeout.
