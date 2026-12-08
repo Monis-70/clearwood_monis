@@ -11,7 +11,7 @@ import { log, prisma } from './context';
  * is what makes a guessable demo token harmless.
  *
  * `addedPricePaise` is set deliberately high on one item so the price-drop flag is visible in the
- * UI on the very first run.
+ * UI on the very first run. Create-only (A-121): each list is written once, then it is the shopper's.
  */
 
 const SHARED_TOKEN = 'seedshare0000000000000001';
@@ -66,23 +66,23 @@ export async function seedDemoWishlists(): Promise<void> {
   let itemCount = 0;
 
   for (const list of LISTS) {
-    const data = {
-      customerId: customer.id,
-      sessionId: null,
-      name: list.name,
-      isDefault: list.isDefault,
-      isPublic: list.isPublic,
-      shareToken: list.shareToken,
-      deletedAt: null,
-    };
+    // CREATE-ONLY (A-121): an existing demo list and its items are the shopper's.
+    if (await prisma.wishlist.findUnique({ where: { id: list.id }, select: { id: true } })) {
+      continue;
+    }
 
-    await prisma.wishlist.upsert({
-      where: { id: list.id },
-      update: data,
-      create: { id: list.id, ...data },
+    await prisma.wishlist.create({
+      data: {
+        id: list.id,
+        customerId: customer.id,
+        sessionId: null,
+        name: list.name,
+        isDefault: list.isDefault,
+        isPublic: list.isPublic,
+        shareToken: list.shareToken,
+      },
     });
 
-    const keptLineKeys: string[] = [];
     let position = 0;
 
     for (const item of list.items) {
@@ -109,31 +109,24 @@ export async function seedDemoWishlists(): Promise<void> {
         variantId: variant?.id ?? null,
         optionValueIds,
       });
-      keptLineKeys.push(lineKey);
 
       const price = variant?.pricePaise ?? product.basePricePaise;
 
-      const itemData = {
-        productId: product.id,
-        variantId: variant?.id ?? null,
-        selectedOptionsJson: JSON.stringify(optionValueIds),
-        priority: item.priority ?? 'NORMAL',
-        addedPricePaise: item.inflatePrice ? Math.round(price * 1.25) : price,
-        position: position++,
-      };
-
-      await prisma.wishlistItem.upsert({
-        where: { wishlistId_lineKey: { wishlistId: list.id, lineKey } },
-        update: itemData,
-        create: { wishlistId: list.id, lineKey, ...itemData },
+      await prisma.wishlistItem.create({
+        data: {
+          wishlistId: list.id,
+          lineKey,
+          productId: product.id,
+          variantId: variant?.id ?? null,
+          selectedOptionsJson: JSON.stringify(optionValueIds),
+          priority: item.priority ?? 'NORMAL',
+          addedPricePaise: item.inflatePrice ? Math.round(price * 1.25) : price,
+          position: position++,
+        },
       });
 
       itemCount += 1;
     }
-
-    await prisma.wishlistItem.deleteMany({
-      where: { wishlistId: list.id, lineKey: { notIn: keptLineKeys } },
-    });
 
     await prisma.wishlist.update({
       where: { id: list.id },

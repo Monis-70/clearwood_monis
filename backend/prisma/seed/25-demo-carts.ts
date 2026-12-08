@@ -15,8 +15,8 @@ import { log, prisma } from './context';
  *      so `validate()` has genuine issues to report rather than a synthetic one;
  *   4. a guest cart keyed by a fixed sessionId, ready to be merge-tested against cart 1.
  *
- * Idempotent: every cart has a fixed id and every line a deterministic lineKey, so re-seeding
- * upserts in place. Prices written here are SNAPSHOTS (`addedUnitPricePaise`) — never authoritative.
+ * Create-only (A-121): every cart has a fixed id and is written once, lines and all; after that it
+ * is the shopper's. Prices written here are SNAPSHOTS (`addedUnitPricePaise`) — never authoritative.
  * The engine re-quotes on every read, which is exactly what makes a stale snapshot safe to seed.
  */
 
@@ -116,6 +116,9 @@ export async function seedDemoCarts(): Promise<void> {
   let lineCount = 0;
 
   for (const seed of DEMO_CARTS) {
+    // CREATE-ONLY (A-121): an existing demo cart and its lines are the shopper's.
+    if (await prisma.cart.findUnique({ where: { id: seed.id }, select: { id: true } })) continue;
+
     const sessionId = seed.owner === 'GUEST' ? GUEST_SESSIONS[seed.id]! : null;
     const customerId = seed.owner === 'CUSTOMER' ? customer.id : null;
     const lastActivityAt = epochMinus(0, seed.idleHours);
@@ -137,13 +140,8 @@ export async function seedDemoCarts(): Promise<void> {
       expiresAt: new Date(lastActivityAt.getTime() + ttlDays * 24 * 60 * 60 * 1000),
     };
 
-    await prisma.cart.upsert({
-      where: { id: seed.id },
-      update: data,
-      create: { id: seed.id, ...data },
-    });
+    await prisma.cart.create({ data: { id: seed.id, ...data } });
 
-    const keptLineKeys: string[] = [];
     let position = 0;
 
     for (const line of seed.lines) {
@@ -176,37 +174,29 @@ export async function seedDemoCarts(): Promise<void> {
         variantId: variant?.id ?? null,
         optionValueIds,
       });
-      keptLineKeys.push(lineKey);
 
       const unitPricePaise = variant?.pricePaise ?? product.basePricePaise;
 
-      const lineData = {
-        productId: product.id,
-        variantId: variant?.id ?? null,
-        qty: line.qty,
-        selectedOptionsJson: JSON.stringify(optionValueIds),
-        saveState: line.saveState ?? 'IN_CART',
-        addedUnitPricePaise: unitPricePaise,
-        addedTotalPaise: unitPricePaise * line.qty,
-        productNameSnapshot: product.name,
-        variantNameSnapshot: variant?.name ?? null,
-        skuSnapshot: variant?.sku ?? product.sku,
-        position: position++,
-      };
-
-      await prisma.cartItem.upsert({
-        where: { cartId_lineKey: { cartId: seed.id, lineKey } },
-        update: lineData,
-        create: { cartId: seed.id, lineKey, ...lineData },
+      await prisma.cartItem.create({
+        data: {
+          cartId: seed.id,
+          lineKey,
+          productId: product.id,
+          variantId: variant?.id ?? null,
+          qty: line.qty,
+          selectedOptionsJson: JSON.stringify(optionValueIds),
+          saveState: line.saveState ?? 'IN_CART',
+          addedUnitPricePaise: unitPricePaise,
+          addedTotalPaise: unitPricePaise * line.qty,
+          productNameSnapshot: product.name,
+          variantNameSnapshot: variant?.name ?? null,
+          skuSnapshot: variant?.sku ?? product.sku,
+          position: position++,
+        },
       });
 
       lineCount += 1;
     }
-
-    // Re-seeding after a line was removed from this file must not leave an orphan behind.
-    await prisma.cartItem.deleteMany({
-      where: { cartId: seed.id, lineKey: { notIn: keptLineKeys } },
-    });
 
     const items = await prisma.cartItem.findMany({
       where: { cartId: seed.id, saveState: 'IN_CART' },

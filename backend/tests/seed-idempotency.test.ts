@@ -461,6 +461,160 @@ async function retunePresentation(): Promise<PresentationSnapshot> {
   };
 }
 
+/**
+ * A-121 (class) - the demo data (SEED_DEMO) is create-only too: what an admin or a shopper changed
+ * on a demo product, customer, address book, cart, wishlist, banner or the home page stays changed.
+ */
+const DEMO_EDITS = {
+  deletedProduct: 'ashoka-nesting-table-set',
+  retunedProduct: 'malabar-l-shaped-sofa',
+  deletedVariant: 'CW-CHR-ARJUN-OFF',
+  unlinkedProduct: 'kabir-3-seater-fabric-sofa',
+  unlinkedCategory: 'new-arrivals',
+  specProduct: 'teakwood-chesterfield-leather-sofa',
+  removedSpec: 'WOOD_TYPE',
+  retunedMediaProduct: 'nilgiri-rocking-chair',
+  deletedAdjustment: 'Kabir launch discount',
+  renamedAdjustment: { from: 'Walnut finish premium', to: 'Walnut premium (retuned)' },
+  blockedCustomerPhone: '919810000002',
+  deletedCustomer: 'blocked.user@example.com',
+  addressOwner: 'aarav.mehta@example.com',
+  editedLine1: '15 Sagar Villa, Marine Drive',
+  cart: 'seedcart0000000000000001',
+  removedCartLine: 'nilgiri-rocking-chair',
+  wishlist: 'seedwish0000000000000002',
+  renamedWishlist: 'Lounge ideas',
+  removedWishlistItem: 'konark-storage-bench',
+  deletedBanner: 'Home strip — assembly included',
+  renamedBanner: { from: 'Category top — sofas', to: 'Sofas banner (retuned)' },
+  editedAnnouncement: 'Free assembly on orders above ₹30,000.',
+} as const;
+
+interface DemoSnapshot {
+  seededAnnouncement: string;
+  retunedMediaId: string;
+  seededHomeBlocks: number;
+}
+let demo: DemoSnapshot;
+
+async function retuneDemoData(): Promise<DemoSnapshot> {
+  const edits = DEMO_EDITS;
+  const product = (slug: string) => prisma.product.findUniqueOrThrow({ where: { slug } });
+
+  await prisma.product.update({
+    where: { slug: edits.deletedProduct },
+    data: { deletedAt: new Date(), status: 'ARCHIVED' },
+  });
+  await prisma.product.update({
+    where: { slug: edits.retunedProduct },
+    data: { position: REORDERED_POSITION, status: 'DRAFT' },
+  });
+  await prisma.productVariant.update({
+    where: { sku: edits.deletedVariant },
+    data: { deletedAt: new Date(), isActive: false },
+  });
+
+  const unlinked = await product(edits.unlinkedProduct);
+  const category = await prisma.category.findUniqueOrThrow({
+    where: { slug: edits.unlinkedCategory },
+  });
+  await prisma.productCategory.delete({
+    where: { productId_categoryId: { productId: unlinked.id, categoryId: category.id } },
+  });
+
+  const specProduct = await product(edits.specProduct);
+  const { count: removedSpecs } = await prisma.productAttributeValue.deleteMany({
+    where: { productId: specProduct.id, attribute: { code: edits.removedSpec } },
+  });
+  expect(removedSpecs).toBe(1);
+
+  const lifestyle = await prisma.productMedia.findFirstOrThrow({
+    where: { product: { slug: edits.retunedMediaProduct }, role: 'LIFESTYLE' },
+  });
+  await prisma.productMedia.update({
+    where: { id: lifestyle.id },
+    data: { role: 'GALLERY', position: REORDERED_POSITION },
+  });
+
+  const adjustment = await prisma.priceAdjustment.findFirstOrThrow({
+    where: { name: edits.deletedAdjustment },
+  });
+  await prisma.priceAdjustment.update({
+    where: { id: adjustment.id },
+    data: { deletedAt: new Date(), isActive: false },
+  });
+  const renamed = await prisma.priceAdjustment.findFirstOrThrow({
+    where: { name: edits.renamedAdjustment.from },
+  });
+  await prisma.priceAdjustment.update({
+    where: { id: renamed.id },
+    data: { name: edits.renamedAdjustment.to },
+  });
+
+  await prisma.customer.update({
+    where: { phone: edits.blockedCustomerPhone },
+    data: { status: 'BLOCKED' },
+  });
+  await prisma.customer.update({
+    where: { email: edits.deletedCustomer },
+    data: { deletedAt: new Date() },
+  });
+
+  const owner = await prisma.customer.findUniqueOrThrow({ where: { email: edits.addressOwner } });
+  await prisma.address.updateMany({
+    where: { customerId: owner.id, label: 'Office' },
+    data: { deletedAt: new Date() },
+  });
+  await prisma.address.updateMany({
+    where: { customerId: owner.id, label: 'Home' },
+    data: { line1: edits.editedLine1 },
+  });
+
+  const removedLine = await product(edits.removedCartLine);
+  const cartLine = await prisma.cartItem.findFirstOrThrow({
+    where: { cartId: edits.cart, productId: removedLine.id },
+  });
+  await prisma.cartItem.delete({ where: { id: cartLine.id } });
+  await prisma.cart.update({ where: { id: edits.cart }, data: { couponCode: null } });
+
+  await prisma.wishlist.update({
+    where: { id: edits.wishlist },
+    data: { name: edits.renamedWishlist },
+  });
+  const removedItem = await product(edits.removedWishlistItem);
+  const { count: removedItems } = await prisma.wishlistItem.deleteMany({
+    where: { wishlistId: edits.wishlist, productId: removedItem.id },
+  });
+  expect(removedItems).toBe(1);
+
+  const banner = await prisma.banner.findFirstOrThrow({ where: { name: edits.deletedBanner } });
+  await prisma.banner.update({
+    where: { id: banner.id },
+    data: { deletedAt: new Date(), isActive: false },
+  });
+  const renamedBanner = await prisma.banner.findFirstOrThrow({
+    where: { name: edits.renamedBanner.from },
+  });
+  await prisma.banner.update({
+    where: { id: renamedBanner.id },
+    data: { name: edits.renamedBanner.to },
+  });
+  const bar = await prisma.announcementBar.findFirstOrThrow({ orderBy: { createdAt: 'asc' } });
+  await prisma.announcementBar.update({
+    where: { id: bar.id },
+    data: { message: edits.editedAnnouncement },
+  });
+
+  // An admin empties the home page and takes it offline to rebuild it.
+  const home = await prisma.page.findUniqueOrThrow({ where: { slug: 'home' } });
+  const { count: seededHomeBlocks } = await prisma.pageBlock.deleteMany({
+    where: { pageId: home.id },
+  });
+  await prisma.page.update({ where: { id: home.id }, data: { status: 'DRAFT' } });
+
+  return { seededAnnouncement: bar.message, retunedMediaId: lifestyle.id, seededHomeBlocks };
+}
+
 async function bootstrapAdmin(): Promise<BootstrapSnapshot> {
   const row = await prisma.adminUser.findUniqueOrThrow({
     where: { email: BOOTSTRAP_EMAIL },
@@ -556,6 +710,13 @@ describe('seed idempotency', () => {
     };
 
     presentation = await retunePresentation();
+
+    demo = await retuneDemoData();
+    before = {
+      ...before,
+      productCategory: before.productCategory - 1,
+      productAttributeValue: before.productAttributeValue - 1,
+    };
 
     runSeed();
   }, 180_000);
@@ -824,6 +985,115 @@ describe('seed idempotency', () => {
 
     expect(await prisma.page.count({ where: { slug: edits.renamedPage.to } })).toBe(1);
     expect(await prisma.page.count({ where: { slug: edits.renamedPage.from } })).toBe(0);
+  });
+
+  it('leaves a demo product, variant, link, spec, image and price rule as an admin left them (A-121 class)', async () => {
+    const edits = DEMO_EDITS;
+
+    expect(
+      await prisma.product.findUniqueOrThrow({ where: { slug: edits.deletedProduct } }),
+    ).toMatchObject({ status: 'ARCHIVED', deletedAt: expect.any(Date) });
+    expect(
+      await prisma.product.findUniqueOrThrow({ where: { slug: edits.retunedProduct } }),
+    ).toMatchObject({ status: 'DRAFT', position: REORDERED_POSITION });
+    expect(
+      await prisma.productVariant.findUniqueOrThrow({ where: { sku: edits.deletedVariant } }),
+    ).toMatchObject({ isActive: false, deletedAt: expect.any(Date) });
+
+    expect(
+      await prisma.productCategory.count({
+        where: {
+          product: { slug: edits.unlinkedProduct },
+          category: { slug: edits.unlinkedCategory },
+        },
+      }),
+    ).toBe(0);
+    expect(
+      await prisma.productAttributeValue.count({
+        where: { product: { slug: edits.specProduct }, attribute: { code: edits.removedSpec } },
+      }),
+    ).toBe(0);
+    expect(
+      await prisma.productMedia.findUniqueOrThrow({ where: { id: demo.retunedMediaId } }),
+    ).toMatchObject({ role: 'GALLERY', position: REORDERED_POSITION });
+
+    expect(
+      await prisma.priceAdjustment.findFirstOrThrow({ where: { name: edits.deletedAdjustment } }),
+    ).toMatchObject({ isActive: false, deletedAt: expect.any(Date) });
+    expect(
+      await prisma.priceAdjustment.count({ where: { name: edits.renamedAdjustment.to } }),
+    ).toBe(1);
+    expect(
+      await prisma.priceAdjustment.count({ where: { name: edits.renamedAdjustment.from } }),
+    ).toBe(0);
+  });
+
+  it('leaves demo customers, their addresses, carts and wishlists as they were left (A-121 class)', async () => {
+    const edits = DEMO_EDITS;
+
+    expect(
+      (await prisma.customer.findUniqueOrThrow({ where: { phone: edits.blockedCustomerPhone } }))
+        .status,
+    ).toBe('BLOCKED');
+    expect(
+      (await prisma.customer.findUniqueOrThrow({ where: { email: edits.deletedCustomer } }))
+        .deletedAt,
+    ).not.toBeNull();
+
+    const owner = await prisma.customer.findUniqueOrThrow({ where: { email: edits.addressOwner } });
+    const book = await prisma.address.findMany({ where: { customerId: owner.id } });
+    expect(book.find((address) => address.label === 'Office')?.deletedAt).not.toBeNull();
+    expect(book.find((address) => address.label === 'Home')?.line1).toBe(edits.editedLine1);
+    expect(book.filter((address) => address.label === 'Office')).toHaveLength(1);
+
+    const cart = await prisma.cart.findUniqueOrThrow({
+      where: { id: edits.cart },
+      include: { items: true },
+    });
+    const removedLine = await prisma.product.findUniqueOrThrow({
+      where: { slug: edits.removedCartLine },
+    });
+    expect(cart.couponCode).toBeNull();
+    expect(cart.items.length).toBeGreaterThan(0);
+    expect(cart.items.filter((item) => item.productId === removedLine.id)).toEqual([]);
+
+    const list = await prisma.wishlist.findUniqueOrThrow({
+      where: { id: edits.wishlist },
+      include: { items: true },
+    });
+    const removedItem = await prisma.product.findUniqueOrThrow({
+      where: { slug: edits.removedWishlistItem },
+    });
+    expect(list.name).toBe(edits.renamedWishlist);
+    expect(list.items.length).toBeGreaterThan(0);
+    expect(list.items.filter((item) => item.productId === removedItem.id)).toEqual([]);
+  });
+
+  it('never brings back a demo banner, announcement or home page an admin changed (A-121 class)', async () => {
+    const edits = DEMO_EDITS;
+
+    expect(
+      await prisma.banner.count({ where: { name: edits.deletedBanner, deletedAt: null } }),
+    ).toBe(0);
+    expect(await prisma.banner.count({ where: { name: edits.renamedBanner.to } })).toBe(1);
+    expect(await prisma.banner.count({ where: { name: edits.renamedBanner.from } })).toBe(0);
+
+    expect(demo.seededAnnouncement).not.toBe(edits.editedAnnouncement);
+    expect(
+      await prisma.announcementBar.count({ where: { message: edits.editedAnnouncement } }),
+    ).toBe(1);
+    expect(
+      await prisma.announcementBar.count({ where: { message: demo.seededAnnouncement } }),
+    ).toBe(0);
+
+    // G1: the seed had built the home page, so an empty one after the re-seed proves something.
+    expect(demo.seededHomeBlocks).toBeGreaterThan(0);
+    const home = await prisma.page.findUniqueOrThrow({
+      where: { slug: 'home' },
+      include: { blocks: true },
+    });
+    expect(home.blocks).toEqual([]);
+    expect(home.status).toBe('DRAFT');
   });
 
   it('still gives the untouched site map its seeded shape', async () => {

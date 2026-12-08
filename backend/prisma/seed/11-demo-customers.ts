@@ -48,14 +48,9 @@ export async function seedDemoCustomers(): Promise<void> {
       ? await prisma.customer.findUnique({ where: { email: customer.email } })
       : await prisma.customer.findUnique({ where: { phone: customer.phone } });
 
-    if (existing) {
-      // Only the status is resynced; names, opt-ins and passwords are the customer's own data.
-      await prisma.customer.update({
-        where: { id: existing.id },
-        data: { status: customer.status, deletedAt: null },
-      });
-      continue;
-    }
+    // CREATE-ONLY (A-121): an existing demo customer - status, name, opt-ins, password - is theirs
+    // and the admin's; a blocked or closed one stays so.
+    if (existing) continue;
 
     await prisma.customer.create({
       data: {
@@ -72,5 +67,5 @@ export async function seedDemoCustomers(): Promise<void> {
     });
   }
 
-  log('demo-customers', `${CUSTOMERS.length} demo customers upserted (password: ${DEMO_PASSWORD})`);
+  log('demo-customers', `${CUSTOMERS.length} demo customers ensured (password: ${DEMO_PASSWORD})`);
 }

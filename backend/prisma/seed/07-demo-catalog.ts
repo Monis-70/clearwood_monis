@@ -4,13 +4,15 @@ import { combinationKeyOf } from '../../src/modules/catalog-admin/variantOptions
 import { mark } from '../../src/utils/uniqueMark';
 
 import { DEMO_PRICE_ADJUSTMENTS, DEMO_PRODUCTS, type SeedProduct } from './data/demoProducts';
-import { log, prisma } from './context';
+import { log, prisma, seedOnce } from './context';
 import { ensureSeedMedia } from './media-assets';
 
 /**
  * Runs only when SEED_DEMO is on (default: development). Every product exercises a different part
  * of the schema — multi-category membership, variant matrices, non-variant specs, colour- and
  * variant-specific media, and price adjustments across four scopes.
+ *
+ * CREATE-ONLY like every seed (A-121): what an admin changed on a demo product stays changed.
  */
 
 const FALLBACK_HEX = '#E3DACE';
@@ -68,17 +70,26 @@ export async function seedDemoCatalog(): Promise<void> {
     return ref;
   };
 
+  let created = 0;
   let variantCount = 0;
   let mediaCount = 0;
 
   for (const [index, product] of DEMO_PRODUCTS.entries()) {
     const taxClassId = taxClasses.get(product.taxClassCode) ?? null;
 
-    const row = await prisma.product.upsert({
-      where: { sku: product.sku },
-      // Content (name, copy, prices) is preserved; only lifecycle fields are synced.
-      update: { status: 'ACTIVE', position: index + 1, taxClassId, deletedAt: null },
-      create: {
+    /*
+     * CREATE-ONLY (A-121): a demo product that exists - by its SKU or its slug, deleted or not -
+     * is the admin's, with its categories, specs, variants and images. Only a missing one is
+     * written, whole.
+     */
+    const existing = await prisma.product.findFirst({
+      where: { OR: [{ sku: product.sku }, { slug: product.slug }] },
+      select: { id: true },
+    });
+    if (existing) continue;
+
+    const row = await prisma.product.create({
+      data: {
         sku: product.sku,
         slug: product.slug,
         name: product.name,
@@ -123,14 +134,8 @@ export async function seedDemoCatalog(): Promise<void> {
       if (!categoryId)
         throw new Error(`Product ${product.sku} references unknown category ${slug}`);
 
-      await prisma.productCategory.upsert({
-        where: { productId_categoryId: { productId: row.id, categoryId } },
-        update: {
-          isPrimary: categoryIndex === 0,
-          primaryMark: mark(categoryIndex === 0),
-          position: categoryIndex + 1,
-        },
-        create: {
+      await prisma.productCategory.create({
+        data: {
           productId: row.id,
           categoryId,
           isPrimary: categoryIndex === 0,
@@ -142,26 +147,14 @@ export async function seedDemoCatalog(): Promise<void> {
 
     for (const [specIndex, spec] of product.specs.entries()) {
       const ref = requireValue(spec.attribute, spec.value);
-      const existing = await prisma.productAttributeValue.findFirst({
-        where: { productId: row.id, attributeId: ref.attributeId, attributeValueId: ref.valueId },
-        select: { id: true },
+      await prisma.productAttributeValue.create({
+        data: {
+          productId: row.id,
+          attributeId: ref.attributeId,
+          attributeValueId: ref.valueId,
+          position: specIndex + 1,
+        },
       });
-
-      if (existing) {
-        await prisma.productAttributeValue.update({
-          where: { id: existing.id },
-          data: { position: specIndex + 1 },
-        });
-      } else {
-        await prisma.productAttributeValue.create({
-          data: {
-            productId: row.id,
-            attributeId: ref.attributeId,
-            attributeValueId: ref.valueId,
-            position: specIndex + 1,
-          },
-        });
-      }
     }
 
     const variantIds = new Map<string, string>();
@@ -169,18 +162,15 @@ export async function seedDemoCatalog(): Promise<void> {
     for (const [variantIndex, variant] of product.variants.entries()) {
       const sku = `${product.sku}-${variant.suffix}`;
 
+      const options = Object.entries(variant.attributes).map(([attributeCode, valueCode]) => {
+        const ref = requireValue(attributeCode, valueCode);
+        return { attributeId: ref.attributeId, attributeValueId: ref.valueId };
+      });
+
       // Prompt 5 made InventoryService the only writer of stockQty, so the fixture quantity is
       // applied by seed/14-inventory as an opening ledger entry instead of being set here.
-      const variantRow = await prisma.productVariant.upsert({
-        where: { sku },
-        update: {
-          position: variantIndex + 1,
-          isDefault: variant.isDefault ?? false,
-          defaultMark: mark(variant.isDefault ?? false),
-          isActive: true,
-          deletedAt: null,
-        },
-        create: {
+      const variantRow = await prisma.productVariant.create({
+        data: {
           productId: row.id,
           sku,
           name: Object.values(variant.attributes).join(' / '),
@@ -191,30 +181,12 @@ export async function seedDemoCatalog(): Promise<void> {
           stockStatus: stockStatusFor(product, variant.stockQty ?? 0),
           lowStockThreshold: 2,
           leadTimeDays: variant.leadTimeDays ?? product.leadTimeDays ?? null,
+          combinationKey: combinationKeyOf(options),
+          attributeValues: { create: options },
         },
       });
       variantIds.set(variant.suffix, variantRow.id);
       variantCount += 1;
-
-      const options = Object.entries(variant.attributes).map(([attributeCode, valueCode]) => {
-        const ref = requireValue(attributeCode, valueCode);
-        return { attributeId: ref.attributeId, attributeValueId: ref.valueId };
-      });
-
-      for (const option of options) {
-        await prisma.variantAttributeValue.upsert({
-          where: {
-            variantId_attributeId: { variantId: variantRow.id, attributeId: option.attributeId },
-          },
-          update: { attributeValueId: option.attributeValueId },
-          create: { variantId: variantRow.id, ...option },
-        });
-      }
-
-      await prisma.productVariant.update({
-        where: { id: variantRow.id },
-        data: { combinationKey: combinationKeyOf(options) },
-      });
     }
 
     const firstVariant = product.variants[0];
@@ -254,40 +226,50 @@ export async function seedDemoCatalog(): Promise<void> {
         altText: `${product.name} — ${plan.caption}`,
       });
 
-      const existing = await prisma.productMedia.findFirst({
-        where: { productId: row.id, mediaId: media.id },
-        select: { id: true },
+      await prisma.productMedia.create({
+        data: {
+          productId: row.id,
+          mediaId: media.id,
+          altText: media.altText,
+          role: plan.role,
+          primaryMark: mark(plan.role === 'PRIMARY'),
+          position: mediaIndex + 1,
+          deviceTarget: plan.deviceTarget,
+          attributeValueId: 'attributeValueId' in plan ? plan.attributeValueId : null,
+          variantId: 'variantId' in plan ? (plan.variantId ?? null) : null,
+        },
       });
-
-      const data = {
-        role: plan.role,
-        primaryMark: mark(plan.role === 'PRIMARY'),
-        position: mediaIndex + 1,
-        deviceTarget: plan.deviceTarget,
-        attributeValueId: 'attributeValueId' in plan ? plan.attributeValueId : null,
-        variantId: 'variantId' in plan ? (plan.variantId ?? null) : null,
-      };
-
-      if (existing) {
-        await prisma.productMedia.update({ where: { id: existing.id }, data });
-      } else {
-        await prisma.productMedia.create({
-          data: { productId: row.id, mediaId: media.id, altText: media.altText, ...data },
-        });
-      }
       mediaCount += 1;
     }
+    created += 1;
   }
 
   await seedPriceAdjustments(categoryIds, requireValue);
 
   log(
     'demo-catalog',
-    `${DEMO_PRODUCTS.length} products, ${variantCount} variants, ${mediaCount} media links upserted`,
+    `${created} of ${DEMO_PRODUCTS.length} products created (${variantCount} variants, ${mediaCount} media links)`,
   );
 }
 
+/**
+ * Written ONCE, recorded by `seed.demo_price_adjustments` (A-121): a rule's name is editable and a
+ * delete is soft, so a missing rule cannot be told apart from one an admin renamed or removed.
+ */
 async function seedPriceAdjustments(
+  categoryIds: Map<string, string>,
+  requireValue: (attributeCode: string, valueCode: string) => ValueRef,
+): Promise<void> {
+  const outcome = await seedOnce({
+    marker: 'seed.demo_price_adjustments',
+    hasRows: async () => (await prisma.priceAdjustment.count()) > 0,
+    write: () => writePriceAdjustments(categoryIds, requireValue),
+  });
+
+  log('demo-catalog', `${DEMO_PRICE_ADJUSTMENTS.length} price adjustments: starter set ${outcome}`);
+}
+
+async function writePriceAdjustments(
   categoryIds: Map<string, string>,
   requireValue: (attributeCode: string, valueCode: string) => ValueRef,
 ): Promise<void> {
@@ -307,37 +289,25 @@ async function seedPriceAdjustments(
         })
       : null;
 
-    const data = {
-      scope: rule.scope,
-      adjustmentType: rule.adjustmentType,
-      basis: rule.basis ?? 'BASE',
-      priority: rule.priority,
-      valuePaise: rule.valuePaise ?? null,
-      valueBp: rule.valueBp ?? null,
-      categoryId: rule.categorySlug ? (categoryIds.get(rule.categorySlug) ?? null) : null,
-      productId: product?.id ?? null,
-      variantId: variant?.id ?? null,
-      attributeId: attributeRef?.attributeId ?? null,
-      attributeValueId: attributeRef?.valueId ?? null,
-      startsAt: rule.startsAt ? new Date(rule.startsAt) : null,
-      endsAt: rule.endsAt ? new Date(rule.endsAt) : null,
-      isActive: true,
-      deletedAt: null,
-    };
-
-    const existing = await prisma.priceAdjustment.findFirst({
-      where: { name: rule.name },
-      select: { id: true },
+    await prisma.priceAdjustment.create({
+      data: {
+        name: rule.name,
+        note: rule.note ?? null,
+        scope: rule.scope,
+        adjustmentType: rule.adjustmentType,
+        basis: rule.basis ?? 'BASE',
+        priority: rule.priority,
+        valuePaise: rule.valuePaise ?? null,
+        valueBp: rule.valueBp ?? null,
+        categoryId: rule.categorySlug ? (categoryIds.get(rule.categorySlug) ?? null) : null,
+        productId: product?.id ?? null,
+        variantId: variant?.id ?? null,
+        attributeId: attributeRef?.attributeId ?? null,
+        attributeValueId: attributeRef?.valueId ?? null,
+        startsAt: rule.startsAt ? new Date(rule.startsAt) : null,
+        endsAt: rule.endsAt ? new Date(rule.endsAt) : null,
+        isActive: true,
+      },
     });
-
-    if (existing) {
-      await prisma.priceAdjustment.update({ where: { id: existing.id }, data });
-    } else {
-      await prisma.priceAdjustment.create({
-        data: { name: rule.name, note: rule.note ?? null, ...data },
-      });
-    }
   }
-
-  log('demo-catalog', `${DEMO_PRICE_ADJUSTMENTS.length} price adjustments upserted`);
 }

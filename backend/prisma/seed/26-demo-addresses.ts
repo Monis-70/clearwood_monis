@@ -7,7 +7,7 @@ import { log, prisma } from './context';
  * "we don't deliver there yet" path is reachable without editing data by hand. One default per
  * usage is an invariant of `address.service`, so exactly one address per customer is flagged.
  *
- * Idempotent: addresses are matched on (customerId, label), which is unique per demo customer here.
+ * Create-only (A-121): a customer's demo book is written once, when it is empty.
  */
 
 interface SeedAddress {
@@ -114,25 +114,22 @@ export async function seedDemoAddresses(): Promise<void> {
 
     if (!customer) continue;
 
+    // CREATE-ONLY (A-121): a book that has any address, deleted or not, is the customer's.
+    if ((await prisma.address.count({ where: { customerId: customer.id } })) > 0) continue;
+
     for (const address of addresses) {
-      const existing = await prisma.address.findFirst({
-        where: { customerId: customer.id, label: address.label },
+      const saved = await prisma.address.create({
+        data: {
+          customerId: customer.id,
+          ...address,
+          isDefaultShipping: address.isDefaultShipping ?? false,
+          isDefaultBilling: address.isDefaultBilling ?? false,
+          country: 'IN',
+        },
       });
 
-      const data = {
-        ...address,
-        isDefaultShipping: address.isDefaultShipping ?? false,
-        isDefaultBilling: address.isDefaultBilling ?? false,
-        country: 'IN',
-        deletedAt: null,
-      };
-
-      const saved = existing
-        ? await prisma.address.update({ where: { id: existing.id }, data })
-        : await prisma.address.create({ data: { customerId: customer.id, ...data } });
-
       // `Customer.defaultAddressId` is the fast path the cart reads; keep it in step.
-      if (data.isDefaultShipping) {
+      if (saved.isDefaultShipping) {
         await prisma.customer.update({
           where: { id: customer.id },
           data: { defaultAddressId: saved.id },

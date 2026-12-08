@@ -1,10 +1,7 @@
-import { log, prisma } from './context';
+import { log, prisma, seedOnce } from './context';
 
 /**
- * Banners and the announcement bar.
- *
- * Keyed on `name` so a re-seed does not duplicate, and so an admin who edits the copy keeps their
- * wording.
+ * Banners and the announcement bar: written once, then the admin's (A-121).
  */
 
 async function imageIds(limit: number, skip = 0): Promise<string[]> {
@@ -72,57 +69,53 @@ export async function seedBanners(): Promise<void> {
 
   let created = 0;
 
-  for (const banner of BANNERS) {
-    const existing = await prisma.banner.findFirst({
-      where: { name: banner.name, deletedAt: null },
-      select: { id: true },
-    });
-
-    if (existing) continue;
-
-    await prisma.banner.create({
-      data: {
-        name: banner.name,
-        placement: banner.placement,
-        mediaId: banner.mediaId,
-        headline: banner.headline,
-        subheadline: banner.subheadline ?? null,
-        ctaLabel: 'ctaLabel' in banner ? (banner.ctaLabel ?? null) : null,
-        ctaUrl: 'ctaUrl' in banner ? (banner.ctaUrl ?? null) : null,
-        ctaStyle: 'PRIMARY',
-        position: banner.position,
-        isActive: true,
-        deviceVisibility: 'ALL',
-      },
-    });
-
-    created += 1;
-  }
-
   const ANNOUNCEMENT = {
     message: 'Free assembly and delivery on orders above \u20B930,000 \u2014 this month only.',
     linkUrl: '/collections/deals-of-the-week',
     linkLabel: 'See the deals',
   };
 
-  const existingBar = await prisma.announcementBar.findFirst({
-    where: { message: ANNOUNCEMENT.message, deletedAt: null },
-    select: { id: true },
+  /*
+   * Written ONCE (A-121), recorded by `seed.banners`: a banner's name and an announcement's message
+   * are editable and deletes are soft, so a missing one cannot be told apart from one an admin
+   * changed or removed.
+   */
+  const outcome = await seedOnce({
+    marker: 'seed.banners',
+    hasRows: async () => (await prisma.banner.count()) + (await prisma.announcementBar.count()) > 0,
+    write: async () => {
+      for (const banner of BANNERS) {
+        await prisma.banner.create({
+          data: {
+            name: banner.name,
+            placement: banner.placement,
+            mediaId: banner.mediaId,
+            headline: banner.headline,
+            subheadline: banner.subheadline ?? null,
+            ctaLabel: 'ctaLabel' in banner ? (banner.ctaLabel ?? null) : null,
+            ctaUrl: 'ctaUrl' in banner ? (banner.ctaUrl ?? null) : null,
+            ctaStyle: 'PRIMARY',
+            position: banner.position,
+            isActive: true,
+            deviceVisibility: 'ALL',
+          },
+        });
+        created += 1;
+      }
+
+      await prisma.announcementBar.create({
+        data: {
+          ...ANNOUNCEMENT,
+          backgroundHex: '#1F2937',
+          textHex: '#FFFFFF',
+          isDismissible: true,
+          isActive: true,
+          position: 0,
+          deviceVisibility: 'ALL',
+        },
+      });
+    },
   });
 
-  if (!existingBar) {
-    await prisma.announcementBar.create({
-      data: {
-        ...ANNOUNCEMENT,
-        backgroundHex: '#1F2937',
-        textHex: '#FFFFFF',
-        isDismissible: true,
-        isActive: true,
-        position: 0,
-        deviceVisibility: 'ALL',
-      },
-    });
-  }
-
-  log('banners', `${BANNERS.length} banners (${created} created) + 1 announcement bar`);
+  log('banners', `starter set ${outcome}: ${created} banners + the announcement bar`);
 }

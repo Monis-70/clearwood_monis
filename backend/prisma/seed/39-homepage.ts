@@ -1,5 +1,5 @@
 import { ALWAYS_ACTIVE_UNTIL, SEED_EPOCH } from './epoch';
-import { log, prisma } from './context';
+import { log, prisma, seedOnce } from './context';
 
 /**
  * THE home page, built from real seeded catalog data.
@@ -8,8 +8,8 @@ import { log, prisma } from './context';
  * measures against, so changing the block list here changes the number recorded in
  * PROJECT_CONTEXT — which is the point: the budget is about this page, not a synthetic one.
  *
- * Idempotent by block SIGNATURE rather than by wiping and rebuilding: an admin who reorders the
- * homepage must not have their work undone by the next deploy's seed.
+ * Built once (A-121), never rebuilt: an admin who reorders, empties or unpublishes the homepage
+ * must not have their work undone by the next deploy's seed.
  */
 
 async function imageIds(limit: number): Promise<string[]> {
@@ -30,12 +30,23 @@ export async function seedHomepage(): Promise<void> {
     return;
   }
 
-  const existing = await prisma.pageBlock.count({ where: { pageId: page.id } });
-  if (existing > 0) {
-    log('homepage', `kept ${existing} existing blocks (admin edits win)`);
-    return;
-  }
+  /*
+   * Built ONCE (A-121), recorded by `seed.homepage`: an admin who empties, rebuilds or unpublishes
+   * the home page keeps it that way; an install that already has blocks is marked, not rebuilt.
+   */
+  let built = 0;
+  const outcome = await seedOnce({
+    marker: 'seed.homepage',
+    hasRows: async () => (await prisma.pageBlock.count({ where: { pageId: page.id } })) > 0,
+    write: async () => {
+      built = await buildHomepage(page.id);
+    },
+  });
 
+  log('homepage', `starter page ${outcome} (${built} blocks)`);
+}
+
+async function buildHomepage(pageId: string): Promise<number> {
   const [roots, collections, media] = await Promise.all([
     prisma.category.findMany({
       where: { depth: 0, isActive: true, deletedAt: null },
@@ -210,7 +221,7 @@ export async function seedHomepage(): Promise<void> {
 
   await prisma.pageBlock.createMany({
     data: blocks.map((block, index) => ({
-      pageId: page.id,
+      pageId,
       type: block.type,
       position: index,
       isActive: true,
@@ -220,9 +231,9 @@ export async function seedHomepage(): Promise<void> {
   });
 
   await prisma.page.update({
-    where: { id: page.id },
+    where: { id: pageId },
     data: { status: 'PUBLISHED', publishedAt: SEED_EPOCH },
   });
 
-  log('homepage', `${blocks.length} blocks`);
+  return blocks.length;
 }

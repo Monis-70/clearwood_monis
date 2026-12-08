@@ -62,7 +62,9 @@ import { backfillProductMediaUsage, purgeLegacySvgSeedMedia } from './seed/media
  * marker setting. Nothing is resynced: the one row that was, `address.indian_states`, is no longer
  * written (A-185: nothing read it - the states are `INDIAN_STATES` in shared/, which the server and
  * both clients use).
- * The demo steps (SEED_DEMO, development only) may reset their own demo rows.
+ * The demo steps (SEED_DEMO, development only) are create-only too (A-121): a demo product,
+ * customer, address book, cart, wishlist, banner or home page an admin or a shopper changed stays
+ * changed. Demo orders run the real checkout once each (PROJECT_CONTEXT §32).
  */
 
 async function main(): Promise<void> {
