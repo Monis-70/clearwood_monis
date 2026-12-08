@@ -299,6 +299,14 @@ for (const entry of [
     path: `${ADMIN_PREFIX}/cms/pages/{id}`,
     tags: ['Admin CMS'],
     summary: entry.summary,
+    description:
+      entry.method === 'patch'
+        ? 'Edits the DRAFT (D3): customers keep seeing the published revision until a publish. A ' +
+          'new slug goes live with that publish, which also redirects the old URL to it. A slug ' +
+          'another page holds - as its draft slug, its live URL or the slug its scheduled ' +
+          'revision goes live with - is 409 SLUG_TAKEN with `details` { field: "slug", slug, ' +
+          'pageId, pageTitle, heldAs: DRAFT | LIVE | SCHEDULED }.'
+        : undefined,
     security: [{ adminBearer: [] }],
     request: {
       params: idParamSchema,

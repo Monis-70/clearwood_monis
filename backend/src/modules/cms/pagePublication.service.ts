@@ -19,6 +19,7 @@ import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
 import type { AuditEntry } from '../auth/audit.service';
+import { slugRedirectService } from '../catalog-admin/slugRedirect.service';
 
 import { blockValidator, type ValidatedBlock } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
@@ -225,6 +226,19 @@ async function audit(tx: OutboxTx, actor: Actor, entry: AuditEntry): Promise<voi
 }
 
 /**
+ * D3 - a new slug goes live: the old live URL redirects to it from now. Written after the page
+ * row moved, in the same transaction (A-074: never a redirect without the rename it records).
+ */
+async function redirectLiveSlug(
+  page: { id: string; liveSlug: string | null },
+  slug: string,
+  tx: OutboxTx,
+): Promise<void> {
+  if (!page.liveSlug || page.liveSlug === slug) return;
+  await slugRedirectService.recordSlugChange('PAGE', page.id, page.liveSlug, slug, tx);
+}
+
+/**
  * What a publication change announces (A-129): the content search documents now, and once more
  * when the window ends by itself, so a page leaves search and the caches at its end.
  */
@@ -354,6 +368,7 @@ export const pagePublicationService = {
         },
         tx,
       );
+      await redirectLiveSlug(page, snapshot.slug, tx);
       await this.prune(page.id, tx);
 
       await audit(tx, actor, {
@@ -361,7 +376,14 @@ export const pagePublicationService = {
         entity: 'Page',
         entityId: id,
         severity: 'CRITICAL',
-        meta: { slug: snapshot.slug, status: to, revision: revision.version },
+        meta: {
+          slug: snapshot.slug,
+          status: to,
+          revision: revision.version,
+          ...(page.liveSlug && page.liveSlug !== snapshot.slug
+            ? { previousSlug: page.liveSlug }
+            : {}),
+        },
       });
       await announce(tx, id, page.expiresAt, now);
     });
@@ -407,6 +429,7 @@ export const pagePublicationService = {
           },
           tx,
         );
+        await redirectLiveSlug(page, snapshot.slug, tx);
       } else {
         const liveNow = this.isLive(page, now);
         await move(
@@ -613,6 +636,7 @@ export const pagePublicationService = {
       },
       tx,
     );
+    await redirectLiveSlug(page, snapshot.slug, tx);
 
     await audit(tx, SYSTEM_ACTOR, {
       action: 'UPDATE',

@@ -169,10 +169,15 @@ export const pageRepository = {
     });
   },
 
-  slugExists(slug: string, exceptId: string | null): Promise<{ id: string } | null> {
+  /** The page holding a slug as its draft slug, live URL or scheduled slug (D3). */
+  slugHolder(slug: string, exceptId: string | null) {
     return prisma.page.findFirst({
-      where: { slug, deletedAt: null, ...(exceptId ? { NOT: { id: exceptId } } : {}) },
-      select: { id: true },
+      where: {
+        deletedAt: null,
+        ...(exceptId ? { NOT: { id: exceptId } } : {}),
+        OR: [{ slug }, { liveSlug: slug }, { scheduledSlug: slug }],
+      },
+      select: { id: true, title: true, slug: true, liveSlug: true, scheduledSlug: true },
     });
   },
 

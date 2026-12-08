@@ -711,3 +711,88 @@ describe('a live page says it has unpublished changes, and they can be discarded
     });
   });
 });
+
+/* ----------------------------------------------- D3: a slug change and its URL */
+
+describe('a renamed page keeps its live URL until it is published, then redirects (D3)', () => {
+  const redirectsFrom = (slug: string) =>
+    prisma.slugRedirect.findMany({ where: { entityType: 'PAGE', fromSlug: slug } });
+
+  it('writes the redirect when the new slug goes live, not when the draft is renamed', async () => {
+    const page = await publishedPage('Moving house');
+    const next = `${page.slug}-moved`;
+    expectOk(await as.patch(`/cms/pages/${page.id}`, { slug: next, version: page.version }));
+
+    expect(await redirectsFrom(page.slug)).toEqual([]);
+    expect((await resolve(`/${page.slug}`)).type).toBe('PAGE');
+
+    expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+
+    const redirects = await redirectsFrom(page.slug);
+    expect(redirects).toMatchObject([{ toSlug: next, entityId: page.id }]);
+    const old = await request(app).get(
+      `${API}/catalog/resolve?path=${encodeURIComponent(`/${page.slug}`)}`,
+    );
+    expect(old.body.data).toMatchObject({ type: 'REDIRECT', redirectTo: `/${next}` });
+    expect((await shown(next)).status).toBe(200);
+  });
+
+  it("reserves a live page's URL and a scheduled slug while its draft is renamed", async () => {
+    const live = await publishedPage('Holding its address');
+    expectOk(
+      await as.patch(`/cms/pages/${live.id}`, { slug: `${live.slug}-new`, version: live.version }),
+    );
+
+    sequence += 1;
+    const other = expectOk(
+      await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: 'Another page' }),
+      201,
+    );
+    const taken = await as.patch(`/cms/pages/${other.id}`, {
+      slug: live.slug,
+      version: other.version,
+    });
+    expect(taken.status).toBe(409);
+    expect(taken.body.error).toMatchObject({
+      code: 'SLUG_TAKEN',
+      details: { field: 'slug', slug: live.slug, pageId: live.id, heldAs: 'LIVE' },
+    });
+    const created = await as.post('/cms/pages', { slug: live.slug, title: 'A third page' });
+    expect(created.status).toBe(409);
+    expect(created.body.error.code).toBe('SLUG_TAKEN');
+
+    // Scheduled under a new slug, then renamed again: the scheduled slug stays held.
+    const scheduledSlug = `${live.slug}-new`;
+    expectOk(
+      await as.post(`/cms/pages/${live.id}/schedule`, {
+        scheduledAt: new Date(Date.now() + HOUR).toISOString(),
+      }),
+    );
+    expectOk(
+      await as.patch(`/cms/pages/${live.id}`, {
+        slug: `${live.slug}-later`,
+        version: (await draft(live.id)).version,
+      }),
+    );
+    const held = await as.patch(`/cms/pages/${other.id}`, {
+      slug: scheduledSlug,
+      version: other.version,
+    });
+    expect(held.status).toBe(409);
+    expect(held.body.error.details).toMatchObject({ field: 'slug', heldAs: 'SCHEDULED' });
+  });
+
+  it('a scheduled rename goes live at its time and redirects then', async () => {
+    const page = await publishedPage('Renamed on a schedule');
+    const next = `${page.slug}-scheduled`;
+    expectOk(await as.patch(`/cms/pages/${page.id}`, { slug: next, version: page.version }));
+    const at = new Date(Date.now() + HOUR);
+    expectOk(await as.post(`/cms/pages/${page.id}/schedule`, { scheduledAt: at.toISOString() }));
+    expect(await redirectsFrom(page.slug)).toEqual([]);
+
+    expect(await activate(page.id, new Date(at.getTime() + 1_000))).toBe(1);
+
+    expect((await shown(next)).status).toBe(200);
+    expect(await redirectsFrom(page.slug)).toMatchObject([{ toSlug: next, entityId: page.id }]);
+  });
+});

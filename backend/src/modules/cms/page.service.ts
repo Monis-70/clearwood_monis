@@ -105,15 +105,12 @@ export const pageService = {
       await this.assertSlugFree(data.slug, id);
     }
 
-    // The rename, its redirect and the announcement commit together: no orphan redirect.
+    // D3: a rename is in the draft; its redirect is written when the new slug goes live.
     await writePage(id, async (tx) => {
       await updateVersioned(tx.page, 'Page', id, version, {
         ...data,
         lastEditedById: actor.actorId,
       });
-      if (data.slug && data.slug !== existing.slug) {
-        await slugRedirectService.recordSlugChange('PAGE', id, existing.slug, data.slug, tx);
-      }
     });
 
     const page = await this.get(id);
@@ -140,12 +137,22 @@ export const pageService = {
     await cmsCacheService.invalidatePages();
   },
 
+  /**
+   * A slug is held by a page while it is that page's draft slug, its live URL or the slug its
+   * scheduled revision goes live with (D3): a draft rename never frees the URL customers use.
+   * The refusal names the page in the way and how it holds the slug.
+   */
   async assertSlugFree(slug: string, exceptId: string | null): Promise<void> {
-    const clash = await pageRepository.slugExists(slug, exceptId);
-    if (clash) {
+    const holder = await pageRepository.slugHolder(slug, exceptId);
+    if (holder) {
+      const heldAs =
+        holder.slug === slug ? 'DRAFT' : holder.liveSlug === slug ? 'LIVE' : 'SCHEDULED';
       throw new AppError(409, 'SLUG_TAKEN', `Another page already uses "${slug}"`, {
         slug,
         field: 'slug',
+        pageId: holder.id,
+        pageTitle: holder.title,
+        heldAs,
       });
     }
 
