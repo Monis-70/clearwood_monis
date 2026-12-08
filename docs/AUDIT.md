@@ -2342,8 +2342,8 @@ The guest COD caps (2, 2, 3, 5) were raised through the admin API for the Phase 
 | 0.1  | Land Phase 3                                                          | done (pushed `a143814..4ef517f`)                                                                                         |
 | 0.2  | The `phase45` worktree; baseline gates                                | done (from `4ef517f`: typecheck, lint, format; 1,814 passed and 8 skipped in 118 files with real Redis; 90.5 % of lines) |
 | 0.3  | AUDIT §3 re-plan (D1), D2 – D12, this checklist                       | done `f349e15`                                                                                                           |
-| 0.4  | The register: new BC ids                                              | done (this commit: BC-46 – BC-64)                                                                                        |
-| 0.5  | Handoff pins                                                          | pending                                                                                                                  |
+| 0.4  | The register: new BC ids                                              | done `ed0e0c9` (BC-46 – BC-64)                                                                                           |
+| 0.5  | Handoff pins                                                          | done (this commit: both clients' pushed pins are `a143814`, so `pinned-through` is `fc5f5e2` in both handoffs)           |
 | A1   | Time in IST (A-035, A-082)                                            | pending                                                                                                                  |
 | A2   | Errors (A-053; UX-58 `details.field`)                                 | pending                                                                                                                  |
 | A3   | Request context (A-023)                                               | pending                                                                                                                  |
