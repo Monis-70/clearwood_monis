@@ -80,17 +80,6 @@ export const faqRepository = {
       ),
     );
   },
-
-  reorderCategories(order: { id: string; position: number }[]) {
-    return prisma.$transaction(
-      order.map((entry) =>
-        prisma.faqCategory.updateMany({
-          where: { id: entry.id },
-          data: { position: entry.position },
-        }),
-      ),
-    );
-  },
 };
 
 export const helpRepository = {
