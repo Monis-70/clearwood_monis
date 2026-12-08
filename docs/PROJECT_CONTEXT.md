@@ -4116,3 +4116,7 @@ payload, dedupeKey }) })`, or through the catalogue's helpers in `events/catalog
   job's lease or by `stuck-job-reaper`, and settled with words that say what to do; never a row
   stuck forever, and never work a live lease still holds.
 - Customer data is anonymised at account closure (BC-29); statutory records are never deleted.
+- A guest's cookie is renewed only by a request that succeeds (`onSuccess` in `utils/response.ts`,
+  run by `ok` and every helper built on it; never by the error middleware), and every success stores
+  something or records the visit, so the activity the guest purge reads keeps pace with the cookie
+  (A-202). A controller answers through those helpers, never `res.json` directly.
