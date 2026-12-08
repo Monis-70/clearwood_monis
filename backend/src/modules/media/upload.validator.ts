@@ -46,6 +46,58 @@ function startsWith(buffer: Buffer, bytes: number[], offset = 0): boolean {
   return bytes.every((byte, index) => buffer[offset + index] === byte);
 }
 
+/** AVIF still images and sequences. */
+const AVIF_BRANDS = new Set(['avif', 'avis']);
+/** HEIC and HEIF photos (iPhone and many Android cameras): not an accepted type. */
+const HEIF_BRANDS = new Set(['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'hevm', 'hevs']);
+/** The generic image-file brands AVIF and HEIF both use; their compatible brands decide. */
+const IMAGE_FILE_BRANDS = new Set(['mif1', 'msf1', 'mif2', 'miaf']);
+/** MP4 (ISO base media and its family): the video type we accept. */
+const MP4_BRANDS = new Set([
+  'isom',
+  'iso2',
+  'iso3',
+  'iso4',
+  'iso5',
+  'iso6',
+  'iso7',
+  'iso8',
+  'iso9',
+  'mp41',
+  'mp42',
+  'mp71',
+  'avc1',
+  'M4V ',
+  'dash',
+  'mmp4',
+  'msnv',
+  'XAVC',
+]);
+
+/**
+ * A-024's sibling: an ISO-BMFF file is identified by its brands, never assumed to be a video. A
+ * HEIC photo (major brand `heic`, or the generic `mif1` naming `heic`) used to be filed as
+ * video/mp4 and stored as a VIDEO; it is not an accepted type, so it is refused. An AVIF may carry
+ * the generic `mif1` as its major brand and `avif` among the compatible ones.
+ */
+function isoBmffMimeType(buffer: Buffer): string | null {
+  const boxSize = buffer.readUInt32BE(0);
+  const end = Math.min(buffer.length, boxSize >= 16 ? boxSize : 16, 16 + 4 * 32);
+  const major = buffer.subarray(8, 12).toString('latin1');
+  const compatible: string[] = [];
+  for (let offset = 16; offset + 4 <= end; offset += 4) {
+    compatible.push(buffer.subarray(offset, offset + 4).toString('latin1'));
+  }
+  const brands = [major, ...compatible];
+
+  if (AVIF_BRANDS.has(major)) return 'image/avif';
+  if (IMAGE_FILE_BRANDS.has(major)) {
+    return compatible.some((brand) => AVIF_BRANDS.has(brand)) ? 'image/avif' : null;
+  }
+  if (HEIF_BRANDS.has(major)) return null;
+  return brands.some((brand) => MP4_BRANDS.has(brand)) ? 'video/mp4' : null;
+}
+
 /** Magic-byte identification for exactly the formats we accept. */
 export function sniffMimeType(buffer: Buffer): string | null {
   if (startsWith(buffer, [0xff, 0xd8, 0xff])) return 'image/jpeg';
@@ -62,12 +114,8 @@ export function sniffMimeType(buffer: Buffer): string | null {
     return 'image/webp';
   }
 
-  // ISO-BMFF: "....ftyp" then the major brand.
-  if (startsWith(buffer, [0x66, 0x74, 0x79, 0x70], 4)) {
-    const brand = buffer.subarray(8, 12).toString('ascii');
-    if (brand === 'avif' || brand === 'avis') return 'image/avif';
-    return 'video/mp4';
-  }
+  // ISO-BMFF: "....ftyp", the major brand, a minor version, then the compatible brands.
+  if (startsWith(buffer, [0x66, 0x74, 0x79, 0x70], 4)) return isoBmffMimeType(buffer);
 
   // SVG is text: allow a BOM, whitespace, an XML prolog, a doctype and comments before <svg.
   const head = buffer

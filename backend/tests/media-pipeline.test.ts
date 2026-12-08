@@ -19,6 +19,7 @@ import { imageProcessor, supportsRenditions } from '../src/modules/media/image.p
 import {
   sanitiseFileName,
   sanitiseSvg,
+  sniffMimeType,
   validateUpload,
 } from '../src/modules/media/upload.validator';
 
@@ -183,17 +184,17 @@ describe('image decoders (A-024)', () => {
     expect(await imageProcessor.probe(tiff)).toEqual({ width: null, height: null });
   });
 
-  /** The sniffer files every ISO-BMFF brand but AVIF under video/mp4, a HEIC container included. */
+  /** A video or a document is stored as uploaded: no image decoder reads its bytes (A-024). */
   it('hands a video or a document back untouched instead of decoding it as an image', async () => {
-    const heicAsVideo = Buffer.concat([
+    const mp4 = Buffer.concat([
       Buffer.from([0, 0, 0, 24]),
-      Buffer.from('ftypheic\u0000\u0000\u0000\u0000mif1heic', 'latin1'),
+      Buffer.from('ftypisom\u0000\u0000\u0002\u0000isomiso2', 'latin1'),
       Buffer.alloc(64),
     ]);
     const pdf = Buffer.from('%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n');
 
     for (const [buffer, mimeType] of [
-      [heicAsVideo, 'video/mp4'],
+      [mp4, 'video/mp4'],
       [pdf, 'application/pdf'],
     ] as const) {
       expect((await validateUpload({ buffer, originalName: 'clip' })).mimeType).toBe(mimeType);
@@ -205,6 +206,34 @@ describe('image decoders (A-024)', () => {
       expect(original).toMatchObject({ width: 0, height: 0, format: null, blurhash: null });
       expect(await imageProcessor.buildRenditions(original, mimeType)).toEqual([]);
     }
+  });
+
+  /**
+   * A-024's sibling: the sniffer filed every ISO-BMFF brand but AVIF as a video, so a HEIC photo
+   * was stored as a VIDEO. A HEIC or HEIF photo is refused (not an accepted type), an AVIF whose
+   * major brand is the generic `mif1` is still an image, and a video is recognised by its brands.
+   */
+  it('refuses a HEIC photo rather than filing it as a video, and knows an AVIF by its brands', async () => {
+    const box = (major: string, ...compatible: string[]) =>
+      Buffer.concat([
+        Buffer.from([0, 0, 0, 16 + 4 * compatible.length]),
+        Buffer.from(`ftyp${major}\u0000\u0000\u0000\u0000${compatible.join('')}`, 'latin1'),
+        Buffer.alloc(64),
+      ]);
+
+    for (const heif of [box('heic', 'mif1', 'heic'), box('mif1', 'mif1', 'heic'), box('heix')]) {
+      await expect(
+        validateUpload({ buffer: heif, originalName: 'photo.heic' }),
+      ).rejects.toMatchObject({ statusCode: 415, code: 'UNSUPPORTED_FILE_TYPE' });
+    }
+    await expect(
+      validateUpload({ buffer: box('qt  ', 'qt  '), originalName: 'clip.mov' }),
+    ).rejects.toMatchObject({ statusCode: 415 });
+
+    expect(sniffMimeType(box('mif1', 'avif', 'mif1', 'miaf'))).toBe('image/avif');
+    expect(sniffMimeType(box('avis', 'avis', 'msf1'))).toBe('image/avif');
+    expect(sniffMimeType(box('mp42', 'mp42', 'isom'))).toBe('video/mp4');
+    expect(sniffMimeType(box('XAVC', 'XAVC', 'mp42'))).toBe('video/mp4');
   });
 });
 
