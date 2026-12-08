@@ -139,6 +139,16 @@ async function announceFlip(
   if (flipped) await catalogOutbox.inventory(tx, productId, variantId);
 }
 
+/** An adjustment moves stock by a delta or to an absolute figure: exactly one of the two. */
+function assertOneMovement(input: AdjustInput): void {
+  if (input.delta === undefined && input.absolute === undefined) {
+    throw AppError.validation('Provide either delta or absolute', { field: 'delta' });
+  }
+  if (input.delta !== undefined && input.absolute !== undefined) {
+    throw AppError.validation('Provide delta or absolute, not both', { field: 'delta' });
+  }
+}
+
 export const inventoryService = {
   stockStatusFor,
   toSnapshot,
@@ -156,12 +166,22 @@ export const inventoryService = {
     input: AdjustInput,
     actor: Actor = { actorType: 'SYSTEM', actorId: null },
   ): Promise<{ snapshot: InventorySnapshotDto; entry: InventoryLedgerEntryDto }> {
-    if (input.delta === undefined && input.absolute === undefined) {
-      throw AppError.validation('Provide either delta or absolute', { field: 'delta' });
-    }
-    if (input.delta !== undefined && input.absolute !== undefined) {
-      throw AppError.validation('Provide delta or absolute, not both', { field: 'delta' });
-    }
+    assertOneMovement(input);
+    return runInTransaction((tx) => this.adjustIn(tx, variantId, input, actor));
+  },
+
+  /**
+   * `adjust` inside the caller's transaction: a CSV import moves the stock of a chunk in the
+   * chunk's own transaction, so a chunk that rolls back has moved nothing. The same lock, floor,
+   * ledger row and announcement.
+   */
+  async adjustIn(
+    tx: OutboxTx,
+    variantId: string,
+    input: AdjustInput,
+    actor: Actor = { actorType: 'SYSTEM', actorId: null },
+  ): Promise<{ snapshot: InventorySnapshotDto; entry: InventoryLedgerEntryDto }> {
+    assertOneMovement(input);
 
     /*
      * One transaction, opened by an explicit row lock.
@@ -176,84 +196,77 @@ export const inventoryService = {
      * The balance and its ledger row commit together, which is what makes `balanceAfter` a true
      * running total rather than a guess. A-129: so does the announcement of the movement.
      */
-    const result = await runInTransaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
 
-      const current = await loadVariant(variantId, tx);
+    const current = await loadVariant(variantId, tx);
 
-      if (input.expectedBalance !== undefined && input.expectedBalance !== current.stockQty) {
-        throw new AppError(
-          409,
-          'INVENTORY_CONFLICT',
-          'Stock changed since you loaded it — reload and try again',
-          {
-            variantId,
-            expectedBalance: input.expectedBalance,
-            currentBalance: current.stockQty,
-          },
-        );
-      }
-
-      const delta =
-        input.absolute === undefined ? (input.delta ?? 0) : input.absolute - current.stockQty;
-      const nextBalance = current.stockQty + delta;
-      // The field the request moved stock with, which a refusal below names (UX-58).
-      const field = input.absolute === undefined ? 'delta' : 'absolute';
-
-      // The floor. Inside the lock, so a passing check cannot be invalidated by a sibling.
-      if (nextBalance < 0 && !current.allowBackorder) {
-        throw new AppError(
-          409,
-          'INSUFFICIENT_STOCK',
-          `Only ${current.stockQty} in stock; backorders are disabled for this variant`,
-          { variantId, stockQty: current.stockQty, requested: delta, field },
-        );
-      }
-      if (nextBalance < current.reservedQty && !current.allowBackorder) {
-        throw new AppError(
-          409,
-          'STOCK_BELOW_RESERVED',
-          `${current.reservedQty} units are reserved; stock cannot drop below that`,
-          { variantId, reservedQty: current.reservedQty, attemptedBalance: nextBalance, field },
-        );
-      }
-
-      const stockStatus = stockStatusFor({
-        stockQty: nextBalance,
-        lowStockThreshold: current.lowStockThreshold,
-        allowBackorder: current.allowBackorder,
-        isMadeToOrder: current.product.isMadeToOrder,
-      });
-
-      const variant = await tx.productVariant.update({
-        where: { id: variantId },
-        data: { stockQty: nextBalance, stockStatus },
-      });
-
-      const entry = await tx.inventoryLedger.create({
-        data: {
+    if (input.expectedBalance !== undefined && input.expectedBalance !== current.stockQty) {
+      throw new AppError(
+        409,
+        'INVENTORY_CONFLICT',
+        'Stock changed since you loaded it — reload and try again',
+        {
           variantId,
-          delta,
-          balanceAfter: nextBalance,
-          reason: input.reason ?? 'MANUAL_ADJUSTMENT',
-          refType: input.refType ?? null,
-          refId: input.refId ?? null,
-          note: input.note ?? null,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
+          expectedBalance: input.expectedBalance,
+          currentBalance: current.stockQty,
         },
-      });
+      );
+    }
 
-      // Stock flips `inStock` in the search index, which the availability facet reads.
-      await catalogOutbox.inventory(tx, current.productId, variantId);
+    const delta =
+      input.absolute === undefined ? (input.delta ?? 0) : input.absolute - current.stockQty;
+    const nextBalance = current.stockQty + delta;
+    // The field the request moved stock with, which a refusal below names (UX-58).
+    const field = input.absolute === undefined ? 'delta' : 'absolute';
 
-      return {
-        snapshot: toSnapshot(variant),
-        entry: toLedgerDto(entry),
-      };
+    // The floor. Inside the lock, so a passing check cannot be invalidated by a sibling.
+    if (nextBalance < 0 && !current.allowBackorder) {
+      throw new AppError(
+        409,
+        'INSUFFICIENT_STOCK',
+        `Only ${current.stockQty} in stock; backorders are disabled for this variant`,
+        { variantId, stockQty: current.stockQty, requested: delta, field },
+      );
+    }
+    if (nextBalance < current.reservedQty && !current.allowBackorder) {
+      throw new AppError(
+        409,
+        'STOCK_BELOW_RESERVED',
+        `${current.reservedQty} units are reserved; stock cannot drop below that`,
+        { variantId, reservedQty: current.reservedQty, attemptedBalance: nextBalance, field },
+      );
+    }
+
+    const stockStatus = stockStatusFor({
+      stockQty: nextBalance,
+      lowStockThreshold: current.lowStockThreshold,
+      allowBackorder: current.allowBackorder,
+      isMadeToOrder: current.product.isMadeToOrder,
     });
 
-    return { snapshot: result.snapshot, entry: result.entry };
+    const variant = await tx.productVariant.update({
+      where: { id: variantId },
+      data: { stockQty: nextBalance, stockStatus },
+    });
+
+    const entry = await tx.inventoryLedger.create({
+      data: {
+        variantId,
+        delta,
+        balanceAfter: nextBalance,
+        reason: input.reason ?? 'MANUAL_ADJUSTMENT',
+        refType: input.refType ?? null,
+        refId: input.refId ?? null,
+        note: input.note ?? null,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+      },
+    });
+
+    // Stock flips `inStock` in the search index, which the availability facet reads.
+    await catalogOutbox.inventory(tx, current.productId, variantId);
+
+    return { snapshot: toSnapshot(variant), entry: toLedgerDto(entry) };
   },
 
   setAbsolute(

@@ -255,12 +255,8 @@ function mergeTouched(into: Touched, from: Touched): void {
   into.priceRules.push(...from.priceRules);
 }
 
-type Writer = (
-  row: ParsedRow,
-  tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
-  dryRun: boolean,
-  touched: Touched,
-) => Promise<void>;
+/** A chunk's rows are written in the chunk's transaction, which also carries its announcements. */
+type Writer = (row: ParsedRow, tx: OutboxTx, dryRun: boolean, touched: Touched) => Promise<void>;
 
 type Tx = Parameters<Writer>[1];
 
@@ -1167,23 +1163,32 @@ const writers: Record<ImportEntity, Writer> = {
 
     const variant = await tx.productVariant.findFirst({
       where: { sku: data.variantSku, ...notDeleted },
-      select: { id: true, stockQty: true },
+      select: { id: true, reservedQty: true, allowBackorder: true },
     });
     if (!variant) throw new RowError('variantSku', `unknown variant "${data.variantSku}"`);
 
-    // The admin API's limits for an absolute stock figure.
+    // The admin API's limits for an absolute stock figure, and its floor: what is reserved.
     const target = cells(data).int('stockQty', LIMITS.INVENTORY.stockQty);
     if (target === null) throw new RowError('stockQty', 'stockQty is required');
+    if (target < variant.reservedQty && !variant.allowBackorder) {
+      throw new RowError(
+        'stockQty',
+        `${variant.reservedQty} units are reserved; stock cannot drop below that`,
+      );
+    }
 
     if (dryRun) return;
 
-    // Stock only ever moves through the ledger, even during an import.
-    await inventoryService.setAbsolute(
-      variant.id,
-      target,
-      { reason: 'CORRECTION' as InventoryReason, note: 'CSV import' },
-      { actorType: 'ADMIN', actorId: null },
-    );
+    // Stock only ever moves through the ledger, and in this chunk's transaction: a chunk that
+    // rolls back has moved nothing. Under the variant's lock the floor is checked again.
+    await asRowError('stockQty', async () => {
+      await inventoryService.adjustIn(
+        tx,
+        variant.id,
+        { absolute: target, reason: 'CORRECTION' as InventoryReason, note: 'CSV import' },
+        { actorType: 'ADMIN', actorId: null },
+      );
+    });
   },
 };
 

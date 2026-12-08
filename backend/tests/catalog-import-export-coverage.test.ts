@@ -1958,6 +1958,85 @@ describe('INVENTORY import', () => {
     );
     expect(await prisma.inventoryLedger.count({ where: { variantId: variant.id } })).toBe(0);
   });
+
+  it("moves a chunk's stock in the chunk's own transaction: a row rolled back with it moves nothing", async () => {
+    const holder = await product('inv-chunk');
+    const first = await prisma.productVariant.create({
+      data: { productId: holder.id, sku: `IX-INV-A-${TAG}` },
+    });
+    const second = await prisma.productVariant.create({
+      data: { productId: holder.id, sku: `IX-INV-B-${TAG}` },
+    });
+    const lines = ['variantSku,stockQty', `${first.sku},7`, `${second.sku},3`];
+    const dryRun = await importService.createJob(
+      'INVENTORY',
+      fileOf('INVENTORY', lines),
+      true,
+      null,
+    );
+    expect(dryRun.status).toBe('VALIDATED');
+    // The second variant goes before the file is committed.
+    await prisma.productVariant.update({
+      where: { id: second.id },
+      data: { deletedAt: new Date() },
+    });
+
+    const committed = await importService.commit(dryRun.id, Buffer.from(lines.join('\n')));
+    await settle();
+    expect(committed.status).toBe('FAILED');
+    expect(committed.errors).toEqual([
+      { row: 2, column: null, message: 'Rolled back because another row in this chunk failed' },
+      { row: 3, column: 'variantSku', message: `unknown variant "${second.sku}"` },
+    ]);
+    // What the job says is true: the first row's stock did not move, and no ledger row says so.
+    const stored = await prisma.productVariant.findUniqueOrThrow({ where: { id: first.id } });
+    expect(stored.stockQty).toBe(0);
+    expect(await prisma.inventoryLedger.count({ where: { variantId: first.id } })).toBe(0);
+  });
+
+  it('refuses a stock figure below what is reserved, at the dry run and at the commit, on stockQty', async () => {
+    const holder = await product('inv-reserved');
+    const variant = await prisma.productVariant.create({
+      data: { productId: holder.id, sku: `IX-INV-R-${TAG}` },
+    });
+    await inventoryService.adjust(variant.id, { absolute: 5, reason: 'INITIAL_STOCK' });
+    await inventoryService.reserve(variant.id, 3);
+
+    // As the admin API refuses it (STOCK_BELOW_RESERVED), the dry run does.
+    await expectRefusals(
+      'INVENTORY',
+      ['variantSku', 'stockQty'],
+      [
+        {
+          cells: { variantSku: variant.sku, stockQty: '2' },
+          column: 'stockQty',
+          message: '3 units are reserved; stock cannot drop below that',
+        },
+      ],
+      [{ variantSku: variant.sku, stockQty: '3' }],
+    );
+
+    // Reserved again after the dry run: the commit refuses it on the same column, moving nothing.
+    const lines = ['variantSku,stockQty', `${variant.sku},4`];
+    const dryRun = await importService.createJob(
+      'INVENTORY',
+      fileOf('INVENTORY', lines),
+      true,
+      null,
+    );
+    expect(dryRun.status).toBe('VALIDATED');
+    await inventoryService.reserve(variant.id, 2);
+    const committed = await importService.commit(dryRun.id, Buffer.from(lines.join('\n')));
+    expect(committed.errors).toEqual([
+      {
+        row: 2,
+        column: 'stockQty',
+        message: '5 units are reserved; stock cannot drop below that',
+      },
+    ]);
+    const stored = await prisma.productVariant.findUniqueOrThrow({ where: { id: variant.id } });
+    expect([stored.stockQty, stored.reservedQty]).toEqual([5, 5]);
+  });
 });
 
 describe('a row the server fails to save', () => {
