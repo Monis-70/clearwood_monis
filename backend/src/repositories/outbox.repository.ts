@@ -72,20 +72,32 @@ export const outboxRepository = {
    * Claims due rows for `token`: PENDING, due, and not under a live lease. One predicated UPDATE,
    * so two claimers can never both take a row; each claim counts an attempt before the handler
    * runs. Returns how many rows the token now holds.
+   *
+   * READ COMMITTED: the UPDATE judges a row another transaction holds by its last committed
+   * version (a row a transactional delivery is acknowledging is still under its lease there, so it
+   * is passed over rather than waited for), and it takes no gap locks - so a claim never holds up
+   * the business writes that enqueue rows, nor a handler that enqueues a follow-up (a lock cycle
+   * MySQL would break by failing one of them).
    */
   async claim(claim: OutboxClaim): Promise<number> {
     if (claim.topics.length === 0 || (claim.ids && claim.ids.length === 0)) return 0;
     const onlyIds = claim.ids ? Prisma.sql`AND id IN (${Prisma.join(claim.ids)})` : Prisma.empty;
 
-    return prisma.$executeRaw`
-      UPDATE OutboxEvent
-      SET leaseOwner = ${claim.token}, leaseExpiresAt = ${claim.leaseUntil},
-        attempts = attempts + 1, updatedAt = ${claim.now}
-      WHERE status = 'PENDING' AND nextAttemptAt <= ${claim.now}
-        AND (leaseExpiresAt IS NULL OR leaseExpiresAt < ${claim.now})
-        AND topic IN (${Prisma.join(claim.topics)}) ${onlyIds}
-      ORDER BY nextAttemptAt
-      LIMIT ${claim.limit}`;
+    const [taken] = await prisma.$transaction(
+      [
+        prisma.$executeRaw`
+          UPDATE OutboxEvent
+          SET leaseOwner = ${claim.token}, leaseExpiresAt = ${claim.leaseUntil},
+            attempts = attempts + 1, updatedAt = ${claim.now}
+          WHERE status = 'PENDING' AND nextAttemptAt <= ${claim.now}
+            AND (leaseExpiresAt IS NULL OR leaseExpiresAt < ${claim.now})
+            AND topic IN (${Prisma.join(claim.topics)}) ${onlyIds}
+          ORDER BY nextAttemptAt
+          LIMIT ${claim.limit}`,
+      ],
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+    return taken;
   },
 
   /** The rows a claim holds, oldest due first. */

@@ -6,11 +6,13 @@ import { productStatRepository } from '../repositories/searchAnalytics.repositor
 import { storefrontRepository } from '../repositories/storefront.repository';
 import { categoryCountsService } from '../services/categoryCounts.service';
 
-import type { OutboxTx } from './outbox';
+import { outbox, type OutboxTx } from './outbox';
 
 /**
  * A-129 - every outbox topic, its payload and its handler: what used to be the in-process catalog
- * bus's listeners (`subscribers.ts`), one for one and with the same behaviour.
+ * bus's listeners (`subscribers.ts`), with the same behaviour - except the ProductStat counters,
+ * which now move exactly once (a cart add, a confirmed order line) or are recounted from their
+ * source (wishlists), and a confirmed line's document rebuild, which is its own row.
  *
  * `workerOnly`: catalogue-wide work (every product's document, the leased whole-index re-price) is
  * delivered by the worker's `outbox-drain` job, never by the API's fast path.
@@ -47,11 +49,19 @@ export interface OutboxPayloads {
   'attribute.changed.all': { reason: string };
   /** A CMS page or help article was published, edited or withdrawn (Prompt B1 Task 4). */
   'content.changed': { reason: string };
-  /** Prompt 8 - the counters Prompt 7 left at zero. */
+  /** A product's document rebuilt from its rows as they are now (prices reused). */
+  'product.reindex': { productId: string; reason: string };
+  /**
+   * Prompt 8 - the counters Prompt 7 left at zero. A cart add counts once, keyed on the CartEvent
+   * row the add writes (`cart.item.added:<cartEventId>`).
+   */
   'cart.item.added': { productId: string; variantId: string | null; qty: number };
-  'wishlist.item.added': { productId: string };
-  'wishlist.item.removed': { productId: string };
-  /** Prompt 9A - purchaseCount and the product's soldCount, per confirmed order line. */
+  /** These products' wishlistCount is recounted from the items on live lists. */
+  'wishlist.changed': { productIds: string[] };
+  /**
+   * Prompt 9A - purchaseCount and the product's soldCount, per confirmed order line, keyed on the
+   * line (`order.confirmed:<orderItemId>`).
+   */
   'order.confirmed': { productId: string; variantId: string | null; qty: number };
 }
 
@@ -228,36 +238,49 @@ export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPa
     },
   },
 
+  'product.reindex': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ productId }) {
+      await searchIndexerService.indexProduct(productId, { reprice: false });
+    },
+  },
+
+  /*
+   * The counters: exactly once. Each handler runs in the transaction that marks its row DONE, and
+   * each row's dedupe key is the source row it counts, so a repeated announcement is skipped and
+   * a delivery that fails, or loses its lease, commits nothing.
+   */
   'cart.item.added': {
-    transactional: false,
+    transactional: true,
     workerOnly: false,
-    async handle({ productId }) {
-      await productStatRepository.incrementCartAdd(productId);
+    async handle({ productId }, tx) {
+      await productStatRepository.incrementCartAdd(productId, tx);
     },
   },
 
-  'wishlist.item.added': {
-    transactional: false,
+  /** A recount, so repeating it is harmless too; transactional for its locks (see the repository). */
+  'wishlist.changed': {
+    transactional: true,
     workerOnly: false,
-    async handle({ productId }) {
-      await productStatRepository.incrementWishlist(productId, 1);
-    },
-  },
-
-  'wishlist.item.removed': {
-    transactional: false,
-    workerOnly: false,
-    async handle({ productId }) {
-      await productStatRepository.incrementWishlist(productId, -1);
+    async handle({ productIds }, tx) {
+      await productStatRepository.recountWishlists(productIds, tx);
     },
   },
 
   'order.confirmed': {
-    transactional: false,
+    transactional: true,
     workerOnly: false,
-    async handle({ productId, qty }) {
-      await productStatRepository.incrementPurchase(productId, qty);
-      await searchIndexerService.indexProduct(productId, { reprice: false });
+    async handle({ productId, qty }, tx) {
+      if (!(await productStatRepository.incrementPurchase(productId, qty, tx))) return;
+      // The document shows the sold count: rebuilt by its own row, so a search failure retries
+      // the rebuild and never the count.
+      await outbox.enqueue(tx, {
+        topic: 'product.reindex',
+        aggregateType: 'Product',
+        aggregateId: productId,
+        payload: { productId, reason: 'order-confirmed' },
+      });
     },
   },
 };

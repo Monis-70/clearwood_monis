@@ -1,5 +1,7 @@
 import { randomBytes } from 'node:crypto';
 
+import { Prisma } from '@prisma/client';
+
 import type {
   WishlistAddItemInput,
   WishlistCreateInput,
@@ -11,7 +13,8 @@ import type { CartDto, SharedWishlistDto, WishlistDto, WishlistItemDto } from '@
 import type { WishlistPriority } from '@shared/enums';
 
 import { env } from '../../config/env';
-import { outbox, runInTransaction } from '../../events/outbox';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction, type RunInTransactionOptions } from '../../events/outbox';
 import { wishlistRepository, type WishlistWithItems } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
@@ -29,6 +32,20 @@ import { productQueryService } from '../storefront/productQuery.service';
  * The price-drop flag compares the price the item was saved at with a live quote — it is never a
  * stored "current price", because that would be a second source of money truth.
  */
+
+/** READ COMMITTED, as when these writes were separate statements: a recount reads what committed. */
+const READ_COMMITTED: RunInTransactionOptions = {
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+};
+
+/** A-129: the item off its list, the list's count and the product's recount, together. */
+async function takeOff(listId: string, item: { id: string; productId: string }): Promise<void> {
+  await runInTransaction(async (tx) => {
+    await wishlistRepository.removeItem(item.id, tx);
+    await wishlistRepository.recount(listId, tx);
+    await catalogOutbox.wishlistCounts(tx, { type: 'Wishlist', id: listId }, [item.productId]);
+  }, READ_COMMITTED);
+}
 
 export const wishlistService = {
   async defaultList(owner: CartOwner): Promise<WishlistWithItems> {
@@ -114,7 +131,16 @@ export const wishlistService = {
     if (list.isDefault) {
       throw new AppError(422, 'WISHLIST_DEFAULT', 'The default list cannot be deleted');
     }
-    await wishlistRepository.softDelete(id);
+    // A-129: a deleted list's items stop counting, with the delete (read after it, so an item
+    // saved meanwhile is counted off too).
+    await runInTransaction(async (tx) => {
+      await wishlistRepository.softDelete(id, tx);
+      await catalogOutbox.wishlistCounts(
+        tx,
+        { type: 'Wishlist', id },
+        await wishlistRepository.productIdsOn(id, tx),
+      );
+    }, READ_COMMITTED);
   },
 
   async addItem(
@@ -143,27 +169,28 @@ export const wishlistService = {
 
     const position = list.items.length;
 
-    await wishlistRepository.upsertItem(list.id, resolved.lineKey, {
-      productId: resolved.productId,
-      variantId: resolved.variantId,
-      selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
-      priority: input.priority,
-      note: input.note ?? null,
-      addedPricePaise: resolved.unitPricePaise,
-      lastSeenPricePaise: resolved.unitPricePaise,
-      position,
-    });
-
-    // A-129: the list's count and the counter it moves commit together.
+    // A-129: the item, the list's count and the product's recount commit together.
     await runInTransaction(async (tx) => {
+      await wishlistRepository.upsertItem(
+        list.id,
+        resolved.lineKey,
+        {
+          productId: resolved.productId,
+          variantId: resolved.variantId,
+          selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
+          priority: input.priority,
+          note: input.note ?? null,
+          addedPricePaise: resolved.unitPricePaise,
+          lastSeenPricePaise: resolved.unitPricePaise,
+          position,
+        },
+        tx,
+      );
       await wishlistRepository.recount(list.id, tx);
-      await outbox.enqueue(tx, {
-        topic: 'wishlist.item.added',
-        aggregateType: 'Wishlist',
-        aggregateId: list.id,
-        payload: { productId: resolved.productId },
-      });
-    });
+      await catalogOutbox.wishlistCounts(tx, { type: 'Wishlist', id: list.id }, [
+        resolved.productId,
+      ]);
+    }, READ_COMMITTED);
 
     return this.toDto(await this.owned(owner, list.id));
   },
@@ -192,16 +219,7 @@ export const wishlistService = {
     const item = await wishlistRepository.findItem(list.id, itemId);
     if (!item) throw AppError.notFound('That item is not on this list', { itemId });
 
-    await wishlistRepository.removeItem(item.id);
-    await runInTransaction(async (tx) => {
-      await wishlistRepository.recount(list.id, tx);
-      await outbox.enqueue(tx, {
-        topic: 'wishlist.item.removed',
-        aggregateType: 'Wishlist',
-        aggregateId: list.id,
-        payload: { productId: item.productId },
-      });
-    });
+    await takeOff(list.id, item);
 
     return this.toDto(await this.owned(owner, list.id));
   },
@@ -227,10 +245,7 @@ export const wishlistService = {
       qty: input.qty,
     });
 
-    if (input.removeFromList) {
-      await wishlistRepository.removeItem(item.id);
-      await wishlistRepository.recount(list.id);
-    }
+    if (input.removeFromList) await takeOff(list.id, item);
 
     // Both sides changed, so both are returned: the UI must not have to re-fetch to stay honest.
     return {

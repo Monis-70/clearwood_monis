@@ -15,7 +15,8 @@ export interface Aggregate {
   id: string;
 }
 
-/** Products per `pricing.changed` row: bounded handler work, and a payload its column holds. */
+/** Products per row (`pricing.changed`, `wishlist.changed`): bounded handler work, and a payload
+ * its column holds. */
 const PRODUCTS_PER_ROW = 500;
 
 function chunks<T>(items: T[], size: number): T[][] {
@@ -184,5 +185,23 @@ export const catalogOutbox = {
       aggregateId: aggregate.id,
       payload: { reason },
     });
+  },
+
+  /**
+   * Items were saved, removed or retired with their list: these products' wishlistCount is
+   * recounted from the items on live lists (none: nothing to announce).
+   */
+  async wishlistCounts(tx: OutboxTx, aggregate: Aggregate, productIds: string[]): Promise<void> {
+    const ids = [...new Set(productIds)];
+    if (ids.length === 0) return;
+    await outbox.enqueue(
+      tx,
+      ...chunks(ids, PRODUCTS_PER_ROW).map((part) => ({
+        topic: 'wishlist.changed' as const,
+        aggregateType: aggregate.type,
+        aggregateId: aggregate.id,
+        payload: { productIds: part },
+      })),
+    );
   },
 };

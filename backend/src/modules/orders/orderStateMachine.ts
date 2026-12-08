@@ -279,7 +279,8 @@ export const orderStateMachine = {
 
   /**
    * What a confirmation tells the catalog, in the confirmation's own transaction (A-129): one
-   * `order.confirmed` row per line, so purchaseCount and the product's soldCount follow it.
+   * `order.confirmed` row per line, keyed on the line, so purchaseCount and the product's soldCount
+   * move once per line however often the confirmation is announced.
    */
   async announceConfirmedIn(
     tx: OutboxTx,
@@ -294,6 +295,7 @@ export const orderStateMachine = {
         aggregateType: 'Order',
         aggregateId: order.id,
         payload: { productId: item.productId, variantId: item.variantId, qty: item.qty },
+        dedupeKey: `order.confirmed:${item.id}`,
       })),
     );
   },

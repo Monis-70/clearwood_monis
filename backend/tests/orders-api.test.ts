@@ -2,10 +2,13 @@ import request from 'supertest';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { mailer, payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { runInTransaction } from '../src/events/outbox';
+import { deliver } from '../src/events/outboxDelivery';
 import { passwordService } from '../src/modules/auth/password.service';
 import { inventoryService } from '../src/modules/catalog-admin/inventory.service';
 import { fulfilmentNumberService } from '../src/modules/fulfilment/fulfilmentNumber.service';
@@ -19,6 +22,7 @@ import { paymentSettingsService } from '../src/modules/payments/paymentSettings.
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
+import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
 import { orderRepository } from '../src/repositories/order.repository';
 import { resetClock, setClock } from '../src/utils/clock';
 
@@ -2329,6 +2333,67 @@ describe('product signals', () => {
 
     const product2 = await prisma.product.findUniqueOrThrow({ where: { id: product.id } });
     expect(product2.soldCount).toBeGreaterThan(product.soldCount - 1);
+  });
+
+  it('counts a confirmed line once, though its delivery fails once and its confirmation is announced again (A-129)', async () => {
+    const product = await prisma.product.findUniqueOrThrow({
+      where: { slug: 'ashoka-nesting-table-set' },
+    });
+    const order = await placeOrder({ slug: 'ashoka-nesting-table-set', qty: 2 });
+    await catalogEvents.settled();
+    const purchasesBefore =
+      (await prisma.productStat.findUnique({ where: { productId: product.id } }))?.purchaseCount ??
+      0;
+    const soldBefore = (await prisma.product.findUniqueOrThrow({ where: { id: product.id } }))
+      .soldCount;
+    const started = new Date(Date.now() - 1_000);
+
+    // The first search update of the product after the confirmation fails.
+    const original = searchIndexerService.indexProduct.bind(searchIndexerService);
+    let failed = false;
+    vi.spyOn(searchIndexerService, 'indexProduct').mockImplementation(async (...args) => {
+      if (!failed && args[0] === product.id) {
+        failed = true;
+        throw new Error('search index offline');
+      }
+      return original(...args);
+    });
+
+    try {
+      await payFor(order);
+      await catalogEvents.settled();
+      expect(failed).toBe(true);
+
+      // A repeated announcement of the same confirmation (a retried confirmation step).
+      const confirmed = (await orderRepository.findById(order.orderId))!;
+      expect(confirmed.status).toBe('CONFIRMED');
+      await runInTransaction((tx) => orderStateMachine.announceConfirmedIn(tx, confirmed));
+      await catalogEvents.settled();
+
+      // The worker's drain, once the failed delivery's back-off has passed.
+      const waiting = await prisma.outboxEvent.findMany({
+        where: { status: 'PENDING', createdAt: { gte: started } },
+        select: { id: true },
+      });
+      await deliver({
+        owner: 'worker',
+        ids: waiting.map((row) => row.id),
+        includeWorkerOnly: true,
+        now: () => new Date(Date.now() + (env.OUTBOX_RETRY_BASE_SECONDS + 1) * 1_000),
+      });
+      await catalogEvents.settled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    const stat = await prisma.productStat.findUniqueOrThrow({ where: { productId: product.id } });
+    expect(stat.purchaseCount).toBe(purchasesBefore + 2);
+    expect((await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).soldCount).toBe(
+      soldBefore + 2,
+    );
+    expect(
+      await prisma.outboxEvent.count({ where: { status: 'PENDING', createdAt: { gte: started } } }),
+    ).toBe(0);
   });
 });
 

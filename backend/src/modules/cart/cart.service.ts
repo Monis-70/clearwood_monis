@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 
 import type { SaveState } from '@shared/enums';
 import type { CartAddItemInput, CartUpdateItemInput } from '@shared/schemas/cart';
@@ -121,52 +121,60 @@ export const cartService = {
     const requested = Math.max(input.qty, resolved.minOrderQty);
 
     const position = known?.position ?? (await cartRepository.maxPosition(cart.id)) + 1;
+    const qty = Math.min(requested, ceiling);
 
-    const item = await cartRepository.upsertItem(
-      cart.id,
-      resolved.lineKey,
-      {
-        productId: resolved.productId,
-        variantId: resolved.variantId,
-        qty: Math.min(requested, ceiling),
-        selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
-        customizationJson: input.customization ? JSON.stringify(input.customization) : null,
-        customizationHash: resolved.customizationHash,
-        saveState: 'IN_CART',
-        addedUnitPricePaise: resolved.unitPricePaise,
-        addedTotalPaise: resolved.unitPricePaise * Math.min(requested, ceiling),
-        productNameSnapshot: resolved.productName,
-        variantNameSnapshot: resolved.variantName,
-        skuSnapshot: resolved.sku,
-        imageMediaIdSnapshot: resolved.imageMediaId,
-        note: input.note ?? null,
-        position,
-      } satisfies Omit<Prisma.CartItemUncheckedCreateInput, 'cartId' | 'lineKey'>,
-      Math.min(requested, ceiling),
-      ceiling,
+    // A-129: the line, the cart's count, the add's event row and the counter it moves commit
+    // together. Prompt 7 left ProductStat.cartAddCount at zero on purpose; this is where it starts
+    // moving, once per add: the counter's row is keyed on the event row. READ COMMITTED, as when
+    // these were separate statements: the recount reads every line committed by then.
+    await runInTransaction(
+      async (tx) => {
+        const item = await cartRepository.upsertItem(
+          cart.id,
+          resolved.lineKey,
+          {
+            productId: resolved.productId,
+            variantId: resolved.variantId,
+            qty,
+            selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
+            customizationJson: input.customization ? JSON.stringify(input.customization) : null,
+            customizationHash: resolved.customizationHash,
+            saveState: 'IN_CART',
+            addedUnitPricePaise: resolved.unitPricePaise,
+            addedTotalPaise: resolved.unitPricePaise * qty,
+            productNameSnapshot: resolved.productName,
+            variantNameSnapshot: resolved.variantName,
+            skuSnapshot: resolved.sku,
+            imageMediaIdSnapshot: resolved.imageMediaId,
+            note: input.note ?? null,
+            position,
+          } satisfies Omit<Prisma.CartItemUncheckedCreateInput, 'cartId' | 'lineKey'>,
+          qty,
+          ceiling,
+          tx,
+        );
+
+        await cartRepository.recount(cart.id, tx);
+        const eventId = await cartRepository.recordEvent(
+          cart.id,
+          known ? 'ITEM_UPDATED' : 'ITEM_ADDED',
+          { lineKey: resolved.lineKey, productId: resolved.productId, qty: item.qty },
+          tx,
+        );
+        await outbox.enqueue(tx, {
+          topic: 'cart.item.added',
+          aggregateType: 'Cart',
+          aggregateId: cart.id,
+          payload: {
+            productId: resolved.productId,
+            variantId: resolved.variantId,
+            qty: input.qty,
+          },
+          dedupeKey: `cart.item.added:${eventId}`,
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
-
-    await cartRepository.recount(cart.id);
-    // A-129: the add's event row and the counter it moves commit together. Prompt 7 left
-    // ProductStat.cartAddCount at zero on purpose; this is where it starts moving.
-    await runInTransaction(async (tx) => {
-      await cartRepository.recordEvent(
-        cart.id,
-        known ? 'ITEM_UPDATED' : 'ITEM_ADDED',
-        { lineKey: resolved.lineKey, productId: resolved.productId, qty: item.qty },
-        tx,
-      );
-      await outbox.enqueue(tx, {
-        topic: 'cart.item.added',
-        aggregateType: 'Cart',
-        aggregateId: cart.id,
-        payload: {
-          productId: resolved.productId,
-          variantId: resolved.variantId,
-          qty: input.qty,
-        },
-      });
-    });
 
     return this.reload(cart.id);
   },

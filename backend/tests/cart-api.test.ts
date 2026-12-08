@@ -1,12 +1,15 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { deliver } from '../src/events/outboxDelivery';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { buildLineKey } from '../src/modules/cart/lineKey';
 import { passwordService } from '../src/modules/auth/password.service';
+import { productStatRepository } from '../src/repositories/searchAnalytics.repository';
 
 import { setStockForVariant } from './helpers/stock';
 
@@ -935,6 +938,57 @@ describe('product signals', () => {
 
     const after = await prisma.productStat.findUniqueOrThrow({ where: { productId: table.id } });
     expect(after.cartAddCount).toBeGreaterThan(before?.cartAddCount ?? 0);
+  });
+
+  it('counts an add once when its delivery outlives its lease and another claim takes it over (A-129)', async () => {
+    await catalogEvents.settled();
+    const before =
+      (await prisma.productStat.findUnique({ where: { productId: table.id } }))?.cartAddCount ?? 0;
+
+    // The API's own delivery of the add stalls inside the counter.
+    const original = productStatRepository.incrementCartAdd.bind(productStatRepository);
+    const gates: (() => void)[] = [];
+    vi.spyOn(productStatRepository, 'incrementCartAdd').mockImplementation(async (...args) => {
+      if (gates.length === 0) await new Promise<void>((resolve) => gates.push(resolve));
+      return original(...args);
+    });
+
+    try {
+      const guest = new Guest();
+      const added = await guest.post('/cart/items', {
+        productId: table.id,
+        variantId: table.variantA,
+      });
+      expect(added.status, JSON.stringify(added.body)).toBe(201);
+      await vi.waitFor(() => expect(gates).toHaveLength(1));
+      const event = await prisma.outboxEvent.findFirstOrThrow({
+        where: { topic: 'cart.item.added', aggregateId: added.body.data.id as string },
+      });
+
+      // The worker's clock says that delivery's lease ran out: it takes the row over. It delivers
+      // the row at once, or waits for the stalled delivery whose transaction holds the row.
+      const takeover = deliver({
+        owner: 'worker',
+        ids: [event.id],
+        includeWorkerOnly: true,
+        now: () => new Date(Date.now() + (env.OUTBOX_LEASE_SECONDS + 1) * 1_000),
+      });
+      await Promise.race([takeover, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+      gates[0]!();
+      await takeover;
+      await catalogEvents.settled();
+
+      const after = await prisma.productStat.findUniqueOrThrow({ where: { productId: table.id } });
+      expect(after.cartAddCount).toBe(before + 1);
+      expect(await prisma.outboxEvent.findUniqueOrThrow({ where: { id: event.id } })).toMatchObject(
+        {
+          status: 'DONE',
+          leaseOwner: null,
+        },
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
 

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
+import { Prisma } from '@prisma/client';
+
 import { env } from '../config/env';
 import { logger } from '../config/logger';
 import { outboxRepository, type ClaimedOutboxEvent } from '../repositories/outbox.repository';
@@ -88,14 +90,19 @@ async function runHandler(
   if (payload === null) throw new Error('the payload could not be read');
 
   if (definition.transactional) {
-    await runInTransaction(async (tx) => {
-      // Fenced first: a claim that lost the row writes nothing, and the handler's writes commit
-      // only together with this DONE.
-      if (!(await outboxRepository.markDone(row.id, token, now(), tx))) {
-        throw new LeaseLostError(row.id);
-      }
-      await definition.handle(payload as never, tx);
-    });
+    // READ COMMITTED: a handler reads what has committed when it reads (a recount counts every
+    // write before it), and its locks are records, never gaps a business write would wait for.
+    await runInTransaction(
+      async (tx) => {
+        // Fenced first: a claim that lost the row writes nothing, and the handler's writes commit
+        // only together with this DONE.
+        if (!(await outboxRepository.markDone(row.id, token, now(), tx))) {
+          throw new LeaseLostError(row.id);
+        }
+        await definition.handle(payload as never, tx);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
     return true;
   }
 

@@ -1,6 +1,8 @@
 import type { Customer, Prisma } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
+import { catalogOutbox } from '../events/catalogOutbox';
+import { runInTransaction } from '../events/outbox';
 
 import { notDeleted } from './helpers';
 
@@ -79,7 +81,7 @@ export const customerRepository = {
       (value): value is string => value !== null,
     );
 
-    return prisma.$transaction(async (tx) => {
+    return runInTransaction(async (tx) => {
       const sessions = await tx.refreshToken.updateMany({
         where: { principalType: 'CUSTOMER', principalId: id, revokedAt: null },
         data: { revokedAt: now, revokedReason: 'ACCOUNT_CLOSED' },
@@ -115,7 +117,18 @@ export const customerRepository = {
       });
 
       const addresses = await tx.address.deleteMany({ where: { customerId: id } });
+      // A-129: the products the account's lists held are recounted without them.
+      const wishedFor = await tx.wishlistItem.findMany({
+        where: { wishlist: { customerId: id, deletedAt: null } },
+        select: { productId: true },
+        distinct: ['productId'],
+      });
       const wishlists = await tx.wishlist.deleteMany({ where: { customerId: id } });
+      await catalogOutbox.wishlistCounts(
+        tx,
+        { type: 'Customer', id },
+        wishedFor.map((row) => row.productId),
+      );
       const recentlyViewed = await tx.recentlyViewed.deleteMany({ where: { customerId: id } });
 
       const cartIds = (

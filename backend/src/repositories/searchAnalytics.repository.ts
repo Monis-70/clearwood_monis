@@ -1,4 +1,4 @@
-import type { Prisma, SearchIndexJob, SearchQueryLog } from '@prisma/client';
+import { Prisma, type SearchIndexJob, type SearchQueryLog } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
 
@@ -150,35 +150,73 @@ export const productStatRepository = {
     });
   },
 
-  /** Prompt 8 feeds these; Prompt 7 created the columns and left them at zero. */
-  async incrementCartAdd(productId: string): Promise<void> {
-    await prisma.productStat.upsert({
+  /**
+   * Prompt 8 feeds these; Prompt 7 created the columns and left them at zero. A-129: each runs in
+   * the transaction of its outbox row's acknowledgement (`client`), so it commits exactly once.
+   */
+  async incrementCartAdd(
+    productId: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<void> {
+    await client.productStat.upsert({
       where: { productId },
       create: { productId, cartAddCount: 1 },
       update: { cartAddCount: { increment: 1 } },
     });
   },
 
-  async incrementWishlist(productId: string, delta: number): Promise<void> {
-    await prisma.productStat.upsert({
-      where: { productId },
-      create: { productId, wishlistCount: Math.max(delta, 0) },
-      update: { wishlistCount: { increment: delta } },
+  /**
+   * A-129 - each product's wishlistCount recounted from its source: the items saved on lists that
+   * are not deleted (A-168: a deleted list, a guest list merged at sign-in, no longer counts). The
+   * product rows are locked first, in id order, so two recounts of one product run one after the
+   * other and the later one counts last; the caller's transaction is READ COMMITTED, so each count
+   * reads what has committed by then. A product that is gone has no counter to keep.
+   */
+  async recountWishlists(productIds: string[], client: Prisma.TransactionClient): Promise<void> {
+    const ids = [...new Set(productIds)].sort();
+    if (ids.length === 0) return;
+    const locked = await client.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM Product WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`;
+    if (locked.length === 0) return;
+
+    const counts = await client.wishlistItem.groupBy({
+      by: ['productId'],
+      where: { productId: { in: locked.map((row) => row.id) }, wishlist: { deletedAt: null } },
+      _count: { _all: true },
     });
+    const byProduct = new Map(counts.map((row) => [row.productId, row._count._all]));
+    for (const { id } of locked) {
+      const wishlistCount = byProduct.get(id) ?? 0;
+      await client.productStat.upsert({
+        where: { productId: id },
+        create: { productId: id, wishlistCount },
+        update: { wishlistCount },
+      });
+    }
   },
 
-  /** Prompt 9A — bumped once per confirmed order line, alongside Product.soldCount. */
-  async incrementPurchase(productId: string, qty: number): Promise<void> {
-    await prisma.productStat.upsert({
+  /**
+   * Prompt 9A - bumped once per confirmed order line, alongside Product.soldCount (A-129: in the
+   * transaction of the line's outbox acknowledgement). The product row first, like every counter
+   * that locks both. False when the product is gone.
+   */
+  async incrementPurchase(
+    productId: string,
+    qty: number,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const { count } = await client.product.updateMany({
+      where: { id: productId },
+      data: { soldCount: { increment: qty } },
+    });
+    if (count === 0) return false;
+
+    await client.productStat.upsert({
       where: { productId },
       create: { productId, purchaseCount: qty },
       update: { purchaseCount: { increment: qty } },
     });
-
-    await prisma.product.updateMany({
-      where: { id: productId },
-      data: { soldCount: { increment: qty } },
-    });
+    return true;
   },
 
   async resetWindow(cutoff: Date): Promise<number> {

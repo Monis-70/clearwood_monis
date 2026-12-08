@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
 import { wishlistRepository } from '../src/repositories/cart.repository';
 
@@ -582,5 +583,56 @@ describe('admin wishlist stats', () => {
     const refused = await as(catalogManager).get('/admin/wishlists/stats');
     expect(refused.status).toBe(403);
     expect(refused.body.success).toBe(false);
+  });
+});
+
+/* -------------------------------------------------------- product counter */
+
+describe('the product wishlist counter (A-129)', () => {
+  it('counts each item saved on a live list once, whatever the shopper does to it', async () => {
+    const shopper = await customer('counter');
+    const live = () =>
+      prisma.wishlistItem.count({ where: { productId: sofa.id, wishlist: { deletedAt: null } } });
+    const counted = async () => {
+      await catalogEvents.settled();
+      const stat = await prisma.productStat.findUnique({ where: { productId: sofa.id } });
+      return stat?.wishlistCount ?? 0;
+    };
+    const save = (listId: string) =>
+      as(shopper)
+        .post(`/wishlists/${listId}/items`)
+        .send({ productId: sofa.id, variantId: sofa.variantId });
+    await catalogEvents.settled();
+    const base = await live();
+
+    const first = await createList(shopper, 'Counter one');
+    const saved = await save(first.id);
+    expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+    expect(await live()).toBe(base + 1);
+    expect(await counted()).toBe(base + 1);
+
+    // Saving the same item again changes nothing.
+    expect((await save(first.id)).status).toBe(201);
+    expect(await live()).toBe(base + 1);
+    expect(await counted()).toBe(base + 1);
+
+    const second = await createList(shopper, 'Counter two');
+    expect((await save(second.id)).status).toBe(201);
+    expect(await live()).toBe(base + 2);
+    expect(await counted()).toBe(base + 2);
+
+    // A deleted list no longer counts (A-168, for this counter).
+    expect((await as(shopper).delete(`/wishlists/${second.id}`)).status).toBe(200);
+    expect(await live()).toBe(base + 1);
+    expect(await counted()).toBe(base + 1);
+
+    // Moving the item to the cart takes it off its list, and off the count.
+    const itemId = (saved.body.data as WishlistBody).items[0]!.id;
+    const moved = await as(shopper)
+      .post(`/wishlists/${first.id}/items/${itemId}/move-to-cart`)
+      .send({ qty: 1, removeFromList: true });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect(await live()).toBe(base);
+    expect(await counted()).toBe(base);
   });
 });

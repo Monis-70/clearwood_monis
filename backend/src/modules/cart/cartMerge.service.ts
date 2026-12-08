@@ -1,8 +1,12 @@
+import { Prisma } from '@prisma/client';
+
 import type { MergeStrategy } from '@shared/enums';
 import type { CartMergeReportDto } from '@shared/types/cart';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction } from '../../events/outbox';
 import {
   cartRepository,
   recentlyViewedRepository,
@@ -266,23 +270,40 @@ export const cartMergeService = {
 
     let moved = 0;
     for (const list of guestLists) {
-      for (const item of list.items) {
-        await wishlistRepository.upsertItem(target.id, item.lineKey, {
-          productId: item.productId,
-          variantId: item.variantId,
-          selectedOptionsJson: item.selectedOptionsJson,
-          priority: item.priority,
-          note: item.note,
-          addedPricePaise: item.addedPricePaise,
-          position: item.position,
-        });
-        moved += 1;
-      }
+      // A-129: the guest list's items move, it retires, and the products' counts are recounted
+      // (a line the account already had now counts once), together.
+      await runInTransaction(
+        async (tx) => {
+          for (const item of list.items) {
+            await wishlistRepository.upsertItem(
+              target.id,
+              item.lineKey,
+              {
+                productId: item.productId,
+                variantId: item.variantId,
+                selectedOptionsJson: item.selectedOptionsJson,
+                priority: item.priority,
+                note: item.note,
+                addedPricePaise: item.addedPricePaise,
+                position: item.position,
+              },
+              tx,
+            );
+          }
 
-      await wishlistRepository.softDelete(list.id);
+          await wishlistRepository.softDelete(list.id, tx);
+          await wishlistRepository.recount(target.id, tx);
+          await catalogOutbox.wishlistCounts(
+            tx,
+            { type: 'Wishlist', id: target.id },
+            await wishlistRepository.productIdsOn(list.id, tx),
+          );
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+      );
+      moved += list.items.length;
     }
 
-    await wishlistRepository.recount(target.id);
     return moved;
   },
 

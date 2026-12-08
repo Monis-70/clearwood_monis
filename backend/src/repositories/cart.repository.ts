@@ -81,8 +81,11 @@ export const cartRepository = {
     });
   },
 
-  async recount(id: string): Promise<{ itemCount: number; quantityTotal: number }> {
-    const items = await prisma.cartItem.findMany({
+  async recount(
+    id: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<{ itemCount: number; quantityTotal: number }> {
+    const items = await client.cartItem.findMany({
       where: { cartId: id, saveState: 'IN_CART' },
       select: { qty: true },
     });
@@ -93,7 +96,7 @@ export const cartRepository = {
     };
 
     // Every item change ends here, so this is where the cart's version moves (BC-24).
-    await prisma.cart.update({ where: { id }, data: { ...counts, version: { increment: 1 } } });
+    await client.cart.update({ where: { id }, data: { ...counts, version: { increment: 1 } } });
     return counts;
   },
 
@@ -115,8 +118,9 @@ export const cartRepository = {
     create: Omit<Prisma.CartItemUncheckedCreateInput, 'cartId' | 'lineKey'>,
     incrementBy: number,
     maxQty: number,
+    client: Prisma.TransactionClient = prisma,
   ): Promise<CartItem> {
-    return prisma.cartItem
+    return client.cartItem
       .upsert({
         where: { cartId_lineKey: { cartId, lineKey } },
         create: { cartId, lineKey, ...create },
@@ -128,7 +132,7 @@ export const cartRepository = {
       })
       .then(async (item) => {
         if (item.qty <= maxQty) return item;
-        return prisma.cartItem.update({ where: { id: item.id }, data: { qty: maxQty } });
+        return client.cartItem.update({ where: { id: item.id }, data: { qty: maxQty } });
       });
   },
 
@@ -411,8 +415,8 @@ export const wishlistRepository = {
     await prisma.wishlist.update({ where: { id }, data });
   },
 
-  async softDelete(id: string): Promise<void> {
-    await prisma.wishlist.update({
+  async softDelete(id: string, client: Prisma.TransactionClient = prisma): Promise<void> {
+    await client.wishlist.update({
       where: { id },
       data: { deletedAt: new Date(), shareToken: null, isPublic: false },
     });
@@ -432,8 +436,9 @@ export const wishlistRepository = {
     wishlistId: string,
     lineKey: string,
     create: Omit<Prisma.WishlistItemUncheckedCreateInput, 'wishlistId' | 'lineKey'>,
+    client: Prisma.TransactionClient = prisma,
   ) {
-    return prisma.wishlistItem.upsert({
+    return client.wishlistItem.upsert({
       where: { wishlistId_lineKey: { wishlistId, lineKey } },
       create: { wishlistId, lineKey, ...create },
       update: {
@@ -447,8 +452,21 @@ export const wishlistRepository = {
     return prisma.wishlistItem.update({ where: { id }, data });
   },
 
-  async removeItem(id: string): Promise<void> {
-    await prisma.wishlistItem.delete({ where: { id } });
+  async removeItem(id: string, client: Prisma.TransactionClient = prisma): Promise<void> {
+    await client.wishlistItem.delete({ where: { id } });
+  },
+
+  /** The products a list holds (what its deletion takes off their wishlist counts). */
+  async productIdsOn(
+    wishlistId: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<string[]> {
+    const rows = await client.wishlistItem.findMany({
+      where: { wishlistId },
+      select: { productId: true },
+      distinct: ['productId'],
+    });
+    return rows.map((row) => row.productId);
   },
 
   async recount(wishlistId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
