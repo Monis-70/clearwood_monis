@@ -25,7 +25,7 @@ export const COLUMN_SIZES = {
     ip: 45,
     userAgent: 512,
   },
-  LoginAttempt: { ip: 191, userAgent: 512 },
+  LoginAttempt: { identifier: 191, reason: 1000, ip: 191, userAgent: 512 },
   RefreshToken: { ip: 45, userAgent: 512 },
   AdminUser: { lastLoginIp: 45 },
   OtpChallenge: { ip: 45 },

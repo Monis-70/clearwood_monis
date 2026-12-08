@@ -442,6 +442,51 @@ describe('an audit row (A-023)', () => {
   });
 });
 
+describe('a sign-in identifier longer than its column (A-023, the same class)', () => {
+  /** A valid address (the schemas take 200 characters) that no 191-character column can hold. */
+  const LONG_EMAIL = `${TAG}${'a'.repeat(180 - TAG.length)}@clearwood.local`;
+  const CLIPPED_EMAIL = LONG_EMAIL.slice(0, 191);
+
+  it('is longer than LoginAttempt.identifier and AuditLog.actorEmail', () => {
+    expect(LONG_EMAIL).toHaveLength(196);
+    expect(CLIPPED_EMAIL).toHaveLength(191);
+  });
+
+  it('answers an admin 401 like any unknown account, and the attempt and LOGIN_FAILED are kept', async () => {
+    const response = await request(app)
+      .post(`${API}/admin/auth/login`)
+      .send({ email: LONG_EMAIL, password: 'Not-The-Password-2026' });
+    expect(response.status, JSON.stringify(response.body)).toBe(401);
+    expect(response.body.error.code).toBe('INVALID_CREDENTIALS');
+
+    const attempt = await prisma.loginAttempt.findFirstOrThrow({
+      where: { realm: 'ADMIN', identifier: CLIPPED_EMAIL },
+    });
+    expect(attempt).toMatchObject({ success: false, reason: 'NO_SUCH_ACCOUNT' });
+    const audited = await vi.waitFor(
+      () =>
+        prisma.auditLog.findFirstOrThrow({
+          where: { action: 'LOGIN_FAILED', actorEmail: CLIPPED_EMAIL },
+        }),
+      WAIT,
+    );
+    expect(audited.entityId).toBeNull();
+  });
+
+  it('answers a customer 401 like any unknown account, and the attempt is kept', async () => {
+    const response = await request(app)
+      .post(`${API}/auth/login`)
+      .send({ identifier: LONG_EMAIL, password: 'Not-The-Password-2026' });
+    expect(response.status, JSON.stringify(response.body)).toBe(401);
+    expect(response.body.error.code).toBe('INVALID_CREDENTIALS');
+
+    const attempt = await prisma.loginAttempt.findFirstOrThrow({
+      where: { realm: 'CUSTOMER', identifier: CLIPPED_EMAIL },
+    });
+    expect(attempt).toMatchObject({ success: false, reason: 'NO_SUCH_ACCOUNT' });
+  });
+});
+
 describe('an address that is not one (A-023)', () => {
   it('signs an admin in behind a proxy that forwards junk, and stores no address', async () => {
     const email = `ip.signin.${TAG}@clearwood.local`;
