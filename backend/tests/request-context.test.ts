@@ -487,6 +487,31 @@ describe('a sign-in identifier longer than its column (A-023, the same class)', 
   });
 });
 
+describe('a search query longer than its log column once normalised (A-023, the same class)', () => {
+  // 120 characters, the most a query may have; decomposed for matching it is 360.
+  const KOREAN = '\uD55C'.repeat(120);
+
+  it('is logged with the first 191 characters, and its click is still found by the query', async () => {
+    const response = await request(app).get(`${API}/search`).query({ q: KOREAN });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(response.body.data.queryLogId).toEqual(expect.any(String));
+
+    const logged = await prisma.searchQueryLog.findUniqueOrThrow({
+      where: { id: response.body.data.queryLogId as string },
+    });
+    expect(logged.rawQuery).toBe(KOREAN);
+    expect(Array.from(logged.normalizedQuery)).toHaveLength(191);
+
+    const click = await request(app)
+      .post(`${API}/search/click`)
+      .send({ query: KOREAN, entityType: 'PRODUCT', entityId: `a023${TAG}`, position: 1 });
+    expect(click.status, JSON.stringify(click.body)).toBe(202);
+    expect(click.body.data.recorded).toBe(true);
+    const clicked = await prisma.searchQueryLog.findUniqueOrThrow({ where: { id: logged.id } });
+    expect(clicked.clickedEntityId).toBe(`a023${TAG}`);
+  });
+});
+
 describe('an address that is not one (A-023)', () => {
   it('signs an admin in behind a proxy that forwards junk, and stores no address', async () => {
     const email = `ip.signin.${TAG}@clearwood.local`;

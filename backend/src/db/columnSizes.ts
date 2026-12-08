@@ -31,7 +31,7 @@ export const COLUMN_SIZES = {
   OtpChallenge: { ip: 45 },
   Order: { ipAddress: 45, userAgent: 512, referrer: 512 },
   Enquiry: { ip: 45, userAgent: 512 },
-  SearchQueryLog: { ip: 45 },
+  SearchQueryLog: { rawQuery: 255, normalizedQuery: 191, ip: 45 },
 } as const;
 
 /** A MySQL `TEXT` column (`@db.Text`, such as `AuditLog.meta`) holds this many BYTES. */

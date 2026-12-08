@@ -1,6 +1,7 @@
 import type { SearchAnalyticsDto } from '@shared/types/storefront';
 
 import { logger } from '../../config/logger';
+import { clip, COLUMN_SIZES } from '../../db/columnSizes';
 import { searchAnalyticsRepository } from '../../repositories/searchAnalytics.repository';
 import { normalise } from '../../drivers/search';
 
@@ -11,6 +12,16 @@ import { normalise } from '../../drivers/search';
  */
 
 const BP = 10_000;
+const LOG = COLUMN_SIZES.SearchQueryLog;
+
+/**
+ * A-023 - the normalised form as the log keeps it. Normalising can lengthen a query (a Korean
+ * syllable decomposes into three letters), so it is clipped to its column, here and in the click
+ * lookup alike.
+ */
+function loggedForm(query: string): string {
+  return clip(normalise(query), LOG.normalizedQuery);
+}
 
 export const searchAnalyticsService = {
   async logQuery(input: {
@@ -23,8 +34,8 @@ export const searchAnalyticsService = {
   }): Promise<string | null> {
     try {
       const row = await searchAnalyticsRepository.logQuery({
-        rawQuery: input.rawQuery.slice(0, 200),
-        normalizedQuery: normalise(input.rawQuery),
+        rawQuery: clip(input.rawQuery, LOG.rawQuery),
+        normalizedQuery: loggedForm(input.rawQuery),
         resultCount: input.resultCount,
         hasResults: input.resultCount > 0,
         filtersJson: input.filters ? JSON.stringify(input.filters) : null,
@@ -49,7 +60,7 @@ export const searchAnalyticsService = {
     const id =
       input.queryLogId ??
       (input.query
-        ? (await searchAnalyticsRepository.findLatestForQuery(normalise(input.query)))?.id
+        ? (await searchAnalyticsRepository.findLatestForQuery(loggedForm(input.query)))?.id
         : undefined);
 
     if (!id) return false;
