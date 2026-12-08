@@ -189,8 +189,16 @@ export const roleRepository = {
     });
   },
 
+  /**
+   * The admins who hold a role. A soft-deleted admin holds nothing (UX-75): it must not keep a
+   * role from being deleted, and its permissions need no invalidation. The role's delete cascades
+   * to its assignment rows, theirs included.
+   */
   adminUserIdsWithRole(roleId: string): Promise<{ adminUserId: string }[]> {
-    return prisma.adminUserRole.findMany({ where: { roleId }, select: { adminUserId: true } });
+    return prisma.adminUserRole.findMany({
+      where: { roleId, adminUser: { deletedAt: null } },
+      select: { adminUserId: true },
+    });
   },
 
   countRoles(): Promise<number> {

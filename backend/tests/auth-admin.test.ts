@@ -348,6 +348,27 @@ describe('RBAC', () => {
     expect(await adminCountOf()).toBe(0);
   });
 
+  it('deletes a role whose only holders were deleted admins (UX-75, class 9)', async () => {
+    await createAdmin('ux75-cleanup-super@clearwood.local', 'SUPER_ADMIN');
+    const session = await loginAs('ux75-cleanup-super@clearwood.local');
+    const auth = { Authorization: `Bearer ${session.accessToken}` };
+
+    const created = await request(app)
+      .post('/api/v1/admin/roles')
+      .set(auth)
+      .send({ code: 'UX75_SEASONAL', name: 'Seasonal', permissions: [] });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const roleId: string = created.body.data.id;
+
+    const holder = await createAdmin('ux75-seasonal@clearwood.local', 'UX75_SEASONAL');
+    expect((await request(app).delete(`/api/v1/admin/users/${holder}`).set(auth)).status).toBe(200);
+
+    const deleted = await request(app).delete(`/api/v1/admin/roles/${roleId}`).set(auth);
+    expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+    expect(await prisma.role.findUnique({ where: { id: roleId } })).toBeNull();
+    expect(await prisma.adminUserRole.count({ where: { roleId } })).toBe(0);
+  });
+
   it('bumps permissionVersion on a role change so live tokens stop working', async () => {
     const email = 'role-change@clearwood.local';
     const targetId = await createAdmin(email, 'CONTENT_MANAGER');
