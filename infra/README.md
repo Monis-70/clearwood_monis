@@ -331,6 +331,7 @@ at the default level only the runs that did something show.
 | `listing-index`           | the listing reconciler: price windows that opened or closed (PROJECT_CONTEXT §45, §47); it leases this row itself                                                                                                                                         | 60 s + 0–10 s  | 300 s                 | 300 s                 | —     |
 | `admin-jobs`              | runs the long admin work staff queued (`POST /api/v1/admin/jobs`, the search reindex): the reindex, an import's commit, evaluating every automatic collection; one per kind at a time, each on its own lease; a dead worker's job is queued again (A-132) | 5 s + 0–2 s    | 60 s per job, renewed | per kind, 900–1,800 s | 1     |
 | `retention-purge`         | deletes operational rows past their retention (tokens, logs, journals, finished jobs: SYSTEM_DESIGN §9, `src/db/retentionRegister.ts`), a bounded batch per statement, each table in turn; stops a minute before its timeout (A-114)                      | 1 h + 0–5 min  | 900 s                 | 600 s                 | 500   |
+| `stuck-job-reaper`        | fails imports, reindexes and uploads a crash left in progress (no progress for `REAPER_STALE_MINUTES`) with a reason staff read, so they can run again; clears job leases whose holder stopped that long ago (A-114)                                      | 300 s + 0–30 s | 120 s                 | 60 s                  | 100   |
 
 The admin's **Reconcile** (`POST /api/v1/admin/orders/reconcile`) runs `payment-reconciliation`
 now under the same lease: while the worker is running it, the click answers 409
@@ -377,6 +378,7 @@ same lease, so an overlap with a slow run (or with a worker) is harmless:
 */2 * * * * cd /srv/clearwood/backend && npm run job -- refund-verification >> /var/log/clearwood/jobs.log 2>&1
 */5 * * * * cd /srv/clearwood/backend && npm run job -- checkout-session-expiry >> /var/log/clearwood/jobs.log 2>&1
 17 * * * * cd /srv/clearwood/backend && npm run job -- retention-purge >> /var/log/clearwood/jobs.log 2>&1
+*/5 * * * * cd /srv/clearwood/backend && npm run job -- stuck-job-reaper >> /var/log/clearwood/jobs.log 2>&1
 * * * * * cd /srv/clearwood/backend && npm run listing:reconcile >> /var/log/clearwood/reconcile.log 2>&1
 * * * * * cd /srv/clearwood/backend && npm run job -- admin-jobs >> /var/log/clearwood/jobs.log 2>&1
 ```

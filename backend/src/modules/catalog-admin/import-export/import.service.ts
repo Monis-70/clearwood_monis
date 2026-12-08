@@ -32,6 +32,7 @@ import { catalogOutbox } from '../../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../../events/outbox';
 import { JobLeaseLostError } from '../../../jobs/jobRunner';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../../repositories/helpers';
+import { stuckWorkRepository } from '../../../repositories/lifecycle.repository';
 import type { RuleTarget } from '../../../repositories/priceSchedule.repository';
 import { categoryPathService } from '../../../services/categoryPath.service';
 import { AppError } from '../../../utils/AppError';
@@ -1212,6 +1213,8 @@ export const importService = {
         else errors.push({ row: chunk[index]!.row, column: null, message: 'Chunk rolled back' });
       }
 
+      // A-114 - a sign of life after every chunk: the reaper fails only an import that shows none.
+      await stuckWorkRepository.markImportProgress(jobId);
       // A-132: a commit the job runner runs reports how far it is and renews its lease here.
       await hooks.progress?.(start + chunk.length, rows.length);
       await hooks.keepAlive?.();

@@ -72,6 +72,9 @@ export function fingerprintSources(backendDir: string): string {
     if (existsSync(full)) addTree(full);
   }
 
+  // The seed writes one MaintenanceTask row per job code (prisma/seed/44-maintenance-tasks.ts).
+  addFile(path.join(backendDir, 'src', 'jobs', 'codes.ts'));
+
   return hash.digest('hex').slice(0, 16);
 }
 

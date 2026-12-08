@@ -4,19 +4,24 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { istDateString } from '@shared/time';
 
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { JOB_CODES } from '../src/jobs/codes';
 import { scheduledJobs } from '../src/jobs/definitions';
 import { runJob, type JobDefinition } from '../src/jobs/jobRunner';
+import { importService } from '../src/modules/catalog-admin/import-export/import.service';
+import type { ReapRun } from '../src/modules/lifecycle/reaper.service';
 import type { PurgeRun } from '../src/modules/lifecycle/retention.service';
 import { codLimits, guardKeysOf } from '../src/modules/orders/codLimits';
+import { searchAdminService } from '../src/modules/storefront/searchAdmin.service';
 import { idempotencyKeyRepository } from '../src/repositories/idempotencyKey.repository';
 import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
 /**
  * A-114, S8 - operational tables are purged by age on a leased schedule (SYSTEM_DESIGN §9), a
- * bounded batch at a time, one table's failure never stopping the others. Every assertion checks
- * both sides: what is past its retention is gone, what is inside it is still there.
+ * bounded batch at a time, one table's failure never stopping the others; work a crash left in
+ * progress is recovered by a reaper. Every assertion checks both sides: what is past its
+ * retention (or stuck) is gone (or failed), what is inside it (or alive) is untouched.
  */
 
 const TAG = randomBytes(4).toString('hex');
@@ -43,6 +48,13 @@ function purge(options: { batchSize?: number } = {}) {
     owner: `purger-${unique()}`,
     force: true,
     ...options,
+  });
+}
+
+function reap() {
+  return runJob(scheduled(JOB_CODES.stuckJobReaper) as JobDefinition<ReapRun, never>, {
+    owner: `reaper-${unique()}`,
+    force: true,
   });
 }
 
@@ -421,5 +433,235 @@ describe('the retention purge (A-114)', () => {
     await purge();
 
     expect(await prisma.codGuard.findUnique({ where: { id: guard.id } })).not.toBeNull();
+  });
+});
+
+describe('the stuck-job reaper (A-114)', () => {
+  it('fails an import a crash left in progress, with a reason staff can read, and leaves a live one alone', async () => {
+    const importJob = (status: string, dryRun: boolean, lastProgress: Date) =>
+      prisma.importJob.create({
+        data: {
+          entity: 'PRODUCT',
+          status,
+          dryRun,
+          fileName: `${status.toLowerCase()}.csv`,
+          totalRows: 40,
+          processedRows: 40,
+          successRows: 40,
+          startedAt: ago(50 * MINUTE),
+          updatedAt: lastProgress,
+        },
+      });
+    const importing = await importJob('IMPORTING', false, ago(45 * MINUTE));
+    const validating = await importJob('VALIDATING', true, ago(45 * MINUTE));
+    const live = await importJob('IMPORTING', false, ago(MINUTE));
+
+    const run = await reap();
+
+    expect(run.ran).toBe(true);
+    expect(run.result!.imports).toBeGreaterThanOrEqual(2);
+    // What the admin reads: a failed import that says why and what to do, and can run again.
+    const failed = await importService.get(importing.id);
+    expect(failed).toMatchObject({
+      status: 'FAILED',
+      errorRows: 1,
+      errors: [{ row: 0, column: null, message: expect.stringContaining('stopped part-way') }],
+    });
+    expect(failed.errors[0]!.message).toContain('import the same file again');
+    expect(failed.finishedAt).not.toBeNull();
+    expect(await importService.get(validating.id)).toMatchObject({
+      status: 'FAILED_VALIDATION',
+      errors: [{ row: 0, column: null, message: expect.stringContaining('Nothing was imported') }],
+    });
+    expect(await importService.get(live.id)).toMatchObject({ status: 'IMPORTING', errors: [] });
+  });
+
+  it('leaves an import or a reindex the job form still holds to its runner, which resumes it (A-132)', async () => {
+    const importing = await prisma.importJob.create({
+      data: {
+        entity: 'PRODUCT',
+        status: 'IMPORTING',
+        dryRun: false,
+        fileName: 'queued-again.csv',
+        startedAt: ago(50 * MINUTE),
+        updatedAt: ago(45 * MINUTE),
+      },
+    });
+    const reindex = await prisma.searchIndexJob.create({
+      data: { status: 'RUNNING', startedAt: ago(50 * MINUTE), updatedAt: ago(45 * MINUTE) },
+    });
+    // Their worker died; the admin-jobs runner queued both again and will run them on.
+    await prisma.adminJob.create({
+      data: {
+        kind: 'catalog.import.commit',
+        status: 'QUEUED',
+        optionsJson: JSON.stringify({ importJobId: importing.id }),
+        attempts: 1,
+      },
+    });
+    await prisma.adminJob.create({
+      data: {
+        id: reindex.id,
+        kind: 'search.reindex',
+        status: 'QUEUED',
+        optionsJson: JSON.stringify({ full: true }),
+        attempts: 1,
+      },
+    });
+
+    const run = await reap();
+
+    expect(run.ran).toBe(true);
+    expect((await prisma.importJob.findUniqueOrThrow({ where: { id: importing.id } })).status).toBe(
+      'IMPORTING',
+    );
+    expect(
+      (await prisma.searchIndexJob.findUniqueOrThrow({ where: { id: reindex.id } })).status,
+    ).toBe('RUNNING');
+  });
+
+  it('never takes an import that is still working, however long it has run', async () => {
+    const job = await prisma.importJob.create({
+      data: {
+        entity: 'CATEGORY',
+        status: 'VALIDATING',
+        dryRun: true,
+        fileName: 'long.csv',
+        totalRows: 2,
+        startedAt: ago(45 * MINUTE),
+        updatedAt: ago(45 * MINUTE),
+      },
+    });
+    const transaction = prisma.$transaction.bind(prisma);
+    let chunks = 0;
+    let whileRunning: string | null = null;
+    vi.spyOn(prisma, '$transaction').mockImplementation((async (...args: unknown[]) => {
+      chunks += 1;
+      // The reaper runs between the first chunk and the second: it must see a live import.
+      if (chunks === 2) {
+        await reap();
+        whileRunning = (await prisma.importJob.findUniqueOrThrow({ where: { id: job.id } })).status;
+      }
+      return (transaction as (...rest: unknown[]) => Promise<unknown>)(...args);
+    }) as never);
+    const chunkSize = env.IMPORT_CHUNK_SIZE;
+    (env as { IMPORT_CHUNK_SIZE: number }).IMPORT_CHUNK_SIZE = 1;
+
+    try {
+      await importService.run(
+        job.id,
+        [
+          { row: 2, data: { slug: `long-${unique()}`, name: 'Long one' } },
+          { row: 3, data: { slug: `long-${unique()}`, name: 'Long two' } },
+        ],
+        'CATEGORY',
+        true,
+      );
+    } finally {
+      (env as { IMPORT_CHUNK_SIZE: number }).IMPORT_CHUNK_SIZE = chunkSize;
+    }
+
+    // G1: the reaper really ran in the middle of the import.
+    expect(chunks).toBeGreaterThanOrEqual(2);
+    expect(whileRunning).toBe('VALIDATING');
+  });
+
+  it('fails a reindex a crash left RUNNING, and leaves a live one alone', async () => {
+    const stuck = await prisma.searchIndexJob.create({
+      data: {
+        status: 'RUNNING',
+        isFull: true,
+        total: 900,
+        processed: 200,
+        startedAt: ago(50 * MINUTE),
+        updatedAt: ago(45 * MINUTE),
+      },
+    });
+    const live = await prisma.searchIndexJob.create({
+      data: { status: 'RUNNING', startedAt: ago(50 * MINUTE), updatedAt: ago(MINUTE) },
+    });
+
+    const run = await reap();
+
+    expect(run.result!.reindexes).toBeGreaterThanOrEqual(1);
+    const failed = await searchAdminService.job(stuck.id);
+    expect(failed).toMatchObject({
+      status: 'FAILED',
+      processed: 200,
+      errors: [expect.stringContaining('stopped part-way')],
+    });
+    expect(failed.finishedAt).not.toBeNull();
+    expect((await searchAdminService.job(live.id)).status).toBe('RUNNING');
+  });
+
+  it('fails an upload a crash left PROCESSING, saying what to do, and leaves the rest alone', async () => {
+    const media = (path: string, status: string, updatedAt: Date) =>
+      prisma.media.create({
+        data: {
+          disk: 'local',
+          path,
+          kind: 'IMAGE',
+          status,
+          mimeType: 'image/jpeg',
+          originalName: 'teak-sofa.jpg',
+          sizeBytes: 2_048,
+          checksumSha256: digest(),
+          updatedAt,
+        },
+      });
+    // Stopped before the file was stored, and stopped after it, while building the sizes.
+    const unstored = await media(`pending/${digest()}`, 'PROCESSING', ago(45 * MINUTE));
+    const stored = await media(`uploads/${unique()}.jpg`, 'PROCESSING', ago(45 * MINUTE));
+    const live = await media(`pending/${digest()}`, 'PROCESSING', ago(MINUTE));
+    const ready = await media(`uploads/${unique()}.jpg`, 'READY', ago(45 * MINUTE));
+
+    const run = await reap();
+
+    expect(run.result!.uploads).toBeGreaterThanOrEqual(2);
+    expect(await prisma.media.findUniqueOrThrow({ where: { id: unstored.id } })).toMatchObject({
+      status: 'FAILED',
+      processingError: expect.stringContaining('upload the file again'),
+    });
+    expect(await prisma.media.findUniqueOrThrow({ where: { id: stored.id } })).toMatchObject({
+      status: 'FAILED',
+      processingError: expect.stringContaining('Reprocess'),
+    });
+    expect((await prisma.media.findUniqueOrThrow({ where: { id: live.id } })).status).toBe(
+      'PROCESSING',
+    );
+    expect((await prisma.media.findUniqueOrThrow({ where: { id: ready.id } })).status).toBe(
+      'READY',
+    );
+  });
+
+  it('clears a job lease its holder left behind long ago, never a live one, and says which', async () => {
+    const task = (name: string, leaseOwner: string, leaseExpiresAt: Date) =>
+      prisma.maintenanceTask.create({
+        data: { name: `${name}-${TAG}`, leaseOwner, leaseExpiresAt, runCount: 3 },
+      });
+    const dead = await task('test-dead', 'worker-that-stopped', ago(45 * MINUTE));
+    const late = await task('test-late', 'slow-worker', ago(2 * MINUTE));
+    const live = await task('test-live', 'live-worker', ahead(5 * MINUTE));
+
+    const run = await reap();
+
+    expect(run.result!.leases).toContain(dead.name);
+    expect(run.result!.leases).not.toContain(late.name);
+    expect(run.result!.leases).not.toContain(live.name);
+    expect(
+      await prisma.maintenanceTask.findUniqueOrThrow({ where: { id: dead.id } }),
+    ).toMatchObject({ leaseOwner: null, leaseExpiresAt: null, runCount: 3 });
+    expect(
+      await prisma.maintenanceTask.findUniqueOrThrow({ where: { id: late.id } }),
+    ).toMatchObject({ leaseOwner: 'slow-worker' });
+    expect(
+      await prisma.maintenanceTask.findUniqueOrThrow({ where: { id: live.id } }),
+    ).toMatchObject({ leaseOwner: 'live-worker' });
+
+    // The reaper's own metric names what it recovered.
+    const row = await prisma.maintenanceTask.findUniqueOrThrow({
+      where: { name: JOB_CODES.stuckJobReaper },
+    });
+    expect(JSON.parse(row.lastResultJson!).leases).toContain(dead.name);
   });
 });

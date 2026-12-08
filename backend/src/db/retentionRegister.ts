@@ -38,6 +38,8 @@ export interface RetentionEntry {
 
 /** The `retention-purge` job's code (JOB_CODES.retentionPurge), as `jobs` names it. */
 export const PURGE_JOB = 'retention-purge';
+/** The `stuck-job-reaper` job's code (JOB_CODES.stuckJobReaper). */
+export const REAPER_JOB = 'stuck-job-reaper';
 
 const STATUTORY_KEPT =
   'at least 8 years (CGST Act s.36: 72 months after the annual return); never deleted';
@@ -71,12 +73,14 @@ const follows = (
   jobs: [],
 });
 
-const purged = (model: string, retention: string): RetentionEntry => ({
+const purged = (model: string, retention: string, reaped = false): RetentionEntry => ({
   model,
   class: 'OPERATIONAL',
-  retention,
-  enforcedBy: `the ${PURGE_JOB} job`,
-  jobs: [PURGE_JOB],
+  retention: reaped
+    ? `${retention}; one a crash left in progress, and no admin job holds, is failed after REAPER_STALE_MINUTES (30) without progress`
+    : retention,
+  enforcedBy: reaped ? `the ${PURGE_JOB} and ${REAPER_JOB} jobs` : `the ${PURGE_JOB} job`,
+  jobs: reaped ? [PURGE_JOB, REAPER_JOB] : [PURGE_JOB],
 });
 
 export const RETENTION_REGISTER: readonly RetentionEntry[] = [
@@ -84,7 +88,14 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
   configuration('AppSetting', 'kept; an admin changes the value'),
   configuration('TaxClass'),
   catalogue('Brand'),
-  catalogue('Media'),
+  {
+    model: 'Media',
+    class: 'CONFIGURATION',
+    retention:
+      'kept until an admin deletes it; a soft-deleted row stays; an upload a crash left PROCESSING is failed after REAPER_STALE_MINUTES (30) without progress',
+    enforcedBy: `${KEPT}; the ${REAPER_JOB} job fails a stuck upload`,
+    jobs: [REAPER_JOB],
+  },
   catalogue('MediaFolder'),
   follows('MediaUsage', 'media'),
   follows('MediaVariant', 'media'),
@@ -143,7 +154,14 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
   catalogue('Testimonial'),
   catalogue('StoreLocation'),
   catalogue('AnnouncementBar'),
-  configuration('MaintenanceTask', 'one row per scheduled job, seeded; kept while the job exists'),
+  {
+    model: 'MaintenanceTask',
+    class: 'CONFIGURATION',
+    retention:
+      'one row per scheduled job, seeded; kept while the job exists; a lease that expired REAPER_STALE_MINUTES (30) ago is cleared',
+    enforcedBy: `${KEPT}; the ${REAPER_JOB} job clears a lease its holder left behind`,
+    jobs: [REAPER_JOB],
+  },
 
   // --- derived: rebuilt from other tables ---
   {
@@ -269,8 +287,8 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     'CodGuard',
     "RETENTION_COD_GUARD_DAYS (30) days once the caps' one-day window has passed since a placement last used it",
   ),
-  purged('ImportJob', 'RETENTION_FINISHED_JOB_DAYS (90) days after it finishes'),
-  purged('SearchIndexJob', 'RETENTION_FINISHED_JOB_DAYS (90) days after it finishes'),
+  purged('ImportJob', 'RETENTION_FINISHED_JOB_DAYS (90) days after it finishes', true),
+  purged('SearchIndexJob', 'RETENTION_FINISHED_JOB_DAYS (90) days after it finishes', true),
   {
     model: 'AdminJob',
     class: 'OPERATIONAL',

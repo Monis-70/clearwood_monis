@@ -162,7 +162,12 @@ const importJobSchema = registry.register(
     errorRows: z.number().int(),
     errors: z.array(
       z.object({
-        row: z.number().int(),
+        row: z
+          .number()
+          .int()
+          .describe(
+            'The CSV line (the header is line 1); 0 for the file as a whole, such as an import the server stopped part-way (A-114)',
+          ),
         column: z.string().nullable(),
         message: z.string(),
       }),

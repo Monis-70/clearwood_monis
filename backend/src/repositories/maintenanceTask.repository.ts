@@ -171,4 +171,27 @@ export const maintenanceTaskRepository = {
         updatedAt = ${run.completedAt}
       WHERE name = ${name}`;
   },
+
+  /**
+   * A-114 - clears leases that expired before `before`: their holders stopped (a lease is takeable
+   * once it expires; this only stops a dead holder's name standing on the row). Each clear repeats
+   * the expiry, so a lease taken meanwhile stays. Answers the jobs whose lease it cleared.
+   */
+  async clearStaleLeases(before: Date, limit: number, now: Date): Promise<string[]> {
+    const stale = await prisma.maintenanceTask.findMany({
+      where: { leaseExpiresAt: { lt: before } },
+      select: { name: true },
+      orderBy: { leaseExpiresAt: 'asc' },
+      take: limit,
+    });
+
+    const cleared: string[] = [];
+    for (const { name } of stale) {
+      const changed = await prisma.$executeRaw`
+        UPDATE MaintenanceTask SET leaseOwner = NULL, leaseExpiresAt = NULL, updatedAt = ${now}
+        WHERE name = ${name} AND leaseExpiresAt < ${before}`;
+      if (changed === 1) cleared.push(name);
+    }
+    return cleared;
+  },
 };

@@ -20,6 +20,8 @@ export const JOB_CODES = {
   outboxDrain: 'outbox-drain',
   /** A-114 - operational rows past their retention (SYSTEM_DESIGN §9). */
   retentionPurge: 'retention-purge',
+  /** A-114 - work a crash left in progress (imports, reindexes, uploads) and stale job leases. */
+  stuckJobReaper: 'stuck-job-reaper',
 } as const;
 
 export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];

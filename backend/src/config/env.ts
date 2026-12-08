@@ -335,6 +335,8 @@ const envSchema = z
     RETENTION_COD_GUARD_DAYS: z.coerce.number().int().min(1).max(3_650).default(30),
     /** ImportJob, SearchIndexJob: days kept after they finish. */
     RETENTION_FINISHED_JOB_DAYS: z.coerce.number().int().min(1).max(3_650).default(90),
+    /** An import, a reindex or an upload with no progress for this long was stopped by a crash. */
+    REAPER_STALE_MINUTES: z.coerce.number().int().min(5).max(1_440).default(30),
 
     PAYMENT_DRIVER: z.enum(PAYMENT_DRIVERS).default('mock'),
     /**

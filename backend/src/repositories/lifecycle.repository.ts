@@ -1,15 +1,15 @@
-import type { ImportStatus, SearchIndexJobStatus } from '@shared/enums';
+import type { ImportStatus, JobKind, JobStatus, SearchIndexJobStatus } from '@shared/enums';
 
 import { prisma } from '../config/prisma';
 
 /**
- * A-114 - the retention purge's statements (SYSTEM_DESIGN §9), R1.
+ * A-114 - the retention purge's statements (SYSTEM_DESIGN §9) and the stuck-job reaper's, R1.
  *
- * Each call deletes ONE bounded batch, oldest first: it reads the ids of at most `limit` rows past
- * the cutoff through an index on their age, then deletes those ids with the age predicate checked
- * again. No statement locks more than `limit` rows or a range of the table, and a row that changed
- * since it was read (an expiry moved, a guard used again) stays. Each answers how many rows went;
- * the retention service calls again while a batch comes back full.
+ * Each purge call deletes ONE bounded batch, oldest first: it reads the ids of at most `limit` rows
+ * past the cutoff through an index on their age, then deletes those ids with the age predicate
+ * checked again. No statement locks more than `limit` rows or a range of the table, and a row that
+ * changed since it was read (an expiry moved, a guard used again) stays. Each answers how many rows
+ * went; the retention service calls again while a batch comes back full.
  *
  * Where the age index leads with a column of few values (a status, an event, an entity type), the
  * batch is filled one value at a time, so the index serves both the range and the order.
@@ -280,5 +280,157 @@ export const retentionRepository = {
         },
       }),
     );
+  },
+};
+
+/** The states a running import writes, and so the ones a crash can leave behind. */
+const RUNNING_IMPORTS: ImportStatus[] = ['VALIDATING', 'IMPORTING'];
+
+/** An admin job its runner still looks after (A-132). */
+const LIVE_ADMIN_JOBS: JobStatus[] = ['QUEUED', 'RUNNING'];
+
+/** media.service names an upload's row `pending/<sha256>` until its file is stored. */
+const UNSTORED_MEDIA_PREFIX = 'pending/';
+
+/**
+ * A-114 - the stuck-job reaper's statements, R1. Each reads at most `limit` rows still in progress
+ * but silent since `staleBefore` (no progress, so their process died), then moves them on with a
+ * predicated update that repeats "still in progress, still silent": a row that made progress since
+ * it was read is left alone. Each answers how many rows it moved.
+ */
+export const stuckWorkRepository = {
+  /** A running import's sign of life after each chunk, so it is never taken for a stuck one. */
+  async markImportProgress(id: string): Promise<void> {
+    await prisma.importJob.updateMany({
+      where: { id, status: { in: RUNNING_IMPORTS } },
+      data: { updatedAt: new Date() },
+    });
+  },
+
+  /**
+   * A-132 - the admin jobs of these kinds still QUEUED or RUNNING: the job form's runner queues a
+   * dead worker's job again and settles one it gives up, so what they hold is not the reaper's.
+   */
+  heldByAdminJobs(
+    kinds: readonly JobKind[],
+  ): Promise<{ id: string; kind: string; optionsJson: string }[]> {
+    return prisma.adminJob.findMany({
+      where: { kind: { in: [...kinds] }, status: { in: LIVE_ADMIN_JOBS } },
+      select: { id: true, kind: true, optionsJson: true },
+    });
+  },
+
+  /**
+   * Imports a crash left VALIDATING or IMPORTING (but `held`): a validation becomes
+   * FAILED_VALIDATION and an import FAILED, each with the one error (`errorsJson`, as given) that
+   * says why and what next.
+   */
+  async failImports(
+    staleBefore: Date,
+    limit: number,
+    held: readonly string[],
+    failure: { at: Date; validationErrorsJson: string; importErrorsJson: string },
+  ): Promise<number> {
+    const stuck = {
+      status: { in: RUNNING_IMPORTS },
+      updatedAt: { lt: staleBefore },
+      ...(held.length > 0 ? { id: { notIn: [...held] } } : {}),
+    };
+    const rows = await prisma.importJob.findMany({
+      where: stuck,
+      select: { id: true, dryRun: true },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+    });
+
+    let failed = 0;
+    for (const dryRun of [true, false]) {
+      const ids = rows.filter((row) => row.dryRun === dryRun).map((row) => row.id);
+      if (ids.length === 0) continue;
+      const { count } = await prisma.importJob.updateMany({
+        where: {
+          id: { in: ids },
+          dryRun,
+          status: { in: RUNNING_IMPORTS },
+          updatedAt: { lt: staleBefore },
+        },
+        data: {
+          status: dryRun ? 'FAILED_VALIDATION' : 'FAILED',
+          finishedAt: failure.at,
+          errorRows: 1,
+          errorsJson: dryRun ? failure.validationErrorsJson : failure.importErrorsJson,
+        },
+      });
+      failed += count;
+    }
+    return failed;
+  },
+
+  /** Reindexes a crash left RUNNING (but `held`): FAILED, with the error that says why. */
+  async failReindexes(
+    staleBefore: Date,
+    limit: number,
+    held: readonly string[],
+    failure: { at: Date; errorsJson: string },
+  ): Promise<number> {
+    const rows = await prisma.searchIndexJob.findMany({
+      where: {
+        status: 'RUNNING',
+        updatedAt: { lt: staleBefore },
+        ...(held.length > 0 ? { id: { notIn: [...held] } } : {}),
+      },
+      select: { id: true },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+    });
+    if (rows.length === 0) return 0;
+
+    const { count } = await prisma.searchIndexJob.updateMany({
+      where: {
+        id: { in: rows.map((row) => row.id) },
+        status: 'RUNNING',
+        updatedAt: { lt: staleBefore },
+      },
+      data: { status: 'FAILED', finishedAt: failure.at, errorsJson: failure.errorsJson },
+    });
+    return count;
+  },
+
+  /**
+   * Uploads a crash left PROCESSING: FAILED, with what to do - upload again when the file was never
+   * stored (its path is still the placeholder), reprocess when only its sizes were being built.
+   */
+  async failUploads(
+    staleBefore: Date,
+    limit: number,
+    failure: { unstored: string; stored: string },
+  ): Promise<number> {
+    const rows = await prisma.media.findMany({
+      where: { status: 'PROCESSING', updatedAt: { lt: staleBefore } },
+      select: { id: true, path: true },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+    });
+
+    let failed = 0;
+    for (const unstored of [true, false]) {
+      const ids = rows
+        .filter((row) => row.path.startsWith(UNSTORED_MEDIA_PREFIX) === unstored)
+        .map((row) => row.id);
+      if (ids.length === 0) continue;
+      const { count } = await prisma.media.updateMany({
+        where: {
+          id: { in: ids },
+          status: 'PROCESSING',
+          updatedAt: { lt: staleBefore },
+          path: unstored
+            ? { startsWith: UNSTORED_MEDIA_PREFIX }
+            : { not: { startsWith: UNSTORED_MEDIA_PREFIX } },
+        },
+        data: { status: 'FAILED', processingError: unstored ? failure.unstored : failure.stored },
+      });
+      failed += count;
+    }
+    return failed;
   },
 };

@@ -2,6 +2,7 @@ import type { ReconciliationReportDto } from '@shared/types/order';
 
 import { env } from '../config/env';
 import { deliver, type DeliveryRun } from '../events/outboxDelivery';
+import { reaperService, type ReapRun } from '../modules/lifecycle/reaper.service';
 import { retentionService, type PurgeRun } from '../modules/lifecycle/retention.service';
 import { checkoutService } from '../modules/orders/checkout.service';
 import { orderFollowUpService, type FollowUpRun } from '../modules/orders/orderFollowUp.service';
@@ -206,6 +207,24 @@ export const retentionPurgeJob: JobDefinition<PurgeRun> = {
     }),
 };
 
+/**
+ * A-114 - work a crash left in progress: imports, reindexes and uploads silent for
+ * REAPER_STALE_MINUTES are failed with a reason staff read, so they can run again; leases whose
+ * holder stopped that long ago are cleared. Every move is predicated on "still in progress, still
+ * silent", so a live one is never taken.
+ */
+export const stuckJobReaperJob: JobDefinition<ReapRun> = {
+  code: JOB_CODES.stuckJobReaper,
+  description:
+    'Fails imports, reindexes and uploads a crash left in progress, with a reason staff can read, and clears job leases whose holder stopped.',
+  intervalSeconds: 300,
+  jitterSeconds: 30,
+  leaseSeconds: 120,
+  timeoutSeconds: 60,
+  batchSize: 100,
+  run: (context) => reaperService.run({ limit: context.batchSize, keepAlive: context.keepAlive }),
+};
+
 /** Every job the runner offers; a listing interval of 0 switches that one off. */
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
@@ -217,6 +236,7 @@ export function scheduledJobs(): JobDefinition<unknown, never>[] {
     checkoutSessionExpiryJob as JobDefinition<unknown, never>,
     adminJobsJob as JobDefinition<unknown, never>,
     retentionPurgeJob as JobDefinition<unknown, never>,
+    stuckJobReaperJob as JobDefinition<unknown, never>,
   ];
   if (env.LISTING_RECONCILE_INTERVAL_SECONDS > 0) {
     jobs.push(listingReconcileJob as JobDefinition<unknown, never>);
