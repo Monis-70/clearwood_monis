@@ -129,6 +129,38 @@ X-CSRF-Token: {{csrf}}
 ###
 GET {{api}}/settings/public?group=pricing
 
+### 13c. A-167 (lead decision D6): an automatic CART rule, ₹2,000 off a cart of ₹50,000 or more.
+### Judged after the line rules on the cart they left, taken from the lines its conditions hold for
+### and spread across them like a coupon (`RULE_<code>` components, meta.scope CART). A
+### non-stackable coupon then does not combine with it.
+# @name cartRule
+POST {{api}}/admin/pricing/discount-rules
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{
+  "code": "HTTP_BIG_CART_2000",
+  "name": "₹2,000 off ₹50,000 and above",
+  "scope": "CART",
+  "conditions": {
+    "match": "ALL",
+    "conditions": [{ "field": "cartSubtotalPaise", "operator": "GREATER_OR_EQUAL", "value": 5000000 }]
+  },
+  "actions": [{ "type": "FIXED", "valuePaise": 200000 }]
+}
+
+### 13d. The rule test prices a sample cart with the same engine: `appliedRuleIds` names only the
+### rules that changed the price; the trace shows the CART step as `cart:discountRule`.
+POST {{api}}/admin/pricing/discount-rules/evaluate
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "items": [{ "slug": "{{slug}}", "qty": 2 }] }
+
+### 13f. Clean up the CART rule.
+DELETE {{api}}/admin/pricing/discount-rules/{{cartRule.response.body.data.id}}
+X-CSRF-Token: {{csrf}}
+
 ### 14. Create a coupon
 # @name newCoupon
 POST {{api}}/admin/pricing/coupons

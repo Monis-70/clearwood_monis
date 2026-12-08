@@ -90,6 +90,11 @@ export interface PriceBreakdown {
    */
   codFeePaise?: number;
   appliedCouponCode?: string;
+  /**
+   * A-167 - the automatic discount rules, and the coupon, that changed this price: a discount
+   * taken or delivery made free. A rule that did not match, or matched and gave nothing, is not
+   * named.
+   */
   appliedRuleIds: string[];
   placeOfSupply: PlaceOfSupply;
   pricesIncludeTax: boolean;

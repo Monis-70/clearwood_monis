@@ -42,10 +42,11 @@ import { resolvePriceList, resolveTier } from './tier.resolver';
  *   5 customisation       components supplied by the caller (Prompt 11)
  *   6 customer group      the group's blanket discountBp, once, on the running unit price
  *   7 unit price          floored at 0; line subtotal = unit x qty
- *   7 line discounts      auto rules, then the coupon
- *   8 cart level          cart discounts and coupons allocated back proportionally
- *   9 shipping            zone rate, free-above threshold, FREE_SHIPPING coupons; free delivery is a
- *                         zero SHIPPING component (BC-44), a collection none
+ *   7 line discounts      LINE-scope rules, per line
+ *   8 cart level          CART-scope rules, then the coupon, each allocated back to lines
+ *                         proportionally (A-167, D6)
+ *   9 shipping            zone rate, free-above threshold, FREE_SHIPPING coupons and CART rules;
+ *                         free delivery is a zero SHIPPING component (BC-44), a collection none
  *  9b COD fee             a COD order's fee (A-037), with delivery, after free shipping
  *  10 tax                 GST per line, inclusive or exclusive, CGST+SGST or IGST
  *  11 rounding            whole-rupee adjustment when enabled
@@ -496,6 +497,13 @@ export function calculate(
 
   const grossSubtotal = drafts.reduce((total, draft) => total + draft.subtotalPaise, 0);
 
+  /**
+   * A-167 - only rules that changed the price: a discount taken, or delivery made free. The
+   * breakdown is the audit trail of a price (and the order keeps it), so a rule that was loaded
+   * but did not match, or matched and gave nothing, is not named.
+   */
+  const appliedRuleIds: string[] = [];
+
   /* 7 — automatic LINE-scope discount rules */
   for (const draft of drafts) {
     for (const rule of context.discountRules.filter((candidate) => candidate.scope === 'LINE')) {
@@ -523,8 +531,22 @@ export function calculate(
         continue;
       }
 
+      let took = false;
       for (const action of rule.actions) {
-        if (action.type === 'FREE_SHIPPING') continue;
+        if (action.type === 'FREE_SHIPPING') {
+          // Delivery is the whole order's: only a CART rule gives it, and the API refuses this
+          // combination (D6). A rule stored before that says why it gave nothing.
+          if (options.collectTrace) {
+            trace.push({
+              step: `${draft.requestLine.lineId}:discountRule`,
+              ruleId: rule.id,
+              ruleName: rule.name,
+              matched: false,
+              reason: 'free delivery is given by whole-cart rules only',
+            });
+          }
+          continue;
+        }
 
         let amount =
           action.type === 'PERCENT'
@@ -536,6 +558,7 @@ export function calculate(
         amount = Math.min(amount, draft.subtotalPaise - draft.discountPaise);
         if (amount <= 0) continue;
 
+        took = true;
         draft.discountPaise += amount;
         draft.components.push({
           code: `RULE_${rule.code}`,
@@ -557,13 +580,121 @@ export function calculate(
         }
       }
 
+      if (took) appliedRuleIds.push(rule.id);
       if (rule.stopFurtherRules) break;
     }
   }
 
+  /*
+   * 8 — automatic CART-scope discount rules (A-167, lead decision D6), after the line rules and
+   * before the coupon. Each rule's conditions are judged per line, on the cart the line rules left
+   * (`cartSubtotalPaise` is that cart, the same for every CART rule): the lines they hold for are
+   * its eligible lines. A PERCENT or FIXED action is taken from their subtotal as it stands (capped
+   * like a coupon) and spread across them in proportion, by the coupon's lossless split; a
+   * FREE_SHIPPING action makes delivery free at step 9. The coupon then follows its own stacking
+   * rule: a non-stackable one does not combine with a discount a rule took.
+   */
+  let ruleGrantsFreeShipping = false;
+  const cartRules = context.discountRules.filter((candidate) => candidate.scope === 'CART');
+  const afterLineRules = drafts.reduce(
+    (total, draft) => total + draft.subtotalPaise - draft.discountPaise,
+    0,
+  );
+
+  for (const rule of cartRules) {
+    const outcomes = drafts.map((draft) =>
+      evaluateConditionGroup(
+        rule.conditions,
+        buildFacts(
+          draft.lineContext,
+          draft.requestLine.qty,
+          draft.unitPricePaise,
+          context,
+          afterLineRules,
+          cartItemCount,
+          now,
+        ),
+      ),
+    );
+    const eligible = drafts.filter((_, index) => outcomes[index]!.matched);
+
+    if (eligible.length === 0) {
+      if (options.collectTrace) {
+        trace.push({
+          step: 'cart:discountRule',
+          ruleId: rule.id,
+          ruleName: rule.name,
+          matched: false,
+          reason: outcomes[0]?.reason ?? 'no line in the cart meets its conditions',
+        });
+      }
+      continue;
+    }
+
+    let took = false;
+    for (const action of rule.actions) {
+      if (action.type === 'FREE_SHIPPING') {
+        took = true;
+        ruleGrantsFreeShipping = true;
+        if (options.collectTrace) {
+          trace.push({
+            step: 'cart:discountRule',
+            ruleId: rule.id,
+            ruleName: rule.name,
+            matched: true,
+            reason: 'free delivery',
+          });
+        }
+        continue;
+      }
+
+      const weights = eligible.map((draft) => draft.subtotalPaise - draft.discountPaise);
+      const eligibleSubtotal = weights.reduce((total, weight) => total + weight, 0);
+      let amount =
+        action.type === 'PERCENT'
+          ? applyBasisPoints(eligibleSubtotal, action.valueBp ?? 0)
+          : (action.valuePaise ?? 0);
+
+      if (action.maxDiscountPaise !== undefined) amount = Math.min(amount, action.maxDiscountPaise);
+      amount = Math.min(amount, eligibleSubtotal);
+      if (amount <= 0) continue;
+
+      took = true;
+      // splitPaise's largest-remainder rule: the shares sum to the amount exactly.
+      const allocations = allocateProportionally(amount, weights);
+      eligible.forEach((draft, index) => {
+        const share = allocations[index] ?? 0;
+        if (share === 0) return;
+
+        draft.discountPaise += share;
+        draft.components.push({
+          code: `RULE_${rule.code}`,
+          label: rule.name,
+          kind: 'DISCOUNT',
+          amountPaise: -share,
+          sourceType: 'DISCOUNT_RULE',
+          sourceId: rule.id,
+          meta: { allocated: true, scope: 'CART' },
+        });
+      });
+
+      if (options.collectTrace) {
+        trace.push({
+          step: 'cart:discountRule',
+          ruleId: rule.id,
+          ruleName: rule.name,
+          matched: true,
+          amountPaise: -amount,
+        });
+      }
+    }
+
+    if (took) appliedRuleIds.push(rule.id);
+    if (rule.stopFurtherRules) break;
+  }
+
   /* 8 — cart-level: the coupon, allocated back to lines proportionally */
   const cartComponents: PriceComponent[] = [];
-  const appliedRuleIds: string[] = [];
   let appliedCouponCode: string | undefined;
   let couponGrantsFreeShipping = false;
 
@@ -678,7 +809,7 @@ export function calculate(
       ? 0
       : rate.basePaise + (rate.perUnitPaise ?? 0) * Math.max(0, cartItemCount - 1);
 
-    if (couponGrantsFreeShipping) shippingPaise = 0;
+    if (couponGrantsFreeShipping || ruleGrantsFreeShipping) shippingPaise = 0;
 
     if (shippingPaise > 0) {
       cartComponents.push({
@@ -720,7 +851,9 @@ export function calculate(
           ? 'free above threshold'
           : couponGrantsFreeShipping
             ? 'free shipping coupon'
-            : undefined,
+            : ruleGrantsFreeShipping
+              ? 'free shipping rule'
+              : undefined,
       });
     }
   }
@@ -868,8 +1001,6 @@ export function calculate(
   }
 
   const grandTotalPaise = preRoundTotal + roundingPaise;
-
-  for (const rule of context.discountRules) appliedRuleIds.push(rule.id);
 
   const breakdown: PriceBreakdown = {
     currency: 'INR',

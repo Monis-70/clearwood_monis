@@ -1162,6 +1162,116 @@ describe('cache invalidation', () => {
   });
 });
 
+describe('automatic discount rules (A-167, D6)', () => {
+  interface Breakdown {
+    subtotalPaise: number;
+    discountPaise: number;
+    shippingPaise: number;
+    grandTotalPaise: number;
+    appliedRuleIds: string[];
+    lines: { components: { sourceId?: string; amountPaise: number }[] }[];
+  }
+
+  let sequence = 0;
+  const code = (prefix: string) =>
+    `${prefix}_${Date.now().toString(36).toUpperCase()}_${++sequence}`;
+  const anyCart = {
+    match: 'ALL',
+    conditions: [{ field: 'cartItemCount', operator: 'GREATER_OR_EQUAL', value: 1 }],
+  };
+
+  async function quote(qty: number): Promise<Breakdown> {
+    const response = await request(app)
+      .post('/api/v1/pricing/quote')
+      .send({ items: [{ slug: demoSlug, qty }], pincode: '400001' });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    return response.body.data as Breakdown;
+  }
+
+  const takenBy = (breakdown: Breakdown, ruleId: string) =>
+    breakdown.lines
+      .flatMap((row) => row.components)
+      .filter((part) => part.sourceId === ruleId)
+      .reduce((total, part) => total - part.amountPaise, 0);
+
+  async function createRule(
+    body: Record<string, unknown>,
+  ): Promise<{ id: string; version: number }> {
+    const created = await as(superAdmin)
+      .post('/api/v1/admin/pricing/discount-rules')
+      .send({ name: 'A-167 probe', conditions: anyCart, ...body });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    return created.body.data as { id: string; version: number };
+  }
+
+  const removeRule = (id: string) =>
+    as(superAdmin).delete(`/api/v1/admin/pricing/discount-rules/${id}`);
+
+  it('takes ₹2,000 off a cart above its threshold and nothing off one below, on the quote and in the rule test', async () => {
+    const one = await quote(1);
+    // One sofa sits just below the threshold, two are above it.
+    const threshold = one.subtotalPaise - one.discountPaise + 1;
+    const rule = await createRule({
+      code: code('BIG_CART'),
+      scope: 'CART',
+      conditions: {
+        match: 'ALL',
+        conditions: [
+          { field: 'cartSubtotalPaise', operator: 'GREATER_OR_EQUAL', value: threshold },
+        ],
+      },
+      actions: [{ type: 'FIXED', valuePaise: 200_000 }],
+    });
+
+    try {
+      const below = await quote(1);
+      expect(below.discountPaise).toBe(one.discountPaise);
+      expect(below.appliedRuleIds).not.toContain(rule.id);
+
+      const above = await quote(2);
+      expect(takenBy(above, rule.id)).toBe(200_000);
+      expect(above.appliedRuleIds).toContain(rule.id);
+
+      const tested = await as(superAdmin)
+        .post('/api/v1/admin/pricing/discount-rules/evaluate')
+        .send({ items: [{ slug: demoSlug, qty: 2 }] });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.data.appliedRuleIds).toContain(rule.id);
+      expect(tested.body.data.discountPaise).toBeGreaterThanOrEqual(200_000);
+      expect(tested.body.data.trace).toContainEqual(
+        expect.objectContaining({
+          step: 'cart:discountRule',
+          ruleId: rule.id,
+          matched: true,
+          amountPaise: -200_000,
+        }),
+      );
+    } finally {
+      await removeRule(rule.id);
+    }
+  });
+
+  it('makes delivery free with a FREE_SHIPPING rule, and names only that rule', async () => {
+    const charged = await quote(1);
+    expect(charged.shippingPaise).toBeGreaterThan(0);
+
+    const rule = await createRule({
+      code: code('FREE_DELIVERY'),
+      scope: 'CART',
+      actions: [{ type: 'FREE_SHIPPING' }],
+    });
+
+    try {
+      const free = await quote(1);
+      expect(free.shippingPaise).toBe(0);
+      expect(free.grandTotalPaise).toBeLessThan(charged.grandTotalPaise);
+      expect(free.appliedRuleIds).toEqual([rule.id]);
+    } finally {
+      await removeRule(rule.id);
+    }
+  });
+});
+
 describe('public settings after a settings write (A-146)', () => {
   const THRESHOLD = 'pricing.free_shipping_threshold_paise';
   const publicSettings = async (group?: string) => {

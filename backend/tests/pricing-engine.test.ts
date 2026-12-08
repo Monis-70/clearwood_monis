@@ -2,14 +2,22 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { allocateProportionally, gstFromInclusive, gstOnTaxable, splitPaise } from '@shared/money';
+import {
+  allocateProportionally,
+  applyBasisPoints,
+  gstFromInclusive,
+  gstOnTaxable,
+  splitPaise,
+} from '@shared/money';
 import type {
+  DiscountAction,
   PriceComponent,
   PriceRequest,
   PricingAdjustment,
   PricingContext,
   PricingLineContext,
   PricingSettings,
+  RuleConditionGroup,
 } from '@shared/types/pricing';
 
 import {
@@ -1708,5 +1716,486 @@ describe('the cart-level entry point', () => {
     expect(breakdown.subtotalPaise).toBe(1_500_000);
     expect(breakdown.taxPaise).toBe(270_000);
     expect(breakdown.grandTotalPaise).toBe(1_770_000);
+  });
+});
+
+/* ------------------------------------- A-167 (lead decision D6): CART rules and free delivery */
+
+function cartRule(
+  overrides: Partial<DiscountRuleFixture> & Pick<DiscountRuleFixture, 'id' | 'code' | 'actions'>,
+): DiscountRuleFixture {
+  return lineRule({ scope: 'CART', ...overrides });
+}
+
+const atLeast = (field: string, value: number): RuleConditionGroup => ({
+  match: 'ALL',
+  conditions: [{ field, operator: 'GREATER_OR_EQUAL', value }],
+});
+
+const inCategory = (categoryId: string): RuleConditionGroup => ({
+  match: 'ALL',
+  conditions: [{ field: 'categoryId', operator: 'IN', value: [categoryId] }],
+});
+
+/** A delivery rate the free-delivery threshold never waives (`freeAbovePaise` 0). */
+const PAID_DELIVERY: RateFixture = {
+  id: 'rate-paid',
+  zoneId: 'zone-1',
+  zoneCode: 'METRO',
+  method: 'STANDARD',
+  name: 'Standard delivery',
+  conditionType: 'PRICE',
+  minValue: null,
+  maxValue: null,
+  basePaise: 49_900,
+  perUnitPaise: null,
+  freeAbovePaise: 0,
+  etaMinDays: 2,
+  etaMaxDays: 5,
+  priority: 10,
+};
+
+describe('automatic CART discount rules and free delivery (A-167, D6)', () => {
+  const sofa = line({ lineId: 'L1', productId: 'prod-1', variantId: 'var-1' });
+  const table = (lineId: string, baseUnitPaise: number) =>
+    line({
+      lineId,
+      productId: `prod-${lineId}`,
+      variantId: `var-${lineId}`,
+      baseUnitPaise,
+      categoryIds: ['cat-tables'],
+    });
+
+  it('takes ₹2,000 off a ₹60,000 cart above ₹50,000, spread over its lines, and nothing off a ₹40,000 one', () => {
+    const above50k = cartRule({
+      id: 'rule-cart',
+      code: 'BIG_CART_2000',
+      conditions: {
+        match: 'ALL',
+        conditions: [{ field: 'cartSubtotalPaise', operator: 'GREATER_THAN', value: 5_000_000 }],
+      },
+      actions: [{ type: 'FIXED', valuePaise: 200_000 }],
+    });
+    const big = line({ lineId: 'L1', baseUnitPaise: 4_000_000 });
+    const small = table('L2', 2_000_000);
+
+    const sixty = calculate(
+      context({ lines: [big, small], discountRules: [above50k] }),
+      requestFor([big, small]),
+    ).breakdown;
+
+    expect(sixty.discountPaise).toBe(200_000);
+    // In proportion to ₹40,000 and ₹20,000, the largest remainder taking the odd paisa.
+    expect(sixty.lines.map((row) => row.discountPaise)).toStrictEqual([133_333, 66_667]);
+    expect(sixty.lines[0]!.components.find((part) => part.code === 'RULE_BIG_CART_2000')).toEqual({
+      code: 'RULE_BIG_CART_2000',
+      label: 'BIG_CART_2000',
+      kind: 'DISCOUNT',
+      amountPaise: -133_333,
+      sourceType: 'DISCOUNT_RULE',
+      sourceId: 'rule-cart',
+      meta: { allocated: true, scope: 'CART' },
+    });
+    expect(sixty.appliedRuleIds).toStrictEqual(['rule-cart']);
+
+    const forty = calculate(
+      context({ lines: [big], discountRules: [above50k] }),
+      requestFor([big]),
+    ).breakdown;
+
+    expect(forty.discountPaise).toBe(0);
+    expect(forty.appliedRuleIds).toStrictEqual([]);
+  });
+
+  it('takes a capped percentage of the lines its conditions hold for, and only from them', () => {
+    const tablesOnly = cartRule({
+      id: 'rule-tables',
+      code: 'TABLES10',
+      conditions: inCategory('cat-tables'),
+      actions: [{ type: 'PERCENT', valueBp: 1000, maxDiscountPaise: 90_000 }],
+    });
+    const lines = [sofa, table('L2', 400_000), table('L3', 300_000)];
+
+    const { breakdown, trace } = calculate(
+      context({ lines, discountRules: [tablesOnly] }),
+      requestFor(lines, [1, 2, 1]),
+      { collectTrace: true },
+    );
+
+    // 10% of the tables' ₹11,000 is ₹1,100, capped at ₹900, spread ₹8,000 : ₹3,000.
+    expect(breakdown.lines.map((row) => row.discountPaise)).toStrictEqual([0, 65_455, 24_545]);
+    expect(breakdown.discountPaise).toBe(90_000);
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'cart:discountRule',
+        ruleId: 'rule-tables',
+        matched: true,
+        amountPaise: -90_000,
+      }),
+    );
+  });
+
+  it('zeroes delivery with a FREE_SHIPPING rule, as a free-shipping coupon does, and keeps the COD fee', () => {
+    const freeDelivery = cartRule({
+      id: 'rule-ship',
+      code: 'FREE_DELIVERY',
+      actions: [{ type: 'FREE_SHIPPING' }],
+    });
+
+    const charged = calculate(context({ shippingRates: [PAID_DELIVERY] }), request()).breakdown;
+    expect(charged.shippingPaise).toBe(49_900);
+
+    const { breakdown, trace } = calculate(
+      context({ shippingRates: [PAID_DELIVERY], discountRules: [freeDelivery] }),
+      request(),
+      { collectTrace: true },
+    );
+
+    expect(breakdown.shippingPaise).toBe(0);
+    expect(breakdown.grandTotalPaise).toBe(charged.grandTotalPaise - 49_900);
+    expect(breakdown.appliedRuleIds).toStrictEqual(['rule-ship']);
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'shipping',
+        ruleId: 'rate-paid',
+        amountPaise: 0,
+        reason: 'free shipping rule',
+      }),
+    );
+
+    const cod = calculate(
+      context({ shippingRates: [PAID_DELIVERY], discountRules: [freeDelivery] }),
+      request(1, { codFeePaise: 5_000 }),
+    ).breakdown;
+    expect(cod.shippingPaise).toBe(5_000);
+  });
+
+  it('lists in appliedRuleIds only the rules that changed the price', () => {
+    const rules = [
+      lineRule({
+        id: 'rule-line-hit',
+        code: 'SOFA_100',
+        conditions: inCategory('cat-sofas'),
+        actions: [{ type: 'FIXED', valuePaise: 10_000 }],
+      }),
+      lineRule({
+        id: 'rule-line-miss',
+        code: 'BEDS_100',
+        conditions: inCategory('cat-beds'),
+        actions: [{ type: 'FIXED', valuePaise: 10_000 }],
+      }),
+      cartRule({
+        id: 'rule-cart-miss',
+        code: 'HUGE_CART',
+        conditions: atLeast('cartSubtotalPaise', 99_000_000),
+        actions: [{ type: 'PERCENT', valueBp: 500 }],
+      }),
+      cartRule({
+        id: 'rule-cart-hit',
+        code: 'ANY_CART_50',
+        actions: [{ type: 'FIXED', valuePaise: 5_000 }],
+      }),
+    ];
+
+    const { breakdown } = calculate(context({ discountRules: rules }), request());
+
+    expect(breakdown.discountPaise).toBe(15_000);
+    expect(breakdown.appliedRuleIds).toStrictEqual(['rule-line-hit', 'rule-cart-hit']);
+  });
+
+  it('judges CART rules on the cart the line rules left; a non-stackable coupon then stays out', () => {
+    const expensive = line({ baseUnitPaise: 6_000_000 });
+    const rules = [
+      lineRule({
+        id: 'rule-house',
+        code: 'HOUSE1000',
+        actions: [{ type: 'FIXED', valuePaise: 100_000 }],
+      }),
+      cartRule({
+        id: 'rule-cart-10',
+        code: 'CART10',
+        conditions: atLeast('cartSubtotalPaise', 5_000_000),
+        actions: [{ type: 'PERCENT', valueBp: 1000 }],
+      }),
+      // ₹60,000 before the line rule, ₹59,000 after it: this one is not met.
+      cartRule({
+        id: 'rule-cart-59500',
+        code: 'CART_59500',
+        conditions: atLeast('cartSubtotalPaise', 5_950_000),
+        actions: [{ type: 'FIXED', valuePaise: 100 }],
+      }),
+    ];
+
+    const solo = coupon({
+      id: 'c-solo',
+      code: 'SOLO10',
+      type: 'PERCENT',
+      valueBp: 1000,
+      isStackable: false,
+    });
+    const refused = calculate(
+      context({ lines: [expensive], discountRules: rules, coupon: solo }),
+      request(),
+    ).breakdown;
+
+    // ₹1,000 by the line rule, then 10% of the ₹59,000 left.
+    expect(refused.discountPaise).toBe(690_000);
+    expect(refused.appliedCouponCode).toBeUndefined();
+    expect(refused.appliedRuleIds).toStrictEqual(['rule-house', 'rule-cart-10']);
+
+    const stacking = coupon({ id: 'c-stack', code: 'STACK10', type: 'PERCENT', valueBp: 1000 });
+    const stacked = calculate(
+      context({ lines: [expensive], discountRules: rules, coupon: stacking }),
+      request(),
+    ).breakdown;
+
+    // Then 10% of the ₹53,100 the rules left.
+    expect(stacked.discountPaise).toBe(690_000 + 531_000);
+    expect(stacked.appliedCouponCode).toBe('STACK10');
+  });
+
+  it('stops later CART rules after one that matched and says so', () => {
+    const rules = [
+      cartRule({
+        id: 'rule-first',
+        code: 'FIRST',
+        stopFurtherRules: true,
+        actions: [{ type: 'FIXED', valuePaise: 1_000 }],
+      }),
+      cartRule({ id: 'rule-second', code: 'SECOND', actions: [{ type: 'FREE_SHIPPING' }] }),
+    ];
+
+    const { breakdown } = calculate(
+      context({ discountRules: rules, shippingRates: [PAID_DELIVERY] }),
+      request(),
+    );
+
+    expect(breakdown.discountPaise).toBe(1_000);
+    expect(breakdown.shippingPaise).toBe(49_900);
+    expect(breakdown.appliedRuleIds).toStrictEqual(['rule-first']);
+  });
+
+  it('gives no free delivery for a LINE rule stored before the API refused one, and says why', () => {
+    const stored = lineRule({
+      id: 'rule-line-ship',
+      code: 'LINE_SHIP',
+      actions: [{ type: 'FREE_SHIPPING' }],
+    });
+
+    const { breakdown, trace } = calculate(
+      context({ discountRules: [stored], shippingRates: [PAID_DELIVERY] }),
+      request(),
+      { collectTrace: true },
+    );
+
+    expect(breakdown.shippingPaise).toBe(49_900);
+    expect(breakdown.appliedRuleIds).toStrictEqual([]);
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        step: 'L1:discountRule',
+        ruleId: 'rule-line-ship',
+        matched: false,
+        reason: 'free delivery is given by whole-cart rules only',
+      }),
+    );
+  });
+
+  it('keeps every paisa over 2,000 generated carts of line rules, cart rules and coupons (D6)', () => {
+    // mulberry32: the same 2,000 carts on every run and machine.
+    let state = 20_261_208 >>> 0;
+    const random = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+    const int = (min: number, max: number) => min + Math.floor(random() * (max - min + 1));
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)]!;
+    const CATEGORIES = ['cat-a', 'cat-b', 'cat-c'];
+
+    const condition = (): RuleConditionGroup | null => {
+      const roll = random();
+      if (roll < 0.3) return null;
+      if (roll < 0.6) return inCategory(pick(CATEGORIES));
+      return atLeast('cartSubtotalPaise', int(0, 12_000_000));
+    };
+    const money = (): DiscountAction => {
+      const cap = random() < 0.3 ? { maxDiscountPaise: int(0, 600_000) } : {};
+      return random() < 0.5
+        ? { type: 'PERCENT', valueBp: int(0, 10_000), ...cap }
+        : { type: 'FIXED', valuePaise: int(0, 4_000_000), ...cap };
+    };
+    /** The oracle's own reading of the conditions above, not the engine's evaluator. */
+    const holds = (rule: DiscountRuleFixture, row: PricingLineContext, cart: number) => {
+      const only = rule.conditions?.conditions[0];
+      if (!only) return true;
+      if (only.field === 'categoryId')
+        return row.categoryIds.includes((only.value as string[])[0]!);
+      return cart >= (only.value as number);
+    };
+
+    let cartRuleAmounts = 0;
+    let freeDeliveries = 0;
+
+    for (let index = 0; index < 2_000; index += 1) {
+      const lines = Array.from({ length: int(1, 5) }, (_, at) =>
+        line({
+          lineId: `L${at + 1}`,
+          productId: `prod-${at + 1}`,
+          variantId: `var-${at + 1}`,
+          baseUnitPaise: int(1, 5_000_000),
+          categoryIds: [pick(CATEGORIES)],
+          taxClass: {
+            id: `tax-${at}`,
+            code: 'GST',
+            rateBp: pick([0, 500, 1200, 1800, 2800]),
+            hsnCode: null,
+          },
+        }),
+      );
+      const qty = lines.map(() => int(1, 5));
+
+      const rules: DiscountRuleFixture[] = [];
+      for (let at = int(0, 3); at > 0; at -= 1) {
+        rules.push(
+          lineRule({
+            id: `line-${at}`,
+            code: `LINE_${at}`,
+            conditions: condition(),
+            stopFurtherRules: random() < 0.15,
+            actions: [money()],
+          }),
+        );
+      }
+      const cartRules: DiscountRuleFixture[] = [];
+      for (let at = int(0, 3); at > 0; at -= 1) {
+        const roll = random();
+        cartRules.push(
+          cartRule({
+            id: `cart-${at}`,
+            code: `CART_${at}`,
+            conditions: condition(),
+            stopFurtherRules: random() < 0.15,
+            actions:
+              roll < 0.2
+                ? [{ type: 'FREE_SHIPPING' }]
+                : roll < 0.35
+                  ? [money(), { type: 'FREE_SHIPPING' }]
+                  : [money()],
+          }),
+        );
+      }
+
+      const codFeePaise = random() < 0.2 ? int(1, 20_000) : 0;
+      const ctx = context({
+        settings: {
+          ...SETTINGS,
+          pricesIncludeTax: random() < 0.5,
+          shippingTaxable: random() < 0.5,
+          roundTotalToRupee: random() < 0.5,
+        },
+        buyerStateCode: random() < 0.5 ? 'MH' : 'KA',
+        lines,
+        discountRules: [...rules, ...cartRules],
+        shippingRates: random() < 0.8 ? [{ ...PAID_DELIVERY, basePaise: int(0, 200_000) }] : [],
+        coupon:
+          random() < 0.4
+            ? coupon({
+                id: 'coupon',
+                code: 'RANDOM',
+                type: pick(['PERCENT', 'FIXED', 'FREE_SHIPPING'] as const),
+                valueBp: int(0, 5_000),
+                valuePaise: int(0, 2_000_000),
+                isStackable: random() < 0.5,
+                appliesTo: random() < 0.3 ? { categoryIds: [pick(CATEGORIES)] } : null,
+              })
+            : null,
+      });
+      const priced = calculate(ctx, {
+        ...requestFor(lines, qty),
+        ...(codFeePaise ? { codFeePaise } : {}),
+      }).breakdown;
+      const where = `case ${index}`;
+
+      // Every line: its discount is its DISCOUNT and COUPON components, within its subtotal.
+      let lineDiscounts = 0;
+      for (const row of priced.lines) {
+        const taken = row.components
+          .filter((part) => part.kind === 'DISCOUNT' || part.kind === 'COUPON')
+          .reduce((total, part) => total - part.amountPaise, 0);
+        expect(taken, where).toBe(row.discountPaise);
+        expect(row.discountPaise, where).toBeGreaterThanOrEqual(0);
+        expect(row.discountPaise, where).toBeLessThanOrEqual(row.subtotalPaise);
+        lineDiscounts += row.discountPaise;
+      }
+      expect(priced.discountPaise, where).toBe(lineDiscounts);
+      expect(priced.grandTotalPaise, where).toBeGreaterThanOrEqual(0);
+
+      // The CART step, replayed: what each rule takes is exactly what its lines received.
+      const ruleShare = (ruleId: string, row: (typeof priced.lines)[number]) =>
+        row.components
+          .filter((part) => part.sourceType === 'DISCOUNT_RULE' && part.sourceId === ruleId)
+          .reduce((total, part) => total - part.amountPaise, 0);
+      const left = priced.lines.map(
+        (row) =>
+          row.subtotalPaise - rules.reduce((total, rule) => total + ruleShare(rule.id, row), 0),
+      );
+      const cart = left.reduce((total, value) => total + value, 0);
+      const applied = new Set(
+        rules
+          .filter((rule) => priced.lines.some((row) => ruleShare(rule.id, row) > 0))
+          .map((rule) => rule.id),
+      );
+      let free = false;
+
+      for (const rule of cartRules) {
+        const eligible = lines.flatMap((row, at) => (holds(rule, row, cart) ? [at] : []));
+        if (eligible.length === 0) continue;
+
+        let took = false;
+        for (const action of rule.actions) {
+          if (action.type === 'FREE_SHIPPING') {
+            free = true;
+            took = true;
+            continue;
+          }
+          const base = eligible.reduce((total, at) => total + left[at]!, 0);
+          const nominal =
+            action.type === 'PERCENT'
+              ? applyBasisPoints(base, action.valueBp ?? 0)
+              : (action.valuePaise ?? 0);
+          const amount = Math.min(nominal, action.maxDiscountPaise ?? nominal, base);
+          const shares = priced.lines.map((row) => ruleShare(rule.id, row));
+          expect(
+            shares.reduce((total, share) => total + share, 0),
+            `${where}: ${rule.id}`,
+          ).toBe(Math.max(0, amount));
+          for (const [at, share] of shares.entries()) {
+            expect(share, where).toBeGreaterThanOrEqual(0);
+            expect(share, where).toBeLessThanOrEqual(eligible.includes(at) ? left[at]! : 0);
+            left[at] = left[at]! - share;
+          }
+          if (amount > 0) {
+            took = true;
+            cartRuleAmounts += 1;
+          }
+        }
+        if (took) applied.add(rule.id);
+        if (rule.stopFurtherRules) break;
+      }
+
+      expect(priced.appliedRuleIds.filter((id) => id !== 'coupon').sort(), where).toStrictEqual(
+        [...applied].sort(),
+      );
+      if (free && ctx.shippingRates.length > 0) {
+        freeDeliveries += 1;
+        expect(priced.shippingPaise, where).toBe(codFeePaise);
+      }
+    }
+
+    // G1: the generator reached the cases it exists for.
+    expect(cartRuleAmounts).toBeGreaterThan(300);
+    expect(freeDeliveries).toBeGreaterThan(100);
   });
 });

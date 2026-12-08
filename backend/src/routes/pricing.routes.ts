@@ -102,7 +102,12 @@ const priceBreakdownSchema = registry.register(
         qty: z.number().int(),
         baseUnitPaise: z.number().int(),
         unitPricePaise: z.number().int(),
-        components: z.array(priceComponentSchema),
+        components: z
+          .array(priceComponentSchema)
+          .describe(
+            'Sums to totalPaise. A-167: an automatic CART-scope rule takes its share of a line ' +
+              'as a DISCOUNT component `RULE_<code>` with `meta` `{ allocated: true, scope: "CART" }`',
+          ),
         subtotalPaise: z.number().int(),
         discountPaise: z.number().int(),
         taxablePaise: z.number().int(),
@@ -131,6 +136,13 @@ const priceBreakdownSchema = registry.register(
     roundingPaise: z.number().int(),
     grandTotalPaise: z.number().int(),
     appliedCouponCode: z.string().optional(),
+    appliedRuleIds: z
+      .array(z.string())
+      .describe(
+        'A-167: the automatic discount rules, and the coupon, that changed this price: a ' +
+          'discount taken or delivery made free. A rule that did not match, or gave nothing, ' +
+          'is not listed',
+      ),
     engineVersion: z.number().int(),
     contextHash: z.string(),
   }),
