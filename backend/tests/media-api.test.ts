@@ -222,7 +222,8 @@ describe('POST /api/v1/admin/media/upload', () => {
     expect(response.status).toBe(415);
     expect(response.body.error).toMatchObject({
       code: 'UNSUPPORTED_FILE_TYPE',
-      details: { fileName: 'scanned-swatch.png', declared: 'image/png' },
+      // UX-58: the multipart part the file came in.
+      details: { fileName: 'scanned-swatch.png', declared: 'image/png', field: 'files' },
     });
     expect(await prisma.media.count()).toBe(before);
   });
@@ -271,6 +272,7 @@ describe('POST /api/v1/admin/media/upload', () => {
 
     expect(response.status).toBe(413);
     expect(response.body.error.code).toBe('FILE_TOO_LARGE');
+    expect(response.body.error.details).toMatchObject({ field: 'files' });
   });
 });
 
@@ -392,6 +394,8 @@ describe('metadata, usage and deletion', () => {
       width: 1400,
       height: 900,
       minDimension: env.MIN_PRODUCT_IMAGE_DIMENSION,
+      // UX-58: the second item's image is the one too small.
+      field: 'items.1.mediaId',
     });
     // Not even the valid first item was written.
     expect(await prisma.productMedia.count({ where: { productId: product.id } })).toBe(before);
@@ -450,7 +454,8 @@ describe('metadata, usage and deletion', () => {
       expect(refused.status, `${kind} as ${role}`).toBe(422);
       expect(refused.body.error).toMatchObject({
         code: 'MEDIA_KIND_NOT_ALLOWED',
-        details: { mediaId, kind, role, field: 'role' },
+        // The role of the first (only) item: a nested field is named by its path (UX-58).
+        details: { mediaId, kind, role, field: 'items.0.role' },
       });
     }
     expect(await prisma.productMedia.count({ where: { productId: product.id } })).toBe(before);
@@ -549,6 +554,31 @@ describe('metadata, usage and deletion', () => {
     expect(response.status).toBe(200);
     expect(response.body.data.dryRun).toBe(true);
     expect(Array.isArray(response.body.data.orphanedFiles)).toBe(true);
+  });
+
+  it('names parentId when a folder would sit inside itself (UX-58)', async () => {
+    const write = (method: 'post' | 'patch', path: string, body: object) =>
+      request(app)
+        [method](`/api/v1/admin${path}`)
+        .set('Cookie', catalogManager.header)
+        .set('X-CSRF-Token', catalogManager.csrf)
+        .send(body);
+    const outer = await write('post', '/media-folders', { name: `Outer ${randomUUID()}` });
+    expect(outer.status, JSON.stringify(outer.body)).toBe(201);
+    const inner = await write('post', '/media-folders', {
+      name: `Inner ${randomUUID()}`,
+      parentId: outer.body.data.id,
+    });
+    expect(inner.status, JSON.stringify(inner.body)).toBe(201);
+
+    const cycle = await write('patch', `/media-folders/${outer.body.data.id}`, {
+      parentId: inner.body.data.id,
+    });
+    expect(cycle.status).toBe(409);
+    expect(cycle.body.error).toMatchObject({
+      code: 'MEDIA_FOLDER_CYCLE',
+      details: { field: 'parentId' },
+    });
   });
 });
 

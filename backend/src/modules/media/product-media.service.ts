@@ -46,12 +46,13 @@ function toDto(row: ProductMediaWithMedia): ProductMediaItemDto {
 async function assertAttributeValueBelongs(
   productId: string,
   attributeValueId: string,
+  field: string,
 ): Promise<void> {
   const value = await prisma.attributeValue.findUnique({
     where: { id: attributeValueId },
     select: { id: true, attributeId: true },
   });
-  if (!value) throw AppError.validation('Unknown attribute value', { attributeValueId });
+  if (!value) throw AppError.validation('Unknown attribute value', { attributeValueId, field });
 
   const [onProduct, onVariant] = await Promise.all([
     prisma.productAttributeValue.count({ where: { productId, attributeId: value.attributeId } }),
@@ -64,18 +65,23 @@ async function assertAttributeValueBelongs(
     throw AppError.validation('That attribute is not used by this product', {
       attributeValueId,
       attributeId: value.attributeId,
+      field,
     });
   }
 }
 
-async function assertVariantBelongs(productId: string, variantId: string): Promise<void> {
+async function assertVariantBelongs(
+  productId: string,
+  variantId: string,
+  field: string,
+): Promise<void> {
   const variant = await prisma.productVariant.findUnique({
     where: { id: variantId },
     select: { productId: true },
   });
 
   if (!variant || variant.productId !== productId) {
-    throw AppError.validation('That variant belongs to a different product', { variantId });
+    throw AppError.validation('That variant belongs to a different product', { variantId, field });
   }
 }
 
@@ -90,25 +96,33 @@ const ROLES_BY_KIND: Record<MediaKind, readonly MediaRole[]> = {
   DOCUMENT: ['DIMENSION_SHEET'],
 };
 
-function assertKindFitsRole(media: { id: string; kind: string }, role: MediaRole): void {
+/** `field` is where the role was sent: `role`, or `items.N.role` when attaching (UX-58). */
+function assertKindFitsRole(
+  media: { id: string; kind: string },
+  role: MediaRole,
+  field = 'role',
+): void {
   const allowed = ROLES_BY_KIND[media.kind as MediaKind] ?? [];
   if (allowed.includes(role)) return;
   throw new AppError(
     422,
     'MEDIA_KIND_NOT_ALLOWED',
     `A ${media.kind.toLowerCase()} cannot be the product's ${role.toLowerCase().replace('_', ' ')}`,
-    { mediaId: media.id, kind: media.kind, role, allowedRoles: allowed, field: 'role' },
+    { mediaId: media.id, kind: media.kind, role, allowedRoles: allowed, field },
   );
 }
 
 /** Product galleries need raster images of at least MIN_PRODUCT_IMAGE_DIMENSION on the shortest side. */
-function assertProductImageSize(media: {
-  id: string;
-  kind: string;
-  mimeType: string;
-  width: number | null;
-  height: number | null;
-}): void {
+function assertProductImageSize(
+  media: {
+    id: string;
+    kind: string;
+    mimeType: string;
+    width: number | null;
+    height: number | null;
+  },
+  field: string,
+): void {
   const min = env.MIN_PRODUCT_IMAGE_DIMENSION;
   if (min <= 0 || media.kind !== 'IMAGE' || !supportsRenditions(media.mimeType)) return;
   if (!media.width || !media.height) return;
@@ -117,7 +131,7 @@ function assertProductImageSize(media: {
     422,
     'IMAGE_TOO_SMALL',
     `That image is ${media.width} × ${media.height} px; product images need at least ${min} px on the shortest side`,
-    { mediaId: media.id, width: media.width, height: media.height, minDimension: min },
+    { mediaId: media.id, width: media.width, height: media.height, minDimension: min, field },
   );
 }
 
@@ -135,24 +149,31 @@ export const productMediaService = {
     if (!product) throw AppError.notFound('Product not found', { productId });
 
     // Items are written one by one, so every refusal is raised before the first write.
-    for (const item of input.items) {
+    for (const [index, item] of input.items.entries()) {
       const media = await mediaRepository.findById(item.mediaId);
       if (media) {
-        assertKindFitsRole(media, item.role);
-        assertProductImageSize(media);
+        assertKindFitsRole(media, item.role, `items.${index}.role`);
+        assertProductImageSize(media, `items.${index}.mediaId`);
       }
     }
 
     let nextPosition = await productMediaRepository.maxPosition(productId);
     const attached: ProductMediaItemDto[] = [];
 
-    for (const item of input.items) {
+    for (const [index, item] of input.items.entries()) {
       const media = await mediaRepository.findById(item.mediaId);
       if (!media) throw AppError.notFound('Media not found', { mediaId: item.mediaId });
 
-      if (item.attributeValueId)
-        await assertAttributeValueBelongs(productId, item.attributeValueId);
-      if (item.variantId) await assertVariantBelongs(productId, item.variantId);
+      if (item.attributeValueId) {
+        await assertAttributeValueBelongs(
+          productId,
+          item.attributeValueId,
+          `items.${index}.attributeValueId`,
+        );
+      }
+      if (item.variantId) {
+        await assertVariantBelongs(productId, item.variantId, `items.${index}.variantId`);
+      }
 
       nextPosition += 1;
       const isPrimary = item.role === 'PRIMARY';
@@ -167,6 +188,7 @@ export const productMediaService = {
         if (existing) {
           throw AppError.conflict('That image is already attached to this product', {
             mediaId: item.mediaId,
+            field: `items.${index}.mediaId`,
           });
         }
 
@@ -212,9 +234,10 @@ export const productMediaService = {
     }
 
     if (input.role !== undefined) assertKindFitsRole(existing.media, input.role);
-    if (input.attributeValueId)
-      await assertAttributeValueBelongs(productId, input.attributeValueId);
-    if (input.variantId) await assertVariantBelongs(productId, input.variantId);
+    if (input.attributeValueId) {
+      await assertAttributeValueBelongs(productId, input.attributeValueId, 'attributeValueId');
+    }
+    if (input.variantId) await assertVariantBelongs(productId, input.variantId, 'variantId');
 
     const row = await productRepository.withProductLock(productId, async (tx) => {
       if (input.role === 'PRIMARY') {

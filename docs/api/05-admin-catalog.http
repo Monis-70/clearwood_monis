@@ -158,7 +158,8 @@ Idempotency-Key: demo-matrix-0001
 GET {{api}}/admin/catalog/products/{{productId}}/variants
 
 ### 16a. (Prompt 3) A second variant with the same options is refused, in any pair order:
-### 409 VARIANT_COMBINATION_EXISTS, details.variantId names the holder.
+### 409 VARIANT_COMBINATION_EXISTS, details.variantId names the holder and details.field
+### attributeValues the field in the way (UX-58).
 ### A value from another attribute is 422. Concurrent writes may get 409 WRITE_CONFLICT: retry.
 POST {{api}}/admin/catalog/products/{{productId}}/variants
 Content-Type: application/json

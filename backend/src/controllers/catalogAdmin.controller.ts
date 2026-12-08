@@ -823,7 +823,7 @@ export const adminInventoryController = {
     const input = req.body as InventoryBulkAdjustInput;
 
     const resolved = [];
-    for (const item of input.items) {
+    for (const [index, item] of input.items.entries()) {
       const variantId =
         item.variantId ??
         (item.sku
@@ -838,7 +838,10 @@ export const adminInventoryController = {
           : undefined);
 
       if (!variantId) {
-        throw AppError.validation('Every item needs a variantId or a known sku', { item });
+        throw AppError.validation('Every item needs a variantId or a known sku', {
+          item,
+          field: `items.${index}.${item.sku ? 'sku' : 'variantId'}`,
+        });
       }
       resolved.push({ ...item, variantId });
     }

@@ -401,6 +401,7 @@ describe('product specifications follow the primary category', () => {
     expect(refused.body.error.code).toBe('INVALID_CATEGORY_ATTRIBUTES');
     expect(refused.body.error.message).toContain(`Grain ${tag}`);
     expect(refused.body.error.details.attributeIds).toEqual([attribute.id]);
+    expect(refused.body.error.details.field).toBe('values.0.attributeId');
     expect(await prisma.productAttributeValue.count({ where: { productId } })).toBe(0);
   });
 

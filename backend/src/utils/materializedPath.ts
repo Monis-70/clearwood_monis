@@ -34,15 +34,20 @@ export function ancestorSlugs(path: string): string[] {
   return path.split('/').filter(Boolean);
 }
 
+/**
+ * `field` is the request key that placed the node (`parentId`, or `folderPath` when an upload
+ * creates the folders it names), which the refusal names (UX-58).
+ */
 export function assertDepthWithinCap(
   depth: number,
   slug: string,
   options: MaterializedPathOptions,
+  field = 'parentId',
 ): void {
   if (depth > options.maxDepth) {
     throw AppError.validation(
       `${options.entity} "${slug}" would sit at depth ${depth}; the cap is ${options.maxDepth}`,
-      { slug, depth, maxDepth: options.maxDepth },
+      { slug, depth, maxDepth: options.maxDepth, field },
     );
   }
 }
@@ -63,6 +68,7 @@ export async function assertNoCycle(
       `A ${options.entity.toLowerCase()} cannot be its own parent`,
       {
         nodeId,
+        field: 'parentId',
       },
     );
   }
@@ -76,7 +82,7 @@ export async function assertNoCycle(
         409,
         options.cycleCode,
         `The chosen parent is a descendant of this ${options.entity.toLowerCase()}`,
-        { nodeId, parentId },
+        { nodeId, parentId, field: 'parentId' },
       );
     }
     seen.add(cursor.id);

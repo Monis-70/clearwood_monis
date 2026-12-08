@@ -237,7 +237,10 @@ export const collectionAdminService = {
       (productId, index) => input.productIds.indexOf(productId) !== index,
     );
     if (repeated.length > 0) {
-      throw AppError.validation('A product may appear only once', { productIds: repeated });
+      throw AppError.validation('A product may appear only once', {
+        productIds: repeated,
+        field: `productIds.${input.productIds.findIndex((productId, index) => input.productIds.indexOf(productId) !== index)}`,
+      });
     }
 
     const found = await prisma.product.findMany({
@@ -246,7 +249,12 @@ export const collectionAdminService = {
     });
     const known = new Set(found.map((row) => row.id));
     const missing = input.productIds.filter((productId) => !known.has(productId));
-    if (missing.length > 0) throw AppError.validation('Unknown product', { productIds: missing });
+    if (missing.length > 0) {
+      throw AppError.validation('Unknown product', {
+        productIds: missing,
+        field: `productIds.${input.productIds.indexOf(missing[0]!)}`,
+      });
+    }
 
     await runInTransaction(async (tx) => {
       // One membership write at a time per collection: both would read the same "existing".

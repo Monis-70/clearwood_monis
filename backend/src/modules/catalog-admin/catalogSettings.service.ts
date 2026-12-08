@@ -50,7 +50,11 @@ export const catalogSettingsService = {
       maxPageSize: input.maxPageSize ?? before.maxPageSize,
     };
     if (next.defaultPageSize > next.maxPageSize) {
-      throw AppError.validation('defaultPageSize cannot exceed maxPageSize', next);
+      // The schema refuses both at once; here one of them meets the stored other.
+      throw AppError.validation('defaultPageSize cannot exceed maxPageSize', {
+        ...next,
+        field: input.defaultPageSize === undefined ? 'maxPageSize' : 'defaultPageSize',
+      });
     }
 
     const writes: [keyof typeof KEYS, string][] = [];

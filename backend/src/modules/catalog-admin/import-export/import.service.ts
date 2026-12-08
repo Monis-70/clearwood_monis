@@ -143,7 +143,7 @@ function parseCsv(buffer: Buffer, entity: ImportEntity): ParsedRow[] {
   if (records.length > env.IMPORT_MAX_ROWS) {
     throw AppError.validation(
       `That file has ${records.length} rows; the limit is ${env.IMPORT_MAX_ROWS}`,
-      { rows: records.length, max: env.IMPORT_MAX_ROWS },
+      { rows: records.length, max: env.IMPORT_MAX_ROWS, field: 'files' },
     );
   }
 
@@ -159,6 +159,7 @@ function parseCsv(buffer: Buffer, entity: ImportEntity): ParsedRow[] {
     throw AppError.validation('The file is missing required columns', {
       missing: missingKeys,
       expected,
+      field: 'files',
     });
   }
 
@@ -1235,7 +1236,7 @@ export const importService = {
         409,
         'IMPORT_FILE_MISMATCH',
         'This is not the file that was validated. Attach the same file, or validate the new one first.',
-        { id: jobId },
+        { id: jobId, field: 'files' },
       );
     }
 

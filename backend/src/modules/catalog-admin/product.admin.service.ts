@@ -408,16 +408,20 @@ export async function expandCategorySelection(categoryIds: string[]): Promise<st
 /**
  * Contract work stays out of the purchasable catalog: a SERVICE category is a service line whose
  * page opens an enquiry form (its leadFormKey), so no product may be filed under one. Shared by
- * the admin API, bulk actions and CSV import.
+ * the admin API, bulk actions and CSV import. `fieldFor` names the request key that chose a
+ * category (UX-58).
  */
-export function assertPurchasableCategories(categories: { id: string; kind: string }[]): void {
+export function assertPurchasableCategories(
+  categories: { id: string; kind: string }[],
+  fieldFor: (categoryId: string) => string = () => 'categoryIds',
+): void {
   const services = categories.filter((category) => category.kind === 'SERVICE');
   if (services.length > 0) {
     throw new AppError(
       422,
       'CATEGORY_NOT_PURCHASABLE',
       'A service category takes enquiries, not products',
-      { categoryIds: services.map((category) => category.id) },
+      { categoryIds: services.map((category) => category.id), field: fieldFor(services[0]!.id) },
     );
   }
 }
@@ -479,7 +483,7 @@ export const productAdminService = {
 
   async create(input: ProductCreateInput): Promise<AdminProductDetailDto> {
     if (await productRepository.skuExists(input.sku)) {
-      throw AppError.conflict('That SKU is already in use', { sku: input.sku });
+      throw AppError.conflict('That SKU is already in use', { sku: input.sku, field: 'sku' });
     }
 
     const slug = await ensureUniqueSlug(productRepository, slugify(input.slug ?? input.name));
@@ -535,7 +539,7 @@ export const productAdminService = {
     const { version, slug: requestedSlug, sku, ...rest } = input;
 
     if (sku && sku !== existing.sku && (await productRepository.skuExists(sku, id))) {
-      throw AppError.conflict('That SKU is already in use', { sku });
+      throw AppError.conflict('That SKU is already in use', { sku, field: 'sku' });
     }
 
     let slug = existing.slug;
@@ -603,12 +607,21 @@ export const productAdminService = {
       select: { id: true, kind: true },
     });
     const valid = new Set(found.map((row) => row.id));
+    // The request key that chose a category; an "All X" bucket added here answers for the list.
+    const fieldFor = (categoryId: string): string => {
+      if (categoryId === input.primaryCategoryId) return 'primaryCategoryId';
+      const index = input.categoryIds.indexOf(categoryId);
+      return index < 0 ? 'categoryIds' : `categoryIds.${index}`;
+    };
 
     const missing = requested.filter((categoryId) => !valid.has(categoryId));
     if (missing.length > 0) {
-      throw AppError.validation('Unknown category', { categoryIds: missing });
+      throw AppError.validation('Unknown category', {
+        categoryIds: missing,
+        field: fieldFor(missing[0]!),
+      });
     }
-    assertPurchasableCategories(found);
+    assertPurchasableCategories(found, fieldFor);
 
     await productRepository.withProductLock(productId, async (tx) => {
       await writeCategoryLinks(tx, productId, requested, input.primaryCategoryId);
@@ -697,7 +710,11 @@ export const productAdminService = {
           422,
           'INVALID_CATEGORY_ATTRIBUTES',
           `Link ${names.map((row) => `"${row.name}"`).join(', ') || 'these attributes'} to "${primary.category.name}" (or a parent category) before using them here`,
-          { attributeIds: foreignIds, categoryId: primary.categoryId },
+          {
+            attributeIds: foreignIds,
+            categoryId: primary.categoryId,
+            field: `values.${input.values.findIndex((row) => row.attributeId === foreignIds[0])}.attributeId`,
+          },
         );
       }
     }
@@ -731,21 +748,32 @@ export const productAdminService = {
   ): Promise<AdminProductDetailDto> {
     await loadOrThrow(productId);
 
-    if (input.relations.some((relation) => relation.relatedProductId === productId)) {
-      throw AppError.validation('A product cannot relate to itself', { productId });
+    // Each refusal names the first relation it is about, by its place in the list (UX-58).
+    const at = (index: number) => `relations.${index}.relatedProductId`;
+    const self = input.relations.findIndex((relation) => relation.relatedProductId === productId);
+    if (self >= 0) {
+      throw AppError.validation('A product cannot relate to itself', {
+        productId,
+        field: at(self),
+      });
     }
 
     // The same product twice under one type is one relation, not two (and not a 500).
     const seen = new Set<string>();
-    const repeated = input.relations.filter((relation) => {
+    const repeatedAt: number[] = [];
+    const repeated = input.relations.filter((relation, index) => {
       const key = `${relation.type}|${relation.relatedProductId}`;
-      if (seen.has(key)) return true;
+      if (seen.has(key)) {
+        repeatedAt.push(index);
+        return true;
+      }
       seen.add(key);
       return false;
     });
     if (repeated.length > 0) {
       throw AppError.validation('A product is listed twice under the same relation type', {
         repeated: repeated.map(({ type, relatedProductId }) => ({ type, relatedProductId })),
+        field: at(repeatedAt[0]!),
       });
     }
 
@@ -763,7 +791,12 @@ export const productAdminService = {
       .filter((relatedId) => !known.has(relatedId));
 
     if (missing.length > 0) {
-      throw AppError.validation('Unknown related product', { productIds: missing });
+      throw AppError.validation('Unknown related product', {
+        productIds: missing,
+        field: at(
+          input.relations.findIndex((relation) => relation.relatedProductId === missing[0]),
+        ),
+      });
     }
 
     await runInTransaction(async (tx) => {

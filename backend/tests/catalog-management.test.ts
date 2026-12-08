@@ -1096,12 +1096,17 @@ describe('admin -> customer, end to end (Phase 37)', () => {
     const duplicate = await variant(`CM-DESK-${tag}-T2`, valueIds.TEAK!, 45_000_00);
     expect(duplicate.status).toBe(409);
     expect(duplicate.body.error.code).toBe('VARIANT_COMBINATION_EXISTS');
+    // UX-58: the options are the field in the way, beside the variant that holds them.
+    expect(duplicate.body.error.details).toMatchObject({ field: 'attributeValues' });
     const notDefining = await api.post(`/admin/catalog/products/${desk.id}/variants`).send({
       sku: `CM-DESK-${tag}-P`,
       attributeValues: [{ attributeId: plain.body.data.id, attributeValueId: plainValueId }],
     });
     expect(notDefining.status).toBe(422);
     expect(notDefining.body.error.code).toBe('ATTRIBUTE_NOT_VARIANT_DEFINING');
+    expect(notDefining.body.error.details).toMatchObject({
+      field: 'attributeValues.0.attributeId',
+    });
 
     // warm the storefront before publishing: the publish must invalidate what was cached
     expect((await listing({ categorySlug: sub.slug })).items).toHaveLength(0);

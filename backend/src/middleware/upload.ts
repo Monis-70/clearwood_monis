@@ -43,7 +43,7 @@ export function toUploadError(error: unknown): unknown {
         413,
         'FILE_TOO_LARGE',
         `Files must be ${env.MAX_UPLOAD_SIZE_MB}MB or smaller`,
-        { maxBytes: maxUploadBytes },
+        { maxBytes: maxUploadBytes, field: error.field ?? null },
       );
     case 'LIMIT_FILE_COUNT':
     case 'LIMIT_UNEXPECTED_FILE':
@@ -52,6 +52,6 @@ export function toUploadError(error: unknown): unknown {
         field: error.field ?? null,
       });
     default:
-      return AppError.validation(error.message, { code: error.code });
+      return AppError.validation(error.message, { code: error.code, field: error.field ?? null });
   }
 }

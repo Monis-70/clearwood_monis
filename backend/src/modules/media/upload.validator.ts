@@ -257,9 +257,11 @@ export async function validateUpload(input: {
   declaredMimeType?: string;
 }): Promise<ValidatedUpload> {
   const fileName = sanitiseFileName(input.originalName);
+  // Every upload arrives in the multipart part `files`, which each refusal names (UX-58).
+  const field = 'files';
 
   if (input.buffer.length === 0) {
-    throw AppError.validation('The uploaded file is empty', { fileName });
+    throw AppError.validation('The uploaded file is empty', { fileName, field });
   }
   if (input.buffer.length > maxUploadBytes) {
     throw new AppError(
@@ -270,6 +272,7 @@ export async function validateUpload(input: {
         fileName,
         sizeBytes: input.buffer.length,
         maxBytes: maxUploadBytes,
+        field,
       },
     );
   }
@@ -279,6 +282,7 @@ export async function validateUpload(input: {
     throw new AppError(415, 'UNSUPPORTED_FILE_TYPE', 'That file type is not supported', {
       fileName,
       declared: input.declaredMimeType ?? null,
+      field,
     });
   }
 
@@ -287,6 +291,7 @@ export async function validateUpload(input: {
     throw new AppError(415, 'UNSUPPORTED_FILE_TYPE', 'That file type is not allowed', {
       fileName,
       detected: sniffed,
+      field,
     });
   }
 
@@ -295,6 +300,7 @@ export async function validateUpload(input: {
     throw new AppError(422, 'FILE_INFECTED', 'That file failed the malware scan', {
       fileName,
       engine: scan.engine,
+      field,
     });
   }
 
@@ -307,6 +313,7 @@ export async function validateUpload(input: {
       throw new AppError(422, 'UNSAFE_SVG', 'That SVG contains active content and was rejected', {
         fileName,
         removed: check.removed,
+        field,
       });
     }
     buffer = check.sanitised;

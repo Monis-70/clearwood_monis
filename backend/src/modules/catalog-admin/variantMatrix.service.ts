@@ -86,13 +86,13 @@ async function resolveSelection(
 
   const groups: ResolvedValue[][] = [];
 
-  for (const attributeId of input.attributeIds) {
+  for (const [index, attributeId] of input.attributeIds.entries()) {
     const attribute = byId.get(attributeId);
 
     if (!attribute) {
       throw AppError.validation(
         'That attribute does not apply to this product’s primary category',
-        { attributeId, categoryId: primaryCategoryId },
+        { attributeId, categoryId: primaryCategoryId, field: `attributeIds.${index}` },
       );
     }
     if (!attribute.isVariantDefining && !attribute.isVariantDefiningForCategory) {
@@ -100,7 +100,7 @@ async function resolveSelection(
         422,
         'ATTRIBUTE_NOT_VARIANT_DEFINING',
         `"${attribute.name}" is not a variant-defining attribute`,
-        { attributeId },
+        { attributeId, field: `attributeIds.${index}` },
       );
     }
 
@@ -108,18 +108,20 @@ async function resolveSelection(
     if (selectedIds.length === 0) {
       throw AppError.validation('Select at least one value for every chosen attribute', {
         attributeId,
+        field: `selectedValueIdsByAttribute.${attributeId}`,
       });
     }
 
     const allowed = new Map(attribute.values.map((value) => [value.id, value]));
     const group: ResolvedValue[] = [];
 
-    for (const valueId of selectedIds) {
+    for (const [position, valueId] of selectedIds.entries()) {
       const value = allowed.get(valueId);
       if (!value) {
         throw AppError.validation('That value does not belong to the attribute', {
           attributeId,
           attributeValueId: valueId,
+          field: `selectedValueIdsByAttribute.${attributeId}.${position}`,
         });
       }
       group.push({
@@ -147,7 +149,7 @@ export const variantMatrixService = {
         422,
         'VARIANT_MATRIX_TOO_LARGE',
         `That selection would create ${total} variants; the cap is ${env.VARIANT_MATRIX_MAX}`,
-        { total, max: env.VARIANT_MATRIX_MAX },
+        { total, max: env.VARIANT_MATRIX_MAX, field: 'selectedValueIdsByAttribute' },
       );
     }
 

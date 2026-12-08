@@ -289,6 +289,20 @@ describe('reservations', () => {
 
     expect(history.status).toBe(200);
     expect(history.body.data).toHaveLength(1);
+
+    // UX-58: a refused adjustment names the field it came in (delta here, absolute when sent).
+    for (const [body, field] of [
+      [{ delta: -20, reason: 'DAMAGE' }, 'delta'],
+      [{ absolute: 0, reason: 'CORRECTION', expectedBalance: 99 }, null],
+    ] as const) {
+      const refused = await request(app)
+        .post(`/api/v1/admin/catalog/variants/${variant.id}/inventory/adjust`)
+        .set('Cookie', superAdmin.header)
+        .set('X-CSRF-Token', superAdmin.csrf)
+        .send(body);
+      expect(refused.status).toBe(409);
+      expect(refused.body.error.details.field ?? null).toBe(field);
+    }
   });
 
   it('applies five identical keyed adjustments once when every key read beats every insert (A-003)', async () => {
@@ -525,6 +539,8 @@ describe('import / export', () => {
     );
     expect(mismatch.status).toBe(409);
     expect(mismatch.body.error.code).toBe('IMPORT_FILE_MISMATCH');
+    // UX-58: the file part is the field the refusal is about.
+    expect(mismatch.body.error.details).toMatchObject({ field: 'files' });
     expect(await prisma.category.count({ where: { slug: swapped } })).toBe(0);
     expect(
       (await prisma.importJob.findUniqueOrThrow({ where: { id: dryRun.body.data.id } })).status,

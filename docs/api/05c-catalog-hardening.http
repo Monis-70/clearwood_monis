@@ -45,7 +45,8 @@ X-CSRF-Token: {{csrf}}
   ]
 }
 
-### 3. 422: the same product twice under one type (details.repeated lists the pairs)
+### 3. 422: the same product twice under one type (details.repeated lists the pairs;
+### details.field relations.1.relatedProductId names the second of them, UX-58)
 PUT {{api}}/admin/catalog/products/{{hostId}}/relations
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}

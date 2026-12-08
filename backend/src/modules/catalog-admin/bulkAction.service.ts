@@ -80,10 +80,15 @@ async function assertTarget(input: BulkActionInput): Promise<void> {
       where: { id: input.categoryId, deletedAt: null },
       select: { id: true, kind: true },
     });
-    if (!category) throw AppError.validation('Unknown category', { categoryId: input.categoryId });
+    if (!category) {
+      throw AppError.validation('Unknown category', {
+        categoryId: input.categoryId,
+        field: 'categoryId',
+      });
+    }
     // Refused once for the batch, not once per id (removing a stray link stays possible).
     if (input.action === 'ADD_CATEGORY' || input.action === 'MOVE_CATEGORY') {
-      assertPurchasableCategories([category]);
+      assertPurchasableCategories([category], () => 'categoryId');
     }
   }
   if (input.action === 'ASSIGN_COLLECTION' && input.collectionId) {
@@ -92,14 +97,17 @@ async function assertTarget(input: BulkActionInput): Promise<void> {
       select: { type: true },
     });
     if (!collection) {
-      throw AppError.validation('Unknown collection', { collectionId: input.collectionId });
+      throw AppError.validation('Unknown collection', {
+        collectionId: input.collectionId,
+        field: 'collectionId',
+      });
     }
     if (collection.type !== 'MANUAL') {
       throw new AppError(
         409,
         'COLLECTION_NOT_MANUAL',
         'An automatic collection is defined by its rules, not by a product list',
-        { collectionId: input.collectionId, type: collection.type },
+        { collectionId: input.collectionId, type: collection.type, field: 'collectionId' },
       );
     }
   }
@@ -108,14 +116,21 @@ async function assertTarget(input: BulkActionInput): Promise<void> {
       where: { id: input.brandId, deletedAt: null },
       select: { id: true },
     });
-    if (!brand) throw AppError.validation('Unknown brand', { brandId: input.brandId });
+    if (!brand) {
+      throw AppError.validation('Unknown brand', { brandId: input.brandId, field: 'brandId' });
+    }
   }
   if (input.action === 'SET_TAX_CLASS' && input.taxClassId) {
     const taxClass = await prisma.taxClass.findFirst({
       where: { id: input.taxClassId, deletedAt: null },
       select: { id: true },
     });
-    if (!taxClass) throw AppError.validation('Unknown tax class', { taxClassId: input.taxClassId });
+    if (!taxClass) {
+      throw AppError.validation('Unknown tax class', {
+        taxClassId: input.taxClassId,
+        field: 'taxClassId',
+      });
+    }
   }
 }
 

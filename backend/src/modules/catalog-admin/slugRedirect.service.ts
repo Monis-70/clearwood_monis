@@ -101,7 +101,7 @@ export const slugRedirectService = {
         409,
         'SLUG_REDIRECT_CONFLICT',
         `"${slug}" already redirects to "${clash.toSlug}"`,
-        { entityType, slug, redirectsTo: clash.toSlug },
+        { entityType, slug, redirectsTo: clash.toSlug, field: 'slug' },
       );
     }
   },

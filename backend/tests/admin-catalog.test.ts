@@ -235,6 +235,7 @@ describe('category tree management', () => {
 
     expect(response.status).toBeGreaterThanOrEqual(400);
     expect(response.body.error.code).toBe('CATEGORY_CYCLE');
+    expect(response.body.error.details).toMatchObject({ field: 'parentId' });
   });
 
   it('persists a reorder', async () => {
@@ -394,6 +395,8 @@ describe('attribute guards', () => {
 
     expect(response.status).toBe(409);
     expect(response.body.error.code).toBe('ATTRIBUTE_VARIANT_LOCK');
+    // UX-58: the refusal names the one field the form changed.
+    expect(response.body.error.details).toMatchObject({ field: 'isVariantDefining' });
   });
 
   it('keeps category attribute overrides inheriting', async () => {
@@ -768,6 +771,7 @@ describe('variant matrix', () => {
 
     expect(response.status).toBe(422);
     expect(response.body.error.code).toBe('ATTRIBUTE_NOT_VARIANT_DEFINING');
+    expect(response.body.error.details).toMatchObject({ field: 'attributeIds.0' });
   });
 });
 
@@ -977,5 +981,166 @@ describe('RBAC on every new route', () => {
       after = await prisma.auditLog.count({ where: { action: 'PERMISSION_DENIED' } });
     }
     expect(after).toBeGreaterThan(before);
+  });
+});
+
+describe('a refusal about one field names it (UX-58)', () => {
+  const TAG = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_000)}`.toUpperCase();
+  const API = '/api/v1/admin/catalog';
+
+  function expectField(response: request.Response, status: number, field: string): void {
+    expect(response.status, JSON.stringify(response.body)).toBe(status);
+    expect(response.body.error.details).toMatchObject({ field });
+  }
+
+  it('names the code or the SKU another record already holds', async () => {
+    const twice = async (path: string, body: object) => {
+      const first = await as(superAdmin).post(`${API}${path}`).send(body);
+      expect(first.status, JSON.stringify(first.body)).toBe(201);
+      return {
+        first: first.body.data,
+        second: await as(superAdmin).post(`${API}${path}`).send(body),
+      };
+    };
+
+    const group = await twice('/attribute-groups', { name: 'Field group', code: `FG_${TAG}` });
+    expectField(group.second, 409, 'code');
+    const attribute = await twice('/attributes', {
+      code: `FA_${TAG}`,
+      name: 'Field attribute',
+      inputType: 'SELECT',
+    });
+    expectField(attribute.second, 409, 'code');
+    const value = await twice(`/attributes/${attribute.first.id}/values`, {
+      code: 'OAK',
+      label: 'Oak',
+    });
+    expectField(value.second, 409, 'code');
+    const taxClass = await twice('/tax-classes', {
+      code: `FT_${TAG}`,
+      name: 'Field tax class',
+      rateBp: 1_800,
+    });
+    expectField(taxClass.second, 409, 'code');
+
+    const held = await createProduct({ name: 'SKU Holder' });
+    expectField(
+      await as(superAdmin).post(`${API}/products`).send({ sku: held.sku, name: 'SKU Copy' }),
+      409,
+      'sku',
+    );
+    const other = await createProduct({ name: 'SKU Mover' });
+    expectField(
+      await as(superAdmin)
+        .patch(`${API}/products/${other.id}`)
+        .send({ sku: held.sku, version: other.version }),
+      409,
+      'sku',
+    );
+
+    await prisma.attributeValue.deleteMany({ where: { attributeId: attribute.first.id } });
+    await prisma.attribute.delete({ where: { id: attribute.first.id } });
+    await prisma.attributeGroup.delete({ where: { id: group.first.id } });
+    await prisma.taxClass.delete({ where: { id: taxClass.first.id } });
+  });
+
+  it('names the unknown target of a bulk action, a category list, a relation or a member list', async () => {
+    const product = await createProduct({ name: 'Field Target' });
+    const bulk = (body: object) =>
+      as(superAdmin)
+        .post(`${API}/bulk`)
+        .send({ ids: [product.id], ...body });
+
+    expectField(await bulk({ action: 'SET_BRAND', brandId: 'missing-brand' }), 422, 'brandId');
+    expectField(
+      await bulk({ action: 'SET_TAX_CLASS', taxClassId: 'missing-tax' }),
+      422,
+      'taxClassId',
+    );
+    expectField(
+      await bulk({ action: 'ADD_CATEGORY', categoryId: 'missing-category' }),
+      422,
+      'categoryId',
+    );
+    expectField(
+      await bulk({ action: 'ASSIGN_COLLECTION', collectionId: 'missing-collection' }),
+      422,
+      'collectionId',
+    );
+
+    const categories = (body: object) =>
+      as(superAdmin).put(`${API}/products/${product.id}/categories`).send(body);
+    expectField(
+      await categories({ primaryCategoryId: 'missing-category' }),
+      422,
+      'primaryCategoryId',
+    );
+    expectField(
+      await categories({ primaryCategoryId: sofasId, categoryIds: [sofasId, 'missing-category'] }),
+      422,
+      'categoryIds.1',
+    );
+
+    const relations = (items: object[]) =>
+      as(superAdmin).put(`${API}/products/${product.id}/relations`).send({ relations: items });
+    expectField(
+      await relations([{ relatedProductId: product.id, type: 'RELATED' }]),
+      422,
+      'relations.0.relatedProductId',
+    );
+    const related = await createProduct({ name: 'Field Related' });
+    expectField(
+      await relations([
+        { relatedProductId: related.id, type: 'RELATED' },
+        { relatedProductId: related.id, type: 'RELATED' },
+      ]),
+      422,
+      'relations.1.relatedProductId',
+    );
+    expectField(
+      await relations([
+        { relatedProductId: related.id, type: 'RELATED' },
+        { relatedProductId: 'missing-product', type: 'UPSELL' },
+      ]),
+      422,
+      'relations.1.relatedProductId',
+    );
+
+    const category = await createCategory(`Field Members ${TAG}`);
+    expectField(
+      await as(superAdmin)
+        .post(`${API}/categories/${category.id}/products/reorder`)
+        .send({ items: [{ id: product.id, position: 0 }] }),
+      422,
+      'items.0.id',
+    );
+    expectField(
+      await as(superAdmin)
+        .post(`${API}/categories/${category.id}/move`)
+        .send({ parentId: category.id, version: category.version }),
+      409,
+      'parentId',
+    );
+
+    const collection = await as(superAdmin)
+      .post(`${API}/collections`)
+      .send({ name: `Field Collection ${TAG}`, type: 'MANUAL' });
+    expect(collection.status, JSON.stringify(collection.body)).toBe(201);
+    expectField(
+      await as(superAdmin)
+        .put(`${API}/collections/${collection.body.data.id}/products`)
+        .send({ productIds: [product.id, 'missing-product'] }),
+      422,
+      'productIds.1',
+    );
+    await prisma.collection.delete({ where: { id: collection.body.data.id } });
+
+    const settings = await as(superAdmin).get(`${API}/settings`);
+    expect(settings.body.data.defaultPageSize).toBeGreaterThan(1);
+    expectField(
+      await as(superAdmin).put(`${API}/settings`).send({ maxPageSize: 1 }),
+      422,
+      'maxPageSize',
+    );
   });
 });

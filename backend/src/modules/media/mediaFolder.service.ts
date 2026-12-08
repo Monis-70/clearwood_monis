@@ -93,7 +93,7 @@ export const mediaFolderService = {
 
       if (!current) {
         const depth = depthFor(parentPath === null ? null : segmentPath.split('/').length - 2);
-        assertDepthWithinCap(depth, segment, OPTIONS);
+        assertDepthWithinCap(depth, segment, OPTIONS, 'folderPath');
 
         current = await mediaFolderRepository.create({
           name: segment,
@@ -108,7 +108,8 @@ export const mediaFolderService = {
       parentPath = segmentPath;
     }
 
-    if (!current) throw AppError.validation('A folder path is required', { path });
+    if (!current)
+      throw AppError.validation('A folder path is required', { path, field: 'folderPath' });
     return toDto(current);
   },
 

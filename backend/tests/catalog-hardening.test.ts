@@ -672,12 +672,15 @@ describe('the category contract', () => {
       .send({ primaryCategoryId: service.id, categoryIds: [service.id] });
     expect(direct.status).toBe(422);
     expect(direct.body.error.code).toBe('CATEGORY_NOT_PURCHASABLE');
+    // UX-58: the refusal names the field that chose the service category.
+    expect(direct.body.error.details).toMatchObject({ field: 'primaryCategoryId' });
 
     const bulk = await api()
       .post('/admin/catalog/bulk')
       .send({ action: 'ADD_CATEGORY', ids: [item.id], categoryId: service.id });
     expect(bulk.status).toBe(422);
     expect(bulk.body.error.code).toBe('CATEGORY_NOT_PURCHASABLE');
+    expect(bulk.body.error.details).toMatchObject({ field: 'categoryId' });
 
     const imported = await importCsv('PRODUCT', [
       'sku,primaryCategorySlug',
@@ -695,6 +698,7 @@ describe('the category contract', () => {
       .send({ kind: 'SERVICE', version: shelf.version });
     expect(flip.status).toBe(409);
     expect(flip.body.error.code).toBe('CATEGORY_HAS_PRODUCTS');
+    expect(flip.body.error.details).toMatchObject({ field: 'kind' });
   });
 
   it('keys the enquiry limiter on the client, so rotating the contact buys nothing', () => {

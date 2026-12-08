@@ -197,6 +197,8 @@ export const inventoryService = {
       const delta =
         input.absolute === undefined ? (input.delta ?? 0) : input.absolute - current.stockQty;
       const nextBalance = current.stockQty + delta;
+      // The field the request moved stock with, which a refusal below names (UX-58).
+      const field = input.absolute === undefined ? 'delta' : 'absolute';
 
       // The floor. Inside the lock, so a passing check cannot be invalidated by a sibling.
       if (nextBalance < 0 && !current.allowBackorder) {
@@ -204,7 +206,7 @@ export const inventoryService = {
           409,
           'INSUFFICIENT_STOCK',
           `Only ${current.stockQty} in stock; backorders are disabled for this variant`,
-          { variantId, stockQty: current.stockQty, requested: delta },
+          { variantId, stockQty: current.stockQty, requested: delta, field },
         );
       }
       if (nextBalance < current.reservedQty && !current.allowBackorder) {
@@ -212,7 +214,7 @@ export const inventoryService = {
           409,
           'STOCK_BELOW_RESERVED',
           `${current.reservedQty} units are reserved; stock cannot drop below that`,
-          { variantId, reservedQty: current.reservedQty, attemptedBalance: nextBalance },
+          { variantId, reservedQty: current.reservedQty, attemptedBalance: nextBalance, field },
         );
       }
 

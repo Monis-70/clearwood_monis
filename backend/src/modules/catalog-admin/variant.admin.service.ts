@@ -98,9 +98,18 @@ export async function assertVariantOptions(
 ): Promise<void> {
   if (pairs.length === 0) return;
 
+  // Each refusal names the first option it is about, by its place in `attributeValues` (UX-58).
+  const at = (index: number, key: 'attributeId' | 'attributeValueId') =>
+    `attributeValues.${index}.${key}`;
   const attributeIds = pairs.map((pair) => pair.attributeId);
   if (new Set(attributeIds).size !== attributeIds.length) {
-    throw AppError.validation('A variant takes one value per attribute', { attributeIds });
+    throw AppError.validation('A variant takes one value per attribute', {
+      attributeIds,
+      field: at(
+        attributeIds.findIndex((id, index) => attributeIds.indexOf(id) !== index),
+        'attributeId',
+      ),
+    });
   }
 
   const values = await tx.attributeValue.findMany({
@@ -117,6 +126,7 @@ export async function assertVariantOptions(
   if (invalid.length > 0) {
     throw AppError.validation('That value does not belong to the attribute, or is inactive', {
       pairs: invalid,
+      field: at(pairs.indexOf(invalid[0]!), 'attributeValueId'),
     });
   }
 
@@ -128,6 +138,10 @@ export async function assertVariantOptions(
     const known = new Set(attributes.map((attribute) => attribute.id));
     throw AppError.validation('Unknown or inactive attribute', {
       attributeIds: attributeIds.filter((id) => !known.has(id)),
+      field: at(
+        attributeIds.findIndex((id) => !known.has(id)),
+        'attributeId',
+      ),
     });
   }
 
@@ -149,7 +163,10 @@ export async function assertVariantOptions(
         422,
         'ATTRIBUTE_NOT_VARIANT_DEFINING',
         `"${refused[0]!.name}" is not a variant-defining attribute for this product`,
-        { attributeIds: refused.map((attribute) => attribute.id) },
+        {
+          attributeIds: refused.map((attribute) => attribute.id),
+          field: at(attributeIds.indexOf(refused[0]!.id), 'attributeId'),
+        },
       );
     }
   }
@@ -172,7 +189,7 @@ export async function assertVariantOptions(
       422,
       'VARIANT_OPTIONS_INCONSISTENT',
       'Every variant of a product uses the same option attributes; use the variant matrix to change them',
-      { expected: [...shapes][0]!.split('|'), received: attributeIds },
+      { expected: [...shapes][0]!.split('|'), received: attributeIds, field: 'attributeValues' },
     );
   }
 }
@@ -182,7 +199,9 @@ function combinationTaken(existing?: { id: string; sku: string }): AppError {
     409,
     'VARIANT_COMBINATION_EXISTS',
     'Another variant of this product already has exactly these options',
-    existing ? { variantId: existing.id, sku: existing.sku } : null,
+    existing
+      ? { variantId: existing.id, sku: existing.sku, field: 'attributeValues' }
+      : { field: 'attributeValues' },
   );
 }
 
@@ -302,7 +321,9 @@ export const variantAdminService = {
 
     if (sku && sku !== existing.sku) {
       const clash = await prisma.productVariant.count({ where: { sku, id: { not: variantId } } });
-      if (clash > 0) throw AppError.conflict('That variant SKU is already in use', { sku });
+      if (clash > 0) {
+        throw AppError.conflict('That variant SKU is already in use', { sku, field: 'sku' });
+      }
     }
 
     const data: Record<string, unknown> = {};

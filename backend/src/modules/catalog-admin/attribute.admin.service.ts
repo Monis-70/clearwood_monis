@@ -67,8 +67,12 @@ export const attributeAdminService = {
 
   async createGroup(input: AttributeGroupCreateInput): Promise<AttributeGroup> {
     const clash = await prisma.attributeGroup.count({ where: { code: input.code } });
-    if (clash > 0)
-      throw AppError.conflict('That group code is already in use', { code: input.code });
+    if (clash > 0) {
+      throw AppError.conflict('That group code is already in use', {
+        code: input.code,
+        field: 'code',
+      });
+    }
 
     // A-129: every attribute write commits with what it announces (`catalogOutbox.attributes`).
     const group = await runInTransaction(async (tx) => {
@@ -149,8 +153,12 @@ export const attributeAdminService = {
 
   async create(input: AttributeCreateInput): Promise<AttributeWithValues> {
     const clash = await prisma.attribute.count({ where: { code: input.code } });
-    if (clash > 0)
-      throw AppError.conflict('That attribute code is already in use', { code: input.code });
+    if (clash > 0) {
+      throw AppError.conflict('That attribute code is already in use', {
+        code: input.code,
+        field: 'code',
+      });
+    }
 
     const created = await runInTransaction(async (tx) => {
       const row = await tx.attribute.create({
@@ -184,15 +192,19 @@ export const attributeAdminService = {
           409,
           'ATTRIBUTE_VARIANT_LOCK',
           'Variants are already built on this attribute, so it cannot change its variant-defining flag',
-          { attributeId: id, usage },
+          { attributeId: id, usage, field: 'isVariantDefining' },
         );
       }
     }
 
     if (rest.code && rest.code !== existing.code) {
       const clash = await prisma.attribute.count({ where: { code: rest.code, id: { not: id } } });
-      if (clash > 0)
-        throw AppError.conflict('That attribute code is already in use', { code: rest.code });
+      if (clash > 0) {
+        throw AppError.conflict('That attribute code is already in use', {
+          code: rest.code,
+          field: 'code',
+        });
+      }
     }
 
     const data: Record<string, unknown> = {};
@@ -255,6 +267,7 @@ export const attributeAdminService = {
     if (clash > 0) {
       throw AppError.conflict('That value code is already used by this attribute', {
         code: input.code,
+        field: 'code',
       });
     }
 

@@ -32,8 +32,12 @@ export const taxClassAdminService = {
 
   async create(input: TaxClassCreateInput): Promise<TaxClass> {
     const clash = await prisma.taxClass.count({ where: { code: input.code } });
-    if (clash > 0)
-      throw AppError.conflict('That tax class code is already in use', { code: input.code });
+    if (clash > 0) {
+      throw AppError.conflict('That tax class code is already in use', {
+        code: input.code,
+        field: 'code',
+      });
+    }
 
     const created = await prisma.taxClass.create({
       data: { ...input, hsnCode: input.hsnCode ?? null },

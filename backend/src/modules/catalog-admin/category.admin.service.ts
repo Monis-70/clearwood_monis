@@ -245,7 +245,7 @@ export const categoryAdminService = {
           409,
           'CATEGORY_HAS_PRODUCTS',
           'Move its products elsewhere before making this a service category',
-          { id, products },
+          { id, products, field: 'kind' },
         );
       }
     }
@@ -281,7 +281,7 @@ export const categoryAdminService = {
     const existing = await loadOrThrow(id);
 
     if (input.parentId === id) {
-      throw AppError.conflict('A category cannot be its own parent', { id });
+      throw AppError.conflict('A category cannot be its own parent', { id, field: 'parentId' });
     }
 
     const parent = input.parentId ? await loadOrThrow(input.parentId) : null;
@@ -361,7 +361,10 @@ export const categoryAdminService = {
       (productId, index) => productIds.indexOf(productId) !== index,
     );
     if (repeated.length > 0) {
-      throw AppError.validation('A product may appear only once', { productIds: repeated });
+      throw AppError.validation('A product may appear only once', {
+        productIds: repeated,
+        field: `items.${productIds.findIndex((productId, index) => productIds.indexOf(productId) !== index)}.id`,
+      });
     }
 
     const linked = await categoryRepository.findLinkedProductIds(id, productIds);
@@ -369,6 +372,7 @@ export const categoryAdminService = {
     if (missing.length > 0) {
       throw AppError.validation('These products are not in this category', {
         productIds: missing,
+        field: `items.${productIds.indexOf(missing[0]!)}.id`,
       });
     }
 
