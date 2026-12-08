@@ -312,6 +312,42 @@ describe('RBAC', () => {
     });
   });
 
+  it('answers how many admins hold each role, the count a delete refusal uses (UX-75)', async () => {
+    await createAdmin('ux75-super@clearwood.local', 'SUPER_ADMIN');
+    const session = await loginAs('ux75-super@clearwood.local');
+    const auth = { Authorization: `Bearer ${session.accessToken}` };
+
+    const created = await request(app)
+      .post('/api/v1/admin/roles')
+      .set(auth)
+      .send({ code: 'UX75_PACKER', name: 'Packer', permissions: [] });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const roleId: string = created.body.data.id;
+
+    const holders = [
+      await createAdmin('ux75-one@clearwood.local', 'UX75_PACKER'),
+      await createAdmin('ux75-two@clearwood.local', 'UX75_PACKER'),
+    ];
+
+    const adminCountOf = async (): Promise<unknown> => {
+      const roles = await request(app).get('/api/v1/admin/roles').set(auth);
+      expect(roles.status).toBe(200);
+      return roles.body.data.find((role: { id: string }) => role.id === roleId)?.adminCount;
+    };
+    expect(await adminCountOf()).toBe(2);
+
+    const held = await request(app).delete(`/api/v1/admin/roles/${roleId}`).set(auth);
+    expect(held.status).toBe(409);
+    expect(held.body.error.details.holders).toBe(2);
+
+    // A deleted admin holds nothing, so it is not counted.
+    for (const id of holders) {
+      const removed = await request(app).delete(`/api/v1/admin/users/${id}`).set(auth);
+      expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    }
+    expect(await adminCountOf()).toBe(0);
+  });
+
   it('bumps permissionVersion on a role change so live tokens stop working', async () => {
     const email = 'role-change@clearwood.local';
     const targetId = await createAdmin(email, 'CONTENT_MANAGER');

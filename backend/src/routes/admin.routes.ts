@@ -130,6 +130,13 @@ const roleSchema = registry.register(
     position: z.number().int(),
     isActive: z.boolean(),
     permissionCount: z.number().int(),
+    adminCount: z
+      .number()
+      .int()
+      .describe(
+        'How many admins hold the role (a deleted admin holds nothing). A role anyone holds cannot ' +
+          'be deleted: 409 with `details.holders`, the same number (UX-75).',
+      ),
     permissions: z.array(z.string()).optional(),
   }),
 );

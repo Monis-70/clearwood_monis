@@ -8,20 +8,37 @@ const withPermissions = {
 
 export type RoleWithPermissions = Prisma.RoleGetPayload<{ include: typeof withPermissions }>;
 
+/**
+ * UX-75 - what the role screens show: the grants and how many admins hold the role. A
+ * soft-deleted admin holds nothing, so it is not counted. Kept out of `withPermissions`, which the
+ * permission resolution on every sign-in reads.
+ */
+const withPermissionsAndHolders = {
+  ...withPermissions,
+  _count: { select: { users: { where: { adminUser: { deletedAt: null } } } } },
+} satisfies Prisma.RoleInclude;
+
+export type RoleWithHolders = Prisma.RoleGetPayload<{ include: typeof withPermissionsAndHolders }>;
+
 /** Roles, permissions and their joins — one aggregate, one repository (R1). */
 export const roleRepository = {
   findById(id: string): Promise<RoleWithPermissions | null> {
     return prisma.role.findUnique({ where: { id }, include: withPermissions });
   },
 
+  /** The role as the admin's role screens show it, with its holder count (UX-75). */
+  findWithHolders(id: string): Promise<RoleWithHolders | null> {
+    return prisma.role.findUnique({ where: { id }, include: withPermissionsAndHolders });
+  },
+
   findByCode(code: string): Promise<RoleWithPermissions | null> {
     return prisma.role.findUnique({ where: { code }, include: withPermissions });
   },
 
-  findAll(includeInactive = false): Promise<RoleWithPermissions[]> {
+  findAll(includeInactive = false): Promise<RoleWithHolders[]> {
     return prisma.role.findMany({
       where: includeInactive ? {} : { isActive: true },
-      include: withPermissions,
+      include: withPermissionsAndHolders,
       orderBy: [{ position: 'asc' }, { name: 'asc' }],
     });
   },

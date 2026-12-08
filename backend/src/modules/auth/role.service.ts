@@ -4,13 +4,17 @@ import { permissionGroup } from '@shared/enums';
 import type { RoleCreateInput, RoleUpdateInput } from '@shared/schemas/auth';
 import type { PermissionDto, RoleDto } from '@shared/types/auth';
 
-import { roleRepository, type RoleWithPermissions } from '../../repositories/role.repository';
+import {
+  roleRepository,
+  type RoleWithHolders,
+  type RoleWithPermissions,
+} from '../../repositories/role.repository';
 import { AppError } from '../../utils/AppError';
 
 import { auditService } from './audit.service';
 import { rbacService } from './rbac.service';
 
-function toRoleDto(role: RoleWithPermissions, includePermissions = false): RoleDto {
+function toRoleDto(role: RoleWithHolders, includePermissions = false): RoleDto {
   return {
     id: role.id,
     code: role.code,
@@ -20,6 +24,7 @@ function toRoleDto(role: RoleWithPermissions, includePermissions = false): RoleD
     position: role.position,
     isActive: role.isActive,
     permissionCount: role.permissions.length,
+    adminCount: role._count.users,
     ...(includePermissions
       ? { permissions: role.permissions.map((grant) => grant.permission.code).sort() }
       : {}),
@@ -82,7 +87,7 @@ export const roleService = {
   },
 
   async get(id: string): Promise<RoleDto> {
-    const role = await roleRepository.findById(id);
+    const role = await roleRepository.findWithHolders(id);
     if (!role) throw AppError.notFound('Role not found', { id });
     return toRoleDto(role, true);
   },
