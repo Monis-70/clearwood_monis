@@ -68,6 +68,15 @@ async function png(width: number, height: number, hex: string): Promise<Buffer> 
     .toBuffer();
 }
 
+/** A PNG signature the upload validator accepts, then a header no image decoder can read. */
+function unreadablePng(): Buffer {
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from(randomUUID()),
+    Buffer.alloc(2_048, 0x5a),
+  ]);
+}
+
 /** Audit writes are fire-and-forget, so assertions poll rather than read once. */
 async function eventually(read: () => Promise<number>, expected: (value: number) => boolean) {
   const deadline = Date.now() + 4000;
@@ -232,6 +241,30 @@ describe('POST /api/v1/admin/media/upload', () => {
       details: { fileName: 'scanned-swatch.png', declared: 'image/png', field: 'files' },
     });
     expect(await prisma.media.count()).toBe(before);
+  });
+
+  it('refuses an image no decoder can read with 422 MEDIA_UNPROCESSABLE naming it, and stores nothing (S5)', async () => {
+    const bytes = unreadablePng();
+    const stem = `warped-veneer-${randomUUID().slice(0, 8)}`;
+
+    const response = await request(app)
+      .post('/api/v1/admin/media/upload')
+      .set('Cookie', catalogManager.header)
+      .set('X-CSRF-Token', catalogManager.csrf)
+      .attach('files', bytes, `${stem}.png`);
+
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toMatchObject({
+      code: 'MEDIA_UNPROCESSABLE',
+      details: { field: 'files', fileName: `${stem}.png` },
+    });
+    expect(response.body.error.message).toContain(`"${stem}.png" could not be read as an image`);
+    // No asset (not even a FAILED one) and no file.
+    const checksum = createHash('sha256').update(bytes).digest('hex');
+    expect(await prisma.media.count({ where: { checksumSha256: checksum } })).toBe(0);
+    const now = new Date();
+    const month = `uploads/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, '0')}/`;
+    expect((await storage.list(month)).keys.filter((key) => key.includes(stem))).toEqual([]);
   });
 
   /** Both types are on the default allowlists; the image pipeline threw on them and answered 500. */
@@ -436,7 +469,7 @@ describe('a failed upload never poisons de-duplication (A-055)', () => {
     const [failed] = await rowsOf(bytes);
     expect(failed?.status).toBe('FAILED');
 
-    // Each attempt pauses after claiming the row, so both are in flight at once.
+    // Each attempt pauses while it decodes, before it claims the row, so both claim it at once.
     const realPrepare = imageProcessor.prepareOriginal.bind(imageProcessor);
     vi.spyOn(imageProcessor, 'prepareOriginal').mockImplementation(async (buffer, mime) => {
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -936,6 +969,48 @@ describe('replacing and reprocessing the file of an asset', () => {
       code: 'MEDIA_NOT_STORED',
       details: { id: never.id, name: 'never-stored.png' },
     });
+  });
+
+  it('refuses a new file no decoder can read with 422 MEDIA_UNPROCESSABLE, and leaves the asset as it was (S5)', async () => {
+    const asset = await uploadAs('steady-unreadable.png', '#2F6B5A');
+    const before = await stateOf(asset.id);
+    expect(before.row.status).toBe('READY');
+
+    const response = await replaceWith(asset.id, unreadablePng(), 'scanned-badly.png');
+
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toMatchObject({
+      code: 'MEDIA_UNPROCESSABLE',
+      details: { field: 'files', fileName: 'scanned-badly.png' },
+    });
+    const after = await stateOf(asset.id);
+    expect(after.row).toMatchObject({
+      status: 'READY',
+      path: before.row.path,
+      checksumSha256: before.row.checksumSha256,
+    });
+    expect(after.keys).toEqual(before.keys);
+    expect(after.files).toEqual(before.keys);
+  });
+
+  it('refuses to reprocess a stored file no decoder can read with 422 MEDIA_UNPROCESSABLE, changing nothing (S5)', async () => {
+    const asset = await uploadAs('stored-unreadable.png', '#6B5A2F');
+    const before = await stateOf(asset.id);
+    expect(before.keys.length).toBeGreaterThan(1);
+    // The stored original went bad on the disk.
+    await storage.put(before.row.path, unreadablePng());
+
+    const response = await reprocess(asset.id);
+
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toMatchObject({
+      code: 'MEDIA_UNPROCESSABLE',
+      details: { id: asset.id, fileName: 'stored-unreadable.png' },
+    });
+    const after = await stateOf(asset.id);
+    expect(after.row).toMatchObject({ status: 'READY', path: before.row.path });
+    expect(after.keys).toEqual(before.keys);
+    expect(after.files).toEqual(before.keys);
   });
 });
 

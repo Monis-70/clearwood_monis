@@ -161,8 +161,9 @@ registry.registerPath({
     'earlier upload failed (FAILED, or PROCESSING and silent for MEDIA_UPLOAD_STALE_SECONDS) are ' +
     'processed again into the same asset (201, `deduplicated: false`). 409 ' +
     'MEDIA_UPLOAD_IN_PROGRESS (details `id`, `name`) while another upload of the same bytes is ' +
-    'processing. A failed upload answers 5xx and leaves its asset FAILED with `processingError`. ' +
-    'Requires `media.asset.upload`.',
+    'processing. 422 MEDIA_UNPROCESSABLE (details `field` "files", `fileName`) for an image no ' +
+    'decoder can read: nothing is stored. A failed upload answers 5xx and leaves its asset FAILED ' +
+    'with `processingError`. Requires `media.asset.upload`.',
   responses: {
     201: jsonContent(
       successBodySchema(
@@ -178,6 +179,10 @@ registry.registerPath({
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,
+    422: jsonContent(
+      errorBodySchema,
+      'Validation failed, or MEDIA_UNPROCESSABLE: an image no decoder can read',
+    ),
   },
 });
 

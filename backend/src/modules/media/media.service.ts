@@ -84,6 +84,45 @@ export interface AttemptInput {
 /** Thrown inside an attempt whose row another writer moved on: it removed its own files. */
 class AttemptSuperseded extends Error {}
 
+/**
+ * S5 - an image its decoder cannot read is the file's fault, never the server's: refused with 422
+ * before anything is stored. The decoder's own words go to the log, never to the client.
+ */
+async function decodeOriginal(
+  buffer: Buffer,
+  mimeType: string,
+  refusal: () => AppError,
+): Promise<ProcessedOriginal> {
+  try {
+    return await imageProcessor.prepareOriginal(buffer, mimeType);
+  } catch (error) {
+    logger.warn({ err: error, mimeType }, 'an image could not be decoded, so it was refused');
+    throw refusal();
+  }
+}
+
+/** 422 for a file sent in the request (the multipart part `files`) that no decoder can read. */
+function unreadableFile(fileName: string): AppError {
+  return new AppError(
+    422,
+    'MEDIA_UNPROCESSABLE',
+    `"${fileName}" could not be read as an image. Open it in an image editor, save it again as ` +
+      'JPEG or PNG, and upload it again.',
+    { field: 'files', fileName },
+  );
+}
+
+/** 422 for an asset whose stored file no decoder can read: a reprocess has nothing to build from. */
+function unreadableStoredFile(media: MediaWithVariants): AppError {
+  return new AppError(
+    422,
+    'MEDIA_UNPROCESSABLE',
+    `The stored file of "${media.originalName}" could not be read as an image, so nothing was ` +
+      'changed. Replace its file.',
+    { id: media.id, fileName: media.originalName },
+  );
+}
+
 /** Files an attempt wrote and no row records: removed, never failing the caller (gc lists any left). */
 export async function removeFiles(keys: string[]): Promise<void> {
   const removable = keys.filter((key) => !key.startsWith('pending/'));
@@ -187,24 +226,25 @@ function uploadFailure(originalStored: boolean): string {
 }
 
 /**
- * A-055 - one upload attempt on a row it holds through its `pending/` key (`ownKey`): the original,
- * then the renditions and READY in one transaction, each step landing only while the attempt still
- * holds the row. On a failure every file it wrote is removed - except an original the row records,
- * so a reprocess can rebuild from it - and the row is FAILED with the reason, never left PROCESSING
- * for de-duplication to hand out; the error goes on to the caller. An attempt a later upload took
- * the row from stops with 409, leaving the row to that upload.
+ * A-055 - one upload attempt on a row it holds through its `pending/` key (`ownKey`), from an
+ * original already decoded: the original, then the renditions and READY in one transaction, each
+ * step landing only while the attempt still holds the row. On a failure every file it wrote is
+ * removed - except an original the row records, so a reprocess can rebuild from it - and the row is
+ * FAILED with the reason, never left PROCESSING for de-duplication to hand out; the error goes on to
+ * the caller. An attempt a later upload took the row from stops with 409, leaving the row to that
+ * upload.
  */
 async function runUpload(
   mediaId: string,
   ownKey: string,
   name: string,
   input: AttemptInput,
+  original: ProcessedOriginal,
 ): Promise<void> {
   const written: string[] = [];
   let stored: string | null = null;
 
   try {
-    const original = await imageProcessor.prepareOriginal(input.buffer, input.mimeType);
     const put = await putOriginal(mediaId, input, original);
     written.push(put.key);
     if (!(await mediaRepository.recordOriginal(mediaId, ownKey, originalColumns(put, original)))) {
@@ -344,13 +384,13 @@ function mediaChanged(media: MediaWithVariants): AppError {
 async function switchFiles(
   existing: MediaWithVariants,
   input: AttemptInput,
+  original: ProcessedOriginal,
   identity: Prisma.MediaUncheckedUpdateManyInput = {},
 ): Promise<void> {
   const written: string[] = [];
   let replaced: string[];
 
   try {
-    const original = await imageProcessor.prepareOriginal(input.buffer, input.mimeType);
     const put = await putOriginal(existing.id, input, original);
     written.push(put.key);
     const variants = await putRenditions(existing.id, input, original, written);
@@ -411,7 +451,8 @@ export const mediaService = {
    * (`deduplicated: true`). One whose upload failed, or stopped and fell silent, is taken over -
    * claimed by one predicated update, processed again under new keys and answered as a fresh
    * upload of the same asset, so anything already pointing at it is mended too. One another upload
-   * is processing right now is 409 MEDIA_UPLOAD_IN_PROGRESS.
+   * is processing right now is 409 MEDIA_UPLOAD_IN_PROGRESS. An image no decoder can read is 422
+   * MEDIA_UNPROCESSABLE, with nothing stored (S5).
    */
   async upload(input: UploadInput): Promise<MediaUploadResultDto> {
     const validated = await validateUpload({
@@ -425,6 +466,11 @@ export const mediaService = {
     if (existing?.status === 'READY') {
       return { media: toMediaDto(existing), deduplicated: true };
     }
+
+    // Decoded before anything is written: not a row, a folder or a file for an unreadable image.
+    const original = await decodeOriginal(validated.buffer, validated.mimeType, () =>
+      unreadableFile(validated.fileName),
+    );
 
     // A takeover keeps the row's folder unless this upload names one.
     const folder = input.folderId
@@ -482,13 +528,19 @@ export const mediaService = {
       mediaId = created.id;
     }
 
-    await runUpload(mediaId, ownKey, validated.fileName, {
-      buffer: validated.buffer,
-      mimeType: validated.mimeType,
-      // New keys for a takeover, so nothing collides with what the failed attempt left.
-      fileName: existing ? revisedFileName(validated.fileName) : validated.fileName,
-      folderPath,
-    });
+    await runUpload(
+      mediaId,
+      ownKey,
+      validated.fileName,
+      {
+        buffer: validated.buffer,
+        mimeType: validated.mimeType,
+        // New keys for a takeover, so nothing collides with what the failed attempt left.
+        fileName: existing ? revisedFileName(validated.fileName) : validated.fileName,
+        folderPath,
+      },
+      original,
+    );
 
     if (existing) {
       await deleteStaleKeys(mediaId, previousKeys);
@@ -537,7 +589,8 @@ export const mediaService = {
 
   /**
    * Keeps the same media id (and therefore every reference) while swapping the bytes - all or
-   * nothing: until the new files are all stored the asset keeps its old ones (A-055 class).
+   * nothing: until the new files are all stored the asset keeps its old ones (A-055 class). A new
+   * file no decoder can read is 422 MEDIA_UNPROCESSABLE, and the asset is untouched (S5).
    */
   async replace(
     id: string,
@@ -549,6 +602,9 @@ export const mediaService = {
 
     const validated = await validateUpload(file);
     const checksum = sha256(validated.buffer);
+    const original = await decodeOriginal(validated.buffer, validated.mimeType, () =>
+      unreadableFile(validated.fileName),
+    );
 
     await switchFiles(
       existing,
@@ -558,6 +614,7 @@ export const mediaService = {
         fileName: revisedFileName(validated.fileName),
         folderPath: existing.folder,
       },
+      original,
       {
         mimeType: validated.mimeType,
         kind: validated.kind,
@@ -576,7 +633,8 @@ export const mediaService = {
   /**
    * Re-runs the pipeline from the stored original - after a preset change, or to rebuild an asset
    * whose renditions failed. All or nothing, like a replace. An upload whose file was never stored
-   * has nothing to rebuild from: 409 MEDIA_NOT_STORED.
+   * has nothing to rebuild from: 409 MEDIA_NOT_STORED; a stored file no decoder can read is 422
+   * MEDIA_UNPROCESSABLE (S5).
    */
   async reprocess(id: string): Promise<MediaAssetDto> {
     const existing = await mediaRepository.findById(id, true);
@@ -593,12 +651,19 @@ export const mediaService = {
     }
 
     const buffer = await storage.get(existing.path);
-    await switchFiles(existing, {
-      buffer,
-      mimeType: existing.mimeType,
-      fileName: revisedFileName(existing.originalName),
-      folderPath: existing.folder,
-    });
+    const original = await decodeOriginal(buffer, existing.mimeType, () =>
+      unreadableStoredFile(existing),
+    );
+    await switchFiles(
+      existing,
+      {
+        buffer,
+        mimeType: existing.mimeType,
+        fileName: revisedFileName(existing.originalName),
+        folderPath: existing.folder,
+      },
+      original,
+    );
     await invalidateUsersOf([id]);
 
     const media = await mediaRepository.findById(id);
