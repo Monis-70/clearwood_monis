@@ -178,7 +178,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/shipments`,
   tags: ['Admin fulfilment'],
   summary: 'Admin: list shipments',
-  description: `\`from\` and \`to\` filter on when the shipment was drafted. ${IST_DATE_FILTERS}`,
+  description:
+    `\`from\` and \`to\` filter on when the shipment was drafted. ${IST_DATE_FILTERS} \`awb\` ` +
+    'and `q` find a docket typed in any case (dockets are stored upper-cased since B4), and one ' +
+    'stored before B4 typed as it was stored.',
   security: [{ adminBearer: [] }],
   request: { query: adminShipmentListQuerySchema },
   responses: {

@@ -347,6 +347,31 @@ describe('the admin shipment queue', () => {
     expect((await queue({ courier: run, from: iso(last + 1) })).meta.total).toBe(0);
   });
 
+  it('finds a docket typed in any case, and one stored before B4 as it was stored', async () => {
+    const run = tag();
+    const order = await paidOrder(2);
+    // Since B4 a docket is stored trimmed and upper-cased.
+    const current = await draft(order, 1);
+    await docket(current, `QDL ${run}`, 'Own truck');
+    // One stored before B4 kept the case it was typed in; the column compares bytes.
+    const legacy = await draft(order, 1);
+    await docket(legacy, `QOLD-${run}`, 'Own truck');
+    const stored = `qold-${run.toLowerCase()}`;
+    await prisma.shipment.update({
+      where: { shipmentNumber: legacy },
+      data: { awbNumber: stored },
+    });
+
+    expect((await queue({ awb: `qdl ${run.toLowerCase()}` })).numbers).toEqual([current]);
+    expect((await queue({ q: `dl ${run.toLowerCase()}` })).numbers).toEqual([current]);
+    expect((await queue({ awb: stored })).numbers).toEqual([legacy]);
+    expect((await queue({ q: stored.slice(1) })).numbers).toEqual([legacy]);
+    // Both filters at once still narrow to the one parcel both hold.
+    expect(
+      (await queue({ awb: `qdl ${run.toLowerCase()}`, q: order.orderNumber })).numbers,
+    ).toEqual([current]);
+  });
+
   it('reads a date-only from and to as whole IST days (A-082 class)', async () => {
     const order = await paidOrder(2);
     const march = await draft(order, 1);

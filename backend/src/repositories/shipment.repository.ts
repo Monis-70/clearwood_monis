@@ -3,6 +3,7 @@ import type { Prisma } from '@prisma/client';
 import type { AdminShipmentListQuery, NdrListQuery } from '@shared/schemas/fulfilment';
 
 import { prisma } from '../config/prisma';
+import { awbSpellings } from '../modules/fulfilment/awbNumber';
 import { VOID_STATUSES } from '../modules/fulfilment/shipmentStateMachine';
 
 import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
@@ -202,12 +203,15 @@ export const shipmentRepository = {
   },
 
   async listForAdmin(query: AdminShipmentListQuery): Promise<PageResult<ShipmentWithDetail>> {
+    // A docket typed in any case, or as a docket stored before B4 was stored (`awbSpellings`).
+    const awbHolding = (typed: string): Prisma.ShipmentWhereInput[] =>
+      awbSpellings(typed).map((spelling) => ({ awbNumber: { contains: spelling } }));
+
     const where: Prisma.ShipmentWhereInput = {
       ...(query.status ? { status: query.status } : {}),
       ...(query.direction ? { direction: query.direction } : {}),
       ...(query.providerCode ? { providerCode: query.providerCode } : {}),
       ...(query.courier ? { providerCourierName: { contains: query.courier } } : {}),
-      ...(query.awb ? { awbNumber: { contains: query.awb } } : {}),
       ...(query.orderNumber ? { order: { orderNumber: { contains: query.orderNumber } } } : {}),
       ...(query.from || query.to
         ? {
@@ -218,15 +222,20 @@ export const shipmentRepository = {
             },
           }
         : {}),
-      ...(query.q
-        ? {
-            OR: [
-              { shipmentNumber: { contains: query.q } },
-              { awbNumber: { contains: query.q } },
-              { order: { orderNumber: { contains: query.q } } },
-            ],
-          }
-        : {}),
+      AND: [
+        ...(query.awb ? [{ OR: awbHolding(query.awb) }] : []),
+        ...(query.q
+          ? [
+              {
+                OR: [
+                  { shipmentNumber: { contains: query.q } },
+                  ...awbHolding(query.q),
+                  { order: { orderNumber: { contains: query.q } } },
+                ],
+              },
+            ]
+          : []),
+      ],
     };
 
     const [items, total] = await Promise.all([
