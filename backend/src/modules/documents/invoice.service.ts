@@ -173,6 +173,20 @@ interface Issued {
   created: boolean;
 }
 
+/** A-079 - what `npm run documents:backfill-invoice-keys` did (on a dry run: would do). */
+export interface InvoiceKeyBackfill {
+  applied: boolean;
+  /** Orders looked at: each has a tax invoice that carries no key. */
+  checked: number;
+  /** The invoice keyed for each order: its earliest. */
+  keyed: { orderNumber: string; documentNumber: string | null }[];
+  /** Orders with more than one tax invoice, every one listed, the earliest (the keyed) first. */
+  duplicates: { orderNumber: string; documentNumbers: (string | null)[] }[];
+  failures: { orderNumber: string; error: string }[];
+  /** Stopped at its limit with orders left: run it again. */
+  more: boolean;
+}
+
 /** An invoice is a demand for money that has been agreed; a draft has agreed nothing. */
 function assertInvoiceable(status: string): void {
   if (!INVOICEABLE_ORDER_STATUSES.includes(status)) {
@@ -551,6 +565,84 @@ export const invoiceService = {
   /** A-079 - what a document's PDF prints, as frozen at its issue; null before A-079. */
   frozenData(document: { dataJson: string | null }): InvoiceDocumentData | null {
     return documentDataColumn.parseOrNull(document.dataJson);
+  },
+
+  /**
+   * A-079 - `npm run documents:backfill-invoice-keys`. The release of A-079 keys every tax invoice
+   * it issues (`taxInvoiceOrderId`, unique); those issued before it, and by the previous release
+   * while it deployed, carry no key. This keys the earliest tax invoice of each order that has none
+   * keyed (one fenced update each) and lists every order with more than one: the later invoice is
+   * a duplicate of the same supply, which the accountant cancels with a credit note for its full
+   * value, prepared by hand (the credit-note route issues notes against refunds only).
+   *
+   * A dry run (`apply: false`) changes nothing. Batched by order id, at most `limit` orders a run
+   * (`more` asks for another); a second run keys nothing and lists the same duplicates.
+   */
+  async backfillInvoiceKeys(options: {
+    apply: boolean;
+    batch?: number;
+    limit?: number;
+  }): Promise<InvoiceKeyBackfill> {
+    const batch = options.batch ?? 500;
+    const limit = options.limit ?? 10_000;
+    const report: InvoiceKeyBackfill = {
+      applied: options.apply,
+      checked: 0,
+      keyed: [],
+      duplicates: [],
+      failures: [],
+      more: false,
+    };
+    let after: string | undefined;
+
+    while (report.checked < limit) {
+      const orderIds = await documentRepository.ordersWithUnkeyedInvoices(
+        Math.min(batch, limit - report.checked),
+        after,
+      );
+      if (orderIds.length === 0) break;
+
+      for (const orderId of orderIds) {
+        report.checked += 1;
+        const invoices = await documentRepository.taxInvoicesOf(orderId);
+        const earliest = invoices[0];
+        if (!earliest) continue;
+        const orderNumber = earliest.order.orderNumber;
+
+        if (invoices.length > 1) {
+          report.duplicates.push({
+            orderNumber,
+            documentNumbers: invoices.map((invoice) => invoice.documentNumber),
+          });
+        }
+        if (invoices.some((invoice) => invoice.taxInvoiceOrderId !== null)) continue;
+
+        const entry = { orderNumber, documentNumber: earliest.documentNumber };
+        if (!options.apply) {
+          report.keyed.push(entry);
+          continue;
+        }
+        try {
+          if (await documentRepository.keyTaxInvoice(earliest.id, orderId)) {
+            report.keyed.push(entry);
+          }
+        } catch (error) {
+          // Keyed meanwhile on another of its invoices: nothing is left to do for this order.
+          if (collidesOn(error, 'taxInvoiceOrderId')) continue;
+          report.failures.push({
+            orderNumber,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      after = orderIds[orderIds.length - 1];
+    }
+
+    report.more =
+      report.checked >= limit &&
+      (await documentRepository.ordersWithUnkeyedInvoices(1, after)).length > 0;
+    return report;
   },
 
   /* ---------------------------------------------------------- rendering */

@@ -726,9 +726,83 @@ describe('one tax invoice per order, numbered without a gap (A-079)', () => {
       totalPaise: refund.amountPaise,
     });
   });
-});
 
-/* --------------------------------------------------------- credit notes */
+  /* ---- npm run documents:backfill-invoice-keys: the invoices issued before A-079 ---- */
+
+  it('keys the earliest tax invoice of each order issued before A-079, lists an order with two, and changes nothing the second time', async () => {
+    const a = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const b = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const c = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const orders = [a, b, c];
+    const first = await invoiceService.issueInvoice(a.orderNumber);
+    const second = await invoiceService.issueInvoice(b.orderNumber);
+    const third = await invoiceService.issueInvoice(c.orderNumber);
+
+    // As the previous release left them, keyless, and order C with a second invoice from a race.
+    await prisma.orderDocument.updateMany({
+      where: { id: { in: [first.id, second.id, third.id] } },
+      data: { taxInvoiceOrderId: null },
+    });
+    const duplicate = await prisma.orderDocument.create({
+      data: {
+        orderId: c.orderId,
+        type: 'TAX_INVOICE',
+        documentNumber: `${third.documentNumber}-RACE`,
+        storageKey: `${third.storageKey}.race`,
+        checksum: 'ab'.repeat(32),
+        totalPaise: third.totalPaise,
+        taxPaise: third.taxPaise,
+        issuedAt: new Date(third.issuedAt.getTime() + 1_000),
+      },
+    });
+
+    const ours = new Set(orders.map((order) => order.orderNumber));
+    const mine = <T extends { orderNumber: string }>(rows: T[]) =>
+      rows.filter((row) => ours.has(row.orderNumber));
+    const keys = async () =>
+      new Map(
+        (
+          await prisma.orderDocument.findMany({
+            where: { orderId: { in: orders.map((order) => order.orderId) } },
+            orderBy: { id: 'asc' },
+            select: { id: true, taxInvoiceOrderId: true },
+          })
+        ).map((row) => [row.id, row.taxInvoiceOrderId]),
+      );
+    const duplicates = [
+      {
+        orderNumber: c.orderNumber,
+        documentNumbers: [third.documentNumber, duplicate.documentNumber],
+      },
+    ];
+
+    const dry = await invoiceService.backfillInvoiceKeys({ apply: false });
+    // G1: three orders to key and one listed twice, so "changes nothing" below has a subject.
+    expect(mine(dry.keyed).map((row) => row.documentNumber)).toEqual(
+      expect.arrayContaining([first.documentNumber, second.documentNumber, third.documentNumber]),
+    );
+    expect(mine(dry.keyed)).toHaveLength(3);
+    expect(mine(dry.duplicates)).toEqual(duplicates);
+    expect([...(await keys()).values()]).toEqual([null, null, null, null]);
+    expect((await invoiceService.backfillInvoiceKeys({ apply: false, limit: 1 })).more).toBe(true);
+
+    // One order a page, so the paging is walked too.
+    const applied = await invoiceService.backfillInvoiceKeys({ apply: true, batch: 1 });
+    expect(applied.failures).toEqual([]);
+    expect(mine(applied.keyed)).toHaveLength(3);
+    const keyed = await keys();
+    expect(keyed.get(first.id)).toBe(a.orderId);
+    expect(keyed.get(second.id)).toBe(b.orderId);
+    // The earliest of the two keeps the key; the later one stays a listed duplicate.
+    expect(keyed.get(third.id)).toBe(c.orderId);
+    expect(keyed.get(duplicate.id)).toBeNull();
+
+    const again = await invoiceService.backfillInvoiceKeys({ apply: true });
+    expect(mine(again.keyed)).toEqual([]);
+    expect(mine(again.duplicates)).toEqual(duplicates);
+    expect(await keys()).toEqual(keyed);
+  });
+});
 
 describe('the documents module reaches the database only through repositories (R1)', () => {
   it('opens no Prisma client of its own', () => {
@@ -743,6 +817,8 @@ describe('the documents module reaches the database only through repositories (R
     expect(offenders, 'read and write through src/repositories instead').toEqual([]);
   });
 });
+
+/* --------------------------------------------------------- credit notes */
 
 describe('credit notes', () => {
   it('issues one that equals its refund, and only one', async () => {

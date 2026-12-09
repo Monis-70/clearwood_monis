@@ -68,6 +68,47 @@ export const documentRepository = {
     return count === 1;
   },
 
+  /**
+   * A-079 - the orders, by id after `after`, that have a tax invoice carrying no
+   * `taxInvoiceOrderId` (issued before A-079, or by the previous release while it deployed).
+   */
+  async ordersWithUnkeyedInvoices(limit: number, after?: string): Promise<string[]> {
+    const rows = await prisma.orderDocument.groupBy({
+      by: ['orderId'],
+      where: {
+        type: 'TAX_INVOICE',
+        taxInvoiceOrderId: null,
+        ...(after ? { orderId: { gt: after } } : {}),
+      },
+      orderBy: { orderId: 'asc' },
+      take: limit,
+    });
+    return rows.map((row) => row.orderId);
+  },
+
+  /** An order's tax invoices, the earliest first (one, unless an old race issued two). */
+  taxInvoicesOf(orderId: string) {
+    return prisma.orderDocument.findMany({
+      where: { orderId, type: 'TAX_INVOICE' },
+      orderBy: [{ issuedAt: 'asc' }, { id: 'asc' }],
+      select: {
+        id: true,
+        documentNumber: true,
+        taxInvoiceOrderId: true,
+        order: { select: { orderNumber: true } },
+      },
+    });
+  },
+
+  /** A-079 - keys an order's tax invoice, fenced on it carrying no key yet; false when it did. */
+  async keyTaxInvoice(id: string, orderId: string): Promise<boolean> {
+    const { count } = await prisma.orderDocument.updateMany({
+      where: { id, type: 'TAX_INVOICE', taxInvoiceOrderId: null },
+      data: { taxInvoiceOrderId: orderId },
+    });
+    return count === 1;
+  },
+
   /** Every stored document's key, for the one-off `documents:privatise` audit. */
   async listStorageKeys(): Promise<string[]> {
     const rows = await prisma.orderDocument.findMany({
