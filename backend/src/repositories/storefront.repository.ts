@@ -217,13 +217,17 @@ export type ProductCardRow = Prisma.ProductGetPayload<{ select: typeof cardInclu
 export const storefrontRepository = {
   /* ------------------------------------------------------------- indexing */
 
+  /**
+   * A page of the rebuild: keyset on the id, strictly after `afterId` (A-206 class). Never a
+   * Prisma cursor with `skip: 1`: a product unpublished while the rebuild runs leaves the filter,
+   * and the cursor would then skip the product after it.
+   */
   findIndexable(afterId: string | null, take: number): Promise<ProductForIndex[]> {
     return prisma.product.findMany({
-      where: searchableWhere(),
+      where: { ...searchableWhere(), ...(afterId ? { id: { gt: afterId } } : {}) },
       include: indexInclude,
       orderBy: { id: 'asc' },
       take,
-      ...(afterId ? { cursor: { id: afterId }, skip: 1 } : {}),
     });
   },
 

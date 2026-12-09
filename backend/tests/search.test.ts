@@ -2,6 +2,7 @@ import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { search, storage } from '../src/container';
 import type {
@@ -18,6 +19,7 @@ import { adminJobsJob } from '../src/jobs/definitions';
 import { runJob } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
+import { searchableWhere } from '../src/repositories/storefront.repository';
 
 /**
  * Prompt 7 — the search driver, relevance, synonyms, the index write paths and the analytics
@@ -499,6 +501,47 @@ describe('indexing', () => {
     expect(first.processed).toBe(second.processed);
     expect(second.written).toBe(0);
     expect(second.failed).toBe(0);
+  });
+
+  it('pages on the id, so a product unpublished during a rebuild skips none after it (A-206 class)', async () => {
+    const searchable = (
+      await prisma.product.findMany({
+        where: searchableWhere(),
+        select: { id: true },
+        orderBy: { id: 'asc' },
+      })
+    ).map((row) => row.id);
+    // Two pages at least after the one that loses its product.
+    expect(searchable.length).toBeGreaterThan(4);
+
+    const batch = env.SEARCH_INDEX_BATCH;
+    (env as { SEARCH_INDEX_BATCH: number }).SEARCH_INDEX_BATCH = 2;
+    const built = vi.spyOn(searchIndexerService, 'buildProductDocument');
+    const pageEnd = searchable[1]!;
+    const unpublished = await prisma.product.findUniqueOrThrow({ where: { id: pageEnd } });
+
+    try {
+      await searchIndexerService.reindexAll('PRODUCT', async (processed) => {
+        if (processed !== 2) return;
+        // The first page's last product is unpublished while the rebuild runs (a direct write:
+        // the publish gate is not what this test is about).
+        await prisma.product.update({ where: { id: pageEnd }, data: { status: 'DRAFT' } });
+      });
+
+      const ids = built.mock.calls.map(([product]) => product.id);
+      // Every product searchable when the rebuild began was built, once, the next page's first
+      // included.
+      expect(ids).toContain(searchable[2]);
+      expect([...ids].sort()).toEqual([...searchable].sort());
+    } finally {
+      built.mockRestore();
+      (env as { SEARCH_INDEX_BATCH: number }).SEARCH_INDEX_BATCH = batch;
+      await prisma.product.update({
+        where: { id: pageEnd },
+        data: { status: unpublished.status, publishedAt: unpublished.publishedAt },
+      });
+      await searchIndexerService.indexProduct(pageEnd);
+    }
   });
 });
 
