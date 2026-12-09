@@ -662,6 +662,23 @@ key too). The purge finds a guest's lists by age through it (`customerId` NULL).
 - After deploying: nothing to run.
 - Rollback: create `Wishlist_customerId_idx` on (`customerId`) again, then drop the new index.
 
+## 4ac. Fulfilment correctness (production program Phases 4–5, Part B; AUDIT A-041, A-043, A-085, A-088, A-090, UX-46) - no migration
+
+No schema change. Deploy-relevant behaviour only:
+
+- `RefundItem.withdrawnQty` (4v) gets a second writer. The move that voids a forward parcel (cancelled, back with us, lost) writes there the units it carried that live refunds already paid back, in its transaction under the order's lock. Existing rows are unchanged.
+- A hand-arranged parcel's tracking link is stored in `Shipment.providerMetadataJson` (`jsonColumn`, key `trackingUrl`).
+- Customer order messages are `OutboxEvent` rows with topic `notification.order`. An earlier release never claims that topic.
+- Orders left SHIPPED or READY_TO_SHIP by an earlier RTO or LOST are re-derived the next time one of their parcels moves or a refund is booked. None changes at deploy.
+- **After deploying:** run `npm run ndr:settle --workspace backend`. This is a dry run listing NDRs left OPEN, ACTION_REQUESTED or RTO on parcels already DELIVERED, RTO_DELIVERED, CANCELLED or LOST. Then run `npm run ndr:settle --workspace backend -- --apply`, and repeat while it prints `more: true`. A second run finds none. Exit 1 names failures in `failures`.
+- **Rollback:** redeploy the previous release; there is nothing to undo in the schema.
+  - Withdrawn units stay; the previous release reads them the same way.
+  - Settled NDRs stay settled.
+  - PENDING `notification.order` rows wait until this release returns. Delete them only if it will not return: `DELETE FROM OutboxEvent WHERE topic = 'notification.order' AND status = 'PENDING'`.
+  - Tracking links stay in `providerMetadataJson`, where the previous release ignores them.
+
+Also in Part B, no migration either: A-205 reads the order's history before a move to DELIVERED; A-206 changes how `npm run orders:refund-status` pages.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
