@@ -26,10 +26,11 @@ import {
 import { paymentAdminService } from '../payments/paymentAdmin.service';
 import { refundStatusFromProvider } from '../payments/paymentStates';
 import { splitService } from '../payments/split/split.service';
+import { couponRedemptionService } from '../pricing/coupon.redemption.service';
 
 import { checkoutService, type ConfirmationOutcome } from './checkout.service';
 import { runFollowUpNow } from './orderFollowUp.service';
-import { COMMITTED_STATUSES, isTerminal } from './orderStateMachine';
+import { COMMITTED_STATUSES, isTerminal, RELEASING_STATUSES } from './orderStateMachine';
 
 /**
  * The safety net.
@@ -267,6 +268,23 @@ export const reconciliationService = {
       report.orphanReservations = await stockReservationRepository.countOrphans(
         new Date(now.getTime() - STALE_DRAFT_MS),
       );
+
+      // L5 - a coupon slot a closed order still holds (its release failed after the close) goes
+      // back too: nothing else ever releases it, and a limited coupon would lose the use for good.
+      for (const hold of await stockReservationRepository.couponHoldsOfClosedOrders(
+        RELEASING_STATUSES,
+        limit,
+      )) {
+        await keepAlive();
+        await couponRedemptionService
+          .release(hold.id)
+          .catch((error: unknown) =>
+            logger.error(
+              { err: error, redemptionId: hold.id, orderId: hold.orderId },
+              'a coupon slot a closed order holds could not be given back; tried again next run',
+            ),
+          );
+      }
     });
 
     // A-027 - a DRAFT order is a placement in flight; one this old died before it finished (only

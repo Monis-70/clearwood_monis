@@ -553,7 +553,8 @@ Content-Type: application/json
 ### and `unreachable` count the orders kept and the ones Razorpay could not be asked about. Then
 ### it reports captured-without-transfers, allocation mismatches and orphan reservations. It also
 ### turns the stock hold of a confirmed order whose consume failed into its sale (A-010);
-### whatever still fails is listed under `stock` in GET {{api}}/admin/payments/attention.
+### whatever still fails is listed under `stock` in GET {{api}}/admin/payments/attention. A coupon
+### slot a closed order still holds (its release failed after the close) is given back (L5).
 ### A-040: orders closed while unpaid inside the capture window are asked about too
 ### (`closedChecked`); money Razorpay captured for one is recorded and its refund asked for
 ### (`refundsRequested`); a captured payment whose split owes Route legs it does not have is listed

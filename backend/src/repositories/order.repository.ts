@@ -704,6 +704,22 @@ export const stockReservationRepository = {
       take: limit,
     });
   },
+
+  /**
+   * L5 - coupon slots still RESERVED by an order closed in one of `statuses`: its release failed
+   * after the close. Oldest first, a bounded batch; what reconciliation gives back.
+   */
+  couponHoldsOfClosedOrders(
+    statuses: readonly string[],
+    limit = 100,
+  ): Promise<{ id: string; orderId: string }[]> {
+    return prisma.$queryRaw<{ id: string; orderId: string }[]>`
+      SELECT r.id AS id, r.orderId AS orderId
+      FROM CouponRedemption r JOIN \`Order\` o ON o.id = r.orderId
+      WHERE r.status = 'RESERVED' AND o.status IN (${Prisma.join([...statuses])})
+      ORDER BY r.reservedAt ASC
+      LIMIT ${limit}`;
+  },
 };
 
 /* --------------------------------------------------------- checkout sessions */

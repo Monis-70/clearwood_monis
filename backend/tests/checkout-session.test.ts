@@ -1472,6 +1472,43 @@ describe('coupon redemptions', () => {
     ).toBe('CONVERTED');
   });
 
+  it('gives a coupon slot back from a closed order whose release failed, at the next reconciliation (L5, S2)', async () => {
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: `ORPHAN${TAG}`.toUpperCase(),
+        name: 'Orphan slot',
+        type: 'FIXED',
+        valuePaise: 10_000,
+        usageLimit: 5,
+        isStackable: true,
+      },
+    });
+    const ready = await readySession('choti-balcony-set', { couponCode: coupon.code });
+    const placed = await place(ready.shopper, ready.session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const orderId = placed.body.data.orderId as string;
+    const usedCount = async () =>
+      (await prisma.coupon.findUniqueOrThrow({ where: { id: coupon.id } })).usedCount;
+    expect(await usedCount()).toBe(1);
+
+    // The shopper gives up, and the database refuses the coupon's release.
+    vi.spyOn(couponRedemptionService, 'release').mockRejectedValueOnce(
+      new Error('Lock wait timeout exceeded; try restarting transaction'),
+    );
+    const abandoned = await ready.shopper.post(`/checkout/${ready.session.id}/abandon`, {});
+    expect(abandoned.status, JSON.stringify(abandoned.body)).toBe(200);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: orderId } })).status).toBe(
+      'PAYMENT_FAILED',
+    );
+    const redemption = () => prisma.couponRedemption.findFirstOrThrow({ where: { orderId } });
+    expect((await redemption()).status).toBe('RESERVED');
+
+    await reconciliationService.run();
+
+    expect((await redemption()).status).toBe('RELEASED');
+    expect(await usedCount()).toBe(0);
+  });
+
   it('shows the admin each redemption of a coupon as it moves from reserved to confirmed', async () => {
     const coupon = await prisma.coupon.create({
       data: {

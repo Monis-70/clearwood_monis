@@ -753,7 +753,8 @@ registry.registerPath({
     'order is asked about again after the hold minutes or when its window ends, whichever is ' +
     'sooner (`waiting`); one Razorpay could not be asked about is left as it is (`unreachable`). ' +
     'Also reports ledger anomalies, verifies refunds held for verification, and turns the stock ' +
-    'hold of a confirmed order whose consume failed into its sale (A-010). A-040: orders closed ' +
+    'hold of a confirmed order whose consume failed into its sale (A-010); a coupon slot a ' +
+    'closed order still holds (its release failed) is given back (L5). A-040: orders closed ' +
     'while unpaid inside the capture window are asked about too (`closedChecked`), and money ' +
     'Razorpay captured for one is recorded and its refund asked for (`refundsRequested`); a ' +
     'captured payment whose split owes Route legs it does not have is listed ' +
