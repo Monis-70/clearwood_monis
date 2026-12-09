@@ -566,12 +566,14 @@ describe('a parcel lists exactly the actions its routes accept (D10)', () => {
 
 let returnOrder: OrderFixture;
 
-type ReturnStep = 'APPROVE' | 'REJECT' | 'RECEIVE' | 'INSPECT' | 'COMPLETE' | 'CLAIM' | 'STALE';
+type ReturnStep =
+  'APPROVE' | 'REJECT' | 'RECEIVE' | 'INSPECT' | 'COMPLETE' | 'CANCEL' | 'CLAIM' | 'STALE';
 
 const RETURN_PATHS: [string, ReturnStep[]][] = [
   ['REQUESTED', []],
   ['APPROVED', ['APPROVE']],
   ['REJECTED', ['REJECT']],
+  ['CANCELLED', ['APPROVE', 'CANCEL']],
   ['RECEIVED', ['APPROVE', 'RECEIVE']],
   ['INSPECTED', ['APPROVE', 'RECEIVE', 'INSPECT']],
   ['COMPLETING (in progress)', ['APPROVE', 'RECEIVE', 'INSPECT', 'CLAIM']],
@@ -596,6 +598,8 @@ function attemptReturn(returnNumber: string, action: ReturnAction, returnItemId:
       return post(`${path}/complete`, {});
     case 'UPDATE_PICKUP':
       return post(`${path}/pickup`, { pickupBy: 'Our van', pickupAt: '2026-12-12' });
+    case 'CANCEL':
+      return post(`${path}/cancel`, { note: 'The customer keeps it' });
   }
 }
 

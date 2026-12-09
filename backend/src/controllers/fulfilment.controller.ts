@@ -11,6 +11,7 @@ import type {
   RefundPreviewInput,
   RefundRequestInput,
   ReturnApproveInput,
+  ReturnCancelInput,
   ReturnCreateInput,
   ReturnInspectInput,
   ReturnPickupInput,
@@ -307,6 +308,17 @@ export const adminReturnController = {
     );
 
     ok(res, returnService.toAdminDto(request));
+  },
+
+  /** D2 - the customer no longer sends the goods; its audit row is written with it (WARNING). */
+  async cancel(req: Request, res: Response): Promise<void> {
+    const { returnNumber } = req.params as { returnNumber: string };
+    const { note } = req.body as ReturnCancelInput;
+
+    ok(
+      res,
+      returnService.toAdminDto(await returnService.cancel(returnNumber, adminActor(req), note)),
+    );
   },
 
   async complete(req: Request, res: Response): Promise<void> {

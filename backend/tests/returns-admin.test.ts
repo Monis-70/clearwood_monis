@@ -549,3 +549,48 @@ describe('staff record who collects a return and when (D2)', () => {
     expect((await returnRepository.findById(raised.id))!.pickupBy).toBeNull();
   });
 });
+
+/* -------------------------------------------------- D2: staff cancel a return */
+
+describe('staff cancel a return the customer no longer sends (D2)', () => {
+  it('cancels an approved return, audited with the note, and the order is delivered again', async () => {
+    const order = await deliveredOrder(1);
+    const raised = await raise(order, 1);
+    await post(`/returns/${enc(raised.returnNumber)}/approve`, {});
+
+    const cancelled = await post(`/returns/${enc(raised.returnNumber)}/cancel`, {
+      note: 'The customer rang: keeping the bench after all',
+    });
+
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    expect(cancelled.body.data.status).toBe('CANCELLED');
+    expect(cancelled.body.data.allowedActions).toEqual([]);
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('DELIVERED');
+
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { entity: 'ReturnRequest', entityId: raised.id, action: 'UPDATE' },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(audit.severity).toBe('WARNING');
+    expect(JSON.parse(audit.changesJson!)).toMatchObject({
+      before: { status: 'APPROVED' },
+      after: { status: 'CANCELLED', note: 'The customer rang: keeping the bench after all' },
+    });
+  });
+
+  it('refuses to cancel a return whose goods are back with us', async () => {
+    const order = await deliveredOrder(1);
+    const raised = await raise(order, 1);
+    await post(`/returns/${enc(raised.returnNumber)}/approve`, {});
+    await post(`/returns/${enc(raised.returnNumber)}/receive`, {});
+
+    const refused = await post(`/returns/${enc(raised.returnNumber)}/cancel`, {});
+
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error).toMatchObject({
+      code: 'RETURN_TRANSITION_INVALID',
+      details: { from: 'RECEIVED', to: 'CANCELLED' },
+    });
+    expect((await returnRepository.findById(raised.id))!.status).toBe('RECEIVED');
+  });
+});

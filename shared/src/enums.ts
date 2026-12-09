@@ -529,7 +529,8 @@ export const isReturnStatus = guard(RETURN_STATUSES);
  * return), from the return table: APPROVE, REJECT, RECEIVE, INSPECT and COMPLETE, each the `POST
  * /admin/returns/{returnNumber}/…` route of that name (`receive` for RECEIVE). UPDATE_PICKUP (D2):
  * `POST /admin/returns/{returnNumber}/pickup` - who collects the goods and when, while the return
- * is open (not once its completion is claimed).
+ * is open (not once its completion is claimed). CANCEL (D2): `POST
+ * /admin/returns/{returnNumber}/cancel` - the customer no longer sends it, until it is received.
  */
 export const RETURN_ACTIONS = [
   'APPROVE',
@@ -538,6 +539,7 @@ export const RETURN_ACTIONS = [
   'INSPECT',
   'COMPLETE',
   'UPDATE_PICKUP',
+  'CANCEL',
 ] as const;
 export type ReturnAction = (typeof RETURN_ACTIONS)[number];
 export const ReturnAction = enumFrom(RETURN_ACTIONS);

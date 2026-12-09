@@ -20,6 +20,7 @@ import {
   refundPreviewSchema,
   refundRequestSchema,
   returnApproveSchema,
+  returnCancelSchema,
   returnCreateSchema,
   returnInspectSchema,
   returnNumberParamSchema,
@@ -607,6 +608,28 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
+  path: `${ADMIN_PREFIX}/returns/{returnNumber}/cancel`,
+  tags: ['Admin returns'],
+  summary: 'Admin: cancel a return the customer no longer sends (D2)',
+  description:
+    'Until the goods are received (CANCEL in its `allowedActions`: REQUESTED, APPROVED, ' +
+    'PICKUP_SCHEDULED, IN_TRANSIT). Later, or twice, 409 RETURN_TRANSITION_INVALID; decided on a ' +
+    'status someone changed since, 409 RETURN_CHANGED. In one transaction with its audit row ' +
+    '(WARNING, with `note`) and the order\u2019s move: back to DELIVERED when no other return is ' +
+    'open, or RETURNED when one was completed.',
+  security: [{ adminBearer: [] }],
+  request: {
+    ...returnNumberParam,
+    body: { content: { 'application/json': { schema: returnCancelSchema } } },
+  },
+  responses: {
+    ...commonErrorResponses,
+    200: jsonContent(successBodySchema(returnSchema), 'Return cancelled'),
+  },
+});
+
+registry.registerPath({
+  method: 'post',
   path: `${ADMIN_PREFIX}/returns/{returnNumber}/complete`,
   tags: ['Admin returns'],
   summary: 'Admin: close the return, restock and raise the refund',
@@ -1078,6 +1101,14 @@ adminFulfilmentRouter.post(
   requirePermission('order.order.update'),
   validate({ params: returnNumberParamSchema, body: returnInspectSchema }),
   asyncHandler(adminReturnController.inspect),
+);
+
+adminFulfilmentRouter.post(
+  '/returns/:returnNumber/cancel',
+  ...adminGuard,
+  requirePermission('order.order.update'),
+  validate({ params: returnNumberParamSchema, body: returnCancelSchema }),
+  asyncHandler(adminReturnController.cancel),
 );
 
 adminFulfilmentRouter.post(

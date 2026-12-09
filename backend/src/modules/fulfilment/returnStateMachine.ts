@@ -206,6 +206,7 @@ const ACTION_TARGET: Partial<Record<ReturnAction, ReturnStatus>> = {
   RECEIVE: 'RECEIVED',
   INSPECT: 'INSPECTED',
   COMPLETE: 'COMPLETING',
+  CANCEL: 'CANCELLED',
 };
 
 /**

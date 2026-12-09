@@ -940,11 +940,18 @@ export const returnService = {
     }
   },
 
-  async cancel(returnNumber: string, actor: Actor): Promise<ReturnWithDetail> {
+  /**
+   * D2 - the customer no longer sends the goods: staff cancel the return until it is received (the
+   * table's CANCELLED edges). The order goes back to where its other returns leave it, in the same
+   * transaction; `note` says why in the return's audit row.
+   */
+  async cancel(returnNumber: string, actor: Actor, note?: string): Promise<ReturnWithDetail> {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'CANCELLED');
 
-    await inStep(request, actor, (tx) => stepIn(tx, request, 'CANCELLED', actor));
+    await inStep(request, actor, (tx) =>
+      stepIn(tx, request, 'CANCELLED', actor, {}, note ? { note } : {}),
+    );
 
     return this.getByNumber(returnNumber);
   },

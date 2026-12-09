@@ -469,6 +469,15 @@ export const returnRejectSchema = z.object({ reason: z.string().trim().min(3).ma
 export type ReturnRejectInput = z.infer<typeof returnRejectSchema>;
 
 /**
+ * D2: `POST /admin/returns/{returnNumber}/cancel` - the customer no longer sends the goods; why,
+ * for the return's history (its audit row), never shown to the shopper.
+ */
+export const returnCancelSchema = z
+  .object({ note: z.string().trim().min(1).max(500).optional() })
+  .strict();
+export type ReturnCancelInput = z.infer<typeof returnCancelSchema>;
+
+/**
  * D2 (A-047): `POST /admin/returns/{returnNumber}/pickup` - who collects the goods and when, as
  * staff arranged it outside the system: a courier's name or "our van", and a day (00:00 IST that
  * day) or an IST date-time. `null` clears one; at least one is given. Editable while the return is
