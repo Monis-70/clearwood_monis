@@ -7,6 +7,7 @@ import { privateStorage } from '../../container';
 import { outbox, runInTransaction, type OutboxEventInput } from '../../events/outbox';
 import { documentRepository } from '../../repositories/document.repository';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
+import { refundRepository } from '../../repositories/payment.repository';
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { currentDeadline, untilAborted } from '../../utils/deadline';
@@ -253,13 +254,13 @@ function addressParty(address: {
 
 export const invoiceService = {
   /**
-   * `INV/2026-27/000001`, gapless within the financial year of the IST issue date. Pass the
-   * transaction that inserts the document (A-079): the number is then its, or given back with it.
+   * `INV/2026-27/000001`, gapless within the financial year of the IST issue date. Only inside the
+   * transaction that inserts the document (A-079): the number is its, or given back with it.
    */
   async allocateNumber(
     type: 'TAX_INVOICE' | 'CREDIT_NOTE',
-    issuedAt = clock.now(),
-    tx?: Prisma.TransactionClient,
+    issuedAt: Date,
+    tx: Prisma.TransactionClient,
   ): Promise<string> {
     const allocated =
       type === 'CREDIT_NOTE'
@@ -366,16 +367,13 @@ export const invoiceService = {
    * Issues a credit note against a processed refund.
    *
    * A refund without a credit note is a GST problem: output tax was declared on the invoice and
-   * has to be reversed on a document the department can see.
+   * has to be reversed on a document the department can see. A-079 - issued like the invoice: one
+   * transaction under the order's row lock re-checks (one credit note per refund: `refundId` is
+   * unique), allocates the number and inserts the row with its frozen data and its
+   * `document.render` row; the PDF is stored after the commit.
    */
-  async issueCreditNote(refundId: string) {
-    const { prisma } = await import('../../config/prisma');
-
-    const refund = await prisma.refund.findUnique({
-      where: { id: refundId },
-      include: { items: true },
-    });
-
+  async issueCreditNote(refundId: string): Promise<OrderDocument> {
+    const refund = await refundRepository.findById(refundId);
     if (!refund) throw AppError.notFound('Refund not found');
 
     if (refund.status !== 'PROCESSED') {
@@ -388,8 +386,8 @@ export const invoiceService = {
     }
 
     // One credit note per refund, enforced by a unique column rather than by counting rows.
-    const already = await prisma.orderDocument.findFirst({ where: { refundId } });
-    if (already) return already;
+    const already = await documentRepository.findForRefund(refundId);
+    if (already) return this.storeNow(already);
 
     // A-036 - a refund that records no items, delivery or rounding has nothing a credit note could
     // state the tax of: money the order did not take (A-016: a duplicate payment, a capture after
@@ -423,42 +421,66 @@ export const invoiceService = {
       );
     }
 
-    const invoice = await documentRepository.findForOrder(order.id, 'TAX_INVOICE');
-
+    const seller = await sellerParty();
     const issuedAt = clock.now();
-    const documentNumber = await this.allocateNumber('CREDIT_NOTE', issuedAt);
-    const data = await this.buildCreditNoteData(
-      order,
-      documentNumber,
-      refund,
-      invoice?.documentNumber ?? null,
-      issuedAt,
-    );
-    const rendered = await renderInvoicePdf(data);
 
-    const storageKey = documentStorageKey(order.id, documentNumber);
-    await privateStorage.put(storageKey, rendered.bytes, { contentType: 'application/pdf' });
+    const issued = await runInTransaction(
+      async (tx): Promise<Issued> => {
+        await orderRepository.lockForUpdate(order.id, tx);
+        const existing = await documentRepository.findForRefund(refundId, tx);
+        if (existing) return { document: existing, created: false };
 
-    const document = await documentRepository.create({
-      orderId: order.id,
-      refundId,
-      type: 'CREDIT_NOTE',
-      documentNumber,
-      storageKey,
-      mimeType: 'application/pdf',
-      sizeBytes: rendered.bytes.length,
-      checksum: rendered.checksum,
-      totalPaise: data.totalPaise,
-      taxPaise: data.cgstPaise + data.sgstPaise + data.igstPaise,
-      issuedAt,
+        const invoice = await documentRepository.findForOrder(order.id, 'TAX_INVOICE', tx);
+        const documentNumber = await this.allocateNumber('CREDIT_NOTE', issuedAt, tx);
+        const data = await this.buildCreditNoteData(
+          order,
+          documentNumber,
+          refund,
+          invoice?.documentNumber ?? null,
+          issuedAt,
+          seller,
+        );
+
+        const document = await documentRepository.create(
+          {
+            orderId: order.id,
+            refundId,
+            type: 'CREDIT_NOTE',
+            documentNumber,
+            storageKey: documentStorageKey(order.id, documentNumber),
+            mimeType: 'application/pdf',
+            dataJson: documentDataColumn.serialize(data),
+            totalPaise: data.totalPaise,
+            taxPaise: data.cgstPaise + data.sgstPaise + data.igstPaise,
+            issuedAt,
+          },
+          tx,
+        );
+
+        await outbox.enqueue(tx, renderRowOf(document));
+        return { document, created: true };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    ).catch(async (error: unknown): Promise<Issued> => {
+      if (collidesOn(error, 'refundId')) {
+        const winner = await documentRepository.findForRefund(refundId);
+        if (winner) return { document: winner, created: false };
+      }
+      throw error;
     });
 
-    logger.info(
-      { orderNumber: order.orderNumber, documentNumber, refundNumber: refund.refundNumber },
-      'credit note issued',
-    );
+    if (issued.created) {
+      logger.info(
+        {
+          orderNumber: order.orderNumber,
+          documentNumber: issued.document.documentNumber,
+          refundNumber: refund.refundNumber,
+        },
+        'credit note issued',
+      );
+    }
 
-    return document;
+    return this.storeNow(issued.document);
   },
 
   /* ------------------------------------------------- storing the PDF (A-079) */

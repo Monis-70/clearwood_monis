@@ -284,10 +284,14 @@ describe('document numbering', () => {
   });
 
   it('uses the Indian financial year in the number', async () => {
-    const number = await invoiceService.allocateNumber('TAX_INVOICE', new Date('2026-04-01'));
+    // A-079: a GST number is taken only inside the transaction that records its document.
+    const allocate = (issuedAt: Date) =>
+      prisma.$transaction((tx) => invoiceService.allocateNumber('TAX_INVOICE', issuedAt, tx));
+
+    const number = await allocate(new Date('2026-04-01'));
     expect(number).toMatch(/^INV\/2026-27\/\d{6}$/);
 
-    const march = await invoiceService.allocateNumber('TAX_INVOICE', new Date('2026-03-31'));
+    const march = await allocate(new Date('2026-03-31'));
     expect(march).toMatch(/^INV\/2025-26\/\d{6}$/);
   });
 });
@@ -398,17 +402,21 @@ describe('one tax invoice per order, numbered without a gap (A-079)', () => {
   const invoiceEmails = (orderId: string) =>
     prisma.notificationLog.count({ where: { orderId, event: 'INVOICE_ISSUED' } });
 
-  /** Issues the order's invoice while private storage refuses every write. */
-  async function issueWhileStorageIsDown(orderNumber: string) {
+  /** Runs `work` while private storage refuses every write, and lets its deliveries settle. */
+  async function whileStorageIsDown<T>(work: () => Promise<T>): Promise<T> {
     const put = vi.spyOn(privateStorage, 'put').mockRejectedValue(new Error('storage offline'));
     try {
-      const issued = await invoiceService.issueInvoice(orderNumber);
+      const result = await work();
       await outbox.settled();
-      return issued;
+      return result;
     } finally {
       put.mockRestore();
     }
   }
+
+  /** Issues the order's invoice while private storage refuses every write. */
+  const issueWhileStorageIsDown = (orderNumber: string) =>
+    whileStorageIsDown(() => invoiceService.issueInvoice(orderNumber));
 
   /** Delivers outbox rows as the worker's drain does once their back-off has passed. */
   const drainLater = (ids: string[]) =>
@@ -623,6 +631,100 @@ describe('one tax invoice per order, numbered without a gap (A-079)', () => {
     expect(
       (await prisma.orderDocument.findUniqueOrThrow({ where: { id: issued.id } })).checksum,
     ).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  /* ---- credit notes: the same allocate-and-insert transaction and render after the commit ---- */
+
+  /** A processed refund of one unit of a fresh, invoiced order. */
+  async function processedRefund() {
+    const order = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    await invoiceService.issueInvoice(order.orderNumber);
+    const refund = await refundService.request(
+      order.orderNumber,
+      {
+        lines: [{ orderItemId: order.itemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      { actorType: 'ADMIN', actorId: null },
+    );
+    await refundService.approve(refund.id, { actorType: 'ADMIN' });
+    await refundService.execute(refund.id);
+    // G1: a refund with money in it, so its credit note has figures to print.
+    expect(refund.amountPaise).toBeGreaterThan(0);
+    return { order, refund };
+  }
+
+  it('issues one credit note when two issues race for a refund, and gives no number away', async () => {
+    const { order, refund } = await processedRefund();
+    const { refund: nextRefund } = await processedRefund();
+    await outbox.settled();
+    // Both issues pass their existence check before either reaches the insert.
+    readInPairs(orderRepository, 'findById', 1);
+
+    const settled = await Promise.allSettled([
+      invoiceService.issueCreditNote(refund.id),
+      invoiceService.issueCreditNote(refund.id),
+    ]);
+    vi.restoreAllMocks();
+
+    expect(settled.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+    const notes = await prisma.orderDocument.findMany({
+      where: { orderId: order.orderId, type: 'CREDIT_NOTE' },
+    });
+    expect(notes).toHaveLength(1);
+    expect(
+      settled.map((result) => (result as PromiseFulfilledResult<{ id: string }>).value.id),
+    ).toEqual([notes[0]!.id, notes[0]!.id]);
+
+    const following = await invoiceService.issueCreditNote(nextRefund.id);
+    expect(sequenceOf(following.documentNumber)).toBe(sequenceOf(notes[0]!.documentNumber) + 1);
+  });
+
+  it('gives a credit note’s number back when the transaction that took it rolls back', async () => {
+    const { refund: first } = await processedRefund();
+    const { refund: failing } = await processedRefund();
+    const issued = await invoiceService.issueCreditNote(first.id);
+
+    vi.spyOn(documentRepository, 'create').mockRejectedValueOnce(new Error('the insert failed'));
+    await expect(invoiceService.issueCreditNote(failing.id)).rejects.toThrow('the insert failed');
+    expect(await prisma.orderDocument.count({ where: { refundId: failing.id } })).toBe(0);
+
+    const retried = await invoiceService.issueCreditNote(failing.id);
+    expect(sequenceOf(retried.documentNumber)).toBe(sequenceOf(issued.documentNumber) + 1);
+  });
+
+  it('keeps a credit note’s number with its row when storing fails, and its download stores it', async () => {
+    const { refund } = await processedRefund();
+    const note = await whileStorageIsDown(() => invoiceService.issueCreditNote(refund.id));
+
+    const pending = await prisma.orderDocument.findUniqueOrThrow({ where: { id: note.id } });
+    expect(pending).toMatchObject({
+      type: 'CREDIT_NOTE',
+      refundId: refund.id,
+      taxInvoiceOrderId: null,
+      checksum: null,
+      sizeBytes: 0,
+      totalPaise: refund.amountPaise,
+    });
+    sequenceOf(pending.documentNumber);
+    const render = await prisma.outboxEvent.findUniqueOrThrow({
+      where: { dedupeKey: `document.render:${note.id}` },
+    });
+    expect(render.status).toBe('PENDING');
+    expect(render.lastError).toContain('storage offline');
+
+    const download = await get(superAdmin, `/documents/${enc(note.documentNumber!)}/download`);
+
+    expect(download.status).toBe(200);
+    const row = await prisma.orderDocument.findUniqueOrThrow({ where: { id: note.id } });
+    expect(row.checksum).toBe(checksumOf(download.body as Buffer));
+    expect(invoiceService.frozenData(row)).toMatchObject({
+      kind: 'CREDIT_NOTE',
+      documentNumber: note.documentNumber,
+      totalPaise: refund.amountPaise,
+    });
   });
 });
 

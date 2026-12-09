@@ -40,6 +40,11 @@ export const documentRepository = {
     });
   },
 
+  /** A refund's credit note: one per refund (`refundId` is unique). */
+  findForRefund(refundId: string, db: Db = prisma) {
+    return db.orderDocument.findUnique({ where: { refundId } });
+  },
+
   listForOrder(orderId: string, type?: string) {
     return prisma.orderDocument.findMany({
       where: { orderId, ...(type ? { type } : {}) },

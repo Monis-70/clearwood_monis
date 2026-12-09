@@ -51,13 +51,16 @@ export const fulfilmentNumberService = {
     return allocate(env.RETURN_NUMBER_PREFIX, 'return', now);
   },
 
-  /** The GST tax invoice series. Never reused, never regenerated. */
-  invoice(now = clock.now(), tx?: Prisma.TransactionClient) {
+  /**
+   * The GST tax invoice series. Never reused, never regenerated, and taken only inside the
+   * transaction that inserts the invoice (A-079): a number is never issued without its document.
+   */
+  invoice(now: Date, tx: Prisma.TransactionClient) {
     return allocate(env.INVOICE_NUMBER_PREFIX, 'invoice', now, tx);
   },
 
-  /** Its own series: a credit note corrects an invoice, it does not replace it. */
-  creditNote(now = clock.now(), tx?: Prisma.TransactionClient) {
+  /** Its own series, taken the same way: a credit note corrects an invoice, it does not replace it. */
+  creditNote(now: Date, tx: Prisma.TransactionClient) {
     return allocate(env.CREDIT_NOTE_PREFIX, 'credit-note', now, tx);
   },
 

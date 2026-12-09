@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { describe, expect, it } from 'vitest';
 
 import { env } from '../src/config/env';
@@ -14,6 +15,10 @@ import { fulfilmentNumberService } from '../src/modules/fulfilment/fulfilmentNum
 
 const numbers = fulfilmentNumberService;
 
+/** A-079: a GST number is taken only inside the transaction that records its document. */
+const inTransaction = <T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> =>
+  prisma.$transaction(fn);
+
 /** Runs `fn` with the process in another zone, as the VPS runs (its TZ is not pinned). */
 async function inZone<T>(zone: string, fn: () => Promise<T>): Promise<T> {
   const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -29,12 +34,12 @@ describe('fulfilment numbering', () => {
   it('numbers tax invoices and credit notes in series of their own, unbroken by the shipments and returns between them', async () => {
     const at = new Date('2031-06-15T06:30:00.000Z');
 
-    const firstInvoice = await numbers.invoice(at);
+    const firstInvoice = await inTransaction((tx) => numbers.invoice(at, tx));
     const shipment = await numbers.shipment(at);
-    const secondInvoice = await numbers.invoice(at);
-    const creditNote = await numbers.creditNote(at);
+    const secondInvoice = await inTransaction((tx) => numbers.invoice(at, tx));
+    const creditNote = await inTransaction((tx) => numbers.creditNote(at, tx));
     const ret = await numbers.return(at);
-    const thirdInvoice = await numbers.invoice(at);
+    const thirdInvoice = await inTransaction((tx) => numbers.invoice(at, tx));
 
     expect(firstInvoice).toEqual({
       key: 'invoice:2031-32',
@@ -60,10 +65,10 @@ describe('fulfilment numbering', () => {
     });
 
     // The documents service issues from the same two series: no GST number is ever issued twice.
-    expect(await invoiceService.allocateNumber('TAX_INVOICE', at)).toBe(
+    expect(await inTransaction((tx) => invoiceService.allocateNumber('TAX_INVOICE', at, tx))).toBe(
       `${env.INVOICE_NUMBER_PREFIX}/2031-32/000004`,
     );
-    expect(await invoiceService.allocateNumber('CREDIT_NOTE', at)).toBe(
+    expect(await inTransaction((tx) => invoiceService.allocateNumber('CREDIT_NOTE', at, tx))).toBe(
       `${env.CREDIT_NOTE_PREFIX}/2031-32/000002`,
     );
 
@@ -87,7 +92,10 @@ describe('fulfilment numbering', () => {
     const [before, after] = await inZone('UTC', async () => {
       // G1: this process reads both instants as 31 March, so the IST answer is not the host's.
       expect([firstOfNext.getMonth(), firstOfNext.getDate()]).toEqual([2, 31]);
-      return [await numbers.creditNote(lastOfYear), await numbers.creditNote(firstOfNext)];
+      return [
+        await inTransaction((tx) => numbers.creditNote(lastOfYear, tx)),
+        await inTransaction((tx) => numbers.creditNote(firstOfNext, tx)),
+      ];
     });
 
     expect(before).toEqual({

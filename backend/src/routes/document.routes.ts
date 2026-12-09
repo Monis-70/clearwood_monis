@@ -125,7 +125,9 @@ registry.registerPath({
     '(nothing is numbered); 422 CREDIT_NOTE_NOT_ISSUABLE with details.reason NO_PARTS for a ' +
     'refund that records no items, delivery or rounding: money the order did not take (a ' +
     'duplicate payment, a capture after it closed), or a cancellation refund recorded before ' +
-    'refunds kept their parts.',
+    'refunds kept their parts. A-079: its number is taken in the transaction that records it ' +
+    '(two issues at once answer the same note, and a failed issue leaves no gap); its PDF is ' +
+    'stored after the commit, normally before this answer.',
   security: [{ adminBearer: [] }],
   request: { params: idParamSchema },
   responses: {
