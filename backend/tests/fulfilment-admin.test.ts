@@ -612,11 +612,11 @@ describe('public tracking by AWB (BC-47)', () => {
     ].filter((fact) => fact.length >= 4);
   }
 
-  /** A manual parcel docketed as `awb` and moved through `statuses`. */
-  async function parcelAt(awb: string, statuses: string[]) {
+  /** A manual parcel docketed as `awb` with `courierName` and moved through `statuses`. */
+  async function parcelAt(awb: string, statuses: string[], courierName = 'Own truck') {
     const order = await paidOrder(1);
     const shipmentNumber = await draft(order, 1);
-    await docket(shipmentNumber, awb, 'Own truck');
+    await docket(shipmentNumber, awb, courierName);
     for (const status of statuses) await moveTo(shipmentNumber, status);
     return { order, shipmentNumber };
   }
@@ -681,7 +681,8 @@ describe('public tracking by AWB (BC-47)', () => {
   it('answers the newer of two parcels docketed with one tracking number, every time', async () => {
     const awb = `TWIN-${tag()}`;
     const older = await parcelAt(awb, ['PICKED_UP', 'IN_TRANSIT']);
-    const newer = await parcelAt(awb, []);
+    // One courier never carries a number twice (AWB_TAKEN, UX-46); two couriers can.
+    const newer = await parcelAt(awb, [], 'Second courier');
 
     // G1: two parcels really share the number, and they can be told apart by their status.
     const shared = await prisma.shipment.findMany({
