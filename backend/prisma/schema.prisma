@@ -2873,7 +2873,8 @@ model ReturnItem {
   @@index([orderItemId])
 }
 
-/// Gapless per-series numbering for GST documents. Compare-and-set, exactly like OrderSequence.
+/// Gapless per-series numbering for documents. A number is taken by one atomic increment inside the
+/// transaction that uses it, holding the row to its commit (A-079): a rollback gives it back.
 model DocumentSequence {
   id         String   @id @default(cuid()) @db.VarChar(64)
   key        String   @unique @db.VarChar(191)
@@ -2885,20 +2886,30 @@ model DocumentSequence {
 /// An immutable, checksummed artefact stored through the StorageDriver. A tax invoice is never
 /// regenerated: if the bytes must change, a credit note is issued instead.
 model OrderDocument {
-  id              String  @id @default(cuid()) @db.VarChar(64)
-  orderId         String  @db.VarChar(64)
-  shipmentId      String? @db.VarChar(64)
-  returnRequestId String? @db.VarChar(64)
+  id                String  @id @default(cuid()) @db.VarChar(64)
+  orderId           String  @db.VarChar(64)
+  shipmentId        String? @db.VarChar(64)
+  returnRequestId   String? @db.VarChar(64)
   /// A credit note belongs to exactly one refund. Unique, so a retry cannot issue a second.
-  refundId        String? @unique @db.VarChar(191)
+  refundId          String? @unique @db.VarChar(191)
+  /// A-079 - the order's id on its tax invoice and NULL on every other document: unique, so an
+  /// order has one tax invoice however its issues race (MySQL has no partial unique index, and
+  /// NULLs never collide). `npm run documents:backfill-invoice-keys` keys invoices issued before.
+  taxInvoiceOrderId String? @unique @db.VarChar(64)
 
   type           String  @db.VarChar(64)
   documentNumber String? @unique @db.VarChar(191)
   storageKey     String  @db.VarChar(512)
   mimeType       String  @default("application/pdf") @db.VarChar(64)
+  /// 0 until the PDF is stored.
   sizeBytes      Int     @default(0)
-  /// SHA-256 of the stored bytes.
-  checksum       String  @db.Char(64)
+  /// SHA-256 of the stored bytes; NULL until the PDF is rendered and stored, after the issue's
+  /// commit (A-079).
+  checksum       String? @db.Char(64)
+  /// A-079 - what the PDF prints (`InvoiceDocumentData`, through `jsonColumn`), frozen when the
+  /// document is issued: every render reads only this, so every render is the same file. NULL on
+  /// documents stored before A-079.
+  dataJson       String? @db.MediumText
 
   /// Frozen totals as printed, so a document can be verified without re-reading the order.
   totalPaise Int @default(0)

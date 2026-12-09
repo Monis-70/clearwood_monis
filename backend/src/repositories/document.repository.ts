@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 import type { Prisma } from '@prisma/client';
 
 import type { NotificationLogQuery } from '@shared/schemas/fulfilment';
@@ -7,6 +9,8 @@ import { prisma } from '../config/prisma';
 import { pageResult, skipTake } from './helpers';
 
 /** R1 — documents, numbering and notification logs reach Prisma only through this file. */
+
+type Db = Prisma.TransactionClient | typeof prisma;
 
 export const documentRepository = {
   findById(id: string) {
@@ -19,10 +23,11 @@ export const documentRepository = {
 
   /**
    * A tax invoice is issued once and never regenerated — if the figures change, a credit note is
-   * issued instead. So the existence check is the important half of this repository.
+   * issued instead. So the existence check is the important half of this repository. Pass the
+   * transaction to read what it sees under the order's lock (A-079).
    */
-  findForOrder(orderId: string, type: string) {
-    return prisma.orderDocument.findFirst({
+  findForOrder(orderId: string, type: string, db: Db = prisma) {
+    return db.orderDocument.findFirst({
       where: { orderId, type },
       orderBy: { issuedAt: 'desc' },
     });
@@ -46,6 +51,18 @@ export const documentRepository = {
     return tx.orderDocument.create({ data });
   },
 
+  /**
+   * A-079 - records the stored PDF of a document issued without it, fenced on `checksum IS NULL`:
+   * only the first render to finish completes the row; false when another did first.
+   */
+  async completeRender(id: string, checksum: string, sizeBytes: number): Promise<boolean> {
+    const { count } = await prisma.orderDocument.updateMany({
+      where: { id, checksum: null },
+      data: { checksum, sizeBytes },
+    });
+    return count === 1;
+  },
+
   /** Every stored document's key, for the one-off `documents:privatise` audit. */
   async listStorageKeys(): Promise<string[]> {
     const rows = await prisma.orderDocument.findMany({
@@ -58,42 +75,36 @@ export const documentRepository = {
 
 /* ------------------------------------------------------------- numbering */
 
+/** A cuid-shaped id for a series row the allocation itself creates (Prisma makes the others). */
+function seriesRowId(): string {
+  return `c${Date.now().toString(36)}${randomBytes(8).toString('hex')}`;
+}
+
 export const documentSequenceRepository = {
   /**
-   * Gapless per-series numbering, by compare-and-set — the same technique as OrderSequence.
+   * A-079 - the next number of a series, gapless and never repeated, allocated INSIDE the caller's
+   * transaction: one atomic statement (`INSERT … ON DUPLICATE KEY UPDATE lastNumber + 1`, which
+   * also creates a new series at 1) takes the series row's lock and holds it to the caller's
+   * commit, so concurrent allocations queue on it, and one whose transaction rolls back gives its
+   * number back. The read that follows sees the caller's own increment. A compare-and-set loop
+   * cannot do this: inside a REPEATABLE READ transaction its re-read sees its own snapshot.
    *
-   * GST document numbers must not have holes and must not repeat, so this reads, then updates
-   * WHERE `lastNumber` is still what was read. The loser of a race retries and takes the next one.
+   * Without a transaction (shipment and return numbers), a short one of its own.
    */
-  async next(key: string, prefix: string, attempts = 250): Promise<number> {
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const existing = await prisma.documentSequence.findUnique({ where: { key } });
+  async next(key: string, prefix: string, tx?: Prisma.TransactionClient): Promise<number> {
+    if (!tx) return prisma.$transaction((own) => this.next(key, prefix, own));
 
-      if (!existing) {
-        try {
-          const created = await prisma.documentSequence.create({
-            data: { key, prefix, lastNumber: 1 },
-          });
-          return created.lastNumber;
-        } catch {
-          // Somebody created it first; fall through to the update path.
-          continue;
-        }
-      }
+    const now = new Date();
+    await tx.$executeRaw`
+      INSERT INTO DocumentSequence (id, \`key\`, prefix, lastNumber, updatedAt)
+      VALUES (${seriesRowId()}, ${key}, ${prefix}, 1, ${now})
+      ON DUPLICATE KEY UPDATE lastNumber = lastNumber + 1, updatedAt = ${now}`;
 
-      const next = existing.lastNumber + 1;
-      const { count } = await prisma.documentSequence.updateMany({
-        where: { key, lastNumber: existing.lastNumber },
-        data: { lastNumber: next },
-      });
-
-      if (count === 1) return next;
-
-      // Jittered backoff so a burst of concurrent invoices does not livelock.
-      await new Promise((resolve) => setTimeout(resolve, Math.random() * 10));
-    }
-
-    throw new Error(`Could not allocate a document number for ${key}`);
+    const { lastNumber } = await tx.documentSequence.findUniqueOrThrow({
+      where: { key },
+      select: { lastNumber: true },
+    });
+    return lastNumber;
   },
 };
 

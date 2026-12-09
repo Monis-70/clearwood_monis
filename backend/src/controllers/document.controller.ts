@@ -20,7 +20,7 @@ function toDto(document: {
   totalPaise: number;
   taxPaise: number;
   sizeBytes: number;
-  checksum: string;
+  checksum: string | null;
   issuedAt: Date;
 }): OrderDocumentDto {
   return {
@@ -30,7 +30,8 @@ function toDto(document: {
     totalPaise: document.totalPaise,
     taxPaise: document.taxPaise,
     sizeBytes: document.sizeBytes,
-    checksum: document.checksum,
+    // A-079 - '' (and `sizeBytes` 0) until the PDF is stored, moments after the issue.
+    checksum: document.checksum ?? '',
     issuedAt: document.issuedAt.toISOString(),
   };
 }

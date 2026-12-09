@@ -1,4 +1,5 @@
 import { catalogCacheService } from '../modules/catalog-admin/catalogCache.service';
+import { invoiceService } from '../modules/documents/invoice.service';
 import { notificationService } from '../modules/notifications/notification.service';
 import { listingIndexService } from '../modules/storefront/listingIndex.service';
 import { listingReconciler } from '../modules/storefront/listingReconciler.service';
@@ -78,6 +79,18 @@ export interface OutboxPayloads {
     shipmentId: string | null;
     context: Record<string, string>;
   };
+  /**
+   * A-079 - a GST document issued without its PDF, written in the issue's transaction: rendered
+   * from the data frozen at the issue, stored, and its row completed (`invoiceService.ensureStored`),
+   * keyed by the document (`document.render:<documentId>`).
+   */
+  'document.render': { documentId: string };
+  /**
+   * A-079 - the tax invoice's email (INVOICE_ISSUED), written in the issue's transaction and keyed
+   * by the order (`notify:INVOICE_ISSUED:<orderId>`: one tax invoice per order, so one email). It
+   * says the invoice is ready, so its delivery stores the PDF first.
+   */
+  'notification.invoice': { orderId: string; documentId: string; documentNumber: string };
 }
 
 /**
@@ -325,6 +338,31 @@ export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPa
         { orderId, ...(shipmentId ? { shipmentId } : {}) },
         context,
       );
+    },
+  },
+
+  /*
+   * A-079 - idempotent by the fenced completion (`checksum IS NULL`): a stored document is left as
+   * it is, and two renders of one document are the same file (a pure function of its frozen data).
+   */
+  'document.render': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ documentId }) {
+      await invoiceService.ensureStored(documentId);
+    },
+  },
+
+  /*
+   * At least once, like every message (see `notification.order`). A PDF that cannot be stored yet
+   * fails the delivery before anything is sent, so the email is retried with it, never sent ahead.
+   */
+  'notification.invoice': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ orderId, documentId, documentNumber }) {
+      if (!(await invoiceService.ensureStored(documentId))) return;
+      await notificationService.dispatch('INVOICE_ISSUED', { orderId }, { documentNumber });
     },
   },
 };

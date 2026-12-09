@@ -1,19 +1,20 @@
+import { Prisma, type OrderDocument } from '@prisma/client';
+
 import type { DocumentType } from '@shared/enums';
-import { financialYearKey } from '@shared/time';
 
 import { logger } from '../../config/logger';
 import { privateStorage } from '../../container';
-import {
-  documentRepository,
-  documentSequenceRepository,
-} from '../../repositories/document.repository';
+import { outbox, runInTransaction, type OutboxEventInput } from '../../events/outbox';
+import { documentRepository } from '../../repositories/document.repository';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
+import { currentDeadline, untilAborted } from '../../utils/deadline';
 import { jsonColumn } from '../../utils/jsonColumn';
-import { notificationService } from '../notifications/notification.service';
+import { fulfilmentNumberService } from '../fulfilment/fulfilmentNumber.service';
 
 import { amountInWords } from './amountInWords';
+import { documentDataColumn } from './documentData';
 import { documentStorageKey, readDocumentBytes } from './documentStorage';
 import { INVOICEABLE_ORDER_STATUSES } from './invoiceRules';
 import {
@@ -31,11 +32,18 @@ import {
  *
  *  1. **An invoice is issued once and never regenerated.** If the figures were wrong, the remedy is
  *     a credit note, not a new PDF. So the bytes are stored, checksummed, and re-served — never
- *     re-rendered on download.
- *  2. **The numbering is gapless and per financial year.** GST requires an unbroken series;
- *     `DocumentSequence` allocates by compare-and-set so concurrency cannot skip or repeat one.
+ *     re-rendered on download. One TAX_INVOICE per order is a unique key (A-079).
+ *  2. **The numbering is gapless and per financial year.** GST requires an unbroken series, so a
+ *     number is allocated inside the transaction that inserts its document (A-079): an issue that
+ *     fails gives its number back, and concurrency can neither skip nor repeat one.
  *  3. **Everything comes from the FROZEN order snapshot.** An invoice re-derived from today's
  *     catalog would change when a price changes, which is precisely what an invoice must not do.
+ *
+ * A-079 - an issue is one transaction under the order's row lock: re-check, allocate the number,
+ * insert the row with what its PDF prints (`dataJson`, the seller and the figures of that moment)
+ * and the outbox rows that follow it. The PDF is rendered and stored after the commit
+ * (`ensureStored`): at once by the issuing call, otherwise by its `document.render` row, or by the
+ * first download. Until then the row has no checksum and `sizeBytes` 0.
  *
  * A document is dated by its ISSUE instant, read once from the clock: the number's financial year,
  * the printed date (IST, A-035), the PDF's own dates and the stored `issuedAt` all come from it,
@@ -157,10 +165,46 @@ export function creditNoteBody(
   };
 }
 
-const PREFIX: Record<string, string> = {
-  TAX_INVOICE: 'invoice',
-  CREDIT_NOTE: 'credit-note',
-};
+/** A-079 - a document an issue answers with, and whether this call issued it. */
+interface Issued {
+  document: OrderDocument;
+  created: boolean;
+}
+
+/** An invoice is a demand for money that has been agreed; a draft has agreed nothing. */
+function assertInvoiceable(status: string): void {
+  if (!INVOICEABLE_ORDER_STATUSES.includes(status)) {
+    throw new AppError(422, 'INVOICE_NOT_ISSUABLE', `An order in ${status} cannot be invoiced`, {
+      status,
+    });
+  }
+}
+
+/** Whether `error` is a unique-key collision on `field` (Prisma names the index or its fields). */
+function collidesOn(error: unknown, field: string): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+    return false;
+  }
+  const target = error.meta?.target;
+  return Array.isArray(target) ? target.includes(field) : String(target ?? '').includes(field);
+}
+
+/** A-079 - the outbox row that stores a document's PDF after the commit of its issue. */
+function renderRowOf(document: { id: string }): OutboxEventInput<'document.render'> {
+  return {
+    topic: 'document.render',
+    aggregateType: 'OrderDocument',
+    aggregateId: document.id,
+    payload: { documentId: document.id },
+    dedupeKey: `document.render:${document.id}`,
+  };
+}
+
+/** Work a request awaits ends with its deadline (S7); outside a request, it runs to its end. */
+function withinDeadline<T>(work: Promise<T>): Promise<T> {
+  const deadline = currentDeadline();
+  return deadline ? untilAborted(work, deadline.signal) : work;
+}
 
 async function sellerParty(): Promise<InvoiceParty> {
   const { prisma } = await import('../../config/prisma');
@@ -208,70 +252,114 @@ function addressParty(address: {
 }
 
 export const invoiceService = {
-  /** `INV/2026-27/000001`, gapless within the financial year of the IST issue date. */
-  async allocateNumber(type: DocumentType, issuedAt = clock.now()): Promise<string> {
-    const { env } = await import('../../config/env');
-
-    const prefix = type === 'CREDIT_NOTE' ? env.CREDIT_NOTE_PREFIX : env.INVOICE_NUMBER_PREFIX;
-    const fy = financialYearKey(issuedAt);
-    const sequence = await documentSequenceRepository.next(`${PREFIX[type] ?? type}:${fy}`, prefix);
-
-    return `${prefix}/${fy}/${String(sequence).padStart(6, '0')}`;
+  /**
+   * `INV/2026-27/000001`, gapless within the financial year of the IST issue date. Pass the
+   * transaction that inserts the document (A-079): the number is then its, or given back with it.
+   */
+  async allocateNumber(
+    type: 'TAX_INVOICE' | 'CREDIT_NOTE',
+    issuedAt = clock.now(),
+    tx?: Prisma.TransactionClient,
+  ): Promise<string> {
+    const allocated =
+      type === 'CREDIT_NOTE'
+        ? await fulfilmentNumberService.creditNote(issuedAt, tx)
+        : await fulfilmentNumberService.invoice(issuedAt, tx);
+    return allocated.number;
   },
 
   /**
    * Issues the tax invoice for an order, or returns the one already issued.
    *
    * Idempotent by design: a second call is a no-op that hands back the original document, because
-   * issuing a second invoice for one order is a GST problem, not a convenience.
+   * issuing a second invoice for one order is a GST problem, not a convenience. A-079 - one
+   * transaction under the order's row lock (A-007's rule: that lock first) re-checks, allocates
+   * the number and inserts the row with its frozen data and its outbox rows (the PDF, the email);
+   * the unique `taxInvoiceOrderId` is the backstop, and an issue that collides on it answers the
+   * invoice that won. The PDF is stored after the commit, by this call when it can.
    */
-  async issueInvoice(orderNumber: string) {
+  async issueInvoice(orderNumber: string): Promise<OrderDocument> {
     const order = await orderRepository.findByNumber(orderNumber);
     if (!order) throw AppError.notFound('Order not found');
 
+    // Issued already: answered without a lock (its PDF stored now if it is still waiting).
     const existing = await documentRepository.findForOrder(order.id, 'TAX_INVOICE');
-    if (existing) return existing;
+    if (existing) return this.storeNow(existing);
 
-    // An invoice is a demand for money that has been agreed; a draft has agreed nothing.
-    if (!INVOICEABLE_ORDER_STATUSES.includes(order.status)) {
-      throw new AppError(
-        422,
-        'INVOICE_NOT_ISSUABLE',
-        `An order in ${order.status} cannot be invoiced`,
-        { status: order.status },
+    assertInvoiceable(order.status);
+
+    // Read before the transaction, which reaches the database only through its own connection.
+    const seller = await sellerParty();
+    const issuedAt = clock.now();
+
+    const issued = await runInTransaction(
+      async (tx): Promise<Issued> => {
+        // Two issues for one order queue on this lock; the second finds the first one's invoice.
+        await orderRepository.lockForUpdate(order.id, tx);
+        const already = await documentRepository.findForOrder(order.id, 'TAX_INVOICE', tx);
+        if (already) return { document: already, created: false };
+
+        // Decided again from the order as the lock sees it: a cancel that landed meanwhile wins.
+        const current = await orderRepository.findById(order.id, tx);
+        if (!current) throw AppError.notFound('Order not found');
+        assertInvoiceable(current.status);
+
+        const documentNumber = await this.allocateNumber('TAX_INVOICE', issuedAt, tx);
+        const data = await this.buildInvoiceData(
+          current,
+          documentNumber,
+          'TAX_INVOICE',
+          issuedAt,
+          seller,
+        );
+
+        const document = await documentRepository.create(
+          {
+            orderId: current.id,
+            type: 'TAX_INVOICE',
+            taxInvoiceOrderId: current.id,
+            documentNumber,
+            // Private storage: an invoice carries the customer's address and GSTIN (A-009).
+            storageKey: documentStorageKey(current.id, documentNumber),
+            mimeType: 'application/pdf',
+            dataJson: documentDataColumn.serialize(data),
+            totalPaise: data.totalPaise,
+            taxPaise: data.cgstPaise + data.sgstPaise + data.igstPaise,
+            issuedAt,
+          },
+          tx,
+        );
+
+        await outbox.enqueue(tx, renderRowOf(document), {
+          topic: 'notification.invoice',
+          aggregateType: 'Order',
+          aggregateId: current.id,
+          payload: { orderId: current.id, documentId: document.id, documentNumber },
+          dedupeKey: `notify:INVOICE_ISSUED:${current.id}`,
+        });
+
+        return { document, created: true };
+      },
+      // Reads after the lock must see what the previous holder committed.
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    ).catch(async (error: unknown): Promise<Issued> => {
+      // An issue that took no order lock lost to one that inserted first: its own number went
+      // back with its rollback, and the answer is the invoice that won.
+      if (collidesOn(error, 'taxInvoiceOrderId')) {
+        const winner = await documentRepository.findForOrder(order.id, 'TAX_INVOICE');
+        if (winner) return { document: winner, created: false };
+      }
+      throw error;
+    });
+
+    if (issued.created) {
+      logger.info(
+        { orderNumber, documentNumber: issued.document.documentNumber },
+        'tax invoice issued',
       );
     }
 
-    const issuedAt = clock.now();
-    const documentNumber = await this.allocateNumber('TAX_INVOICE', issuedAt);
-    const data = await this.buildInvoiceData(order, documentNumber, 'TAX_INVOICE', issuedAt);
-    const rendered = await renderInvoicePdf(data);
-
-    // Private storage: an invoice carries the customer's address and GSTIN (A-009).
-    const storageKey = documentStorageKey(order.id, documentNumber);
-    await privateStorage.put(storageKey, rendered.bytes, { contentType: 'application/pdf' });
-
-    const document = await documentRepository.create({
-      orderId: order.id,
-      type: 'TAX_INVOICE',
-      documentNumber,
-      storageKey,
-      mimeType: 'application/pdf',
-      sizeBytes: rendered.bytes.length,
-      checksum: rendered.checksum,
-      totalPaise: data.totalPaise,
-      taxPaise: data.cgstPaise + data.sgstPaise + data.igstPaise,
-      issuedAt,
-    });
-
-    logger.info(
-      { orderNumber, documentNumber, bytes: rendered.bytes.length },
-      'tax invoice issued',
-    );
-
-    await notificationService.dispatch('INVOICE_ISSUED', { orderId: order.id }, { documentNumber });
-
-    return document;
+    return this.storeNow(issued.document);
   },
 
   /**
@@ -373,6 +461,70 @@ export const invoiceService = {
     return document;
   },
 
+  /* ------------------------------------------------- storing the PDF (A-079) */
+
+  /**
+   * A-079 - stores the PDF of a document issued without it, once: rendered from the data frozen at
+   * the issue, written to private storage under its key, and its row completed by a write fenced on
+   * `checksum IS NULL`. Idempotent and safe to run at once from anywhere (the issuing call, its
+   * `document.render` row, a download): a stored document is returned as it is, and every render
+   * of a document is the same file (a pure function of its frozen data), so whichever copy lands
+   * last is the one its row describes. Null when there is no such document.
+   */
+  async ensureStored(documentId: string): Promise<OrderDocument | null> {
+    const document = await documentRepository.findById(documentId);
+    if (!document || document.checksum !== null) return document;
+
+    const data = this.frozenData(document);
+    if (!data) {
+      throw new Error(`document ${document.documentNumber ?? document.id} has nothing to render`);
+    }
+
+    const rendered = await renderInvoicePdf(data);
+    await privateStorage.put(document.storageKey, rendered.bytes, {
+      contentType: document.mimeType,
+    });
+
+    const size = rendered.bytes.length;
+    if (await documentRepository.completeRender(document.id, rendered.checksum, size)) {
+      logger.info({ documentNumber: document.documentNumber, bytes: size }, 'document stored');
+      return { ...document, checksum: rendered.checksum, sizeBytes: size };
+    }
+
+    // Another render completed it first, from the same frozen data.
+    const stored = await documentRepository.findById(document.id);
+    if (stored && stored.checksum !== rendered.checksum) {
+      logger.error(
+        { documentNumber: document.documentNumber },
+        'two renders of one document differ: its download is refused until it is looked at',
+      );
+    }
+    return stored;
+  },
+
+  /**
+   * After an issue's commit: the PDF stored now, in the issuing call, so its answer carries the
+   * checksum and size as before. Bounded by the request's deadline; a failure is left to the
+   * document's `document.render` row (the document is issued either way).
+   */
+  async storeNow(document: OrderDocument): Promise<OrderDocument> {
+    if (document.checksum !== null) return document;
+    try {
+      return (await withinDeadline(this.ensureStored(document.id))) ?? document;
+    } catch (error) {
+      logger.warn(
+        { err: error, documentNumber: document.documentNumber },
+        'document issued; its PDF is stored by its outbox row',
+      );
+      return document;
+    }
+  },
+
+  /** A-079 - what a document's PDF prints, as frozen at its issue; null before A-079. */
+  frozenData(document: { dataJson: string | null }): InvoiceDocumentData | null {
+    return documentDataColumn.parseOrNull(document.dataJson);
+  },
+
   /* ---------------------------------------------------------- rendering */
 
   async buildInvoiceData(
@@ -380,8 +532,9 @@ export const invoiceService = {
     documentNumber: string,
     kind: 'TAX_INVOICE',
     issuedAt = clock.now(),
+    sellerAtIssue?: InvoiceParty,
   ): Promise<InvoiceDocumentData> {
-    const seller = await sellerParty();
+    const seller = sellerAtIssue ?? (await sellerParty());
 
     const billing = order.addresses.find((address) => address.type === 'BILLING');
     const shipping = order.addresses.find((address) => address.type === 'SHIPPING');
@@ -444,8 +597,9 @@ export const invoiceService = {
     refund: CreditNoteRefund,
     againstDocumentNumber: string | null,
     issuedAt = clock.now(),
+    sellerAtIssue?: InvoiceParty,
   ): Promise<InvoiceDocumentData> {
-    const seller = await sellerParty();
+    const seller = sellerAtIssue ?? (await sellerParty());
 
     const billing = order.addresses.find((address) => address.type === 'BILLING');
     const shipping = order.addresses.find((address) => address.type === 'SHIPPING');
@@ -494,12 +648,29 @@ export const invoiceService = {
    * The point of storing a checksum is to use it. A mismatch means the stored document is not the
    * one we issued, which is a serious enough condition to refuse the download rather than serve a
    * file whose figures nobody can vouch for.
+   *
+   * A-079 - a document whose PDF is not stored yet is stored first, through the same idempotent
+   * path as its outbox row, within the request's deadline; when that cannot be done now, 503
+   * DOCUMENT_NOT_READY (with Retry-After) and nothing changes.
    */
   async download(
     documentNumber: string,
   ): Promise<{ bytes: Buffer; mimeType: string; documentNumber: string }> {
-    const document = await documentRepository.findByNumber(documentNumber);
+    let document = await documentRepository.findByNumber(documentNumber);
     if (!document) throw AppError.notFound('Document not found');
+
+    if (document.checksum === null) {
+      document = await withinDeadline(this.ensureStored(document.id)).catch((error: unknown) => {
+        logger.error({ err: error, documentNumber }, 'a document could not be stored to download');
+        throw new AppError(
+          503,
+          'DOCUMENT_NOT_READY',
+          'This document is still being prepared. Try again in a moment.',
+          { documentNumber },
+        );
+      });
+      if (!document) throw AppError.notFound('Document not found');
+    }
 
     const bytes = await readDocumentBytes(document.storageKey);
 

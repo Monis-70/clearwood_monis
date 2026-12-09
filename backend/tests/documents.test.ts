@@ -23,16 +23,25 @@ import {
   privateS3Prefix,
   type PrivateStorageDriver,
 } from '../src/drivers/storage';
+import { outbox } from '../src/events/outbox';
+import { deliver } from '../src/events/outboxDelivery';
 import { passwordService } from '../src/modules/auth/password.service';
 import { amountInWords } from '../src/modules/documents/amountInWords';
 import { privatiseDocuments } from '../src/modules/documents/documentStorage';
 import { invoiceService } from '../src/modules/documents/invoice.service';
-import { renderInvoicePdf, type InvoiceDocumentData } from '../src/modules/documents/pdf.renderer';
+import {
+  checksumOf,
+  renderInvoicePdf,
+  type InvoiceDocumentData,
+} from '../src/modules/documents/pdf.renderer';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderService } from '../src/modules/orders/order.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
-import { documentSequenceRepository } from '../src/repositories/document.repository';
+import {
+  documentRepository,
+  documentSequenceRepository,
+} from '../src/repositories/document.repository';
 import { resetClock, setClock } from '../src/utils/clock';
 
 import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
@@ -349,6 +358,271 @@ describe('issuing a tax invoice', () => {
 
     expect(response.status).toBe(409);
     expect(response.body.error.code).toBe('DOCUMENT_CHECKSUM_MISMATCH');
+  });
+});
+
+/* ------------------------- A-079: one tax invoice per order, and no gap in the series */
+
+describe('one tax invoice per order, numbered without a gap (A-079)', () => {
+  /** The running number at the end of a GST document number: `INV/2026-27/000042` -> 42. */
+  const sequenceOf = (documentNumber: string | null): number => {
+    expect(documentNumber).toMatch(/^[A-Z]+\/\d{4}-\d{2}\/\d{6,}$/);
+    return Number(documentNumber!.split('/').pop());
+  };
+
+  /**
+   * Makes the first `pairs` pairs of calls to `method` wait for each other, so two issues both
+   * read before either writes, every time rather than when timing allows; later calls pass.
+   */
+  function readInPairs<T extends object>(target: T, method: keyof T & string, pairs: number) {
+    const real = (target[method] as (...args: unknown[]) => Promise<unknown>).bind(target);
+    let gated = pairs * 2;
+    let waiting: (() => void) | null = null;
+    vi.spyOn(target, method as never).mockImplementation((async (...args: unknown[]) => {
+      const result = await real(...args);
+      if (gated <= 0) return result;
+      gated -= 1;
+      if (waiting) {
+        const release = waiting;
+        waiting = null;
+        release();
+      } else {
+        await new Promise<void>((resolve) => {
+          waiting = resolve;
+        });
+      }
+      return result;
+    }) as never);
+  }
+
+  const invoiceEmails = (orderId: string) =>
+    prisma.notificationLog.count({ where: { orderId, event: 'INVOICE_ISSUED' } });
+
+  /** Issues the order's invoice while private storage refuses every write. */
+  async function issueWhileStorageIsDown(orderNumber: string) {
+    const put = vi.spyOn(privateStorage, 'put').mockRejectedValue(new Error('storage offline'));
+    try {
+      const issued = await invoiceService.issueInvoice(orderNumber);
+      await outbox.settled();
+      return issued;
+    } finally {
+      put.mockRestore();
+    }
+  }
+
+  /** Delivers outbox rows as the worker's drain does once their back-off has passed. */
+  const drainLater = (ids: string[]) =>
+    deliver({
+      owner: 'a079-drain',
+      ids,
+      includeWorkerOnly: true,
+      now: () => new Date(Date.now() + env.OUTBOX_RETRY_MAX_SECONDS * 1_000 + 1_000),
+    });
+
+  beforeEach(async () => {
+    await outbox.settled();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('issues one tax invoice when two issues race for an order, emails it once, and both callers get it', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    readInPairs(documentRepository, 'findForOrder', 1);
+
+    const [first, second] = await Promise.all([
+      invoiceService.issueInvoice(order.orderNumber),
+      invoiceService.issueInvoice(order.orderNumber),
+    ]);
+    await outbox.settled();
+
+    const rows = await prisma.orderDocument.findMany({
+      where: { orderId: order.orderId, type: 'TAX_INVOICE' },
+    });
+    expect(rows).toHaveLength(1);
+    sequenceOf(rows[0]!.documentNumber);
+    expect([first.id, second.id]).toEqual([rows[0]!.id, rows[0]!.id]);
+    expect(second.documentNumber).toBe(rows[0]!.documentNumber);
+    expect(await invoiceEmails(order.orderId)).toBe(1);
+  });
+
+  it('keeps one tax invoice when two issues skip the order lock, and gives the loser its number back', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const next = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    // As an issue that takes no order lock: both read "no invoice" before either writes.
+    vi.spyOn(orderRepository, 'lockForUpdate').mockResolvedValue(undefined);
+    readInPairs(documentRepository, 'findForOrder', 2);
+
+    const settled = await Promise.allSettled([
+      invoiceService.issueInvoice(order.orderNumber),
+      invoiceService.issueInvoice(order.orderNumber),
+    ]);
+    vi.restoreAllMocks();
+
+    expect(settled.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+    const [first, second] = settled.map(
+      (result) => (result as PromiseFulfilledResult<{ id: string }>).value,
+    );
+    const rows = await prisma.orderDocument.findMany({
+      where: { orderId: order.orderId, type: 'TAX_INVOICE' },
+    });
+    expect(rows).toHaveLength(1);
+    expect([first!.id, second!.id]).toEqual([rows[0]!.id, rows[0]!.id]);
+
+    // The loser's number went back with its insert: the series goes on from the winner's.
+    const following = await invoiceService.issueInvoice(next.orderNumber);
+    expect(sequenceOf(following.documentNumber)).toBe(sequenceOf(rows[0]!.documentNumber) + 1);
+  });
+
+  it('gives the number back when the transaction that took it rolls back', async () => {
+    const before = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const failing = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const first = await invoiceService.issueInvoice(before.orderNumber);
+
+    vi.spyOn(documentRepository, 'create').mockRejectedValueOnce(new Error('the insert failed'));
+    await expect(invoiceService.issueInvoice(failing.orderNumber)).rejects.toThrow(
+      'the insert failed',
+    );
+    expect(await prisma.orderDocument.count({ where: { orderId: failing.orderId } })).toBe(0);
+
+    const retried = await invoiceService.issueInvoice(failing.orderNumber);
+    expect(sequenceOf(retried.documentNumber)).toBe(sequenceOf(first.documentNumber) + 1);
+  });
+
+  it('keeps the number with its row when storing the PDF fails; the retry stores it, then emails it', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const next = await placeAndPayOrder({ qty: 1, slug: SLUG });
+
+    const issued = await issueWhileStorageIsDown(order.orderNumber);
+
+    const pending = await prisma.orderDocument.findUniqueOrThrow({ where: { id: issued.id } });
+    expect(pending).toMatchObject({
+      documentNumber: issued.documentNumber,
+      type: 'TAX_INVOICE',
+      checksum: null,
+      sizeBytes: 0,
+    });
+    sequenceOf(pending.documentNumber);
+    expect(pending.totalPaise).toBeGreaterThan(0);
+    const render = await prisma.outboxEvent.findUniqueOrThrow({
+      where: { dedupeKey: `document.render:${issued.id}` },
+    });
+    expect(render.status).toBe('PENDING');
+    expect(render.lastError).toContain('storage offline');
+    // The email says the invoice is ready: not before its PDF is.
+    expect(await invoiceEmails(order.orderId)).toBe(0);
+
+    // Due after its back-off: the worker's drain stores it.
+    expect((await drainLater([render.id])).delivered).toBe(1);
+
+    const stored = await prisma.orderDocument.findUniqueOrThrow({ where: { id: issued.id } });
+    const bytes = await privateStorage.get(stored.storageKey);
+    expect(bytes.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(stored.checksum).toBe(checksumOf(bytes));
+    expect(stored.checksum).not.toBe(EMPTY_SHA256);
+    expect(stored.sizeBytes).toBe(bytes.length);
+    expect(stored.documentNumber).toBe(issued.documentNumber);
+
+    const email = await prisma.outboxEvent.findUniqueOrThrow({
+      where: { dedupeKey: `notify:INVOICE_ISSUED:${order.orderId}` },
+    });
+    expect((await drainLater([email.id])).delivered).toBe(1);
+    expect(await invoiceEmails(order.orderId)).toBe(1);
+
+    const following = await invoiceService.issueInvoice(next.orderNumber);
+    expect(sequenceOf(following.documentNumber)).toBe(sequenceOf(issued.documentNumber) + 1);
+  });
+
+  it('answers the PDF of a document not stored yet, and records the checksum of what it served', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const issued = await issueWhileStorageIsDown(order.orderNumber);
+    expect(
+      (await prisma.orderDocument.findUniqueOrThrow({ where: { id: issued.id } })).checksum,
+    ).toBeNull();
+
+    const download = await get(superAdmin, `/documents/${enc(issued.documentNumber!)}/download`);
+
+    expect(download.status).toBe(200);
+    expect(download.headers['content-type']).toContain('application/pdf');
+    const body = download.body as Buffer;
+    expect(body.subarray(0, 5).toString()).toBe('%PDF-');
+    const row = await prisma.orderDocument.findUniqueOrThrow({ where: { id: issued.id } });
+    expect(row.checksum).toBe(checksumOf(body));
+    expect(row.sizeBytes).toBe(body.length);
+    expect(Buffer.compare(await privateStorage.get(row.storageKey), body)).toBe(0);
+  });
+
+  it('answers 503 with Retry-After for a document it cannot store yet, and changes nothing', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const issued = await issueWhileStorageIsDown(order.orderNumber);
+    vi.spyOn(privateStorage, 'put').mockRejectedValue(new Error('storage offline'));
+
+    const response = await get(superAdmin, `/documents/${enc(issued.documentNumber!)}/download`);
+
+    expect(response.status).toBe(503);
+    expect(response.headers['retry-after']).toMatch(/^[1-9]\d*$/);
+    expect(response.body.error).toMatchObject({
+      code: 'DOCUMENT_NOT_READY',
+      details: { documentNumber: issued.documentNumber },
+    });
+    const row = await prisma.orderDocument.findUniqueOrThrow({ where: { id: issued.id } });
+    expect(row).toMatchObject({ checksum: null, sizeBytes: 0 });
+  });
+
+  it('stores one PDF when renders race, byte for byte the file its frozen data renders', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const issued = await issueWhileStorageIsDown(order.orderNumber);
+
+    const [one, two, download] = await Promise.all([
+      invoiceService.ensureStored(issued.id),
+      invoiceService.ensureStored(issued.id),
+      get(superAdmin, `/documents/${enc(issued.documentNumber!)}/download`),
+    ]);
+
+    const row = await prisma.orderDocument.findUniqueOrThrow({ where: { id: issued.id } });
+    const stored = await privateStorage.get(row.storageKey);
+    expect(stored.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(row.checksum).toBe(checksumOf(stored));
+    expect([one?.checksum, two?.checksum]).toEqual([row.checksum, row.checksum]);
+    expect(download.status).toBe(200);
+    expect(checksumOf(download.body as Buffer)).toBe(row.checksum);
+
+    // The PDF is a function of the data frozen at the issue: a render a second later is the same.
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const again = await renderInvoicePdf(invoiceService.frozenData(row)!);
+    expect(again.checksum).toBe(row.checksum);
+  });
+
+  it('prints the seller of the issue, whatever the settings say when its PDF is stored', async () => {
+    const order = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const issued = await issueWhileStorageIsDown(order.orderNumber);
+    const seller = await prisma.appSetting.findUniqueOrThrow({
+      where: { key: 'seller.legal_name' },
+    });
+    // G1: a seller name the PDF can be seen to print.
+    expect(seller.value.length).toBeGreaterThan(3);
+
+    const written = vi.spyOn(PDFDocument.prototype, 'text');
+    await prisma.appSetting.update({
+      where: { key: 'seller.legal_name' },
+      data: { value: 'Renamed Furniture LLP' },
+    });
+    try {
+      await invoiceService.ensureStored(issued.id);
+    } finally {
+      await prisma.appSetting.update({
+        where: { key: 'seller.legal_name' },
+        data: { value: seller.value },
+      });
+    }
+
+    const printed = written.mock.calls.map((call) => String(call[0]));
+    expect(printed).toContain(seller.value);
+    expect(printed).not.toContain('Renamed Furniture LLP');
+    expect(
+      (await prisma.orderDocument.findUniqueOrThrow({ where: { id: issued.id } })).checksum,
+    ).toMatch(/^[0-9a-f]{64}$/);
   });
 });
 

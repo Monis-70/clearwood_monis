@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import { financialYearKey } from '@shared/time';
 
 import { env } from '../../config/env';
@@ -13,8 +15,10 @@ import { clock } from '../../utils/clock';
  * unbroken and unique on its own — sharing a counter with shipments would put holes in it. The
  * year is the one of the IST date (A-035), read from the clock unless the caller names an instant.
  *
- * All four allocate through `DocumentSequence`'s compare-and-set, so concurrency cannot hand out a
- * duplicate and cannot leave a gap.
+ * All four allocate through `DocumentSequence`, so concurrency cannot hand out a duplicate. A GST
+ * number is allocated inside the transaction that inserts its document (A-079), so a document that
+ * is not inserted gives its number back: the series has no gap. A shipment or a return number is
+ * taken in a short transaction of its own, as before.
  */
 
 const PAD = 6;
@@ -23,10 +27,11 @@ async function allocate(
   prefix: string,
   series: string,
   now: Date,
+  tx?: Prisma.TransactionClient,
 ): Promise<{ number: string; sequence: number; key: string }> {
   const fy = financialYearKey(now);
   const key = `${series}:${fy}`;
-  const sequence = await documentSequenceRepository.next(key, prefix);
+  const sequence = await documentSequenceRepository.next(key, prefix, tx);
 
   return {
     key,
@@ -47,13 +52,13 @@ export const fulfilmentNumberService = {
   },
 
   /** The GST tax invoice series. Never reused, never regenerated. */
-  invoice(now = clock.now()) {
-    return allocate(env.INVOICE_NUMBER_PREFIX, 'invoice', now);
+  invoice(now = clock.now(), tx?: Prisma.TransactionClient) {
+    return allocate(env.INVOICE_NUMBER_PREFIX, 'invoice', now, tx);
   },
 
   /** Its own series: a credit note corrects an invoice, it does not replace it. */
-  creditNote(now = clock.now()) {
-    return allocate(env.CREDIT_NOTE_PREFIX, 'credit-note', now);
+  creditNote(now = clock.now(), tx?: Prisma.TransactionClient) {
+    return allocate(env.CREDIT_NOTE_PREFIX, 'credit-note', now, tx);
   },
 
   looksValidShipment(value: string): boolean {

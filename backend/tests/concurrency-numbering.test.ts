@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { prisma } from '../src/config/prisma';
 import { documentSequenceRepository } from '../src/repositories/document.repository';
 import { orderSequenceRepository } from '../src/repositories/order.repository';
+import { AppError } from '../src/utils/AppError';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 
@@ -52,6 +53,34 @@ describe('gapless numbering under concurrency', () => {
     const sequence = await prisma.documentSequence.findUniqueOrThrow({ where: { key } });
     expect(sequence.lastNumber).toBe(Math.max(...result.values));
     expect(sequence.prefix, 'the format must not change').toBe('CW/INV');
+  }, 120_000);
+
+  it('allocates inside the callers’ transactions: they queue, and one that rolls back gives its number back (A-079)', async () => {
+    const key = `INV-TX-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+
+    // A new series, so the first allocations also race to create it. Every third transaction fails
+    // after taking its number, as an issue whose insert failed.
+    const result = await runConcurrently(CONCURRENCY, (index) =>
+      prisma.$transaction(async (tx) => {
+        const number = await documentSequenceRepository.next(key, 'CW/INV', tx);
+        if (index % 3 === 0) {
+          throw new AppError(422, 'ISSUE_FAILED', `transaction ${index} rolled back`);
+        }
+        return number;
+      }),
+    );
+
+    expectNoInfrastructureFailures(result);
+    console.log(`[concurrency] numbering in transactions: ${JSON.stringify(result.outcomes)}`);
+
+    // G1: four rolled back and six committed, so the gap check below has something to judge.
+    expect(result.refused).toBe(4);
+    expect(result.ok).toBe(6);
+    // The six that committed hold 1..6: a number rolled back went to the next transaction.
+    expect([...result.values].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6]);
+    const sequence = await prisma.documentSequence.findUniqueOrThrow({ where: { key } });
+    expect(sequence.lastNumber).toBe(6);
+    expect(sequence.prefix).toBe('CW/INV');
   }, 120_000);
 
   it('allocates order numbers without a repeat or a hole', async () => {

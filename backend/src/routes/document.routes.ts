@@ -49,8 +49,13 @@ const documentSchema = registry.register(
     documentNumber: z.string().nullable().openapi({ example: 'INV/2026-27/000001' }),
     totalPaise: z.number().int(),
     taxPaise: z.number().int(),
-    sizeBytes: z.number().int(),
-    checksum: z.string().describe('SHA-256 of the stored bytes, re-verified on every download'),
+    sizeBytes: z.number().int().describe('Size of the stored PDF; 0 until it is stored (A-079)'),
+    checksum: z
+      .string()
+      .describe(
+        'SHA-256 of the stored bytes, re-verified on every download; empty until the PDF is ' +
+          'stored, moments after the issue (A-079)',
+      ),
     issuedAt: z.string(),
   }),
 );
@@ -92,7 +97,12 @@ registry.registerPath({
   summary: 'Admin: issue the GST tax invoice',
   description:
     'Issued ONCE and never regenerated: the bytes are stored and checksummed, and a second call ' +
-    'returns the original. If the figures are wrong the remedy is a credit note, not a new PDF.',
+    'returns the original. If the figures are wrong the remedy is a credit note, not a new PDF. ' +
+    'A-079: one tax invoice per order, whatever races (two issues at once answer the same ' +
+    'document); its number is taken in the transaction that records it, so a failed issue leaves ' +
+    'no gap in the series; the PDF is rendered from what the issue froze and stored after it, ' +
+    'normally before this answer (otherwise `checksum` is empty and `sizeBytes` 0 for a moment). ' +
+    'The INVOICE_ISSUED email follows once, when the PDF is stored.',
   security: [{ adminBearer: [] }],
   request: { params: orderNumberParamSchema },
   responses: {
@@ -129,7 +139,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/documents/{documentNumber}/download`,
   tags: ['Admin documents'],
   summary: 'Admin: download a document',
-  description: 'The stored checksum is re-verified; a mismatched document is refused, not served.',
+  description:
+    'The stored checksum is re-verified; a mismatched document is refused, not served. A ' +
+    'document whose PDF is not stored yet is stored first (A-079); when that cannot be done now, ' +
+    '503 DOCUMENT_NOT_READY with `Retry-After` and details.documentNumber.',
   security: [{ adminBearer: [] }],
   request: { params: documentNumberParamSchema },
   responses: { ...commonErrorResponses, 200: pdfResponse },
@@ -153,6 +166,9 @@ registry.registerPath({
   path: `${API_PREFIX}/me/orders/{orderNumber}/invoice`,
   tags: ['My orders'],
   summary: 'Download my tax invoice',
+  description:
+    'A PDF not stored yet is stored first (A-079); when that cannot be done now, 503 ' +
+    'DOCUMENT_NOT_READY with `Retry-After`.',
   security: [{ customerBearer: [] }],
   request: { params: orderNumberParamSchema },
   responses: { ...commonErrorResponses, 200: pdfResponse },

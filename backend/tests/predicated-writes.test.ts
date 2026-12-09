@@ -103,14 +103,12 @@ describe('the contention register', () => {
     const IDENTITY = /^(id|key|variantId|orderId|transferId|couponId)$/;
 
     /*
-     * The two sequence allocators pin deliberately and RETRY on a miss rather than throwing a
-     * business code, so a lost race is never reported as a refusal. They are measured concurrently
-     * by tests/concurrency-numbering.test.ts.
+     * The order number allocator pins deliberately and RETRIES on a miss rather than throwing a
+     * business code, so a lost race is never reported as a refusal. It is measured concurrently by
+     * tests/concurrency-numbering.test.ts. (Document numbers no longer read-then-CAS: A-079 takes
+     * them with one atomic increment inside the issuing transaction.)
      */
-    const EXEMPT = new Set([
-      'repositories\\document.repository.ts',
-      'repositories\\order.repository.ts',
-    ]);
+    const EXEMPT = new Set(['repositories\\order.repository.ts']);
 
     const offenders: string[] = [];
 
