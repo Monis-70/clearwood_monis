@@ -181,8 +181,11 @@ export const paymentRepository = {
   },
 
   /**
-   * Captured payments with no Route legs. A-029 - an order whose follow-up steps are still due is
-   * not one yet: the worker makes its transfers.
+   * Captured payments whose order is owed Route legs it does not have: a payable split allocation
+   * and no transfer. A-029 - an order whose follow-up steps are still due is not one yet: the
+   * worker makes its transfers. An order with nothing to transfer (placed while the split was off,
+   * or a split that pays a linked account nothing) never has legs, and is never one (A-205 class:
+   * made due on every run, it re-sent its confirmation once the email's log was purged).
    */
   capturedWithoutTransfers() {
     return prisma.payment.findMany({
@@ -190,7 +193,7 @@ export const paymentRepository = {
         status: 'CAPTURED',
         isTransferable: true,
         transfers: { none: {} },
-        order: { followUpAt: null },
+        order: { followUpAt: null, allocations: { some: { amountPaise: { gt: 0 } } } },
       },
       select: { id: true, orderId: true, capturedPaise: true },
     });

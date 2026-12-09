@@ -749,7 +749,9 @@ registry.registerPath({
     'hold of a confirmed order whose consume failed into its sale (A-010). A-040: orders closed ' +
     'while unpaid inside the capture window are asked about too (`closedChecked`), and money ' +
     'Razorpay captured for one is recorded and its refund asked for (`refundsRequested`); a ' +
-    'captured payment with no Route transfers has them made by the worker (`transfersRepaired`); ' +
+    'captured payment whose split owes Route legs it does not have is listed ' +
+    '(`capturedWithoutTransfers`) and has them made by the worker when this server can make them ' +
+    '(`transfersRepaired`); a payment with nothing to transfer is never listed; ' +
     'each step is isolated, and one that failed is named in `stepsFailed` while the rest still ' +
     'run. Runs under the lease the worker uses: 409 RECONCILIATION_RUNNING while it is running.',
   request: { body: { content: { 'application/json': { schema: reconcileSchema } } } },

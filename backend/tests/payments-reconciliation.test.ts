@@ -14,7 +14,9 @@ import {
   type MockPaymentDriver,
 } from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
+import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
 
+import { processFollowUps } from './helpers/followUps';
 import {
   Shopper,
   placeAndPayOrder,
@@ -525,5 +527,55 @@ describe('refunds nobody could confirm are resolved against the provider', () =>
     expect(ledger.checks).toContainEqual(
       expect.objectContaining({ name: 'processed_refunds_equal_order_refunded', ok: false }),
     );
+  });
+});
+
+/* ------------------------------------------------------- Route transfers */
+
+describe('the Route transfers the sweep repairs (A-040)', () => {
+  it('never makes an order with nothing to transfer due again, so its confirmation is not sent twice (A-205 class)', async () => {
+    // Placed while the admin's split switch is off: no linked account is owed anything, so the
+    // order has no Route legs, and never will.
+    const { splitEnabled } = await paymentAdminService.readSettings();
+    await paymentAdminService.updateSettings({ splitEnabled: false });
+    let paid: PaidOrderFixture;
+    try {
+      paid = await placeAndPayOrder({ qty: 1, slug: PAID_SLUG });
+    } finally {
+      await paymentAdminService.updateSettings({ splitEnabled });
+    }
+    expect(await prisma.splitAllocation.count({ where: { orderId: paid.orderId } })).toBe(0);
+    const confirmation = { orderId: paid.orderId, event: 'ORDER_CONFIRMED' };
+    expect(await prisma.notificationLog.count({ where: confirmation })).toBe(1);
+
+    // RETENTION_NOTIFICATION_LOG_DAYS on, the purge has taken the email's log row.
+    await prisma.notificationLog.deleteMany({ where: confirmation });
+
+    const report = await reconcile();
+    await processFollowUps();
+
+    expect(await prisma.notificationLog.count({ where: confirmation })).toBe(0);
+    expect((await orderRow(paid.orderId)).followUpAt).toBeNull();
+    expect(report.capturedWithoutTransfers).not.toContain(paid.orderId);
+  });
+
+  it('lists an order whose legs this server cannot make, and never makes it due for them', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: PAID_SLUG });
+    expect(
+      await prisma.splitAllocation.count({
+        where: { orderId: paid.orderId, amountPaise: { gt: 0 } },
+      }),
+    ).toBeGreaterThan(0);
+    // Its legs were never made, and this server's driver cannot make them.
+    await prisma.paymentTransfer.deleteMany({ where: { payment: { orderId: paid.orderId } } });
+    vi.spyOn(mock, 'capabilities').mockReturnValue({
+      ...mock.capabilities(),
+      supportsSplit: false,
+    });
+
+    const report = await reconcile();
+
+    expect((await orderRow(paid.orderId)).followUpAt).toBeNull();
+    expect(report.capturedWithoutTransfers).toContain(paid.orderId);
   });
 });

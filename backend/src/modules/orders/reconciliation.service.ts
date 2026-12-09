@@ -1,7 +1,7 @@
 import type { ReconciliationReportDto } from '@shared/types/order';
 
 import { logger } from '../../config/logger';
-import { env } from '../../config/env';
+import { env, splitEnabled } from '../../config/env';
 import { payment as paymentDriver } from '../../container';
 import type { OrderCapturePolicy, ProviderPayment } from '../../drivers/payment/payment.driver';
 import { JobLeaseLostError, JobTimeoutError } from '../../jobs/jobRunner';
@@ -221,6 +221,8 @@ export const reconciliationService = {
       const capturedWithoutTransfers = await paymentRepository.capturedWithoutTransfers();
       report.capturedWithoutTransfers = capturedWithoutTransfers.map((row) => row.orderId);
       const live = COMMITTED_STATUSES.filter((status) => !isTerminal(status));
+      // What `splitService.createTransfers` needs before it makes any leg.
+      const canTransfer = splitEnabled && paymentDriver.capabilities().supportsSplit;
 
       for (const row of capturedWithoutTransfers) {
         const allocations = await splitAllocationRepository.sumForOrder(row.orderId);
@@ -231,11 +233,14 @@ export const reconciliationService = {
         }
 
         // A-040 - repaired, not only reported: the confirming payment's follow-up steps make its
-        // legs. An order with more than one captured payment is left to a person.
+        // legs. An order with more than one captured payment is left to a person, and so is one
+        // whose legs this server cannot make (Route off here, or a driver with no split): made due
+        // for them, its steps would run again on every pass and make nothing.
         const captured = (await paymentRepository.forOrder(row.orderId)).filter(
           (payment) => payment.status === 'CAPTURED',
         );
         if (
+          canTransfer &&
           captured.length === 1 &&
           (await orderRepository.scheduleTransferRepair(row.orderId, row.id, live, now))
         ) {
