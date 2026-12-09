@@ -17,6 +17,9 @@ export type ReturnWithDetail = Prisma.ReturnRequestGetPayload<{ include: typeof 
 
 const RETURN_SORTABLE = ['createdAt', 'returnNumber', 'requestedAmountPaise'] as const;
 
+/** A return in one of these is over: nothing more will come back through it. */
+const CLOSED_STATUSES = ['REJECTED', 'CANCELLED', 'COMPLETED'];
+
 export const returnRepository = {
   findById(id: string): Promise<ReturnWithDetail | null> {
     return prisma.returnRequest.findUnique({ where: { id }, include: withDetail });
@@ -100,11 +103,28 @@ export const returnRepository = {
     return count === 1;
   },
 
-  /** Whether any return of the order is still open (not rejected, cancelled or completed). */
-  countOpen(orderId: string): Promise<number> {
-    return prisma.returnRequest.count({
-      where: { orderId, status: { notIn: ['REJECTED', 'CANCELLED', 'COMPLETED'] } },
+  /**
+   * S1 - how the order's returns stand, as the caller's transaction (holding the order lock) reads
+   * them: how many are still open, and how many were completed.
+   */
+  async outcomesIn(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+  ): Promise<{ open: number; completed: number }> {
+    const rows = await tx.returnRequest.groupBy({
+      by: ['status'],
+      where: { orderId },
+      _count: { _all: true },
     });
+    const count = (statuses: string[]) =>
+      rows
+        .filter((row) => statuses.includes(row.status))
+        .reduce((total, row) => total + row._count._all, 0);
+
+    return {
+      open: rows.reduce((total, row) => total + row._count._all, 0) - count(CLOSED_STATUSES),
+      completed: count(['COMPLETED']),
+    };
   },
 
   /** A-043 - the refunds the order's returns raised: their units came back to us. */
@@ -136,8 +156,11 @@ export const returnRepository = {
    * Rejected and cancelled requests are excluded so their quantities go back into the pool;
    * everything else counts, which is what stops a customer returning the same sofa twice.
    */
-  async returnedQtyByOrderItem(orderId: string): Promise<Map<string, number>> {
-    const rows = await prisma.returnItem.groupBy({
+  async returnedQtyByOrderItem(
+    orderId: string,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<Map<string, number>> {
+    const rows = await tx.returnItem.groupBy({
       by: ['orderItemId'],
       where: {
         returnRequest: { orderId, status: { notIn: ['REJECTED', 'CANCELLED'] } },

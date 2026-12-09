@@ -1,6 +1,6 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 
-import type { ReturnStatus } from '@shared/enums';
+import type { OrderStatus, ReturnStatus } from '@shared/enums';
 import type {
   AdminReturnListQuery,
   ReturnApproveInput,
@@ -11,6 +11,7 @@ import type {
 
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { returnRepository, type ReturnWithDetail } from '../../repositories/return.repository';
 import { shipmentRepository } from '../../repositories/shipment.repository';
@@ -54,6 +55,12 @@ export { RETURN_TRANSITIONS };
  * Every status write is a compare-and-set on the status the step was decided from, in one
  * transaction with the step's other columns and its audit row (A-041, UX-45): of two admins
  * approving and rejecting one return, one lands and the other is told (409 RETURN_CHANGED).
+ *
+ * S1 - that transaction opens with the order's row lock (always the first lock, as for parcels
+ * and refunds) and ends with the order's move the step causes (`followReturnsIn`), so a return and
+ * its order never disagree: the step and the move commit together or not at all. A raise decides
+ * what can still come back under that lock too, so two raises at once cannot both take the last
+ * unit (A-081).
  */
 
 interface Actor {
@@ -109,6 +116,79 @@ async function stepIn(
 
 /** Statuses from which goods can legitimately be sent back. */
 const RETURNABLE_ORDER_STATUSES = ['DELIVERED', 'RETURN_REQUESTED', 'PARTIALLY_REFUNDED'];
+
+/**
+ * A-081 - each step reads under the order's lock and must see what the lock's previous holder
+ * committed (another raise's lines, a refund's units).
+ */
+const STEP_TRANSACTION = { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted };
+
+/** The order statuses its returns move it between (and the ones a return starts from). */
+const RETURN_FOLLOWING_STATUSES: OrderStatus[] = [
+  'DELIVERED',
+  'PARTIALLY_REFUNDED',
+  'RETURN_REQUESTED',
+];
+
+/**
+ * S1 - the order's move a return step causes, in the step's transaction, under the order lock it
+ * took first: RETURN_REQUESTED while any of its returns is open; back to DELIVERED once none is.
+ * A step that moves nothing writes nothing. Under the lock nobody else can move the order, so a
+ * compare-and-set that misses is a conflict the whole step answers.
+ */
+async function followReturnsIn(
+  tx: OutboxTx,
+  orderId: string,
+  actor: Actor,
+  returnNumber: string,
+): Promise<void> {
+  const order = await orderRepository.findById(orderId, tx);
+  if (!order) return;
+
+  const from = order.status as OrderStatus;
+  if (!RETURN_FOLLOWING_STATUSES.includes(from)) return;
+
+  const { open } = await returnRepository.outcomesIn(tx, orderId);
+  const to: OrderStatus =
+    open > 0 ? 'RETURN_REQUESTED' : from === 'RETURN_REQUESTED' ? 'DELIVERED' : from;
+  if (to === from || !orderStateMachine.canTransition(from, to)) return;
+
+  const moved = await orderStateMachine.moveIn(tx, order, to, {
+    note: to === 'RETURN_REQUESTED' ? `${returnNumber} raised` : 'No returns outstanding',
+    actorType: actor.actorType,
+    actorId: actor.actorId ?? null,
+    actorName: actor.actorName ?? null,
+    actorEmail: actor.actorEmail ?? null,
+    request: actor.request ?? null,
+    isCustomerVisible: to === 'RETURN_REQUESTED',
+  });
+  if (!moved) {
+    throw new AppError(
+      409,
+      'ORDER_CHANGED',
+      'This order changed while you were working on it — reload and try again',
+      { from, to, actual: (await orderRepository.findById(orderId, tx))?.status ?? null },
+    );
+  }
+}
+
+/**
+ * S1 - one return step as one transaction: the order's lock first, then the step's own writes
+ * (`work`, which makes the return's compare-and-set and writes its audit row), then the order's
+ * move the step causes. Any failure rolls all of it back.
+ */
+function inStep<T>(
+  request: Pick<ReturnWithDetail, 'orderId' | 'returnNumber'>,
+  actor: Actor,
+  work: (tx: OutboxTx) => Promise<T>,
+): Promise<T> {
+  return runInTransaction(async (tx) => {
+    await orderRepository.lockForUpdate(request.orderId, tx);
+    const result = await work(tx);
+    await followReturnsIn(tx, request.orderId, actor, request.returnNumber);
+    return result;
+  }, STEP_TRANSACTION);
+}
 
 export const returnService = {
   /* ------------------------------------------------------------ mapping */
@@ -180,10 +260,11 @@ export const returnService = {
    * What is still eligible to come back on this order.
    *
    * Derived every time rather than tracked in a column, because a counter that drifts eventually
-   * lets somebody return four chairs out of three.
+   * lets somebody return four chairs out of three. Pass the transaction that holds the order's
+   * lock to read what the lock's previous holder wrote (A-081).
    */
-  async returnableQuantities(order: OrderWithDetail) {
-    const returned = await returnRepository.returnedQtyByOrderItem(order.id);
+  async returnableQuantities(order: OrderWithDetail, tx: Prisma.TransactionClient = prisma) {
+    const returned = await returnRepository.returnedQtyByOrderItem(order.id, tx);
 
     return order.items.map((item) => {
       const already = returned.get(item.id) ?? 0;
@@ -242,126 +323,134 @@ export const returnService = {
    * Amounts are copied from the FROZEN order lines here and never recomputed — the same law that
    * governs refunds (L2). A customer returning a chair bought in a sale gets the sale price back,
    * not today's price.
+   *
+   * A-081 / S1 - one transaction under the order's lock: what can still come back is read, the
+   * return is written and the order moves to RETURN_REQUESTED, together. A raise that waited for
+   * the lock reads the lines the one before it wrote.
    */
   async create(
     orderNumber: string,
     input: Omit<ReturnCreateInput, 'orderNumber'>,
     actor: Actor,
   ): Promise<ReturnWithDetail> {
-    const order = await orderRepository.findByNumber(orderNumber);
-    if (!order) throw AppError.notFound('Order not found');
+    const found = await orderRepository.findByNumber(orderNumber);
+    if (!found) throw AppError.notFound('Order not found');
 
-    if (!RETURNABLE_ORDER_STATUSES.includes(order.status)) {
-      throw new AppError(
-        422,
-        'ORDER_NOT_RETURNABLE',
-        `An order in ${order.status} cannot be returned`,
-        { status: order.status },
-      );
-    }
+    const created = await runInTransaction(async (tx) => {
+      await orderRepository.lockForUpdate(found.id, tx);
+      const order = (await orderRepository.findById(found.id, tx))!;
 
-    // The window binds customers, not staff: an admin accepting a late return is a business call.
-    if (actor.actorType === 'CUSTOMER') {
-      const windowDays = await shippingSettingsService.returnWindowDays();
-
-      if (!withinReturnWindow(await this.deliveredAt(order), windowDays, clock.now())) {
+      if (!RETURNABLE_ORDER_STATUSES.includes(order.status)) {
         throw new AppError(
           422,
-          'RETURN_WINDOW_CLOSED',
-          `Returns close ${windowDays} days after delivery`,
-          { windowDays },
+          'ORDER_NOT_RETURNABLE',
+          `An order in ${order.status} cannot be returned`,
+          { status: order.status },
         );
       }
-    }
 
-    const returnable = await this.returnableQuantities(order);
-    const byItem = new Map(returnable.map((entry) => [entry.orderItemId, entry]));
-    const itemsById = new Map(order.items.map((item) => [item.id, item]));
+      // The window binds customers, not staff: an admin accepting a late return is a business call.
+      if (actor.actorType === 'CUSTOMER') {
+        const windowDays = await shippingSettingsService.returnWindowDays();
 
-    // Validate everything before writing: a half-accepted return is worse than a rejected one.
-    const lines = input.items.map((line, index) => {
-      const entry = byItem.get(line.orderItemId);
-      const source = itemsById.get(line.orderItemId);
-
-      if (!entry || !source) {
-        throw new AppError(422, 'RETURN_ITEM_INVALID', 'That line is not on this order', {
-          orderItemId: line.orderItemId,
-          field: `items.${index}.orderItemId`,
-        });
+        if (!withinReturnWindow(await this.deliveredAt(order), windowDays, clock.now())) {
+          throw new AppError(
+            422,
+            'RETURN_WINDOW_CLOSED',
+            `Returns close ${windowDays} days after delivery`,
+            { windowDays },
+          );
+        }
       }
 
-      if (line.qty > entry.remaining) {
-        throw new AppError(
-          422,
-          'RETURN_OVER_QUANTITY',
-          `Only ${entry.remaining} of ${entry.sku} can still be returned`,
-          {
+      const returnable = await this.returnableQuantities(order, tx);
+      const byItem = new Map(returnable.map((entry) => [entry.orderItemId, entry]));
+      const itemsById = new Map(order.items.map((item) => [item.id, item]));
+
+      // Validate everything before writing: a half-accepted return is worse than a rejected one.
+      const lines = input.items.map((line, index) => {
+        const entry = byItem.get(line.orderItemId);
+        const source = itemsById.get(line.orderItemId);
+
+        if (!entry || !source) {
+          throw new AppError(422, 'RETURN_ITEM_INVALID', 'That line is not on this order', {
             orderItemId: line.orderItemId,
-            requested: line.qty,
-            remaining: entry.remaining,
-            field: `items.${index}.qty`,
-          },
-        );
+            field: `items.${index}.orderItemId`,
+          });
+        }
+
+        if (line.qty > entry.remaining) {
+          throw new AppError(
+            422,
+            'RETURN_OVER_QUANTITY',
+            `Only ${entry.remaining} of ${entry.sku} can still be returned`,
+            {
+              orderItemId: line.orderItemId,
+              requested: line.qty,
+              remaining: entry.remaining,
+              field: `items.${index}.qty`,
+            },
+          );
+        }
+
+        // Per-unit share of the frozen line total, so the refund maths later has nothing to invent.
+        const perUnit = source.qty > 0 ? Math.round(source.lineTotalPaise / source.qty) : 0;
+        const perUnitTax = source.qty > 0 ? Math.round(source.taxPaise / source.qty) : 0;
+
+        return {
+          orderItemId: line.orderItemId,
+          qtyRequested: line.qty,
+          unitPricePaise: source.unitPricePaise,
+          refundableAmountPaise: perUnit * line.qty,
+          refundableTaxPaise: perUnitTax * line.qty,
+          sku: source.sku,
+          productName: source.productName,
+          variantName: source.variantName,
+        };
+      });
+
+      if (lines.length === 0) {
+        throw new AppError(422, 'RETURN_EMPTY', 'A return must include at least one line');
       }
 
-      // Per-unit share of the frozen line total, so the refund maths later has nothing to invent.
-      const perUnit = source.qty > 0 ? Math.round(source.lineTotalPaise / source.qty) : 0;
-      const perUnitTax = source.qty > 0 ? Math.round(source.taxPaise / source.qty) : 0;
+      const requestedAmountPaise = lines.reduce(
+        (total, line) => total + line.refundableAmountPaise,
+        0,
+      );
 
-      return {
-        orderItemId: line.orderItemId,
-        qtyRequested: line.qty,
-        unitPricePaise: source.unitPricePaise,
-        refundableAmountPaise: perUnit * line.qty,
-        refundableTaxPaise: perUnitTax * line.qty,
-        sku: source.sku,
-        productName: source.productName,
-        variantName: source.variantName,
-      };
-    });
+      const { number: returnNumber } = await fulfilmentNumberService.return();
 
-    if (lines.length === 0) {
-      throw new AppError(422, 'RETURN_EMPTY', 'A return must include at least one line');
-    }
+      const request = await returnRepository.create(
+        {
+          returnNumber,
+          order: { connect: { id: order.id } },
+          customerId: order.customerId,
+          status: 'REQUESTED',
+          reason: input.reason,
+          reasonNote: input.reasonNote ?? null,
+          resolution: input.resolution,
+          isExchange: input.resolution === 'EXCHANGE',
+          requestedAmountPaise,
+          requestedByType: actor.actorType,
+          requestedById: actor.actorId ?? null,
+          items: { create: lines },
+        },
+        tx,
+      );
 
-    const requestedAmountPaise = lines.reduce(
-      (total, line) => total + line.refundableAmountPaise,
-      0,
+      // The order reflects that something is coming back, so nobody ships against it meanwhile.
+      await followReturnsIn(tx, order.id, actor, returnNumber);
+      return request;
+    }, STEP_TRANSACTION);
+
+    logger.info(
+      {
+        returnNumber: created.returnNumber,
+        orderNumber,
+        requestedAmountPaise: created.requestedAmountPaise,
+      },
+      'return requested',
     );
-
-    const { number: returnNumber } = await fulfilmentNumberService.return();
-
-    const created = await returnRepository.create({
-      returnNumber,
-      order: { connect: { id: order.id } },
-      customerId: order.customerId,
-      status: 'REQUESTED',
-      reason: input.reason,
-      reasonNote: input.reasonNote ?? null,
-      resolution: input.resolution,
-      isExchange: input.resolution === 'EXCHANGE',
-      requestedAmountPaise,
-      requestedByType: actor.actorType,
-      requestedById: actor.actorId ?? null,
-      items: { create: lines },
-    });
-
-    // The order reflects that something is coming back, so nobody ships against it meanwhile.
-    if (orderStateMachine.canTransition(order.status as never, 'RETURN_REQUESTED' as never)) {
-      await orderStateMachine.transition(order, 'RETURN_REQUESTED' as never, {
-        note: `${returnNumber} raised`,
-        actorType: actor.actorType,
-        actorId: actor.actorId ?? null,
-        actorName: actor.actorName ?? null,
-        actorEmail: actor.actorEmail ?? null,
-        request: actor.request ?? null,
-        isCustomerVisible: true,
-        // A-200 - the shop's own words (the return's number), whoever raised it.
-        noteIsCustomerVisible: true,
-      });
-    }
-
-    logger.info({ returnNumber, orderNumber, requestedAmountPaise }, 'return requested');
 
     return created;
   },
@@ -411,7 +500,7 @@ export const returnService = {
     });
     const approvedAmountPaise = lines.reduce((total, line) => total + line.amountPaise, 0);
 
-    await prisma.$transaction(async (tx) => {
+    await inStep(request, actor, async (tx) => {
       // The status first: of two decisions on one reading, only the one that lands writes lines.
       await stepIn(
         tx,
@@ -444,7 +533,8 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'REJECTED');
 
-    await prisma.$transaction((tx) =>
+    // With none of its returns open any more, the order goes back to being delivered.
+    await inStep(request, actor, (tx) =>
       stepIn(
         tx,
         request,
@@ -455,8 +545,6 @@ export const returnService = {
       ),
     );
 
-    await this.restoreOrderStatus(request.orderId, actor);
-
     return this.getByNumber(returnNumber);
   },
 
@@ -465,7 +553,7 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'RECEIVED');
 
-    await prisma.$transaction((tx) =>
+    await inStep(request, actor, (tx) =>
       stepIn(tx, request, 'RECEIVED', actor, { receivedAt: new Date() }),
     );
 
@@ -516,7 +604,7 @@ export const returnService = {
       return { item, entry };
     });
 
-    await prisma.$transaction(async (tx) => {
+    await inStep(request, actor, async (tx) => {
       await stepIn(tx, request, 'INSPECTED', actor, { inspectedAt: new Date() });
       for (const { item, entry } of found) {
         await returnRepository.updateItem(
@@ -695,29 +783,8 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'CANCELLED');
 
-    await prisma.$transaction((tx) => stepIn(tx, request, 'CANCELLED', actor));
-    await this.restoreOrderStatus(request.orderId, actor);
+    await inStep(request, actor, (tx) => stepIn(tx, request, 'CANCELLED', actor));
 
     return this.getByNumber(returnNumber);
-  },
-
-  /** When no return is outstanding any more, the order goes back to being delivered. */
-  async restoreOrderStatus(orderId: string, actor: Actor): Promise<void> {
-    const order = await orderRepository.findById(orderId);
-    if (!order || order.status !== 'RETURN_REQUESTED') return;
-
-    if ((await returnRepository.countOpen(orderId)) > 0) return;
-
-    if (!orderStateMachine.canTransition('RETURN_REQUESTED' as never, 'DELIVERED' as never)) return;
-
-    await orderStateMachine.transition(order, 'DELIVERED' as never, {
-      note: 'No returns outstanding',
-      actorType: actor.actorType,
-      actorId: actor.actorId ?? null,
-      actorName: actor.actorName ?? null,
-      actorEmail: actor.actorEmail ?? null,
-      request: actor.request ?? null,
-      isCustomerVisible: false,
-    });
   },
 };

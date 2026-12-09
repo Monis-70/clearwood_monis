@@ -1,9 +1,11 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
+import { auditService } from '../src/modules/auth/audit.service';
+import { fulfilmentNumberService } from '../src/modules/fulfilment/fulfilmentNumber.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
@@ -581,5 +583,97 @@ describe('a return is completed once (A-017)', () => {
     expect(finished.refundId).toBe(raised.id);
     expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(1);
     expect(await stockOf(variantId)).toBe(before + 1);
+  });
+});
+
+/* ------------------------------------------- S1: a step and the order's move are one */
+
+describe("a return step and the order's move it causes commit together (S1)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /** The order's half of the next move fails once, after the return's half was written. */
+  function failTheOrdersMoveOnce(): { failed: () => boolean } {
+    const real = auditService.recordStatusChangeIn.bind(auditService);
+    let failed = false;
+    vi.spyOn(auditService, 'recordStatusChangeIn').mockImplementation(async (tx, change) => {
+      if (change.entity === 'Order' && !failed) {
+        failed = true;
+        throw new Error('the order could not be written');
+      }
+      return real(tx, change);
+    });
+    return { failed: () => failed };
+  }
+
+  it('raises nothing when the order cannot move to RETURN_REQUESTED with it', async () => {
+    const order = await deliveredOrder(2);
+    const injected = failTheOrdersMoveOnce();
+
+    await expect(raiseReturn(order, 1, ADMIN)).rejects.toThrow('the order could not be written');
+    expect(injected.failed()).toBe(true);
+    vi.restoreAllMocks();
+
+    // Neither moved: no return, and the order is still delivered.
+    expect(await prisma.returnRequest.count({ where: { orderId: order.orderId } })).toBe(0);
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('DELIVERED');
+
+    // The same raise again: both move.
+    const raised = await raiseReturn(order, 1, ADMIN);
+    expect(raised.status).toBe('REQUESTED');
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('RETURN_REQUESTED');
+  });
+
+  it('rejects nothing when the order cannot go back to DELIVERED with it', async () => {
+    const order = await deliveredOrder(2);
+    const request = await raiseReturn(order, 1, ADMIN);
+    const injected = failTheOrdersMoveOnce();
+
+    await expect(
+      returnService.reject(request.returnNumber, { reason: 'Outside the policy' }, ADMIN),
+    ).rejects.toThrow('the order could not be written');
+    expect(injected.failed()).toBe(true);
+    vi.restoreAllMocks();
+
+    expect((await returnService.getByNumber(request.returnNumber)).status).toBe('REQUESTED');
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('RETURN_REQUESTED');
+
+    const rejected = await returnService.reject(
+      request.returnNumber,
+      { reason: 'Outside the policy' },
+      ADMIN,
+    );
+    expect(rejected.status).toBe('REJECTED');
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('DELIVERED');
+  });
+
+  it('gives the last unit to one of two returns raised at once (A-081: the order is locked)', async () => {
+    const order = await deliveredOrder(1);
+
+    // Each raise waits here, after it decided what can come back and before it writes, for the
+    // other to arrive (or 1.5 s, which a raise that waits for the order's lock never does).
+    const real = fulfilmentNumberService.return.bind(fulfilmentNumberService);
+    let arrived = 0;
+    let release!: () => void;
+    const together = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(fulfilmentNumberService, 'return').mockImplementation(async (now) => {
+      arrived += 1;
+      if (arrived === 2) release();
+      await Promise.race([together, new Promise((resolve) => setTimeout(resolve, 1_500))]);
+      return real(now);
+    });
+
+    const result = await runConcurrently(2, () => raiseReturn(order, 1, ADMIN));
+    vi.restoreAllMocks();
+
+    expectNoInfrastructureFailures(result);
+    expect(result.ok, 'exactly one return takes the unit').toBe(1);
+    expect(result.refused).toBe(1);
+    expect(result.reasons).toEqual(['AppError RETURN_OVER_QUANTITY']);
+    expect(
+      await prisma.returnItem.aggregate({
+        where: { returnRequest: { orderId: order.orderId } },
+        _sum: { qtyRequested: true },
+      }),
+    ).toEqual({ _sum: { qtyRequested: 1 } });
   });
 });
