@@ -352,7 +352,10 @@ export const isCancelBlockedReason = guard(CANCEL_BLOCKED_REASONS);
  * (which lines and how much the calculator still decides per request); SHIP: `POST
  * /admin/orders/{orderNumber}/shipments`; RECORD_COD_COLLECTED: `POST
  * /admin/orders/{id}/cod-collected`; ISSUE_INVOICE: `POST
- * /admin/orders/{orderNumber}/documents/invoice` (once: never while an invoice exists).
+ * /admin/orders/{orderNumber}/documents/invoice` (once: never while an invoice exists);
+ * RAISE_RETURN (A-047, D2): `POST /admin/orders/{orderNumber}/returns` - the order takes returns,
+ * delivered units are still to come back, and the return window is open (with `outsideWindow`
+ * when it has closed: the route then takes only a late return, `outsideWindow: true`).
  */
 export const ORDER_ACTIONS = [
   'CHANGE_STATUS',
@@ -361,6 +364,7 @@ export const ORDER_ACTIONS = [
   'SHIP',
   'RECORD_COD_COLLECTED',
   'ISSUE_INVOICE',
+  'RAISE_RETURN',
 ] as const;
 export type OrderAction = (typeof ORDER_ACTIONS)[number];
 export const OrderAction = enumFrom(ORDER_ACTIONS);

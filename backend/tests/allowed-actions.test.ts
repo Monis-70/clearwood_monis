@@ -223,7 +223,12 @@ async function setOrderStatus(order: OrderFixture, status: OrderStatus): Promise
 }
 
 /** Ships the whole order in one hand-arranged parcel and moves it through `steps`. */
-async function shipThrough(order: OrderFixture, steps: ShipmentStatus[]): Promise<OrderFixture> {
+async function shipThrough(
+  order: OrderFixture,
+  steps: ShipmentStatus[],
+  /** When the parcel's last step happened (A-090), as an IST day: default now. */
+  occurredAt?: string,
+): Promise<OrderFixture> {
   const created = await post(`/orders/${enc(order.orderNumber)}/shipments`, { manual: true }, true);
   expectOk(created, 'ship');
   const shipmentNumber = created.body.data.shipmentNumber as string;
@@ -234,9 +239,14 @@ async function shipThrough(order: OrderFixture, steps: ShipmentStatus[]): Promis
     }),
     'awb',
   );
-  for (const status of steps) {
+  for (const [index, status] of steps.entries()) {
+    const last = index === steps.length - 1;
     expectOk(
-      await post(`/shipments/${enc(shipmentNumber)}/status`, { status, isCustomerVisible: true }),
+      await post(`/shipments/${enc(shipmentNumber)}/status`, {
+        status,
+        isCustomerVisible: true,
+        ...(last && occurredAt ? { occurredAt } : {}),
+      }),
       `parcel ${status}`,
     );
   }
@@ -272,6 +282,16 @@ const ORDER_SCENARIOS: [string, () => Promise<OrderFixture>][] = [
     async () => shipThrough(await paid(), ['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED']),
   ],
   [
+    // A-047 - delivered 30 days ago: only a late return can be raised.
+    'DELIVERED (return window closed)',
+    async () =>
+      shipThrough(
+        await paid(),
+        ['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED'],
+        istDateString(new Date(Date.now() - 30 * 86_400_000)),
+      ),
+  ],
+  [
     'CANCELLED',
     async () => {
       const order = await paid();
@@ -303,7 +323,12 @@ const ORDER_SCENARIOS: [string, () => Promise<OrderFixture>][] = [
   ],
 ];
 
-function attemptOrder(order: OrderFixture, action: OrderAction, to?: OrderStatus) {
+function attemptOrder(
+  order: OrderFixture,
+  action: OrderAction,
+  to?: OrderStatus,
+  outsideWindow = false,
+) {
   switch (action) {
     case 'CHANGE_STATUS':
       return post(`/orders/${order.orderId}/status`, { status: to, isCustomerVisible: true });
@@ -320,6 +345,16 @@ function attemptOrder(order: OrderFixture, action: OrderAction, to?: OrderStatus
       return post(`/orders/${order.orderId}/cod-collected`, {}, true);
     case 'ISSUE_INVOICE':
       return post(`/orders/${enc(order.orderNumber)}/documents/invoice`, {}, true);
+    case 'RAISE_RETURN':
+      return post(
+        `/orders/${enc(order.orderNumber)}/returns`,
+        {
+          reason: 'DEFECTIVE',
+          items: [{ orderItemId: order.itemId, qty: 1 }],
+          ...(outsideWindow ? { outsideWindow: true } : {}),
+        },
+        true,
+      );
   }
 }
 
@@ -359,7 +394,14 @@ describe('an order lists exactly the actions its routes accept (D10)', () => {
             }
           } else if (entry) {
             seen.order.listed.add(action);
-            expectOk(await attemptOrder(await build(), action), `${name}: ${action}`);
+            expectOk(
+              await attemptOrder(await build(), action, undefined, entry.outsideWindow === true),
+              `${name}: ${action}`,
+            );
+            if (entry.outsideWindow) {
+              // A-047 - offered only as a late return: the plain raise is refused.
+              expectRefused(await attemptOrder(base, action), `${name}: ${action} in time`);
+            }
           } else {
             seen.order.refused.add(action);
             expectRefused(await attemptOrder(base, action), `${name}: ${action}`);

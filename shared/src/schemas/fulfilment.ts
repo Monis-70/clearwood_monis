@@ -434,6 +434,23 @@ export const returnCreateSchema = z
   .strict();
 export type ReturnCreateInput = z.infer<typeof returnCreateSchema>;
 
+/**
+ * A-047 (D2): `POST /admin/orders/{orderNumber}/returns` - staff raise a return for a customer who
+ * called or wrote. No store credit: a return is refunded to the payment it came from, exchanged,
+ * or neither. The return window binds staff too; `outsideWindow: true` raises a late return on
+ * purpose (audited as a warning).
+ */
+export const adminReturnCreateSchema = z
+  .object({
+    reason: z.enum(RETURN_REASONS),
+    reasonNote: z.string().trim().max(1000).optional(),
+    resolution: z.enum(RETURN_RESOLUTIONS).exclude(['STORE_CREDIT']).default('REFUND'),
+    items: z.array(shipmentLineSchema).min(1).max(200),
+    outsideWindow: z.boolean().default(false),
+  })
+  .strict();
+export type AdminReturnCreateInput = z.infer<typeof adminReturnCreateSchema>;
+
 export const returnApproveSchema = z
   .object({
     /** Per-line approval: an admin may accept two of the three units a customer sent back. */

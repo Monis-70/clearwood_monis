@@ -31,6 +31,7 @@ import {
   RETURN_TRANSITIONS,
   returnAllowedActions,
   returnableUnits,
+  returnWindowClosesAt,
   withinReturnWindow,
 } from './returnStateMachine';
 import { shippingSettingsService } from './shippingSettings.service';
@@ -47,8 +48,9 @@ export { RETURN_TRANSITIONS };
  *     the same chair cannot be returned twice and goods still in the warehouse cannot be returned.
  *  2. **The window is real.** Outside the return window (`fulfilment.return_window_days`, the
  *     admin's setting the storefront shows) - whole IST days from the delivery day, dated when the
- *     goods arrived (A-090) - a customer cannot raise one; an admin still can, because goodwill is
- *     a business decision and the system should not forbid it.
+ *     goods arrived (A-090), never restarted by a rejected return (A-081) - no return is raised,
+ *     by a customer or by staff; staff accept a late one only by saying so (`outsideWindow`,
+ *     A-047), because goodwill is a business decision made on purpose.
  *  3. **Approval decides quantities, inspection decides condition.** They are separate steps
  *     because they happen at different times and by different people — approving is a promise,
  *     inspecting is what we found in the box.
@@ -73,6 +75,14 @@ interface Actor {
   actorEmail?: string | null;
   request?: RequestContext | null;
 }
+
+/** What a raise carries: the shopper's form (frozen, §22) or the staff one (A-047). */
+export type RaiseInput = Omit<ReturnCreateInput, 'orderNumber' | 'isExchange'> & {
+  /** Follows the resolution; the shopper's form still sends it, and it is not read. */
+  isExchange?: boolean;
+  /** A-047 - staff raise a late return on purpose: the closed window does not refuse it. */
+  outsideWindow?: boolean;
+};
 
 /** Columns a step writes with the status - never the status itself. */
 type ReturnStepData = Omit<Prisma.ReturnRequestUpdateManyMutationInput, 'status'> & {
@@ -326,6 +336,26 @@ export const returnService = {
     );
   },
 
+  /** A-047 - the instant the order's window closes; null while nothing was delivered. */
+  async windowClosesAt(order: OrderWithDetail): Promise<Date | null> {
+    const deliveredAt = await this.deliveredAt(order);
+    return deliveredAt
+      ? returnWindowClosesAt(deliveredAt, await shippingSettingsService.returnWindowDays())
+      : null;
+  },
+
+  /**
+   * D10 (A-047) - whether staff can raise a return on this order now, by the rules `create`
+   * enforces: a status that takes returns, and delivered units still to come back. Null when they
+   * cannot; `outsideWindow` when the window has closed and only a late return is taken.
+   */
+  async raiseable(order: OrderWithDetail): Promise<{ outsideWindow: boolean } | null> {
+    if (!RETURNABLE_ORDER_STATUSES.includes(order.status)) return null;
+    const returnable = await this.returnableQuantities(order);
+    if (!returnable.some((entry) => entry.remaining > 0)) return null;
+    return { outsideWindow: !(await this.isWithinWindow(order)) };
+  },
+
   /* ----------------------------------------------------------- creation */
 
   /**
@@ -336,14 +366,13 @@ export const returnService = {
    * not today's price.
    *
    * A-081 / S1 - one transaction under the order's lock: what can still come back is read, the
-   * return is written and the order moves to RETURN_REQUESTED, together. A raise that waited for
-   * the lock reads the lines the one before it wrote.
+   * return is written with its audit row and the order moves to RETURN_REQUESTED, together. A
+   * raise that waited for the lock reads the lines the one before it wrote.
+   *
+   * A-047 - the window binds staff as well; staff raise a late return only by saying so
+   * (`outsideWindow`), audited as a warning. A customer never can.
    */
-  async create(
-    orderNumber: string,
-    input: Omit<ReturnCreateInput, 'orderNumber'>,
-    actor: Actor,
-  ): Promise<ReturnWithDetail> {
+  async create(orderNumber: string, input: RaiseInput, actor: Actor): Promise<ReturnWithDetail> {
     const found = await orderRepository.findByNumber(orderNumber);
     if (!found) throw AppError.notFound('Order not found');
 
@@ -360,18 +389,20 @@ export const returnService = {
         );
       }
 
-      // The window binds customers, not staff: an admin accepting a late return is a business call.
-      if (actor.actorType === 'CUSTOMER') {
+      // Goodwill is a business decision staff make on purpose, never one the window makes for them.
+      const late = !(await this.isWithinWindow(order));
+      const goodwill = late && actor.actorType !== 'CUSTOMER' && input.outsideWindow === true;
+      if (late && !goodwill) {
         const windowDays = await shippingSettingsService.returnWindowDays();
-
-        if (!withinReturnWindow(await this.deliveredAt(order), windowDays, clock.now())) {
-          throw new AppError(
-            422,
-            'RETURN_WINDOW_CLOSED',
-            `Returns close ${windowDays} days after delivery`,
-            { windowDays },
-          );
-        }
+        throw new AppError(
+          422,
+          'RETURN_WINDOW_CLOSED',
+          `Returns close ${windowDays} days after delivery`,
+          {
+            windowDays,
+            closedAt: (await this.windowClosesAt(order))?.toISOString() ?? null,
+          },
+        );
       }
 
       const returnable = await this.returnableQuantities(order, tx);
@@ -462,6 +493,22 @@ export const returnService = {
         },
         tx,
       );
+
+      // A-047 - who raised it, and whether as a late return, written with it.
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'ReturnRequest',
+        entityId: request.id,
+        actor,
+        ...(goodwill ? { severity: 'WARNING' as const } : {}),
+        meta: {
+          returnNumber,
+          orderNumber: order.orderNumber,
+          requestedAmountPaise,
+          items: lines.map((line) => ({ orderItemId: line.orderItemId, qty: line.qtyRequested })),
+          ...(goodwill ? { outsideWindow: true } : {}),
+        },
+      });
 
       // The order reflects that something is coming back, so nobody ships against it meanwhile.
       await followReturnsIn(tx, order.id, actor, returnNumber);

@@ -110,6 +110,43 @@ GET {{api}}/admin/orders/{{orderNumber}}/shipments
 ### `weightGrams`, `packageCount`, `packagingType`, `internalNote` and `openNdrs`.
 GET {{api}}/admin/shipments/{{s3.response.body.data.shipmentNumber}}
 
+### ------------------------------------------- staff raise a return (A-047, D2)
+### Returns are staff-operated (PROJECT_CONTEXT §22): the customer rings or writes and staff raise
+### the return here, while customer returns stay switched off. For a delivered order with nothing
+### returned yet: paste its number and one of its line ids.
+
+@deliveredOrderNumber = CW/2026-27/000005
+@deliveredLine = paste-an-order-item-id
+
+### 7a. Raise a return of one unit (RAISE_RETURN in the order's `allowedActions`). Needs an
+### Idempotency-Key: the same key and body again answers the return it raised (`Idempotent-Replay:
+### true`); no key is 422 VALIDATION_ERROR. Only delivered units still with the customer come back
+### (422 RETURN_OVER_QUANTITY naming `items.0.qty`); STORE_CREDIT is 422 VALIDATION_ERROR on
+### `resolution`. 201: REQUESTED, each line priced as its refund will be (A-186); the order is now
+### RETURN_REQUESTED, and the audit log has the raise under the signed-in admin.
+POST {{api}}/admin/orders/{{deliveredOrderNumber}}/returns
+Content-Type: application/json
+Idempotency-Key: raise-return-0001
+
+{
+  "reason": "DEFECTIVE",
+  "reasonNote": "The customer rang: one leg wobbles",
+  "items": [{ "orderItemId": "{{deliveredLine}}", "qty": 1 }]
+}
+
+### 7b. Past the return window the raise is 422 RETURN_WINDOW_CLOSED with `closedAt`, and the
+### order's `allowedActions` show RAISE_RETURN with `outsideWindow: true`: staff accept a late return
+### only by saying so, and it is audited as a warning.
+POST {{api}}/admin/orders/{{deliveredOrderNumber}}/returns
+Content-Type: application/json
+Idempotency-Key: raise-late-return-0001
+
+{
+  "reason": "DEFECTIVE",
+  "items": [{ "orderItemId": "{{deliveredLine}}", "qty": 1 }],
+  "outsideWindow": true
+}
+
 ### ------------------------------------------------ returns and refunds (A-017)
 ### For a delivered, paid order with an inspected return (one resellable unit). Paste its number.
 

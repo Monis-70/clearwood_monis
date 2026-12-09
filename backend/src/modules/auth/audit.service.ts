@@ -231,15 +231,40 @@ export const auditService = {
    * timeline shows. A change no person made (the checkout, a job, a courier) is SYSTEM.
    */
   async recordStatusChangeIn(tx: Prisma.TransactionClient, change: StatusChange): Promise<void> {
-    const { actor } = change;
+    await this.recordActionIn(tx, {
+      action: 'UPDATE',
+      entity: change.entity,
+      entityId: change.entityId,
+      actor: change.actor,
+      ...(change.severity ? { severity: change.severity } : {}),
+      changes: {
+        before: { status: change.from, ...change.before },
+        after: { status: change.to, ...change.after },
+      },
+      meta: { from: change.from, to: change.to, ...change.meta },
+    });
+  },
+
+  /**
+   * A staff or system action's audit row, written by the action's own transaction (S1), its actor
+   * named as the services name it (UX-45): a return raised (A-047), its pickup changed.
+   */
+  async recordActionIn(
+    tx: Prisma.TransactionClient,
+    entry: Pick<AuditEntry, 'action' | 'entity' | 'severity' | 'meta' | 'changes'> & {
+      entityId: string;
+      actor: StatusActor;
+    },
+  ): Promise<void> {
+    const { actor } = entry;
     const principal = STATUS_PRINCIPALS[actor.actorType ?? ''] ?? 'SYSTEM';
 
     await auditLogRepository.create(
       toRow({
-        action: 'UPDATE',
-        entity: change.entity,
-        entityId: change.entityId,
-        ...(change.severity ? { severity: change.severity } : {}),
+        action: entry.action,
+        entity: entry.entity,
+        entityId: entry.entityId,
+        ...(entry.severity ? { severity: entry.severity } : {}),
         actorType: principal,
         actorId: actor.actorId ?? null,
         actorName: actor.actorName ?? null,
@@ -248,11 +273,8 @@ export const auditService = {
         requestId: actor.request?.requestId ?? null,
         ip: actor.request?.ip ?? null,
         userAgent: actor.request?.userAgent ?? null,
-        changes: {
-          before: { status: change.from, ...change.before },
-          after: { status: change.to, ...change.after },
-        },
-        meta: { from: change.from, to: change.to, ...change.meta },
+        changes: entry.changes ?? null,
+        meta: entry.meta ?? null,
       }),
       tx,
     );

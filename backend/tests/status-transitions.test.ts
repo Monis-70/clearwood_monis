@@ -641,8 +641,10 @@ describe('a return moves by compare-and-set on the status it was read in (A-041)
     const row = await prisma.returnRequest.findUniqueOrThrow({ where: { id: raised.id } });
     expect(row.status).toBe(winner);
     expect(
-      await prisma.auditLog.count({ where: { entity: 'ReturnRequest', entityId: raised.id } }),
-      'one audit row: the move that landed',
+      await prisma.auditLog.count({
+        where: { entity: 'ReturnRequest', entityId: raised.id, action: 'UPDATE' },
+      }),
+      'one status audit row: the move that landed',
     ).toBe(1);
   });
 });

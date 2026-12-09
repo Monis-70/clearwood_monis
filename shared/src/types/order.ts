@@ -832,4 +832,9 @@ export interface AdminOrderDetailDto extends AdminOrderRowDto {
 export interface OrderAllowedAction {
   action: OrderAction;
   toStatuses?: OrderStatus[];
+  /**
+   * RAISE_RETURN only (A-047): true when the return window has closed, so the route raises a
+   * return only when asked for a late one (`outsideWindow: true`); absent while it is open.
+   */
+  outsideWindow?: boolean;
 }

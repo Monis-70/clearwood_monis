@@ -56,7 +56,12 @@ async function deliveredOrder(qty = 3): Promise<PaidOrderFixture> {
   return order;
 }
 
-async function raiseReturn(order: PaidOrderFixture, qty: number, actor: Actor = CUSTOMER) {
+async function raiseReturn(
+  order: PaidOrderFixture,
+  qty: number,
+  actor: Actor = CUSTOMER,
+  options: { outsideWindow?: boolean } = {},
+) {
   return returnService.create(
     order.orderNumber,
     {
@@ -64,6 +69,7 @@ async function raiseReturn(order: PaidOrderFixture, qty: number, actor: Actor = 
       reason: 'DEFECTIVE',
       resolution: 'REFUND',
       isExchange: false,
+      ...options,
     },
     actor,
   );
@@ -179,7 +185,7 @@ describe('raising a return', () => {
     await expect(raiseReturn(order, 1)).rejects.toThrow(/cannot be returned/);
   });
 
-  it('closes the window for customers but not for staff', async () => {
+  it('closes the window for customers, and for staff unless they raise a late return (A-047)', async () => {
     const order = await deliveredOrder(2);
 
     // Backdate the delivery well past the window.
@@ -189,9 +195,17 @@ describe('raising a return', () => {
     });
 
     await expect(raiseReturn(order, 1, CUSTOMER)).rejects.toThrow(/Returns close/);
+    // A customer cannot ask for a late return.
+    await expect(raiseReturn(order, 1, CUSTOMER, { outsideWindow: true })).rejects.toMatchObject({
+      code: 'RETURN_WINDOW_CLOSED',
+    });
+    // Staff are held to it as well...
+    await expect(raiseReturn(order, 1, ADMIN)).rejects.toMatchObject({
+      code: 'RETURN_WINDOW_CLOSED',
+    });
 
-    // An admin may still accept it: goodwill is a business decision.
-    const staffRaised = await raiseReturn(order, 1, ADMIN);
+    // ...and may still accept one on purpose: goodwill is a business decision.
+    const staffRaised = await raiseReturn(order, 1, ADMIN, { outsideWindow: true });
     expect(staffRaised.status).toBe('REQUESTED');
   });
 
@@ -823,7 +837,7 @@ describe('only delivered units come back, once, within one window (A-081)', () =
       data: { createdAt: new Date(Date.now() - 90 * 86_400_000) },
     });
 
-    const late = await raiseReturn(order, 1, ADMIN);
+    const late = await raiseReturn(order, 1, ADMIN, { outsideWindow: true });
     await returnService.reject(late.returnNumber, { reason: 'Outside the policy' }, ADMIN);
     // The rejection took the order back to DELIVERED today; the goods arrived 90 days ago.
     expect((await orderRepository.findById(order.orderId))!.status).toBe('DELIVERED');

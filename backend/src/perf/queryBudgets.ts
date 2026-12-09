@@ -151,8 +151,8 @@ export const QUERY_BUDGETS = {
   },
   ADMIN_ORDER_DETAIL: {
     path: 'GET /admin/orders/:id',
-    measured: 52,
-    ceiling: 54,
+    measured: 57,
+    ceiling: 59,
     scaleInvariant: false,
     note:
       'One order with its items, addresses, payments, transfers, reversals, refunds, shipments ' +
@@ -162,7 +162,9 @@ export const QUERY_BUDGETS = {
       'grouped read, not two per leg. Phases 4-5: 46 -> 52 - D10 `allowedActions` asks each ' +
       "route's own rule with a constant few reads, whatever the order holds: the captured payment " +
       'and the refunds still in flight (REFUND), the parcelled and withdrawn units (SHIP), the tax ' +
-      'invoice (ISSUE_INVOICE).',
+      'invoice (ISSUE_INVOICE). 52 -> 57 - RAISE_RETURN (A-047) asks the return rule the same ' +
+      "way, for an order whose status takes returns: its forward parcels' lines, its returns and " +
+      'their lines, its live refunds and their lines, and the last delivery (the window).',
   },
   // Prompt 3 baseline. Counts are cold (page caches dropped) against the seeded catalog.
   CATEGORY_TREE: {

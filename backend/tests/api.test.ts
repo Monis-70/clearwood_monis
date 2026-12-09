@@ -199,6 +199,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/orders/{orderNumber}/documents/invoice',
       '/api/v1/admin/orders/{orderNumber}/refunds',
       '/api/v1/admin/orders/{orderNumber}/refunds/preview',
+      '/api/v1/admin/orders/{orderNumber}/returns',
       '/api/v1/admin/orders/{orderNumber}/serviceability',
       '/api/v1/admin/orders/{orderNumber}/shipments',
       '/api/v1/admin/payments/attention',

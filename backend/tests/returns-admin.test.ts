@@ -1,9 +1,12 @@
+import { randomUUID } from 'node:crypto';
+
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import type { ReturnReason } from '@shared/enums';
 
 import { createApp } from '../src/app';
+import { customerReturnsEnabled } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
@@ -17,13 +20,12 @@ import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
 
 /**
- * Returns as the admin queue sees them, and the return records no route reaches yet: an order's
- * and a customer's returns, the compare-and-set on a decision, a line update and the per-status
- * counts.
+ * Returns as the admin queue sees them, and the return records behind them: an order's and a
+ * customer's returns, the compare-and-set on a decision, a line update and the per-status counts.
  *
- * There is no admin route that RAISES a return while customer returns are switched off (A-047), so
- * requests are raised through `returnService.create` as staff - the same call the fulfilment API
- * suite makes - and everything after that goes over HTTP where a route exists.
+ * A-047 - staff raise a return over HTTP (`POST /admin/orders/{orderNumber}/returns`) while
+ * customer returns are switched off; the record tests raise through `returnService.create` as staff,
+ * the call that route makes.
  */
 
 const app = createApp();
@@ -351,5 +353,112 @@ describe('return records', () => {
     expect(after.reduce((total, row) => total + row.count, 0)).toBe(
       await prisma.returnRequest.count(),
     );
+  });
+});
+
+/* ------------------------------------------------- A-047: staff raise a return */
+
+describe('staff raise a return from the order (A-047)', () => {
+  function raise(orderNumber: string, body: Record<string, unknown>, key: string | null) {
+    const req = request(app)
+      .post(`${ADMIN_API}/orders/${enc(orderNumber)}/returns`)
+      .set('Cookie', admin.header)
+      .set('X-CSRF-Token', admin.csrf);
+    return (key ? req.set('Idempotency-Key', key) : req).send(body);
+  }
+
+  const oneUnit = (order: PaidOrderFixture) => ({
+    reason: 'DEFECTIVE',
+    reasonNote: 'The customer rang: one leg wobbles',
+    items: [{ orderItemId: order.itemId, qty: 1 }],
+  });
+
+  it('answers 201 with a REQUESTED return while customer returns are off', async () => {
+    expect(customerReturnsEnabled, 'shoppers cannot raise one').toBe(false);
+    const order = await deliveredOrder(2);
+
+    const response = await raise(order.orderNumber, oneUnit(order), randomUUID());
+
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    expect(response.body.data).toMatchObject({
+      status: 'REQUESTED',
+      resolution: 'REFUND',
+      reason: 'DEFECTIVE',
+      items: [{ orderItemId: order.itemId, qtyRequested: 1 }],
+    });
+    expect(response.body.data.requestedAmountPaise).toBeGreaterThan(0);
+    expect(
+      response.body.data.allowedActions.map((entry: { action: string }) => entry.action),
+    ).toEqual(expect.arrayContaining(['APPROVE', 'REJECT']));
+
+    // Written with the return: the order's move and the audit row naming the admin.
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('RETURN_REQUESTED');
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { entity: 'ReturnRequest', entityId: response.body.data.id, action: 'CREATE' },
+    });
+    expect(audit).toMatchObject({ actorType: 'ADMIN_USER', actorName: 'Returns desk' });
+
+    // The shopper's own route still does not exist.
+    const mine = await request(app).get(`${API}/me/orders/${enc(order.orderNumber)}/returns`);
+    expect(mine.status).toBe(404);
+  });
+
+  it('needs an Idempotency-Key, and answers a retried click with the return it raised', async () => {
+    const order = await deliveredOrder(2);
+
+    const unkeyed = await raise(order.orderNumber, oneUnit(order), null);
+    expect(unkeyed.status).toBe(422);
+    expect(unkeyed.body.error.code).toBe('VALIDATION_ERROR');
+
+    const key = randomUUID();
+    const first = await raise(order.orderNumber, oneUnit(order), key);
+    const again = await raise(order.orderNumber, oneUnit(order), key);
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    expect(again.status).toBe(201);
+    expect(again.headers['idempotent-replay']).toBe('true');
+    expect(again.body.data.returnNumber).toBe(first.body.data.returnNumber);
+    expect(await prisma.returnRequest.count({ where: { orderId: order.orderId } })).toBe(1);
+  });
+
+  it('offers no store credit', async () => {
+    const order = await deliveredOrder(1);
+
+    const response = await raise(
+      order.orderNumber,
+      { ...oneUnit(order), resolution: 'STORE_CREDIT' },
+      randomUUID(),
+    );
+
+    expect(response.status).toBe(422);
+    expect(response.body.error.code).toBe('VALIDATION_ERROR');
+    expect(response.body.error.details).toEqual([
+      expect.objectContaining({ location: 'body', path: 'resolution' }),
+    ]);
+    expect(await prisma.returnRequest.count({ where: { orderId: order.orderId } })).toBe(0);
+  });
+
+  it('holds staff to the return window, unless they raise a late return on purpose', async () => {
+    const order = await deliveredOrder(2);
+    await prisma.orderStatusHistory.updateMany({
+      where: { orderId: order.orderId, toStatus: 'DELIVERED' },
+      data: { createdAt: new Date(Date.now() - 90 * 86_400_000) },
+    });
+
+    const refused = await raise(order.orderNumber, oneUnit(order), randomUUID());
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error.code).toBe('RETURN_WINDOW_CLOSED');
+    expect(Date.parse(refused.body.error.details.closedAt)).toBeLessThan(Date.now());
+
+    const late = await raise(
+      order.orderNumber,
+      { ...oneUnit(order), outsideWindow: true },
+      randomUUID(),
+    );
+    expect(late.status, JSON.stringify(late.body)).toBe(201);
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { entity: 'ReturnRequest', entityId: late.body.data.id, action: 'CREATE' },
+    });
+    expect(audit.severity).toBe('WARNING');
+    expect(JSON.parse(audit.meta!)).toMatchObject({ outsideWindow: true });
   });
 });

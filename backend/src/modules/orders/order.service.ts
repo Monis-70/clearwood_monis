@@ -59,6 +59,7 @@ import { AppError } from '../../utils/AppError';
 import { type StatusActor } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import { invoiceable } from '../documents/invoiceRules';
+import { returnService } from '../fulfilment/return.service';
 import { shipmentService } from '../fulfilment/shipment.service';
 import { codCollectionRefusal } from '../payments/codCollection.service';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
@@ -820,7 +821,8 @@ export const orderService = {
   /**
    * D10 (UX-03, BC-49) - what staff can do to this order now. Each action asks the rule its own
    * route enforces, never a copy of it: the status table and its guards, the one cancel rule, the
-   * refund's own refusal, what is left to ship, the cash-on-delivery rule and the invoice's.
+   * refund's own refusal, what is left to ship, the cash-on-delivery rule, the invoice's, and what
+   * a return may still take back (A-047).
    */
   async allowedActions(
     order: OrderWithDetail,
@@ -847,6 +849,16 @@ export const orderService = {
     if (cod && !codCollectionRefusal(order, cod)) actions.push({ action: 'RECORD_COD_COLLECTED' });
 
     if (await invoiceable(order)) actions.push({ action: 'ISSUE_INVOICE' });
+
+    // A-047 - the return `POST /admin/orders/{orderNumber}/returns` would raise now.
+    const raise = await returnService.raiseable(order);
+    if (raise) {
+      actions.push(
+        raise.outsideWindow
+          ? { action: 'RAISE_RETURN', outsideWindow: true }
+          : { action: 'RAISE_RETURN' },
+      );
+    }
 
     return actions;
   },

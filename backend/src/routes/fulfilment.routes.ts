@@ -5,6 +5,7 @@ import { API_PREFIX } from '@shared/constants';
 import { SHIPMENT_STATUSES, SHIPPING_PROVIDER_DRIVERS } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
+  adminReturnCreateSchema,
   adminReturnListQuerySchema,
   adminShipmentListQuerySchema,
   assignAwbSchema,
@@ -461,6 +462,34 @@ registry.registerPath({
 });
 
 /* ------------------------------------------------------------ admin: returns */
+
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/orders/{orderNumber}/returns`,
+  tags: ['Admin returns'],
+  summary: 'Admin: raise a return for the customer (A-047)',
+  description:
+    'Returns are staff-operated (PROJECT_CONTEXT \u00a722): the customer calls or writes, staff raise ' +
+    'the return here, whether or not customer returns are switched on. Needs an Idempotency-Key ' +
+    'header (422 VALIDATION_ERROR without one, `details.header`; a retried click with the same ' +
+    'key answers the return it raised). Only delivered units still with the customer ' +
+    'can come back (422 RETURN_OVER_QUANTITY naming `items.N.qty`; an order with nothing delivered ' +
+    'or in a status that takes no returns is 422 ORDER_NOT_RETURNABLE). The return window binds ' +
+    'staff too: once it has closed (422 RETURN_WINDOW_CLOSED with `closedAt`), `outsideWindow: ' +
+    'true` raises a late return on purpose, audited as a warning. No store credit. The lines are ' +
+    'priced by the refund calculator, as their refund will be (A-186). Written in one transaction ' +
+    'under the order lock with its audit row and the order\u2019s move to RETURN_REQUESTED: of two ' +
+    'raises of the last unit at once, one lands (A-081).',
+  security: [{ adminBearer: [] }],
+  request: {
+    ...orderNumberParam,
+    body: { content: { 'application/json': { schema: adminReturnCreateSchema } } },
+  },
+  responses: {
+    ...commonErrorResponses,
+    201: jsonContent(successBodySchema(returnSchema), 'Return raised (REQUESTED)'),
+  },
+});
 
 registry.registerPath({
   method: 'get',
@@ -967,6 +996,16 @@ adminFulfilmentRouter.get(
   requirePermission('order.order.read'),
   validate({ query: adminReturnListQuerySchema }),
   asyncHandler(adminReturnController.list),
+);
+
+adminFulfilmentRouter.post(
+  '/orders/:orderNumber/returns',
+  ...adminGuard,
+  requirePermission('order.order.update'),
+  // A-047 - a return moves money and stock later, so a retried click answers the one it raised.
+  idempotency('return-raise', { required: true }),
+  validate({ params: orderNumberParamSchema, body: adminReturnCreateSchema }),
+  asyncHandler(adminReturnController.raise),
 );
 
 adminFulfilmentRouter.get(

@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 
 import type {
+  AdminReturnCreateInput,
   AdminReturnListQuery,
   AdminShipmentListQuery,
   AssignAwbInput,
@@ -231,6 +232,21 @@ export const adminReturnController = {
   async list(req: Request, res: Response): Promise<void> {
     const page = await returnService.listForAdmin(req.query as unknown as AdminReturnListQuery);
     paginated(res, page.items.map(returnService.toAdminDto), page);
+  },
+
+  /**
+   * A-047 (D2) - staff raise a return for the customer who called or wrote; its audit row and the
+   * order's move are written with it.
+   */
+  async raise(req: Request, res: Response): Promise<void> {
+    const { orderNumber } = req.params as { orderNumber: string };
+    const request = await returnService.create(
+      orderNumber,
+      req.body as AdminReturnCreateInput,
+      adminActor(req),
+    );
+
+    created(res, returnService.toAdminDto(request));
   },
 
   async detail(req: Request, res: Response): Promise<void> {
