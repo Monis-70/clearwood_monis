@@ -97,7 +97,9 @@ function parcelToName(
  *    timeline entry, `notify:ORDER_SHIPPED:<shipmentEventId>`;
  *  - "out for delivery" when a forward parcel goes out while no other is, the order then
  *    OUT_FOR_DELIVERY: every attempt, a reattempt after a failed one included - keyed the same way;
- *  - "delivered" once per order, when it moves to DELIVERED: `notify:ORDER_DELIVERED:<orderId>`.
+ *  - "delivered" once per order, when it first moves to DELIVERED: `notify:ORDER_DELIVERED:<orderId>`.
+ *    An order that was DELIVERED before (a legacy PARTIALLY_REFUNDED one, A-078, re-derived) owes
+ *    nothing: its key may be gone with its purged row (A-205).
  * A courier repeating itself moves no parcel and writes no entry, so it owes nothing; a repair
  * that moved no parcel owes only "delivered".
  */
@@ -107,8 +109,9 @@ function noticesFor(change: {
   after: OrderStatus;
   shipments: ShipmentWithDetail[];
   step: ParcelStep | null;
+  deliveredBefore: boolean;
 }): { event: ParcelNotice; key: string }[] {
-  const { orderId, before, after, shipments, step } = change;
+  const { orderId, before, after, shipments, step, deliveredBefore } = change;
   const notices: { event: ParcelNotice; key: string }[] = [];
 
   const stepped = step ? shipments.find((shipment) => shipment.id === step.shipmentId) : undefined;
@@ -135,7 +138,7 @@ function noticesFor(change: {
     }
   }
 
-  if (after === 'DELIVERED' && before !== 'DELIVERED') {
+  if (after === 'DELIVERED' && before !== 'DELIVERED' && !deliveredBefore) {
     notices.push({ event: 'ORDER_DELIVERED', key: `notify:ORDER_DELIVERED:${orderId}` });
   }
   return notices;
@@ -1546,6 +1549,11 @@ export const shipmentService = {
 
     const before = order.status as OrderStatus;
     let after = before;
+    // Read before the move writes its own history row (A-205).
+    const deliveredBefore =
+      derived === 'DELIVERED' && before !== 'DELIVERED'
+        ? await orderRepository.hasReachedStatus(orderId, 'DELIVERED', tx)
+        : false;
     // A REVERSE-only situation, or a refund already in flight, must not drag the order backwards.
     if (
       derived &&
@@ -1568,7 +1576,7 @@ export const shipmentService = {
       }
     }
 
-    const notices = noticesFor({ orderId, before, after, shipments, step });
+    const notices = noticesFor({ orderId, before, after, shipments, step, deliveredBefore });
     if (notices.length === 0) return;
 
     const named = parcelToName(shipments, step?.shipmentId ?? null);

@@ -303,6 +303,19 @@ export const orderRepository = {
     });
   },
 
+  /** Whether the order was ever moved to `status` (a history row says so), read in `tx`. */
+  async hasReachedStatus(
+    orderId: string,
+    status: string,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const row = await tx.orderStatusHistory.findFirst({
+      where: { orderId, toStatus: status },
+      select: { id: true },
+    });
+    return row !== null;
+  },
+
   async listForCustomer(
     customerId: string,
     query: MyOrderListQuery,

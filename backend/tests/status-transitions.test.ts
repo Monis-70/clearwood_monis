@@ -9,7 +9,7 @@ import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
-import { outbox } from '../src/events/outbox';
+import { outbox, runInTransaction } from '../src/events/outbox';
 import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
@@ -1641,6 +1641,52 @@ describe('an order status change owes its customer one message, written with the
       }),
       'one "delivered" message',
     ).toBe(1);
+  });
+
+  it('says "delivered" once, also when an old refund left a delivered order PARTIALLY_REFUNDED (A-205)', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const parcel = await bookedParcel(paid.orderNumber, `A205-${Date.now()}`);
+    await stepThrough(parcel.shipmentNumber, ['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED']);
+    expect(await told(paid.orderId, 'ORDER_DELIVERED')).toHaveLength(1);
+    // Before A-078 a refund on a delivered order left it PARTIALLY_REFUNDED, and its "delivered"
+    // message predates the outbox or its row was purged after 7 days (A-114).
+    await prisma.order.update({
+      where: { id: paid.orderId },
+      data: { status: 'PARTIALLY_REFUNDED' },
+    });
+    await prisma.outboxEvent.deleteMany({
+      where: { topic: 'notification.order', aggregateId: paid.orderId },
+    });
+
+    // The order is derived from its parcels again and goes back to DELIVERED.
+    await runInTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${paid.orderId} FOR UPDATE`;
+      await shipmentService.followParcelsIn(tx, paid.orderId, STAFF, null);
+    });
+    await outbox.settled();
+
+    expect((await orderRepository.findById(paid.orderId))!.status).toBe('DELIVERED');
+    expect(await messageRows(paid.orderId, 'ORDER_DELIVERED'), 'no second "delivered"').toEqual([]);
+    expect(
+      await prisma.notificationLog.count({
+        where: { orderId: paid.orderId, event: 'ORDER_DELIVERED' },
+      }),
+    ).toBe(1);
+  });
+
+  it('still says "delivered" when such a legacy order is delivered for the first time (A-205)', async () => {
+    const paid = await placeAndPayOrder({ qty: 1, slug: SLUG });
+    const parcel = await bookedParcel(paid.orderNumber, `A205-F-${Date.now()}`);
+    await stepThrough(parcel.shipmentNumber, ['PICKED_UP', 'OUT_FOR_DELIVERY']);
+    await prisma.order.update({
+      where: { id: paid.orderId },
+      data: { status: 'PARTIALLY_REFUNDED' },
+    });
+
+    await stepThrough(parcel.shipmentNumber, ['DELIVERED']);
+
+    expect((await orderRepository.findById(paid.orderId))!.status).toBe('DELIVERED');
+    expect(await told(paid.orderId, 'ORDER_DELIVERED')).toHaveLength(1);
   });
 
   it('names the parcel that left, never one cancelled before it got a tracking number', async () => {
