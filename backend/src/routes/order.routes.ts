@@ -420,9 +420,16 @@ registry.registerPath({
   path: `${API_PREFIX}/checkout/{sessionId}/abandon`,
   tags: ['Checkout'],
   summary: 'Give up a checkout and release every hold',
+  description:
+    'Gives up an open session (or one a placement that died left behind) and fails its unpaid ' +
+    'order, giving its holds back (`released`). A session that ended already keeps its status. ' +
+    'While a placement holds the session (its order is being written and opened with the payment ' +
+    'provider) the answer is 409 CHECKOUT_PLACEMENT_IN_PROGRESS and nothing changes: ask again ' +
+    'once the placement has answered (S1).',
   request: { params: checkoutSessionParamSchema },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Released'),
+    409: jsonContent(errorBodySchema, 'CHECKOUT_PLACEMENT_IN_PROGRESS'),
     ...commonErrorResponses,
   },
 });

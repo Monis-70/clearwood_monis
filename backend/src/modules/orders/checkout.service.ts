@@ -1155,7 +1155,21 @@ export const checkoutService = {
   async abandon(sessionId: string, owner: CheckoutOwner): Promise<{ released: boolean }> {
     const session = await this.owned(sessionId, owner);
 
-    await checkoutSessionRepository.update(sessionId, { status: 'ABANDONED' });
+    // S1 - only a session nobody is placing is given up, by compare-and-set: a placement in flight
+    // has written its order and is asking Razorpay for it, and failing that order now would hand
+    // the shopper a payment for an order already closed. One that ended already keeps its status.
+    const staleBefore = new Date(Date.now() - PLACEMENT_LEASE_MS);
+    if (!(await checkoutSessionRepository.abandon(session.id, staleBefore))) {
+      const current = await checkoutSessionRepository.findById(session.id);
+      if (current?.status === 'PLACING') {
+        throw new AppError(
+          409,
+          'CHECKOUT_PLACEMENT_IN_PROGRESS',
+          'Your order is still being placed. Check your orders in a moment before trying again.',
+          { sessionId },
+        );
+      }
+    }
 
     if (!session.orderId) return { released: false };
 

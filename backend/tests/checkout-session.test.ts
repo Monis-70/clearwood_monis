@@ -1258,6 +1258,78 @@ describe('placing an order', () => {
   });
 });
 
+/* ----------------------------- giving up a checkout moves only a session nobody is placing (S1) */
+
+describe('giving up a checkout moves only a session nobody is placing (S1)', () => {
+  it('answers 409 to an abandon while the order is being placed, and the placement keeps its session and order', async () => {
+    const { shopper, session } = await readySession('vani-dining-bench');
+    const createOrder = mock.createOrder.bind(mock);
+    let reached!: () => void;
+    const inside = new Promise<void>((resolve) => (reached = resolve));
+    let release!: () => void;
+    const mayFinish = new Promise<void>((resolve) => (release = resolve));
+    // The placement has written its order and holds the session while it asks Razorpay.
+    vi.spyOn(mock, 'createOrder').mockImplementationOnce(async (input) => {
+      reached();
+      await mayFinish;
+      return createOrder(input);
+    });
+
+    const placing = place(shopper, session.id, 'RAZORPAY');
+    await inside;
+    const abandoned = await shopper.post(`/checkout/${session.id}/abandon`, {});
+    release();
+    const placed = await placing;
+
+    expect(abandoned.status, JSON.stringify(abandoned.body)).toBe(409);
+    expect(abandoned.body.error).toMatchObject({
+      code: 'CHECKOUT_PLACEMENT_IN_PROGRESS',
+      details: { sessionId: session.id },
+    });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const orderId = placed.body.data.orderId as string;
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: orderId } })).status).toBe(
+      'PENDING_PAYMENT',
+    );
+    expect(
+      await prisma.checkoutSession.findUniqueOrThrow({ where: { id: session.id } }),
+    ).toMatchObject({ status: 'ACTIVE', orderId });
+
+    // Once the placement has let go, the same abandon gives the order up.
+    const again = await shopper.post(`/checkout/${session.id}/abandon`, {});
+    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(again.body.data).toEqual({ released: true });
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: orderId } })).status).toBe(
+      'PAYMENT_FAILED',
+    );
+  });
+
+  it('leaves a session that already ended as it ended, and gives up one a dead placement held', async () => {
+    const ended = await readySession('veda-armchair');
+    await prisma.checkoutSession.update({
+      where: { id: ended.session.id },
+      data: { status: 'EXPIRED' },
+    });
+    const late = await ended.shopper.post(`/checkout/${ended.session.id}/abandon`, {});
+    expect(late.status, JSON.stringify(late.body)).toBe(200);
+    expect(
+      (await prisma.checkoutSession.findUniqueOrThrow({ where: { id: ended.session.id } })).status,
+    ).toBe('EXPIRED');
+
+    // A placement that died left its claim behind, past the lease.
+    const dead = await readySession('konark-storage-bench');
+    await prisma.checkoutSession.update({
+      where: { id: dead.session.id },
+      data: { status: 'PLACING', updatedAt: new Date(Date.now() - 10 * 60_000) },
+    });
+    const given = await dead.shopper.post(`/checkout/${dead.session.id}/abandon`, {});
+    expect(given.status, JSON.stringify(given.body)).toBe(200);
+    expect(
+      (await prisma.checkoutSession.findUniqueOrThrow({ where: { id: dead.session.id } })).status,
+    ).toBe('ABANDONED');
+  });
+});
+
 /* ------------------------- a checkout whose order can no longer be paid starts over (A-080) */
 
 describe('a checkout whose order can no longer be paid starts over (A-080)', () => {

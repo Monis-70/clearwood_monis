@@ -771,6 +771,22 @@ export const checkoutSessionRepository = {
   },
 
   /**
+   * S1 - gives up a session nobody is placing, by compare-and-set: ACTIVE, or PLACING past the
+   * lease of a placement that died (as `claimForPlacement` takes it over). False: a placement holds
+   * it, or it ended already (abandoned, expired, completed), and then nothing is written.
+   */
+  async abandon(id: string, staleBefore: Date): Promise<boolean> {
+    const { count } = await prisma.checkoutSession.updateMany({
+      where: {
+        id,
+        OR: [{ status: 'ACTIVE' }, { status: 'PLACING', updatedAt: { lt: staleBefore } }],
+      },
+      data: { status: 'ABANDONED', version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
+  /**
    * A-080 - unpins an ACTIVE session from an order that can no longer be paid (failed, expired or
    * cancelled), so the shopper can place again from the same cart. Predicated on that order: a
    * placement that has linked a new one since is left alone.

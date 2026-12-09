@@ -449,7 +449,9 @@ Content-Type: application/json
 { "paymentProvider": "RAZORPAY" }
 
 ### 30. Abandon it. Every hold goes back: the reservation is RELEASED, the coupon slot returns,
-### and the order lands in PAYMENT_FAILED. Nothing is stranded.
+### and the order lands in PAYMENT_FAILED. Nothing is stranded. While a placement still holds the
+### session the answer is 409 CHECKOUT_PLACEMENT_IN_PROGRESS and nothing changes (S1); a session
+### that ended already (expired, abandoned) keeps its status.
 POST {{api}}/checkout/{{failingSession}}/abandon
 
 ### 31. Confirm it: the reservations on this order are all RELEASED.
