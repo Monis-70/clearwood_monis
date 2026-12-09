@@ -75,7 +75,8 @@ describe('the client handoffs (A-157)', () => {
       const handoff = read(file);
       const expected = handoffRows(changes, client, pinnedThrough(handoff));
 
-      expect(expected.length).toBeGreaterThan(0);
+      // A pin that holds every row leaves the table empty; the rows must still have been read.
+      expect(changes.length).toBeGreaterThan(0);
       expect(tableInHandoff(handoff), 'run `npm run docs:handoff` in backend/').toEqual(expected);
     },
   );
