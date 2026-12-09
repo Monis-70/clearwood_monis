@@ -80,7 +80,7 @@ describe('the public settings migration (A-147)', () => {
 });
 
 describe('the retired contact keys (A-185)', () => {
-  const RETIRE = '20261208131000_retire_site_contact_settings';
+  const RETIRE = '20261209151200_retire_site_contact_settings';
 
   async function values(): Promise<Record<string, string>> {
     const [rows] = await db.query<mysql.RowDataPacket[]>(

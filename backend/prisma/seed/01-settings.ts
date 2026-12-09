@@ -31,7 +31,7 @@ const settings: SeedSetting[] = [
   // `site.phone`, `site.whatsapp` and `site.email` were retired (A-185): the contact details are
   // the CMS keys (37-cms-settings, which takes their first values from this env), and the API
   // answers the old names as deprecated copies of them until Phase 8 removes them. Migration
-  // 20261208131000 copied an old value into a CMS key that was empty.
+  // 20261209151200 copied an old value into a CMS key that was empty.
   //
   // `site.currency` and `site.gst_percent` were retired too (A-185): nothing read them. Money is
   // INR paise everywhere (a breakdown says `currency: 'INR'`), and GST comes per tax class in every
