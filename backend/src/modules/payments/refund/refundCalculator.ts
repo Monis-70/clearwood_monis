@@ -327,6 +327,43 @@ export function calculateRefund(
   requested: RefundRequestLine[],
   options: { includeShipping?: boolean } = {},
 ): RefundComputation {
+  const computation = priceRefund(order, requested, options);
+
+  if (computation.totalPaise <= 0) {
+    throw new RefundCalculationError('That refund works out to nothing', {
+      orderId: order.orderId,
+      totalPaise: computation.totalPaise,
+    });
+  }
+
+  // The hard ceiling: we cannot return money we never took.
+  if (computation.totalPaise > computation.maxRefundablePaise) {
+    throw new RefundCalculationError(
+      `That refund comes to ${computation.totalPaise} paise but only ${computation.maxRefundablePaise} paise is still refundable`,
+      {
+        orderId: order.orderId,
+        totalPaise: computation.totalPaise,
+        maxRefundablePaise: computation.maxRefundablePaise,
+      },
+    );
+  }
+
+  return computation;
+}
+
+/**
+ * The pricing half of `calculateRefund`: what refunding these units would be worth, with the
+ * request's own refusals (a line twice, not on the order, more units than remain) but WITHOUT the
+ * money checks - a total of nothing, or more than is still refundable, is returned, not refused.
+ *
+ * A-186 - a return is priced here, so its amounts are its refund's paisa for paisa; it is priced
+ * before its refund is asked for, when the money it will be held to may not be recorded yet.
+ */
+export function priceRefund(
+  order: RefundOrderContext,
+  requested: RefundRequestLine[],
+  options: { includeShipping?: boolean } = {},
+): RefundComputation {
   // A-036 - with no units left on any line, what remains is the order's own: the shipping and the
   // rounding a cancellation still has to give back.
   if (requested.length === 0 && order.lines.some((line) => remainingQty(line) > 0)) {
@@ -449,21 +486,6 @@ export function calculateRefund(
     order.paidPaise - order.refundedPaise - (order.refundReservedPaise ?? 0),
     0,
   );
-
-  if (totalPaise <= 0) {
-    throw new RefundCalculationError('That refund works out to nothing', {
-      orderId: order.orderId,
-      totalPaise,
-    });
-  }
-
-  // The hard ceiling: we cannot return money we never took.
-  if (totalPaise > maxRefundablePaise) {
-    throw new RefundCalculationError(
-      `That refund comes to ${totalPaise} paise but only ${maxRefundablePaise} paise is still refundable`,
-      { orderId: order.orderId, totalPaise, maxRefundablePaise },
-    );
-  }
 
   return {
     lines,

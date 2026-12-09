@@ -121,6 +121,12 @@ async function stepIn(
 const RETURNABLE_ORDER_STATUSES = ['DELIVERED', 'RETURN_REQUESTED', 'PARTIALLY_REFUNDED'];
 
 /**
+ * A return refunds the goods, not the delivery we already paid a courier for: its refund leaves
+ * the shipping out, and so does its price (A-186), which is that refund's to the paisa.
+ */
+const RETURN_REFUNDS_SHIPPING = false;
+
+/**
  * A-081 - each step reads under the order's lock and must see what the lock's previous holder
  * committed (another raise's lines, a refund's units).
  */
@@ -383,11 +389,10 @@ export const returnService = {
       const itemsById = new Map(order.items.map((item) => [item.id, item]));
 
       // Validate everything before writing: a half-accepted return is worse than a rejected one.
-      const lines = input.items.map((line, index) => {
+      for (const [index, line] of input.items.entries()) {
         const entry = byItem.get(line.orderItemId);
-        const source = itemsById.get(line.orderItemId);
 
-        if (!entry || !source) {
+        if (!entry || !itemsById.has(line.orderItemId)) {
           throw new AppError(422, 'RETURN_ITEM_INVALID', 'That line is not on this order', {
             orderItemId: line.orderItemId,
             field: `items.${index}.orderItemId`,
@@ -407,31 +412,36 @@ export const returnService = {
             },
           );
         }
+      }
 
-        // Per-unit share of the frozen line total, so the refund maths later has nothing to invent.
-        const perUnit = source.qty > 0 ? Math.round(source.lineTotalPaise / source.qty) : 0;
-        const perUnitTax = source.qty > 0 ? Math.round(source.taxPaise / source.qty) : 0;
+      if (input.items.length === 0) {
+        throw new AppError(422, 'RETURN_EMPTY', 'A return must include at least one line');
+      }
 
+      // A-186 - priced by the refund calculator, as the return's refund will be: each unit takes
+      // its share of what is left of its line, losslessly, never a rounded per-unit figure.
+      const priced = await refundService.priceUnitsIn(
+        tx,
+        order,
+        input.items.map((line) => ({ orderItemId: line.orderItemId, qty: line.qty })),
+        { includeShipping: RETURN_REFUNDS_SHIPPING, field: 'items' },
+      );
+
+      const lines = input.items.map((line, index) => {
+        const source = itemsById.get(line.orderItemId)!;
         return {
           orderItemId: line.orderItemId,
           qtyRequested: line.qty,
           unitPricePaise: source.unitPricePaise,
-          refundableAmountPaise: perUnit * line.qty,
-          refundableTaxPaise: perUnitTax * line.qty,
+          refundableAmountPaise: priced.lines[index]!.amountPaise,
+          refundableTaxPaise: priced.lines[index]!.taxPaise,
           sku: source.sku,
           productName: source.productName,
           variantName: source.variantName,
         };
       });
 
-      if (lines.length === 0) {
-        throw new AppError(422, 'RETURN_EMPTY', 'A return must include at least one line');
-      }
-
-      const requestedAmountPaise = lines.reduce(
-        (total, line) => total + line.refundableAmountPaise,
-        0,
-      );
+      const requestedAmountPaise = priced.totalPaise;
 
       const { number: returnNumber } = await fulfilmentNumberService.return();
 
@@ -489,7 +499,7 @@ export const returnService = {
 
     const approvals = input.items ?? [];
 
-    // Validated and priced before anything is written: a half-approved return is worse than none.
+    // Validated before anything is written: a half-approved return is worse than none.
     const lines = request.items.map((item) => {
       const override = approvals.find((entry) => entry.returnItemId === item.id);
       const qtyApproved = override ? override.qtyApproved : item.qtyRequested;
@@ -509,13 +519,28 @@ export const returnService = {
         );
       }
 
-      const perUnit =
-        item.qtyRequested > 0 ? Math.round(item.refundableAmountPaise / item.qtyRequested) : 0;
-      return { item, qtyApproved, amountPaise: perUnit * qtyApproved };
+      return { item, qtyApproved };
     });
-    const approvedAmountPaise = lines.reduce((total, line) => total + line.amountPaise, 0);
 
-    await inStep(request, actor, async (tx) => {
+    const approvedAmountPaise = await inStep(request, actor, async (tx) => {
+      // A-186 - the approved units priced by the refund calculator, under the order's lock.
+      const order = (await orderRepository.findById(request.orderId, tx))!;
+      const approved = lines.filter((line) => line.qtyApproved > 0);
+      const amountPaise =
+        approved.length === 0
+          ? 0
+          : (
+              await refundService.priceUnitsIn(
+                tx,
+                order,
+                approved.map((line) => ({
+                  orderItemId: line.item.orderItemId,
+                  qty: line.qtyApproved,
+                })),
+                { includeShipping: RETURN_REFUNDS_SHIPPING, field: 'items' },
+              )
+            ).totalPaise;
+
       // The status first: of two decisions on one reading, only the one that lands writes lines.
       await stepIn(
         tx,
@@ -523,16 +548,17 @@ export const returnService = {
         'APPROVED',
         actor,
         {
-          approvedAmountPaise,
+          approvedAmountPaise: amountPaise,
           approvedById: actor.actorId ?? null,
           approvedAt: new Date(),
           internalNote: input.note ?? request.internalNote,
         },
-        { approvedAmountPaise },
+        { approvedAmountPaise: amountPaise },
       );
       for (const { item, qtyApproved } of lines) {
         await returnRepository.updateItem(item.id, { qtyApproved }, tx);
       }
+      return amountPaise;
     });
 
     logger.info({ returnNumber, approvedAmountPaise }, 'return approved');
@@ -711,8 +737,7 @@ export const returnService = {
             lines,
             reason: 'CUSTOMER_REQUEST',
             note: `Return ${returnNumber}`,
-            // A return refunds the goods, not the delivery we already paid a courier for.
-            includeShipping: false,
+            includeShipping: RETURN_REFUNDS_SHIPPING,
             // Restock is decided by inspection, above, not by the refund.
             restock: false,
             reversalPolicy: 'PROPORTIONAL',

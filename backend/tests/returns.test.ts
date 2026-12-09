@@ -12,6 +12,7 @@ import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { refundService } from '../src/modules/payments/refund/refund.service';
+import { lineTaxParts } from '../src/modules/payments/refund/refundCalculator';
 import { orderRepository } from '../src/repositories/order.repository';
 import {
   pickupLocationRepository,
@@ -73,6 +74,18 @@ async function approveAll(returnNumber: string) {
   return returnService.approve(returnNumber, { schedulePickup: false }, ADMIN);
 }
 
+/** What refunding `qty` units of the fixture's line would pay now, as the refund calculator says. */
+async function refundPreview(order: PaidOrderFixture, qty: number) {
+  const preview = await refundService.preview(order.orderNumber, {
+    lines: [{ orderItemId: order.itemId, qty }],
+    reason: 'CUSTOMER_REQUEST',
+    includeShipping: false,
+    restock: false,
+    reversalPolicy: 'PROPORTIONAL',
+  });
+  return preview.computation;
+}
+
 async function variantOf(orderItemId: string): Promise<string | null> {
   const item = await prisma.orderItem.findUniqueOrThrow({ where: { id: orderItemId } });
   return item.variantId;
@@ -118,7 +131,7 @@ beforeAll(async () => {
 /* ----------------------------------------------------------------- raising */
 
 describe('raising a return', () => {
-  it('copies the frozen line amounts rather than re-pricing', async () => {
+  it('prices the units from the frozen order lines, as their refund will (A-186)', async () => {
     const order = await deliveredOrder(3);
     const request = await raiseReturn(order, 2);
 
@@ -126,11 +139,11 @@ describe('raising a return', () => {
     expect(request.items).toHaveLength(1);
     expect(request.items[0]!.qtyRequested).toBe(2);
 
-    const line = await prisma.orderItem.findUniqueOrThrow({ where: { id: order.itemId } });
-    const perUnit = Math.round(line.lineTotalPaise / line.qty);
-
-    expect(request.items[0]!.refundableAmountPaise).toBe(perUnit * 2);
-    expect(request.requestedAmountPaise).toBe(perUnit * 2);
+    const refund = await refundPreview(order, 2);
+    expect(refund.totalPaise).toBeGreaterThan(0);
+    expect(request.items[0]!.refundableAmountPaise).toBe(refund.lines[0]!.amountPaise);
+    expect(request.items[0]!.refundableTaxPaise).toBe(refund.lines[0]!.taxPaise);
+    expect(request.requestedAmountPaise).toBe(refund.totalPaise);
   });
 
   it('moves the order to RETURN_REQUESTED', async () => {
@@ -244,9 +257,10 @@ describe('approving a return', () => {
     expect(approved.status).toBe('APPROVED');
     expect(approved.items[0]!.qtyApproved).toBe(1);
 
-    // The money follows the approved quantity, not the requested one.
-    const perUnit = Math.round(request.items[0]!.refundableAmountPaise / 3);
-    expect(approved.approvedAmountPaise).toBe(perUnit);
+    // The money follows the approved quantity, not the requested one: what refunding it pays.
+    const refund = await refundPreview(order, 1);
+    expect(refund.totalPaise).toBeGreaterThan(0);
+    expect(approved.approvedAmountPaise).toBe(refund.totalPaise);
   });
 
   it('refuses to approve more than was requested', async () => {
@@ -849,5 +863,121 @@ describe('only delivered units come back, once, within one window (A-081)', () =
 
     const rest = await raiseReturn(order, 2, ADMIN);
     expect(rest.items[0]!.qtyRequested).toBe(2);
+  });
+});
+
+/* -------------------------------------------- A-186: a return's money is its refund's */
+
+describe("a return's amounts are its refund's, paisa for paisa (A-186)", () => {
+  const SLUGS = [
+    SLUG,
+    'ortho-zen-pocket-spring-mattress',
+    'konark-storage-bench',
+    'arjun-wingback-lounge-chair',
+  ];
+
+  beforeAll(async () => {
+    for (const slug of SLUGS) await setStockForProduct(slug, 900);
+  });
+
+  /** A small seeded generator (mulberry32), so a failing case can be replayed. */
+  function seeded(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+      mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+      return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+    };
+  }
+
+  async function deliveredOf(slug: string, qty: number): Promise<PaidOrderFixture> {
+    const order = await placeAndPayOrder({ qty, slug });
+    for (const status of ['PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'DELIVERED'] as const) {
+      const current = await orderRepository.findById(order.orderId);
+      await orderStateMachine.transition(current!, status, {
+        actorType: 'SYSTEM',
+        note: 'fixture',
+      });
+    }
+    return order;
+  }
+
+  /** The line's goods and their tax: what its refunds split between its units (A-036). */
+  async function poolOf(orderItemId: string): Promise<number> {
+    const line = await prisma.orderItem.findUniqueOrThrow({ where: { id: orderItemId } });
+    return lineTaxParts({ ...line, orderItemId: line.id }, false).amountPoolPaise;
+  }
+
+  /** Raise `qty` units, approve, receive and inspect all of them, complete: the return and refund. */
+  async function returnedAndRefunded(order: PaidOrderFixture, qty: number) {
+    const raised = await raiseReturn(order, qty, ADMIN);
+    await approveAll(raised.returnNumber);
+    await returnService.markReceived(raised.returnNumber, ADMIN);
+    await returnService.inspect(
+      raised.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: raised.items[0]!.id,
+            qtyReceived: qty,
+            condition: 'RESELLABLE',
+            restock: false,
+          },
+        ],
+      },
+      ADMIN,
+    );
+    const completed = await returnService.complete(raised.returnNumber, ADMIN);
+    const refund = await prisma.refund.findUniqueOrThrow({
+      where: { id: completed.refundId! },
+      include: { items: true },
+    });
+    return { completed, refund };
+  }
+
+  function expectAgreement(
+    { completed, refund }: Awaited<ReturnType<typeof returnedAndRefunded>>,
+    label: string,
+  ): void {
+    expect(refund.amountPaise, label).toBeGreaterThan(0);
+    expect(completed.requestedAmountPaise, `${label}: asked`).toBe(refund.amountPaise);
+    expect(completed.approvedAmountPaise, `${label}: approved`).toBe(refund.amountPaise);
+    expect(refund.items).toHaveLength(1);
+    expect(completed.items[0]!.refundableAmountPaise, `${label}: line`).toBe(
+      refund.items[0]!.amountPaise,
+    );
+    expect(completed.items[0]!.refundableTaxPaise, `${label}: tax`).toBe(refund.items[0]!.taxPaise);
+  }
+
+  it('a line of 3 whose total does not divide by 3 returns exactly its refund, for every quantity', async () => {
+    for (const qty of [1, 2, 3]) {
+      const order = await deliveredOrder(3);
+      expect((await poolOf(order.itemId)) % 3, 'the line does not split evenly').not.toBe(0);
+
+      expectAgreement(await returnedAndRefunded(order, qty), `${qty} of 3`);
+    }
+  });
+
+  it('agrees over generated orders and quantities whose totals do not divide', async () => {
+    const random = seeded(0xa186);
+    let uneven = 0;
+
+    for (let index = 0; index < 6; index += 1) {
+      const slug = SLUGS[Math.floor(random() * SLUGS.length)]!;
+      const ordered = 2 + Math.floor(random() * 5);
+      const returned = 1 + Math.floor(random() * ordered);
+      const order = await deliveredOf(slug, ordered);
+      if ((await poolOf(order.itemId)) % ordered !== 0) uneven += 1;
+
+      expectAgreement(
+        await returnedAndRefunded(order, returned),
+        `case ${index}: ${returned} of ${ordered} ${slug}`,
+      );
+    }
+
+    // G1: the generator reached lines whose money does not split evenly over their units.
+    expect(uneven).toBeGreaterThan(0);
   });
 });

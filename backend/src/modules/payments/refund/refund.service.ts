@@ -35,6 +35,7 @@ import {
 import {
   calculateRefund,
   linesThatNoLongerFit,
+  priceRefund,
   RefundCalculationError,
   remainingQty,
   withOpenClaims,
@@ -106,7 +107,7 @@ export interface RefundPreview {
 }
 
 /** What the calculator needs from an order: its money columns and its frozen lines. */
-type RefundableOrder = Pick<
+export type RefundableOrder = Pick<
   Order,
   | 'id'
   | 'grandTotalPaise'
@@ -306,17 +307,25 @@ async function releaseWithdrawal(orderId: string): Promise<void> {
  * (R4): a refusal is an answer, never a 500. Preview and request share it.
  */
 function computeRefund(context: RefundOrderContext, input: RefundRequestInput): RefundComputation {
+  return asAnswer(
+    () =>
+      calculateRefund(context, input.lines, {
+        ...(input.includeShipping === undefined ? {} : { includeShipping: input.includeShipping }),
+      }),
+    'lines',
+  );
+}
+
+/** A calculator refusal as a 422; UX-58: one of the requested lines named, as `lines.1.qty`. */
+function asAnswer<T>(work: () => T, field: string): T {
   try {
-    return calculateRefund(context, input.lines, {
-      ...(input.includeShipping === undefined ? {} : { includeShipping: input.includeShipping }),
-    });
+    return work();
   } catch (error) {
     if (error instanceof RefundCalculationError) {
-      // UX-58: a refusal of one requested line names it, as `lines.1.qty`.
-      const field = error.path ? ['lines', ...error.path].join('.') : undefined;
+      const named = error.path ? [field, ...error.path].join('.') : undefined;
       throw new AppError(422, error.code, error.message, {
         ...error.details,
-        ...(field ? { field } : {}),
+        ...(named ? { field: named } : {}),
       });
     }
     throw error;
@@ -392,6 +401,29 @@ export const refundService = {
     const blockedReason = await this.blockedReason(order);
 
     return { computation, reversalPlan, canExecute: blockedReason === null, blockedReason };
+  },
+
+  /**
+   * A-186 - what refunding these units would pay now, priced as `request` prices them: from the
+   * frozen lines, every refund still in flight counted as paid (A-017), read in the caller's
+   * transaction (which holds the order's lock), and without the money checks (`priceRefund`). A
+   * return's lines are priced here, so they are what its refund pays, paisa for paisa, when
+   * nothing else is refunded in between. `field` names the request's list in a refusal.
+   */
+  async priceUnitsIn(
+    tx: Prisma.TransactionClient,
+    order: RefundableOrder,
+    lines: { orderItemId: string; qty: number }[],
+    options: { includeShipping: boolean; field: string },
+  ): Promise<RefundComputation> {
+    const context = withOpenClaims(
+      toRefundContext(order),
+      await refundRepository.openClaims(order.id, tx),
+    );
+    return asAnswer(
+      () => priceRefund(context, lines, { includeShipping: options.includeShipping }),
+      options.field,
+    );
   },
 
   /** Why this order cannot be refunded right now, or null. */
