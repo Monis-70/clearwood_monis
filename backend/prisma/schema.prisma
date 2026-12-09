@@ -2347,6 +2347,9 @@ model RefundItem {
   /// they are taken off the line's shipping while the refund is live (requested through
   /// processed). A return's refund withdraws none - its units came back.
   withdrawnQty Int    @default(0)
+  /// A-165 - how many of these units went back on sale (a line with stock; a made-to-order piece
+  /// has none to put back). The refund's `restockedAt` is set only once every unit has.
+  restockedQty Int    @default(0)
 
   refund    Refund    @relation(fields: [refundId], references: [id], onDelete: Cascade)
   orderItem OrderItem @relation(fields: [orderItemId], references: [id])

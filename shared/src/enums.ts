@@ -302,6 +302,11 @@ export const PAYMENT_ATTENTION_KINDS = [
    * (OTP_DESTINATION_MAX_PER_HOUR) from several clients; nobody can get a code for it this hour.
    */
   'OTP_CEILING_REACHED',
+  /**
+   * A-165: a refund staff asked to put back on sale whose units did not all go back (a stock
+   * change failed). The money is refunded; the reconciliation run puts the rest back.
+   */
+  'REFUND_NOT_RESTOCKED',
 ] as const;
 export type PaymentAttentionKind = (typeof PAYMENT_ATTENTION_KINDS)[number];
 export const PaymentAttentionKind = enumFrom(PAYMENT_ATTENTION_KINDS);

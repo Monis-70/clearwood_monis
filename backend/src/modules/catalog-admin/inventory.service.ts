@@ -637,6 +637,81 @@ export const inventoryService = {
     return { snapshot: result.snapshot, entry: result.entry };
   },
 
+  /**
+   * A-165 - puts a refunded line's units back on sale exactly once, as `restockReturnItem` does for
+   * a return's: the refund item's `restockedQty` moves to its `qty` through a predicated update in
+   * the SAME transaction, under the variant's row lock, as the stock and its RETURN ledger row. A
+   * line that fails changes nothing (its refund stays unrestocked, for the attention queue); one
+   * already back is not put back again. Returns `null` when nothing was left to restock.
+   */
+  async restockRefundItem(
+    input: { refundItemId: string; refundId: string; variantId: string; note: string },
+    actor: Actor = { actorType: 'SYSTEM', actorId: null },
+  ): Promise<{ snapshot: InventorySnapshotDto; entry: InventoryLedgerEntryDto } | null> {
+    const { variantId } = input;
+
+    const result = await runInTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM ProductVariant WHERE id = ${variantId} FOR UPDATE`;
+
+      const item = await tx.refundItem.findUnique({
+        where: { id: input.refundItemId },
+        select: { qty: true, restockedQty: true },
+      });
+      const qty = item ? item.qty - item.restockedQty : 0;
+      if (!item || qty <= 0) return null;
+
+      // The row's own columns decide, so a zero here can only mean "nothing left to restock".
+      const { count } = await tx.refundItem.updateMany({
+        where: {
+          id: input.refundItemId,
+          restockedQty: { lt: prisma.refundItem.fields.qty },
+        },
+        data: { restockedQty: item.qty },
+      });
+      if (count === 0) return null;
+
+      const current = await loadVariant(variantId, tx);
+      const nextBalance = current.stockQty + qty;
+
+      const variant = await tx.productVariant.update({
+        where: { id: variantId },
+        data: {
+          stockQty: nextBalance,
+          stockStatus: stockStatusFor({
+            stockQty: nextBalance,
+            lowStockThreshold: current.lowStockThreshold,
+            allowBackorder: current.allowBackorder,
+            isMadeToOrder: current.product.isMadeToOrder,
+          }),
+        },
+      });
+
+      const entry = await tx.inventoryLedger.create({
+        data: {
+          variantId,
+          delta: qty,
+          balanceAfter: nextBalance,
+          reason: 'RETURN',
+          refType: 'Refund',
+          refId: input.refundId,
+          note: input.note,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+        },
+      });
+
+      await catalogOutbox.inventory(tx, current.productId, variantId);
+
+      return {
+        snapshot: toSnapshot(variant),
+        entry: toLedgerDto(entry),
+      };
+    });
+
+    if (!result) return null;
+    return { snapshot: result.snapshot, entry: result.entry };
+  },
+
   async bulkAdjust(
     items: { variantId: string; delta?: number; absolute?: number; note?: string | null }[],
     reason: InventoryReason,

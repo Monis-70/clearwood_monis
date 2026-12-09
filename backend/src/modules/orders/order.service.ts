@@ -64,6 +64,7 @@ import { shipmentService } from '../fulfilment/shipment.service';
 import { codCollectionRefusal } from '../payments/codCollection.service';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
 import { refundService } from '../payments/refund/refund.service';
+import { refundRestock } from '../payments/refund/refundRestock';
 import { jsonColumn } from '../../utils/jsonColumn';
 
 import {
@@ -721,11 +722,13 @@ export const orderService = {
         paymentTransferRepository.forOrder(order.id),
         splitAllocationRepository.forOrder(order.id),
         stockReservationRepository.forOrder(order.id),
-        refundRepository.forOrder(order.id),
+        refundRepository.forOrderWithItems(order.id),
         ledgerIntegrityService.verifyOrder(order.id),
       ]);
 
     const skus = new Map(order.items.map((item) => [item.variantId ?? '', item.sku]));
+    // A-165 - a line with a variant has stock its refund can put back.
+    const stocked = new Set(order.items.filter((item) => item.variantId).map((item) => item.id));
 
     return {
       ...row,
@@ -819,6 +822,14 @@ export const orderService = {
           refund.shippingCgstPaise + refund.shippingSgstPaise + refund.shippingIgstPaise,
         roundingPaise: refund.roundingPaise,
         createdAt: refund.createdAt.toISOString(),
+        restock: refundRestock({
+          ...refund,
+          items: refund.items.map((item) => ({
+            qty: item.qty,
+            restockedQty: item.restockedQty,
+            hasStock: stocked.has(item.orderItemId),
+          })),
+        }),
       })),
       timeline: order.history.map(toTimelineDto),
       integrity,

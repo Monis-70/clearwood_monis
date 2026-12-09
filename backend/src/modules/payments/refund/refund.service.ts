@@ -2139,33 +2139,34 @@ export const refundService = {
    *
    * OPT-IN, and `inventory.service` is the only thing that writes stock — so a restock is a normal
    * ledgered adjustment with a reason, not a quiet `stockQty` bump nobody can audit later.
+   *
+   * A-165 - line by line, each once (`restockRefundItem`: the line's `restockedQty` moves with its
+   * stock, in one transaction), and `restockedAt` only once every unit went back. A line that fails
+   * is logged and the refund stays unrestocked: the attention queue lists it and the
+   * reconciliation run calls this again, which never puts a line back twice. A refund a cancel
+   * already restocked (A-039) is left alone.
    */
   async restock(refundId: string, actor: Actor): Promise<void> {
     const refund = await refundRepository.findById(refundId);
-    if (!refund || refund.restockedAt) return;
+    if (!refund || !refund.restockRequested || refund.restockedAt) return;
 
     const order = await orderRepository.findById(refund.orderId);
     if (!order) return;
-
-    // Claimed first (M3): a cancel that already put these units back, or another caller, took it.
-    if (!(await refundRepository.claimRestock(refundId))) return;
 
     const variantByItem = new Map(order.items.map((item) => [item.id, item.variantId]));
 
     for (const item of refund.items) {
       const variantId = variantByItem.get(item.orderItemId);
       // A made-to-order piece has no variant stock to return.
-      if (!variantId) continue;
+      if (!variantId || item.restockedQty >= item.qty) continue;
 
       try {
-        await inventoryService.adjust(
-          variantId,
+        await inventoryService.restockRefundItem(
           {
-            delta: item.qty,
-            reason: 'RETURN',
+            refundItemId: item.id,
+            refundId: refund.id,
+            variantId,
             note: `Restocked by refund ${refund.refundNumber}`,
-            refType: 'Refund',
-            refId: refund.id,
           },
           { actorType: actor.actorType, actorId: actor.actorId ?? null },
         );
@@ -2173,9 +2174,11 @@ export const refundService = {
         // A restock failure must not unwind a completed refund.
         logger.error(
           { refundId, variantId, err: error },
-          'restock failed — refund stands, stock left for manual correction',
+          'restock failed — refund stands; it stays on the attention queue until its units are back',
         );
       }
     }
+
+    await refundRepository.markRestockedIfComplete(refund.id);
   },
 };

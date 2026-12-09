@@ -891,9 +891,21 @@ export const refundRepository = {
             status: { in: ['REQUESTED', 'APPROVED'] },
             order: { status: { in: ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'] } },
           },
+          // A-165 - booked, and not every unit staff asked to put back on sale went back.
+          {
+            status: 'PROCESSED',
+            capacityConfirmed: true,
+            restockRequested: true,
+            restockedAt: null,
+          },
         ],
       },
-      include: { order: { select: { id: true, orderNumber: true, status: true } } },
+      include: {
+        order: { select: { id: true, orderNumber: true, status: true } },
+        items: {
+          select: { qty: true, restockedQty: true, orderItem: { select: { variantId: true } } },
+        },
+      },
       orderBy: { updatedAt: 'desc' },
       take: 200,
     });
@@ -941,23 +953,73 @@ export const refundRepository = {
    * The Phase 3 sweep - a cancel puts every sold unit back on sale itself (A-039), so the order's
    * refunds still due to restock are marked restocked in the cancel's transaction: their units are
    * already back, and none may put them back a second time. Their `restockRequested` stays as
-   * staff asked.
+   * staff asked. A-165 - each of their lines with stock is recorded as back too.
    */
   async markRestockedByCancel(orderId: string, tx: Prisma.TransactionClient): Promise<number> {
+    const due = { orderId, restockRequested: true, restockedAt: null };
+    const lines = await tx.refundItem.findMany({
+      where: { refund: due, orderItem: { variantId: { not: null } } },
+      select: { id: true, qty: true },
+    });
+    for (const line of lines) {
+      await tx.refundItem.update({ where: { id: line.id }, data: { restockedQty: line.qty } });
+    }
+
     const { count } = await tx.refund.updateMany({
-      where: { orderId, restockRequested: true, restockedAt: null },
+      where: due,
       data: { restockedAt: new Date(), version: { increment: 1 } },
     });
     return count;
   },
 
-  /** Claims a refund's restock: true for the one caller that may put its units back. */
-  async claimRestock(id: string): Promise<boolean> {
+  /**
+   * A-165 - a refund is restocked once every unit of its lines with stock went back (a
+   * made-to-order line has none to put back): `restockedAt` is set then, and only then. False
+   * while one has not, or when it was set already.
+   */
+  async markRestockedIfComplete(id: string): Promise<boolean> {
     const { count } = await prisma.refund.updateMany({
-      where: { id, restockRequested: true, restockedAt: null },
+      where: {
+        id,
+        restockRequested: true,
+        restockedAt: null,
+        items: {
+          none: {
+            restockedQty: { lt: prisma.refundItem.fields.qty },
+            orderItem: { variantId: { not: null } },
+          },
+        },
+      },
       data: { restockedAt: new Date(), version: { increment: 1 } },
     });
     return count === 1;
+  },
+
+  /**
+   * A-165 - booked refunds staff asked to restock whose units are not all back on sale: what the
+   * reconciliation run finishes. Oldest first, a bounded batch.
+   */
+  restockDue(limit = 100) {
+    return prisma.refund.findMany({
+      where: {
+        status: 'PROCESSED',
+        capacityConfirmed: true,
+        restockRequested: true,
+        restockedAt: null,
+      },
+      select: { id: true },
+      orderBy: [{ processedAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+    });
+  },
+
+  /** An order's refunds with their lines (A-165: what each put back on sale). */
+  forOrderWithItems(orderId: string) {
+    return prisma.refund.findMany({
+      where: { orderId },
+      include: { items: true },
+      orderBy: { createdAt: 'asc' },
+    });
   },
 
   countForOrder(orderId: string) {

@@ -334,6 +334,17 @@ export const reconciliationService = {
       await this.verifyPendingRefunds({ limit, keepAlive });
     });
 
+    // A-165 - a booked refund whose units did not all go back on sale is finished here: each line
+    // goes back once, so the retry never adds a unit twice. What still fails stays on the
+    // attention queue (REFUND_NOT_RESTOCKED).
+    await step('restocks', async () => {
+      const { refundService } = await import('../payments/refund/refund.service');
+      for (const due of await refundRepository.restockDue(limit)) {
+        await keepAlive();
+        await refundService.restock(due.id, { actorType: 'SYSTEM' });
+      }
+    });
+
     // A-018 - transfer legs not settled, and reversals with no answer, settled with Razorpay.
     await step('transfer legs', async () => {
       await splitService.reconcileTransfers({ now, limit });

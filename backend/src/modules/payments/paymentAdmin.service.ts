@@ -46,6 +46,7 @@ import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
 
 import { COD_COLLECTABLE_STATUSES } from './codCollection.service';
 import { paymentSettingsService } from './paymentSettings.service';
+import { refundRestock } from './refund/refundRestock';
 import { splitService } from './split/split.service';
 
 /**
@@ -333,12 +334,25 @@ export const paymentAdminService = {
     const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {
       if (refund.status === 'PENDING_VERIFICATION') return 'REFUND_UNVERIFIED';
       if (refund.status === 'PROCESSING') return 'REFUND_STUCK';
-      if (refund.status === 'PROCESSED') return 'REFUND_NOT_BOOKED';
+      // A-165 - booked, so only its restock can be why it is here.
+      if (refund.status === 'PROCESSED') {
+        return refund.capacityConfirmed ? 'REFUND_NOT_RESTOCKED' : 'REFUND_NOT_BOOKED';
+      }
       if (refund.status === 'REQUESTED' || refund.status === 'APPROVED') {
         return 'CAPTURE_ON_CLOSED_ORDER';
       }
       return 'REFUND_FAILED';
     };
+
+    const restockOf = (refund: (typeof refunds)[number]) =>
+      refundRestock({
+        ...refund,
+        items: refund.items.map((item) => ({
+          qty: item.qty,
+          restockedQty: item.restockedQty,
+          hasStock: item.orderItem.variantId !== null,
+        })),
+      });
 
     const reason = (refund: (typeof refunds)[number]): string => {
       if (refund.status === 'PENDING_VERIFICATION') {
@@ -350,6 +364,11 @@ export const paymentAdminService = {
         return refund.executionLockedAt
           ? 'Execution has been locked longer than the timeout — the worker probably died.'
           : 'Razorpay has held this refund as pending for longer than usual. It is booked only once Razorpay processes it; reconciliation keeps checking.';
+      }
+      if (refund.status === 'PROCESSED' && refund.capacityConfirmed) {
+        const restock = restockOf(refund);
+        const left = (restock?.units ?? 0) - (restock?.restockedUnits ?? 0);
+        return `This refund was to put ${restock?.units ?? 0} unit(s) back on sale and ${left} did not go back: their stock change failed. The money is refunded. The reconciliation run puts them back by itself; do not adjust that stock by hand meanwhile, or it is added twice. If it stays here, check that the product's variant still exists and tell the technical team.`;
       }
       if (refund.status === 'PROCESSED') {
         return (
@@ -384,6 +403,7 @@ export const paymentAdminService = {
         providerRefundId: refund.providerRefundId,
         // H7 - held capacity is why an order may refuse a further refund.
         capacityHeldPaise: refund.capacityReserved ? refund.amountPaise : 0,
+        restock: restockOf(refund),
         reason: reason(refund),
         // Only reconciliation may resolve a PENDING_VERIFICATION; the UI must not offer a retry.
         canRetry: refund.status === 'FAILED',

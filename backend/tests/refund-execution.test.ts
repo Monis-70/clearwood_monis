@@ -1,12 +1,19 @@
+import type { OrderItem } from '@prisma/client';
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
+import { catalogOutbox } from '../src/events/catalogOutbox';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderService } from '../src/modules/orders/order.service';
+import { reconciliationService } from '../src/modules/orders/reconciliation.service';
+import {
+  paymentAdminService,
+  type AttentionViewer,
+} from '../src/modules/payments/paymentAdmin.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
 
@@ -31,6 +38,8 @@ import { setStockForProduct } from './helpers/stock';
 const app = createApp();
 const API = '/api/v1';
 const mock = paymentDriver as MockPaymentDriver;
+/** A-020 - who reads the attention queue: staff who may read refunds. */
+const REFUND_READER: AttentionViewer = { isSuperAdmin: false, permissions: ['order.refund.read'] };
 
 const ADDRESS = {
   fullName: 'Refund Tester',
@@ -777,5 +786,117 @@ describe('refund restock', () => {
     ).stockQty;
 
     expect(afterSecond).toBe(afterFirst);
+  });
+
+  /** A paid order of one rocking chair and one bench: two lines, each with its own stock. */
+  async function placeAndPayTwoLines() {
+    const shopper = new Shopper();
+    for (const slug of ['nilgiri-rocking-chair', 'konark-storage-bench']) {
+      const product = await prisma.product.findUniqueOrThrow({
+        where: { slug },
+        include: { variants: { where: { deletedAt: null }, take: 1 } },
+      });
+      await shopper.post('/cart/items', {
+        productId: product.id,
+        variantId: product.variants[0]!.id,
+        qty: 1,
+      });
+    }
+    const init = await shopper.post('/checkout/init', {
+      contact: { email: 'refund.tester@example.com', phone: '919810000123' },
+      shippingAddress: ADDRESS,
+      sameAsShipping: true,
+    });
+    expect(init.status).toBe(201);
+    const placed = await shopper.post(`/checkout/${init.body.data.id}/place`, {
+      paymentProvider: 'RAZORPAY',
+    });
+    expect(placed.status).toBe(201);
+    const verified = await shopper.post(
+      '/checkout/verify',
+      mock.simulateCheckout(placed.body.data.providerOrderId),
+    );
+    expect(verified.status).toBe(200);
+    await processFollowUps();
+
+    const order = (await orderRepository.findByNumber(placed.body.data.orderNumber))!;
+    expect(order.items).toHaveLength(2);
+    return order;
+  }
+
+  it('leaves a partly restocked refund unrestocked, on the attention queue, until it is finished (A-165)', async () => {
+    await setStockForProduct('konark-storage-bench', 500);
+    const order = await placeAndPayTwoLines();
+    const [chair, bench] = order.items as [OrderItem, OrderItem];
+    const stockOf = async (variantId: string | null) =>
+      (await prisma.productVariant.findUniqueOrThrow({ where: { id: variantId! } })).stockQty;
+    const chairBefore = await stockOf(chair.variantId);
+    const benchBefore = await stockOf(bench.variantId);
+
+    const refund = await refundService.request(
+      order.orderNumber,
+      {
+        lines: [
+          { orderItemId: chair.id, qty: 1 },
+          { orderItemId: bench.id, qty: 1 },
+        ],
+        reason: 'DAMAGED',
+        restock: true,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      { actorType: 'ADMIN' },
+    );
+    await refundService.approve(refund.id, { actorType: 'ADMIN' });
+
+    // The bench's stock change fails; the chair's goes through.
+    const real = catalogOutbox.inventory.bind(catalogOutbox);
+    const failing = vi
+      .spyOn(catalogOutbox, 'inventory')
+      .mockImplementation(async (tx, productId, variantId) => {
+        if (variantId === bench.variantId) throw new Error('the bench could not be restocked');
+        return real(tx, productId, variantId);
+      });
+    await refundService.execute(refund.id);
+    failing.mockRestore();
+
+    const executed = await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } });
+    expect(executed.status).toBe('PROCESSED');
+    expect(executed.restockedAt, 'not every unit went back').toBeNull();
+    expect([await stockOf(chair.variantId), await stockOf(bench.variantId)]).toEqual([
+      chairBefore + 1,
+      benchBefore,
+    ]);
+
+    // Staff see it on the attention queue, and on the order's refund, as partly restocked.
+    const queue = await paymentAdminService.needsAttention(REFUND_READER);
+    const entry = queue.refunds.find((candidate) => candidate.id === refund.id);
+    expect(entry).toMatchObject({
+      kind: 'REFUND_NOT_RESTOCKED',
+      orderNumber: order.orderNumber,
+      restock: { units: 2, restockedUnits: 1, restockedAt: null, incomplete: true },
+      canRetry: false,
+    });
+    const detail = await orderService.detailForAdmin(order.id);
+    expect(detail.refunds.find((row) => row.id === refund.id)?.restock).toEqual({
+      units: 2,
+      restockedUnits: 1,
+      restockedAt: null,
+      incomplete: true,
+    });
+
+    // Reconciliation finishes it: the bench goes back once, the chair is not touched again.
+    await reconciliationService.run({ limit: 50 });
+    expect([await stockOf(chair.variantId), await stockOf(bench.variantId)]).toEqual([
+      chairBefore + 1,
+      benchBefore + 1,
+    ]);
+    expect(
+      (await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } })).restockedAt,
+    ).not.toBeNull();
+    expect(
+      (await paymentAdminService.needsAttention(REFUND_READER)).refunds.some(
+        (candidate) => candidate.id === refund.id,
+      ),
+    ).toBe(false);
   });
 });

@@ -404,6 +404,23 @@ export interface RefundDto {
   shippingTaxPaise: number;
   roundingPaise: number;
   createdAt: string;
+  /** A-165: its units going back on sale; null when staff did not ask for that. */
+  restock?: RefundRestockDto | null;
+}
+
+/** A-165: a refund's units going back on sale, when staff asked for that. */
+export interface RefundRestockDto {
+  /** Units its lines put back on sale: lines with stock (a made-to-order piece has none). */
+  units: number;
+  /** How many of them went back so far. */
+  restockedUnits: number;
+  /** When every one had gone back; null while any has not. */
+  restockedAt: string | null;
+  /**
+   * Refunded, and not every unit went back on sale (a stock change failed): the attention queue
+   * lists it (REFUND_NOT_RESTOCKED) until the reconciliation run has put the rest back.
+   */
+  incomplete: boolean;
 }
 
 export interface StockReservationDto {
@@ -571,6 +588,8 @@ export interface PaymentAttentionRefundDto extends PaymentAttentionEntryBase {
   providerRefundId: string | null;
   /** H7 - held capacity is why an order may refuse a further refund. */
   capacityHeldPaise: number;
+  /** A-165: its units going back on sale (REFUND_NOT_RESTOCKED says how many did). */
+  restock?: RefundRestockDto | null;
 }
 
 export interface PaymentAttentionReversalDto extends PaymentAttentionEntryBase {
