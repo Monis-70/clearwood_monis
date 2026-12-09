@@ -941,8 +941,14 @@ export const checkoutService = {
 
     if (outcome === 'CONFIRMED') {
       logger.info({ orderId: order.id, to: 'CONFIRMED' }, 'order confirmed');
-      // DB-only, and run again by the follow-up steps should it fail here.
-      await this.commitHolds(order);
+      // DB-only, and run again by the follow-up steps should it fail here: the confirmation made
+      // them due in its own transaction, so a failure is left to them, never the shopper's.
+      await this.commitHolds(order).catch((error: unknown) =>
+        logger.warn(
+          { err: error, orderId: order.id },
+          'what follows the confirmation is left for the order-follow-up job',
+        ),
+      );
     } else if (outcome === 'REFUND_REQUESTED') {
       logger.error(
         { orderId: order.id, paymentId: input.paymentId, status: order.status },
@@ -1051,8 +1057,17 @@ export const checkoutService = {
       }
     }
 
-    await this.settleCoupon(order, 'CONFIRM');
-    await this.markCartConverted(order);
+    // A-029 (S2) - the coupon spent and the cart converted are this confirmation's to finish:
+    // both are tried, and a failure fails the step, so the order's follow-up runs it again after
+    // its back-off instead of leaving the coupon held and the cart open for good.
+    const failures: unknown[] = [];
+    for (const settle of [
+      () => this.settleCoupon(order, 'CONFIRM'),
+      () => this.markCartConverted(order),
+    ]) {
+      await settle().catch((error: unknown) => failures.push(error));
+    }
+    if (failures.length > 0) throw failures[0];
   },
 
   /** L5's single exit: everything this order is holding goes back. Safe to call twice. */
@@ -1083,9 +1098,18 @@ export const checkoutService = {
     });
     if (!redemption) return;
 
+    if (action === 'CONFIRM') {
+      // A failure is the follow-up's to retry (`commitHolds`); a reservation the order's close
+      // released meanwhile is settled, and never spent.
+      await couponRedemptionService.confirm(redemption.id, order.id).catch((error: unknown) => {
+        if (error instanceof AppError && error.code === 'REDEMPTION_RELEASED') return;
+        throw error;
+      });
+      return;
+    }
+
     try {
-      if (action === 'CONFIRM') await couponRedemptionService.confirm(redemption.id, order.id);
-      else await couponRedemptionService.release(redemption.id);
+      await couponRedemptionService.release(redemption.id);
     } catch (error) {
       logger.error({ err: error, orderId: order.id, action }, 'coupon redemption could not settle');
     }
@@ -1094,14 +1118,10 @@ export const checkoutService = {
   async markCartConverted(order: OrderWithDetail): Promise<void> {
     if (!order.cartId) return;
 
-    await prisma.cart
-      .updateMany({
-        where: { id: order.cartId, status: 'ACTIVE' },
-        data: { status: 'CONVERTED', convertedOrderId: order.id, activeOwnerKey: null },
-      })
-      .catch((error: unknown) =>
-        logger.warn({ err: error, cartId: order.cartId }, 'cart could not be marked converted'),
-      );
+    await prisma.cart.updateMany({
+      where: { id: order.cartId, status: 'ACTIVE' },
+      data: { status: 'CONVERTED', convertedOrderId: order.id, activeOwnerKey: null },
+    });
   },
 
   /* ----------------------------------------------------- failure paths */

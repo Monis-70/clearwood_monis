@@ -16,12 +16,14 @@ import { outbox } from '../src/events/outbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
 import { orderService } from '../src/modules/orders/order.service';
+import { orderFollowUpService } from '../src/modules/orders/orderFollowUp.service';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
 import { splitAllocationRepository } from '../src/repositories/payment.repository';
 import { AppError } from '../src/utils/AppError';
 
+import { processFollowUps } from './helpers/followUps';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -1413,6 +1415,63 @@ describe('a checkout whose order can no longer be paid starts over (A-080)', () 
 /* ----------------------------------------------------- coupon redemptions */
 
 describe('coupon redemptions', () => {
+  it('spends the coupon and converts the cart in a later follow-up when both writes fail first (S2)', async () => {
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: `FOLLOWUP${TAG}`.toUpperCase(),
+        name: 'Follow-up retry',
+        type: 'PERCENT',
+        valueBp: 500,
+        isStackable: true,
+      },
+    });
+    const ready = await readySession('dridh-bonnell-mattress', { couponCode: coupon.code });
+    const placed = await place(ready.shopper, ready.session.id, 'RAZORPAY');
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const orderId = placed.body.data.orderId as string;
+
+    // The database refuses both writes twice: at the confirmation, and in the worker's first run.
+    const lockWait = () => new Error('Lock wait timeout exceeded; try restarting transaction');
+    vi.spyOn(couponRedemptionService, 'confirm')
+      .mockRejectedValueOnce(lockWait())
+      .mockRejectedValueOnce(lockWait());
+    const updateCarts = prisma.cart.updateMany.bind(prisma.cart);
+    let refusals = 2;
+    vi.spyOn(prisma.cart, 'updateMany').mockImplementation(((
+      args: Parameters<typeof updateCarts>[0],
+    ) => {
+      if (args.data.status === 'CONVERTED' && refusals > 0) {
+        refusals -= 1;
+        return Promise.reject(lockWait());
+      }
+      return updateCarts(args);
+    }) as never);
+
+    const paid = await ready.shopper.post(
+      '/checkout/verify',
+      mock.simulateCheckout(placed.body.data.providerOrderId as string),
+    );
+    expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+    expect(paid.body.data.outcome).toBe('CONFIRMED');
+    await processFollowUps();
+
+    // Not done: due again after its back-off, with the reason kept for the attention queue.
+    const failed = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+    expect(failed.followUpAt).not.toBeNull();
+    expect(failed.followUpError).toContain('Lock wait timeout');
+
+    // The worker's run after the back-off spends the coupon and converts the cart.
+    expect(await orderFollowUpService.runFor(orderId, new Date(Date.now() + 60 * 60_000))).toBe(
+      'DONE',
+    );
+    expect((await prisma.couponRedemption.findFirstOrThrow({ where: { orderId } })).status).toBe(
+      'CONFIRMED',
+    );
+    expect(
+      (await prisma.cart.findUniqueOrThrow({ where: { id: ready.session.cartId } })).status,
+    ).toBe('CONVERTED');
+  });
+
   it('shows the admin each redemption of a coupon as it moves from reserved to confirmed', async () => {
     const coupon = await prisma.coupon.create({
       data: {
