@@ -294,6 +294,29 @@ const shippingPincodeRangeSchema = registry.register(
 );
 
 registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/pricing/shipping-pincode-ranges`,
+  tags: ['Pricing'],
+  summary: 'Admin: add a pincode range (a delivery area)',
+  description:
+    'A-152: the pincodes `fromPincode` to `toPincode` (both included) belong to the zone, ' +
+    'answered as it is stored (`version` 0). A range may overlap others: where a pincode has no ' +
+    'row of its own, the narrowest range that holds it decides its zone, the newest of equal ' +
+    'widths. A range ending before it starts is 422 VALIDATION_ERROR on `toPincode`; a zone that ' +
+    'does not exist, or was deleted, is 422 SHIPPING_ZONE_UNKNOWN (`details.field` zoneId). ' +
+    'Serviceability follows at once; one audit row. Needs `pricing.tax.update`.',
+  request: {
+    body: { content: { 'application/json': { schema: shippingPincodeRangeCreateSchema } } },
+  },
+  responses: {
+    201: jsonContent(successBodySchema(shippingPincodeRangeSchema), 'The range, as stored'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/pricing/shipping-pincode-ranges`,
   tags: ['Pricing'],
