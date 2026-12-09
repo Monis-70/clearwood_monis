@@ -171,7 +171,9 @@ Idempotency-Key: draft-two-line-rest-0001
 ### parcel; null without one), timeline[] (status, description, location, occurredAt).
 ### Entries staff wrote say the standard words for their status and no location: a cancel reason,
 ### a manual description or place, an NDR note never appear here (GET /admin/shipments/{n} has them).
-### A number outside 3 to 60 characters is 422 VALIDATION_ERROR; an unknown one 404.
+### A number outside 3 to 60 characters is 422 VALIDATION_ERROR; an unknown one 404. It is found
+### typed in any case and with spaces around it (" docket-a007-1 "), as dockets are stored since B4;
+### one stored before B4 is found typed as it was stored. Of two parcels a number names, the newer answers.
 ### It is limited per client like order tracking: the 11th lookup in a minute (AUTH_RATE_LIMIT_MAX,
 ### any AWB) is 429 RATE_LIMITED with draft-7 `RateLimit` and `RateLimit-Policy` headers.
 GET {{api}}/track/shipments/DOCKET-A007-1

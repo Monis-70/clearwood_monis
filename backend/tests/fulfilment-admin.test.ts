@@ -698,6 +698,47 @@ describe('public tracking by AWB (BC-47)', () => {
     }
   });
 
+  it('finds a tracking number however it is typed, and a docket stored before B4 as it was stored', async () => {
+    const run = tag();
+
+    // Since B4 a docket is stored trimmed and upper-cased; a shopper types it any way.
+    await parcelAt(`DL ${run}`, ['PICKED_UP']);
+    const typed = await request(app).get(
+      `${API}/track/shipments/${enc(`  dl ${run.toLowerCase()} `)}`,
+    );
+    expect(typed.status, JSON.stringify(typed.body)).toBe(200);
+    expect(typed.body.data).toMatchObject({ awbNumber: `DL ${run}`, status: 'PICKED_UP' });
+
+    // A docket stored before B4 kept the case it was typed in, and the column compares bytes.
+    const legacy = `old-${run.toLowerCase()}`;
+    const old = await parcelAt(`OLD-${run}`, ['PICKED_UP', 'IN_TRANSIT']);
+    await prisma.shipment.update({
+      where: { shipmentNumber: old.shipmentNumber },
+      data: { awbNumber: legacy },
+    });
+    expect((await track(legacy)).data).toMatchObject({ awbNumber: legacy, status: 'IN_TRANSIT' });
+
+    // The same number docketed since B4 on a newer parcel: the newer answers, however it is typed.
+    await parcelAt(`OLD-${run}`, [], 'Second courier');
+    // G1: two parcels carry the number, one in each spelling.
+    expect(
+      (
+        await prisma.shipment.findMany({
+          where: { awbNumber: { in: [legacy, `OLD-${run}`] } },
+          select: { awbNumber: true },
+        })
+      )
+        .map((row) => row.awbNumber)
+        .sort(),
+    ).toEqual([`OLD-${run}`, legacy]);
+    for (const spelling of [legacy, `OLD-${run}`, ` Old-${run.toLowerCase()}`]) {
+      expect((await track(spelling)).data, spelling).toMatchObject({
+        awbNumber: `OLD-${run}`,
+        status: 'AWB_ASSIGNED',
+      });
+    }
+  });
+
   it('answers the tracking link staff gave a hand-arranged parcel, and null when they gave none', async () => {
     // B4: a parcel booked by hand in one step, with the courier's own tracking page.
     const linked = `LINK-${tag()}`;

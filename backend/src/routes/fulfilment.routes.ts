@@ -815,7 +815,10 @@ registry.registerPath({
     'per client like order tracking (BC-32): past AUTH_RATE_LIMIT_MAX in a window, 429 ' +
     'RATE_LIMITED with draft-7 `RateLimit` and `RateLimit-Policy` headers; the limiter counts ' +
     'first. A tracking number outside 3 to 60 characters is 422 VALIDATION_ERROR (`details[]` ' +
-    'names `params` `awb`); one nobody shipped under is 404.',
+    'names `params` `awb`); one nobody shipped under is 404. A number is found typed in any ' +
+    'case and with spaces around it, as dockets are stored since B4 (trimmed, upper-cased); one ' +
+    'stored before B4 is found typed as it was stored. Of the parcels a number names, the newest ' +
+    'answers.',
   request: { params: awbParamSchema },
   responses: {
     ...commonErrorResponses,

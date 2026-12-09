@@ -29,12 +29,13 @@ export const shipmentRepository = {
   },
 
   /**
-   * The parcel a tracking number names. Two parcels can carry one number (a docket typed twice,
-   * two couriers' numbering): the newest answers, the same one every time.
+   * The parcel a tracking number names, given the spellings it may be stored in (`awbSpellings`).
+   * Two parcels can carry one number (a docket typed twice, two couriers' numbering, one docket
+   * stored before B4 and again since): the newest answers, the same one every time.
    */
-  findByAwb(awbNumber: string): Promise<ShipmentWithDetail | null> {
+  findByAwb(spellings: readonly string[]): Promise<ShipmentWithDetail | null> {
     return prisma.shipment.findFirst({
-      where: { awbNumber },
+      where: { awbNumber: { in: [...spellings] } },
       include: withDetail,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });

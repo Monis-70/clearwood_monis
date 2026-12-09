@@ -39,6 +39,7 @@ import { auditService } from '../auth/audit.service';
 import { orderStateMachine } from '../orders/orderStateMachine';
 
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
+import { awbSpellings } from './awbNumber';
 import { ndrSettlementService } from './ndrSettlement.service';
 import { providerGateway } from './providerGateway.service';
 import { publicTimeline } from './publicTracking';
@@ -460,12 +461,16 @@ export const shipmentService = {
     };
   },
 
-  /** Anyone holding a tracking number: 404 for one we do not know. */
+  /**
+   * Anyone holding a tracking number: 404 for one we do not know. It is found typed in any case
+   * and with spaces around it, as B4 stores a docket; one stored before B4 is found as it was
+   * stored (`awbSpellings`). Of the parcels either spelling names, the newest answers.
+   */
   async trackByAwb(awbNumber: string): Promise<PublicShipmentTrackingDto> {
-    const shipment = await shipmentRepository.findByAwb(awbNumber);
+    const shipment = await shipmentRepository.findByAwb(awbSpellings(awbNumber));
     if (!shipment) throw AppError.notFound('No shipment with that tracking number');
 
-    return this.toPublicTrackingDto(shipment, awbNumber);
+    return this.toPublicTrackingDto(shipment, awbNumber.trim());
   },
 
   /* ------------------------------------------------------------ reading */
