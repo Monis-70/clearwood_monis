@@ -7,10 +7,16 @@ import type { MockPaymentDriver } from '../src/drivers/payment';
 import { auditService } from '../src/modules/auth/audit.service';
 import { fulfilmentNumberService } from '../src/modules/fulfilment/fulfilmentNumber.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
+import { shipmentService } from '../src/modules/fulfilment/shipment.service';
+import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
+import {
+  pickupLocationRepository,
+  shippingProviderRepository,
+} from '../src/repositories/shipment.repository';
 import { settingService } from '../src/services/setting.service';
 
 import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
@@ -82,6 +88,31 @@ beforeAll(async () => {
   mock.setReversesTransfersWithRefund(false);
 
   await setStockForProduct(SLUG, 900);
+
+  if (!(await shippingProviderRepository.findByCode('MANUAL'))) {
+    await shippingProviderRepository.create({
+      code: 'MANUAL',
+      name: 'Own truck',
+      driver: 'manual',
+      isActive: true,
+      isDefault: true,
+    });
+  }
+  if (!(await pickupLocationRepository.findByCode('MAIN'))) {
+    await pickupLocationRepository.create({
+      code: 'MAIN',
+      name: 'Main warehouse',
+      contactName: 'Dispatch',
+      phone: '919810000010',
+      line1: '1 Industrial Estate',
+      city: 'Mumbai',
+      state: 'Maharashtra',
+      stateCode: 'MH',
+      pincode: '400001',
+      isActive: true,
+      isDefault: true,
+    });
+  }
 });
 
 /* ----------------------------------------------------------------- raising */
@@ -675,5 +706,148 @@ describe("a return step and the order's move it causes commit together (S1)", ()
         _sum: { qtyRequested: true },
       }),
     ).toEqual({ _sum: { qtyRequested: 1 } });
+  });
+});
+
+/* ------------------------------------------------- A-081: what can still come back */
+
+describe('only delivered units come back, once, within one window (A-081)', () => {
+  /** Approve, receive and inspect every unit requested, resellable but not restocked. */
+  async function receiveAll(returnNumber: string) {
+    const approved = await approveAll(returnNumber);
+    await returnService.markReceived(returnNumber, ADMIN);
+    return returnService.inspect(
+      returnNumber,
+      {
+        refundNow: false,
+        items: approved.items.map((item) => ({
+          returnItemId: item.id,
+          qtyReceived: item.qtyApproved,
+          condition: 'RESELLABLE' as const,
+          restock: false,
+        })),
+      },
+      ADMIN,
+    );
+  }
+
+  it('refuses a CONFIRMED order with a partial refund, whatever status an old refund gave it', async () => {
+    const order = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    const refund = await refundService.request(
+      order.orderNumber,
+      {
+        lines: [{ orderItemId: order.itemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+    await refundService.approve(refund.id, ADMIN);
+    await refundService.execute(refund.id);
+
+    const confirmed = (await orderRepository.findById(order.orderId))!;
+    expect([confirmed.status, confirmed.paymentStatus]).toEqual([
+      'CONFIRMED',
+      'PARTIALLY_REFUNDED',
+    ]);
+    await expect(raiseReturn(order, 1, ADMIN)).rejects.toMatchObject({
+      code: 'ORDER_NOT_RETURNABLE',
+    });
+
+    // Before A-078 the refund moved the status itself, and that status took returns: nothing of
+    // this order was ever delivered.
+    await orderStateMachine.transition(confirmed, 'PARTIALLY_REFUNDED', {
+      actorType: 'SYSTEM',
+      note: 'as a refund before A-078 left it',
+    });
+    await expect(raiseReturn(order, 1, ADMIN)).rejects.toMatchObject({
+      code: 'ORDER_NOT_RETURNABLE',
+    });
+    expect(await prisma.returnRequest.count({ where: { orderId: order.orderId } })).toBe(0);
+  });
+
+  it('takes back only the units a delivered parcel carried', async () => {
+    const order = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    const parcel = await shipmentService.create(
+      order.orderNumber,
+      { manual: true, items: [{ orderItemId: order.itemId, qty: 1 }] },
+      ADMIN,
+    );
+    await shipmentService.assignAwb(
+      parcel.shipmentNumber,
+      { manualAwb: `A081-${Date.now()}`, manualCourierName: 'Own truck' },
+      ADMIN,
+    );
+    for (const status of ['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED'] as const) {
+      await trackingService.setStatus(
+        parcel.shipmentNumber,
+        { status, isCustomerVisible: true },
+        ADMIN,
+      );
+    }
+    // Staff call the order delivered while its second unit was never shipped.
+    const shipped = (await orderRepository.findById(order.orderId))!;
+    expect(shipped.status).toBe('SHIPPED');
+    await orderStateMachine.transition(shipped, 'DELIVERED', {
+      actorType: 'ADMIN',
+      note: 'by hand',
+    });
+
+    await expect(raiseReturn(order, 2, ADMIN)).rejects.toMatchObject({
+      code: 'RETURN_OVER_QUANTITY',
+      details: { remaining: 1, field: 'items.0.qty' },
+    });
+    expect((await raiseReturn(order, 1, ADMIN)).items[0]!.qtyRequested).toBe(1);
+  });
+
+  it('gives no fresh window when a return is rejected', async () => {
+    const order = await deliveredOrder(2);
+    // Delivered 90 days ago.
+    await prisma.orderStatusHistory.updateMany({
+      where: { orderId: order.orderId, toStatus: 'DELIVERED' },
+      data: { createdAt: new Date(Date.now() - 90 * 86_400_000) },
+    });
+
+    const late = await raiseReturn(order, 1, ADMIN);
+    await returnService.reject(late.returnNumber, { reason: 'Outside the policy' }, ADMIN);
+    // The rejection took the order back to DELIVERED today; the goods arrived 90 days ago.
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('DELIVERED');
+
+    await expect(raiseReturn(order, 1, CUSTOMER)).rejects.toMatchObject({
+      code: 'RETURN_WINDOW_CLOSED',
+    });
+  });
+
+  it('counts a unit once when its return was refunded, so the rest of the line can still come back', async () => {
+    const order = await deliveredOrder(3);
+    const first = await raiseReturn(order, 1, ADMIN);
+    await receiveAll(first.returnNumber);
+    const completed = await returnService.complete(first.returnNumber, ADMIN);
+    await refundService.approve(completed.refundId!, ADMIN);
+    await refundService.execute(completed.refundId!);
+    expect(
+      (await prisma.orderItem.findUniqueOrThrow({ where: { id: order.itemId } })).refundedQty,
+    ).toBe(1);
+
+    // Two of the three are still with the customer.
+    const second = await raiseReturn(order, 2, ADMIN);
+    expect(second.items[0]!.qtyRequested).toBe(2);
+    await expect(raiseReturn(order, 1, ADMIN)).rejects.toMatchObject({
+      code: 'RETURN_OVER_QUANTITY',
+    });
+  });
+
+  it('frees the units an approval did not take', async () => {
+    const order = await deliveredOrder(3);
+    const asked = await raiseReturn(order, 3, ADMIN);
+    await returnService.approve(
+      asked.returnNumber,
+      { schedulePickup: false, items: [{ returnItemId: asked.items[0]!.id, qtyApproved: 1 }] },
+      ADMIN,
+    );
+
+    const rest = await raiseReturn(order, 2, ADMIN);
+    expect(rest.items[0]!.qtyRequested).toBe(2);
   });
 });

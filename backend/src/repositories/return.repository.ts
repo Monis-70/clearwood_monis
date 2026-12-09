@@ -151,24 +151,21 @@ export const returnRepository = {
   },
 
   /**
-   * How much of each order line is already spoken for by a return.
-   *
-   * Rejected and cancelled requests are excluded so their quantities go back into the pool;
-   * everything else counts, which is what stops a customer returning the same sofa twice.
+   * A-081 - what the order's returns hold of each line (`unitsHeld` decides from the status), and
+   * the refund each raised, read in the caller's transaction (under the order lock).
    */
-  async returnedQtyByOrderItem(
-    orderId: string,
-    tx: Prisma.TransactionClient = prisma,
-  ): Promise<Map<string, number>> {
-    const rows = await tx.returnItem.groupBy({
-      by: ['orderItemId'],
-      where: {
-        returnRequest: { orderId, status: { notIn: ['REJECTED', 'CANCELLED'] } },
+  unitsForOrder(orderId: string, db: Prisma.TransactionClient = prisma) {
+    return db.returnRequest.findMany({
+      where: { orderId },
+      select: {
+        returnNumber: true,
+        status: true,
+        refundId: true,
+        items: {
+          select: { orderItemId: true, qtyRequested: true, qtyApproved: true, qtyReceived: true },
+        },
       },
-      _sum: { qtyRequested: true },
     });
-
-    return new Map(rows.map((row) => [row.orderItemId, row._sum.qtyRequested ?? 0]));
   },
 
   async listForAdmin(query: AdminReturnListQuery): Promise<PageResult<ReturnWithDetail>> {

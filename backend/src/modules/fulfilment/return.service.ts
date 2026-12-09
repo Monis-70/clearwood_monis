@@ -13,6 +13,7 @@ import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
+import { refundRepository } from '../../repositories/payment.repository';
 import { returnRepository, type ReturnWithDetail } from '../../repositories/return.repository';
 import { shipmentRepository } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
@@ -29,6 +30,7 @@ import {
   COMPLETION_LEASE_MS,
   RETURN_TRANSITIONS,
   returnAllowedActions,
+  returnableUnits,
   withinReturnWindow,
 } from './returnStateMachine';
 import { shippingSettingsService } from './shippingSettings.service';
@@ -40,8 +42,9 @@ export { RETURN_TRANSITIONS };
  *
  * FOUR RULES:
  *
- *  1. **Only what was delivered can come back.** A return is checked against the frozen order lines
- *     minus anything already returned, so the same chair cannot be returned twice.
+ *  1. **Only what was delivered can come back.** A return is checked against the units that
+ *     reached the customer, less those other returns hold and those already refunded (A-081), so
+ *     the same chair cannot be returned twice and goods still in the warehouse cannot be returned.
  *  2. **The window is real.** Outside the return window (`fulfilment.return_window_days`, the
  *     admin's setting the storefront shows) - whole IST days from the delivery day, dated when the
  *     goods arrived (A-090) - a customer cannot raise one; an admin still can, because goodwill is
@@ -257,19 +260,24 @@ export const returnService = {
   },
 
   /**
-   * What is still eligible to come back on this order.
+   * What is still eligible to come back on this order (A-081, `returnableUnits`): delivered units,
+   * less what its returns hold and what other refunds already gave back.
    *
    * Derived every time rather than tracked in a column, because a counter that drifts eventually
    * lets somebody return four chairs out of three. Pass the transaction that holds the order's
-   * lock to read what the lock's previous holder wrote (A-081).
+   * lock to read what the lock's previous holder wrote.
    */
   async returnableQuantities(order: OrderWithDetail, tx: Prisma.TransactionClient = prisma) {
-    const returned = await returnRepository.returnedQtyByOrderItem(order.id, tx);
+    const units = returnableUnits({
+      lines: order.items,
+      wasDelivered: order.history.some((entry) => entry.toStatus === 'DELIVERED'),
+      parcels: await shipmentRepository.forwardUnits(order.id, tx),
+      returns: await returnRepository.unitsForOrder(order.id, tx),
+      refunds: await refundRepository.liveUnitsForOrder(order.id, tx),
+    });
 
     return order.items.map((item) => {
-      const already = returned.get(item.id) ?? 0;
-      // Cancelled units never shipped, and refunded units are already settled.
-      const eligible = Math.max(item.qty - item.cancelledQty - item.refundedQty, 0);
+      const line = units.get(item.id)!;
 
       return {
         orderItemId: item.id,
@@ -277,8 +285,9 @@ export const returnService = {
         productName: item.productName,
         variantName: item.variantName,
         ordered: item.qty,
-        returned: already,
-        remaining: Math.max(eligible - already, 0),
+        delivered: line.delivered,
+        returned: line.returned,
+        remaining: line.remaining,
         unitPricePaise: item.unitPricePaise,
         lineTotalPaise: item.lineTotalPaise,
         taxPaise: item.taxPaise,
@@ -289,18 +298,14 @@ export const returnService = {
   /**
    * A-090 - when the order's goods reached the customer: the last forward parcel's delivery, dated
    * when it happened (`deliveredAt`); for an order marked delivered without a delivered parcel,
-   * its DELIVERED history entry. Null while nothing has been delivered.
+   * its FIRST DELIVERED history entry - a rejected or cancelled return takes the order back to
+   * DELIVERED again, and that grants no fresh window (A-081). Null while nothing was delivered.
    */
   async deliveredAt(order: OrderWithDetail): Promise<Date | null> {
     const parcel = await shipmentRepository.lastDeliveredAt(order.id);
     if (parcel) return parcel;
 
-    return (
-      order.history
-        .filter((entry) => entry.toStatus === 'DELIVERED')
-        .map((entry) => entry.createdAt)
-        .at(-1) ?? null
-    );
+    return order.history.find((entry) => entry.toStatus === 'DELIVERED')?.createdAt ?? null;
   },
 
   /**
@@ -364,6 +369,16 @@ export const returnService = {
       }
 
       const returnable = await this.returnableQuantities(order, tx);
+      // A-081 - a status that takes returns is not enough: something must have reached the
+      // customer (an order a refund once moved to PARTIALLY_REFUNDED may never have shipped).
+      if (returnable.every((entry) => entry.delivered === 0)) {
+        throw new AppError(
+          422,
+          'ORDER_NOT_RETURNABLE',
+          'Nothing on this order has been delivered yet, so nothing can be returned',
+          { status: order.status, delivered: 0 },
+        );
+      }
       const byItem = new Map(returnable.map((entry) => [entry.orderItemId, entry]));
       const itemsById = new Map(order.items.map((item) => [item.id, item]));
 

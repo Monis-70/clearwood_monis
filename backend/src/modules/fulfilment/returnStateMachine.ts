@@ -4,6 +4,8 @@ import type { ReturnAllowedAction } from '@shared/types/fulfilment';
 
 import { AppError } from '../../utils/AppError';
 
+import { isVoid } from './shipmentStateMachine';
+
 /**
  * The return lifecycle, as data - the third declared table beside the order's
  * (`orderStateMachine.ts`) and the shipment's (`shipmentStateMachine.ts`). Every return status
@@ -27,6 +29,129 @@ export const RETURN_TRANSITIONS: Record<ReturnStatus, ReturnStatus[]> = {
 
 /** A COMPLETING return untouched this long belonged to a request that died (A-017). */
 export const COMPLETION_LEASE_MS = 120_000;
+
+/**
+ * A-081 - the units one line of a return holds back from another return: what was asked for until
+ * it is approved, then what was approved, then what arrived (from inspection on). A rejected or
+ * cancelled return holds nothing.
+ */
+export function unitsHeld(
+  status: string,
+  item: { qtyRequested: number; qtyApproved: number; qtyReceived: number },
+): number {
+  switch (status as ReturnStatus) {
+    case 'REQUESTED':
+      return item.qtyRequested;
+    case 'APPROVED':
+    case 'PICKUP_SCHEDULED':
+    case 'IN_TRANSIT':
+    case 'RECEIVED':
+      return item.qtyApproved;
+    case 'INSPECTED':
+    case 'COMPLETING':
+    case 'COMPLETED':
+      return item.qtyReceived;
+    default:
+      return 0;
+  }
+}
+
+/** What `returnableUnits` reads of an order: its lines, parcels, returns and live refunds. */
+export interface ReturnUnitFacts {
+  lines: { id: string; qty: number; cancelledQty: number }[];
+  /** The order reached DELIVERED (its history says so): by hand when no live parcel carries it. */
+  wasDelivered: boolean;
+  /** Every line of every FORWARD parcel, with the parcel's status. */
+  parcels: { orderItemId: string; qty: number; status: string }[];
+  returns: {
+    returnNumber: string;
+    status: string;
+    refundId: string | null;
+    items: {
+      orderItemId: string;
+      qtyRequested: number;
+      qtyApproved: number;
+      qtyReceived: number;
+    }[];
+  }[];
+  /** The refunds that still hold what they took (requested through processed). */
+  refunds: {
+    id: string;
+    clientReference: string | null;
+    items: { orderItemId: string; qty: number; withdrawnQty: number }[];
+  }[];
+}
+
+export interface ReturnableUnits {
+  /** Units that reached the customer. */
+  delivered: number;
+  /** Units the order's returns hold (`unitsHeld`). */
+  returned: number;
+  /** Delivered units a refund that is not a return's already gave the money back for. */
+  refunded: number;
+  remaining: number;
+}
+
+/** The sum of `value` over the rows of one order line. */
+function lineTotal<T extends { orderItemId: string }>(
+  rows: readonly T[],
+  lineId: string,
+  value: (row: T) => number,
+): number {
+  return rows.reduce((total, row) => (row.orderItemId === lineId ? total + value(row) : total), 0);
+}
+
+/**
+ * A-081 - what each line of an order can still send back. Only delivered units: those in its
+ * DELIVERED forward parcels; or, for an order delivered by hand (no live parcel), every unit it
+ * still owed once it reached DELIVERED. Less what its returns hold, and less the delivered units a
+ * refund other than a return's already refunded (the customer keeps those). A return's own refund
+ * (`refundId`, or the `{returnNumber}/REFUND` reference it is raised under) is its units, counted
+ * once, by the return.
+ */
+export function returnableUnits(facts: ReturnUnitFacts): Map<string, ReturnableUnits> {
+  const returnRefunds = new Set(
+    facts.returns.flatMap((request) => [
+      `${request.returnNumber}/REFUND`,
+      ...(request.refundId ? [request.refundId] : []),
+    ]),
+  );
+  const otherRefunds = facts.refunds.filter(
+    (refund) =>
+      !returnRefunds.has(refund.id) &&
+      !(refund.clientReference !== null && returnRefunds.has(refund.clientReference)),
+  );
+
+  const live = facts.parcels.filter((parcel) => !isVoid(parcel.status));
+  const delivering = live.filter((parcel) => parcel.status === 'DELIVERED');
+  const refundItems = facts.refunds.flatMap((refund) => refund.items);
+  const otherRefundItems = otherRefunds.flatMap((refund) => refund.items);
+  const returnItems = facts.returns.flatMap((request) =>
+    request.items.map((item) => ({
+      orderItemId: item.orderItemId,
+      held: unitsHeld(request.status, item),
+    })),
+  );
+
+  return new Map(
+    facts.lines.map((line) => {
+      const withdrawn = lineTotal(refundItems, line.id, (item) => item.withdrawnQty);
+      const delivered =
+        live.length > 0
+          ? lineTotal(delivering, line.id, (parcel) => parcel.qty)
+          : facts.wasDelivered
+            ? Math.max(line.qty - line.cancelledQty - withdrawn, 0)
+            : 0;
+      const returned = lineTotal(returnItems, line.id, (item) => item.held);
+      const refunded = lineTotal(otherRefundItems, line.id, (item) => item.qty - item.withdrawnQty);
+
+      return [
+        line.id,
+        { delivered, returned, refunded, remaining: Math.max(delivered - returned - refunded, 0) },
+      ];
+    }),
+  );
+}
 
 const DAY_MS = 86_400_000;
 

@@ -682,6 +682,22 @@ export const refundRepository = {
   },
 
   /**
+   * A-081 - the order's refunds that still hold what they took (requested through processed),
+   * with the units each refunds and those it took off the shipping, read in the caller's
+   * transaction: what a return may not take back again.
+   */
+  liveUnitsForOrder(orderId: string, db: Prisma.TransactionClient = prisma) {
+    return db.refund.findMany({
+      where: { orderId, status: { in: [...LIVE_REFUND_STATUSES] } },
+      select: {
+        id: true,
+        clientReference: true,
+        items: { select: { orderItemId: true, qty: true, withdrawnQty: true } },
+      },
+    });
+  },
+
+  /**
    * A-017 — refunds that still claim money and order lines: requested, approved, executing or
    * unverified, and not yet applied to the order. An applied refund is already counted in
    * `OrderItem.refundedQty`; a failed, rejected or cancelled one claims nothing. A-036/A-075 -

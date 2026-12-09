@@ -95,6 +95,22 @@ export const shipmentRepository = {
     return _max.deliveredAt ?? null;
   },
 
+  /** A-081 - every line of the order's forward parcels, with the parcel's status. */
+  async forwardUnits(
+    orderId: string,
+    db: Prisma.TransactionClient = prisma,
+  ): Promise<{ orderItemId: string; qty: number; status: string }[]> {
+    const rows = await db.shipmentItem.findMany({
+      where: { shipment: { orderId, direction: 'FORWARD' } },
+      select: { orderItemId: true, qty: true, shipment: { select: { status: true } } },
+    });
+    return rows.map((row) => ({
+      orderItemId: row.orderItemId,
+      qty: row.qty,
+      status: row.shipment.status,
+    }));
+  },
+
   /**
    * B4 - the live parcel that already carries this docket for this courier (the courier's name
    * compared without regard to case), other than `exceptId`. A cancelled parcel released its
