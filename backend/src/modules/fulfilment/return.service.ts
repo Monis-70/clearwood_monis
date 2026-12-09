@@ -356,6 +356,8 @@ export const returnService = {
         actorEmail: actor.actorEmail ?? null,
         request: actor.request ?? null,
         isCustomerVisible: true,
+        // A-200 - the shop's own words (the return's number), whoever raised it.
+        noteIsCustomerVisible: true,
       });
     }
 

@@ -1580,6 +1580,8 @@ export const shipmentService = {
         actorEmail: actor.actorEmail ?? null,
         request: actor.request ?? null,
         isCustomerVisible: true,
+        // A-200 - the shop's own words, whoever moved the parcel.
+        noteIsCustomerVisible: true,
         followsParcels: true,
       });
       if (moved) {

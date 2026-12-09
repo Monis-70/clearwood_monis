@@ -9,6 +9,8 @@ import { AppError } from '../../utils/AppError';
 import type { RequestContext } from '../../utils/requestContext';
 import { auditService } from '../auth/audit.service';
 
+import { historyMetaJson } from './orderHistory';
+
 /**
  * The order lifecycle, as data.
  *
@@ -139,6 +141,11 @@ export interface TransitionContext {
   actorEmail?: string | null;
   request?: RequestContext | null;
   isCustomerVisible?: boolean;
+  /**
+   * A-200 - whether the customer reads `note` (`orderHistory.ts`), kept on the history row.
+   * Omitted, it follows who wrote it: the customer's and the shop's own notes, never staff's.
+   */
+  noteIsCustomerVisible?: boolean;
   meta?: Record<string, unknown> | null;
   /** Extra columns to write in the same update (A-077: never `status`). */
   data?: TransitionData;
@@ -307,6 +314,10 @@ export const orderStateMachine = {
     if (!moved) return false;
 
     if (context.within) await context.within(tx);
+    const shown =
+      context.noteIsCustomerVisible === undefined
+        ? {}
+        : { noteIsCustomerVisible: context.noteIsCustomerVisible };
     await orderRepository.recordHistory(
       {
         orderId: order.id,
@@ -317,7 +328,7 @@ export const orderStateMachine = {
         actorId: context.actorId ?? null,
         actorName: context.actorName ?? null,
         isCustomerVisible: context.isCustomerVisible ?? true,
-        metaJson: context.meta ? JSON.stringify(context.meta) : null,
+        metaJson: historyMetaJson(context.meta, context.noteIsCustomerVisible),
       },
       tx,
     );
@@ -327,7 +338,12 @@ export const orderStateMachine = {
       from,
       to,
       actor: context,
-      meta: { orderNumber: order.orderNumber, note: context.note ?? null, ...context.meta },
+      meta: {
+        orderNumber: order.orderNumber,
+        note: context.note ?? null,
+        ...shown,
+        ...context.meta,
+      },
       ...(to === 'CANCELLED' ? { severity: 'WARNING' as const } : {}),
     });
     return true;

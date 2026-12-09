@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 
 import type { IdParam } from '@shared/schemas/common';
 import type {
+  AdminOrderCancelInput,
   AdminOrderListQuery,
   AdminOrderStatusInput,
   CheckoutContactVerifyInput,
@@ -242,7 +243,7 @@ export const adminOrderController = {
     const result = await orderService.cancelForCustomer(
       null,
       order.orderNumber,
-      req.body as OrderCancelInput,
+      req.body as AdminOrderCancelInput,
       {
         actorType: 'ADMIN',
         actorId: req.auth?.principalId ?? null,

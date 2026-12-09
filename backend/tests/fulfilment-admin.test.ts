@@ -610,6 +610,239 @@ describe('what the customer sees of a shipment', () => {
   });
 });
 
+/* ------------------------------- what a shopper reads of an order's history (A-200) */
+
+describe('what a shopper reads of an order’s history (A-200)', () => {
+  /** The admin this file signs in: the order routes name them by email, the parcel routes by name. */
+  const STAFF_EMAIL = 'dispatch.desk@clearwood.local';
+  const STAFF_NAME = 'Dispatch desk';
+  /** The contact `placeAndPayOrder` checks out with, which `POST /orders/track` matches. */
+  const BUYER_EMAIL = 'fixture.buyer@example.com';
+
+  interface TimelineEntry {
+    id: string;
+    fromStatus: string | null;
+    toStatus: string;
+    note: string | null;
+    actorType: string;
+    actorName: string | null;
+    isCustomerVisible: boolean;
+    noteIsCustomerVisible?: boolean;
+  }
+
+  /** A paid order that belongs to a signed-in customer. */
+  async function ownedOrder(): Promise<{ owner: Session; order: PaidOrderFixture }> {
+    const owner = await signInCustomer(`history.${tag().toLowerCase()}@example.com`);
+    const order = await paidOrder(1);
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { customerId: owner.id, isGuest: false },
+    });
+    return { owner, order };
+  }
+
+  /** Everything a shopper reads of an order: the owner's timeline, the track answer, the order. */
+  async function shopperReads(order: PaidOrderFixture, owner: Session) {
+    const path = `${API}/me/orders/${enc(order.orderNumber)}`;
+    const timeline = await request(app).get(`${path}/timeline`).set('Cookie', owner.header);
+    const tracked = await request(app)
+      .post(`${API}/orders/track`)
+      .send({ orderNumber: order.orderNumber, email: BUYER_EMAIL });
+    const read = await request(app).get(path).set('Cookie', owner.header);
+    for (const response of [timeline, tracked, read]) {
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    }
+
+    return {
+      timeline: timeline.body.data as TimelineEntry[],
+      track: tracked.body.data.timeline as TimelineEntry[],
+      cancelReason: read.body.data.cancelReason as string | null,
+      text: JSON.stringify([timeline.body, tracked.body, read.body]),
+    };
+  }
+
+  /** The admin's own view of the order: its whole history and why it was cancelled. */
+  async function staffReads(order: PaidOrderFixture) {
+    const response = await get(`/orders/${order.orderId}`);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const timeline = response.body.data.timeline as TimelineEntry[];
+    return {
+      timeline,
+      cancelReason: response.body.data.order.cancelReason as string | null,
+      text: JSON.stringify(timeline),
+    };
+  }
+
+  const entry = (entries: TimelineEntry[], id: string) => entries.find((row) => row.id === id);
+
+  it('shows a change staff made as a fact: never who made it, and their note only when they showed it', async () => {
+    const run = tag();
+    const { owner, order } = await ownedOrder();
+    const hidden = `HIDDEN-${run} the buyer sounded annoyed on the phone`;
+    const shown = `SHOWN-${run} your table is being finished by hand this week`;
+
+    // Sent without a choice, the change is the customer's to see and the note the team's.
+    const working = await post(`/orders/${order.orderId}/status`, {
+      status: 'PROCESSING',
+      note: hidden,
+    });
+    expect(working.status, JSON.stringify(working.body)).toBe(200);
+    const packed = await post(`/orders/${order.orderId}/status`, {
+      status: 'READY_TO_SHIP',
+      note: shown,
+      isCustomerVisible: true,
+    });
+    expect(packed.status, JSON.stringify(packed.body)).toBe(200);
+    // A parcel staff move takes the order along, in a history row that names them.
+    const parcel = await draft(order, 1);
+    await docket(parcel, `HIST-${run}`, 'Own truck');
+    await moveTo(parcel, 'PICKED_UP');
+
+    // G1: the admin's view names them on each, and keeps both notes.
+    const staff = await staffReads(order);
+    for (const fact of [STAFF_EMAIL, STAFF_NAME, hidden, shown]) {
+      expect(staff.text, fact).toContain(fact);
+    }
+    const quiet = staff.timeline.find((row) => row.note === hidden)!;
+    const told = staff.timeline.find((row) => row.note === shown)!;
+    const followed = staff.timeline.find((row) => row.toStatus === 'SHIPPED')!;
+    expect(quiet).toMatchObject({ toStatus: 'PROCESSING', actorName: STAFF_EMAIL });
+    expect(followed).toMatchObject({ actorType: 'ADMIN', actorName: STAFF_NAME });
+
+    const shopper = await shopperReads(order, owner);
+    for (const fact of [STAFF_EMAIL, STAFF_NAME, hidden]) {
+      expect(shopper.text, fact).not.toContain(fact);
+    }
+    for (const entries of [shopper.timeline, shopper.track]) {
+      expect(entry(entries, quiet.id)).toMatchObject({
+        toStatus: 'PROCESSING',
+        note: null,
+        actorType: 'ADMIN',
+        actorName: null,
+      });
+      expect(entry(entries, told.id)).toMatchObject({ note: shown, actorName: null });
+      expect(entry(entries, followed.id)).toMatchObject({
+        note: 'Derived from shipment progress',
+        actorName: null,
+      });
+      // The shop's own words still reach them: the payment's confirmation.
+      expect(entries.find((row) => row.toStatus === 'CONFIRMED')?.note).toEqual(
+        expect.stringMatching(/\S/),
+      );
+    }
+
+    // Staff are told which notes the customer reads.
+    expect(quiet.noteIsCustomerVisible).toBe(false);
+    expect(told.noteIsCustomerVisible).toBe(true);
+  });
+
+  it('shows a cancellation by staff, but its reason and note only when staff showed them', async () => {
+    const run = tag();
+    const [noted, bare, told] = [await ownedOrder(), await ownedOrder(), await ownedOrder()];
+    const internal = `INTERNAL-${run} the supplier let us down again`;
+    const explained = `EXPLAINED-${run} we could not source the teak in time`;
+
+    const quietly = [
+      [noted, { reason: 'OUT_OF_STOCK', note: internal }, [internal, 'OUT_OF_STOCK']],
+      // Without a note, the reason itself is what the history row says.
+      [bare, { reason: 'PRICING_ERROR' }, ['PRICING_ERROR']],
+    ] as const;
+    for (const [{ owner, order }, body, words] of quietly) {
+      const cancelled = await post(`/orders/${order.orderId}/cancel`, body);
+      expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+
+      // G1: staff read who cancelled it, why, and what they wrote.
+      const staff = await staffReads(order);
+      expect(staff.cancelReason).toBe(body.reason);
+      expect(staff.timeline.find((row) => row.toStatus === 'CANCELLED')).toMatchObject({
+        note: 'note' in body ? body.note : body.reason,
+        actorName: STAFF_EMAIL,
+      });
+
+      const shopper = await shopperReads(order, owner);
+      for (const fact of [STAFF_EMAIL, ...words]) expect(shopper.text, fact).not.toContain(fact);
+      expect(shopper.cancelReason).toBeNull();
+      for (const entries of [shopper.timeline, shopper.track]) {
+        expect(entries.find((row) => row.toStatus === 'CANCELLED')).toMatchObject({
+          note: null,
+          actorType: 'ADMIN',
+          actorName: null,
+        });
+      }
+    }
+
+    // Shown to the customer: the reason and the note reach them, still without a name.
+    const openly = await post(`/orders/${told.order.orderId}/cancel`, {
+      reason: 'OUT_OF_STOCK',
+      note: explained,
+      isCustomerVisible: true,
+    });
+    expect(openly.status, JSON.stringify(openly.body)).toBe(200);
+    const shown = await shopperReads(told.order, told.owner);
+    expect(shown.text).not.toContain(STAFF_EMAIL);
+    expect(shown.cancelReason).toBe('OUT_OF_STOCK');
+    for (const entries of [shown.timeline, shown.track]) {
+      expect(entries.find((row) => row.toStatus === 'CANCELLED')).toMatchObject({
+        note: explained,
+        actorName: null,
+      });
+    }
+  });
+
+  it('keeps the customer’s own words, hides an entry staff hid, and shows no note staff wrote before notes were marked', async () => {
+    const run = tag();
+    const { owner, order } = await ownedOrder();
+    const unseen = `UNSEEN-${run} moved to the back of the queue`;
+    const legacy = `LEGACY-${run} this customer is difficult`;
+    const mine = `MINE-${run} I ordered the wrong size`;
+
+    // An entry staff hid altogether.
+    const hiddenMove = await post(`/orders/${order.orderId}/status`, {
+      status: 'PROCESSING',
+      note: unseen,
+      isCustomerVisible: false,
+    });
+    expect(hiddenMove.status, JSON.stringify(hiddenMove.body)).toBe(200);
+    // An entry staff wrote before notes were marked: customer-visible, with no mark on its note.
+    await prisma.orderStatusHistory.create({
+      data: {
+        orderId: order.orderId,
+        fromStatus: 'PROCESSING',
+        toStatus: 'PROCESSING',
+        note: legacy,
+        actorType: 'ADMIN',
+        actorName: STAFF_EMAIL,
+        isCustomerVisible: true,
+      },
+    });
+    const cancelled = await request(app)
+      .post(`${API}/me/orders/${enc(order.orderNumber)}/cancel`)
+      .set('Cookie', owner.header)
+      .set('X-CSRF-Token', owner.csrf)
+      .send({ reason: 'CUSTOMER_REQUEST', note: mine });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+
+    // G1: staff read all three.
+    const staff = await staffReads(order);
+    for (const fact of [unseen, legacy, mine]) expect(staff.text, fact).toContain(fact);
+
+    const shopper = await shopperReads(order, owner);
+    for (const fact of [unseen, legacy, STAFF_EMAIL]) {
+      expect(shopper.text, fact).not.toContain(fact);
+    }
+    expect(shopper.cancelReason).toBe('CUSTOMER_REQUEST');
+    for (const entries of [shopper.timeline, shopper.track]) {
+      expect(entries.filter((row) => row.toStatus === 'PROCESSING')).toEqual([
+        expect.objectContaining({ fromStatus: 'PROCESSING', note: null, actorName: null }),
+      ]);
+      expect(entries.find((row) => row.toStatus === 'CANCELLED')).toMatchObject({
+        note: mine,
+        actorType: 'CUSTOMER',
+      });
+    }
+  });
+});
+
 /* ------------------------------------------ public tracking by AWB (BC-47) */
 
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;

@@ -15,6 +15,7 @@ import type {
   TransferStatus,
 } from '@shared/enums';
 import type {
+  AdminOrderCancelInput,
   AdminOrderListQuery,
   AdminOrderStatusInput,
   MyOrderListQuery,
@@ -73,6 +74,7 @@ import {
 } from './cancelRule';
 import { checkoutService } from './checkout.service';
 import { ledgerIntegrityService } from './ledgerIntegrity.service';
+import { actorIsShownToCustomer, noteIsCustomerVisible } from './orderHistory';
 import {
   ACTION_ONLY_STATUSES,
   adminSettableFrom,
@@ -172,8 +174,36 @@ function toTimelineDto(row: OrderWithDetail['history'][number]): OrderTimelineEn
     actorType: row.actorType,
     actorName: row.actorName,
     isCustomerVisible: row.isCustomerVisible,
+    noteIsCustomerVisible: noteIsCustomerVisible(row),
     createdAt: row.createdAt.toISOString(),
   };
+}
+
+/**
+ * A-200 - an entry as a shopper reads it: never who on our team wrote it, and its note only when
+ * the customer may read it (`orderHistory.ts`).
+ */
+function toCustomerTimelineDto(row: OrderWithDetail['history'][number]): OrderTimelineEntryDto {
+  const entry = toTimelineDto(row);
+  return {
+    ...entry,
+    note: entry.noteIsCustomerVisible ? entry.note : null,
+    actorName: actorIsShownToCustomer(row) ? entry.actorName : null,
+  };
+}
+
+/** The entries a shopper reads, oldest first: those marked customer-visible, as they read them. */
+function customerTimeline(order: OrderWithDetail): OrderTimelineEntryDto[] {
+  return order.history.filter((row) => row.isCustomerVisible).map(toCustomerTimelineDto);
+}
+
+/**
+ * A-200 - why the order was cancelled, as a shopper may read it: when they cancelled it
+ * themselves, or staff showed them why (the cancellation's own history entry says which).
+ */
+function customerCancelReason(order: OrderWithDetail): string | null {
+  const cancellation = order.history.filter((row) => row.toStatus === 'CANCELLED').at(-1);
+  return cancellation && noteIsCustomerVisible(cancellation) ? order.cancelReason : null;
 }
 
 /**
@@ -259,12 +289,14 @@ export function shopperRefund(refunds: readonly RefundForShopper[]): ShopperRefu
 export const orderService = {
   /**
    * `window`: the shopper's cancellation window (A-037); staff views pass none. `refunds`: the
-   * order's refunds (`refundRepository.forOrder`), summed up in `refund`.
+   * order's refunds (`refundRepository.forOrder`), summed up in `refund`. `reader`: who it is for -
+   * a shopper reads why the order was cancelled only as A-200 allows (`customerCancelReason`).
    */
   toDto(
     order: OrderWithDetail,
     window: CancelWindow | undefined,
     refunds: readonly RefundForShopper[],
+    reader: 'CUSTOMER' | 'STAFF',
   ): OrderDto {
     const shipping = order.addresses.find((row) => row.type === 'SHIPPING');
     const billing = order.addresses.find((row) => row.type === 'BILLING');
@@ -308,7 +340,7 @@ export const orderService = {
       placedAt: order.placedAt?.toISOString() ?? null,
       confirmedAt: order.confirmedAt?.toISOString() ?? null,
       cancelledAt: order.cancelledAt?.toISOString() ?? null,
-      cancelReason: order.cancelReason,
+      cancelReason: reader === 'CUSTOMER' ? customerCancelReason(order) : order.cancelReason,
       ...cancelFlags(order, window),
       refund: shopperRefund(refunds),
       expiresAt: order.expiresAt?.toISOString() ?? null,
@@ -346,7 +378,12 @@ export const orderService = {
     if (!order || order.customerId !== customerId) {
       throw AppError.notFound('Order not found', { orderNumber });
     }
-    return this.toDto(order, await this.shopperWindow(), await refundRepository.forOrder(order.id));
+    return this.toDto(
+      order,
+      await this.shopperWindow(),
+      await refundRepository.forOrder(order.id),
+      'CUSTOMER',
+    );
   },
 
   /** A-037 - the cancellation window a shopper is held to, from the payment settings. */
@@ -363,7 +400,7 @@ export const orderService = {
     if (!order || order.customerId !== customerId) {
       throw AppError.notFound('Order not found', { orderNumber });
     }
-    return order.history.filter((row) => row.isCustomerVisible).map(toTimelineDto);
+    return customerTimeline(order);
   },
 
   /**
@@ -404,7 +441,7 @@ export const orderService = {
       estimatedDeliveryMaxDays: order.estimatedDeliveryMaxDays,
       itemCount: order.items.length,
       grandTotalPaise: order.grandTotalPaise,
-      timeline: order.history.filter((row) => row.isCustomerVisible).map(toTimelineDto),
+      timeline: customerTimeline(order),
       shippingCity: shipping?.city ?? null,
     };
   },
@@ -428,11 +465,14 @@ export const orderService = {
    *
    * 9A stops at the Refund ROW: the money is recorded as owed and the holds are released, but the
    * provider refund is executed in 9B. Creating the row now means nothing is lost in between.
+   *
+   * A-200 - the cancellation is always on the customer's timeline. Its reason and note are the
+   * customer's own when they cancel; staff's stay the team's unless `input.isCustomerVisible`.
    */
   async cancelForCustomer(
     customerId: string | null,
     orderNumber: string,
-    input: OrderCancelInput,
+    input: AdminOrderCancelInput,
     /** UX-45 - who cancels and from which request, for the timeline and the audit row. */
     by: StatusActor = {},
   ): Promise<OrderDto> {
@@ -472,6 +512,7 @@ export const orderService = {
     const cancelled = await orderStateMachine.transition(order, 'CANCELLED', {
       note: input.note ?? input.reason,
       ...actor,
+      noteIsCustomerVisible: actor.actorType === 'CUSTOMER' || input.isCustomerVisible === true,
       meta: { action: 'CANCEL', reason: input.reason },
       data: { cancelledAt: new Date(), cancelReason: input.reason },
       expect: {
@@ -509,7 +550,12 @@ export const orderService = {
 
     if (cancelled.paidPaise > 0) await this.requestRefundFor(cancelled, input);
 
-    return this.toDto(cancelled, undefined, await refundRepository.forOrder(cancelled.id));
+    return this.toDto(
+      cancelled,
+      undefined,
+      await refundRepository.forOrder(cancelled.id),
+      customerId !== null ? 'CUSTOMER' : 'STAFF',
+    );
   },
 
   /**
@@ -578,10 +624,13 @@ export const orderService = {
         actorName: actor.actorName,
         actorEmail: actor.actorEmail ?? null,
         request: actor.request ?? null,
-        isCustomerVisible: input.isCustomerVisible,
+        // A-200 - omitted, the customer sees the change and the note stays the team's; true shows
+        // both; false keeps the whole entry the team's.
+        isCustomerVisible: input.isCustomerVisible !== false,
+        noteIsCustomerVisible: input.isCustomerVisible === true,
       });
       return {
-        order: this.toDto(updated, undefined, await refundRepository.forOrder(updated.id)),
+        order: this.toDto(updated, undefined, await refundRepository.forOrder(updated.id), 'STAFF'),
         from,
       };
     } catch (error) {
@@ -654,7 +703,7 @@ export const orderService = {
 
     return {
       ...row,
-      order: this.toDto(order, undefined, refunds),
+      order: this.toDto(order, undefined, refunds, 'STAFF'),
       allowedActions: await this.allowedActions(order, payments),
       payments: payments.map((payment): PaymentDto => ({
         id: payment.id,

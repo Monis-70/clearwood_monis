@@ -168,6 +168,16 @@ export const orderCancelSchema = z
   .strict();
 export type OrderCancelInput = z.infer<typeof orderCancelSchema>;
 
+/**
+ * A-200 - staff cancel an order (`POST /admin/orders/{id}/cancel`). The cancellation is always on
+ * the customer's timeline; its `reason` and `note` are for the team unless `isCustomerVisible` is
+ * true, which shows the customer both.
+ */
+export const adminOrderCancelSchema = orderCancelSchema
+  .extend({ isCustomerVisible: z.boolean().optional() })
+  .strict();
+export type AdminOrderCancelInput = z.infer<typeof adminOrderCancelSchema>;
+
 export const myOrderListQuerySchema = listQuerySchema.extend({
   status: z.enum(ORDER_STATUSES).optional(),
 });
@@ -195,7 +205,11 @@ export const adminOrderStatusSchema = z
   .object({
     status: z.enum(ORDER_STATUSES),
     note: z.string().trim().max(500).optional(),
-    isCustomerVisible: z.boolean().default(true),
+    /**
+     * A-200 - who reads the change. Omitted: the customer sees the change, and the note is for the
+     * team; true: the customer sees the change and its note; false: the whole entry is the team's.
+     */
+    isCustomerVisible: z.boolean().optional(),
   })
   .strict();
 export type AdminOrderStatusInput = z.infer<typeof adminOrderStatusSchema>;

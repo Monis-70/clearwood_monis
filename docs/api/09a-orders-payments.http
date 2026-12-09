@@ -233,7 +233,29 @@ GET {{api}}/admin/orders?from=2026-12-08&to=2026-12-08&limit=20
 ### `money` (paise) or `count` (BC-42).
 GET {{api}}/admin/orders/{{orderId}}/ledger-check
 
-### 18. Guest tracking: order number plus the contact on the order. Nothing sensitive comes back.
+### 17a. A-200: staff move the order along with a note. Sent without `isCustomerVisible`, the
+### customer sees PROCESSING on their timeline (step 38) and on tracking (step 18) but not the
+### note; `"isCustomerVisible": true` (as here) shows them the note too, and `false` keeps the
+### whole entry the team's. They are never told who made it: `actorName` is null for them. The
+### admin's timeline (step 16) keeps both, and `noteIsCustomerVisible` says which notes they read.
+POST {{api}}/admin/orders/{{orderId}}/status
+Content-Type: application/json
+
+{ "status": "PROCESSING", "note": "Your table is being finished by hand this week", "isCustomerVisible": true }
+
+### 17b. A-200: staff cancel ANOTHER paid order (paste its id). The cancellation is always on the
+### customer's timeline, never naming who made it; its `reason` and `note` reach the customer (the
+### entry's `note`, the order's `cancelReason`) only with `"isCustomerVisible": true` - sent
+### without it, both stay the team's.
+@otherOrderId = paste-another-paid-order-id
+
+POST {{api}}/admin/orders/{{otherOrderId}}/cancel
+Content-Type: application/json
+
+{ "reason": "OUT_OF_STOCK", "note": "We could not source the teak in time", "isCustomerVisible": true }
+
+### 18. Guest tracking: order number plus the contact on the order. Nothing sensitive comes back:
+### its `timeline` is step 38's, with no staff name and no note staff did not show (A-200).
 POST {{api}}/orders/track
 Content-Type: application/json
 
@@ -500,7 +522,8 @@ GET {{api}}/me/orders
 ### `cancelBlockedReason` why not (DISPATCHED, DELIVERED, PAYMENT_FAILED, CANCELLED, ...).
 GET {{api}}/me/orders/{{orderNumber}}
 
-### 38.
+### 38. The customer-visible entries. A-200: `actorName` is null on every entry the customer did
+### not write, and a note staff wrote shows only when they chose to show it (step 17a).
 GET {{api}}/me/orders/{{orderNumber}}/timeline
 
 ### 39. Cancel it. Holds are released and a Refund row is created in REQUESTED — executing that

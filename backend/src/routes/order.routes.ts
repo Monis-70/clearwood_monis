@@ -10,6 +10,7 @@ import {
 } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
+  adminOrderCancelSchema,
   adminOrderListQuerySchema,
   adminOrderStatusSchema,
   checkoutContactVerifySchema,
@@ -166,7 +167,13 @@ const orderSchema = registry.register(
       grandTotalPaise: z.number().int(),
       breakdown: anyObject.describe('The frozen PriceBreakdown — replayed, never re-quoted'),
       items: z.array(anyObject),
-      cancelReason: z.string().nullable().describe('Why the order was cancelled, once it is'),
+      cancelReason: z
+        .string()
+        .nullable()
+        .describe(
+          'Why the order was cancelled, once it is. A-200: a shopper reads it only when they ' +
+            'cancelled it themselves or staff chose to show them why (null otherwise)',
+        ),
       cancellable: z
         .boolean()
         .describe('BC-9: whether the cancel endpoint would accept this order now (a hint)'),
@@ -199,6 +206,36 @@ const orderSchema = registry.register(
         ),
     })
     .passthrough(),
+);
+
+/* A-200: one entry of an order's history, `OrderTimelineEntryDto` in @shared/types/order. */
+const orderTimelineEntrySchema = registry.register(
+  'OrderTimelineEntry',
+  z.object({
+    id: z.string(),
+    fromStatus: z.string().nullable(),
+    toStatus: z.string(),
+    note: z
+      .string()
+      .nullable()
+      .describe(
+        'What the entry\u2019s writer noted; for a shopper, null unless noteIsCustomerVisible',
+      ),
+    actorType: z.string().describe('CUSTOMER, GUEST, ADMIN or SYSTEM'),
+    actorName: z
+      .string()
+      .nullable()
+      .describe('Who wrote it; for a shopper, null on every entry the customer did not write'),
+    isCustomerVisible: z.boolean().describe('Whether the entry is on the customer\u2019s timeline'),
+    noteIsCustomerVisible: z
+      .boolean()
+      .optional()
+      .describe(
+        'Whether the customer reads `note`: the customer or the shop wrote it, or staff chose ' +
+          'to show it (a note staff wrote is for the team unless they did)',
+      ),
+    createdAt: z.string(),
+  }),
 );
 
 registry.registerPath({
@@ -420,9 +457,14 @@ registry.registerPath({
   path: `${API_PREFIX}/me/orders/{orderNumber}/timeline`,
   tags: ['Orders'],
   summary: 'Customer-visible status history',
+  description:
+    'The entries marked customer-visible, oldest first. A-200: an entry the customer did not ' +
+    'write never names who wrote it (`actorName` null; `actorType` stays), and its `note` is ' +
+    'null unless `noteIsCustomerVisible`: the customer or the shop wrote it, or staff chose to ' +
+    'show it.',
   request: { params: orderNumberParamSchema },
   responses: {
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Timeline'),
+    200: jsonContent(successBodySchema(z.array(orderTimelineEntrySchema)), 'Timeline'),
     ...commonErrorResponses,
   },
 });
@@ -465,7 +507,9 @@ registry.registerPath({
   description:
     'An order number plus the email or phone on the order. Returns a status, an ETA and a city — ' +
     'never an address, a breakdown or a contact detail. A wrong contact answers the same 404 as a ' +
-    'number that does not exist.',
+    'number that does not exist. `timeline` is the customer-visible history, as ' +
+    '`GET /me/orders/{orderNumber}/timeline` answers it (A-200: no staff name, no staff note ' +
+    'staff did not show).',
   request: { body: { content: { 'application/json': { schema: orderTrackSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Tracking'),
@@ -544,7 +588,10 @@ registry.registerPath({
     'INVALID_ORDER_TRANSITION whose details.allowed lists only what this endpoint can set. ' +
     'The steps back (READY_TO_SHIP, SHIPPED or OUT_FOR_DELIVERY to an earlier fulfilment status) ' +
     'are taken only by the parcels (A-043): an order follows a cancelled, returned-to-us or ' +
-    're-attempted parcel by itself, and asked here such a step answers 409 INVALID_ORDER_TRANSITION.',
+    're-attempted parcel by itself, and asked here such a step answers 409 INVALID_ORDER_TRANSITION. ' +
+    'A-200: `isCustomerVisible` says who reads the change - omitted, the customer sees it on ' +
+    'their timeline and the `note` is for the team; true, the customer reads the note too; ' +
+    'false, the whole entry is the team\u2019s. The customer is never told who made it.',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: adminOrderStatusSchema } } },
@@ -562,9 +609,14 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/orders/{id}/cancel`,
   tags: ['Orders'],
   summary: 'Admin: cancel an order',
+  description:
+    'The same rule and effects as the customer\u2019s cancel, without the cancellation window. ' +
+    'A-200: the cancellation is always on the customer\u2019s timeline, never naming who made it; ' +
+    'its `reason` and `note` reach the customer (the entry\u2019s `note`, the order\u2019s ' +
+    '`cancelReason`) only with `isCustomerVisible: true`.',
   request: {
     params: idParamSchema,
-    body: { content: { 'application/json': { schema: orderCancelSchema } } },
+    body: { content: { 'application/json': { schema: adminOrderCancelSchema } } },
   },
   responses: {
     200: jsonContent(successBodySchema(orderSchema), 'Order'),
@@ -1131,7 +1183,7 @@ adminOrderRouter.post(
   '/orders/:id/cancel',
   ...adminGuard,
   requirePermission('order.order.cancel'),
-  validate({ params: idParamSchema, body: orderCancelSchema }),
+  validate({ params: idParamSchema, body: adminOrderCancelSchema }),
   asyncHandler(adminOrderController.cancel),
 );
 

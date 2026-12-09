@@ -98,10 +98,20 @@ export interface OrderTimelineEntryDto {
   id: string;
   fromStatus: OrderStatus | null;
   toStatus: OrderStatus;
+  /**
+   * A-200: what the entry's writer noted. A shopper (`GET /me/orders/{orderNumber}/timeline`,
+   * `POST /orders/track`) reads it only when `noteIsCustomerVisible`, else null; staff read all.
+   */
   note: string | null;
   actorType: string;
+  /** A-200: who wrote the entry; null for a shopper on every entry the customer did not write. */
   actorName: string | null;
   isCustomerVisible: boolean;
+  /**
+   * A-200: whether the customer reads `note`: the customer or the shop itself wrote it, or staff
+   * chose to show it. A note staff wrote is for the team unless they did.
+   */
+  noteIsCustomerVisible?: boolean;
   createdAt: string;
 }
 
@@ -150,7 +160,10 @@ export interface OrderDto {
   placedAt: string | null;
   confirmedAt: string | null;
   cancelledAt: string | null;
-  /** Why the order WAS cancelled (a refund reason code), once it is. */
+  /**
+   * Why the order WAS cancelled (a refund reason code), once it is. A-200: a shopper reads it only
+   * when they cancelled the order themselves, or staff chose to show them why; else null.
+   */
   cancelReason: string | null;
   /**
    * BC-9: whether `POST /me/orders/{orderNumber}/cancel` would accept this order now - the same
