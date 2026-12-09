@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { promises as fs, readdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -729,6 +729,20 @@ describe('one tax invoice per order, numbered without a gap (A-079)', () => {
 });
 
 /* --------------------------------------------------------- credit notes */
+
+describe('the documents module reaches the database only through repositories (R1)', () => {
+  it('opens no Prisma client of its own', () => {
+    const dir = path.resolve(__dirname, '..', 'src', 'modules', 'documents');
+    const files = readdirSync(dir).filter((name) => name.endsWith('.ts'));
+    // G1: the module's services are there to be read.
+    expect(files).toEqual(expect.arrayContaining(['invoice.service.ts', 'documentStorage.ts']));
+
+    const offenders = files.filter((name) =>
+      /config\/prisma['"]/.test(readFileSync(path.join(dir, name), 'utf8')),
+    );
+    expect(offenders, 'read and write through src/repositories instead').toEqual([]);
+  });
+});
 
 describe('credit notes', () => {
   it('issues one that equals its refund, and only one', async () => {

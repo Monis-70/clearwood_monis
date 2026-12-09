@@ -8,6 +8,7 @@ import { outbox, runInTransaction, type OutboxEventInput } from '../../events/ou
 import { documentRepository } from '../../repositories/document.repository';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { refundRepository } from '../../repositories/payment.repository';
+import { settingRepository } from '../../repositories/setting.repository';
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { currentDeadline, untilAborted } from '../../utils/deadline';
@@ -207,16 +208,21 @@ function withinDeadline<T>(work: Promise<T>): Promise<T> {
   return deadline ? untilAborted(work, deadline.signal) : work;
 }
 
+/** The private settings a document's seller block prints (seeded by 33-fulfilment-settings). */
+const SELLER_KEYS = [
+  'seller.legal_name',
+  'seller.gstin',
+  'seller.address',
+  'seller.state_code',
+] as const;
+
 async function sellerParty(): Promise<InvoiceParty> {
-  const { prisma } = await import('../../config/prisma');
-
   // Read directly: these are private settings and the public cache deliberately excludes them.
-  const rows = await prisma.appSetting.findMany({
-    where: { key: { startsWith: 'seller.' } },
-    select: { key: true, value: true },
-  });
+  const rows = await settingRepository.findByKeys(SELLER_KEYS);
 
-  const settings = Object.fromEntries(rows.map((row) => [row.key, row.value]));
+  const settings: Record<string, string | undefined> = Object.fromEntries(
+    rows.map((row) => [row.key, row.value]),
+  );
 
   return {
     name: settings['seller.legal_name'] ?? 'ClearWood Furnitures Private Limited',
