@@ -23,6 +23,7 @@ import {
   returnCreateSchema,
   returnInspectSchema,
   returnNumberParamSchema,
+  returnPickupSchema,
   returnRejectSchema,
   schedulePickupSchema,
   serviceabilityQuerySchema,
@@ -564,6 +565,29 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
+  path: `${ADMIN_PREFIX}/returns/{returnNumber}/pickup`,
+  tags: ['Admin returns'],
+  summary: 'Admin: record who collects the goods, and when (D2)',
+  description:
+    'Pickup is arranged by staff outside the system; the return records who collects (a ' +
+    'courier\u2019s name, or our own van) and when (a date-only day is 00:00 IST, a date-time ' +
+    'without a zone is IST). `null` clears a field, an absent one is kept. Changed while the ' +
+    'return is open (UPDATE_PICKUP in its `allowedActions`); once it is closed or its completion ' +
+    'is claimed, 409 RETURN_NOT_EDITABLE { returnNumber, status } and nothing changes. Each change ' +
+    'is an audit row with what it was. The status does not move.',
+  security: [{ adminBearer: [] }],
+  request: {
+    ...returnNumberParam,
+    body: { content: { 'application/json': { schema: returnPickupSchema } } },
+  },
+  responses: {
+    ...commonErrorResponses,
+    200: jsonContent(successBodySchema(returnSchema), 'Pickup recorded'),
+  },
+});
+
+registry.registerPath({
+  method: 'post',
   path: `${ADMIN_PREFIX}/returns/{returnNumber}/inspect`,
   tags: ['Admin returns'],
   summary: 'Admin: record what was actually in the box',
@@ -1038,6 +1062,14 @@ adminFulfilmentRouter.post(
   requirePermission('order.order.update'),
   validate({ params: returnNumberParamSchema }),
   asyncHandler(adminReturnController.receive),
+);
+
+adminFulfilmentRouter.post(
+  '/returns/:returnNumber/pickup',
+  ...adminGuard,
+  requirePermission('order.order.update'),
+  validate({ params: returnNumberParamSchema, body: returnPickupSchema }),
+  asyncHandler(adminReturnController.updatePickup),
 );
 
 adminFulfilmentRouter.post(

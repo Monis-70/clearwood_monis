@@ -226,6 +226,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/returns/{returnNumber}/approve',
       '/api/v1/admin/returns/{returnNumber}/complete',
       '/api/v1/admin/returns/{returnNumber}/inspect',
+      '/api/v1/admin/returns/{returnNumber}/pickup',
       '/api/v1/admin/returns/{returnNumber}/receive',
       '/api/v1/admin/returns/{returnNumber}/reject',
       '/api/v1/admin/reversals/{id}/retry',

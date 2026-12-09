@@ -77,6 +77,7 @@ import {
 import { TEXT_COLUMN_MAX_BYTES } from '@shared/schemas/common';
 import { enquiryCreateSchema, enquiryUpdateSchema } from '@shared/schemas/enquiry';
 import {
+  adminReturnCreateSchema,
   assignAwbSchema,
   ndrActionSchema,
   notificationTemplateSchema,
@@ -85,6 +86,7 @@ import {
   providerUpdateSchema,
   providerUpsertSchema,
   returnCreateSchema,
+  returnPickupSchema,
   returnRejectSchema,
   shipmentCancelSchema,
   shipmentStatusSchema,
@@ -369,6 +371,8 @@ const WRITES: Write[] = [
     renamed: { note: 'NdrRecord.actionNote' },
   },
   { name: 'returnCreateSchema', schema: returnCreateSchema, model: 'ReturnRequest' },
+  { name: 'adminReturnCreateSchema', schema: adminReturnCreateSchema, model: 'ReturnRequest' },
+  { name: 'returnPickupSchema', schema: returnPickupSchema, model: 'ReturnRequest' },
   {
     name: 'returnRejectSchema',
     schema: returnRejectSchema,

@@ -4,6 +4,7 @@ import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import type { ReturnReason } from '@shared/enums';
+import { istDayStart, istLocalToInstant } from '@shared/time';
 
 import { createApp } from '../src/app';
 import { customerReturnsEnabled } from '../src/config/env';
@@ -460,5 +461,91 @@ describe('staff raise a return from the order (A-047)', () => {
     });
     expect(audit.severity).toBe('WARNING');
     expect(JSON.parse(audit.meta!)).toMatchObject({ outsideWindow: true });
+  });
+});
+
+/* ------------------------------------- D2: who collects a return, and when */
+
+describe('staff record who collects a return and when (D2)', () => {
+  const pickup = (returnNumber: string, body: Record<string, unknown>) =>
+    post(`/returns/${enc(returnNumber)}/pickup`, body);
+
+  it('records the collector and the IST day, and changes them while the return is open', async () => {
+    const order = await deliveredOrder(1);
+    const raised = await raise(order, 1);
+
+    const first = await pickup(raised.returnNumber, {
+      pickupBy: ' Our van ',
+      pickupAt: '2026-12-12',
+    });
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body.data).toMatchObject({
+      status: 'REQUESTED',
+      pickupBy: 'Our van',
+      // A date-only day is 00:00 IST that day.
+      pickupAt: istDayStart('2026-12-12').toISOString(),
+    });
+    expect(
+      first.body.data.allowedActions.map((entry: { action: string }) => entry.action),
+    ).toContain('UPDATE_PICKUP');
+
+    await post(`/returns/${enc(raised.returnNumber)}/approve`, {});
+    const moved = await pickup(raised.returnNumber, {
+      pickupBy: 'Safexpress',
+      pickupAt: '2026-12-13T15:30',
+    });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect(moved.body.data).toMatchObject({
+      status: 'APPROVED',
+      pickupBy: 'Safexpress',
+      pickupAt: istLocalToInstant('2026-12-13T15:30')!.toISOString(),
+    });
+
+    // Each change is an audit row saying what it was before.
+    const rows = await prisma.auditLog.findMany({
+      where: { entity: 'ReturnRequest', entityId: raised.id, action: 'UPDATE' },
+      orderBy: { createdAt: 'asc' },
+    });
+    const changes = rows
+      .map((row) => JSON.parse(row.changesJson ?? 'null'))
+      .filter((change) => change && 'pickupBy' in change.after);
+    expect(changes).toEqual([
+      {
+        before: { pickupBy: null, pickupAt: null },
+        after: { pickupBy: 'Our van', pickupAt: istDayStart('2026-12-12').toISOString() },
+      },
+      {
+        before: { pickupBy: 'Our van', pickupAt: istDayStart('2026-12-12').toISOString() },
+        after: {
+          pickupBy: 'Safexpress',
+          pickupAt: istLocalToInstant('2026-12-13T15:30')!.toISOString(),
+        },
+      },
+    ]);
+
+    // `null` clears one, and leaves the other.
+    const cleared = await pickup(raised.returnNumber, { pickupAt: null });
+    expect(cleared.body.data).toMatchObject({ pickupBy: 'Safexpress', pickupAt: null });
+  });
+
+  it('refuses a change once the return is closed, and a body that says nothing', async () => {
+    const order = await deliveredOrder(1);
+    const raised = await raise(order, 1);
+
+    const empty = await pickup(raised.returnNumber, {});
+    expect(empty.status).toBe(422);
+    expect(empty.body.error.code).toBe('VALIDATION_ERROR');
+
+    const long = await pickup(raised.returnNumber, { pickupBy: 'x'.repeat(121) });
+    expect(long.status).toBe(422);
+
+    await reject(raised.returnNumber, 'The customer kept it');
+    const closed = await pickup(raised.returnNumber, { pickupBy: 'Our van' });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(409);
+    expect(closed.body.error).toMatchObject({
+      code: 'RETURN_NOT_EDITABLE',
+      details: { returnNumber: raised.returnNumber, status: 'REJECTED' },
+    });
+    expect((await returnRepository.findById(raised.id))!.pickupBy).toBeNull();
   });
 });

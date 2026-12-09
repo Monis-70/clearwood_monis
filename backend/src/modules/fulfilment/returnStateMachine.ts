@@ -1,4 +1,4 @@
-import type { ReturnAction, ReturnStatus } from '@shared/enums';
+import { RETURN_ACTIONS, type ReturnAction, type ReturnStatus } from '@shared/enums';
 import { istDateString, istNextDayStart } from '@shared/time';
 import type { ReturnAllowedAction } from '@shared/types/fulfilment';
 
@@ -200,7 +200,7 @@ export function assertTransition(returnNumber: string, from: ReturnStatus, to: R
 }
 
 /** The status each admin action moves a return to: the edge the table must allow. */
-const ACTION_TARGET: Record<ReturnAction, ReturnStatus> = {
+const ACTION_TARGET: Partial<Record<ReturnAction, ReturnStatus>> = {
   APPROVE: 'APPROVED',
   REJECT: 'REJECTED',
   RECEIVE: 'RECEIVED',
@@ -209,8 +209,22 @@ const ACTION_TARGET: Record<ReturnAction, ReturnStatus> = {
 };
 
 /**
+ * D2 - the statuses a return's pickup (who collects it, and when) can be changed in: while it is
+ * open, until its completion is claimed.
+ */
+export const PICKUP_EDITABLE_STATUSES: ReturnStatus[] = [
+  'REQUESTED',
+  'APPROVED',
+  'PICKUP_SCHEDULED',
+  'IN_TRANSIT',
+  'RECEIVED',
+  'INSPECTED',
+];
+
+/**
  * D10 - what the admin can do to this return now. COMPLETE is also offered for a completion a dead
- * request left behind (COMPLETING past its lease), which `complete` takes over.
+ * request left behind (COMPLETING past its lease), which `complete` takes over. UPDATE_PICKUP
+ * moves no status: it is offered while the pickup can still be changed.
  */
 export function returnAllowedActions(
   request: { status: string; updatedAt: Date },
@@ -220,10 +234,12 @@ export function returnAllowedActions(
   const staleCompletion =
     status === 'COMPLETING' && request.updatedAt.getTime() < now.getTime() - COMPLETION_LEASE_MS;
 
-  return (Object.keys(ACTION_TARGET) as ReturnAction[])
-    .filter(
-      (action) =>
-        canTransition(status, ACTION_TARGET[action]) || (action === 'COMPLETE' && staleCompletion),
-    )
-    .map((action) => ({ action }));
+  return RETURN_ACTIONS.filter((action) => {
+    if (action === 'UPDATE_PICKUP') return PICKUP_EDITABLE_STATUSES.includes(status);
+    const target = ACTION_TARGET[action];
+    return (
+      (target !== undefined && canTransition(status, target)) ||
+      (action === 'COMPLETE' && staleCompletion)
+    );
+  }).map((action) => ({ action }));
 }

@@ -2817,6 +2817,11 @@ model ReturnRequest {
   completedAt     DateTime?
   internalNote    String?   @db.VarChar(1000)
 
+  /// D2 (A-047) - who collects the goods (a courier's name, or "our van") and when, as staff
+  /// arranged it outside the system; editable while the return is open, each change audited.
+  pickupBy String?   @db.VarChar(120)
+  pickupAt DateTime?
+
   version   Int      @default(0)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

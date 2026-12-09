@@ -527,9 +527,18 @@ export const isReturnStatus = guard(RETURN_STATUSES);
 /**
  * D10 (UX-03, BC-49): what an admin can do to a return now (`allowedActions` on the admin's
  * return), from the return table: APPROVE, REJECT, RECEIVE, INSPECT and COMPLETE, each the `POST
- * /admin/returns/{returnNumber}/…` route of that name (`receive` for RECEIVE).
+ * /admin/returns/{returnNumber}/…` route of that name (`receive` for RECEIVE). UPDATE_PICKUP (D2):
+ * `POST /admin/returns/{returnNumber}/pickup` - who collects the goods and when, while the return
+ * is open (not once its completion is claimed).
  */
-export const RETURN_ACTIONS = ['APPROVE', 'REJECT', 'RECEIVE', 'INSPECT', 'COMPLETE'] as const;
+export const RETURN_ACTIONS = [
+  'APPROVE',
+  'REJECT',
+  'RECEIVE',
+  'INSPECT',
+  'COMPLETE',
+  'UPDATE_PICKUP',
+] as const;
 export type ReturnAction = (typeof RETURN_ACTIONS)[number];
 export const ReturnAction = enumFrom(RETURN_ACTIONS);
 export const isReturnAction = guard(RETURN_ACTIONS);

@@ -6,6 +6,7 @@ import type {
   ReturnApproveInput,
   ReturnCreateInput,
   ReturnInspectInput,
+  ReturnPickupInput,
   ReturnRejectInput,
 } from '@shared/schemas/fulfilment';
 
@@ -28,6 +29,7 @@ import { fulfilmentNumberService } from './fulfilmentNumber.service';
 import {
   assertTransition,
   COMPLETION_LEASE_MS,
+  PICKUP_EDITABLE_STATUSES,
   RETURN_TRANSITIONS,
   returnAllowedActions,
   returnableUnits,
@@ -254,6 +256,8 @@ export const returnService = {
       receivedAt: request.receivedAt?.toISOString() ?? null,
       inspectedAt: request.inspectedAt?.toISOString() ?? null,
       completedAt: request.completedAt?.toISOString() ?? null,
+      pickupBy: request.pickupBy,
+      pickupAt: request.pickupAt?.toISOString() ?? null,
       items: request.items.map((item) => ({
         id: item.id,
         orderItemId: item.orderItemId,
@@ -666,6 +670,56 @@ export const returnService = {
     await inStep(request, actor, (tx) =>
       stepIn(tx, request, 'RECEIVED', actor, { receivedAt: new Date() }),
     );
+
+    return this.getByNumber(returnNumber);
+  },
+
+  /**
+   * D2 - who collects the goods and when, as staff arranged it outside the system (a courier, or
+   * our own van). Changed while the return is open, before its completion is claimed: a change to
+   * a return that closed meanwhile writes nothing and answers 409 RETURN_NOT_EDITABLE. Each change
+   * is an audit row with what it was, in its transaction. `null` clears a field; an absent one is
+   * kept.
+   */
+  async updatePickup(
+    returnNumber: string,
+    input: ReturnPickupInput,
+    actor: Actor,
+  ): Promise<ReturnWithDetail> {
+    const request = await this.getByNumber(returnNumber);
+    const before = {
+      pickupBy: request.pickupBy,
+      pickupAt: request.pickupAt?.toISOString() ?? null,
+    };
+    const data = {
+      ...(input.pickupBy === undefined ? {} : { pickupBy: input.pickupBy }),
+      ...(input.pickupAt === undefined ? {} : { pickupAt: input.pickupAt }),
+    };
+    const after = {
+      pickupBy: data.pickupBy === undefined ? before.pickupBy : data.pickupBy,
+      pickupAt:
+        data.pickupAt === undefined ? before.pickupAt : (data.pickupAt?.toISOString() ?? null),
+    };
+
+    await runInTransaction(async (tx) => {
+      if (!(await returnRepository.updatePickup(request.id, PICKUP_EDITABLE_STATUSES, data, tx))) {
+        const status = await returnRepository.statusOf(request.id, tx);
+        throw new AppError(
+          409,
+          'RETURN_NOT_EDITABLE',
+          `Return ${returnNumber} is ${status === 'COMPLETING' ? 'being completed' : 'closed'}: its pickup can no longer change`,
+          { returnNumber, status },
+        );
+      }
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'ReturnRequest',
+        entityId: request.id,
+        actor,
+        changes: { before, after },
+        meta: { returnNumber, orderId: request.orderId },
+      });
+    });
 
     return this.getByNumber(returnNumber);
   },

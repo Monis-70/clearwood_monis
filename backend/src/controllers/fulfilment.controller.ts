@@ -13,6 +13,7 @@ import type {
   ReturnApproveInput,
   ReturnCreateInput,
   ReturnInspectInput,
+  ReturnPickupInput,
   ReturnRejectInput,
   SchedulePickupInput,
   ServiceabilityQuery,
@@ -283,6 +284,18 @@ export const adminReturnController = {
       res,
       returnService.toAdminDto(await returnService.markReceived(returnNumber, adminActor(req))),
     );
+  },
+
+  /** D2 - who collects the goods and when; its audit row is written with the change. */
+  async updatePickup(req: Request, res: Response): Promise<void> {
+    const { returnNumber } = req.params as { returnNumber: string };
+    const request = await returnService.updatePickup(
+      returnNumber,
+      req.body as ReturnPickupInput,
+      adminActor(req),
+    );
+
+    ok(res, returnService.toAdminDto(request));
   },
 
   async inspect(req: Request, res: Response): Promise<void> {

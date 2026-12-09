@@ -594,6 +594,8 @@ function attemptReturn(returnNumber: string, action: ReturnAction, returnItemId:
       });
     case 'COMPLETE':
       return post(`${path}/complete`, {});
+    case 'UPDATE_PICKUP':
+      return post(`${path}/pickup`, { pickupBy: 'Our van', pickupAt: '2026-12-12' });
   }
 }
 

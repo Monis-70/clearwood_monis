@@ -468,6 +468,24 @@ export type ReturnApproveInput = z.infer<typeof returnApproveSchema>;
 export const returnRejectSchema = z.object({ reason: z.string().trim().min(3).max(500) }).strict();
 export type ReturnRejectInput = z.infer<typeof returnRejectSchema>;
 
+/**
+ * D2 (A-047): `POST /admin/returns/{returnNumber}/pickup` - who collects the goods and when, as
+ * staff arranged it outside the system: a courier's name or "our van", and a day (00:00 IST that
+ * day) or an IST date-time. `null` clears one; at least one is given. Editable while the return is
+ * open.
+ */
+export const returnPickupSchema = z
+  .object({
+    pickupBy: z.string().trim().min(1).max(120).nullable().optional(),
+    pickupAt: istInstantSchema.nullable().optional(),
+  })
+  .strict()
+  .refine((body) => body.pickupBy !== undefined || body.pickupAt !== undefined, {
+    message: 'Say who collects the return, when, or both',
+    path: ['pickupBy'],
+  });
+export type ReturnPickupInput = z.infer<typeof returnPickupSchema>;
+
 export const returnInspectSchema = z
   .object({
     items: z

@@ -147,6 +147,18 @@ Idempotency-Key: raise-late-return-0001
   "outsideWindow": true
 }
 
+### 7c. D2: who collects the goods and when, as arranged with the customer (UPDATE_PICKUP in the
+### return's `allowedActions`): a courier's name or "Our van", and a day (00:00 IST) or an IST
+### date-time. `null` clears one, an absent one is kept; each change is an audit row with what it
+### was. Once the return is closed or being completed: 409 RETURN_NOT_EDITABLE. Paste step 7a's
+### return number.
+@raisedReturnNumber = CWR/2026-27/000002
+
+POST {{api}}/admin/returns/{{raisedReturnNumber}}/pickup
+Content-Type: application/json
+
+{ "pickupBy": "Our van", "pickupAt": "2026-12-12T10:30" }
+
 ### ------------------------------------------------ returns and refunds (A-017)
 ### For a delivered, paid order with an inspected return (one resellable unit). Paste its number.
 

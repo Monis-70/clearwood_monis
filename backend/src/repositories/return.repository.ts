@@ -142,6 +142,23 @@ export const returnRepository = {
     return row?.status ?? null;
   },
 
+  /**
+   * D2 - who collects the goods and when, written only while the return is still in one of
+   * `statuses`: false when it had moved on (closed, or its completion claimed), nothing written.
+   */
+  async updatePickup(
+    id: string,
+    statuses: readonly string[],
+    data: { pickupBy?: string | null; pickupAt?: Date | null },
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<boolean> {
+    const { count } = await tx.returnRequest.updateMany({
+      where: { id, status: { in: [...statuses] } },
+      data: { ...data, version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
   updateItem(
     id: string,
     data: Prisma.ReturnItemUpdateInput,

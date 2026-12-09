@@ -419,6 +419,10 @@ export interface ReturnRequestDto {
   completedAt: string | null;
   createdAt: string;
   version: number;
+  /** D2 (A-047): who collects the goods (a courier's name, "our van"), as staff recorded it. */
+  pickupBy?: string | null;
+  /** D2: when they collect them (a day given without a time is 00:00 IST that day). */
+  pickupAt?: string | null;
   /** D10 (UX-03, BC-49): what the admin can do to this return now, from the return table. */
   allowedActions?: ReturnAllowedAction[];
 }
