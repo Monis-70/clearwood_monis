@@ -1,5 +1,9 @@
+import { randomUUID } from 'node:crypto';
+
 import request from 'supertest';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { istDateString, istDayStart } from '@shared/time';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
@@ -25,6 +29,10 @@ import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
 import { orderRepository } from '../src/repositories/order.repository';
+import {
+  pickupLocationRepository,
+  shippingProviderRepository,
+} from '../src/repositories/shipment.repository';
 import { resetClock, setClock } from '../src/utils/clock';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
@@ -2793,5 +2801,212 @@ describe("the shopper's order says what is happening with each return (D2)", () 
 
     const shown = JSON.stringify(returns);
     for (const text of typed) expect(shown, text).not.toContain(text);
+  });
+
+  it('takes an online order back end to end and refunds it to source, and the shopper sees it (O1)', async () => {
+    // Owner decision O1 (no cash on delivery): the money goes back to the payment the mock driver
+    // took. Three chairs are past the free-delivery threshold, so the goods are everything paid.
+    const buyer = await customer(`returns.online.${Date.now()}@example.com`);
+    const staff = as(superAdmin);
+    const ADMIN = `${API}/admin`;
+    const enc = encodeURIComponent;
+    const keyed = (url: string) => staff.post(url).set('Idempotency-Key', randomUUID());
+    const expectStatus = (response: request.Response, status: number, what: string) =>
+      expect(response.status, `${what}: ${JSON.stringify(response.body)}`).toBe(status);
+
+    if (!(await shippingProviderRepository.findByCode('MANUAL'))) {
+      await shippingProviderRepository.create({
+        code: 'MANUAL',
+        name: 'Own truck',
+        driver: 'manual',
+        isActive: true,
+        isDefault: true,
+      });
+    }
+    if (!(await pickupLocationRepository.findByCode('MAIN'))) {
+      await pickupLocationRepository.create({
+        code: 'MAIN',
+        name: 'Main warehouse',
+        contactName: 'Dispatch',
+        phone: '919810000010',
+        line1: '1 Industrial Estate',
+        city: 'Mumbai',
+        state: 'Maharashtra',
+        stateCode: 'MH',
+        pincode: '400001',
+        isActive: true,
+        isDefault: true,
+      });
+    }
+
+    // The buyer, signed in, pays online.
+    const chair = await prisma.product.findUniqueOrThrow({
+      where: { slug: 'nilgiri-rocking-chair' },
+      include: { variants: { where: { deletedAt: null }, take: 1 } },
+    });
+    const added = await as(buyer)
+      .post(`${API}/cart/items`)
+      .send({ productId: chair.id, variantId: chair.variants[0]?.id ?? null, qty: 3 });
+    expectStatus(added, 201, 'cart');
+    const init = await as(buyer)
+      .post(`${API}/checkout/init`)
+      .send({ shippingAddress: ADDRESS, sameAsShipping: true });
+    expectStatus(init, 201, 'checkout');
+    const placed = await as(buyer)
+      .post(`${API}/checkout/${init.body.data.id}/place`)
+      .send({ paymentProvider: 'RAZORPAY' });
+    expectStatus(placed, 201, 'place');
+    const paid = await as(buyer)
+      .post(`${API}/checkout/verify`)
+      .send(mock.simulateCheckout(placed.body.data.providerOrderId as string));
+    expectStatus(paid, 200, 'verify');
+    await processFollowUps();
+
+    const orderNumber = placed.body.data.orderNumber as string;
+    const confirmed = (await orderRepository.findByNumber(orderNumber))!;
+    expect(confirmed).toMatchObject({
+      status: 'CONFIRMED',
+      paymentStatus: 'CAPTURED',
+      customerId: buyer.id,
+      shippingPaise: 0,
+    });
+    expect(confirmed.paidPaise).toBeGreaterThan(0);
+    const captured = await prisma.payment.findFirstOrThrow({
+      where: { orderId: confirmed.id, status: 'CAPTURED' },
+    });
+    const line = confirmed.items[0]!;
+    const stockOf = async () =>
+      (await prisma.productVariant.findUniqueOrThrow({ where: { id: line.variantId! } })).stockQty;
+
+    // Delivered in one parcel of our own.
+    const parcel = await keyed(`${ADMIN}/orders/${enc(orderNumber)}/shipments`).send({
+      manual: true,
+    });
+    expectStatus(parcel, 201, 'ship');
+    const shipmentNumber = enc(parcel.body.data.shipmentNumber as string);
+    expectStatus(
+      await staff.post(`${ADMIN}/shipments/${shipmentNumber}/awb`).send({
+        manualAwb: `O1-${randomUUID().slice(0, 8)}`,
+        manualCourierName: 'Own truck',
+      }),
+      200,
+      'awb',
+    );
+    for (const status of ['PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED']) {
+      expectStatus(
+        await staff
+          .post(`${ADMIN}/shipments/${shipmentNumber}/status`)
+          .send({ status, isCustomerVisible: true }),
+        200,
+        status,
+      );
+    }
+    expect((await orderRepository.findByNumber(orderNumber))!.status).toBe('DELIVERED');
+    const stockDelivered = await stockOf();
+
+    // The buyer calls: staff raise the return, approve it, arrange the van and take the goods in.
+    const raised = await keyed(`${ADMIN}/orders/${enc(orderNumber)}/returns`).send({
+      reason: 'DEFECTIVE',
+      resolution: 'REFUND',
+      items: [{ orderItemId: line.id, qty: 3 }],
+    });
+    expectStatus(raised, 201, 'raise');
+    const returnNumber = enc(raised.body.data.returnNumber as string);
+    const returnItemId = raised.body.data.items[0].id as string;
+    expectStatus(
+      await staff.post(`${ADMIN}/returns/${returnNumber}/approve`).send({ schedulePickup: false }),
+      200,
+      'approve',
+    );
+    expect((await orderRepository.findByNumber(orderNumber))!.status).toBe('RETURN_REQUESTED');
+    const pickupDay = istDateString(new Date(Date.now() + 86_400_000));
+    expectStatus(
+      await staff
+        .post(`${ADMIN}/returns/${returnNumber}/pickup`)
+        .send({ pickupBy: 'Our van', pickupAt: pickupDay }),
+      200,
+      'pickup',
+    );
+    expectStatus(
+      await staff.post(`${ADMIN}/returns/${returnNumber}/receive`).send({}),
+      200,
+      'receive',
+    );
+    expectStatus(
+      await staff.post(`${ADMIN}/returns/${returnNumber}/inspect`).send({
+        refundNow: false,
+        items: [{ returnItemId, qtyReceived: 3, condition: 'RESELLABLE', restock: true }],
+      }),
+      200,
+      'inspect',
+    );
+    const completed = await staff.post(`${ADMIN}/returns/${returnNumber}/complete`).send({});
+    expectStatus(completed, 200, 'complete');
+    expect(completed.body.data.status).toBe('COMPLETED');
+    const refundId = completed.body.data.refundId as string;
+    expect(refundId).toBeTruthy();
+    expect(await stockOf()).toBe(stockDelivered + 3);
+
+    const pending = (await as(buyer).get(`${API}/me/orders/${enc(orderNumber)}`)).body.data;
+    expect(pending).toMatchObject({ status: 'RETURNED', paymentStatus: 'CAPTURED' });
+    expect(pending.returns[0]).toMatchObject({
+      status: 'COMPLETED',
+      refund: { state: 'REQUESTED', pendingPaise: confirmed.paidPaise, refundedPaise: 0 },
+    });
+
+    // The refund goes back to the card through the mock driver.
+    expectStatus(await staff.post(`${ADMIN}/refunds/${refundId}/approve`).send({}), 200, 'approve');
+    const executed = await keyed(`${ADMIN}/refunds/${refundId}/execute`).send({});
+    expectStatus(executed, 200, 'execute');
+    expect(executed.body.data.status).toBe('PROCESSED');
+    // To source: the captured payment's own refund at the provider, no payout recorded by hand.
+    const paidBack = await prisma.refund.findUniqueOrThrow({ where: { id: refundId } });
+    expect(paidBack).toMatchObject({
+      paymentId: captured.id,
+      amountPaise: confirmed.paidPaise,
+      payoutReference: null,
+    });
+    expect(paidBack.providerRefundId).toBeTruthy();
+
+    const refunded = (await orderRepository.findByNumber(orderNumber))!;
+    expect(refunded).toMatchObject({ status: 'RETURNED', paymentStatus: 'REFUNDED' });
+    expect(refunded.refundedPaise).toBe(refunded.paidPaise);
+
+    const read = await as(buyer).get(`${API}/me/orders/${enc(orderNumber)}`);
+    expectStatus(read, 200, 'shopper');
+    const told = {
+      state: 'PROCESSED',
+      pendingPaise: 0,
+      refundedPaise: confirmed.paidPaise,
+      lastProcessedAt: expect.any(String),
+    };
+    expect(read.body.data).toMatchObject({
+      status: 'RETURNED',
+      paymentStatus: 'REFUNDED',
+      refund: told,
+    });
+    expect(read.body.data.returns).toEqual([
+      {
+        returnNumber: raised.body.data.returnNumber,
+        status: 'COMPLETED',
+        resolution: 'REFUND',
+        requestedAt: raised.body.data.requestedAt,
+        pickupAt: istDayStart(pickupDay).toISOString(),
+        completedAt: completed.body.data.completedAt,
+        items: [
+          {
+            orderItemId: line.id,
+            sku: line.sku,
+            productName: line.productName,
+            variantName: line.variantName,
+            qtyRequested: 3,
+            qty: 3,
+          },
+        ],
+        refund: told,
+      },
+    ]);
+
+    expectLedgerOk(await ledgerIntegrityService.verifyOrder(confirmed.id), { minChecks: 10 });
   });
 });
