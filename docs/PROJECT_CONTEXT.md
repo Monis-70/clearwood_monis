@@ -212,6 +212,12 @@ help center, FAQ, phone number, price-range filters, floating WhatsApp button bo
   and checkout offers cash on delivery only (`ONLINE_PAYMENT_UNAVAILABLE`): its signing secrets are
   public constants in this repository, so it cannot vouch for a payment.
 - Exact integer splitting lives in `shared/src/money.ts` → `splitPaise()` (no rounding loss).
+- **Owner decision O1 (2026-12-09): no cash on delivery.** The shop takes online payment only and
+  opens for orders once Razorpay is live (backend Phase 9, the storefront's Prompt 15). The
+  cash-on-delivery code Phase 3 built stays exactly as it is, switched on on the local stack, where
+  both clients' `e2e:real` place their orders through it until Phase 9; nothing new is built for it
+  (AUDIT §3). Before opening, `payment.cod.enabled` is switched off (admin → Payment settings); a
+  fresh install sets `COD_ENABLED=false` in `backend/.env`, which seeds that setting.
 
 ---
 

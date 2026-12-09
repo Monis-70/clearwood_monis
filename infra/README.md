@@ -130,6 +130,20 @@ with their own address (the API keys IPv6 by /64). The storefront sends the head
 only, over loopback (`http://127.0.0.1:7180`), never from the browser: its `CLEARWOOD_INTERNAL_TOKEN`
 is a server-only variable. Without `INTERNAL_SSR_TOKEN` the API counts every request as before.
 
+### Cash on delivery is off (owner decision O1)
+
+The shop takes online payment only (owner decision O1, 2026-12-09; `docs/AUDIT.md` §3), so go-live
+has no cash-on-delivery stage:
+
+- a fresh install sets `COD_ENABLED=false` in `backend/.env` before its first seed, which seeds the
+  payment setting `payment.cod.enabled` off (`backend/prisma/seed/30-payment-settings.ts`; seeds are
+  create-only, so a later seed never changes it);
+- on an install seeded with cash on delivery on, `payment.cod.enabled` is switched off in the admin
+  (Payment settings) before the shop opens.
+
+The code's defaults stay as they are: the local stack keeps cash on delivery on for the clients'
+end-to-end runs.
+
 ---
 
 ## 2b. Redis

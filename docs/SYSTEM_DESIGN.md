@@ -233,6 +233,9 @@ device and connection, and may be asked to confirm their phone first (A-026, D2)
 records the cash once, in its own transaction: the COD payment PENDING → CAPTURED and
 `order.paidPaise` from 0, no status, stock, transfer or refund path (A-038, D3); a delivered order
 whose cash nobody recorded is put on the queue after `codCollectionAlertDays` (COD_UNCOLLECTED).
+Owner decision O1 (2026-12-09): the shop will not offer cash on delivery. This path stays as built
+(the local stack and both clients' `e2e:real` use it until Phase 9) and nothing new is built for it;
+it is switched off before opening (`payment.cod.enabled`; `COD_ENABLED=false` on a fresh install).
 
 **Refund → reversal.**
 
