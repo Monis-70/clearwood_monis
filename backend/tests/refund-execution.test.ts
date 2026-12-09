@@ -15,6 +15,7 @@ import {
   type AttentionViewer,
 } from '../src/modules/payments/paymentAdmin.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
+import { refundRestock } from '../src/modules/payments/refund/refundRestock';
 import { orderRepository } from '../src/repositories/order.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
@@ -898,5 +899,27 @@ describe('refund restock', () => {
         (candidate) => candidate.id === refund.id,
       ),
     ).toBe(false);
+  });
+
+  it('counts every unit of a refund marked restocked as back, whichever release marked it (A-165)', () => {
+    // The release before A-165 set restockedAt without counting units per line: a refund it
+    // restocks while this one rolls out has every unit back and 0 recorded on each line.
+    expect(
+      refundRestock({
+        status: 'PROCESSED',
+        capacityConfirmed: true,
+        restockRequested: true,
+        restockedAt: new Date('2026-12-09T10:00:00.000Z'),
+        items: [
+          { qty: 2, restockedQty: 0, hasStock: true },
+          { qty: 1, restockedQty: 0, hasStock: false },
+        ],
+      }),
+    ).toEqual({
+      units: 2,
+      restockedUnits: 2,
+      restockedAt: '2026-12-09T10:00:00.000Z',
+      incomplete: false,
+    });
   });
 });
