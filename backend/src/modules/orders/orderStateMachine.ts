@@ -44,7 +44,8 @@ export const ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   OUT_FOR_DELIVERY: ['DELIVERED', 'RETURN_REQUESTED', 'SHIPPED', 'READY_TO_SHIP', 'PROCESSING'],
   DELIVERED: ['RETURN_REQUESTED', 'PARTIALLY_REFUNDED', 'REFUNDED'],
   RETURN_REQUESTED: ['RETURNED', 'DELIVERED'],
-  RETURNED: ['REFUNDED', 'PARTIALLY_REFUNDED'],
+  // A-048 - a further return of an order whose earlier one was completed.
+  RETURNED: ['REFUNDED', 'PARTIALLY_REFUNDED', 'RETURN_REQUESTED'],
   // A-078 - refunds no longer set a status, so this is an order from before that; it follows its
   // parcels again from here (it used to be a dead end that no parcel could move).
   PARTIALLY_REFUNDED: [

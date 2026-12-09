@@ -127,8 +127,16 @@ async function stepIn(
   });
 }
 
-/** Statuses from which goods can legitimately be sent back. */
-const RETURNABLE_ORDER_STATUSES = ['DELIVERED', 'RETURN_REQUESTED', 'PARTIALLY_REFUNDED'];
+/**
+ * Statuses from which goods can legitimately be sent back. A-048 - RETURNED too: a completed
+ * return of one chair leaves the others with the customer.
+ */
+const RETURNABLE_ORDER_STATUSES = [
+  'DELIVERED',
+  'RETURN_REQUESTED',
+  'RETURNED',
+  'PARTIALLY_REFUNDED',
+];
 
 /**
  * A return refunds the goods, not the delivery we already paid a courier for: its refund leaves
@@ -147,13 +155,21 @@ const RETURN_FOLLOWING_STATUSES: OrderStatus[] = [
   'DELIVERED',
   'PARTIALLY_REFUNDED',
   'RETURN_REQUESTED',
+  'RETURNED',
 ];
+
+/** The timeline's words for the order's move a return step causes (DELIVERED's stay internal). */
+const FOLLOW_NOTES: Partial<Record<OrderStatus, (returnNumber: string) => string>> = {
+  RETURN_REQUESTED: (returnNumber) => `${returnNumber} raised`,
+  RETURNED: (returnNumber) => `${returnNumber} completed`,
+};
 
 /**
  * S1 - the order's move a return step causes, in the step's transaction, under the order lock it
- * took first: RETURN_REQUESTED while any of its returns is open; back to DELIVERED once none is.
- * A step that moves nothing writes nothing. Under the lock nobody else can move the order, so a
- * compare-and-set that misses is a conflict the whole step answers.
+ * took first: RETURN_REQUESTED while any of its returns is open; once none is, RETURNED when one
+ * of them was completed (A-048: goods came back), else back to DELIVERED. A step that moves
+ * nothing writes nothing. Under the lock nobody else can move the order, so a compare-and-set
+ * that misses is a conflict the whole step answers.
  */
 async function followReturnsIn(
   tx: OutboxTx,
@@ -167,19 +183,25 @@ async function followReturnsIn(
   const from = order.status as OrderStatus;
   if (!RETURN_FOLLOWING_STATUSES.includes(from)) return;
 
-  const { open } = await returnRepository.outcomesIn(tx, orderId);
+  const { open, completed } = await returnRepository.outcomesIn(tx, orderId);
   const to: OrderStatus =
-    open > 0 ? 'RETURN_REQUESTED' : from === 'RETURN_REQUESTED' ? 'DELIVERED' : from;
+    open > 0
+      ? 'RETURN_REQUESTED'
+      : completed > 0
+        ? 'RETURNED'
+        : from === 'RETURN_REQUESTED'
+          ? 'DELIVERED'
+          : from;
   if (to === from || !orderStateMachine.canTransition(from, to)) return;
 
   const moved = await orderStateMachine.moveIn(tx, order, to, {
-    note: to === 'RETURN_REQUESTED' ? `${returnNumber} raised` : 'No returns outstanding',
+    note: FOLLOW_NOTES[to]?.(returnNumber) ?? 'No returns outstanding',
     actorType: actor.actorType,
     actorId: actor.actorId ?? null,
     actorName: actor.actorName ?? null,
     actorEmail: actor.actorEmail ?? null,
     request: actor.request ?? null,
-    isCustomerVisible: to === 'RETURN_REQUESTED',
+    isCustomerVisible: to !== 'DELIVERED',
   });
   if (!moved) {
     throw new AppError(
@@ -768,6 +790,8 @@ export const returnService = {
     await this.restock(claimed, actor);
 
     let refundId: string | null = null;
+    // What that refund pays: the return's own refunded amount (it stayed 0 before A-048).
+    let refundedAmountPaise = 0;
 
     // An exchange sends a replacement rather than money back, so there is nothing to refund.
     const wantsRefund = options.refund ?? claimed.resolution === 'REFUND';
@@ -796,21 +820,17 @@ export const returnService = {
         );
 
         refundId = refund.id;
+        refundedAmountPaise = refund.amountPaise;
       }
     }
 
-    // COMPLETING -> COMPLETED on the claim this call holds; a completion another call finished in
-    // the meantime is the same answer.
+    // COMPLETING -> COMPLETED on the claim this call holds, and the order's move it causes -
+    // RETURNED once no other return is open (A-048) - in one transaction (S1); a completion another
+    // call finished in the meantime is the same answer.
+    const done = refundId ? { refundId, refundedAmountPaise } : {};
     try {
-      await prisma.$transaction((tx) =>
-        stepIn(
-          tx,
-          claimed,
-          'COMPLETED',
-          actor,
-          { completedAt: new Date(), ...(refundId ? { refundId } : {}) },
-          refundId ? { refundId } : {},
-        ),
+      await inStep(claimed, actor, (tx) =>
+        stepIn(tx, claimed, 'COMPLETED', actor, { completedAt: new Date(), ...done }, done),
       );
     } catch (error) {
       if (!(error instanceof AppError && error.code === 'RETURN_CHANGED')) throw error;

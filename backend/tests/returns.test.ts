@@ -544,6 +544,13 @@ describe('inspecting and completing', () => {
     await refundService.execute(completed.refundId!);
 
     expectLedgerOk(await ledgerIntegrityService.verifyOrder(order.orderId), { minChecks: 10 });
+    // A-048 - every unit came back: the order is RETURNED, and its refund moved paymentStatus.
+    const after = (await orderRepository.findById(order.orderId))!;
+    expect(after.status).toBe('RETURNED');
+    expect(after.refundedPaise).toBeGreaterThan(0);
+    expect(after.paymentStatus).toBe(
+      after.refundedPaise === after.paidPaise ? 'REFUNDED' : 'PARTIALLY_REFUNDED',
+    );
   });
 });
 
@@ -993,5 +1000,141 @@ describe("a return's amounts are its refund's, paisa for paisa (A-186)", () => {
 
     // G1: the generator reached lines whose money does not split evenly over their units.
     expect(uneven).toBeGreaterThan(0);
+  });
+});
+
+/* ---------------------------------------------- A-048: the order ends RETURNED */
+
+describe('a completed return leaves the order RETURNED, and its refund the payment (A-048)', () => {
+  const CHAIR = 'nilgiri-rocking-chair';
+
+  beforeAll(async () => {
+    await setStockForProduct(CHAIR, 900);
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Approve, receive, inspect and complete every unit of the return. */
+  async function completeAll(returnNumber: string) {
+    const approved = await approveAll(returnNumber);
+    await returnService.markReceived(returnNumber, ADMIN);
+    await returnService.inspect(
+      returnNumber,
+      {
+        refundNow: false,
+        items: approved.items.map((item) => ({
+          returnItemId: item.id,
+          qtyReceived: item.qtyApproved,
+          condition: 'RESELLABLE' as const,
+          restock: false,
+        })),
+      },
+      ADMIN,
+    );
+    return returnService.complete(returnNumber, ADMIN);
+  }
+
+  const statusOf = async (orderId: string) => (await orderRepository.findById(orderId))!.status;
+
+  it('is RETURNED once its last return completes, and REFUNDED once that refund is paid', async () => {
+    // Three chairs are past the free-delivery threshold, so the goods are everything paid.
+    const order = await placeAndPayOrder({ qty: 3, slug: CHAIR });
+    for (const status of ['PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'DELIVERED'] as const) {
+      await orderStateMachine.transition((await orderRepository.findById(order.orderId))!, status, {
+        actorType: 'SYSTEM',
+        note: 'fixture',
+      });
+    }
+    const placed = (await orderRepository.findById(order.orderId))!;
+    expect([placed.shippingPaise, placed.paidPaise > 0]).toEqual([0, true]);
+
+    const completed = await completeAll((await raiseReturn(order, 3, ADMIN)).returnNumber);
+    expect(await statusOf(order.orderId)).toBe('RETURNED');
+    // The return names what its refund pays.
+    const refund = await prisma.refund.findUniqueOrThrow({ where: { id: completed.refundId! } });
+    expect(refund.amountPaise).toBeGreaterThan(0);
+    expect(completed.refundedAmountPaise).toBe(refund.amountPaise);
+
+    await refundService.approve(completed.refundId!, ADMIN);
+    await refundService.execute(completed.refundId!);
+
+    const refunded = (await orderRepository.findById(order.orderId))!;
+    expect(refunded).toMatchObject({ status: 'RETURNED', paymentStatus: 'REFUNDED' });
+    expect(refunded.refundedPaise).toBe(refunded.paidPaise);
+  });
+
+  it('stays RETURN_REQUESTED while another return is open, and is RETURNED when it completes', async () => {
+    const order = await deliveredOrder(2);
+    const first = await raiseReturn(order, 1, ADMIN);
+    const second = await raiseReturn(order, 1, ADMIN);
+
+    await completeAll(first.returnNumber);
+    expect(await statusOf(order.orderId)).toBe('RETURN_REQUESTED');
+
+    await completeAll(second.returnNumber);
+    expect(await statusOf(order.orderId)).toBe('RETURNED');
+  });
+
+  it('takes a further return after one completed, and is RETURNED again when that one is rejected', async () => {
+    const order = await deliveredOrder(3);
+    await completeAll((await raiseReturn(order, 1, ADMIN)).returnNumber);
+    expect(await statusOf(order.orderId)).toBe('RETURNED');
+
+    const another = await raiseReturn(order, 1, ADMIN);
+    expect(await statusOf(order.orderId)).toBe('RETURN_REQUESTED');
+
+    await returnService.reject(another.returnNumber, { reason: 'Outside the policy' }, ADMIN);
+    // Goods did come back on this order: it is not merely delivered.
+    expect(await statusOf(order.orderId)).toBe('RETURNED');
+  });
+
+  it('completes nothing when the order cannot move to RETURNED with it (S1)', async () => {
+    const order = await deliveredOrder(1);
+    const request = await raiseReturn(order, 1, ADMIN);
+    await approveAll(request.returnNumber);
+    await returnService.markReceived(request.returnNumber, ADMIN);
+    await returnService.inspect(
+      request.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: request.items[0]!.id,
+            qtyReceived: 1,
+            condition: 'RESELLABLE',
+            restock: false,
+          },
+        ],
+      },
+      ADMIN,
+    );
+
+    const real = auditService.recordStatusChangeIn.bind(auditService);
+    let failed = false;
+    vi.spyOn(auditService, 'recordStatusChangeIn').mockImplementation(async (tx, change) => {
+      if (change.entity === 'Order' && !failed) {
+        failed = true;
+        throw new Error('the order could not be written');
+      }
+      return real(tx, change);
+    });
+    await expect(returnService.complete(request.returnNumber, ADMIN)).rejects.toThrow(
+      'the order could not be written',
+    );
+    vi.restoreAllMocks();
+
+    // Neither moved: the return is still being completed, the order still has it open.
+    expect((await returnService.getByNumber(request.returnNumber)).status).toBe('COMPLETING');
+    expect(await statusOf(order.orderId)).toBe('RETURN_REQUESTED');
+
+    // The next completion, once the dead one's claim is stale, finishes both, with one refund.
+    await prisma.returnRequest.update({
+      where: { id: request.id },
+      data: { updatedAt: new Date(Date.now() - 10 * 60_000) },
+    });
+    const finished = await returnService.complete(request.returnNumber, ADMIN);
+    expect(finished.status).toBe('COMPLETED');
+    expect(await statusOf(order.orderId)).toBe('RETURNED');
+    expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(1);
   });
 });
