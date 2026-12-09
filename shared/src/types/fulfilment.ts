@@ -285,6 +285,11 @@ export interface PublicShipmentTrackingDto {
   /** Set once the parcel was delivered. */
   deliveredAt: string | null;
   /**
+   * B4 (UX-46): the courier's own tracking page for a hand-arranged parcel, an https link; null
+   * when staff gave none.
+   */
+  trackingUrl: string | null;
+  /**
    * The customer-visible events, oldest first. An entry staff or the system wrote says the standard
    * words for its status and no `location` (a cancel reason, a manual description or place, an NDR
    * note never appear); a courier's scan keeps the courier's own words and place.

@@ -698,6 +698,24 @@ describe('public tracking by AWB (BC-47)', () => {
     }
   });
 
+  it('answers the tracking link staff gave a hand-arranged parcel, and null when they gave none', async () => {
+    // B4: a parcel booked by hand in one step, with the courier's own tracking page.
+    const linked = `LINK-${tag()}`;
+    const trackingUrl = `https://track.example.com/parcel/${linked}`;
+    await draft(await paidOrder(1), 1, {
+      courierName: 'Blue Dart',
+      awbNumber: linked,
+      trackingUrl,
+    });
+    const plain = `PUB-${tag()}`;
+    await parcelAt(plain, ['PICKED_UP']);
+
+    const withLink = publicShipmentTrackingDtoSchema.parse((await track(linked)).data);
+    expect(withLink).toMatchObject({ awbNumber: linked, courierName: 'Blue Dart', trackingUrl });
+    const withoutLink = publicShipmentTrackingDtoSchema.parse((await track(plain)).data);
+    expect(withoutLink).toMatchObject({ awbNumber: plain, status: 'PICKED_UP', trackingUrl: null });
+  });
+
   it('never shows what staff typed: a manual description or location, an NDR note, a cancel reason', async () => {
     const run = tag();
     const typed = {
@@ -839,6 +857,7 @@ describe('public tracking by AWB (BC-47)', () => {
       'estimatedDeliveryAt',
       'status',
       'timeline',
+      'trackingUrl',
     ]);
     expect([...(schema?.required ?? [])].sort()).toEqual(
       Object.keys(schema?.properties ?? {}).sort(),

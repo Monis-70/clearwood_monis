@@ -242,6 +242,7 @@ export const publicShipmentTrackingDtoSchema = z
     courierName: z.string().nullable(),
     estimatedDeliveryAt: isoInstantSchema.nullable(),
     deliveredAt: isoInstantSchema.nullable(),
+    trackingUrl: trackingUrlSchema.nullable(),
     timeline: z.array(
       z
         .object({

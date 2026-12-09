@@ -454,6 +454,8 @@ export const shipmentService = {
       courierName: shipment.providerCourierName,
       estimatedDeliveryAt: shipment.estimatedDeliveryAt?.toISOString() ?? null,
       deliveredAt: shipment.deliveredAt?.toISOString() ?? null,
+      // B4 - the courier's page staff gave for a hand-arranged parcel, as its owner sees it.
+      trackingUrl: trackingUrlOf(shipment),
       timeline: publicTimeline(shipment.events),
     };
   },

@@ -796,11 +796,12 @@ const publicShipmentTrackingSchema = registry.register(
       'and nothing that identifies the buyer: no shipment or order number, no items, no address, ' +
       'no name, no amount. `status` is any shipment status, the end states included: DELIVERED ' +
       '(`deliveredAt` set), RTO_INITIATED (coming back to us), RTO_DELIVERED (back with us), ' +
-      'LOST, CANCELLATION_REQUESTED and CANCELLED. `timeline` holds the customer-visible events, ' +
-      'oldest first. An entry staff or the system wrote says the standard words for its status ' +
-      '(IN_TRANSIT "Your parcel is on its way.") and no `location`: a cancel reason, a manual ' +
-      'description or place and an NDR note never reach this page. A courier scan keeps the ' +
-      'courier\u2019s own words and place.',
+      'LOST, CANCELLATION_REQUESTED and CANCELLED. `trackingUrl` is the courier\u2019s own page ' +
+      'for a hand-arranged parcel, an https link staff gave (B4), null when they gave none. ' +
+      '`timeline` holds the customer-visible events, oldest first. An entry staff or the system ' +
+      'wrote says the standard words for its status (IN_TRANSIT "Your parcel is on its way.") and ' +
+      'no `location`: a cancel reason, a manual description or place and an NDR note never reach ' +
+      'this page. A courier scan keeps the courier\u2019s own words and place.',
   }),
 );
 
