@@ -556,8 +556,10 @@ Content-Type: application/json
 ### whatever still fails is listed under `stock` in GET {{api}}/admin/payments/attention.
 ### A-040: orders closed while unpaid inside the capture window are asked about too
 ### (`closedChecked`); money Razorpay captured for one is recorded and its refund asked for
-### (`refundsRequested`); a captured payment with no transfers gets them from the worker
-### (`transfersRepaired`); a step that fails is named in `stepsFailed` and the rest still run.
+### (`refundsRequested`); a captured payment whose split owes Route legs it does not have is listed
+### (`capturedWithoutTransfers`) and gets them from the worker when this server can make them
+### (`transfersRepaired`); a payment with nothing to transfer is never listed or made due again
+### (A-205 class); a step that fails is named in `stepsFailed` and the rest still run.
 POST {{api}}/admin/orders/reconcile
 Content-Type: application/json
 
