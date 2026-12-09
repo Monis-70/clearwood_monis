@@ -269,6 +269,14 @@ GET {{api}}/me/orders/{{myOrderNumber}}/shipments
 ### GET /me/orders/{n}/invoice, behind the same sign-in.
 GET {{api}}/me/orders/{{myOrderNumber}}/documents
 
+### 14a. D2: the order itself carries `returns`, newest first and read-only (the shared
+### `ShopperReturnDto`): returnNumber, status, resolution, requestedAt, pickupAt, completedAt,
+### items[] (orderItemId, sku, productName, variantName, qtyRequested, and qty: the units it covers
+### now - asked, then approved, then arrived; 0 once rejected or cancelled) and refund (state,
+### pendingPaise, refundedPaise, lastProcessedAt, as the order's own `refund`). Never a note, a
+### reason or a name staff typed; a return starts by contacting the store.
+GET {{api}}/me/orders/{{myOrderNumber}}
+
 ### ------------------------------------------------ reports in IST days (A-082)
 ### `from` and `to` are IST calendar days: a report runs from 00:00 IST on `from` to the end of
 ### `to` (half-open: it stops just before 00:00 IST on the day after), and its date columns and file

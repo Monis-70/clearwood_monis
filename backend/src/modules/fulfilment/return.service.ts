@@ -33,6 +33,7 @@ import {
   RETURN_TRANSITIONS,
   returnAllowedActions,
   returnableUnits,
+  returnRefundReference,
   returnWindowClosesAt,
   withinReturnWindow,
 } from './returnStateMachine';
@@ -870,7 +871,7 @@ export const returnService = {
           actor,
           // One refund per return, whoever gets here: a resumed completion finds this one. Its
           // units came back from the customer, so none is taken off the shipping (A-078).
-          { clientReference: `${returnNumber}/REFUND`, returnedGoods: true },
+          { clientReference: returnRefundReference(returnNumber), returnedGoods: true },
         );
 
         refundId = refund.id;

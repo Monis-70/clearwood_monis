@@ -102,17 +102,25 @@ function lineTotal<T extends { orderItemId: string }>(
 }
 
 /**
+ * The reference a return's refund is raised under: one refund per return, whoever completes it
+ * (A-017), and how the refund is told apart from the order's other refunds before `refundId` is set.
+ */
+export function returnRefundReference(returnNumber: string): string {
+  return `${returnNumber}/REFUND`;
+}
+
+/**
  * A-081 - what each line of an order can still send back. Only delivered units: those in its
  * DELIVERED forward parcels; or, for an order delivered by hand (no live parcel), every unit it
  * still owed once it reached DELIVERED. Less what its returns hold, and less the delivered units a
  * refund other than a return's already refunded (the customer keeps those). A return's own refund
- * (`refundId`, or the `{returnNumber}/REFUND` reference it is raised under) is its units, counted
- * once, by the return.
+ * (`refundId`, or the `returnRefundReference` it is raised under) is its units, counted once, by
+ * the return.
  */
 export function returnableUnits(facts: ReturnUnitFacts): Map<string, ReturnableUnits> {
   const returnRefunds = new Set(
     facts.returns.flatMap((request) => [
-      `${request.returnNumber}/REFUND`,
+      returnRefundReference(request.returnNumber),
       ...(request.refundId ? [request.refundId] : []),
     ]),
   );

@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { shopperRefund, type RefundForShopper } from '../src/modules/orders/order.service';
+import {
+  shopperRefund,
+  shopperReturn,
+  type RefundForShopper,
+} from '../src/modules/orders/order.service';
 
 /**
  * Phase 3 - what a shopper is told about the money going back on an order (OrderDto.refund). The
@@ -51,5 +55,48 @@ describe('what a shopper is told about the money going back', () => {
       refundedPaise: 3_500,
       lastProcessedAt: '2026-12-03T09:30:00.000Z',
     });
+  });
+});
+
+describe("what a shopper is told about a return's refund (D2)", () => {
+  const line = {
+    orderItemId: 'line-1',
+    sku: 'CW-BENCH',
+    productName: 'Konark Storage Bench',
+    variantName: null,
+    qtyRequested: 2,
+    qtyApproved: 2,
+    qtyReceived: 2,
+  };
+  const request = (status: string, refundId: string | null = null) => ({
+    returnNumber: 'CWR/2026-27/000007',
+    status,
+    resolution: 'REFUND',
+    createdAt: new Date('2026-12-01T10:00:00.000Z'),
+    pickupAt: null,
+    completedAt: null,
+    refundId,
+    items: [line],
+  });
+  const orderRefunds = [
+    {
+      ...refund('PROCESSED', 9_000, '2026-11-30T10:00:00.000Z'),
+      id: 'r-cancel',
+      clientReference: null,
+    },
+    { ...refund('REQUESTED', 5_000), id: 'r-return', clientReference: 'CWR/2026-27/000007/REFUND' },
+  ];
+
+  it('tells only its own refund: by its reference while it is being completed, then by its id', () => {
+    const own = {
+      state: 'REQUESTED',
+      pendingPaise: 5_000,
+      refundedPaise: 0,
+      lastProcessedAt: null,
+    };
+
+    expect(shopperReturn(request('COMPLETING'), orderRefunds).refund).toEqual(own);
+    expect(shopperReturn(request('COMPLETED', 'r-return'), orderRefunds).refund).toEqual(own);
+    expect(shopperReturn(request('REJECTED'), orderRefunds.slice(0, 1)).refund).toBeNull();
   });
 });

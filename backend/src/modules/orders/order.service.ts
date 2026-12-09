@@ -10,6 +10,8 @@ import type {
   RefundReason,
   RefundStatus,
   ReservationStatus,
+  ReturnResolution,
+  ReturnStatus,
   SettlementStatus,
   SplitMode,
   TransferStatus,
@@ -35,6 +37,7 @@ import type {
   PaymentTransferDto,
   RefundDto,
   ShopperRefundDto,
+  ShopperReturnDto,
   SplitAllocationDto,
   StockReservationDto,
 } from '@shared/types/order';
@@ -55,11 +58,13 @@ import {
   refundRepository,
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
+import type { ReturnWithDetail } from '../../repositories/return.repository';
 import { AppError } from '../../utils/AppError';
 import { type StatusActor } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import { invoiceable } from '../documents/invoiceRules';
 import { returnService } from '../fulfilment/return.service';
+import { returnRefundReference, unitsHeld } from '../fulfilment/returnStateMachine';
 import { shipmentService } from '../fulfilment/shipment.service';
 import { codCollectionRefusal } from '../payments/codCollection.service';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
@@ -315,6 +320,55 @@ export function shopperRefund(refunds: readonly RefundForShopper[]): ShopperRefu
   };
 }
 
+/**
+ * D2 - one of the order's returns as the shopper is told it: its number, status, lines and the
+ * units each covers now (`unitsHeld`), the pickup day staff arranged and its refund (state, amount
+ * and date, as `shopperRefund` tells a refund) - found by `refundId`, or, while the return is
+ * being completed, by the reference its refund is raised under. Shopper-safe by construction: no
+ * note, reason, inspection or name staff typed is read from the return.
+ */
+export function shopperReturn(
+  request: Pick<
+    ReturnWithDetail,
+    'returnNumber' | 'status' | 'resolution' | 'createdAt' | 'pickupAt' | 'completedAt' | 'refundId'
+  > & {
+    items: Pick<
+      ReturnWithDetail['items'][number],
+      | 'orderItemId'
+      | 'sku'
+      | 'productName'
+      | 'variantName'
+      | 'qtyRequested'
+      | 'qtyApproved'
+      | 'qtyReceived'
+    >[];
+  },
+  refunds: readonly (RefundForShopper & { id: string; clientReference: string | null })[],
+): ShopperReturnDto {
+  const reference = returnRefundReference(request.returnNumber);
+  const refund = refunds.find((row) =>
+    request.refundId ? row.id === request.refundId : row.clientReference === reference,
+  );
+
+  return {
+    returnNumber: request.returnNumber,
+    status: request.status as ReturnStatus,
+    resolution: request.resolution as ReturnResolution,
+    requestedAt: request.createdAt.toISOString(),
+    pickupAt: request.pickupAt?.toISOString() ?? null,
+    completedAt: request.completedAt?.toISOString() ?? null,
+    items: request.items.map((item) => ({
+      orderItemId: item.orderItemId,
+      sku: item.sku,
+      productName: item.productName,
+      variantName: item.variantName,
+      qtyRequested: item.qtyRequested,
+      qty: unitsHeld(request.status, item),
+    })),
+    refund: refund ? shopperRefund([refund]) : null,
+  };
+}
+
 export const orderService = {
   /**
    * `window`: the shopper's cancellation window (A-037); staff views pass none. `refunds`: the
@@ -407,12 +461,12 @@ export const orderService = {
     if (!order || order.customerId !== customerId) {
       throw AppError.notFound('Order not found', { orderNumber });
     }
-    return this.toDto(
-      order,
-      await this.shopperWindow(),
-      await refundRepository.forOrder(order.id),
-      'CUSTOMER',
-    );
+    const refunds = await refundRepository.forOrder(order.id);
+    const returns = await returnService.listForOrder(order.id);
+    return {
+      ...this.toDto(order, await this.shopperWindow(), refunds, 'CUSTOMER'),
+      returns: returns.map((request) => shopperReturn(request, refunds)),
+    };
   },
 
   /** A-037 - the cancellation window a shopper is held to, from the payment settings. */

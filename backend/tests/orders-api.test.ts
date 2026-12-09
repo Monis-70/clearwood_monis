@@ -2658,3 +2658,140 @@ describe('secrets', () => {
     expect(haystack).not.toMatch(/\b\d{16}\b/);
   });
 });
+
+/* ------------------------------------------ D2: the shopper's read-only returns summary */
+
+describe("the shopper's order says what is happening with each return (D2)", () => {
+  it('lists each return with its lines, pickup and refund, and nothing staff typed', async () => {
+    const session = await customer(`returns.summary.${Date.now()}@example.com`);
+    const order = await placeOrder({ slug: 'konark-storage-bench', qty: 2, contact: newGuest() });
+    expect((await payFor(order)).status).toBe(200);
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { customerId: session.id, isGuest: false },
+    });
+    for (const status of ['PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'DELIVERED'] as const) {
+      const row = (await orderRepository.findById(order.orderId))!;
+      await orderStateMachine.transition(row, status, { actorType: 'SYSTEM', note: 'fixture' });
+    }
+    const line = await prisma.orderItem.findFirstOrThrow({ where: { orderId: order.orderId } });
+
+    // Everything staff type or are called on the way: none of it may reach the shopper.
+    const staff = {
+      actorType: 'ADMIN' as const,
+      actorId: null,
+      actorName: 'Priya Returnsdesk',
+      actorEmail: 'priya.returnsdesk@clearwood.local',
+    };
+    const typed = [
+      'STAFF-REASON-NOTE',
+      'STAFF-INTERNAL-NOTE',
+      'STAFF-INSPECTION-NOTE',
+      'STAFF-REJECTION-REASON',
+      'Ramesh Vandriver',
+      'Priya Returnsdesk',
+      'priya.returnsdesk',
+    ];
+
+    const first = await returnService.create(
+      order.orderNumber,
+      {
+        reason: 'DEFECTIVE',
+        reasonNote: typed[0],
+        resolution: 'REFUND',
+        items: [{ orderItemId: line.id, qty: 1 }],
+      },
+      staff,
+    );
+    await returnService.approve(
+      first.returnNumber,
+      { schedulePickup: false, note: typed[1] },
+      staff,
+    );
+    await returnService.updatePickup(
+      first.returnNumber,
+      { pickupBy: `${typed[4]} (our van)`, pickupAt: new Date('2026-12-12T05:00:00.000Z') },
+      staff,
+    );
+    await returnService.markReceived(first.returnNumber, staff);
+    await returnService.inspect(
+      first.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: first.items[0]!.id,
+            qtyReceived: 1,
+            condition: 'RESELLABLE',
+            restock: false,
+            note: typed[2],
+          },
+        ],
+      },
+      staff,
+    );
+    const completed = await returnService.complete(first.returnNumber, staff);
+    const refund = await prisma.refund.findUniqueOrThrow({ where: { id: completed.refundId! } });
+
+    const second = await returnService.create(
+      order.orderNumber,
+      { reason: 'CHANGED_MIND', resolution: 'REFUND', items: [{ orderItemId: line.id, qty: 1 }] },
+      staff,
+    );
+    await returnService.reject(second.returnNumber, { reason: typed[3] }, staff);
+
+    const read = await as(session).get(`${API}/me/orders/${encodeURIComponent(order.orderNumber)}`);
+    expect(read.status, JSON.stringify(read.body)).toBe(200);
+    const returns = read.body.data.returns as Record<string, unknown>[];
+
+    expect(returns).toEqual([
+      {
+        returnNumber: second.returnNumber,
+        status: 'REJECTED',
+        resolution: 'REFUND',
+        requestedAt: second.createdAt.toISOString(),
+        pickupAt: null,
+        completedAt: null,
+        items: [
+          {
+            orderItemId: line.id,
+            sku: line.sku,
+            productName: line.productName,
+            variantName: line.variantName,
+            qtyRequested: 1,
+            qty: 0,
+          },
+        ],
+        refund: null,
+      },
+      {
+        returnNumber: first.returnNumber,
+        status: 'COMPLETED',
+        resolution: 'REFUND',
+        requestedAt: first.createdAt.toISOString(),
+        pickupAt: '2026-12-12T05:00:00.000Z',
+        completedAt: completed.completedAt!.toISOString(),
+        items: [
+          {
+            orderItemId: line.id,
+            sku: line.sku,
+            productName: line.productName,
+            variantName: line.variantName,
+            qtyRequested: 1,
+            qty: 1,
+          },
+        ],
+        refund: {
+          state: 'REQUESTED',
+          pendingPaise: refund.amountPaise,
+          refundedPaise: 0,
+          lastProcessedAt: null,
+        },
+      },
+    ]);
+    expect(refund.amountPaise).toBeGreaterThan(0);
+
+    const shown = JSON.stringify(returns);
+    for (const text of typed) expect(shown, text).not.toContain(text);
+  });
+});

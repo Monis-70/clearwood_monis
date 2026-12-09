@@ -6,6 +6,8 @@ import {
   CHECKOUT_UNAVAILABLE_CODES,
   COD_GUEST_VERIFICATION_MODES,
   PAYMENT_PROVIDERS,
+  RETURN_RESOLUTIONS,
+  RETURN_STATUSES,
   SHOPPER_REFUND_STATES,
 } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
@@ -203,6 +205,46 @@ const orderSchema = registry.register(
           'Phase 3: the money going back on this order, as the shopper is told it (null when no ' +
             'refund was asked for). The least settled refund decides `state`: ATTENTION (our team ' +
             'is resolving it - promise no date), PROCESSING (at Razorpay), REQUESTED, PROCESSED',
+        ),
+      returns: z
+        .array(
+          z.object({
+            returnNumber: z.string().openapi({ example: 'CWR/2026-27/000001' }),
+            status: z.enum(RETURN_STATUSES),
+            resolution: z.enum(RETURN_RESOLUTIONS),
+            requestedAt: z.string(),
+            pickupAt: z.string().nullable(),
+            completedAt: z.string().nullable(),
+            items: z.array(
+              z.object({
+                orderItemId: z.string(),
+                sku: z.string(),
+                productName: z.string(),
+                variantName: z.string().nullable(),
+                qtyRequested: z.number().int(),
+                qty: z
+                  .number()
+                  .int()
+                  .describe(
+                    'Units it covers now: asked, then approved, then arrived; 0 once closed',
+                  ),
+              }),
+            ),
+            refund: z
+              .object({
+                state: z.enum(SHOPPER_REFUND_STATES),
+                pendingPaise: z.number().int(),
+                refundedPaise: z.number().int(),
+                lastProcessedAt: z.string().nullable(),
+              })
+              .nullable(),
+          }),
+        )
+        .optional()
+        .describe(
+          'D2: the order\u2019s returns, newest first (only GET /me/orders/{orderNumber}): read-only, ' +
+            'staff raise and run them. Never a note, a reason or a name staff typed; the refund ' +
+            'is told as `refund` is (null until it is raised as the return is completed)',
         ),
     })
     .passthrough(),
@@ -455,6 +497,9 @@ registry.registerPath({
   path: `${API_PREFIX}/me/orders/{orderNumber}`,
   tags: ['Orders'],
   summary: 'One order, rendered from its frozen snapshot',
+  description:
+    'D2: with the order\u2019s `returns` (newest first), read-only - a return starts by contacting ' +
+    'the store, and staff raise it.',
   request: { params: orderNumberParamSchema },
   responses: {
     200: jsonContent(successBodySchema(orderSchema), 'Order'),

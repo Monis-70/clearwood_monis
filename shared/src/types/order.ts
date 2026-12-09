@@ -16,6 +16,8 @@ import type {
   RefundReason,
   RefundStatus,
   ReservationStatus,
+  ReturnResolution,
+  ReturnStatus,
   SettlementStatus,
   ShopperRefundState,
   SplitBasis,
@@ -188,9 +190,54 @@ export interface OrderDto {
    * was ever asked for (rejected and cancelled refunds do not count).
    */
   refund: ShopperRefundDto | null;
+  /**
+   * D2: the order's returns, newest first, read-only (a return starts by contacting the store).
+   * Only `GET /me/orders/{orderNumber}` carries it; an order with none has `[]`.
+   */
+  returns?: ShopperReturnDto[];
   expiresAt: string | null;
   createdAt: string;
   version: number;
+}
+
+/**
+ * D2: one of the order's returns, as the shopper is told it (docs/handoff/STOREFRONT.md has the
+ * words for each status). Staff raise and run returns; this never carries a note, a reason or a
+ * name staff typed.
+ */
+export interface ShopperReturnDto {
+  returnNumber: string;
+  /** Where it stands: the storefront words each one (COMPLETING reads as being completed). */
+  status: ReturnStatus;
+  /** REFUND: the money goes back to how it was paid; EXCHANGE: a replacement; NONE: neither. */
+  resolution: ReturnResolution;
+  /** When it was raised. */
+  requestedAt: string;
+  /** When the goods are collected, once arranged; a day given without a time is 00:00 IST. */
+  pickupAt: string | null;
+  /** When it was completed; null until then. */
+  completedAt: string | null;
+  items: ShopperReturnItemDto[];
+  /**
+   * Its refund, as `OrderDto.refund` tells a refund (state, amount, date): null until the refund
+   * is raised as the return is completed, and for an exchange or a return closed without one.
+   */
+  refund: ShopperRefundDto | null;
+}
+
+/** D2: one line of a return, as the shopper is told it. */
+export interface ShopperReturnItemDto {
+  orderItemId: string;
+  sku: string;
+  productName: string;
+  variantName: string | null;
+  /** Units asked to come back. */
+  qtyRequested: number;
+  /**
+   * Units the return covers now: those asked for until it is approved, then those approved, then
+   * those that arrived; 0 once it is rejected or cancelled.
+   */
+  qty: number;
 }
 
 /** Phase 3 - the refunds of an order, summed up for the shopper (docs/handoff/STOREFRONT.md). */
