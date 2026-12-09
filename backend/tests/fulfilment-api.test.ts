@@ -945,6 +945,30 @@ describe('a refund leaves the order to its parcels (A-078)', () => {
     const again = await refundService.correctPaymentStatuses({ apply: true });
     expect(again.corrections.map((entry) => entry.orderNumber)).not.toContain(order.orderNumber);
   });
+
+  it('corrects every order in one run, also when a correction takes an order out of the pages (A-206)', async () => {
+    const orders = [await twoLineOrder(), await twoLineOrder(), await twoLineOrder()];
+    // A payment state no booked refund explains: each correction (back to CAPTURED) takes the
+    // order out of the filter the pages are read with.
+    for (const order of orders) {
+      await prisma.order.update({
+        where: { id: order.orderId },
+        data: { paymentStatus: 'REFUNDED' },
+      });
+    }
+
+    const applied = await refundService.correctPaymentStatuses({ apply: true, batch: 1 });
+
+    expect(applied.failures).toEqual([]);
+    for (const order of orders) {
+      expect(applied.corrections).toContainEqual({
+        orderNumber: order.orderNumber,
+        from: 'REFUNDED',
+        to: 'CAPTURED',
+      });
+      expect((await stateOf(order.orderId)).paymentStatus).toBe('CAPTURED');
+    }
+  });
 });
 
 /* ------------------------------------------------- cash on delivery (A-007) */

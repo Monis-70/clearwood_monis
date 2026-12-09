@@ -1265,20 +1265,22 @@ export const refundService = {
     const corrections: { orderNumber: string; from: string; to: string }[] = [];
     const failures: { orderNumber: string; error: string }[] = [];
     let checked = 0;
-    let cursor: string | undefined;
+    let after: string | undefined;
 
     for (;;) {
+      // Keyset on the id (A-206): a correction can take the last order of a page out of the
+      // filter, and a cursor with `skip: 1` would then skip the next one.
       const orders = await prisma.order.findMany({
         where: {
           OR: [
             { refundedPaise: { gt: 0 } },
             { paymentStatus: { in: ['PARTIALLY_REFUNDED', 'REFUNDED'] } },
           ],
+          ...(after ? { id: { gt: after } } : {}),
         },
         select: { id: true, orderNumber: true },
         orderBy: { id: 'asc' },
         take: batch,
-        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
       });
       if (orders.length === 0) break;
 
@@ -1296,7 +1298,7 @@ export const refundService = {
           });
         }
       }
-      cursor = orders[orders.length - 1]!.id;
+      after = orders[orders.length - 1]!.id;
     }
 
     return { applied: options.apply, checked, corrections, failures };
