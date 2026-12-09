@@ -87,7 +87,21 @@ import {
 const STATUS_ACTION_MESSAGES = {
   CANCEL: 'Use Cancel order instead: it puts the stock back and starts any refund.',
   REFUND: 'Refunds are made from the order’s refunds, not by changing its status.',
+  RETURN: 'Raise a return instead: the return’s steps move the order.',
 } as const;
+
+/** The route `details.use` points a refused status change at (A-030, A-047). */
+function routeFor(action: keyof typeof STATUS_ACTION_MESSAGES, order: OrderWithDetail): string {
+  const number = encodeURIComponent(order.orderNumber);
+  switch (action) {
+    case 'REFUND':
+      return `POST ${API_PREFIX}/admin/orders/${number}/refunds`;
+    case 'RETURN':
+      return `POST ${API_PREFIX}/admin/orders/${number}/returns`;
+    case 'CANCEL':
+      return `POST ${API_PREFIX}/admin/orders/${order.id}/cancel`;
+  }
+}
 
 /**
  * The read side.
@@ -599,8 +613,9 @@ export const orderService = {
    *
    * Cancelling, expiring or failing an order, and saying its money went back, each have their own
    * path that also releases or returns the stock and moves the money; set here they would only
-   * have changed a word. Those answer 422 STATUS_REQUIRES_ACTION naming the route to use, and a
-   * refused step lists only what this endpoint can set.
+   * have changed a word. So do the return statuses, which a return's steps set (A-047). Those
+   * answer 422 STATUS_REQUIRES_ACTION naming the route to use, and a refused step lists only what
+   * this endpoint can set.
    */
   async setStatusForAdmin(
     id: string,
@@ -620,10 +635,7 @@ export const orderService = {
         from,
         to,
         action,
-        use:
-          action === 'REFUND'
-            ? `POST ${API_PREFIX}/admin/orders/${encodeURIComponent(order.orderNumber)}/refunds`
-            : `POST ${API_PREFIX}/admin/orders/${order.id}/cancel`,
+        use: routeFor(action, order),
         allowed,
         // UX-58: the status asked for is never settable here, whatever the order's state.
         field: 'status',

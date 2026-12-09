@@ -12,6 +12,7 @@ import { deliver } from '../src/events/outboxDelivery';
 import { passwordService } from '../src/modules/auth/password.service';
 import { inventoryService } from '../src/modules/catalog-admin/inventory.service';
 import { fulfilmentNumberService } from '../src/modules/fulfilment/fulfilmentNumber.service';
+import { returnService } from '../src/modules/fulfilment/return.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderNumberService } from '../src/modules/orders/orderNumber.service';
@@ -2265,6 +2266,49 @@ describe('the admin status endpoint leaves cancel, refund and expiry to their ow
       refundedPaise: 0,
     });
     expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(0);
+  });
+
+  it('refuses RETURN_REQUESTED and RETURNED: only a return moves an order there (A-047)', async () => {
+    const order = await placeOrder({ slug: 'mahseer-counter-stool' });
+    await payFor(order);
+    for (const status of ['PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'DELIVERED']) {
+      const moved = await setStatus(order.orderId, status);
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    }
+    const use = `POST /api/v1/admin/orders/${encodeURIComponent(order.orderNumber)}/returns`;
+
+    const requested = await setStatus(order.orderId, 'RETURN_REQUESTED');
+    expect(requested.status).toBe(422);
+    expect(requested.body.error.code).toBe('STATUS_REQUIRES_ACTION');
+    expect(requested.body.error.message).toBe(
+      'Raise a return instead: the return’s steps move the order.',
+    );
+    expect(requested.body.error.details).toEqual({
+      from: 'DELIVERED',
+      to: 'RETURN_REQUESTED',
+      action: 'RETURN',
+      use,
+      allowed: [],
+      field: 'status',
+    });
+    expect((await statusOf(order.orderId)).status).toBe('DELIVERED');
+
+    // A raised return moves it; RETURNED is what its completion writes, never a status change.
+    const item = await prisma.orderItem.findFirstOrThrow({ where: { orderId: order.orderId } });
+    await returnService.create(
+      order.orderNumber,
+      { reason: 'DEFECTIVE', resolution: 'REFUND', items: [{ orderItemId: item.id, qty: 1 }] },
+      { actorType: 'ADMIN', actorId: null },
+    );
+    const returned = await setStatus(order.orderId, 'RETURNED');
+    expect(returned.status).toBe(422);
+    expect(returned.body.error.details).toMatchObject({
+      from: 'RETURN_REQUESTED',
+      to: 'RETURNED',
+      action: 'RETURN',
+      use,
+    });
+    expect((await statusOf(order.orderId)).status).toBe('RETURN_REQUESTED');
   });
 
   it('refuses EXPIRED, PAYMENT_FAILED and CANCELLED on an unpaid order, which keeps its hold', async () => {

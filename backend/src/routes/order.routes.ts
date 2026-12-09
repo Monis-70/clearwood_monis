@@ -595,7 +595,9 @@ registry.registerPath({
     'Cancelling, expiring, failing or refunding an order has its own route, which also moves the ' +
     'stock and the money (A-030). Asking for CANCELLED, EXPIRED, PAYMENT_FAILED, REFUNDED or ' +
     'PARTIALLY_REFUNDED answers 422 STATUS_REQUIRES_ACTION with details { from, to, action: ' +
-    "CANCEL | REFUND, use: 'POST <route>', allowed }. A refused step answers 409 " +
+    "CANCEL | REFUND, use: 'POST <route>', allowed }. So does RETURN_REQUESTED or RETURNED " +
+    '(action RETURN, use: the raise-a-return route): only a return moves an order there (A-047). ' +
+    'A refused step answers 409 ' +
     'INVALID_ORDER_TRANSITION whose details.allowed lists only what this endpoint can set. ' +
     'The steps back (READY_TO_SHIP, SHIPPED or OUT_FOR_DELIVERY to an earlier fulfilment status) ' +
     'are taken only by the parcels (A-043): an order follows a cancelled, returned-to-us or ' +

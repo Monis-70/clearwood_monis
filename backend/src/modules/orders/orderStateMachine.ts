@@ -68,14 +68,18 @@ export const RELEASING_STATUSES: OrderStatus[] = ['PAYMENT_FAILED', 'CANCELLED',
 /**
  * A-030 — statuses the admin's generic status change may not set. Each ends an order or says its
  * money went back, so it is reached only through the path that also moves the stock and the
- * money: cancel (which is also how staff close an unpaid order now) or a refund.
+ * money: cancel (which is also how staff close an unpaid order now) or a refund. A-047 - and the
+ * two a return moves an order to: RETURN_REQUESTED when one is raised, RETURNED when the last one
+ * open is completed. Set by hand, an order would say "Return requested" with no return behind it.
  */
-export const ACTION_ONLY_STATUSES: Partial<Record<OrderStatus, 'CANCEL' | 'REFUND'>> = {
+export const ACTION_ONLY_STATUSES: Partial<Record<OrderStatus, 'CANCEL' | 'REFUND' | 'RETURN'>> = {
   CANCELLED: 'CANCEL',
   EXPIRED: 'CANCEL',
   PAYMENT_FAILED: 'CANCEL',
   REFUNDED: 'REFUND',
   PARTIALLY_REFUNDED: 'REFUND',
+  RETURN_REQUESTED: 'RETURN',
+  RETURNED: 'RETURN',
 };
 
 /**
