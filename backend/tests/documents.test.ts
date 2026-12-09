@@ -727,6 +727,56 @@ describe('one tax invoice per order, numbered without a gap (A-079)', () => {
     });
   });
 
+  /* ---- the issue's audit row is the issue's: written with the document, once ---- */
+
+  it('records one CREATE audit row per issued document, in its issue: none for a replay or a lost race', async () => {
+    const order = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    const invoicePath = `/orders/${enc(order.orderNumber)}/documents/invoice`;
+
+    const raced = await Promise.all([post(superAdmin, invoicePath), post(superAdmin, invoicePath)]);
+    const replayed = await post(superAdmin, invoicePath);
+    expect([...raced, replayed].map((response) => response.status)).toEqual([201, 201, 201]);
+    const invoiceId = raced[0]!.body.data.id as string;
+    expect([raced[1]!.body.data.id, replayed.body.data.id]).toEqual([invoiceId, invoiceId]);
+
+    const refund = await refundService.request(
+      order.orderNumber,
+      {
+        lines: [{ orderItemId: order.itemId, qty: 1 }],
+        reason: 'CUSTOMER_REQUEST',
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      { actorType: 'ADMIN', actorId: null },
+    );
+    await refundService.approve(refund.id, { actorType: 'ADMIN' });
+    await refundService.execute(refund.id);
+    const notePath = `/refunds/${refund.id}/credit-note`;
+    const notes = await Promise.all([post(superAdmin, notePath), post(superAdmin, notePath)]);
+    expect(notes.map((response) => response.status)).toEqual([201, 201]);
+    const noteId = notes[0]!.body.data.id as string;
+    expect(notes[1]!.body.data.id).toBe(noteId);
+
+    const admin = await prisma.adminUser.findUniqueOrThrow({
+      where: { email: 'docs.super@clearwood.local' },
+    });
+    for (const [id, number] of [
+      [invoiceId, raced[0]!.body.data.documentNumber],
+      [noteId, notes[0]!.body.data.documentNumber],
+    ] as const) {
+      const audits = await prisma.auditLog.findMany({
+        where: { entity: 'OrderDocument', entityId: id },
+      });
+      expect(audits, number).toHaveLength(1);
+      expect(audits[0]).toMatchObject({
+        action: 'CREATE',
+        severity: 'CRITICAL',
+        actorId: admin.id,
+      });
+      expect(audits[0]!.meta).toContain(number);
+    }
+  });
+
   /* ---- npm run documents:backfill-invoice-keys: the invoices issued before A-079 ---- */
 
   it('keys the earliest tax invoice of each order issued before A-079, lists an order with two, and changes nothing the second time', async () => {

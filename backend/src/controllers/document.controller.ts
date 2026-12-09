@@ -67,14 +67,16 @@ export const adminDocumentController = {
 
   async issueInvoice(req: Request, res: Response): Promise<void> {
     const { orderNumber } = req.params as { orderNumber: string };
-    const document = await invoiceService.issueInvoice(orderNumber);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'OrderDocument',
-      entityId: document.id,
-      severity: 'CRITICAL',
-      meta: { documentNumber: document.documentNumber, orderNumber },
+    const document = await invoiceService.issueInvoice(orderNumber, {
+      // A-079 - written with the invoice, in its issue: a replay or a lost race writes none.
+      auditRow: (issued) =>
+        auditService.rowFromRequest(req, {
+          action: 'CREATE',
+          entity: 'OrderDocument',
+          entityId: issued.id,
+          severity: 'CRITICAL',
+          meta: { documentNumber: issued.documentNumber, orderNumber },
+        }),
     });
 
     created(res, toDto(document));
@@ -82,14 +84,15 @@ export const adminDocumentController = {
 
   async issueCreditNote(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const document = await invoiceService.issueCreditNote(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'OrderDocument',
-      entityId: document.id,
-      severity: 'CRITICAL',
-      meta: { documentNumber: document.documentNumber, refundId: id },
+    const document = await invoiceService.issueCreditNote(id, {
+      auditRow: (issued) =>
+        auditService.rowFromRequest(req, {
+          action: 'CREATE',
+          entity: 'OrderDocument',
+          entityId: issued.id,
+          severity: 'CRITICAL',
+          meta: { documentNumber: issued.documentNumber, refundId: id },
+        }),
     });
 
     created(res, toDto(document));

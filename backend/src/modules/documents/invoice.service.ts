@@ -5,6 +5,7 @@ import type { DocumentType } from '@shared/enums';
 import { logger } from '../../config/logger';
 import { privateStorage } from '../../container';
 import { outbox, runInTransaction, type OutboxEventInput } from '../../events/outbox';
+import { auditLogRepository } from '../../repositories/auditLog.repository';
 import { documentRepository } from '../../repositories/document.repository';
 import { orderRepository, type OrderWithDetail } from '../../repositories/order.repository';
 import { refundRepository } from '../../repositories/payment.repository';
@@ -173,6 +174,12 @@ interface Issued {
   created: boolean;
 }
 
+/** A-079 - what an issue records with the document it inserts, in its transaction. */
+export interface IssueOptions {
+  /** The issuer's audit row for that document: written once, by the issue that inserts it. */
+  auditRow?: (document: OrderDocument) => Prisma.AuditLogUncheckedCreateInput;
+}
+
 /** A-079 - what `npm run documents:backfill-invoice-keys` did (on a dry run: would do). */
 export interface InvoiceKeyBackfill {
   applied: boolean;
@@ -299,7 +306,7 @@ export const invoiceService = {
    * the unique `taxInvoiceOrderId` is the backstop, and an issue that collides on it answers the
    * invoice that won. The PDF is stored after the commit, by this call when it can.
    */
-  async issueInvoice(orderNumber: string): Promise<OrderDocument> {
+  async issueInvoice(orderNumber: string, options: IssueOptions = {}): Promise<OrderDocument> {
     const order = await orderRepository.findByNumber(orderNumber);
     if (!order) throw AppError.notFound('Order not found');
 
@@ -358,6 +365,7 @@ export const invoiceService = {
           payload: { orderId: current.id, documentId: document.id, documentNumber },
           dedupeKey: `notify:INVOICE_ISSUED:${current.id}`,
         });
+        if (options.auditRow) await auditLogRepository.create(options.auditRow(document), tx);
 
         return { document, created: true };
       },
@@ -392,7 +400,7 @@ export const invoiceService = {
    * unique), allocates the number and inserts the row with its frozen data and its
    * `document.render` row; the PDF is stored after the commit.
    */
-  async issueCreditNote(refundId: string): Promise<OrderDocument> {
+  async issueCreditNote(refundId: string, options: IssueOptions = {}): Promise<OrderDocument> {
     const refund = await refundRepository.findById(refundId);
     if (!refund) throw AppError.notFound('Refund not found');
 
@@ -478,6 +486,7 @@ export const invoiceService = {
         );
 
         await outbox.enqueue(tx, renderRowOf(document));
+        if (options.auditRow) await auditLogRepository.create(options.auditRow(document), tx);
         return { document, created: true };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
