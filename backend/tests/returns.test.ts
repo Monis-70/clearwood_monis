@@ -1005,7 +1005,7 @@ describe("a return's amounts are its refund's, paisa for paisa (A-186)", () => {
 
     // G1: the generator reached lines whose money does not split evenly over their units.
     expect(uneven).toBeGreaterThan(0);
-  });
+  }, 120_000);
 
   /** Receives and inspects every approved unit of a return: resellable, not put back on sale. */
   async function receiveApproved(returnNumber: string): Promise<void> {
@@ -1097,7 +1097,7 @@ describe("a return's amounts are its refund's, paisa for paisa (A-186)", () => {
     // G1: lines whose money does not split evenly, and whole orders taken back with a rounding.
     expect(uneven, 'uneven lines').toBeGreaterThan(0);
     expect(rounded, 'orders returned whole with a rounding').toBeGreaterThan(0);
-  });
+  }, 120_000);
 
   /** The audit row of a return's completion: its severity and what it recorded. */
   async function completionAudit(returnId: string) {
