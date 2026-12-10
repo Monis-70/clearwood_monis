@@ -879,6 +879,45 @@ describe('what a shopper reads of an order’s history (A-200)', () => {
     // Staff are told the customer does not read it.
     expect(cancellation.noteIsCustomerVisible).toBe(false);
   });
+
+  it('keeps why staff cancelled a paid order to the team once its refund is paid, unless they showed it', async () => {
+    const [quiet, open] = [await ownedOrder(), await ownedOrder()];
+    const cancels = [
+      [quiet, { reason: 'OUT_OF_STOCK' }],
+      [open, { reason: 'OUT_OF_STOCK', isCustomerVisible: true }],
+    ] as const;
+
+    for (const [{ order }, body] of cancels) {
+      const cancelled = await post(`/orders/${order.orderId}/cancel`, body);
+      expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+      // The cancellation's refund, approved and paid.
+      const refund = await prisma.refund.findFirstOrThrow({ where: { orderId: order.orderId } });
+      expect((await post(`/refunds/${refund.id}/approve`)).status).toBe(200);
+      const paid = await post(`/refunds/${refund.id}/execute`);
+      expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+      expect(paid.body.data.status).toBe('PROCESSED');
+
+      // G1: staff read why, and the refund wrote its own entry after the cancellation's.
+      const staff = await staffReads(order);
+      expect(staff.cancelReason).toBe('OUT_OF_STOCK');
+      expect(
+        staff.timeline
+          .filter((row) => row.toStatus === 'CANCELLED')
+          .map((row) => `${row.fromStatus}->${row.toStatus}`),
+      ).toEqual(['CONFIRMED->CANCELLED', 'CANCELLED->CANCELLED']);
+    }
+
+    const hidden = await shopperReads(quiet.order, quiet.owner);
+    expect(hidden.cancelReason).toBeNull();
+    expect(hidden.text).not.toContain('OUT_OF_STOCK');
+    expect((await shopperReads(open.order, open.owner)).cancelReason).toBe('OUT_OF_STOCK');
+    // The refund's entry still says what went back, in the shop's own words.
+    for (const entries of [hidden.timeline, hidden.track]) {
+      expect(
+        entries.find((row) => row.fromStatus === 'CANCELLED' && row.toStatus === 'CANCELLED')?.note,
+      ).toMatch(/paise refunded$/);
+    }
+  });
 });
 
 /* ------------------------------------------ public tracking by AWB (BC-47) */

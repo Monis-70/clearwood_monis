@@ -74,7 +74,7 @@ import {
 } from './cancelRule';
 import { checkoutService } from './checkout.service';
 import { ledgerIntegrityService } from './ledgerIntegrity.service';
-import { actorIsShownToCustomer, noteIsCustomerVisible } from './orderHistory';
+import { actorIsShownToCustomer, isCancellation, noteIsCustomerVisible } from './orderHistory';
 import {
   ACTION_ONLY_STATUSES,
   adminSettableFrom,
@@ -199,10 +199,11 @@ function customerTimeline(order: OrderWithDetail): OrderTimelineEntryDto[] {
 
 /**
  * A-200 - why the order was cancelled, as a shopper may read it: when they cancelled it
- * themselves, or staff showed them why (the cancellation's own history entry says which).
+ * themselves, or staff showed them why. The entry that moved the order into CANCELLED says which;
+ * a refund booked after it writes CANCELLED -> CANCELLED, and says nothing about why.
  */
 function customerCancelReason(order: OrderWithDetail): string | null {
-  const cancellation = order.history.filter((row) => row.toStatus === 'CANCELLED').at(-1);
+  const cancellation = order.history.filter(isCancellation).at(-1);
   return cancellation && noteIsCustomerVisible(cancellation) ? order.cancelReason : null;
 }
 

@@ -246,8 +246,9 @@ Content-Type: application/json
 ### 17b. A-200: staff cancel ANOTHER paid order (paste its id). The cancellation is always on the
 ### customer's timeline, never naming who made it; its `reason` and `note` reach the customer (the
 ### entry's `note`, the order's `cancelReason`) only with `"isCustomerVisible": true` - sent
-### without it, both stay the team's. An order staff cancelled before this release (its CANCELLED
-### entry written as SYSTEM, with no mark) shows the customer neither.
+### without it, both stay the team's, also once the cancellation's refund is paid (its own
+### CANCELLED -> CANCELLED entry says what went back). An order staff cancelled before this release
+### (its CANCELLED entry written as SYSTEM, with no mark) shows the customer neither.
 @otherOrderId = paste-another-paid-order-id
 
 POST {{api}}/admin/orders/{{otherOrderId}}/cancel
