@@ -105,7 +105,10 @@ export interface OrderTimelineEntryDto {
    */
   note: string | null;
   actorType: string;
-  /** A-200: who wrote the entry; null for a shopper on every entry the customer did not write. */
+  /**
+   * A-200: who wrote the entry; null for a shopper on every entry the customer did not write, and
+   * on `POST /orders/track` null on every entry, the customer's own too.
+   */
   actorName: string | null;
   isCustomerVisible: boolean;
   /**

@@ -180,21 +180,33 @@ function toTimelineDto(row: OrderWithDetail['history'][number]): OrderTimelineEn
 }
 
 /**
- * A-200 - an entry as a shopper reads it: never who on our team wrote it, and its note only when
- * the customer may read it (`orderHistory.ts`).
+ * Who reads a shopper's timeline: its owner, signed in (`GET /me/orders/{orderNumber}/timeline`),
+ * or anyone holding the order number and its contact (`POST /orders/track`).
  */
-function toCustomerTimelineDto(row: OrderWithDetail['history'][number]): OrderTimelineEntryDto {
+type ShopperView = 'OWNER' | 'TRACKING';
+
+/**
+ * A-200 - an entry as a shopper reads it: never who on our team wrote it, and its note only when
+ * the customer may read it (`orderHistory.ts`). The track answer names nobody at all, the
+ * customer included: it is open to anyone with the number and the contact.
+ */
+function toCustomerTimelineDto(
+  row: OrderWithDetail['history'][number],
+  view: ShopperView,
+): OrderTimelineEntryDto {
   const entry = toTimelineDto(row);
   return {
     ...entry,
     note: entry.noteIsCustomerVisible ? entry.note : null,
-    actorName: actorIsShownToCustomer(row) ? entry.actorName : null,
+    actorName: view === 'OWNER' && actorIsShownToCustomer(row) ? entry.actorName : null,
   };
 }
 
 /** The entries a shopper reads, oldest first: those marked customer-visible, as they read them. */
-function customerTimeline(order: OrderWithDetail): OrderTimelineEntryDto[] {
-  return order.history.filter((row) => row.isCustomerVisible).map(toCustomerTimelineDto);
+function customerTimeline(order: OrderWithDetail, view: ShopperView): OrderTimelineEntryDto[] {
+  return order.history
+    .filter((row) => row.isCustomerVisible)
+    .map((row) => toCustomerTimelineDto(row, view));
 }
 
 /**
@@ -401,7 +413,7 @@ export const orderService = {
     if (!order || order.customerId !== customerId) {
       throw AppError.notFound('Order not found', { orderNumber });
     }
-    return customerTimeline(order);
+    return customerTimeline(order, 'OWNER');
   },
 
   /**
@@ -442,7 +454,7 @@ export const orderService = {
       estimatedDeliveryMaxDays: order.estimatedDeliveryMaxDays,
       itemCount: order.items.length,
       grandTotalPaise: order.grandTotalPaise,
-      timeline: customerTimeline(order),
+      timeline: customerTimeline(order, 'TRACKING'),
       shippingCity: shipping?.city ?? null,
     };
   },

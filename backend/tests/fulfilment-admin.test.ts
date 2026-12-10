@@ -918,6 +918,42 @@ describe('what a shopper reads of an order’s history (A-200)', () => {
       ).toMatch(/paise refunded$/);
     }
   });
+
+  it('names nobody on the track answer, not even the customer, whose own timeline still names them', async () => {
+    const run = tag();
+    const { owner, order } = await ownedOrder();
+    const mine = `MINE-${run} please hold it until I move house`;
+    const cancelled = await request(app)
+      .post(`${API}/me/orders/${enc(order.orderNumber)}/cancel`)
+      .set('Cookie', owner.header)
+      .set('X-CSRF-Token', owner.csrf)
+      .send({ reason: 'CUSTOMER_REQUEST', note: mine });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    // Their entry under their own name, as an entry a customer writes from their account can be.
+    const name = `Buyer ${run}`;
+    const named = await prisma.orderStatusHistory.updateMany({
+      where: { orderId: order.orderId, toStatus: 'CANCELLED', actorType: 'CUSTOMER' },
+      data: { actorName: name },
+    });
+    expect(named.count).toBe(1);
+
+    const shopper = await shopperReads(order, owner);
+    // G1: the name is there - their own timeline answers it on their entry.
+    expect(shopper.timeline.find((row) => row.toStatus === 'CANCELLED')).toMatchObject({
+      actorType: 'CUSTOMER',
+      actorName: name,
+      note: mine,
+    });
+
+    // Anyone with the order number and its contact reads no name at all.
+    expect(JSON.stringify(shopper.track)).not.toContain(name);
+    expect(shopper.track.length).toBeGreaterThan(1);
+    expect(shopper.track.filter((row) => row.actorName !== null)).toEqual([]);
+    expect(shopper.track.find((row) => row.toStatus === 'CANCELLED')).toMatchObject({
+      actorType: 'CUSTOMER',
+      note: mine,
+    });
+  });
 });
 
 /* ------------------------------------------ public tracking by AWB (BC-47) */

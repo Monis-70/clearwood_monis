@@ -257,7 +257,8 @@ Content-Type: application/json
 { "reason": "OUT_OF_STOCK", "note": "We could not source the teak in time", "isCustomerVisible": true }
 
 ### 18. Guest tracking: order number plus the contact on the order. Nothing sensitive comes back:
-### its `timeline` is step 38's, with no staff name and no note staff did not show (A-200).
+### its `timeline` is step 38's with no note staff did not show (A-200), and it names nobody -
+### `actorName` is null on every entry, the customer's own too.
 POST {{api}}/orders/track
 Content-Type: application/json
 

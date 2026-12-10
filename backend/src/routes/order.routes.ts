@@ -225,7 +225,10 @@ const orderTimelineEntrySchema = registry.register(
     actorName: z
       .string()
       .nullable()
-      .describe('Who wrote it; for a shopper, null on every entry the customer did not write'),
+      .describe(
+        'Who wrote it; for a shopper, null on every entry the customer did not write, and on ' +
+          '`POST /orders/track` null on every entry',
+      ),
     isCustomerVisible: z.boolean().describe('Whether the entry is on the customer\u2019s timeline'),
     noteIsCustomerVisible: z
       .boolean()
@@ -516,8 +519,8 @@ registry.registerPath({
     'An order number plus the email or phone on the order. Returns a status, an ETA and a city — ' +
     'never an address, a breakdown or a contact detail. A wrong contact answers the same 404 as a ' +
     'number that does not exist. `timeline` is the customer-visible history, as ' +
-    '`GET /me/orders/{orderNumber}/timeline` answers it (A-200: no staff name, no staff note ' +
-    'staff did not show).',
+    '`GET /me/orders/{orderNumber}/timeline` answers it (A-200: no staff note staff did not ' +
+    'show), and it names nobody: `actorName` is null on every entry, the customer\u2019s own too.',
   request: { body: { content: { 'application/json': { schema: orderTrackSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Tracking'),
