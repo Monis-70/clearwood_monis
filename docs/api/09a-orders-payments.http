@@ -640,7 +640,7 @@ Content-Type: application/json
 ### no items, delivery or rounding (a duplicate payment, a capture after the order closed, or a
 ### cancellation refund recorded before this change). Cancelling a paid order (step 39) raises its
 ### refund from the units, delivery and rounding still refundable, so its credit note carries the
-### order's tax.
+### order's tax. The answer names its refund in `refundId` (BC-68).
 POST {{api}}/admin/refunds/REPLACE_WITH_REFUND_ID/credit-note
 Idempotency-Key: credit-note-REPLACE_WITH_REFUND_ID
 

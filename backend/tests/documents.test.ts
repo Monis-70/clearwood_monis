@@ -140,6 +140,39 @@ async function invoicedOrder(
   return { order, documentNumber: response.body.data.documentNumber as string };
 }
 
+/** Makes the demo shopper the owner of an order and signs them in: their session's cookie. */
+async function ownerCookie(orderId: string): Promise<string> {
+  const owner = await prisma.customer.findUniqueOrThrow({
+    where: { email: 'aarav.mehta@example.com' },
+  });
+  await prisma.order.update({ where: { id: orderId }, data: { customerId: owner.id } });
+
+  const login = await request(app)
+    .post(`${API}/auth/login`)
+    .send({ identifier: 'aarav.mehta@example.com', password: 'CustomerDemo@2026' });
+  expect(login.status, JSON.stringify(login.body)).toBe(200);
+  return cookiesOf(login)
+    .map((entry) => entry.split(';')[0])
+    .join('; ');
+}
+
+/** A processed refund of `qty` units of the order's line, so a credit note can follow it. */
+async function processRefund(order: PaidOrderFixture, qty = 1) {
+  const refund = await refundService.request(
+    order.orderNumber,
+    {
+      lines: [{ orderItemId: order.itemId, qty }],
+      reason: 'CUSTOMER_REQUEST',
+      restock: false,
+      reversalPolicy: 'PROPORTIONAL',
+    },
+    { actorType: 'ADMIN', actorId: null },
+  );
+  await refundService.approve(refund.id, { actorType: 'ADMIN' });
+  await refundService.execute(refund.id);
+  return refund;
+}
+
 beforeAll(async () => {
   mock.setScenario('success');
   mock.setReversesTransfersWithRefund(false);
@@ -922,6 +955,42 @@ describe('credit notes', () => {
     expect(response.status).toBe(422);
     expect(response.body.error.code).toBe('CREDIT_NOTE_NOT_ISSUABLE');
   });
+
+  it('names the refund a credit note was issued for, and null on every other document (BC-68)', async () => {
+    const order = await placeAndPayOrder({ qty: 2, slug: SLUG });
+    const invoice = await post(superAdmin, `/orders/${enc(order.orderNumber)}/documents/invoice`);
+    expect(invoice.status, JSON.stringify(invoice.body)).toBe(201);
+    expect(invoice.body.data).toHaveProperty('refundId', null);
+
+    const refund = await processRefund(order);
+    // G1: a real refund's id, so the equalities below name a record.
+    expect(refund.id).toMatch(/^c[0-9a-z]{20,}$/);
+
+    const issued = await post(superAdmin, `/refunds/${refund.id}/credit-note`);
+    const replayed = await post(superAdmin, `/refunds/${refund.id}/credit-note`);
+    expect([issued.status, replayed.status], JSON.stringify(issued.body)).toEqual([201, 201]);
+    expect([issued.body.data.refundId, replayed.body.data.refundId]).toEqual([
+      refund.id,
+      refund.id,
+    ]);
+
+    // The order's documents, as staff and as the shopper who owns the order read them.
+    const cookie = await ownerCookie(order.orderId);
+    const lists = [
+      await get(superAdmin, `/orders/${enc(order.orderNumber)}/documents`),
+      await request(app)
+        .get(`${API}/me/orders/${enc(order.orderNumber)}/documents`)
+        .set('Cookie', cookie),
+    ];
+    for (const list of lists) {
+      expect(list.status, JSON.stringify(list.body)).toBe(200);
+      const rows = list.body.data as OrderDocumentDto[];
+      expect(rows.map((row) => [row.type, row.refundId]).sort()).toEqual([
+        ['CREDIT_NOTE', refund.id],
+        ['TAX_INVOICE', null],
+      ]);
+    }
+  });
 });
 
 /* ------------------------------------------- documents are dated in IST (A-035) */
@@ -1241,6 +1310,7 @@ describe('the customer document surface', () => {
       sizeBytes: true,
       checksum: true,
       issuedAt: true,
+      refundId: true,
     } satisfies Record<keyof OrderDocumentDto, true>;
 
     const { order, documentNumber } = await invoicedOrder(1);

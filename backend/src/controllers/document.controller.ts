@@ -22,6 +22,7 @@ function toDto(document: {
   sizeBytes: number;
   checksum: string | null;
   issuedAt: Date;
+  refundId: string | null;
 }): OrderDocumentDto {
   return {
     id: document.id,
@@ -33,6 +34,7 @@ function toDto(document: {
     // A-079 - '' (and `sizeBytes` 0) until the PDF is stored, moments after the issue.
     checksum: document.checksum ?? '',
     issuedAt: document.issuedAt.toISOString(),
+    refundId: document.refundId,
   };
 }
 

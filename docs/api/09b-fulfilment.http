@@ -310,7 +310,8 @@ Content-Type: application/json
 GET {{api}}/me/orders/{{myOrderNumber}}/shipments
 
 ### 14. Its tax documents, exactly the shared `OrderDocumentDto`: id, type, documentNumber,
-### totalPaise, taxPaise, sizeBytes, checksum, issuedAt. There is no URL in it: the PDF is
+### totalPaise, taxPaise, sizeBytes, checksum, issuedAt and refundId (BC-68: the refund a credit
+### note was issued for, null on an invoice). There is no URL in it: the PDF is
 ### GET /me/orders/{n}/invoice, behind the same sign-in.
 GET {{api}}/me/orders/{{myOrderNumber}}/documents
 
@@ -466,3 +467,7 @@ POST {{api}}/admin/orders/{{invoiceOrderNumber}}/documents/invoice
 @invoiceNumber = INV%2F2026-27%2F000001
 
 GET {{api}}/admin/documents/{{invoiceNumber}}/download
+
+### 26. The order's documents, newest first, each the shared `OrderDocumentDto`. A credit note names
+### the refund it was issued for in `refundId` (BC-68); the invoice answers null there.
+GET {{api}}/admin/orders/{{invoiceOrderNumber}}/documents

@@ -57,6 +57,10 @@ const documentSchema = registry.register(
           'stored, moments after the issue (A-079)',
       ),
     issuedAt: z.string(),
+    refundId: z
+      .string()
+      .nullable()
+      .describe('BC-68: the refund a credit note was issued for; null on every other document'),
   }),
 );
 

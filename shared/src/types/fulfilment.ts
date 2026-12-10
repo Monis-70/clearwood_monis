@@ -469,6 +469,8 @@ export interface OrderDocumentDto {
   /** SHA-256 of the stored bytes: an invoice that changed is a detectable event. */
   checksum: string;
   issuedAt: string;
+  /** BC-68: the refund a credit note was issued for; null on every other document. */
+  refundId?: string | null;
 }
 
 /* ----------------------------------------------------------- notifications */
