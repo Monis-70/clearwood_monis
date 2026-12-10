@@ -706,6 +706,24 @@ Additive `ShippingPincodeRange.version INT NOT NULL DEFAULT 0`, the optimistic l
 - **Rollback.** `ALTER TABLE ShippingPincodeRange DROP COLUMN version`.
 - **Name.** Written as `20261208132000_…` and renamed at landing (as 4ad).
 
+## 4af. `20261209211400_sign_in_throttle` (production program Phases 4–5, D1; AUDIT A-020, lead decision D5)
+
+Additive: the table `SignInThrottle` (`realm` VARCHAR(16): ADMIN, CUSTOMER, ADMIN:ALARM, CUSTOMER:ALARM; `accountKey` VARCHAR(64), the account id or `~` and a SHA-256 of an identifier no account has; `clientHash` CHAR(64) `utf8mb4_bin`, a SHA-256 of the limiter key, `*` on alarm rows; `clientLabel`; `failures`, `level`, `cooldownUntil`, `lastFailureAt`; unique (`realm`, `accountKey`, `clientHash`), index `updatedAt`), and `OtpChallenge.clientHash` CHAR(64) `utf8mb4_bin` NULL with an index (`clientHash`, `createdAt`). Both `clientHash` columns are in `caseSensitiveColumns.ts`.
+
+- **Online safety.** A new empty table; `ALGORITHM=INSTANT` for the nullable column; the index is built online. The previous release neither reads nor writes either, and keeps locking accounts from its own columns (`failedLoginCount`, `lockedUntil`), which this release resets and no longer reads (they are dropped later, Phase 8).
+- **After deploying.** Nothing: the hourly `retention-purge` keeps the table small.
+- **Rollback.** `DROP TABLE SignInThrottle`; `DROP INDEX OtpChallenge_clientHash_createdAt_idx ON OtpChallenge`; `ALTER TABLE OtpChallenge DROP COLUMN clientHash`.
+- **Name.** Written as `20261208160000_…`, then `20261208220000_…`; renamed at landing to sort after B5 – B6's migrations.
+
+## 4ag. `20261209211500_otp_send_guard` (production program Phases 4–5, D1; AUDIT A-020, S3)
+
+Additive: the table `OtpSendGuard` (`keyHash` CHAR(64) `utf8mb4_bin` unique, a SHA-256 of a destination or a client, never the number or address itself; index `updatedAt`). A one-time-code send locks its destination's and its client's rows in key order, then decides the budgets and the resend cooldown in a READ COMMITTED transaction.
+
+- **Online safety.** A new empty table; the previous release never uses it.
+- **After deploying.** Nothing (rows are written on demand and purged after a day without a send).
+- **Rollback.** `DROP TABLE OtpSendGuard`.
+- **Name.** Written as `20261208170000_…`, then `20261208221000_…`; renamed at landing (as 4af).
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
