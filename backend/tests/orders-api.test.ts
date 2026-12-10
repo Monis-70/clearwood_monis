@@ -2929,6 +2929,26 @@ describe("the shopper's order says what is happening with each return (D2)", () 
 
     const shown = JSON.stringify(returns);
     for (const text of typed) expect(shown, text).not.toContain(text);
+
+    // A-200 with A-048: the shopper's timeline tells each raise and the completion in the shop's
+    // own words, naming nobody; the rejection's move is the team's, and nothing staff typed shows.
+    const timeline = await as(session).get(
+      `${API}/me/orders/${encodeURIComponent(order.orderNumber)}/timeline`,
+    );
+    expect(timeline.status, JSON.stringify(timeline.body)).toBe(200);
+    const entries = timeline.body.data as {
+      toStatus: string;
+      note: string | null;
+      actorName: string | null;
+    }[];
+    const moves = entries.filter((row) => ['RETURN_REQUESTED', 'RETURNED'].includes(row.toStatus));
+    expect(moves.map((row) => [row.toStatus, row.note, row.actorName])).toEqual([
+      ['RETURN_REQUESTED', `${first.returnNumber} raised`, null],
+      ['RETURNED', `${first.returnNumber} completed`, null],
+      ['RETURN_REQUESTED', `${second.returnNumber} raised`, null],
+    ]);
+    const told = JSON.stringify(timeline.body.data);
+    for (const text of typed) expect(told, text).not.toContain(text);
   });
 
   it('takes an online order back end to end and refunds it to source, and the shopper sees it (O1)', async () => {

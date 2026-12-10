@@ -304,8 +304,12 @@ async function followReturnsIn(
           : from;
   if (to === from || !orderStateMachine.canTransition(from, to)) return;
 
+  const entry = followEntry(step, to, returnNumber);
   const moved = await orderStateMachine.moveIn(tx, order, to, {
-    ...followEntry(step, to, returnNumber),
+    ...entry,
+    // A-200 - an entry the shopper is shown is the shop's own words (a return's number and what
+    // became of it), whoever moved the order; a team entry keeps its note for the team.
+    noteIsCustomerVisible: entry.isCustomerVisible,
     actorType: actor.actorType,
     actorId: actor.actorId ?? null,
     actorName: actor.actorName ?? null,
