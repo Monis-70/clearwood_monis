@@ -2,9 +2,22 @@ import { randomUUID } from 'node:crypto';
 
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
+import type { z } from 'zod';
 
 import type { ReturnReason } from '@shared/enums';
+import {
+  returnRequestDtoSchema,
+  type returnAllowedActionSchema,
+  type returnItemDtoSchema,
+  type returnShipmentDtoSchema,
+} from '@shared/schemas/fulfilment';
 import { istDayStart, istLocalToInstant } from '@shared/time';
+import type {
+  ReturnAllowedAction,
+  ReturnItemDto,
+  ReturnRequestDto,
+  ReturnShipmentDto,
+} from '@shared/types/fulfilment';
 
 import { createApp } from '../src/app';
 import { customerReturnsEnabled } from '../src/config/env';
@@ -692,5 +705,165 @@ describe("the order's timeline says what each return step did (A-048)", () => {
         isCustomerVisible: false,
       },
     ]);
+  });
+});
+
+/* ------------------------------- BC-65 sibling: the admin's return is ReturnRequestDto */
+
+describe('every admin answer for a return is the shared ReturnRequestDto (BC-65 sibling)', () => {
+  type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+  /** The shared schema, strictly: every field the type names is there, and nothing else is. */
+  function asReturnDto(data: unknown): z.infer<typeof returnRequestDtoSchema> {
+    const parsed = returnRequestDtoSchema.safeParse(data);
+    expect(parsed.error?.issues ?? [], 'not the shared ReturnRequestDto').toEqual([]);
+    return parsed.data!;
+  }
+
+  function returnIn(response: request.Response, status = 200) {
+    expect(response.status, JSON.stringify(response.body)).toBe(status);
+    return asReturnDto(response.body.data);
+  }
+
+  /** Staff raise a return over HTTP, as the admin does. */
+  function raiseOver(order: PaidOrderFixture, qty: number, extra: Record<string, unknown> = {}) {
+    return request(app)
+      .post(`${ADMIN_API}/orders/${enc(order.orderNumber)}/returns`)
+      .set('Cookie', admin.header)
+      .set('X-CSRF-Token', admin.csrf)
+      .set('Idempotency-Key', randomUUID())
+      .send({ reason: 'DEFECTIVE', items: [{ orderItemId: order.itemId, qty }], ...extra });
+  }
+
+  it('is the shared schema, which names what the shared type names, and documents it in OpenAPI', async () => {
+    // These lines do not compile when the schema and the type disagree on a field.
+    const dto: Same<keyof z.infer<typeof returnRequestDtoSchema>, keyof ReturnRequestDto> = true;
+    const item: Same<keyof z.infer<typeof returnItemDtoSchema>, keyof ReturnItemDto> = true;
+    const parcel: Same<keyof z.infer<typeof returnShipmentDtoSchema>, keyof ReturnShipmentDto> =
+      true;
+    const action: Same<keyof z.infer<typeof returnAllowedActionSchema>, keyof ReturnAllowedAction> =
+      true;
+    expect([dto, item, parcel, action]).toEqual([true, true, true, true]);
+
+    const document = (await request(app).get('/openapi.json')).body as {
+      components: { schemas: Record<string, { properties?: object; required?: string[] }> };
+    };
+    const documented = document.components.schemas.ReturnRequest;
+    const fields = Object.keys(returnRequestDtoSchema.shape).sort();
+    expect(fields).toContain('orderNumber');
+    expect(Object.keys(documented?.properties ?? {}).sort()).toEqual(fields);
+    expect([...(documented?.required ?? [])].sort()).toEqual(fields);
+  });
+
+  it('answers the raise, every step, the read and the list with all of it', async () => {
+    const staff = await prisma.adminUser.findUniqueOrThrow({
+      where: { email: 'returns.desk@clearwood.local' },
+    });
+    const order = await deliveredOrder(3);
+
+    const raised = returnIn(await raiseOver(order, 2, { reasonNote: 'One leg wobbles' }), 201);
+    const row = await prisma.returnRequest.findUniqueOrThrow({
+      where: { returnNumber: raised.returnNumber },
+      include: { items: true },
+    });
+    expect(row.items[0]!.refundableTaxPaise).toBeGreaterThan(0);
+    expect(raised).toMatchObject({
+      id: row.id,
+      orderId: order.orderId,
+      orderNumber: order.orderNumber,
+      customerId: null,
+      status: 'REQUESTED',
+      reason: 'DEFECTIVE',
+      reasonNote: 'One leg wobbles',
+      resolution: 'REFUND',
+      isExchange: false,
+      shipmentId: null,
+      shipmentNumber: null,
+      shipments: [],
+      refundId: null,
+      requestedByType: 'ADMIN',
+      approvedById: null,
+      createdAt: row.createdAt.toISOString(),
+      requestedAt: row.createdAt.toISOString(),
+      version: row.version,
+      pickupBy: null,
+      pickupAt: null,
+    });
+    expect(raised.items).toEqual([
+      expect.objectContaining({
+        id: row.items[0]!.id,
+        qtyRequested: 2,
+        refundableAmountPaise: row.items[0]!.refundableAmountPaise,
+        refundableTaxPaise: row.items[0]!.refundableTaxPaise,
+      }),
+    ]);
+    const path = `/returns/${enc(raised.returnNumber)}`;
+
+    const collecting = returnIn(
+      await post(`${path}/pickup`, { pickupBy: 'Our van', pickupAt: '2026-12-12' }),
+    );
+    expect(collecting).toMatchObject({
+      pickupBy: 'Our van',
+      pickupAt: istDayStart('2026-12-12').toISOString(),
+    });
+    expect(collecting.version).toBeGreaterThan(raised.version);
+
+    const approved = returnIn(await post(`${path}/approve`, {}));
+    expect(approved).toMatchObject({ status: 'APPROVED', approvedById: staff.id });
+    expect(approved.approvedAt).not.toBeNull();
+    expect(returnIn(await post(`${path}/receive`, {})).receivedAt).not.toBeNull();
+    const inspected = returnIn(
+      await post(`${path}/inspect`, {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: raised.items[0]!.id,
+            qtyReceived: 2,
+            condition: 'RESELLABLE',
+            restock: false,
+            note: 'Both legs sound',
+          },
+        ],
+      }),
+    );
+    expect(inspected.items[0]).toMatchObject({
+      qtyReceived: 2,
+      condition: 'RESELLABLE',
+      inspectionNote: 'Both legs sound',
+    });
+    const completed = returnIn(await post(`${path}/complete`, {}));
+    expect(completed).toMatchObject({
+      status: 'COMPLETED',
+      refundedAmountPaise: approved.approvedAmountPaise,
+    });
+    expect(completed.refundId).not.toBeNull();
+
+    // The third unit: raised and rejected, then raised again and cancelled.
+    const second = returnIn(await raiseOver(order, 1), 201);
+    const rejected = returnIn(
+      await post(`/returns/${enc(second.returnNumber)}/reject`, { reason: 'Outside the policy' }),
+    );
+    expect(rejected).toMatchObject({ status: 'REJECTED', rejectedReason: 'Outside the policy' });
+    const third = returnIn(await raiseOver(order, 1), 201);
+    expect(returnIn(await post(`/returns/${enc(third.returnNumber)}/cancel`, {})).status).toBe(
+      'CANCELLED',
+    );
+
+    // The read is the completion's answer again.
+    expect(returnIn(await get(path))).toEqual(completed);
+
+    // The order's returns in the queue, and every return on its first page.
+    const listed = await get(`/returns?orderNumber=${enc(order.orderNumber)}&limit=100`);
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    const rows = (listed.body.data as unknown[]).map(asReturnDto);
+    expect(rows.map((entry) => entry.returnNumber).sort()).toEqual(
+      [raised.returnNumber, second.returnNumber, third.returnNumber].sort(),
+    );
+    expect(rows.every((entry) => entry.orderNumber === order.orderNumber)).toBe(true);
+
+    const everyone = await get('/returns?limit=100');
+    expect(everyone.status).toBe(200);
+    expect((everyone.body.data as unknown[]).length).toBeGreaterThan(3);
+    (everyone.body.data as unknown[]).forEach(asReturnDto);
   });
 });

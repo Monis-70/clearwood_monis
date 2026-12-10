@@ -171,6 +171,14 @@ Content-Type: application/json
 
 { "status": "DELIVERED" }
 
+### 7c2. BC-65 sibling: the return, as every admin answer for a return gives it (the list, this
+### read, the raise and each step): exactly the shared `ReturnRequestDto` (`returnRequestDtoSchema`)
+### - `orderNumber`, `customerId`, `requestedByType`, `approvedById`, `createdAt` (and, as before,
+### `requestedAt`), `version`, `shipmentId`/`shipmentNumber` (the latest of `shipments`, null
+### while there is none), each line's `refundableTaxPaise`, `pickupBy`, `pickupAt` and
+### `allowedActions`.
+GET {{api}}/admin/returns/{{raisedReturnNumber}}
+
 ### 7d. D2: the customer rang back and keeps the goods. Until they are received (CANCEL in the
 ### return's `allowedActions`) the return is CANCELLED, audited as a warning with the note, and the
 ### order goes back to DELIVERED (or RETURNED, when an earlier return of it was completed); that

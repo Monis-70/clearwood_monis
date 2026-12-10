@@ -26,6 +26,7 @@ import {
   returnNumberParamSchema,
   returnPickupSchema,
   returnRejectSchema,
+  returnRequestDtoSchema,
   schedulePickupSchema,
   serviceabilityQuerySchema,
   shipmentCancelSchema,
@@ -144,18 +145,18 @@ const shipmentTrackingSchema = registry.register(
   }),
 );
 
+/* BC-65 sibling: exactly the shared `ReturnRequestDto`, by the shared schema. */
 const returnSchema = registry.register(
   'ReturnRequest',
-  z
-    .object({
-      returnNumber: z.string().openapi({ example: 'CWR/2026-27/000001' }),
-      status: z.string(),
-      reason: z.string(),
-      requestedAmountPaise: z.number().int(),
-      approvedAmountPaise: z.number().int(),
-      items: z.array(anyObject),
-    })
-    .passthrough(),
+  returnRequestDtoSchema.openapi({
+    description:
+      'BC-65 sibling: `ReturnRequestDto` in @shared/types/fulfilment, what every admin route ' +
+      'answering a return answers: the list, the read, the raise and each step (approve, reject, ' +
+      'pickup, receive, inspect, cancel, complete). `requestedAt` is `createdAt`; `shipments` are ' +
+      'the return\u2019s own parcels, oldest first, the latest being `shipmentId`/`shipmentNumber`; ' +
+      '`pickupBy` and `pickupAt` say who collects the goods and when (D2); `allowedActions` is ' +
+      'what staff can do to the return now (D10).',
+  }),
 );
 
 const refundPreviewResponse = registry.register(

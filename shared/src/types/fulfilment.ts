@@ -388,6 +388,12 @@ export interface ReturnItemDto {
   refundableTaxPaise: number;
 }
 
+/**
+ * BC-65 sibling - what every admin route that answers a return answers: `GET /admin/returns` and
+ * `/{returnNumber}`, the raise (`POST /admin/orders/{orderNumber}/returns`) and each step (approve,
+ * reject, pickup, receive, inspect, cancel, complete). Its Zod twin is `returnRequestDtoSchema`
+ * (@shared/schemas/fulfilment).
+ */
 export interface ReturnRequestDto {
   id: string;
   returnNumber: string;
@@ -401,7 +407,7 @@ export interface ReturnRequestDto {
   isExchange: boolean;
 
   items: ReturnItemDto[];
-  /** The reverse shipment, once one exists. */
+  /** The reverse shipment, once one exists: the latest of `shipments`; null while there is none. */
   shipmentId: string | null;
   shipmentNumber: string | null;
   refundId: string | null;
@@ -425,6 +431,21 @@ export interface ReturnRequestDto {
   pickupAt?: string | null;
   /** D10 (UX-03, BC-49): what the admin can do to this return now, from the return table. */
   allowedActions?: ReturnAllowedAction[];
+  /**
+   * BC-65 sibling: the fields below are sent by every admin route too, as they were before
+   * (`returnRequestDtoSchema` in @shared/schemas/fulfilment requires them). When the return was
+   * raised: the same as `createdAt`.
+   */
+  requestedAt?: string;
+  /** BC-65 sibling: the return's own parcels (reverse shipments), oldest first; `[]` when none. */
+  shipments?: ReturnShipmentDto[];
+}
+
+/** BC-65 sibling: one parcel a return's goods travel in, as the admin return lists it. */
+export interface ReturnShipmentDto {
+  shipmentNumber: string;
+  status: ShipmentStatus;
+  awbNumber: string | null;
 }
 
 /** D10: one action the admin can take on a return now. */

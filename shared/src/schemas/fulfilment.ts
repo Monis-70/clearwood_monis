@@ -9,6 +9,7 @@ import {
   NOTIFICATION_EVENTS,
   PACKAGING_TYPES,
   REFUND_REASONS,
+  RETURN_ACTIONS,
   RETURN_ITEM_CONDITIONS,
   RETURN_REASONS,
   RETURN_RESOLUTIONS,
@@ -20,7 +21,15 @@ import {
   SHIPPING_PROVIDER_DRIVERS,
 } from '../enums';
 import { istInstantSchema, istRangeEndSchema, istRangeStartSchema } from '../time';
-import type { NdrActionResultDto, NdrRecordDto, ShipmentDto } from '../types/fulfilment';
+import type {
+  NdrActionResultDto,
+  NdrRecordDto,
+  ReturnAllowedAction,
+  ReturnItemDto,
+  ReturnRequestDto,
+  ReturnShipmentDto,
+  ShipmentDto,
+} from '../types/fulfilment';
 
 import { indianPhoneSchema, pincodeSchema, stateCodeSchema } from './cart';
 import { booleanQuerySchema, idSchema, listQuerySchema, paiseSchema } from './common';
@@ -533,6 +542,80 @@ export const returnNumberParamSchema = z.object({
     .regex(/^[A-Z0-9/-]+$/, 'invalid return number'),
 });
 export type ReturnNumberParam = z.infer<typeof returnNumberParamSchema>;
+
+/**
+ * BC-65 sibling - the Zod twin of `ReturnRequestDto` (`@shared/types/fulfilment`): what every admin
+ * route that answers a return answers - `GET /admin/returns` and `/{returnNumber}`, the raise
+ * (`POST /admin/orders/{orderNumber}/returns`) and each step (approve, reject, pickup, receive,
+ * inspect, cancel, complete). Strict, and it requires every field the type names, those the type
+ * keeps optional too: the admin routes send them all. An instant is an ISO 8601 string in UTC
+ * (`isoInstantSchema`, as for parcels).
+ */
+export const returnItemDtoSchema = z
+  .object({
+    id: idSchema,
+    orderItemId: idSchema,
+    sku: z.string(),
+    productName: z.string(),
+    variantName: z.string().nullable(),
+    qtyRequested: z.number().int().min(0),
+    qtyApproved: z.number().int().min(0),
+    qtyReceived: z.number().int().min(0),
+    qtyRestocked: z.number().int().min(0),
+    condition: z.enum(RETURN_ITEM_CONDITIONS),
+    inspectionNote: z.string().nullable(),
+    refundableAmountPaise: paiseSchema,
+    refundableTaxPaise: paiseSchema,
+  })
+  .strict() satisfies z.ZodType<ReturnItemDto>;
+
+export const returnShipmentDtoSchema = z
+  .object({
+    shipmentNumber: z.string(),
+    status: z.enum(SHIPMENT_STATUSES),
+    awbNumber: z.string().nullable(),
+  })
+  .strict() satisfies z.ZodType<ReturnShipmentDto>;
+
+export const returnAllowedActionSchema = z
+  .object({ action: z.enum(RETURN_ACTIONS) })
+  .strict() satisfies z.ZodType<ReturnAllowedAction>;
+
+export const returnRequestDtoSchema = z
+  .object({
+    id: idSchema,
+    returnNumber: z.string(),
+    orderId: idSchema,
+    orderNumber: z.string(),
+    customerId: idSchema.nullable(),
+    status: z.enum(RETURN_STATUSES),
+    reason: z.enum(RETURN_REASONS),
+    reasonNote: z.string().nullable(),
+    resolution: z.enum(RETURN_RESOLUTIONS),
+    isExchange: z.boolean(),
+    items: z.array(returnItemDtoSchema),
+    shipmentId: idSchema.nullable(),
+    shipmentNumber: z.string().nullable(),
+    refundId: idSchema.nullable(),
+    requestedAmountPaise: paiseSchema,
+    approvedAmountPaise: paiseSchema,
+    refundedAmountPaise: paiseSchema,
+    requestedByType: z.string(),
+    approvedById: idSchema.nullable(),
+    approvedAt: isoInstantSchema.nullable(),
+    rejectedReason: z.string().nullable(),
+    receivedAt: isoInstantSchema.nullable(),
+    inspectedAt: isoInstantSchema.nullable(),
+    completedAt: isoInstantSchema.nullable(),
+    createdAt: isoInstantSchema,
+    version: z.number().int().min(0),
+    pickupBy: z.string().nullable(),
+    pickupAt: isoInstantSchema.nullable(),
+    allowedActions: z.array(returnAllowedActionSchema),
+    requestedAt: isoInstantSchema,
+    shipments: z.array(returnShipmentDtoSchema),
+  })
+  .strict() satisfies z.ZodType<ReturnRequestDto>;
 
 /* ----------------------------------------------------------------- refunds */
 

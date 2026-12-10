@@ -10,7 +10,10 @@ import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 const withDetail = {
   items: true,
-  shipments: true,
+  // BC-65 sibling - what the admin's `ReturnRequestDto` names beside the return's own columns: its
+  // parcels oldest first (the latest is `shipmentId`), and its order's number.
+  shipments: { orderBy: [{ createdAt: 'asc' as const }, { id: 'asc' as const }] },
+  order: { select: { orderNumber: true } },
 } satisfies Prisma.ReturnRequestInclude;
 
 export type ReturnWithDetail = Prisma.ReturnRequestGetPayload<{ include: typeof withDetail }>;

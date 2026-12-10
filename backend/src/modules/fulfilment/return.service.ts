@@ -1,6 +1,13 @@
 import { Prisma } from '@prisma/client';
 
-import type { OrderStatus, ReturnStatus } from '@shared/enums';
+import type {
+  OrderStatus,
+  ReturnItemCondition,
+  ReturnReason,
+  ReturnResolution,
+  ReturnStatus,
+  ShipmentStatus,
+} from '@shared/enums';
 import { formatINR } from '@shared/money';
 import type {
   AdminReturnListQuery,
@@ -10,6 +17,7 @@ import type {
   ReturnPickupInput,
   ReturnRejectInput,
 } from '@shared/schemas/fulfilment';
+import type { ReturnRequestDto } from '@shared/types/fulfilment';
 
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
@@ -336,21 +344,34 @@ function inStep<T>(
 export const returnService = {
   /* ------------------------------------------------------------ mapping */
 
-  toDto(request: ReturnWithDetail) {
+  /**
+   * BC-65 sibling - the admin view, the shared `ReturnRequestDto` (`returnRequestDtoSchema` in
+   * @shared/schemas): every field the type names, and those it keeps optional, as before. Staff
+   * read it; a shopper reads `shopperReturn` (D2).
+   */
+  toDto(request: ReturnWithDetail): ReturnRequestDto {
+    const parcel = request.shipments[request.shipments.length - 1] ?? null;
     return {
       id: request.id,
       returnNumber: request.returnNumber,
       orderId: request.orderId,
-      status: request.status,
-      reason: request.reason,
+      orderNumber: request.order.orderNumber,
+      customerId: request.customerId,
+      status: request.status as ReturnStatus,
+      reason: request.reason as ReturnReason,
       reasonNote: request.reasonNote,
-      resolution: request.resolution,
+      resolution: request.resolution as ReturnResolution,
       isExchange: request.isExchange,
       requestedAmountPaise: request.requestedAmountPaise,
       approvedAmountPaise: request.approvedAmountPaise,
       refundedAmountPaise: request.refundedAmountPaise,
       refundId: request.refundId,
+      shipmentId: parcel?.id ?? null,
+      shipmentNumber: parcel?.shipmentNumber ?? null,
+      requestedByType: request.requestedByType,
+      approvedById: request.approvedById,
       rejectedReason: request.rejectedReason,
+      createdAt: request.createdAt.toISOString(),
       requestedAt: request.createdAt.toISOString(),
       approvedAt: request.approvedAt?.toISOString() ?? null,
       receivedAt: request.receivedAt?.toISOString() ?? null,
@@ -358,6 +379,7 @@ export const returnService = {
       completedAt: request.completedAt?.toISOString() ?? null,
       pickupBy: request.pickupBy,
       pickupAt: request.pickupAt?.toISOString() ?? null,
+      version: request.version,
       items: request.items.map((item) => ({
         id: item.id,
         orderItemId: item.orderItemId,
@@ -368,20 +390,21 @@ export const returnService = {
         qtyApproved: item.qtyApproved,
         qtyReceived: item.qtyReceived,
         qtyRestocked: item.qtyRestocked,
-        condition: item.condition,
+        condition: item.condition as ReturnItemCondition,
         inspectionNote: item.inspectionNote,
         refundableAmountPaise: item.refundableAmountPaise,
+        refundableTaxPaise: item.refundableTaxPaise,
       })),
       shipments: request.shipments.map((shipment) => ({
         shipmentNumber: shipment.shipmentNumber,
-        status: shipment.status,
+        status: shipment.status as ShipmentStatus,
         awbNumber: shipment.awbNumber,
       })),
     };
   },
 
   /** The admin's view: the return and what staff can do to it now (D10). */
-  toAdminDto(request: ReturnWithDetail) {
+  toAdminDto(request: ReturnWithDetail): ReturnRequestDto {
     return { ...returnService.toDto(request), allowedActions: returnAllowedActions(request) };
   },
 
