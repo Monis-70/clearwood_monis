@@ -100,11 +100,14 @@ export const documentRepository = {
     return rows.map((row) => row.orderId);
   },
 
-  /** An order's tax invoices, the earliest first (one, unless an old race issued two). */
+  /**
+   * An order's tax invoices (one, unless an old race issued two), its invoice first: the keyed
+   * one, else the earliest (`ITS_INVOICE_FIRST`); the rest by issue.
+   */
   taxInvoicesOf(orderId: string) {
     return prisma.orderDocument.findMany({
       where: { orderId, type: 'TAX_INVOICE' },
-      orderBy: [{ issuedAt: 'asc' }, { id: 'asc' }],
+      orderBy: ITS_INVOICE_FIRST,
       select: {
         id: true,
         documentNumber: true,

@@ -992,6 +992,20 @@ describe('one tax invoice per order, numbered without a gap (A-079)', () => {
 
       expect(invoiceService.frozenData(note)?.againstDocumentNumber).toBe(first.documentNumber);
     });
+
+    it('lists its invoice first among its duplicates in the backfill: the keyed one, else the earliest', async () => {
+      const { order, first, later } = await invoicedTwice();
+      const listed = async () =>
+        (await invoiceService.backfillInvoiceKeys({ apply: false })).duplicates.find(
+          (row) => row.orderNumber === order.orderNumber,
+        )?.documentNumbers;
+
+      expect(await listed()).toEqual([first.documentNumber, later.documentNumber]);
+      // Keyed on the later one (an issue by the previous release racing one by this release): the
+      // one the order answers is the one to keep, so it is listed first.
+      await keyOnly(later);
+      expect(await listed()).toEqual([later.documentNumber, first.documentNumber]);
+    });
   });
 });
 
