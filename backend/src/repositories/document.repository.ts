@@ -138,19 +138,40 @@ export const documentRepository = {
 
 /* ------------------------------------------------------------- numbering */
 
-/** A cuid-shaped id for a series row the allocation itself creates (Prisma makes the others). */
+/** A cuid-shaped id for a series row this repository creates (Prisma makes the others). */
 function seriesRowId(): string {
   return `c${Date.now().toString(36)}${randomBytes(8).toString('hex')}`;
 }
 
 export const documentSequenceRepository = {
   /**
+   * A-079 - creates a series that does not exist yet, at 0 (its first number is 1), committed on
+   * its own; a series that exists is left as it is. Call it BEFORE the transaction that allocates
+   * from the series: a series row created inside a transaction that rolls back takes with it the
+   * locks of the allocations waiting for it, which InnoDB hands them back as gap locks, and they
+   * deadlock each other inserting the row again. A row that exists only queues them.
+   */
+  async ensure(key: string, prefix: string): Promise<void> {
+    const existing = await prisma.documentSequence.findUnique({
+      where: { key },
+      select: { id: true },
+    });
+    if (existing) return;
+
+    await prisma.$executeRaw`
+      INSERT INTO DocumentSequence (id, \`key\`, prefix, lastNumber, updatedAt)
+      VALUES (${seriesRowId()}, ${key}, ${prefix}, 0, ${new Date()})
+      ON DUPLICATE KEY UPDATE lastNumber = lastNumber`;
+  },
+
+  /**
    * A-079 - the next number of a series, gapless and never repeated, allocated INSIDE the caller's
    * transaction: one atomic statement (`INSERT … ON DUPLICATE KEY UPDATE lastNumber + 1`, which
    * also creates a new series at 1) takes the series row's lock and holds it to the caller's
    * commit, so concurrent allocations queue on it, and one whose transaction rolls back gives its
    * number back. The read that follows sees the caller's own increment. A compare-and-set loop
-   * cannot do this: inside a REPEATABLE READ transaction its re-read sees its own snapshot.
+   * cannot do this: inside a REPEATABLE READ transaction its re-read sees its own snapshot. The
+   * caller creates a new series first (`ensure`), outside its transaction.
    *
    * Without a transaction (shipment and return numbers), a short one of its own.
    */

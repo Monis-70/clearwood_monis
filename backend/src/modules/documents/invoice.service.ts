@@ -44,9 +44,10 @@ import {
  *
  * A-079 - an issue is one transaction under the order's row lock: re-check, allocate the number,
  * insert the row with what its PDF prints (`dataJson`, the seller and the figures of that moment)
- * and the outbox rows that follow it. The PDF is rendered and stored after the commit
- * (`ensureStored`): at once by the issuing call, otherwise by its `document.render` row, or by the
- * first download. Until then the row has no checksum and `sizeBytes` 0.
+ * and the outbox rows that follow it; the number's series is created first, when new, outside it
+ * (`prepareSeries`). The PDF is rendered and stored after the commit (`ensureStored`): at once by
+ * the issuing call, otherwise by its `document.render` row, or by the first download. Until then
+ * the row has no checksum and `sizeBytes` 0.
  *
  * A document is dated by its ISSUE instant, read once from the clock: the number's financial year,
  * the printed date (IST, A-035), the PDF's own dates and the stored `issuedAt` all come from it,
@@ -300,6 +301,16 @@ export const invoiceService = {
   },
 
   /**
+   * A-079 - the series `allocateNumber` takes from, created if new and committed, BEFORE the issue's
+   * transaction opens: created inside one that rolls back, it would deadlock the issues waiting.
+   */
+  prepareSeries(type: 'TAX_INVOICE' | 'CREDIT_NOTE', issuedAt: Date): Promise<void> {
+    return type === 'CREDIT_NOTE'
+      ? fulfilmentNumberService.prepareCreditNote(issuedAt)
+      : fulfilmentNumberService.prepareInvoice(issuedAt);
+  },
+
+  /**
    * Issues the tax invoice for an order, or returns the one already issued.
    *
    * Idempotent by design: a second call is a no-op that hands back the original document, because
@@ -322,6 +333,7 @@ export const invoiceService = {
     // Read before the transaction, which reaches the database only through its own connection.
     const seller = await sellerParty();
     const issuedAt = clock.now();
+    await this.prepareSeries('TAX_INVOICE', issuedAt);
 
     const issued = await runInTransaction(
       async (tx): Promise<Issued> => {
@@ -454,6 +466,7 @@ export const invoiceService = {
 
     const seller = await sellerParty();
     const issuedAt = clock.now();
+    await this.prepareSeries('CREDIT_NOTE', issuedAt);
 
     const issued = await runInTransaction(
       async (tx): Promise<Issued> => {

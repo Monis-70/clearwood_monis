@@ -17,11 +17,18 @@ import { clock } from '../../utils/clock';
  *
  * All four allocate through `DocumentSequence`, so concurrency cannot hand out a duplicate. A GST
  * number is allocated inside the transaction that inserts its document (A-079), so a document that
- * is not inserted gives its number back: the series has no gap. A shipment or a return number is
- * taken in a short transaction of its own, as before.
+ * is not inserted gives its number back: the series has no gap. Its series is created, when new,
+ * before that transaction opens (`prepareInvoice`, `prepareCreditNote`). A shipment or a return
+ * number is taken in a short transaction of its own, as before.
  */
 
 const PAD = 6;
+
+/** The series a number of `series` comes from at `now`: one per kind and IST financial year. */
+function seriesKey(series: string, now: Date): { key: string; fy: string } {
+  const fy = financialYearKey(now);
+  return { key: `${series}:${fy}`, fy };
+}
 
 async function allocate(
   prefix: string,
@@ -29,8 +36,7 @@ async function allocate(
   now: Date,
   tx?: Prisma.TransactionClient,
 ): Promise<{ number: string; sequence: number; key: string }> {
-  const fy = financialYearKey(now);
-  const key = `${series}:${fy}`;
+  const { key, fy } = seriesKey(series, now);
   const sequence = await documentSequenceRepository.next(key, prefix, tx);
 
   return {
@@ -38,6 +44,11 @@ async function allocate(
     sequence,
     number: `${prefix}/${fy}/${String(sequence).padStart(PAD, '0')}`,
   };
+}
+
+/** A-079 - creates the series `allocate` takes from at `now`, if it is new (see `ensure`). */
+function prepare(prefix: string, series: string, now: Date): Promise<void> {
+  return documentSequenceRepository.ensure(seriesKey(series, now).key, prefix);
 }
 
 export const fulfilmentNumberService = {
@@ -62,6 +73,19 @@ export const fulfilmentNumberService = {
   /** Its own series, taken the same way: a credit note corrects an invoice, it does not replace it. */
   creditNote(now: Date, tx: Prisma.TransactionClient) {
     return allocate(env.CREDIT_NOTE_PREFIX, 'credit-note', now, tx);
+  },
+
+  /**
+   * A-079 - creates the tax-invoice series of `now`'s financial year if it is new, committed on its
+   * own: call it before the transaction that takes the number, never inside it.
+   */
+  prepareInvoice(now: Date) {
+    return prepare(env.INVOICE_NUMBER_PREFIX, 'invoice', now);
+  },
+
+  /** A-079 - the same for the credit-note series. */
+  prepareCreditNote(now: Date) {
+    return prepare(env.CREDIT_NOTE_PREFIX, 'credit-note', now);
   },
 
   looksValidShipment(value: string): boolean {
