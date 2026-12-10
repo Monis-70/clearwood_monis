@@ -31,11 +31,12 @@ describe('the BC register (A-157)', () => {
 
   it('holds every cross-repo ask once, under its own id', () => {
     expect(registerRows().map(([id]) => id)).toEqual([
-      ...Array.from({ length: 64 }, (_, index) => `BC-${index + 1}`),
+      ...Array.from({ length: 74 }, (_, index) => `BC-${index + 1}`),
       'AG-1',
       'AG-2',
       'AG-3',
       'AG-4',
+      'AG-5',
     ]);
   });
 
