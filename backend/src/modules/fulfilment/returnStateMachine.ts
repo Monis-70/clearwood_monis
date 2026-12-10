@@ -56,6 +56,47 @@ export function unitsHeld(
   }
 }
 
+/** One open return as `returnHoldings` reads it (`returnRepository.openForOrder`). */
+export interface OpenReturnFacts {
+  id: string;
+  returnNumber: string;
+  status: string;
+  resolution: string;
+  items: { orderItemId: string; qtyRequested: number; qtyApproved: number; qtyReceived: number }[];
+}
+
+/** What one open return holds of the order's lines now (`unitsHeld`). */
+export interface ReturnHolding {
+  returnId: string;
+  returnNumber: string;
+  /** It will be refunded (resolution REFUND): its units are money its refund will take. */
+  refunds: boolean;
+  lines: { orderItemId: string; qty: number }[];
+}
+
+/**
+ * R-1 (A-186), S-1 - what the order's open returns hold, in the order given (oldest first): the
+ * units each covers now. A return being completed whose refund was raised (under its reference,
+ * one of `raised`) holds nothing more itself: that refund does. A return that holds no unit is left
+ * out.
+ */
+export function returnHoldings(
+  open: readonly OpenReturnFacts[],
+  raised: ReadonlySet<string>,
+): ReturnHolding[] {
+  return open
+    .filter((row) => !raised.has(returnRefundReference(row.returnNumber)))
+    .map((row) => ({
+      returnId: row.id,
+      returnNumber: row.returnNumber,
+      refunds: row.resolution === 'REFUND',
+      lines: row.items
+        .map((item) => ({ orderItemId: item.orderItemId, qty: unitsHeld(row.status, item) }))
+        .filter((line) => line.qty > 0),
+    }))
+    .filter((holding) => holding.lines.length > 0);
+}
+
 /** What `returnableUnits` reads of an order: its lines, parcels, returns and live refunds. */
 export interface ReturnUnitFacts {
   lines: { id: string; qty: number; cancelledQty: number }[];

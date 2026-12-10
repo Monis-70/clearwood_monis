@@ -672,7 +672,8 @@ registry.registerPath({
     'NO SIDE EFFECTS, and no amount is accepted: quantities in, money out. Shows the per-line ' +
     'maths and the reversal plan for every linked account before anything is committed. A refund ' +
     'the calculator refuses (more units than remain, a line not on the order, nothing left) is ' +
-    '422 REFUND_CALCULATION_INVALID, as when it is raised.',
+    '422 REFUND_CALCULATION_INVALID, as when it is raised; a unit an open return holds is 409 ' +
+    'REFUND_UNITS_IN_RETURN, as when it is raised (S-1).',
   security: [{ adminBearer: [] }],
   request: {
     ...orderNumberParam,
@@ -681,6 +682,7 @@ registry.registerPath({
   responses: {
     ...commonErrorResponses,
     200: jsonContent(successBodySchema(refundPreviewResponse), 'Refund preview'),
+    409: jsonContent(errorBodySchema, 'REFUND_UNITS_IN_RETURN'),
   },
 });
 
@@ -700,7 +702,14 @@ registry.registerPath({
     'empty only once every unit has gone back, to return the delivery charge (with its tax) and ' +
     'the rounding left. A-078: a refund no longer changes the order\u2019s `status` - its ' +
     '`paymentStatus` becomes PARTIALLY_REFUNDED or REFUNDED when it is booked - and units not ' +
-    'yet in a parcel are taken off the shipping with it (each item\u2019s `withdrawnQty`).',
+    'yet in a parcel are taken off the shipping with it (each item\u2019s `withdrawnQty`). S-1: a ' +
+    'unit an open return holds is that return\u2019s to refund: asked for here, 409 ' +
+    'REFUND_UNITS_IN_RETURN, "1 unit of {sku} is coming back in return {returnNumber}: refund it ' +
+    'through that return, or cancel that return first. {available} can be refunded here.", ' +
+    'details { orderItemId, sku, requested, available, held, returnId, returnNumber, ' +
+    'returnNumbers, field: "lines.N.qty" }. The units no return holds are refunded, and priced, ' +
+    'as the order stands: a held unit has not come back yet, so it never makes a refund the one ' +
+    'that closes the order (its delivery charge and rounding).',
   security: [{ adminBearer: [] }],
   request: {
     ...orderNumberParam,
@@ -709,6 +718,7 @@ registry.registerPath({
   responses: {
     ...commonErrorResponses,
     201: jsonContent(successBodySchema(anyObject), 'Refund requested'),
+    409: jsonContent(errorBodySchema, 'REFUND_UNITS_IN_RETURN'),
   },
 });
 

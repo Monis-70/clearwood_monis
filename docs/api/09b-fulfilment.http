@@ -222,6 +222,24 @@ Content-Type: application/json
   "reversalPolicy": "PROPORTIONAL"
 }
 
+### 10x. S-1: a refund by hand of a unit an open return holds (step 7a's order while its return is
+### open): 409 REFUND_UNITS_IN_RETURN, "1 unit of {sku} is coming back in return {returnNumber}:
+### refund it through that return, or cancel that return first. {available} can be refunded
+### here.", details { orderItemId, sku, requested, available, held, returnId, returnNumber,
+### returnNumbers, field: "lines.0.qty" }; the preview answers the same. The units no return holds
+### are refunded as usual, priced as the order stands (a held unit has not come back, so it never
+### makes this refund the one that closes the order), and while every unit left is held the
+### order's `allowedActions` offer no REFUND.
+POST {{api}}/admin/orders/{{deliveredOrderNumber}}/refunds
+Content-Type: application/json
+
+{
+  "lines": [{ "orderItemId": "{{deliveredLine}}", "qty": 2 }],
+  "reason": "CUSTOMER_REQUEST",
+  "restock": false,
+  "reversalPolicy": "PROPORTIONAL"
+}
+
 ### ------------------------------- a partly refunded order still ships and delivers (A-078)
 ### For a paid, CONFIRMED order with two lines and no parcel yet. Paste its number and the line to
 ### refund (approve and execute the refund as in 09a).

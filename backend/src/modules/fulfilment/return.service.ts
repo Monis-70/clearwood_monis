@@ -43,9 +43,9 @@ import {
   RETURN_TRANSITIONS,
   returnAllowedActions,
   returnableUnits,
+  returnHoldings,
   returnRefundReference,
   returnWindowClosesAt,
-  unitsHeld,
   withinReturnWindow,
 } from './returnStateMachine';
 import { shippingSettingsService } from './shippingSettings.service';
@@ -178,9 +178,7 @@ async function heldBeforeIn(
 ): Promise<RefundRequestLine[][]> {
   const open = await returnRepository.openForOrder(orderId, tx);
   const at = returnId === null ? -1 : open.findIndex((row) => row.id === returnId);
-  const before = (at < 0 ? open : open.slice(0, at)).filter(
-    (row) => row.id !== returnId && row.resolution === 'REFUND',
-  );
+  const before = (at < 0 ? open : open.slice(0, at)).filter((row) => row.id !== returnId);
   const raised = await refundRepository.referencesIn(
     tx,
     orderId,
@@ -189,14 +187,9 @@ async function heldBeforeIn(
       .map((row) => returnRefundReference(row.returnNumber)),
   );
 
-  return before
-    .filter((row) => !raised.has(returnRefundReference(row.returnNumber)))
-    .map((row) =>
-      row.items
-        .map((item) => ({ orderItemId: item.orderItemId, qty: unitsHeld(row.status, item) }))
-        .filter((line) => line.qty > 0),
-    )
-    .filter((lines) => lines.length > 0);
+  return returnHoldings(before, raised)
+    .filter((holding) => holding.refunds)
+    .map((holding) => holding.lines);
 }
 
 /**

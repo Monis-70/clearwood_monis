@@ -21,10 +21,16 @@ import {
   refundRepository,
   transferReversalRepository,
 } from '../../../repositories/payment.repository';
+import { returnRepository } from '../../../repositories/return.repository';
 import { shipmentRepository } from '../../../repositories/shipment.repository';
 import { AppError } from '../../../utils/AppError';
 import { jsonColumn } from '../../../utils/jsonColumn';
 import { inventoryService } from '../../catalog-admin/inventory.service';
+import {
+  returnHoldings,
+  returnRefundReference,
+  type ReturnHolding,
+} from '../../fulfilment/returnStateMachine';
 import { shipmentService } from '../../fulfilment/shipment.service';
 import {
   refundStatusFromProvider,
@@ -291,6 +297,95 @@ async function syncPaymentStatusIn(
 }
 
 /**
+ * S-1 - what the order's open returns hold (`returnHoldings`), oldest first, read in the caller's
+ * transaction (or, for a preview, as it stands): units coming back, whose refund or replacement is
+ * their return's. A refund raised under a return's reference (`exceptReference`) is that return's
+ * own, and is not held off from itself.
+ */
+async function returnHoldingsIn(
+  db: Prisma.TransactionClient,
+  orderId: string,
+  exceptReference?: string,
+): Promise<ReturnHolding[]> {
+  const open = (await returnRepository.openForOrder(orderId, db)).filter(
+    (row) => returnRefundReference(row.returnNumber) !== exceptReference,
+  );
+  const raised = await refundRepository.referencesIn(
+    db,
+    orderId,
+    open
+      .filter((row) => row.status === 'COMPLETING')
+      .map((row) => returnRefundReference(row.returnNumber)),
+  );
+  return returnHoldings(open, raised);
+}
+
+/** S-1 - the units of one line the open returns hold, and the returns that hold them. */
+function heldOf(
+  holdings: readonly ReturnHolding[],
+  orderItemId: string,
+): { units: number; holders: ReturnHolding[] } {
+  const holders = holdings.filter((holding) =>
+    holding.lines.some((line) => line.orderItemId === orderItemId),
+  );
+  const units = holders.reduce(
+    (total, holding) =>
+      total +
+      holding.lines.reduce(
+        (sum, line) => (line.orderItemId === orderItemId ? sum + line.qty : sum),
+        0,
+      ),
+    0,
+  );
+  return { units, holders };
+}
+
+/**
+ * S-1 - a refund asked for by hand never takes a unit an open return holds: that unit is coming
+ * back, and its refund (or replacement) is the return's. 409 REFUND_UNITS_IN_RETURN names the
+ * return in the way, in words for staff: refund it through that return, or cancel the return first.
+ * The units no return holds are refunded, and priced, as the order stands: a held unit has not come
+ * back yet, so it never lets a refund close the order (its delivery charge, its rounding) early.
+ */
+function refuseHeldUnits(
+  context: RefundOrderContext,
+  holdings: readonly ReturnHolding[],
+  lines: readonly { orderItemId: string; qty: number }[],
+): void {
+  for (const [index, request] of lines.entries()) {
+    const line = context.lines.find((entry) => entry.orderItemId === request.orderItemId);
+    if (!line) continue;
+
+    const { units, holders } = heldOf(holdings, request.orderItemId);
+    const available = Math.max(remainingQty(line) - units, 0);
+    if (units === 0 || request.qty <= available) continue;
+
+    const numbers = holders.map((holding) => holding.returnNumber);
+    const one = numbers.length === 1;
+    const theReturn = one ? 'that return' : 'those returns';
+    throw new AppError(
+      409,
+      'REFUND_UNITS_IN_RETURN',
+      `${units === 1 ? '1 unit' : `${units} units`} of ${line.sku} ${units === 1 ? 'is' : 'are'} ` +
+        `coming back in ${one ? `return ${numbers[0]}` : `returns ${numbers.join(' and ')}`}: ` +
+        `refund ${units === 1 ? 'it' : 'them'} through ${theReturn}, or cancel ${theReturn} ` +
+        `first. ${available === 0 ? 'None' : available} can be refunded here.`,
+      {
+        orderItemId: request.orderItemId,
+        sku: line.sku,
+        requested: request.qty,
+        available,
+        held: units,
+        returnId: holders[0]!.returnId,
+        returnNumber: numbers[0],
+        returnNumbers: numbers,
+        field: `lines.${index}.qty`,
+      },
+    );
+  }
+}
+
+/**
  * A-078 - a refund that failed is no longer live, so the units it took off the shipping are owed
  * again: the order's fulfilment is derived anew, and an order fulfilled without them says it is
  * not (the Phase 3 sweep). Derived state only - a failure here is logged and never hides the
@@ -386,11 +481,13 @@ export const refundService = {
     const order = await orderRepository.findByNumber(orderNumber);
     if (!order) throw AppError.notFound('Order not found');
 
-    // What `request` would allow: refunds still in flight already claim their lines (A-017).
+    // What `request` would allow: refunds still in flight already claim their lines (A-017), and
+    // the units open returns hold are theirs (S-1).
     const context = withOpenClaims(
       toRefundContext(order),
       await refundRepository.openClaims(order.id),
     );
+    refuseHeldUnits(context, await returnHoldingsIn(prisma, order.id), input.lines);
     const computation = computeRefund(context, input);
 
     const transfers = await reversibleTransfers(order.id);
@@ -456,7 +553,8 @@ export const refundService = {
    * D10 - whether a refund can be requested on this order now: nothing blocks it
    * (`blockedReason`), and money is left that no refund still in flight already claims (A-017's
    * open claims, as `request` counts them). Which lines, and how much, the calculator decides per
-   * request.
+   * request. S-1 - and, while a return is open, a unit left that no return holds (or none left at
+   * all, so the delivery charge or the rounding can still go back).
    */
   async refundable(order: OrderWithDetail): Promise<boolean> {
     if ((await this.blockedReason(order)) !== null) return false;
@@ -465,7 +563,18 @@ export const refundService = {
       toRefundContext(order),
       await refundRepository.openClaims(order.id),
     );
-    return context.paidPaise - context.refundedPaise - (context.refundReservedPaise ?? 0) > 0;
+    if (context.paidPaise - context.refundedPaise - (context.refundReservedPaise ?? 0) <= 0) {
+      return false;
+    }
+    // Only a return under way holds units, and only it keeps the order RETURN_REQUESTED (A-048).
+    if (order.status !== 'RETURN_REQUESTED') return true;
+
+    const holdings = await returnHoldingsIn(prisma, order.id);
+    const left = context.lines.filter((line) => remainingQty(line) > 0);
+    return (
+      left.length === 0 ||
+      left.some((line) => remainingQty(line) > heldOf(holdings, line.orderItemId).units)
+    );
   },
 
   /**
@@ -486,7 +595,8 @@ export const refundService = {
    * R-1 (A-186) - a return's refund is priced as the return was: `held` reads, in this request's
    * transaction, the units of the order's returns still open before it, which its price counts as
    * taken (`withHeldReturns`); `noteFor` words the refund's note from what it computed (a return
-   * says so when that is not what was approved).
+   * says so when that is not what was approved). S-1 - any other refund (staff's, by hand) never
+   * takes a unit an open return holds (409 REFUND_UNITS_IN_RETURN names the return).
    */
   async request(
     orderNumber: string,
@@ -528,6 +638,14 @@ export const refundService = {
           toRefundContext(order),
           await refundRepository.openClaims(order.id, tx),
         );
+        if (!options.held) {
+          // S-1 - a refund asked for by hand leaves what open returns hold to them.
+          refuseHeldUnits(
+            claimed,
+            await returnHoldingsIn(tx, order.id, options.clientReference),
+            input.lines,
+          );
+        }
         const context = options.held
           ? withHeldReturns(claimed, await options.held(tx), {
               ...(input.includeShipping === undefined

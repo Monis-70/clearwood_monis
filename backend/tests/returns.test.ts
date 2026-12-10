@@ -12,6 +12,7 @@ import { returnService } from '../src/modules/fulfilment/return.service';
 import { shipmentService } from '../src/modules/fulfilment/shipment.service';
 import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
+import { orderService } from '../src/modules/orders/order.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { lineTaxParts } from '../src/modules/payments/refund/refundCalculator';
@@ -141,13 +142,15 @@ beforeAll(async () => {
 describe('raising a return', () => {
   it('prices the units from the frozen order lines, as their refund will (A-186)', async () => {
     const order = await deliveredOrder(3);
+    // What refunding two units pays, read while no return holds them (S-1: once one does, a
+    // refund by hand cannot take them).
+    const refund = await refundPreview(order, 2);
     const request = await raiseReturn(order, 2);
 
     expect(request.status).toBe('REQUESTED');
     expect(request.items).toHaveLength(1);
     expect(request.items[0]!.qtyRequested).toBe(2);
 
-    const refund = await refundPreview(order, 2);
     expect(refund.totalPaise).toBeGreaterThan(0);
     expect(request.items[0]!.refundableAmountPaise).toBe(refund.lines[0]!.amountPaise);
     expect(request.items[0]!.refundableTaxPaise).toBe(refund.lines[0]!.taxPaise);
@@ -1106,8 +1109,10 @@ describe("a return's amounts are its refund's, paisa for paisa (A-186)", () => {
   }
 
   it('re-prices a refund that cannot be what was approved, and tells staff why (R-1)', async () => {
-    // Two of the three approved units arrived: the refund pays for those two.
+    // Two of the three approved units arrived: the refund pays for those two, what refunding two
+    // units pays while no return holds them (read first: S-1).
     const order = await deliveredOrder(3);
+    const owed = (await refundPreview(order, 2)).totalPaise;
     const short = await raiseReturn(order, 3, ADMIN);
     const approved = await approveAll(short.returnNumber);
     await returnService.markReceived(short.returnNumber, ADMIN);
@@ -1126,7 +1131,6 @@ describe("a return's amounts are its refund's, paisa for paisa (A-186)", () => {
       },
       ADMIN,
     );
-    const owed = (await refundPreview(order, 2)).totalPaise;
     expect(owed).toBeGreaterThan(0);
     expect(owed).toBeLessThan(approved.approvedAmountPaise);
 
@@ -1184,6 +1188,109 @@ describe("a return's amounts are its refund's, paisa for paisa (A-186)", () => {
       reasonNote: `Return ${whole.returnNumber}`,
     });
     expect((await completionAudit(whole.id)).severity).toBe('INFO');
+  });
+});
+
+/* ------------------------------- S-1: a refund by hand leaves what an open return holds */
+
+describe('a refund by hand never takes a unit an open return holds (S-1)', () => {
+  /**
+   * A refund staff ask for by hand, as `POST /admin/orders/{orderNumber}/refunds` does, leaving the
+   * delivery charge to the calculator (it goes back with a refund that closes the order).
+   */
+  const byHand = (order: PaidOrderFixture, qty: number) => ({
+    lines: [{ orderItemId: order.itemId, qty }],
+    reason: 'CUSTOMER_REQUEST' as const,
+    restock: false,
+    reversalPolicy: 'PROPORTIONAL' as const,
+  });
+
+  it('refuses the units a return holds by naming it, and refunds the rest as the order stands', async () => {
+    const order = await deliveredOrder(3);
+    const { sku } = await prisma.orderItem.findUniqueOrThrow({ where: { id: order.itemId } });
+    // Every unit of the line back, the rounding with the last of them (no delivery charge).
+    const whole = (await refundPreview(order, 3)).totalPaise;
+    const held = await raiseReturn(order, 1, ADMIN);
+    const approved = await approveAll(held.returnNumber);
+    expect(approved.approvedAmountPaise).toBeGreaterThan(0);
+
+    const refused = {
+      statusCode: 409,
+      code: 'REFUND_UNITS_IN_RETURN',
+      message:
+        `1 unit of ${sku} is coming back in return ${held.returnNumber}: refund it through that ` +
+        'return, or cancel that return first. 2 can be refunded here.',
+      details: {
+        returnId: held.id,
+        returnNumber: held.returnNumber,
+        requested: 3,
+        available: 2,
+        held: 1,
+        field: 'lines.0.qty',
+      },
+    };
+    await expect(
+      refundService.request(order.orderNumber, byHand(order, 3), ADMIN),
+    ).rejects.toMatchObject(refused);
+    await expect(refundService.preview(order.orderNumber, byHand(order, 3))).rejects.toMatchObject(
+      refused,
+    );
+    expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(0);
+
+    // The two units still with the customer are staff's to refund by hand, as the order stands:
+    // the unit coming back is not back yet, so this refund does not close the order - no delivery
+    // charge, no rounding.
+    const rest = await refundService.request(order.orderNumber, byHand(order, 2), ADMIN);
+    expect(rest.items).toEqual([expect.objectContaining({ orderItemId: order.itemId, qty: 2 })]);
+    expect(rest).toMatchObject({ shippingPaise: 0, roundingPaise: 0 });
+
+    // The return, completed after it, takes what is left: no unit and no paisa goes back twice.
+    // The refund by hand took the line's top shares, so (R-1) the return's refund says so when
+    // that moved it off what was approved.
+    await returnService.markReceived(held.returnNumber, ADMIN);
+    await returnService.inspect(
+      held.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: held.items[0]!.id,
+            qtyReceived: 1,
+            condition: 'RESELLABLE',
+            restock: false,
+          },
+        ],
+      },
+      ADMIN,
+    );
+    const completed = await returnService.complete(held.returnNumber, ADMIN);
+    const paid = await prisma.refund.findUniqueOrThrow({ where: { id: completed.refundId! } });
+    expect(rest.amountPaise + paid.amountPaise).toBe(whole);
+    expect(paid.reasonNote).toBe(
+      paid.amountPaise === approved.approvedAmountPaise
+        ? `Return ${held.returnNumber}`
+        : `Return ${held.returnNumber}: this refund is ${formatINR(paid.amountPaise)}, not the ` +
+            `${formatINR(approved.approvedAmountPaise)} approved, because the order's other ` +
+            'returns or refunds changed after the approval: its units are priced as the order ' +
+            'stands now.',
+    );
+  });
+
+  it('offers no refund by hand while every unit left is in an open return', async () => {
+    const actionsOf = async (order: PaidOrderFixture) =>
+      ((await orderService.detailForAdmin(order.orderId)).allowedActions ?? []).map(
+        (entry) => entry.action,
+      );
+
+    const order = await deliveredOrder(1);
+    // G1: offered while the unit is with the customer.
+    expect(await actionsOf(order)).toContain('REFUND');
+
+    await raiseReturn(order, 1, ADMIN);
+    expect(await actionsOf(order)).not.toContain('REFUND');
+    await expect(
+      refundService.request(order.orderNumber, byHand(order, 1), ADMIN),
+    ).rejects.toMatchObject({ code: 'REFUND_UNITS_IN_RETURN', details: { available: 0 } });
   });
 });
 
