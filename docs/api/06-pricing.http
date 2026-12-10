@@ -66,7 +66,10 @@ Content-Type: application/json
 ### 7. Serviceability — a served metro pincode
 GET {{api}}/shipping/serviceability/400001
 
-### 8. Serviceability — an unserved pincode
+### 8. Serviceability — an unserved pincode: no row or range of its own, so the default zone
+### answers (matchedBy DEFAULT): the active zone with the highest `priority` number, the oldest of
+### equal ones (REST_OF_INDIA, 100, in the seed). A zone added later with 100, a new zone's default,
+### does not take its place; give a zone a higher number to make it the default.
 GET {{api}}/shipping/serviceability/999999
 
 ### 9. Serviceability — a malformed pincode (expect 422)

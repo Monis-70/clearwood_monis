@@ -177,6 +177,43 @@ describe('shipping serviceability', () => {
     expect(unknown.body.data.matchedBy).toBe('DEFAULT');
   });
 
+  it('keeps the default zone when a new active zone takes the same priority (zone-fallback)', async () => {
+    const fallbackOf = async () =>
+      (await request(app).get('/api/v1/shipping/serviceability/999999')).body.data as {
+        matchedBy: string;
+        zoneCode: string | null;
+      };
+    expect(await fallbackOf()).toMatchObject({ matchedBy: 'DEFAULT', zoneCode: 'REST_OF_INDIA' });
+    const restOfIndia = await prisma.shippingZone.findUniqueOrThrow({
+      where: { code: 'REST_OF_INDIA' },
+    });
+
+    const twin = await as(superAdmin)
+      .post('/api/v1/admin/pricing/shipping-zones')
+      .send({
+        code: `TWIN_${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+        name: 'Same priority',
+        priority: restOfIndia.priority,
+      });
+    expect(twin.status, JSON.stringify(twin.body)).toBe(201);
+    try {
+      expect(await fallbackOf()).toMatchObject({ matchedBy: 'DEFAULT', zoneCode: 'REST_OF_INDIA' });
+
+      // The highest number is what makes a zone the default.
+      const raised = await as(superAdmin)
+        .patch(`/api/v1/admin/pricing/shipping-zones/${twin.body.data.id}`)
+        .send({ priority: restOfIndia.priority + 1, version: twin.body.data.version });
+      expect(raised.status, JSON.stringify(raised.body)).toBe(200);
+      expect(await fallbackOf()).toMatchObject({
+        matchedBy: 'DEFAULT',
+        zoneCode: twin.body.data.code,
+      });
+    } finally {
+      await as(superAdmin).delete(`/api/v1/admin/pricing/shipping-zones/${twin.body.data.id}`);
+    }
+    expect(await fallbackOf()).toMatchObject({ matchedBy: 'DEFAULT', zoneCode: 'REST_OF_INDIA' });
+  });
+
   it('rejects a malformed pincode with 422', async () => {
     expect((await request(app).get('/api/v1/shipping/serviceability/12ab')).status).toBe(422);
   });
