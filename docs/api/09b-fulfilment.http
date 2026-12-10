@@ -159,6 +159,18 @@ Content-Type: application/json
 
 { "pickupBy": "Our van", "pickupAt": "2026-12-12T10:30" }
 
+### 7c1. A-048: while the return is open, the order is its returns' to move. Setting it DELIVERED
+### by hand answers 409 RETURN_OPEN, "Return {returnNumber} is open: cancel or reject it first.",
+### with details { from, to, returnId, returnNumber, allowed: [], field: "status" }, and the order's
+### `allowedActions` offer no CHANGE_STATUS. (An order left RETURN_REQUESTED with no return open
+### can still be set DELIVERED.) Paste the order's id.
+@deliveredOrderId = paste-the-order-id
+
+POST {{api}}/admin/orders/{{deliveredOrderId}}/status
+Content-Type: application/json
+
+{ "status": "DELIVERED" }
+
 ### 7d. D2: the customer rang back and keeps the goods. Until they are received (CANCEL in the
 ### return's `allowedActions`) the return is CANCELLED, audited as a warning with the note, and the
 ### order goes back to DELIVERED (or RETURNED, when an earlier return of it was completed). After

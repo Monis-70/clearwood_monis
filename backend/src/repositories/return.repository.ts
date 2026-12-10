@@ -127,6 +127,28 @@ export const returnRepository = {
     };
   },
 
+  /**
+   * The order's returns still open, oldest first (in the order they were raised), with what each
+   * line asked for, was approved and arrived (`unitsHeld` decides which one it holds). Read in the
+   * caller's transaction, under the order's lock, by what must not contradict them: the order's
+   * status set by hand (A-048) and the price of a return raised after them (A-186).
+   */
+  openForOrder(orderId: string, db: Prisma.TransactionClient = prisma) {
+    return db.returnRequest.findMany({
+      where: { orderId, status: { notIn: CLOSED_STATUSES } },
+      orderBy: [{ createdAt: 'asc' }, { returnNumber: 'asc' }],
+      select: {
+        id: true,
+        returnNumber: true,
+        status: true,
+        resolution: true,
+        items: {
+          select: { orderItemId: true, qtyRequested: true, qtyApproved: true, qtyReceived: true },
+        },
+      },
+    });
+  },
+
   /** A-043 - the refunds the order's returns raised: their units came back to us. */
   async refundIdsForOrder(orderId: string, tx: Prisma.TransactionClient): Promise<string[]> {
     const rows = await tx.returnRequest.findMany({

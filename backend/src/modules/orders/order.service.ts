@@ -45,7 +45,7 @@ import type { PriceBreakdown, PriceComponent } from '@shared/types/pricing';
 import { API_PREFIX } from '@shared/constants';
 
 import { prisma } from '../../config/prisma';
-import { outbox } from '../../events/outbox';
+import { outbox, type OutboxTx } from '../../events/outbox';
 import {
   CANCELLATION_REFUND_SUFFIX,
   orderRepository,
@@ -58,7 +58,7 @@ import {
   refundRepository,
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
-import type { ReturnWithDetail } from '../../repositories/return.repository';
+import { returnRepository, type ReturnWithDetail } from '../../repositories/return.repository';
 import { AppError } from '../../utils/AppError';
 import { type StatusActor } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
@@ -107,6 +107,38 @@ function routeFor(action: keyof typeof STATUS_ACTION_MESSAGES, order: OrderWithD
     case 'CANCEL':
       return `POST ${API_PREFIX}/admin/orders/${order.id}/cancel`;
   }
+}
+
+/**
+ * A-048 - an order with a return open is its returns' to move: set by hand to DELIVERED, it would
+ * read "Delivered" with goods on their way back until the return's next step moved it again. Asked
+ * in the status change's transaction, after its compare-and-set took the order's row, which a
+ * raise locks first: a return raised meanwhile is seen (S3). The repair of an order left
+ * RETURN_REQUESTED with no return open stays.
+ */
+async function refuseWhileReturnOpen(
+  tx: OutboxTx,
+  orderId: string,
+  from: OrderStatus,
+  to: OrderStatus,
+): Promise<void> {
+  const [open] = await returnRepository.openForOrder(orderId, tx);
+  if (!open) return;
+
+  throw new AppError(
+    409,
+    'RETURN_OPEN',
+    `Return ${open.returnNumber} is open: cancel or reject it first.`,
+    {
+      from,
+      to,
+      returnId: open.id,
+      returnNumber: open.returnNumber,
+      // Nothing this endpoint sets moves an order whose return is open.
+      allowed: [],
+      field: 'status',
+    },
+  );
 }
 
 /**
@@ -670,7 +702,8 @@ export const orderService = {
    * path that also releases or returns the stock and moves the money; set here they would only
    * have changed a word. So do the return statuses, which a return's steps set (A-047). Those
    * answer 422 STATUS_REQUIRES_ACTION naming the route to use, and a refused step lists only what
-   * this endpoint can set.
+   * this endpoint can set. A-048 - while one of its returns is open, an order is not moved by hand
+   * at all: 409 RETURN_OPEN names the return (`refuseWhileReturnOpen`).
    */
   async setStatusForAdmin(
     id: string,
@@ -709,6 +742,9 @@ export const orderService = {
         // both; false keeps the whole entry the team's.
         isCustomerVisible: input.isCustomerVisible !== false,
         noteIsCustomerVisible: input.isCustomerVisible === true,
+        ...(from === 'RETURN_REQUESTED'
+          ? { within: (tx: OutboxTx) => refuseWhileReturnOpen(tx, order.id, from, to) }
+          : {}),
       });
       return {
         order: this.toDto(updated, undefined, await refundRepository.forOrder(updated.id), 'STAFF'),
@@ -912,7 +948,11 @@ export const orderService = {
   ): Promise<OrderAllowedAction[]> {
     const actions: OrderAllowedAction[] = [];
 
-    const toStatuses = settableNow(order);
+    // A-048 - an order with a return open is its returns' to move: nothing is set by hand.
+    const returnOpen =
+      order.status === 'RETURN_REQUESTED' &&
+      (await returnRepository.openForOrder(order.id)).length > 0;
+    const toStatuses = returnOpen ? [] : settableNow(order);
     if (toStatuses.length > 0) actions.push({ action: 'CHANGE_STATUS', toStatuses });
     if (cancelDecision(order).cancellable) actions.push({ action: 'CANCEL' });
     if (await refundService.refundable(order)) actions.push({ action: 'REFUND' });

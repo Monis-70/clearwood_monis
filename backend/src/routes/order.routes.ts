@@ -642,6 +642,10 @@ registry.registerPath({
     'PARTIALLY_REFUNDED answers 422 STATUS_REQUIRES_ACTION with details { from, to, action: ' +
     "CANCEL | REFUND, use: 'POST <route>', allowed }. So does RETURN_REQUESTED or RETURNED " +
     '(action RETURN, use: the raise-a-return route): only a return moves an order there (A-047). ' +
+    'While one of its returns is open, an order is not moved by hand at all (A-048): 409 ' +
+    'RETURN_OPEN, "Return {returnNumber} is open: cancel or reject it first.", details { from, ' +
+    'to, returnId, returnNumber, allowed: [], field: "status" }; `allowedActions` then offers no ' +
+    'CHANGE_STATUS. An order left RETURN_REQUESTED with no return open can still be set DELIVERED. ' +
     'A refused step answers 409 ' +
     'INVALID_ORDER_TRANSITION whose details.allowed lists only what this endpoint can set. ' +
     'The steps back (READY_TO_SHIP, SHIPPED or OUT_FOR_DELIVERY to an earlier fulfilment status) ' +
@@ -656,7 +660,7 @@ registry.registerPath({
   },
   responses: {
     200: jsonContent(successBodySchema(orderSchema), 'Order'),
-    409: jsonContent(errorBodySchema, 'INVALID_ORDER_TRANSITION, ORDER_CHANGED'),
+    409: jsonContent(errorBodySchema, 'INVALID_ORDER_TRANSITION, ORDER_CHANGED, RETURN_OPEN'),
     ...commonErrorResponses,
     422: jsonContent(errorBodySchema, 'VALIDATION_ERROR, STATUS_REQUIRES_ACTION'),
   },

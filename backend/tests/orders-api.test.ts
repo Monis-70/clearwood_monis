@@ -2319,6 +2319,134 @@ describe('the admin status endpoint leaves cancel, refund and expiry to their ow
     expect((await statusOf(order.orderId)).status).toBe('RETURN_REQUESTED');
   });
 
+  /** A paid order of two stools, delivered by hand, with one stool's return raised by staff. */
+  async function withOpenReturn() {
+    const order = await placeOrder({ slug: 'mahseer-counter-stool', qty: 2 });
+    await payFor(order);
+    for (const status of ['PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'DELIVERED']) {
+      const moved = await setStatus(order.orderId, status);
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    }
+    const item = await prisma.orderItem.findFirstOrThrow({ where: { orderId: order.orderId } });
+    const raised = await returnService.create(
+      order.orderNumber,
+      { reason: 'DEFECTIVE', resolution: 'REFUND', items: [{ orderItemId: item.id, qty: 1 }] },
+      { actorType: 'ADMIN', actorId: null },
+    );
+    return { order, item, raised };
+  }
+
+  /** What the admin's status picker offers now (D10). */
+  async function offered(orderId: string): Promise<string[]> {
+    const detail = await as(orderManager).get(`${API}/admin/orders/${orderId}`);
+    expect(detail.status, JSON.stringify(detail.body)).toBe(200);
+    const actions = detail.body.data.allowedActions as { action: string; toStatuses?: string[] }[];
+    return actions.find((entry) => entry.action === 'CHANGE_STATUS')?.toStatuses ?? [];
+  }
+
+  it('refuses DELIVERED by hand while a return is open, and keeps the repair for an order with none (A-048)', async () => {
+    const { order, raised } = await withOpenReturn();
+    expect((await statusOf(order.orderId)).status).toBe('RETURN_REQUESTED');
+
+    // Not offered while the return is open, and refused when asked for anyway.
+    expect(await offered(order.orderId)).not.toContain('DELIVERED');
+    const refused = await setStatus(order.orderId, 'DELIVERED');
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error).toMatchObject({
+      code: 'RETURN_OPEN',
+      message: `Return ${raised.returnNumber} is open: cancel or reject it first.`,
+      details: {
+        from: 'RETURN_REQUESTED',
+        to: 'DELIVERED',
+        returnId: raised.id,
+        returnNumber: raised.returnNumber,
+        allowed: [],
+        field: 'status',
+      },
+    });
+    expect((await statusOf(order.orderId)).status).toBe('RETURN_REQUESTED');
+    expect(
+      await prisma.orderStatusHistory.count({
+        where: { orderId: order.orderId, fromStatus: 'RETURN_REQUESTED' },
+      }),
+    ).toBe(0);
+
+    // An order an earlier release left RETURN_REQUESTED with no return open can still be put right.
+    await returnService.reject(
+      raised.returnNumber,
+      { reason: 'Outside the policy' },
+      { actorType: 'ADMIN', actorId: null },
+    );
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { status: 'RETURN_REQUESTED' },
+    });
+    expect(await offered(order.orderId)).toEqual(['DELIVERED']);
+    const repaired = await setStatus(order.orderId, 'DELIVERED');
+    expect(repaired.status, JSON.stringify(repaired.body)).toBe(200);
+    expect((await statusOf(order.orderId)).status).toBe('DELIVERED');
+  });
+
+  it('sees a return raised while DELIVERED is being set by hand (A-048, S3: the order is locked)', async () => {
+    const { order, item, raised } = await withOpenReturn();
+    // An order RETURN_REQUESTED with no return open, as an earlier release could leave it.
+    await returnService.reject(
+      raised.returnNumber,
+      { reason: 'Outside the policy' },
+      { actorType: 'ADMIN', actorId: null },
+    );
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { status: 'RETURN_REQUESTED' },
+    });
+
+    // The raise holds the order's lock until the status change has decided it may go ahead and
+    // is waiting at its compare-and-set; then the raise commits, and the change must see it.
+    let atCompareAndSet!: () => void;
+    const reached = new Promise<void>((resolve) => (atCompareAndSet = resolve));
+    let holdingLock!: () => void;
+    const locked = new Promise<void>((resolve) => (holdingLock = resolve));
+    const realTransition = orderRepository.transitionStatus.bind(orderRepository);
+    vi.spyOn(orderRepository, 'transitionStatus').mockImplementation(
+      (id, fromStatus, data, expected, tx) => {
+        if (id === order.orderId && data.status === 'DELIVERED') atCompareAndSet();
+        return realTransition(id, fromStatus, data, expected, tx);
+      },
+    );
+    const realNumber = fulfilmentNumberService.return.bind(fulfilmentNumberService);
+    vi.spyOn(fulfilmentNumberService, 'return').mockImplementation(async (now) => {
+      holdingLock();
+      await Promise.race([reached, new Promise((resolve) => setTimeout(resolve, 3_000))]);
+      return realNumber(now);
+    });
+
+    try {
+      const raising = returnService.create(
+        order.orderNumber,
+        { reason: 'DEFECTIVE', resolution: 'REFUND', items: [{ orderItemId: item.id, qty: 1 }] },
+        { actorType: 'ADMIN', actorId: null },
+      );
+      await locked;
+      const [delivered, again] = await Promise.all([
+        setStatus(order.orderId, 'DELIVERED'),
+        raising,
+      ]);
+
+      expect(delivered.status, JSON.stringify(delivered.body)).toBe(409);
+      expect(delivered.body.error).toMatchObject({
+        code: 'RETURN_OPEN',
+        details: { returnNumber: again.returnNumber },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect((await statusOf(order.orderId)).status).toBe('RETURN_REQUESTED');
+    expect(
+      await prisma.returnRequest.count({ where: { orderId: order.orderId, status: 'REQUESTED' } }),
+    ).toBe(1);
+  });
+
   it('refuses EXPIRED, PAYMENT_FAILED and CANCELLED on an unpaid order, which keeps its hold', async () => {
     const order = await placeOrder({ slug: 'mahseer-counter-stool' });
 
