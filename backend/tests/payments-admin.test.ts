@@ -4,6 +4,7 @@ import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 
@@ -488,7 +489,8 @@ describe('split rules', () => {
 
 describe("the needs-attention queue's words", () => {
   interface AttentionEntry {
-    id: string;
+    id?: string;
+    orderId: string | null;
     kind: string;
     reason: string;
   }
@@ -544,6 +546,58 @@ describe("the needs-attention queue's words", () => {
         kind: 'TRANSFER_FAILED',
         reason: `Razorpay refused this Route transfer to ${account.key}. ${then}`,
       }),
+    ]);
+  });
+
+  it('ends the first sentence of every other reason quoting a cause with one full stop (the class)', async () => {
+    const { order, legs } = await refusedLegs('reversals', [null]);
+    const cause = 'Deadlock found when trying to get lock.';
+
+    const reversal = await prisma.transferReversal.create({
+      data: {
+        paymentTransferId: legs[0]!.id,
+        amountPaise: 5_000,
+        status: 'FAILED',
+        errorDescription: 'The reversal amount exceeds the transfer.',
+      },
+    });
+    const event = await prisma.webhookEvent.create({
+      data: {
+        provider: 'RAZORPAY',
+        providerEventId: `evt_words_${TAG}`,
+        eventType: 'payment.captured',
+        signatureValid: true,
+        payloadJson: '{}',
+        status: 'FAILED',
+        attempts: env.WEBHOOK_MAX_ATTEMPTS,
+        errorMessage: cause,
+        relatedEntityType: 'Order',
+        relatedEntityId: order.orderId,
+      },
+    });
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: {
+        followUpAt: new Date(Date.now() + 60 * 60_000),
+        followUpAttempts: 3,
+        followUpError: cause,
+      },
+    });
+
+    const queue = dataOf<{
+      reversals: AttentionEntry[];
+      webhooks: AttentionEntry[];
+      orders: AttentionEntry[];
+    }>(await as(superAdmin).get('/attention'));
+
+    expect([
+      queue.reversals.find((entry) => entry.id === reversal.id)?.reason,
+      queue.webhooks.find((entry) => entry.id === event.id)?.reason,
+      queue.orders.find((entry) => entry.orderId === order.orderId)?.reason,
+    ]).toEqual([
+      "Razorpay refused to take this partner's share back: The reversal amount exceeds the transfer. Retry it once the cause is fixed.",
+      `Razorpay's payment.captured event failed on every attempt: ${cause} Fix the cause, then replay it.`,
+      `What follows this order's confirmation (its stock, its Route transfers, the confirmation email) has failed 3 times: ${cause} It keeps retrying on its own; fix the cause.`,
     ]);
   });
 });

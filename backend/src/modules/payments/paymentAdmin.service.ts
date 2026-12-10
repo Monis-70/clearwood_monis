@@ -88,9 +88,9 @@ function attentionScope(viewer: AttentionViewer): { realms: AuthRealm[]; destina
 }
 
 /**
- * An attention reason's first sentence: what happened, then the provider's own words after a
- * colon, ended by one full stop - "…activated yet. Check…", never "…activated yet.. Check…". Words
- * that already end a sentence keep their own ending.
+ * An attention reason's first sentence: what happened, then the words of its cause (Razorpay's, or
+ * the error the system kept) after a colon, ended by one full stop - "…activated yet. Check…",
+ * never "…activated yet.. Check…". Words that already end a sentence keep their own ending.
  */
 function sentenceWith(text: string, cause: string | null): string {
   const said = cause?.trim();
@@ -399,7 +399,7 @@ export const paymentAdminService = {
         error: reversal.errorDescription,
         reason:
           reversal.status === 'FAILED'
-            ? `Razorpay refused to take this partner's share back${reversal.errorDescription ? `: ${reversal.errorDescription}` : ''}. Retry it once the cause is fixed.`
+            ? `${sentenceWith("Razorpay refused to take this partner's share back", reversal.errorDescription)} Retry it once the cause is fixed.`
             : "Razorpay never answered this reversal of a partner's share. Reconciliation reads it back; nothing to do unless it stays here.",
         canRetry: reversal.status === 'FAILED',
       })),
@@ -446,7 +446,7 @@ export const paymentAdminService = {
           eventType: event.eventType,
           attempts: event.attempts,
           error: event.errorMessage,
-          reason: `Razorpay's ${event.eventType} event failed on every attempt${event.errorMessage ? `: ${event.errorMessage}` : ''}. Fix the cause, then replay it.`,
+          reason: `${sentenceWith(`Razorpay's ${event.eventType} event failed on every attempt`, event.errorMessage)} Fix the cause, then replay it.`,
           canRetry: true,
         };
       }),
@@ -458,7 +458,7 @@ export const paymentAdminService = {
         paymentStatus: order.paymentStatus as PaymentStatus,
         followUpAttempts: order.followUpAttempts,
         error: order.followUpError,
-        reason: `What follows this order's confirmation (its stock, its Route transfers, the confirmation email) has failed ${order.followUpAttempts} times${order.followUpError ? `: ${order.followUpError}` : ''}. It keeps retrying on its own; fix the cause.`,
+        reason: `${sentenceWith(`What follows this order's confirmation (its stock, its Route transfers, the confirmation email) has failed ${order.followUpAttempts} times`, order.followUpError)} It keeps retrying on its own; fix the cause.`,
         canRetry: false,
       })),
       cod: uncollected.map((order) => {
