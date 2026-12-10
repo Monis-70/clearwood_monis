@@ -173,8 +173,10 @@ Content-Type: application/json
 
 ### 7d. D2: the customer rang back and keeps the goods. Until they are received (CANCEL in the
 ### return's `allowedActions`) the return is CANCELLED, audited as a warning with the note, and the
-### order goes back to DELIVERED (or RETURNED, when an earlier return of it was completed). After
-### the goods are received: 409 RETURN_TRANSITION_INVALID.
+### order goes back to DELIVERED (or RETURNED, when an earlier return of it was completed); that
+### move's timeline entry reads "{returnNumber} cancelled" and is the team's, never shown to the
+### shopper (A-048: only a raise and a completion are). After the goods are received: 409
+### RETURN_TRANSITION_INVALID.
 POST {{api}}/admin/returns/{{raisedReturnNumber}}/cancel
 Content-Type: application/json
 

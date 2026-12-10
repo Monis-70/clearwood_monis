@@ -542,6 +542,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/returns/{returnNumber}/reject`,
   tags: ['Admin returns'],
   summary: 'Admin: reject a return',
+  description:
+    'With the order\u2019s move it causes, in one transaction: back to DELIVERED when no other ' +
+    'return is open, or RETURNED when one was completed. That move\u2019s timeline entry reads ' +
+    '"{returnNumber} rejected" and is the team\u2019s, never shown to the shopper (A-048).',
   security: [{ adminBearer: [] }],
   request: {
     ...returnNumberParam,
@@ -618,7 +622,8 @@ registry.registerPath({
     'PICKUP_SCHEDULED, IN_TRANSIT). Later, or twice, 409 RETURN_TRANSITION_INVALID; decided on a ' +
     'status someone changed since, 409 RETURN_CHANGED. In one transaction with its audit row ' +
     '(WARNING, with `note`) and the order\u2019s move: back to DELIVERED when no other return is ' +
-    'open, or RETURNED when one was completed.',
+    'open, or RETURNED when one was completed. That move\u2019s timeline entry reads ' +
+    '"{returnNumber} cancelled" and is the team\u2019s, never shown to the shopper (A-048).',
   security: [{ adminBearer: [] }],
   request: {
     ...returnNumberParam,

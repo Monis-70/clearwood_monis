@@ -594,3 +594,103 @@ describe('staff cancel a return the customer no longer sends (D2)', () => {
     expect((await returnRepository.findById(raised.id))!.status).toBe('RECEIVED');
   });
 });
+
+/* ------------------------------- A-048: the order's timeline says what a step did */
+
+describe("the order's timeline says what each return step did (A-048)", () => {
+  /** Approve, receive, inspect and complete every unit of a return. */
+  async function completeAll(returnNumber: string) {
+    const approved = await returnService.approve(returnNumber, { schedulePickup: false }, STAFF);
+    await returnService.markReceived(returnNumber, STAFF);
+    await returnService.inspect(
+      returnNumber,
+      {
+        refundNow: false,
+        items: approved.items.map((item) => ({
+          returnItemId: item.id,
+          qtyReceived: item.qtyApproved,
+          condition: 'RESELLABLE' as const,
+          restock: false,
+        })),
+      },
+      STAFF,
+    );
+    return returnService.complete(returnNumber, STAFF);
+  }
+
+  /** The order's moves its returns made, oldest first, as its timeline holds them. */
+  async function returnMoves(orderId: string) {
+    const rows = await prisma.orderStatusHistory.findMany({
+      where: { orderId },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { fromStatus: true, toStatus: true, note: true, isCustomerVisible: true },
+    });
+    return rows.slice(rows.findIndex((row) => row.toStatus === 'RETURN_REQUESTED'));
+  }
+
+  for (const close of ['rejected', 'cancelled'] as const) {
+    it(`tells the shopper a return was completed only when it was, never when another is ${close}`, async () => {
+      const order = await deliveredOrder(3);
+      const first = await raise(order, 1);
+      await completeAll(first.returnNumber);
+      const second = await raise(order, 1);
+
+      const closed =
+        close === 'rejected'
+          ? await post(`/returns/${enc(second.returnNumber)}/reject`, { reason: 'Not ours' })
+          : await post(`/returns/${enc(second.returnNumber)}/cancel`, {});
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      expect((await orderRepository.findById(order.orderId))!.status).toBe('RETURNED');
+
+      expect(await returnMoves(order.orderId)).toEqual([
+        {
+          fromStatus: 'DELIVERED',
+          toStatus: 'RETURN_REQUESTED',
+          note: `${first.returnNumber} raised`,
+          isCustomerVisible: true,
+        },
+        {
+          fromStatus: 'RETURN_REQUESTED',
+          toStatus: 'RETURNED',
+          note: `${first.returnNumber} completed`,
+          isCustomerVisible: true,
+        },
+        {
+          fromStatus: 'RETURNED',
+          toStatus: 'RETURN_REQUESTED',
+          note: `${second.returnNumber} raised`,
+          isCustomerVisible: true,
+        },
+        // The order is RETURNED again because the first came back: the second's end is the team's
+        // to read here, and the shopper's returns list says it in its own words.
+        {
+          fromStatus: 'RETURN_REQUESTED',
+          toStatus: 'RETURNED',
+          note: `${second.returnNumber} ${close}`,
+          isCustomerVisible: false,
+        },
+      ]);
+    });
+  }
+
+  it('says which return was rejected when the order is delivered again', async () => {
+    const order = await deliveredOrder(1);
+    const raised = await raise(order, 1);
+    await reject(raised.returnNumber, 'Outside the policy');
+
+    expect(await returnMoves(order.orderId)).toEqual([
+      {
+        fromStatus: 'DELIVERED',
+        toStatus: 'RETURN_REQUESTED',
+        note: `${raised.returnNumber} raised`,
+        isCustomerVisible: true,
+      },
+      {
+        fromStatus: 'RETURN_REQUESTED',
+        toStatus: 'DELIVERED',
+        note: `${raised.returnNumber} rejected`,
+        isCustomerVisible: false,
+      },
+    ]);
+  });
+});

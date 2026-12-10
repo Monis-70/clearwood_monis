@@ -161,24 +161,56 @@ const RETURN_FOLLOWING_STATUSES: OrderStatus[] = [
   'RETURNED',
 ];
 
-/** The timeline's words for the order's move a return step causes (DELIVERED's stay internal). */
-const FOLLOW_NOTES: Partial<Record<OrderStatus, (returnNumber: string) => string>> = {
-  RETURN_REQUESTED: (returnNumber) => `${returnNumber} raised`,
-  RETURNED: (returnNumber) => `${returnNumber} completed`,
+/** What a step did to its own return, in the words the order's timeline uses (A-048). */
+const STEP_WORDS: Partial<Record<ReturnStatus, string>> = {
+  REQUESTED: 'raised',
+  APPROVED: 'approved',
+  RECEIVED: 'received',
+  INSPECTED: 'inspected',
+  COMPLETED: 'completed',
+  REJECTED: 'rejected',
+  CANCELLED: 'cancelled',
 };
+
+/** The order's moves a shopper reads, each with the one step outcome it means (A-048). */
+const SHOWN_MOVES: Partial<Record<OrderStatus, ReturnStatus>> = {
+  RETURN_REQUESTED: 'REQUESTED',
+  RETURNED: 'COMPLETED',
+};
+
+/**
+ * A-048 - the order's timeline entry for the move a return step causes says what that step did to
+ * its own return ("CWR/… rejected"), never what another return did. The shopper reads it only when
+ * the move is that outcome - RETURN_REQUESTED because the return was raised, RETURNED because it
+ * was completed. Any other move (a rejection or a cancellation taking the order back to RETURNED,
+ * after an earlier return came back, or to DELIVERED) is the team's: the shopper's returns list
+ * (`OrderDto.returns`) says what became of that return.
+ */
+function followEntry(
+  step: ReturnStatus,
+  to: OrderStatus,
+  returnNumber: string,
+): { note: string; isCustomerVisible: boolean } {
+  return {
+    note: `${returnNumber} ${STEP_WORDS[step] ?? step.toLowerCase()}`,
+    isCustomerVisible: SHOWN_MOVES[to] === step,
+  };
+}
 
 /**
  * S1 - the order's move a return step causes, in the step's transaction, under the order lock it
  * took first: RETURN_REQUESTED while any of its returns is open; once none is, RETURNED when one
  * of them was completed (A-048: goods came back), else back to DELIVERED. A step that moves
  * nothing writes nothing. Under the lock nobody else can move the order, so a compare-and-set
- * that misses is a conflict the whole step answers.
+ * that misses is a conflict the whole step answers. `step` is the status the step gave its own
+ * return, which its timeline entry tells (`followEntry`).
  */
 async function followReturnsIn(
   tx: OutboxTx,
   orderId: string,
   actor: Actor,
   returnNumber: string,
+  step: ReturnStatus,
 ): Promise<void> {
   const order = await orderRepository.findById(orderId, tx);
   if (!order) return;
@@ -198,13 +230,12 @@ async function followReturnsIn(
   if (to === from || !orderStateMachine.canTransition(from, to)) return;
 
   const moved = await orderStateMachine.moveIn(tx, order, to, {
-    note: FOLLOW_NOTES[to]?.(returnNumber) ?? 'No returns outstanding',
+    ...followEntry(step, to, returnNumber),
     actorType: actor.actorType,
     actorId: actor.actorId ?? null,
     actorName: actor.actorName ?? null,
     actorEmail: actor.actorEmail ?? null,
     request: actor.request ?? null,
-    isCustomerVisible: to !== 'DELIVERED',
   });
   if (!moved) {
     throw new AppError(
@@ -218,18 +249,19 @@ async function followReturnsIn(
 
 /**
  * S1 - one return step as one transaction: the order's lock first, then the step's own writes
- * (`work`, which makes the return's compare-and-set and writes its audit row), then the order's
- * move the step causes. Any failure rolls all of it back.
+ * (`work`, which makes the return's compare-and-set to `step` and writes its audit row), then the
+ * order's move the step causes. Any failure rolls all of it back.
  */
 function inStep<T>(
   request: Pick<ReturnWithDetail, 'orderId' | 'returnNumber'>,
+  step: ReturnStatus,
   actor: Actor,
   work: (tx: OutboxTx) => Promise<T>,
 ): Promise<T> {
   return runInTransaction(async (tx) => {
     await orderRepository.lockForUpdate(request.orderId, tx);
     const result = await work(tx);
-    await followReturnsIn(tx, request.orderId, actor, request.returnNumber);
+    await followReturnsIn(tx, request.orderId, actor, request.returnNumber, step);
     return result;
   }, STEP_TRANSACTION);
 }
@@ -538,7 +570,7 @@ export const returnService = {
       });
 
       // The order reflects that something is coming back, so nobody ships against it meanwhile.
-      await followReturnsIn(tx, order.id, actor, returnNumber);
+      await followReturnsIn(tx, order.id, actor, returnNumber, 'REQUESTED');
       return request;
     }, STEP_TRANSACTION);
 
@@ -596,7 +628,7 @@ export const returnService = {
       return { item, qtyApproved };
     });
 
-    const approvedAmountPaise = await inStep(request, actor, async (tx) => {
+    const approvedAmountPaise = await inStep(request, 'APPROVED', actor, async (tx) => {
       // A-186 - the approved units priced by the refund calculator, under the order's lock.
       const order = (await orderRepository.findById(request.orderId, tx))!;
       const approved = lines.filter((line) => line.qtyApproved > 0);
@@ -649,7 +681,7 @@ export const returnService = {
     assertTransition(returnNumber, request.status as ReturnStatus, 'REJECTED');
 
     // With none of its returns open any more, the order goes back to being delivered.
-    await inStep(request, actor, (tx) =>
+    await inStep(request, 'REJECTED', actor, (tx) =>
       stepIn(
         tx,
         request,
@@ -668,7 +700,7 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'RECEIVED');
 
-    await inStep(request, actor, (tx) =>
+    await inStep(request, 'RECEIVED', actor, (tx) =>
       stepIn(tx, request, 'RECEIVED', actor, { receivedAt: new Date() }),
     );
 
@@ -769,7 +801,7 @@ export const returnService = {
       return { item, entry };
     });
 
-    await inStep(request, actor, async (tx) => {
+    await inStep(request, 'INSPECTED', actor, async (tx) => {
       await stepIn(tx, request, 'INSPECTED', actor, { inspectedAt: new Date() });
       for (const { item, entry } of found) {
         await returnRepository.updateItem(
@@ -884,7 +916,7 @@ export const returnService = {
     // call finished in the meantime is the same answer.
     const done = refundId ? { refundId, refundedAmountPaise } : {};
     try {
-      await inStep(claimed, actor, (tx) =>
+      await inStep(claimed, 'COMPLETED', actor, (tx) =>
         stepIn(tx, claimed, 'COMPLETED', actor, { completedAt: new Date(), ...done }, done),
       );
     } catch (error) {
@@ -950,7 +982,7 @@ export const returnService = {
     const request = await this.getByNumber(returnNumber);
     assertTransition(returnNumber, request.status as ReturnStatus, 'CANCELLED');
 
-    await inStep(request, actor, (tx) =>
+    await inStep(request, 'CANCELLED', actor, (tx) =>
       stepIn(tx, request, 'CANCELLED', actor, {}, note ? { note } : {}),
     );
 
