@@ -4134,3 +4134,26 @@ payload, dedupeKey }) })`, or through the catalogue's helpers in `events/catalog
   run by `ok` and every helper built on it; never by the error middleware), and every success stores
   something or records the visit, so the activity the guest purge reads keeps pace with the cookie
   (A-202). A controller answers through those helpers, never `res.json` directly.
+
+### B5 – B7 - settings, delivery areas and what a shopper reads about a parcel
+
+- **Every seeded setting is read by something (A-185).** `tests/settings-register.test.ts` fails on
+  a seeded key no code reads; a key kept for a later phase names its AUDIT item in the register.
+  Shipping settings have their route (`GET`/`PUT /api/v1/admin/shipping/settings`) and hold only
+  what the server reads: the default courier, the default pickup point and the return window
+  (`fulfilment.return_window_days`, which the returns service enforces in whole IST days from the
+  delivery day, A-090). `RETURN_WINDOW_DAYS` only seeds it.
+- **The mock courier never runs in production (A-089, S6).** Production refuses
+  `SHIPPING_DRIVER=mock` at boot and in `npm run check:production`, seeds the MOCK courier switched
+  off, and refuses it wherever a courier is resolved (422 `SHIPPING_PROVIDER_DISABLED`).
+- **Delivery areas (A-152).** Where a pincode has no row of its own, the narrowest range holding it
+  decides the zone, then the newest; ranges are listed, edited from their `version` and deleted.
+- **Free delivery is said, never inferred (BC-44).** When a delivery rate applies and costs
+  nothing, the breakdown carries a zero-amount SHIPPING component `SHIP_<method>` with `meta.free`
+  (THRESHOLD, COUPON, RATE); no component when there is no delivery.
+- **A shopper reads standard words about a parcel (BC-47, A-200).** Both shopper timelines
+  (`GET /api/v1/track/shipments/{awb}`, `GET /api/v1/me/orders/{orderNumber}/shipments`) answer a
+  staff or system entry as the standard sentence for its status, with no place; courier scans keep
+  their own words (Phase 10). No shopper answer names a member of staff, and a note staff typed on
+  an order reaches the shopper only when staff marked it for the customer.
+- **A shopper's order history (A-200).** An entry the customer did not write answers `actorName` null to a shopper (`actorType` stays), and its note only when `noteIsCustomerVisible` (kept in the row's `metaJson` through `jsonColumn`, `backend/src/modules/orders/orderHistory.ts`): the customer, a guest or the shop wrote it, or staff marked it. The admin status route: `isCustomerVisible` omitted shows the entry and keeps its note with the team; true shows both; false hides the entry. The admin cancel is always on the customer's timeline; its reason and note (the entry's note, the shopper's `cancelReason`) only with `isCustomerVisible: true`. Rows staff wrote before carry no mark and show no note.

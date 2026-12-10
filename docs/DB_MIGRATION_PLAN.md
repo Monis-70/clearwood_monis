@@ -679,6 +679,33 @@ No schema change. Deploy-relevant behaviour only:
 
 Also in Part B, no migration either: A-205 reads the order's history before a move to DELIVERED; A-206 changes how `npm run orders:refund-status` pages.
 
+## 4ad. `20261209151200_retire_site_contact_settings` (production program Phases 4–5, B5; AUDIT A-185)
+
+Data only. Where `site.contact_phone`, `site.whatsapp_number` or `site.support_email` is empty and
+its old twin (`site.phone`, `site.whatsapp`, `site.email`) has a value, the value is copied over.
+New installs no longer get the old keys; `GET /api/v1/settings/public` answers them as copies of
+the CMS keys until Phase 8 removes them.
+
+- **Online safety.** At most three single-row updates by unique key; idempotent
+  (`settings-contract-migration.test.ts`).
+- **After deploying.** Nothing. Emptying a CMS contact now removes it from the site (within the
+  60 s settings cache).
+- **Rollback.** Nothing to undo: the previous release reads the CMS key first; the old rows stay
+  unread until Phase 8.
+- **Name.** Written as `20261208131000_…` and renamed at landing so it sorts after
+  `20261208210000_guest_wishlist_age_index`; only throwaway test databases applied the old name.
+
+## 4ae. `20261209151300_pincode_range_version` (production program Phases 4–5, B6; AUDIT A-152)
+
+Additive `ShippingPincodeRange.version INT NOT NULL DEFAULT 0`, the optimistic lock `PATCH` checks
+(409 `STALE_RESOURCE`).
+
+- **Online safety.** `ALGORITHM=INSTANT` on MySQL 8; the previous release never writes the column,
+  and a range it edits keeps its version, which a later `PATCH` still checks.
+- **After deploying.** Nothing.
+- **Rollback.** `ALTER TABLE ShippingPincodeRange DROP COLUMN version`.
+- **Name.** Written as `20261208132000_…` and renamed at landing (as 4ad).
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

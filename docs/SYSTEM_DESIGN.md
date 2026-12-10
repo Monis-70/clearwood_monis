@@ -645,3 +645,9 @@ Rules for this derivation:
 | ORDER_CANCELLED  | the order is cancelled                                                                                                                     | `notify:ORDER_CANCELLED:<orderId>`          |
 
 A message names the moved parcel, or else the latest live forward parcel with an AWB; never a void one. ORDER_CONFIRMED* stays with the order's follow-up (D4), and INVOICE_ISSUED stays with C4.
+
+**Dockets typed by people (B4, B7).** A docket is stored trimmed and upper-cased since B4 (`awbNumberSchema`). Every lookup of one somebody types (public tracking, the admin queue) looks for the stored spelling and the spelling as typed (`awbSpellings`: a docket stored before B4 kept its case, and the column compares bytes); of several parcels, the newest answers. One courier never carries a docket twice (409 `AWB_TAKEN`, until A-117's key).
+
+**The demo courier never runs in production (A-089, S6).** Production refuses `SHIPPING_DRIVER=mock` at boot and in `npm run check:production`, seeds the MOCK courier switched off, and refuses it wherever a courier is resolved (422 `SHIPPING_PROVIDER_DISABLED`).
+
+**The return window (A-185 with A-090).** `fulfilment.return_window_days`, the admin's setting (`RETURN_WINDOW_DAYS` only seeds it), counted in whole IST days from the day the goods were delivered.
