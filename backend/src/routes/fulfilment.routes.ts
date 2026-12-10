@@ -9,8 +9,10 @@ import {
   adminShipmentListQuerySchema,
   assignAwbSchema,
   awbParamSchema,
+  ndrActionResultDtoSchema,
   ndrActionSchema,
   ndrListQuerySchema,
+  ndrRecordDtoSchema,
   publicShipmentTrackingDtoSchema,
   refundApproveSchema,
   refundExecuteSchema,
@@ -395,16 +397,40 @@ registry.registerPath({
 
 /* ---------------------------------------------------------------- admin: NDR */
 
+/* BC-66: exactly the shared `NdrRecordDto` and `NdrActionResultDto`, by the shared schemas. */
+const ndrRecordSchema = registry.register(
+  'NdrRecord',
+  ndrRecordDtoSchema.openapi({
+    description:
+      'BC-66: `NdrRecordDto` in @shared/types/fulfilment, one failed delivery: its parcel ' +
+      '(`shipmentId`, `shipmentNumber`, `awbNumber`) and order (`orderId`, `orderNumber`), why ' +
+      'it failed and how often, and the decision taken. `providerNdrId` is the courier\u2019s own ' +
+      'id for it (null for one recorded here). `shipment` repeats the parcel as the list ' +
+      'answered it before BC-66: deprecated until Phase 8.',
+  }),
+);
+
+const ndrActionResultSchema = registry.register(
+  'NdrActionResult',
+  ndrActionResultDtoSchema.openapi({
+    description:
+      'BC-66: `NdrActionResultDto`, the record decided, and `providerAccepted`: whether the ' +
+      'courier took the decision (false when it cannot act on one, or refused it; the decision ' +
+      'is recorded all the same).',
+  }),
+);
+
 registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/ndr`,
   tags: ['Admin fulfilment'],
   summary: 'Admin: failed deliveries awaiting a decision',
+  description: 'Newest first; `status` filters. Each row is the shared `NdrRecordDto` (BC-66).',
   security: [{ adminBearer: [] }],
   request: { query: ndrListQuerySchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'NDR records'),
+    200: jsonContent(successBodySchema(z.array(ndrRecordSchema)), 'NDR records'),
   },
 });
 
@@ -430,7 +456,7 @@ registry.registerPath({
   },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(anyObject), 'Decision recorded'),
+    200: jsonContent(successBodySchema(ndrActionResultSchema), 'Decision recorded'),
   },
 });
 

@@ -4,6 +4,7 @@ import {
   COD_PAYOUT_METHODS,
   DOCUMENT_TYPES,
   NDR_ACTIONS,
+  NDR_STATUSES,
   NOTIFICATION_CHANNELS,
   NOTIFICATION_EVENTS,
   PACKAGING_TYPES,
@@ -19,7 +20,7 @@ import {
   SHIPPING_PROVIDER_DRIVERS,
 } from '../enums';
 import { istInstantSchema, istRangeEndSchema, istRangeStartSchema } from '../time';
-import type { ShipmentDto } from '../types/fulfilment';
+import type { NdrActionResultDto, NdrRecordDto, ShipmentDto } from '../types/fulfilment';
 
 import { indianPhoneSchema, pincodeSchema, stateCodeSchema } from './cart';
 import { booleanQuerySchema, idSchema, listQuerySchema, paiseSchema } from './common';
@@ -376,6 +377,42 @@ export const ndrActionSchema = z
   })
   .strict();
 export type NdrActionInput = z.infer<typeof ndrActionSchema>;
+
+/**
+ * BC-66 - the Zod twin of `NdrRecordDto` (`@shared/types/fulfilment`): one row of
+ * `GET /admin/ndr`. Strict, and it requires every field the type names, those the type keeps
+ * optional too: the route sends them all, the deprecated `shipment` included.
+ */
+export const ndrRecordDtoSchema = z
+  .object({
+    id: idSchema,
+    shipmentId: idSchema,
+    shipmentNumber: z.string(),
+    orderNumber: z.string(),
+    awbNumber: z.string().nullable(),
+    reason: z.string(),
+    reasonCode: z.string().nullable(),
+    attemptCount: z.number().int().min(0),
+    status: z.enum(NDR_STATUSES),
+    actionTaken: z.enum(NDR_ACTIONS).nullable(),
+    actionNote: z.string().nullable(),
+    actedById: z.string().nullable(),
+    actedAt: isoInstantSchema.nullable(),
+    raisedAt: isoInstantSchema,
+    orderId: idSchema,
+    providerNdrId: z.string().nullable(),
+    createdAt: isoInstantSchema,
+    updatedAt: isoInstantSchema,
+    shipment: z
+      .object({ shipmentNumber: z.string(), awbNumber: z.string().nullable(), orderId: idSchema })
+      .strict(),
+  })
+  .strict() satisfies z.ZodType<NdrRecordDto>;
+
+/** BC-66 - `NdrActionResultDto`: what `POST /admin/ndr/{id}/action` answers. */
+export const ndrActionResultDtoSchema = ndrRecordDtoSchema
+  .extend({ providerAccepted: z.boolean() })
+  .strict() satisfies z.ZodType<NdrActionResultDto>;
 
 /* ----------------------------------------------------------------- returns */
 

@@ -1,8 +1,15 @@
+import type { NdrAction, NdrStatus } from '@shared/enums';
 import type { NdrActionInput, NdrListQuery } from '@shared/schemas/fulfilment';
+import type { NdrActionResultDto, NdrRecordDto } from '@shared/types/fulfilment';
 
 import { logger } from '../../config/logger';
 import { runInTransaction } from '../../events/outbox';
-import { ndrRepository, shipmentRepository } from '../../repositories/shipment.repository';
+import type { PageResult } from '../../repositories/helpers';
+import {
+  ndrRepository,
+  shipmentRepository,
+  type NdrWithParcel,
+} from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
 
 import { providerGateway } from './providerGateway.service';
@@ -41,9 +48,42 @@ function notActionable(
   );
 }
 
+/**
+ * BC-66 - the admin's `NdrRecordDto`: no raw row leaves this module (A-151). `shipment` is kept as
+ * the list answered it before (deprecated until Phase 8).
+ */
+function toDto(record: NdrWithParcel): NdrRecordDto {
+  return {
+    id: record.id,
+    shipmentId: record.shipmentId,
+    shipmentNumber: record.shipment.shipmentNumber,
+    orderId: record.shipment.orderId,
+    orderNumber: record.shipment.order.orderNumber,
+    awbNumber: record.shipment.awbNumber,
+    reason: record.reason,
+    reasonCode: record.reasonCode,
+    attemptCount: record.attemptCount,
+    status: record.status as NdrStatus,
+    actionTaken: record.actionTaken as NdrAction | null,
+    actionNote: record.actionNote,
+    actedById: record.actedById,
+    actedAt: record.actedAt?.toISOString() ?? null,
+    raisedAt: record.raisedAt.toISOString(),
+    providerNdrId: record.providerNdrId,
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+    shipment: {
+      shipmentNumber: record.shipment.shipmentNumber,
+      awbNumber: record.shipment.awbNumber,
+      orderId: record.shipment.orderId,
+    },
+  };
+}
+
 export const ndrService = {
-  list(query: NdrListQuery) {
-    return ndrRepository.list(query);
+  async list(query: NdrListQuery): Promise<PageResult<NdrRecordDto>> {
+    const page = await ndrRepository.list(query);
+    return { ...page, items: page.items.map(toDto) };
   },
 
   async get(id: string) {
@@ -64,7 +104,7 @@ export const ndrService = {
    * NDR_NOT_ACTIONABLE and nothing is written. The courier is asked only once the decision is
    * written, outside the transaction, so a decision that lost its race asks the courier nothing.
    */
-  async act(id: string, input: NdrActionInput, actor: Actor) {
+  async act(id: string, input: NdrActionInput, actor: Actor): Promise<NdrActionResultDto> {
     const record = await this.get(id);
 
     if (record.status === 'RESOLVED' || record.status === 'CLOSED') {
@@ -155,6 +195,6 @@ export const ndrService = {
       'NDR action recorded',
     );
 
-    return { ...updated, providerAccepted };
+    return { ...toDto(updated), providerAccepted };
   },
 };

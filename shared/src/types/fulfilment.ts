@@ -326,6 +326,10 @@ export interface PublicShipmentTrackingDto {
 
 /* --------------------------------------------------------------------- NDR */
 
+/**
+ * BC-66 - one failed delivery waiting on, or given, a decision: what `GET /admin/ndr` answers per
+ * row. Its Zod twin is `ndrRecordDtoSchema` (@shared/schemas/fulfilment).
+ */
 export interface NdrRecordDto {
   id: string;
   shipmentId: string;
@@ -341,6 +345,28 @@ export interface NdrRecordDto {
   actedById: string | null;
   actedAt: string | null;
   raisedAt: string;
+  /** BC-66: the order the parcel belongs to (`GET /admin/orders/{id}`). */
+  orderId?: string;
+  /** BC-66: the courier's own id for this failed delivery; null for one recorded here. */
+  providerNdrId?: string | null;
+  /** BC-66: when the record was written. */
+  createdAt?: string;
+  /** BC-66: when the record last changed. */
+  updatedAt?: string;
+  /**
+   * BC-66: the parcel, as `GET /admin/ndr` answered it before BC-66.
+   * @deprecated Until Phase 8: read `shipmentNumber`, `awbNumber` and `orderId` instead.
+   */
+  shipment?: { shipmentNumber: string; awbNumber: string | null; orderId: string };
+}
+
+/** BC-66 - what `POST /admin/ndr/{id}/action` answers: the record, decided. */
+export interface NdrActionResultDto extends NdrRecordDto {
+  /**
+   * True when the courier accepted the decision. False when it could not act on one, or refused
+   * it: the decision is recorded all the same.
+   */
+  providerAccepted: boolean;
 }
 
 /* ----------------------------------------------------------------- returns */

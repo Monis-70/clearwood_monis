@@ -262,6 +262,14 @@ Content-Type: application/json
 
 @ndrId = paste-an-ndr-id-from-GET-/admin/ndr
 
+### 20a. The failed deliveries waiting on a decision, newest first. BC-66: each row is the shared
+### `NdrRecordDto` (`ndrRecordDtoSchema`): the parcel (`shipmentId`, `shipmentNumber`,
+### `awbNumber`), its order (`orderId`, `orderNumber`), `reason`, `attemptCount`, `status` and the
+### decision taken, `providerNdrId`, `createdAt`, `updatedAt`; `shipment` repeats the parcel as
+### before (deprecated until Phase 8). Step 21 answers the record decided the same way, with
+### `providerAccepted`.
+GET {{api}}/admin/ndr?status=OPEN
+
 ### 21. Decide a failed delivery: only while its parcel is UNDELIVERED. Once the parcel moved on
 ### (out for delivery again, delivered, back with us) this is 422 NDR_NOT_ACTIONABLE and nothing is
 ### recorded or asked of the courier. An NDR settles with its parcel: RESOLVED when it is

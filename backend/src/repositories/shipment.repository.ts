@@ -327,6 +327,20 @@ export const shipmentEventRepository = {
 /** A-088 - a delivery problem still waiting on an outcome: open, decided, or sent back. */
 const NDR_WAITING_STATUSES = ['OPEN', 'ACTION_REQUESTED', 'RTO'] as const;
 
+/** BC-66 - what the admin's `NdrRecordDto` names of the parcel and its order. */
+const withNdrParcel = {
+  shipment: {
+    select: {
+      shipmentNumber: true,
+      awbNumber: true,
+      orderId: true,
+      order: { select: { orderNumber: true } },
+    },
+  },
+} satisfies Prisma.NdrRecordInclude;
+
+export type NdrWithParcel = Prisma.NdrRecordGetPayload<{ include: typeof withNdrParcel }>;
+
 export const ndrRepository = {
   findById(id: string) {
     return prisma.ndrRecord.findUnique({ where: { id }, include: { shipment: true } });
@@ -356,18 +370,21 @@ export const ndrRepository = {
   /**
    * A-088 - records a decision on a delivery problem still waiting on one: a compare-and-set on
    * its status (open, decided, or sent back) in the caller's transaction. Null when it was settled
-   * meanwhile (its parcel delivered, back with us, cancelled or lost): nothing was written.
+   * meanwhile (its parcel delivered, back with us, cancelled or lost): nothing was written. BC-66:
+   * the record decided is read back with its parcel, for the admin's answer.
    */
   async decideIn(
     tx: Prisma.TransactionClient,
     id: string,
     data: Prisma.NdrRecordUpdateManyMutationInput,
-  ) {
+  ): Promise<NdrWithParcel | null> {
     const { count } = await tx.ndrRecord.updateMany({
       where: { id, status: { in: [...NDR_WAITING_STATUSES] } },
       data,
     });
-    return count === 1 ? tx.ndrRecord.findUniqueOrThrow({ where: { id } }) : null;
+    return count === 1
+      ? tx.ndrRecord.findUniqueOrThrow({ where: { id }, include: withNdrParcel })
+      : null;
   },
 
   openFor(shipmentId: string, tx: Prisma.TransactionClient = prisma) {
@@ -427,13 +444,13 @@ export const ndrRepository = {
     });
   },
 
-  async list(query: NdrListQuery) {
+  async list(query: NdrListQuery): Promise<PageResult<NdrWithParcel>> {
     const where: Prisma.NdrRecordWhereInput = query.status ? { status: query.status } : {};
 
     const [items, total] = await Promise.all([
       prisma.ndrRecord.findMany({
         where,
-        include: { shipment: { select: { shipmentNumber: true, awbNumber: true, orderId: true } } },
+        include: withNdrParcel,
         orderBy: { raisedAt: 'desc' },
         ...skipTake(query),
       }),

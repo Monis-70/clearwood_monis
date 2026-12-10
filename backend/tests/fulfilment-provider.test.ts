@@ -5,6 +5,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type { z } from 'zod';
 
 import {
+  ndrActionResultDtoSchema,
+  ndrRecordDtoSchema,
   shipmentDtoSchema,
   type shipmentAllowedActionSchema,
   type shipmentEventDtoSchema,
@@ -14,6 +16,8 @@ import {
 import { istDayStart } from '@shared/time';
 import type {
   CourierOptionDto,
+  NdrActionResultDto,
+  NdrRecordDto,
   ShipmentAllowedAction,
   ShipmentDto as SharedShipmentDto,
   ShipmentEventDto,
@@ -106,6 +110,9 @@ interface NdrDto {
   providerAccepted?: boolean;
   shipment: { shipmentNumber: string };
 }
+
+/** True exactly when the two types are the same: a check the compiler makes. */
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
 let admin: Session;
 let courier: MockShippingDriver;
@@ -1424,8 +1431,6 @@ describe('the provider and pickup records behind a shipment', () => {
 /* -------------------------------------------- the admin's parcel (BC-65) */
 
 describe('every admin answer for a parcel is the shared ShipmentDto (BC-65)', () => {
-  type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
-
   /** The shared schema, strictly: every field the type names is there, and nothing else is. */
   function asShipmentDto(data: unknown): z.infer<typeof shipmentDtoSchema> {
     const parsed = shipmentDtoSchema.safeParse(data);
@@ -1610,5 +1615,88 @@ describe('every admin answer for a parcel is the shared ShipmentDto (BC-65)', ()
     expect(ofOrder.status, JSON.stringify(ofOrder.body)).toBe(200);
     const parcels = (ofOrder.body.data.shipments as unknown[]).map(asShipmentDto);
     expect(parcels.map((parcel) => parcel.shipmentNumber).sort()).toEqual(numbers);
+  });
+});
+
+/* ------------------------------------------- the failed-delivery queue (BC-66) */
+
+describe('the failed-delivery queue answers the shared NdrRecordDto (BC-66)', () => {
+  /** The shared schema, strictly: every field the type names is there, and nothing else is. */
+  function strictly<T extends z.ZodTypeAny>(schema: T, data: unknown): z.infer<T> {
+    const parsed = schema.safeParse(data);
+    expect(parsed.error?.issues ?? [], 'not the shared NDR type').toEqual([]);
+    return parsed.data as z.infer<T>;
+  }
+
+  it('is the shared schemas, which name what the shared types name, and documents them in OpenAPI', async () => {
+    // These lines do not compile when a schema and its type disagree on a field.
+    const record: Same<keyof z.infer<typeof ndrRecordDtoSchema>, keyof NdrRecordDto> = true;
+    const decided: Same<keyof z.infer<typeof ndrActionResultDtoSchema>, keyof NdrActionResultDto> =
+      true;
+    expect([record, decided]).toEqual([true, true]);
+
+    const document = (await request(app).get('/openapi.json')).body as {
+      components: { schemas: Record<string, { properties?: object }> };
+    };
+    const fields = (name: string) =>
+      Object.keys(document.components.schemas[name]?.properties ?? {}).sort();
+    expect(Object.keys(ndrRecordDtoSchema.shape)).toContain('orderNumber');
+    expect(fields('NdrRecord')).toEqual(Object.keys(ndrRecordDtoSchema.shape).sort());
+    expect(fields('NdrActionResult')).toEqual(Object.keys(ndrActionResultDtoSchema.shape).sort());
+  });
+
+  it('lists every failed delivery with its parcel and order, and answers a decision the same way', async () => {
+    const order = await paidOrder(1);
+    const parcel = await booked(order.orderNumber);
+    courier.advance(parcel.providerShipmentId, 'PICKED_UP');
+    courier.advance(parcel.providerShipmentId, 'UNDELIVERED');
+    await moveTo(parcel.shipmentNumber, 'PICKED_UP');
+    await moveTo(parcel.shipmentNumber, 'UNDELIVERED', 'Customer unavailable');
+
+    const queue = await get('/ndr?status=OPEN&limit=100');
+    expect(queue.status, JSON.stringify(queue.body)).toBe(200);
+    const rows = (queue.body.data as unknown[]).map((row) => strictly(ndrRecordDtoSchema, row));
+    const ndr = rows.find((row) => row.shipmentNumber === parcel.shipmentNumber);
+    expect(ndr, 'an undelivered parcel opens an NDR').toMatchObject({
+      shipmentId: parcel.id,
+      awbNumber: parcel.awbNumber,
+      orderId: order.orderId,
+      orderNumber: order.orderNumber,
+      reason: 'Customer unavailable',
+      status: 'OPEN',
+      actionTaken: null,
+      actedAt: null,
+      providerNdrId: null,
+      shipment: {
+        shipmentNumber: parcel.shipmentNumber,
+        awbNumber: parcel.awbNumber,
+        orderId: order.orderId,
+      },
+    });
+
+    const acted = await post(`/ndr/${ndr!.id}/action`, {
+      action: 'REATTEMPT',
+      note: 'Customer home after 6 pm',
+    });
+    expect(acted.status, JSON.stringify(acted.body)).toBe(200);
+    const desk = await prisma.adminUser.findUniqueOrThrow({
+      where: { email: 'courier.desk@clearwood.local' },
+    });
+    expect(strictly(ndrActionResultDtoSchema, acted.body.data)).toMatchObject({
+      id: ndr!.id,
+      shipmentNumber: parcel.shipmentNumber,
+      orderNumber: order.orderNumber,
+      status: 'ACTION_REQUESTED',
+      actionTaken: 'REATTEMPT',
+      actionNote: 'Customer home after 6 pm',
+      actedById: desk.id,
+      providerAccepted: true,
+    });
+
+    // Every row, whatever its state: the seeded return to origin and this decision included.
+    const everyone = await get('/ndr?limit=100');
+    expect(everyone.status).toBe(200);
+    const all = (everyone.body.data as unknown[]).map((row) => strictly(ndrRecordDtoSchema, row));
+    expect(all.find((row) => row.id === ndr!.id)?.status).toBe('ACTION_REQUESTED');
   });
 });
