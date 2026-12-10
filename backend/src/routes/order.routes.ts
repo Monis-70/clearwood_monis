@@ -158,6 +158,44 @@ const checkoutSessionSchema = registry.register(
     .passthrough(),
 );
 
+/**
+ * D2 - one return as its shopper reads it (the shared `ShopperReturnDto`): on the shopper's order
+ * (`OrderDto.returns`) and on the shopper's own return routes (A-200's rule). Never a note, a
+ * reason or a name staff typed.
+ */
+export const shopperReturnSchema = registry.register(
+  'ShopperReturn',
+  z.object({
+    returnNumber: z.string().openapi({ example: 'CWR/2026-27/000001' }),
+    status: z.enum(RETURN_STATUSES),
+    resolution: z.enum(RETURN_RESOLUTIONS),
+    requestedAt: z.string(),
+    pickupAt: z.string().nullable(),
+    completedAt: z.string().nullable(),
+    items: z.array(
+      z.object({
+        orderItemId: z.string(),
+        sku: z.string(),
+        productName: z.string(),
+        variantName: z.string().nullable(),
+        qtyRequested: z.number().int(),
+        qty: z
+          .number()
+          .int()
+          .describe('Units it covers now: asked, then approved, then arrived; 0 once closed'),
+      }),
+    ),
+    refund: z
+      .object({
+        state: z.enum(SHOPPER_REFUND_STATES),
+        pendingPaise: z.number().int(),
+        refundedPaise: z.number().int(),
+        lastProcessedAt: z.string().nullable(),
+      })
+      .nullable(),
+  }),
+);
+
 const orderSchema = registry.register(
   'Order',
   z
@@ -207,39 +245,7 @@ const orderSchema = registry.register(
             'is resolving it - promise no date), PROCESSING (at Razorpay), REQUESTED, PROCESSED',
         ),
       returns: z
-        .array(
-          z.object({
-            returnNumber: z.string().openapi({ example: 'CWR/2026-27/000001' }),
-            status: z.enum(RETURN_STATUSES),
-            resolution: z.enum(RETURN_RESOLUTIONS),
-            requestedAt: z.string(),
-            pickupAt: z.string().nullable(),
-            completedAt: z.string().nullable(),
-            items: z.array(
-              z.object({
-                orderItemId: z.string(),
-                sku: z.string(),
-                productName: z.string(),
-                variantName: z.string().nullable(),
-                qtyRequested: z.number().int(),
-                qty: z
-                  .number()
-                  .int()
-                  .describe(
-                    'Units it covers now: asked, then approved, then arrived; 0 once closed',
-                  ),
-              }),
-            ),
-            refund: z
-              .object({
-                state: z.enum(SHOPPER_REFUND_STATES),
-                pendingPaise: z.number().int(),
-                refundedPaise: z.number().int(),
-                lastProcessedAt: z.string().nullable(),
-              })
-              .nullable(),
-          }),
-        )
+        .array(shopperReturnSchema)
         .optional()
         .describe(
           'D2: the order\u2019s returns, newest first (only GET /me/orders/{orderNumber}): read-only, ' +

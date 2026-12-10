@@ -66,6 +66,8 @@ import { csrfProtection } from '../modules/auth/csrf.service';
 import { customerReturnsEnabled } from '../config/env';
 import { AppError } from '../utils/AppError';
 
+import { shopperReturnSchema } from './order.routes';
+
 /**
  * Prompt 9B — shipments, tracking, NDR, returns and refund execution.
  *
@@ -852,12 +854,14 @@ registry.registerPath({
   summary: 'My return requests for an order',
   description:
     'FEATURE-FLAGGED (FEATURE_CUSTOMER_RETURNS, default off). Returns are normally raised by an ' +
-    'admin on the customer\u2019s behalf; while the flag is off this answers 404.',
+    'admin on the customer\u2019s behalf; while the flag is off this answers 404. Each return as ' +
+    'its shopper reads it, newest first (`ShopperReturn`, as `Order.returns`): never who collects ' +
+    'it, a reason or a note staff typed (D2).',
   security: [{ customerBearer: [] }],
   request: orderNumberParam,
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(returnSchema)), 'Return requests'),
+    200: jsonContent(successBodySchema(z.array(shopperReturnSchema)), 'Return requests'),
   },
 });
 
@@ -880,7 +884,9 @@ registry.registerPath({
   path: `${API_PREFIX}/me/orders/{orderNumber}/returns`,
   tags: ['My orders'],
   summary: 'Request a return',
-  description: 'FEATURE-FLAGGED (FEATURE_CUSTOMER_RETURNS, default off).',
+  description:
+    'FEATURE-FLAGGED (FEATURE_CUSTOMER_RETURNS, default off). 201 with the return as its ' +
+    'shopper reads it (`ShopperReturn`, D2).',
   security: [{ customerBearer: [] }],
   request: {
     ...orderNumberParam,
@@ -890,7 +896,7 @@ registry.registerPath({
   },
   responses: {
     ...commonErrorResponses,
-    201: jsonContent(successBodySchema(returnSchema), 'Return requested'),
+    201: jsonContent(successBodySchema(shopperReturnSchema), 'Return requested'),
   },
 });
 

@@ -289,6 +289,12 @@ GET {{api}}/me/orders/{{myOrderNumber}}/documents
 ### reason or a name staff typed; a return starts by contacting the store.
 GET {{api}}/me/orders/{{myOrderNumber}}
 
+### 14b. Only with FEATURE_CUSTOMER_RETURNS=true (404 while it is off, its default): the order's
+### returns on the shopper's own route, newest first, each the same `ShopperReturnDto` as step 14a
+### (and `POST` here answers the raised return in that shape too) - never who collects it, a
+### reason or a note staff typed (D2).
+GET {{api}}/me/orders/{{myOrderNumber}}/returns
+
 ### ------------------------------------------------ reports in IST days (A-082)
 ### `from` and `to` are IST calendar days: a report runs from 00:00 IST on `from` to the end of
 ### `to` (half-open: it stops just before 00:00 IST on the day after), and its date columns and file

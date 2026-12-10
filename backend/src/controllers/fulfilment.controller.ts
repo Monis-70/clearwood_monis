@@ -32,7 +32,7 @@ import { returnService } from '../modules/fulfilment/return.service';
 import { shipmentService } from '../modules/fulfilment/shipment.service';
 import { shippingSettingsService } from '../modules/fulfilment/shippingSettings.service';
 import { trackingService } from '../modules/fulfilment/tracking.service';
-import { orderService } from '../modules/orders/order.service';
+import { orderService, shopperReturn } from '../modules/orders/order.service';
 import { refundService } from '../modules/payments/refund/refund.service';
 import { orderRepository } from '../repositories/order.repository';
 import { AppError } from '../utils/AppError';
@@ -463,11 +463,15 @@ export const customerFulfilmentController = {
     );
   },
 
+  /**
+   * FEATURE-FLAGGED: the shopper's own returns of this order, as the shopper reads them (D2, A-200's
+   * rule: `ShopperReturnDto`, never who collects one or what staff typed).
+   */
   async returns(req: Request, res: Response): Promise<void> {
     const { orderNumber } = req.params as { orderNumber: string };
     const order = await ownedOrder(req, orderNumber);
 
-    ok(res, (await returnService.listForOrder(order.id)).map(returnService.toDto));
+    ok(res, await orderService.returnsForCustomer(order.id));
   },
 
   /** What is still eligible to come back, so the UI never offers an impossible return. */
@@ -491,7 +495,8 @@ export const customerFulfilmentController = {
       customerActor(req),
     );
 
-    created(res, returnService.toDto(request));
+    // Just raised: no refund yet.
+    created(res, shopperReturn(request, []));
   },
 
   /**

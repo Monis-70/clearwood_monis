@@ -501,6 +501,19 @@ export const orderService = {
     };
   },
 
+  /**
+   * D2 (A-200's rule) - an order's returns as its shopper reads them, newest first: what
+   * `OrderDto.returns` says (`shopperReturn`), for the shopper's own return route. Never who
+   * collects them, a reason or a note staff typed; staff read `returnService.toDto`.
+   */
+  async returnsForCustomer(orderId: string): Promise<ShopperReturnDto[]> {
+    const [returns, refunds] = await Promise.all([
+      returnService.listForOrder(orderId),
+      refundRepository.forOrder(orderId),
+    ]);
+    return returns.map((request) => shopperReturn(request, refunds));
+  },
+
   /** A-037 - the cancellation window a shopper is held to, from the payment settings. */
   async shopperWindow(now = new Date()): Promise<CancelWindow> {
     const settings = await paymentSettingsService.read();
