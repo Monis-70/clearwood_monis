@@ -25,6 +25,7 @@ import {
   serviceabilityQuerySchema,
   shipmentCancelSchema,
   shipmentCreateBodySchema,
+  shipmentDtoSchema,
   shipmentNumberParamSchema,
   shipmentStatusSchema,
   shippingSettingsSchema,
@@ -80,24 +81,19 @@ export const adminFulfilmentRouter: Router = Router();
 
 const anyObject = z.record(z.any());
 
+/* BC-65: exactly the shared `ShipmentDto`, by the shared schema. */
 const shipmentSchema = registry.register(
   'Shipment',
-  z
-    .object({
-      shipmentNumber: z.string().openapi({ example: 'CWS/2026-27/000001' }),
-      status: z.string(),
-      direction: z.string(),
-      providerCode: z.string(),
-      awbNumber: z.string().nullable(),
-      courierName: z.string().nullable(),
-      trackingUrl: z
-        .string()
-        .nullable()
-        .describe('B4: the courier page staff gave for a hand-arranged parcel'),
-      items: z.array(anyObject),
-      events: z.array(anyObject).describe('The tracking timeline, oldest first'),
-    })
-    .passthrough(),
+  shipmentDtoSchema.openapi({
+    description:
+      'BC-65: `ShipmentDto` in @shared/types/fulfilment, what every admin route answering a ' +
+      'parcel answers: the list, the read, each write (the draft and the one-dialog booking, AWB, ' +
+      'pickup, status, sync, cancel) and an order\u2019s parcels. `events` is the timeline, ' +
+      'oldest first. `trackingUrl` is the courier page staff gave for a hand-arranged parcel ' +
+      '(B4). `allowedActions` is what staff can do to the parcel now (D10). `courierName` is ' +
+      '`providerCourierName`; `weightGrams`, `packageCount` and `packagingType` are those of ' +
+      '`package`; `openNdrs` counts the failed deliveries still waiting on a decision.',
+  }),
 );
 
 /** BC-34: exactly the shared `ShipmentTrackingDto`, one per parcel. */
@@ -209,7 +205,8 @@ registry.registerPath({
   tags: ['Admin fulfilment'],
   summary: 'Admin: an order\u2019s shipments and what is still unshipped',
   description:
-    'Each `remaining[]` entry says, per line, what was ordered, `cancelled`, `withdrawn` (the ' +
+    '`shipments` are the order\u2019s parcels, oldest first, each the shared `ShipmentDto` ' +
+    '(BC-65). Each `remaining[]` entry says, per line, what was ordered, `cancelled`, `withdrawn` (the ' +
     'units live refunds took off the shipping: A-078, before a parcel carried them; A-043, ' +
     'refunded while on a parcel that came back, was cancelled or was lost), `shipped` and ' +
     '`remaining` (what may still go in a parcel). A refund that failed or was cancelled gives its ' +
@@ -218,7 +215,12 @@ registry.registerPath({
   request: orderNumberParam,
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(anyObject), 'Shipments and remaining quantities'),
+    200: jsonContent(
+      successBodySchema(
+        z.object({ shipments: z.array(shipmentSchema), remaining: z.array(anyObject) }),
+      ),
+      'Shipments and remaining quantities',
+    ),
   },
 });
 

@@ -183,6 +183,12 @@ export interface ShipmentPackageDto {
   declaredValuePaise: number;
 }
 
+/**
+ * BC-65 - what every admin route that answers a parcel answers: `GET /admin/shipments` and
+ * `/{shipmentNumber}`, each write (the draft and the one-dialog booking, AWB, pickup, status, sync,
+ * cancel) and an order's parcels (`GET /admin/orders/{orderNumber}/shipments`). Its Zod twin is
+ * `shipmentDtoSchema` (@shared/schemas/fulfilment).
+ */
 export interface ShipmentDto {
   id: string;
   shipmentNumber: string;
@@ -229,6 +235,22 @@ export interface ShipmentDto {
   trackingUrl?: string | null;
   /** D10 (UX-03, BC-49): what the admin can do to this parcel now, from the shipment table. */
   allowedActions?: ShipmentAllowedAction[];
+  /**
+   * BC-65: the fields below are sent by every admin route too, as they were before BC-65
+   * (`shipmentDtoSchema` in @shared/schemas/fulfilment requires them). The courier's name, the
+   * same as `providerCourierName`: the one the courier gave, or staff for a hand-arranged parcel.
+   */
+  courierName?: string | null;
+  /** BC-65: the same as `package.weightGrams`. */
+  weightGrams?: number;
+  /** BC-65: the same as `package.packageCount`. */
+  packageCount?: number;
+  /** BC-65: the same as `package.packagingType`. */
+  packagingType?: PackagingType;
+  /** BC-65: the note staff kept on the parcel; never shown to the customer. */
+  internalNote?: string | null;
+  /** BC-65: the parcel's failed deliveries still waiting on a decision (OPEN or ACTION_REQUESTED). */
+  openNdrs?: number;
 }
 
 /** D10: one action the admin can take on a parcel now; CHANGE_STATUS names its statuses. */

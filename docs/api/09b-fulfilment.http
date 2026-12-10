@@ -103,6 +103,13 @@ Content-Type: application/json
 ### 7. The order's shipments: the live parcels' `codAmountPaise` add up to exactly what is due.
 GET {{api}}/admin/orders/{{orderNumber}}/shipments
 
+### 7a. BC-65: one parcel, as every admin answer for a parcel gives it (the list, this read, each
+### write, the order's parcels in step 7): exactly the shared `ShipmentDto` (`shipmentDtoSchema`) -
+### `orderNumber`, the courier's ids and words, `package`, `pickupLocationCode`, `pickupTokenNumber`,
+### `lastSyncedAt`, items[] and events[] with their ids, `version`, and, as before, `courierName`,
+### `weightGrams`, `packageCount`, `packagingType`, `internalNote` and `openNdrs`.
+GET {{api}}/admin/shipments/{{s3.response.body.data.shipmentNumber}}
+
 ### ------------------------------------------------ returns and refunds (A-017)
 ### For a delivered, paid order with an inspected return (one resellable unit). Paste its number.
 

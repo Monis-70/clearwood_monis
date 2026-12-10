@@ -2,9 +2,24 @@ import { randomUUID } from 'node:crypto';
 
 import request from 'supertest';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { z } from 'zod';
 
+import {
+  shipmentDtoSchema,
+  type shipmentAllowedActionSchema,
+  type shipmentEventDtoSchema,
+  type shipmentItemDtoSchema,
+  type shipmentPackageDtoSchema,
+} from '@shared/schemas/fulfilment';
 import { istDayStart } from '@shared/time';
-import type { CourierOptionDto } from '@shared/types/fulfilment';
+import type {
+  CourierOptionDto,
+  ShipmentAllowedAction,
+  ShipmentDto as SharedShipmentDto,
+  ShipmentEventDto,
+  ShipmentItemDto,
+  ShipmentPackageDto,
+} from '@shared/types/fulfilment';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
@@ -1403,5 +1418,197 @@ describe('the provider and pickup records behind a shipment', () => {
       errorMessage: 'no answer',
     });
     expect(finished!.finishedAt).not.toBeNull();
+  });
+});
+
+/* -------------------------------------------- the admin's parcel (BC-65) */
+
+describe('every admin answer for a parcel is the shared ShipmentDto (BC-65)', () => {
+  type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+  /** The shared schema, strictly: every field the type names is there, and nothing else is. */
+  function asShipmentDto(data: unknown): z.infer<typeof shipmentDtoSchema> {
+    const parsed = shipmentDtoSchema.safeParse(data);
+    expect(parsed.error?.issues ?? [], 'not the shared ShipmentDto').toEqual([]);
+    return parsed.data!;
+  }
+
+  function parcelIn(response: request.Response, status = 200) {
+    expect(response.status, JSON.stringify(response.body)).toBe(status);
+    return asShipmentDto(response.body.data);
+  }
+
+  it('is the shared schema, which names what the shared type names, and documents it in OpenAPI', async () => {
+    // These lines do not compile when the schema and the type disagree on a field.
+    const parcel: Same<keyof z.infer<typeof shipmentDtoSchema>, keyof SharedShipmentDto> = true;
+    const item: Same<keyof z.infer<typeof shipmentItemDtoSchema>, keyof ShipmentItemDto> = true;
+    const event: Same<keyof z.infer<typeof shipmentEventDtoSchema>, keyof ShipmentEventDto> = true;
+    const box: Same<keyof z.infer<typeof shipmentPackageDtoSchema>, keyof ShipmentPackageDto> =
+      true;
+    const action: Same<
+      keyof z.infer<typeof shipmentAllowedActionSchema>,
+      keyof ShipmentAllowedAction
+    > = true;
+    expect([parcel, item, event, box, action]).toEqual([true, true, true, true, true]);
+
+    const document = (await request(app).get('/openapi.json')).body as {
+      components: { schemas: Record<string, { properties?: object; required?: string[] }> };
+    };
+    const documented = document.components.schemas.Shipment;
+    const fields = Object.keys(shipmentDtoSchema.shape).sort();
+    expect(fields).toContain('orderNumber');
+    expect(Object.keys(documented?.properties ?? {}).sort()).toEqual(fields);
+    expect([...(documented?.required ?? [])].sort()).toEqual(fields);
+  });
+
+  it("answers the draft, every step, the read, the list and an order's parcels with all of it", async () => {
+    const order = await paidOrder(2);
+    const base = `/orders/${enc(order.orderNumber)}/shipments`;
+
+    // The draft: a courier parcel of one unit, in a crate staff measured.
+    const drafted = parcelIn(
+      await post(base, {
+        providerCode: 'MOCK',
+        items: [{ orderItemId: order.itemId, qty: 1 }],
+        package: {
+          weightGrams: 9_000,
+          lengthMm: 1_200,
+          widthMm: 600,
+          heightMm: 400,
+          packageCount: 2,
+          packagingType: 'CRATE',
+        },
+        note: 'Carved legs: keep the crate upright',
+      }),
+      201,
+    );
+    const row = await prisma.shipment.findUniqueOrThrow({
+      where: { shipmentNumber: drafted.shipmentNumber },
+      include: { items: true, events: { orderBy: { occurredAt: 'asc' } } },
+    });
+    expect(row.declaredValuePaise).toBeGreaterThan(0);
+    expect(drafted).toMatchObject({
+      id: row.id,
+      orderId: order.orderId,
+      orderNumber: order.orderNumber,
+      direction: 'FORWARD',
+      status: 'DRAFT',
+      providerCode: 'MOCK',
+      pickupLocationCode: 'MAIN',
+      package: {
+        weightGrams: 9_000,
+        lengthMm: 1_200,
+        widthMm: 600,
+        heightMm: 400,
+        packageCount: 2,
+        packagingType: 'CRATE',
+        declaredValuePaise: row.declaredValuePaise,
+      },
+      weightGrams: 9_000,
+      packageCount: 2,
+      packagingType: 'CRATE',
+      internalNote: 'Carved legs: keep the crate upright',
+      openNdrs: 0,
+      version: row.version,
+    });
+    expect(drafted.items.map((item) => item.id)).toEqual(row.items.map((item) => item.id));
+    expect(drafted.events.map((event) => event.id)).toEqual(row.events.map((event) => event.id));
+    const path = `/shipments/${enc(drafted.shipmentNumber)}`;
+
+    // Booked with the courier: its own identities for the parcel.
+    const booked = parcelIn(await post(`${path}/awb`, { courierId: '11' }));
+    expect(booked).toMatchObject({
+      status: 'AWB_ASSIGNED',
+      providerCourierId: '11',
+      providerCourierName: 'Mock Express',
+      courierName: 'Mock Express',
+    });
+    expect(booked.providerOrderId).toMatch(/^mockord_/);
+    expect(booked.providerShipmentId).toMatch(/^mockshp_/);
+    expect(booked.awbNumber).toMatch(/^MOCKAWB/);
+    expect(booked.version).toBeGreaterThan(drafted.version);
+
+    const scheduled = parcelIn(await post(`${path}/pickup`, { pickupDate: '2031-01-15' }));
+    expect(scheduled.status).toBe('PICKUP_SCHEDULED');
+    expect(scheduled.pickupScheduledAt).toBe(istDayStart('2031-01-15').toISOString());
+    expect(scheduled.pickupTokenNumber).toMatch(/^PT/);
+
+    courier.advance(booked.providerShipmentId!, 'PICKED_UP');
+    const collected = parcelIn(
+      await post(`${path}/status`, { status: 'PICKED_UP', isCustomerVisible: true }),
+    );
+    expect(collected.status).toBe('PICKED_UP');
+    expect(collected.shippedAt).not.toBeNull();
+
+    // The courier's words, as the poll read them, on the parcel and on its scans.
+    const synced = parcelIn(await post(`${path}/sync`));
+    expect(synced).toMatchObject({ providerStatus: 'PICKED UP', providerStatusCode: '42' });
+    expect(synced.lastSyncedAt).not.toBeNull();
+    expect(synced.events.filter((event) => event.source === 'PROVIDER_POLL')).toContainEqual(
+      expect.objectContaining({ providerStatus: 'PICKED UP', providerStatusCode: '42' }),
+    );
+
+    const undelivered = parcelIn(
+      await post(`${path}/status`, {
+        status: 'UNDELIVERED',
+        description: 'Customer unavailable',
+        isCustomerVisible: true,
+      }),
+    );
+    expect(undelivered).toMatchObject({ status: 'UNDELIVERED', openNdrs: 1 });
+
+    // The one-dialog booking of the other unit, by hand, then cancelled.
+    const docket = `bd-${tag().toLowerCase()}`;
+    const handBooked = parcelIn(
+      await post(base, {
+        manual: true,
+        courierName: 'Blue Dart',
+        awbNumber: docket,
+        trackingUrl: 'https://track.example.com/parcel',
+        items: [{ orderItemId: order.itemId, qty: 1 }],
+      }),
+      201,
+    );
+    expect(handBooked).toMatchObject({
+      status: 'AWB_ASSIGNED',
+      providerCode: 'MANUAL',
+      providerShipmentId: null,
+      awbNumber: docket.toUpperCase(),
+      providerCourierName: 'Blue Dart',
+      courierName: 'Blue Dart',
+      trackingUrl: 'https://track.example.com/parcel',
+      orderNumber: order.orderNumber,
+    });
+    const cancelled = parcelIn(
+      await post(`/shipments/${enc(handBooked.shipmentNumber)}/cancel`, {
+        reason: 'Customer asked us to hold it',
+      }),
+    );
+    expect(cancelled).toMatchObject({
+      status: 'CANCELLED',
+      cancelReason: 'Customer asked us to hold it',
+    });
+    expect(cancelled.cancelledAt).not.toBeNull();
+
+    // The read is the last answer again.
+    expect(parcelIn(await get(path))).toEqual(undelivered);
+
+    // The list and the order's parcels: these two, and every other parcel on the first page.
+    const numbers = [drafted.shipmentNumber, handBooked.shipmentNumber].sort();
+    const listed = await get(`/shipments?orderNumber=${enc(order.orderNumber)}&limit=100`);
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    const rows = (listed.body.data as unknown[]).map(asShipmentDto);
+    expect(rows.map((parcel) => parcel.shipmentNumber).sort()).toEqual(numbers);
+    expect(rows.every((parcel) => parcel.orderNumber === order.orderNumber)).toBe(true);
+
+    const everyone = await get('/shipments?limit=100');
+    expect(everyone.status).toBe(200);
+    expect((everyone.body.data as unknown[]).length).toBeGreaterThan(2);
+    (everyone.body.data as unknown[]).forEach(asShipmentDto);
+
+    const ofOrder = await get(base);
+    expect(ofOrder.status, JSON.stringify(ofOrder.body)).toBe(200);
+    const parcels = (ofOrder.body.data.shipments as unknown[]).map(asShipmentDto);
+    expect(parcels.map((parcel) => parcel.shipmentNumber).sort()).toEqual(numbers);
   });
 });

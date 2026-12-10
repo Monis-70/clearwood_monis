@@ -14,6 +14,9 @@ const withDetail = {
   items: true,
   events: { orderBy: { occurredAt: 'asc' as const } },
   ndrs: { orderBy: { raisedAt: 'desc' as const } },
+  // BC-65 - what the admin's `ShipmentDto` names beside the parcel's own columns.
+  order: { select: { orderNumber: true } },
+  pickupLocation: { select: { code: true } },
 } satisfies Prisma.ShipmentInclude;
 
 export type ShipmentWithDetail = Prisma.ShipmentGetPayload<{ include: typeof withDetail }>;

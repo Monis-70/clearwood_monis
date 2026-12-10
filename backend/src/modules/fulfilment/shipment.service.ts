@@ -1,7 +1,13 @@
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 
-import type { OrderStatus, ShipmentEventSource, ShipmentStatus } from '@shared/enums';
+import type {
+  OrderStatus,
+  PackagingType,
+  ShipmentDirection,
+  ShipmentEventSource,
+  ShipmentStatus,
+} from '@shared/enums';
 import type {
   AssignAwbInput as AssignAwbBody,
   SchedulePickupInput,
@@ -13,6 +19,7 @@ import { istDateString } from '@shared/time';
 import type {
   CourierOptionDto,
   PublicShipmentTrackingDto,
+  ShipmentDto,
   ShipmentTrackingDto,
 } from '@shared/types/fulfilment';
 
@@ -364,32 +371,58 @@ function toProviderAddress(
 export const shipmentService = {
   /* ------------------------------------------------------------ mapping */
 
-  /** The admin view: everything we know, including what the courier charged us. */
-  toDto(shipment: ShipmentWithDetail) {
+  /**
+   * BC-65 - the admin view, the shared `ShipmentDto` (`shipmentDtoSchema` in @shared/schemas):
+   * everything we know, including what the courier charged us. Every admin route that answers a
+   * parcel answers this; the fields the type keeps optional are sent too, as before BC-65.
+   */
+  toDto(shipment: ShipmentWithDetail): ShipmentDto {
+    const packagingType = shipment.packagingType as PackagingType;
     return {
       id: shipment.id,
       shipmentNumber: shipment.shipmentNumber,
       orderId: shipment.orderId,
-      direction: shipment.direction,
-      status: shipment.status,
+      orderNumber: shipment.order.orderNumber,
+      direction: shipment.direction as ShipmentDirection,
+      status: shipment.status as ShipmentStatus,
       providerCode: shipment.providerCode,
+      providerOrderId: shipment.providerOrderId,
+      providerShipmentId: shipment.providerShipmentId,
+      providerCourierId: shipment.providerCourierId,
+      providerCourierName: shipment.providerCourierName,
       awbNumber: shipment.awbNumber,
       courierName: shipment.providerCourierName,
       providerStatus: shipment.providerStatus,
+      providerStatusCode: shipment.providerStatusCode,
       isCod: shipment.isCod,
       codAmountPaise: shipment.codAmountPaise,
       shippingCostPaise: shipment.shippingCostPaise,
+      package: {
+        weightGrams: shipment.weightGrams,
+        lengthMm: shipment.lengthMm,
+        widthMm: shipment.widthMm,
+        heightMm: shipment.heightMm,
+        packageCount: shipment.packageCount,
+        packagingType,
+        declaredValuePaise: shipment.declaredValuePaise,
+      },
       weightGrams: shipment.weightGrams,
       packageCount: shipment.packageCount,
-      packagingType: shipment.packagingType,
+      packagingType,
+      pickupLocationCode: shipment.pickupLocation?.code ?? null,
       pickupScheduledAt: shipment.pickupScheduledAt?.toISOString() ?? null,
+      pickupTokenNumber: shipment.pickupTokenNumber,
       estimatedDeliveryAt: shipment.estimatedDeliveryAt?.toISOString() ?? null,
       shippedAt: shipment.shippedAt?.toISOString() ?? null,
       deliveredAt: shipment.deliveredAt?.toISOString() ?? null,
       cancelledAt: shipment.cancelledAt?.toISOString() ?? null,
       cancelReason: shipment.cancelReason,
+      labelDocumentId: shipment.labelDocumentId,
+      manifestDocumentId: shipment.manifestDocumentId,
+      lastSyncedAt: shipment.lastSyncedAt?.toISOString() ?? null,
       internalNote: shipment.internalNote,
       items: shipment.items.map((item) => ({
+        id: item.id,
         orderItemId: item.orderItemId,
         qty: item.qty,
         sku: item.sku,
@@ -397,16 +430,20 @@ export const shipmentService = {
         variantName: item.variantName,
       })),
       events: shipment.events.map((event) => ({
-        status: event.status,
+        id: event.id,
+        status: event.status as ShipmentStatus | null,
+        providerStatus: event.providerStatus,
+        providerStatusCode: event.providerStatusCode,
         description: event.description,
         location: event.location,
-        source: event.source,
+        source: event.source as ShipmentEventSource,
         occurredAt: event.occurredAt.toISOString(),
         isCustomerVisible: event.isCustomerVisible,
       })),
       openNdrs: shipment.ndrs.filter(
         (ndr) => ndr.status === 'OPEN' || ndr.status === 'ACTION_REQUESTED',
       ).length,
+      version: shipment.version,
       createdAt: shipment.createdAt.toISOString(),
       // B4 (UX-46) - the courier's page staff gave for a hand-arranged parcel.
       trackingUrl: trackingUrlOf(shipment),

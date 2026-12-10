@@ -12,13 +12,17 @@ import {
   RETURN_REASONS,
   RETURN_RESOLUTIONS,
   RETURN_STATUSES,
+  SHIPMENT_ACTIONS,
+  SHIPMENT_DIRECTIONS,
+  SHIPMENT_EVENT_SOURCES,
   SHIPMENT_STATUSES,
   SHIPPING_PROVIDER_DRIVERS,
 } from '../enums';
 import { istInstantSchema, istRangeEndSchema, istRangeStartSchema } from '../time';
+import type { ShipmentDto } from '../types/fulfilment';
 
 import { indianPhoneSchema, pincodeSchema, stateCodeSchema } from './cart';
-import { booleanQuerySchema, idSchema, listQuerySchema } from './common';
+import { booleanQuerySchema, idSchema, listQuerySchema, paiseSchema } from './common';
 
 /**
  * R2 — nothing reaches a shipment, return, document or shipping-settings service without passing
@@ -255,6 +259,103 @@ export const publicShipmentTrackingDtoSchema = z
     ),
   })
   .strict();
+
+/**
+ * BC-65 - the Zod twin of `ShipmentDto` (`@shared/types/fulfilment`): what every admin route that
+ * answers a parcel answers - `GET /admin/shipments` and `/{shipmentNumber}`, each write (the draft
+ * and the one-dialog booking, AWB, pickup, status, sync, cancel) and an order's parcels. Strict,
+ * and it requires every field the type names, those the type keeps optional too: the admin routes
+ * send them all.
+ */
+export const shipmentItemDtoSchema = z
+  .object({
+    id: idSchema,
+    orderItemId: idSchema,
+    sku: z.string(),
+    productName: z.string(),
+    variantName: z.string().nullable(),
+    qty: z.number().int().min(1),
+  })
+  .strict();
+
+export const shipmentEventDtoSchema = z
+  .object({
+    id: idSchema,
+    status: z.enum(SHIPMENT_STATUSES).nullable(),
+    providerStatus: z.string().nullable(),
+    providerStatusCode: z.string().nullable(),
+    description: z.string(),
+    location: z.string().nullable(),
+    source: z.enum(SHIPMENT_EVENT_SOURCES),
+    occurredAt: isoInstantSchema,
+    isCustomerVisible: z.boolean(),
+  })
+  .strict();
+
+export const shipmentPackageDtoSchema = z
+  .object({
+    weightGrams: z.number().int().min(0),
+    lengthMm: z.number().int().min(0),
+    widthMm: z.number().int().min(0),
+    heightMm: z.number().int().min(0),
+    packageCount: z.number().int().min(0),
+    packagingType: z.enum(PACKAGING_TYPES),
+    declaredValuePaise: paiseSchema,
+  })
+  .strict();
+
+export const shipmentAllowedActionSchema = z
+  .object({
+    action: z.enum(SHIPMENT_ACTIONS),
+    toStatuses: z.array(z.enum(SHIPMENT_STATUSES)).optional(),
+  })
+  .strict();
+
+export const shipmentDtoSchema = z
+  .object({
+    id: idSchema,
+    shipmentNumber: z.string(),
+    orderId: idSchema,
+    orderNumber: z.string(),
+    direction: z.enum(SHIPMENT_DIRECTIONS),
+    status: z.enum(SHIPMENT_STATUSES),
+    providerCode: z.string(),
+    providerOrderId: z.string().nullable(),
+    providerShipmentId: z.string().nullable(),
+    providerCourierId: z.string().nullable(),
+    providerCourierName: z.string().nullable(),
+    awbNumber: z.string().nullable(),
+    providerStatus: z.string().nullable(),
+    providerStatusCode: z.string().nullable(),
+    isCod: z.boolean(),
+    codAmountPaise: paiseSchema,
+    shippingCostPaise: paiseSchema,
+    package: shipmentPackageDtoSchema,
+    pickupLocationCode: z.string().nullable(),
+    pickupScheduledAt: isoInstantSchema.nullable(),
+    pickupTokenNumber: z.string().nullable(),
+    estimatedDeliveryAt: isoInstantSchema.nullable(),
+    shippedAt: isoInstantSchema.nullable(),
+    deliveredAt: isoInstantSchema.nullable(),
+    cancelledAt: isoInstantSchema.nullable(),
+    cancelReason: z.string().nullable(),
+    labelDocumentId: z.string().nullable(),
+    manifestDocumentId: z.string().nullable(),
+    lastSyncedAt: isoInstantSchema.nullable(),
+    items: z.array(shipmentItemDtoSchema),
+    events: z.array(shipmentEventDtoSchema),
+    version: z.number().int().min(0),
+    createdAt: isoInstantSchema,
+    trackingUrl: trackingUrlSchema.nullable(),
+    allowedActions: z.array(shipmentAllowedActionSchema),
+    courierName: z.string().nullable(),
+    weightGrams: z.number().int().min(0),
+    packageCount: z.number().int().min(0),
+    packagingType: z.enum(PACKAGING_TYPES),
+    internalNote: z.string().nullable(),
+    openNdrs: z.number().int().min(0),
+  })
+  .strict() satisfies z.ZodType<ShipmentDto>;
 
 /* --------------------------------------------------------------------- NDR */
 
