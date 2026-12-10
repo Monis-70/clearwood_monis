@@ -180,6 +180,8 @@ PARTIALLY_FULFILLED.
 
 ## 5. Phases 4–5: what the admin can build now
 
+**At the Part B push (2026-12-10)** your `e2e-real/cod-money.spec.ts:194` fails until you adopt the attention queue's `signIns` and `oneTimeCodes` (section 3: `86dba3f`, `894817c`, `0f01162`); the serial file's next test (ADM-13, ADM-09, ADM-50) passed alone.
+
 Backend Phases 4 and 5 (from 2026-12-08, `docs/AUDIT.md` §8 "Phases 4–5") make the shop correct:
 manual shipping, staff-operated returns, the catalogue, the CMS and the admin; cash on delivery stays
 as Phase 3 built it (owner decision O1, section 4). Razorpay goes live in Phase 9 and Shiprocket in

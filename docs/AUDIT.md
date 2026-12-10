@@ -2723,6 +2723,30 @@ work found: Parts F and G). A new session (label `backend-p45-20261209-1430-8e1a
 `clearwood-next/07B-BACKEND-RESUME-PROMPT.txt`) lands them branch by branch, then continues with
 Parts B – H. Owner decision O1 (§3) applies from then on.
 
+**Part B push (2026-12-10).** `07d3c2e..` this commit (Part B: B1 – B7, D1, the Part B sweep, A-200's review
+fixes, the admin's pass 5 asks BC-65 and BC-66, A-205, A-206 and A-218; owner decision O1 in the docs). Landed by the
+resumed session (file 07B) from the helpers' branches. Gates at `bdb471d`: typecheck, lint, format; the full suite with
+coverage and real Redis, 2,409 passed and 8 skipped in 151 files (the 4 skipped files are the opt-in benchmarks), 95.0 %
+of lines; every backend file Phases 4–5 touched at 85 % of lines or more but two: the Shiprocket driver (31.7 %, A-091)
+and `backend/src/modules/fulfilment/tracking.service.ts` (75.0 %), whose uncovered lines are the courier webhook's
+processing and replay, the courier sync and the stale-parcel poller, reachable only through the courier webhook route
+(not mounted) and the poller (not scheduled): Phase 10 brings both to 85 % with recorded fixtures (A-089's rest, A-028's
+tracking polls). The gate also found `shippingService.estimate` with no caller and removed it (`bdb471d`, A-139).
+`npm run check`, `check:stock`, `check:seed-dates`; `check:production` refusing a missing or development `NODE_ENV`,
+the development outbox, `JOBS_IN_PROCESS`, the echoed code, Razorpay without its secrets, a short secret, CSRF off, the
+demo seed and `SHIPPING_DRIVER=mock` (B5); no migration drift; `npm audit --omit=dev` 10 (2 moderate, 8 high), unchanged
+since Part A (A-144). Migrations `20261209151200_retire_site_contact_settings`, `20261209151300_pincode_range_version`,
+`20261209211400_sign_in_throttle` and `20261209211500_otp_send_guard` applied to `clearwood_local`; the post-deploy
+`npm run ndr:settle` dry run checked 0 (nothing to settle); `npm run preflight` 12 of 12. The candidate `bdb471d` served
+:7181 with its jobs (`check-local-api.ps1`: release and jobs OK). The locks were waited for 1 h 40 min (another
+session's captures and push). Both clients' `e2e:real`, the guest COD caps raised through the admin API and put back
+afterwards:
+
+| Client     | HEAD                                                     | Result                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ---------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| admin      | `e0db9d5`                                                | passed with 1 classified failure (84 passed; 1 did not run: the serial file stopped). `cod-money.spec.ts:194` class (b): the attention queue gained D1's `signIns` and `oneTimeCodes` (rows `86dba3f`, `894817c`, `0f01162`); fails until the admin adopts them. The test that did not run (ADM-13, ADM-09, ADM-50) then passed 1 of 1 alone                                                                                                                                                                    |
+| storefront | `50b24da` (local `main`, clean; `origin/main` `41332c3`) | passed with 2 classified failures (52 passed). `fidelity.spec.ts` class (b): its fake lacks `noteIsCustomerVisible` on the order timeline and track entries (row `75e0a08`), the only 2 differences in 51 steps. `outbox.spec.ts:95` (forgot and reset) class (c): the reset succeeded (the page reached `/account/login?done=reset`), then the storefront's own `PageNotice` (`src/components/account/page-notice.tsx:23`) removed `?done=reset` before the URL assertion read it; the test passed twice alone |
+
 **Checklist** (status: pending, in progress, or done with its commits):
 
 | Item | What                                                                                          | Status                                                                                                                                                                                                                                    |
