@@ -7,6 +7,9 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 
+import { placeAndPayOrder } from './helpers/paidOrder';
+import { setStockForProduct } from './helpers/stock';
+
 /**
  * The payout side of the admin panel: split accounts (who can be paid) and split rules (who gets
  * what), driven through `/api/v1/admin/payments/*` the way the admin console calls them.
@@ -478,5 +481,69 @@ describe('split rules', () => {
       // Held through the whole IST 15th: released at 00:00 IST on 16 May.
       onHoldUntil: '2027-05-15T18:30:00.000Z',
     });
+  });
+});
+
+/* ------------------------------------------------------ the attention queue */
+
+describe("the needs-attention queue's words", () => {
+  interface AttentionEntry {
+    id: string;
+    kind: string;
+    reason: string;
+  }
+
+  /** A paid order of ours, and a FAILED Route leg on its payment to a payout account of ours. */
+  async function refusedLegs(prefix: string, errors: (string | null)[]) {
+    await setStockForProduct('nilgiri-rocking-chair', 50);
+    const order = await placeAndPayOrder({ qty: 1 });
+    const payment = await prisma.payment.findFirstOrThrow({
+      where: { orderId: order.orderId, status: 'CAPTURED' },
+    });
+    const account = await createAccount(prefix);
+
+    const legs: { id: string }[] = [];
+    for (const errorDescription of errors) {
+      legs.push(
+        await prisma.paymentTransfer.create({
+          data: {
+            paymentId: payment.id,
+            splitAccountId: account.id,
+            providerRecipientId: account.providerAccountId,
+            amountPaise: 10_000,
+            status: 'FAILED',
+            failedAt: new Date(),
+            errorDescription,
+          },
+        }),
+      );
+    }
+    return { order, account, legs };
+  }
+
+  it("ends a refused Route transfer's first sentence with one full stop, whatever Razorpay said (TRANSFER_FAILED)", async () => {
+    const { account, legs } = await refusedLegs('activation', [
+      'The linked account is not activated yet.',
+      'The linked account is not activated yet',
+      null,
+    ]);
+
+    const queue = dataOf<{ transfers: AttentionEntry[] }>(await as(superAdmin).get('/attention'));
+    const reasons = legs.map((leg) => queue.transfers.find((entry) => entry.id === leg.id));
+    const then = "Check the linked account, then retry the order's transfers.";
+    expect(reasons).toEqual([
+      expect.objectContaining({
+        kind: 'TRANSFER_FAILED',
+        reason: `Razorpay refused this Route transfer to ${account.key}: The linked account is not activated yet. ${then}`,
+      }),
+      expect.objectContaining({
+        kind: 'TRANSFER_FAILED',
+        reason: `Razorpay refused this Route transfer to ${account.key}: The linked account is not activated yet. ${then}`,
+      }),
+      expect.objectContaining({
+        kind: 'TRANSFER_FAILED',
+        reason: `Razorpay refused this Route transfer to ${account.key}. ${then}`,
+      }),
+    ]);
   });
 });

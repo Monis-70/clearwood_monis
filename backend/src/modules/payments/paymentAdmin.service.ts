@@ -87,6 +87,17 @@ function attentionScope(viewer: AttentionViewer): { realms: AuthRealm[]; destina
   return { realms, destinations: customers };
 }
 
+/**
+ * An attention reason's first sentence: what happened, then the provider's own words after a
+ * colon, ended by one full stop - "…activated yet. Check…", never "…activated yet.. Check…". Words
+ * that already end a sentence keep their own ending.
+ */
+function sentenceWith(text: string, cause: string | null): string {
+  const said = cause?.trim();
+  const sentence = said ? `${text}: ${said}` : text;
+  return /[.!?…]$/.test(sentence) ? sentence : `${sentence}.`;
+}
+
 function toAccountDto(row: SplitAccount): SplitAccountDto {
   return {
     id: row.id,
@@ -420,7 +431,7 @@ export const paymentAdminService = {
         error: leg.errorDescription,
         reason:
           leg.status === 'FAILED'
-            ? `Razorpay refused this Route transfer to ${leg.account.key}${leg.errorDescription ? `: ${leg.errorDescription}` : ''}. Check the linked account, then retry the order's transfers.`
+            ? `${sentenceWith(`Razorpay refused this Route transfer to ${leg.account.key}`, leg.errorDescription)} Check the linked account, then retry the order's transfers.`
             : 'This Route transfer was sent and Razorpay never answered or reported it. Reconciliation keeps reading it back; if it stays here, look for it in the Razorpay Dashboard before doing anything.',
         canRetry: leg.status === 'FAILED',
       })),
