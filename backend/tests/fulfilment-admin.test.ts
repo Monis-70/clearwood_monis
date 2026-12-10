@@ -841,6 +841,44 @@ describe('what a shopper reads of an order’s history (A-200)', () => {
       });
     }
   });
+
+  it('keeps a staff cancel written as the system before A-200 to the team: its note and its reason', async () => {
+    const run = tag();
+    const { owner, order } = await ownedOrder();
+    const internal = `OLDCANCEL-${run} the buyer was rude on the phone`;
+
+    // Cancelled by staff, its entry then made what the admin cancel wrote before UX-45 (and still
+    // writes on main): actorType SYSTEM, nobody named, no metaJson, the staff note as its note.
+    const cancelled = await post(`/orders/${order.orderId}/cancel`, {
+      reason: 'OUT_OF_STOCK',
+      note: internal,
+    });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    const legacy = await prisma.orderStatusHistory.updateMany({
+      where: { orderId: order.orderId, toStatus: 'CANCELLED' },
+      data: { actorType: 'SYSTEM', actorId: null, actorName: null, metaJson: null },
+    });
+    expect(legacy.count).toBe(1);
+
+    // G1: staff still read the note and the reason.
+    const staff = await staffReads(order);
+    const cancellation = staff.timeline.find((row) => row.toStatus === 'CANCELLED')!;
+    expect(staff.cancelReason).toBe('OUT_OF_STOCK');
+    expect(cancellation).toMatchObject({ note: internal, actorType: 'SYSTEM', actorName: null });
+
+    const shopper = await shopperReads(order, owner);
+    for (const fact of [internal, 'OUT_OF_STOCK']) expect(shopper.text, fact).not.toContain(fact);
+    expect(shopper.cancelReason).toBeNull();
+    for (const entries of [shopper.timeline, shopper.track]) {
+      expect(entry(entries, cancellation.id)).toMatchObject({
+        toStatus: 'CANCELLED',
+        note: null,
+        actorType: 'SYSTEM',
+      });
+    }
+    // Staff are told the customer does not read it.
+    expect(cancellation.noteIsCustomerVisible).toBe(false);
+  });
 });
 
 /* ------------------------------------------ public tracking by AWB (BC-47) */

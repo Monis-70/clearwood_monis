@@ -110,7 +110,8 @@ export interface OrderTimelineEntryDto {
   isCustomerVisible: boolean;
   /**
    * A-200: whether the customer reads `note`: the customer or the shop itself wrote it, or staff
-   * chose to show it. A note staff wrote is for the team unless they did.
+   * chose to show it. A note staff wrote is for the team unless they did; an unmarked cancellation
+   * (staff cancels were written by the system before) only when the customer cancelled.
    */
   noteIsCustomerVisible?: boolean;
   createdAt: string;

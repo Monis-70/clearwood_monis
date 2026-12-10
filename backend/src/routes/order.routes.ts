@@ -232,7 +232,8 @@ const orderTimelineEntrySchema = registry.register(
       .optional()
       .describe(
         'Whether the customer reads `note`: the customer or the shop wrote it, or staff chose ' +
-          'to show it (a note staff wrote is for the team unless they did)',
+          'to show it (a note staff wrote is for the team unless they did; an unmarked ' +
+          'cancellation only when the customer cancelled)',
       ),
     createdAt: z.string(),
   }),
