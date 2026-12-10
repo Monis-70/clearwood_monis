@@ -12,7 +12,8 @@ import { PRICING_CACHE_PREFIXES } from '../catalog-admin/catalogCache.service';
  * Shipping zones, serviceability and rate selection.
  *
  * Zone resolution precedence is fixed: an exact pincode row beats a range, a range beats the
- * default (lowest-priority active) zone. Nothing else resolves a zone. Of overlapping ranges the
+ * default zone. The default zone is the active zone with the HIGHEST `priority` number (the seeded
+ * REST_OF_INDIA, 100, above METRO's 10). Nothing else resolves a zone. Of overlapping ranges the
  * narrowest wins, then the newest (A-152).
  *
  * Zones and rates are cached under `price:ship:`, which every zone, rate and pincode write drops
@@ -78,6 +79,7 @@ async function loadZone(pincode: string | null): Promise<ZoneMatch | null> {
     }
   }
 
+  // The default zone: the active one with the highest `priority` number.
   const fallback = await prisma.shippingZone.findFirst({
     where: { isActive: true, ...notDeleted },
     orderBy: { priority: 'desc' },
