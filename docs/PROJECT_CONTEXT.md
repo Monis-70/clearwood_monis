@@ -4154,6 +4154,10 @@ payload, dedupeKey }) })`, or through the catalogue's helpers in `events/catalog
   off, and refuses it wherever a courier is resolved (422 `SHIPPING_PROVIDER_DISABLED`).
 - **Delivery areas (A-152).** Where a pincode has no row of its own, the narrowest range holding it
   decides the zone, then the newest; ranges are listed, edited from their `version` and deleted.
+- **The default zone (A-218).** A pincode with no row and no range of its own falls back to the
+  default zone: the active zone with the highest `priority` number, the oldest of equal ones
+  (REST_OF_INDIA, 100, in the seed). A new zone takes 100 by default and never displaces it; a zone
+  becomes the default only with a higher priority.
 - **Free delivery is said, never inferred (BC-44).** When a delivery rate applies and costs
   nothing, the breakdown carries a zero-amount SHIPPING component `SHIP_<method>` with `meta.free`
   (THRESHOLD, COUPON, RATE); no component when there is no delivery.
