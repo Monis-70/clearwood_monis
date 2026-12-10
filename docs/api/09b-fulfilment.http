@@ -190,7 +190,12 @@ Content-Type: application/json
 @paidLine = paste-an-order-item-id
 
 ### 8. Complete the return: it is claimed (INSPECTED -> COMPLETING) first, restocks each line once,
-### and raises one refund with clientReference `{returnNumber}/REFUND`.
+### and raises one refund with clientReference `{returnNumber}/REFUND`, priced as the return was
+### (R-1: after the order's other open returns raised before it), so it pays `approvedAmountPaise`
+### whichever return completes first. When it cannot - fewer units arrived than were approved, or
+### the order's other returns or refunds changed after the approval - it is re-priced: it pays what
+### is owed now (`refundedAmountPaise`), and its `reasonNote` ("Return {n}: 2 of the 3 approved
+### units arrived, so this refund is ...") and the completion's audit row (WARNING) say why.
 POST {{api}}/admin/returns/{{returnNumber}}/complete
 
 ### 9. The same click again: 409 RETURN_ALREADY_COMPLETING while the first runs, or

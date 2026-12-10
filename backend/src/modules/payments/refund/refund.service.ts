@@ -38,9 +38,11 @@ import {
   priceRefund,
   RefundCalculationError,
   remainingQty,
+  withHeldReturns,
   withOpenClaims,
   type RefundComputation,
   type RefundOrderContext,
+  type RefundRequestLine,
 } from './refundCalculator';
 import {
   planReversals,
@@ -408,17 +410,24 @@ export const refundService = {
    * frozen lines, every refund still in flight counted as paid (A-017), read in the caller's
    * transaction (which holds the order's lock), and without the money checks (`priceRefund`). A
    * return's lines are priced here, so they are what its refund pays, paisa for paisa, when
-   * nothing else is refunded in between. `field` names the request's list in a refusal.
+   * nothing else is refunded in between. `field` names the request's list in a refusal. R-1 -
+   * `held`: the units of the order's returns still open before this one, taken in turn
+   * (`withHeldReturns`), as its refund will count them.
    */
   async priceUnitsIn(
     tx: Prisma.TransactionClient,
     order: RefundableOrder,
     lines: { orderItemId: string; qty: number }[],
-    options: { includeShipping: boolean; field: string },
+    options: {
+      includeShipping: boolean;
+      field: string;
+      held?: readonly (readonly RefundRequestLine[])[];
+    },
   ): Promise<RefundComputation> {
-    const context = withOpenClaims(
-      toRefundContext(order),
-      await refundRepository.openClaims(order.id, tx),
+    const context = withHeldReturns(
+      withOpenClaims(toRefundContext(order), await refundRepository.openClaims(order.id, tx)),
+      options.held ?? [],
+      { includeShipping: options.includeShipping },
     );
     return asAnswer(
       () => priceRefund(context, lines, { includeShipping: options.includeShipping }),
@@ -473,12 +482,22 @@ export const refundService = {
    * A-078 — units not yet in a parcel are taken off the shipping with the refund (`withdrawnQty`),
    * so the order keeps its status and still ships the rest. `returnedGoods` (a return's refund)
    * withdraws none: those units were shipped and came back.
+   *
+   * R-1 (A-186) - a return's refund is priced as the return was: `held` reads, in this request's
+   * transaction, the units of the order's returns still open before it, which its price counts as
+   * taken (`withHeldReturns`); `noteFor` words the refund's note from what it computed (a return
+   * says so when that is not what was approved).
    */
   async request(
     orderNumber: string,
     input: RefundRequestInput,
     actor: Actor,
-    options: { clientReference?: string; returnedGoods?: boolean } = {},
+    options: {
+      clientReference?: string;
+      returnedGoods?: boolean;
+      held?: (tx: Prisma.TransactionClient) => Promise<readonly (readonly RefundRequestLine[])[]>;
+      noteFor?: (computation: RefundComputation) => string | null;
+    } = {},
   ) {
     const found = await orderRepository.findByNumber(orderNumber);
     if (!found) throw AppError.notFound('Order not found');
@@ -505,10 +524,17 @@ export const refundService = {
           where: { id: found.id },
           include: { items: { orderBy: { position: 'asc' } } },
         });
-        const context = withOpenClaims(
+        const claimed = withOpenClaims(
           toRefundContext(order),
           await refundRepository.openClaims(order.id, tx),
         );
+        const context = options.held
+          ? withHeldReturns(claimed, await options.held(tx), {
+              ...(input.includeShipping === undefined
+                ? {}
+                : { includeShipping: input.includeShipping }),
+            })
+          : claimed;
         const computation = computeRefund(context, input);
         const withdrawn = await withdrawalFor(
           tx,
@@ -530,7 +556,7 @@ export const refundService = {
             ...frozenParts(computation, withdrawn),
             status: 'REQUESTED',
             reason: input.reason,
-            reasonNote: input.note ?? null,
+            reasonNote: options.noteFor?.(computation) ?? input.note ?? null,
             requestedByType: actor.actorType,
             requestedById: actor.actorId ?? null,
             restockRequested: input.restock,

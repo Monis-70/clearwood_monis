@@ -11,12 +11,15 @@ import { calculate } from '../src/modules/pricing/pricing.engine';
 import {
   calculateRefund,
   linesThatNoLongerFit,
+  priceRefund,
   RefundCalculationError,
   remainingQty,
+  withHeldReturns,
   withOpenClaims,
   type OpenRefundClaim,
   type RefundComputation,
   type RefundOrderContext,
+  type RefundRequestLine,
   type RefundableLine,
 } from '../src/modules/payments/refund/refundCalculator';
 import {
@@ -661,6 +664,119 @@ describe('A-036 / A-075 - any sequence of refunds returns exactly what was paid,
         priced.shippingPaise,
       );
     }
+  });
+});
+
+/* ---------- R-1 (A-186): returns open at once are priced in turn, and paid so in any order */
+
+describe('R-1 (A-186) - returns open at once are priced in turn, and their refunds pay those prices', () => {
+  const RETURN = { includeShipping: false };
+
+  /** A refund's lines reduced to their money: what a return's price must equal, head by head. */
+  const money = (result: RefundComputation) =>
+    result.lines.map((entry) => ({
+      orderItemId: entry.orderItemId,
+      qty: entry.qty,
+      amountPaise: entry.amountPaise,
+      cgstPaise: entry.cgstPaise,
+      sgstPaise: entry.sgstPaise,
+      igstPaise: entry.igstPaise,
+    }));
+
+  it('holds for 400 seeded orders with two or three returns, completed in any order, refunds booked or waiting', () => {
+    const random = seeded(0xa186);
+    let cases = 0;
+    let moved = 0;
+    let rounded = 0;
+
+    for (let index = 0; index < 400; index += 1) {
+      const priced = pricedOrder(random, index);
+
+      // Two or three returns of the order's units, never the same unit twice; the last one takes
+      // everything left half the time, so it closes the order.
+      const left = new Map(priced.lines.map((entry) => [entry.orderItemId, entry.qty]));
+      const count = 2 + Math.floor(random() * 2);
+      const returns: RefundRequestLine[][] = [];
+      for (let made = 0; made < count; made += 1) {
+        const everything = made === count - 1 && random() < 0.5;
+        const lines = priced.lines.flatMap((entry) => {
+          const free = left.get(entry.orderItemId) ?? 0;
+          if (free === 0 || (!everything && random() < 0.3)) return [];
+          const qty = everything ? free : 1 + Math.floor(random() * free);
+          left.set(entry.orderItemId, free - qty);
+          return [{ orderItemId: entry.orderItemId, qty }];
+        });
+        if (lines.length > 0) returns.push(lines);
+      }
+      if (returns.length < 2) continue;
+      cases += 1;
+
+      // Raised in turn: each priced after the ones raised before it, as a raise and an approval do.
+      const prices = returns.map((lines, at) =>
+        priceRefund(withHeldReturns(priced, returns.slice(0, at), RETURN), lines, RETURN),
+      );
+      for (const [at, price] of prices.entries()) {
+        if (price.totalPaise !== priceRefund(priced, returns[at]!, RETURN).totalPaise) moved += 1;
+        if (price.roundingPaise !== 0) rounded += 1;
+      }
+
+      // Completed in a seeded order: each refund counts the returns raised before it that are
+      // still open, and the refunds already raised, waiting or booked.
+      const sequence = [...returns.keys()];
+      for (let at = sequence.length - 1; at > 0; at -= 1) {
+        const other = Math.floor(random() * (at + 1));
+        [sequence[at], sequence[other]] = [sequence[other]!, sequence[at]!];
+      }
+      let context = priced;
+      const waiting: RefundComputation[] = [];
+      const completed = new Set<number>();
+      for (const at of sequence) {
+        const open = returns.filter((_, other) => other < at && !completed.has(other));
+        const view = withHeldReturns(withOpenClaims(context, waiting.map(claimOf)), open, RETURN);
+        const refund = calculateRefund(view, returns[at]!, RETURN);
+
+        const label = `order ${index}: return ${at + 1} of ${returns.length}`;
+        expect(refund.totalPaise, label).toBeGreaterThan(0);
+        expect(refund.totalPaise, label).toBe(prices[at]!.totalPaise);
+        expect(refund.roundingPaise, `${label} rounding`).toBe(prices[at]!.roundingPaise);
+        expect(money(refund), `${label} lines`).toEqual(money(prices[at]!));
+
+        completed.add(at);
+        if (random() < 0.5) waiting.push(refund);
+        else context = booked(context, refund);
+      }
+    }
+
+    // G1: real cases, prices that taking the others in turn moved, and roundings given back.
+    expect(cases).toBeGreaterThan(200);
+    expect(moved, 'returns whose price in turn is not their price alone').toBeGreaterThan(0);
+    expect(rounded, 'returns that close the order with a rounding').toBeGreaterThan(0);
+  });
+
+  it('holds no money for a held return, and counts no unit twice', () => {
+    // Three units of 100 paise and 1 paisa over: the first return holds the top share.
+    const context = order({
+      lines: [
+        line({
+          qty: 3,
+          unitPricePaise: 100,
+          lineSubtotalPaise: 301,
+          taxablePaise: 301,
+          taxPaise: 0,
+          cgstPaise: 0,
+          sgstPaise: 0,
+          lineTotalPaise: 301,
+        }),
+      ],
+    });
+    const held = withHeldReturns(context, [[{ orderItemId: 'item-1', qty: 1 }]], RETURN);
+
+    expect(held.refundReservedPaise ?? 0).toBe(0);
+    expect(held.lines[0]).toMatchObject({ refundedQty: 1, refundedAmountPaise: 101 });
+    expect(priceRefund(held, [{ orderItemId: 'item-1', qty: 1 }], RETURN).totalPaise).toBe(100);
+    // A held return asking for more than is left takes only what is left.
+    const over = withHeldReturns(held, [[{ orderItemId: 'item-1', qty: 5 }]], RETURN);
+    expect(over.lines[0]).toMatchObject({ refundedQty: 3, refundedAmountPaise: 301 });
   });
 });
 

@@ -734,6 +734,24 @@ export const refundRepository = {
     return prisma.refund.findUnique({ where: { id }, include: { items: true } });
   },
 
+  /**
+   * R-1 (A-186) - which of `references` the order's refunds already carry, whatever their status,
+   * read in the caller's transaction: a return being completed whose refund was raised under its
+   * reference holds nothing more itself.
+   */
+  async referencesIn(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    references: string[],
+  ): Promise<Set<string>> {
+    if (references.length === 0) return new Set();
+    const rows = await tx.refund.findMany({
+      where: { orderId, clientReference: { in: references } },
+      select: { clientReference: true },
+    });
+    return new Set(rows.flatMap((row) => (row.clientReference ? [row.clientReference] : [])));
+  },
+
   /** Compare-and-set on status: two admins executing the same refund produce one provider call. */
   async transitionStatus(
     id: string,

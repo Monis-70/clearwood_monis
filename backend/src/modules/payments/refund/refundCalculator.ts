@@ -245,6 +245,50 @@ export function withOpenClaims(
   };
 }
 
+/**
+ * R-1 (A-186) - the order as a return raised after `held` must see it, and its refund too: each
+ * return still open before it takes the units it holds, in the order they were raised, priced as
+ * its own refund will be and counted as if it were already a refund in flight (`withOpenClaims`).
+ * So two returns of one line are each priced their own units, never the line's top share twice,
+ * and the one that takes the order's last units is the one that gives the rounding back. A held
+ * return reserves no money (its refund, once raised, is checked against what is left), and units
+ * it holds beyond what is still refundable count as what is left.
+ */
+export function withHeldReturns(
+  order: RefundOrderContext,
+  held: readonly (readonly RefundRequestLine[])[],
+  options: { includeShipping?: boolean } = {},
+): RefundOrderContext {
+  return held.reduce<RefundOrderContext>((context, lines) => {
+    const byId = new Map(context.lines.map((line) => [line.orderItemId, line]));
+    const taking = lines.flatMap((line) => {
+      const found = byId.get(line.orderItemId);
+      const qty = found ? Math.min(line.qty, remainingQty(found)) : 0;
+      return qty > 0 ? [{ orderItemId: line.orderItemId, qty }] : [];
+    });
+    if (taking.length === 0) return context;
+
+    const priced = priceRefund(context, taking, options);
+    return withOpenClaims(context, [
+      {
+        amountPaise: priced.totalPaise,
+        // Not money in flight: no refund of it exists yet, so it holds no capacity.
+        capacityReserved: true,
+        shippingPaise: priced.shippingPaise,
+        roundingPaise: priced.roundingPaise,
+        items: priced.lines.map((line) => ({
+          orderItemId: line.orderItemId,
+          qty: line.qty,
+          amountPaise: line.amountPaise,
+          cgstPaise: line.cgstPaise,
+          sgstPaise: line.sgstPaise,
+          igstPaise: line.igstPaise,
+        })),
+      },
+    ]);
+  }, order);
+}
+
 /** A-017 — the lines of a stored refund that no longer fit what is left of the order. */
 export function linesThatNoLongerFit(
   order: RefundOrderContext,

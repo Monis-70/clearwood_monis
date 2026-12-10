@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 
 import type { OrderStatus, ReturnStatus } from '@shared/enums';
+import { formatINR } from '@shared/money';
 import type {
   AdminReturnListQuery,
   ReturnApproveInput,
@@ -24,6 +25,7 @@ import { auditService } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import { orderStateMachine } from '../orders/orderStateMachine';
 import { refundService } from '../payments/refund/refund.service';
+import type { RefundRequestLine } from '../payments/refund/refundCalculator';
 
 import { fulfilmentNumberService } from './fulfilmentNumber.service';
 import {
@@ -35,6 +37,7 @@ import {
   returnableUnits,
   returnRefundReference,
   returnWindowClosesAt,
+  unitsHeld,
   withinReturnWindow,
 } from './returnStateMachine';
 import { shippingSettingsService } from './shippingSettings.service';
@@ -95,7 +98,9 @@ type ReturnStepData = Omit<Prisma.ReturnRequestUpdateManyMutationInput, 'status'
 /**
  * One step of a return, in the caller's transaction: the compare-and-set on the status `request`
  * was read in, then its audit row. A step that lost a race writes nothing and answers 409
- * RETURN_CHANGED with what the return is now; the transaction rolls back with it.
+ * RETURN_CHANGED with what the return is now; the transaction rolls back with it. Rejections and
+ * cancellations are audited as warnings, and so is any step that says `warn` (R-1: a completion
+ * whose refund is not what was approved).
  */
 async function stepIn(
   tx: Prisma.TransactionClient,
@@ -104,6 +109,7 @@ async function stepIn(
   actor: Actor,
   data: ReturnStepData = {},
   audit: Record<string, unknown> = {},
+  warn = false,
 ): Promise<void> {
   const from = request.status as ReturnStatus;
   assertTransition(request.returnNumber, from, to);
@@ -126,7 +132,7 @@ async function stepIn(
     actor,
     after: audit,
     meta: { returnNumber: request.returnNumber, orderId: request.orderId },
-    ...(to === 'REJECTED' || to === 'CANCELLED' ? { severity: 'WARNING' as const } : {}),
+    ...(warn || to === 'REJECTED' || to === 'CANCELLED' ? { severity: 'WARNING' as const } : {}),
   });
 }
 
@@ -146,6 +152,67 @@ const RETURNABLE_ORDER_STATUSES = [
  * the shipping out, and so does its price (A-186), which is that refund's to the paisa.
  */
 const RETURN_REFUNDS_SHIPPING = false;
+
+/**
+ * R-1 (A-186) - what the order's returns still open before `returnId` hold, oldest first, read in
+ * the caller's transaction (under the order's lock): a return's price, and its refund, count those
+ * units as taken (`withHeldReturns`), so two returns of one line are each priced their own units -
+ * never the line's top share twice - and the one that takes the order's last units is the one
+ * that gives the rounding back, whichever of them completes first. Only a return that will be
+ * refunded holds money (an exchange, or one with no resolution, pays nothing back); a return being
+ * completed whose refund was raised holds nothing more, its refund does (`withOpenClaims`). A null
+ * `returnId` is a raise: after every return open.
+ */
+async function heldBeforeIn(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  returnId: string | null,
+): Promise<RefundRequestLine[][]> {
+  const open = await returnRepository.openForOrder(orderId, tx);
+  const at = returnId === null ? -1 : open.findIndex((row) => row.id === returnId);
+  const before = (at < 0 ? open : open.slice(0, at)).filter(
+    (row) => row.id !== returnId && row.resolution === 'REFUND',
+  );
+  const raised = await refundRepository.referencesIn(
+    tx,
+    orderId,
+    before
+      .filter((row) => row.status === 'COMPLETING')
+      .map((row) => returnRefundReference(row.returnNumber)),
+  );
+
+  return before
+    .filter((row) => !raised.has(returnRefundReference(row.returnNumber)))
+    .map((row) =>
+      row.items
+        .map((item) => ({ orderItemId: item.orderItemId, qty: unitsHeld(row.status, item) }))
+        .filter((line) => line.qty > 0),
+    )
+    .filter((lines) => lines.length > 0);
+}
+
+/**
+ * R-1 (A-186) - why a return's refund is not the amount approved, in words for staff (the refund's
+ * note and the completion's audit row), or null when it is. The refund pays what the calculator
+ * says for the units that arrived (L2), never a figure kept from before: fewer units arrived than
+ * were approved, or the order's other returns or refunds changed after the approval (a return
+ * raised before it was cancelled, say), so its units are priced as the order stands now.
+ */
+function repricedWords(request: ReturnWithDetail, refundPaise: number): string | null {
+  if (refundPaise === request.approvedAmountPaise) return null;
+
+  const units = (qty: (item: ReturnWithDetail['items'][number]) => number) =>
+    request.items.reduce((total, item) => total + qty(item), 0);
+  const approved = units((item) => item.qtyApproved);
+  const received = units((item) => item.qtyReceived);
+  const amounts = `${formatINR(refundPaise)}, not the ${formatINR(request.approvedAmountPaise)} approved`;
+
+  return received < approved
+    ? `Return ${request.returnNumber}: ${received} of the ${approved} approved units arrived, so ` +
+        `this refund is ${amounts}.`
+    : `Return ${request.returnNumber}: this refund is ${amounts}, because the order's other ` +
+        'returns or refunds changed after the approval: its units are priced as the order stands now.';
+}
 
 /**
  * A-081 - each step reads under the order's lock and must see what the lock's previous holder
@@ -509,12 +576,17 @@ export const returnService = {
       }
 
       // A-186 - priced by the refund calculator, as the return's refund will be: each unit takes
-      // its share of what is left of its line, losslessly, never a rounded per-unit figure.
+      // its share of what is left of its line, losslessly, never a rounded per-unit figure. R-1 -
+      // after what the order's other open returns hold, as its refund will count them.
       const priced = await refundService.priceUnitsIn(
         tx,
         order,
         input.items.map((line) => ({ orderItemId: line.orderItemId, qty: line.qty })),
-        { includeShipping: RETURN_REFUNDS_SHIPPING, field: 'items' },
+        {
+          includeShipping: RETURN_REFUNDS_SHIPPING,
+          field: 'items',
+          held: await heldBeforeIn(tx, order.id, null),
+        },
       );
 
       const lines = input.items.map((line, index) => {
@@ -629,7 +701,8 @@ export const returnService = {
     });
 
     const approvedAmountPaise = await inStep(request, 'APPROVED', actor, async (tx) => {
-      // A-186 - the approved units priced by the refund calculator, under the order's lock.
+      // A-186 - the approved units priced by the refund calculator, under the order's lock; R-1 -
+      // after what the order's returns raised before this one hold.
       const order = (await orderRepository.findById(request.orderId, tx))!;
       const approved = lines.filter((line) => line.qtyApproved > 0);
       const amountPaise =
@@ -643,7 +716,11 @@ export const returnService = {
                   orderItemId: line.item.orderItemId,
                   qty: line.qtyApproved,
                 })),
-                { includeShipping: RETURN_REFUNDS_SHIPPING, field: 'items' },
+                {
+                  includeShipping: RETURN_REFUNDS_SHIPPING,
+                  field: 'items',
+                  held: await heldBeforeIn(tx, request.orderId, request.id),
+                },
               )
             ).totalPaise;
 
@@ -837,6 +914,14 @@ export const returnService = {
    * predicated `qtyRestocked` update in the same transaction as its ledger row, and the refund
    * carries a reference derived from the return, so a request that died half way can be finished
    * by the next `complete` once its claim has gone stale.
+   *
+   * R-1 (A-186) - the refund is priced as the return was (after the order's returns still open
+   * that were raised before it), so it pays what was approved whichever of them completes first.
+   * When it cannot - fewer units arrived than were approved, or the order's other returns or
+   * refunds changed since the approval - it is RE-PRICED, never refused and never held to the old
+   * figure: it pays what the calculator says is owed now (L2), `refundedAmountPaise` records it
+   * beside the `approvedAmountPaise` kept as approved, and the refund's note and the completion's
+   * audit row (a warning) say why, in words for staff (`repricedWords`).
    */
   async complete(
     returnNumber: string,
@@ -901,9 +986,17 @@ export const returnService = {
             reversalPolicy: 'PROPORTIONAL',
           },
           actor,
-          // One refund per return, whoever gets here: a resumed completion finds this one. Its
-          // units came back from the customer, so none is taken off the shipping (A-078).
-          { clientReference: returnRefundReference(returnNumber), returnedGoods: true },
+          {
+            // One refund per return, whoever gets here: a resumed completion finds this one. Its
+            // units came back from the customer, so none is taken off the shipping (A-078).
+            clientReference: returnRefundReference(returnNumber),
+            returnedGoods: true,
+            // R-1 (A-186) - priced as the return was: after the order's returns still open that
+            // were raised before it. When that is not what was approved (fewer units arrived, or
+            // the order changed since), the refund pays what is owed now and its note says why.
+            held: (tx) => heldBeforeIn(tx, claimed.orderId, claimed.id),
+            noteFor: (computation) => repricedWords(claimed, computation.totalPaise),
+          },
         );
 
         refundId = refund.id;
@@ -911,13 +1004,28 @@ export const returnService = {
       }
     }
 
+    // R-1 - a refund that is not what was approved is re-priced, never held to the old figure:
+    // the completion's audit row is a warning with both amounts and the words why.
+    const repriced = refundId ? repricedWords(claimed, refundedAmountPaise) : null;
+
     // COMPLETING -> COMPLETED on the claim this call holds, and the order's move it causes -
     // RETURNED once no other return is open (A-048) - in one transaction (S1); a completion another
     // call finished in the meantime is the same answer.
     const done = refundId ? { refundId, refundedAmountPaise } : {};
+    const audit = repriced
+      ? { ...done, approvedAmountPaise: claimed.approvedAmountPaise, repriced }
+      : done;
     try {
       await inStep(claimed, 'COMPLETED', actor, (tx) =>
-        stepIn(tx, claimed, 'COMPLETED', actor, { completedAt: new Date(), ...done }, done),
+        stepIn(
+          tx,
+          claimed,
+          'COMPLETED',
+          actor,
+          { completedAt: new Date(), ...done },
+          audit,
+          repriced !== null,
+        ),
       );
     } catch (error) {
       if (!(error instanceof AppError && error.code === 'RETURN_CHANGED')) throw error;
@@ -925,6 +1033,17 @@ export const returnService = {
     }
 
     logger.info({ returnNumber, refundId }, 'return completed');
+    if (repriced) {
+      logger.warn(
+        {
+          returnNumber,
+          refundId,
+          approvedAmountPaise: claimed.approvedAmountPaise,
+          refundedAmountPaise,
+        },
+        'return refund re-priced',
+      );
+    }
 
     return this.getByNumber(returnNumber);
   },

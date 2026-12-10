@@ -1,5 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { formatINR } from '@shared/money';
+
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
@@ -1000,6 +1002,188 @@ describe("a return's amounts are its refund's, paisa for paisa (A-186)", () => {
 
     // G1: the generator reached lines whose money does not split evenly over their units.
     expect(uneven).toBeGreaterThan(0);
+  });
+
+  /** Receives and inspects every approved unit of a return: resellable, not put back on sale. */
+  async function receiveApproved(returnNumber: string): Promise<void> {
+    const approved = await returnService.getByNumber(returnNumber);
+    await returnService.markReceived(returnNumber, ADMIN);
+    await returnService.inspect(
+      returnNumber,
+      {
+        refundNow: false,
+        items: approved.items.map((item) => ({
+          returnItemId: item.id,
+          qtyReceived: item.qtyApproved,
+          condition: 'RESELLABLE' as const,
+          restock: false,
+        })),
+      },
+      ADMIN,
+    );
+  }
+
+  /** Completes a return: the return and the refund it raised. */
+  async function completedWithRefund(returnNumber: string) {
+    const completed = await returnService.complete(returnNumber, ADMIN);
+    const refund = await prisma.refund.findUniqueOrThrow({
+      where: { id: completed.refundId! },
+      include: { items: true },
+    });
+    return { completed, refund };
+  }
+
+  /** `total` units as `parts` returns of at least one unit each. */
+  function split(total: number, parts: number, random: () => number): number[] {
+    const sizes = new Array<number>(parts).fill(1);
+    for (let left = total - parts; left > 0; left -= 1) {
+      const at = Math.floor(random() * parts);
+      sizes[at] = (sizes[at] ?? 0) + 1;
+    }
+    return sizes;
+  }
+
+  /** The positions 0..count-1 in a seeded order (Fisher-Yates). */
+  function shuffled(count: number, random: () => number): number[] {
+    const positions = [...Array(count).keys()];
+    for (let index = count - 1; index > 0; index -= 1) {
+      const other = Math.floor(random() * (index + 1));
+      [positions[index], positions[other]] = [positions[other]!, positions[index]!];
+    }
+    return positions;
+  }
+
+  it('prices two and three returns open at once as their refunds pay them, whichever completes first (R-1)', async () => {
+    const random = seeded(0xa186);
+    let uneven = 0;
+    let rounded = 0;
+
+    for (let index = 0; index < 8; index += 1) {
+      const slug = SLUGS[Math.floor(random() * SLUGS.length)]!;
+      const count = 2 + Math.floor(random() * 2);
+      const ordered = count + Math.floor(random() * 4);
+      // Half the cases take every unit back, so the last return raised closes the order.
+      const returning =
+        random() < 0.5 ? ordered : count + Math.floor(random() * (ordered - count + 1));
+      const sizes = split(returning, count, random);
+
+      const order = await deliveredOf(slug, ordered);
+      if ((await poolOf(order.itemId)) % ordered !== 0) uneven += 1;
+      const { roundingPaise } = await prisma.order.findUniqueOrThrow({
+        where: { id: order.orderId },
+        select: { roundingPaise: true },
+      });
+      if (returning === ordered && roundingPaise !== 0) rounded += 1;
+
+      // Raised one after another, all approved and back with us before any is completed.
+      const raised = [];
+      for (const qty of sizes) raised.push(await raiseReturn(order, qty, ADMIN));
+      for (const request of raised) await approveAll(request.returnNumber);
+      for (const request of raised) await receiveApproved(request.returnNumber);
+
+      const sequence = shuffled(raised.length, random);
+      for (const [turn, position] of sequence.entries()) {
+        expectAgreement(
+          await completedWithRefund(raised[position]!.returnNumber),
+          `case ${index}: return ${position + 1} of ${sizes.join(' + ')} (${returning} of ` +
+            `${ordered} ${slug}), completed ${turn + 1}`,
+        );
+      }
+    }
+
+    // G1: lines whose money does not split evenly, and whole orders taken back with a rounding.
+    expect(uneven, 'uneven lines').toBeGreaterThan(0);
+    expect(rounded, 'orders returned whole with a rounding').toBeGreaterThan(0);
+  });
+
+  /** The audit row of a return's completion: its severity and what it recorded. */
+  async function completionAudit(returnId: string) {
+    const row = await prisma.auditLog.findFirstOrThrow({
+      where: { entity: 'ReturnRequest', entityId: returnId, action: 'UPDATE' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+    return { severity: row.severity, ...(JSON.parse(row.changesJson!) as object) };
+  }
+
+  it('re-prices a refund that cannot be what was approved, and tells staff why (R-1)', async () => {
+    // Two of the three approved units arrived: the refund pays for those two.
+    const order = await deliveredOrder(3);
+    const short = await raiseReturn(order, 3, ADMIN);
+    const approved = await approveAll(short.returnNumber);
+    await returnService.markReceived(short.returnNumber, ADMIN);
+    await returnService.inspect(
+      short.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: short.items[0]!.id,
+            qtyReceived: 2,
+            condition: 'RESELLABLE',
+            restock: false,
+          },
+        ],
+      },
+      ADMIN,
+    );
+    const owed = (await refundPreview(order, 2)).totalPaise;
+    expect(owed).toBeGreaterThan(0);
+    expect(owed).toBeLessThan(approved.approvedAmountPaise);
+
+    const fewer = await completedWithRefund(short.returnNumber);
+    const fewerWords =
+      `Return ${short.returnNumber}: 2 of the 3 approved units arrived, so this refund is ` +
+      `${formatINR(owed)}, not the ${formatINR(approved.approvedAmountPaise)} approved.`;
+    expect(fewer.refund).toMatchObject({ amountPaise: owed, reasonNote: fewerWords });
+    expect(fewer.completed).toMatchObject({
+      approvedAmountPaise: approved.approvedAmountPaise,
+      refundedAmountPaise: owed,
+    });
+    expect(await completionAudit(short.id)).toMatchObject({
+      severity: 'WARNING',
+      after: {
+        status: 'COMPLETED',
+        refundedAmountPaise: owed,
+        approvedAmountPaise: approved.approvedAmountPaise,
+        repriced: fewerWords,
+      },
+    });
+
+    // The return raised before it was cancelled after both were approved: the line's top shares,
+    // which that one held, are free again, and this one's unit takes one of them.
+    const other = await deliveredOrder(3);
+    expect((await poolOf(other.itemId)) % 3, 'the line does not split evenly').not.toBe(0);
+    const first = await raiseReturn(other, 2, ADMIN);
+    const second = await raiseReturn(other, 1, ADMIN);
+    await approveAll(first.returnNumber);
+    const promised = await approveAll(second.returnNumber);
+    await returnService.cancel(first.returnNumber, ADMIN, 'The customer keeps it');
+    await receiveApproved(second.returnNumber);
+    const owedNow = (await refundPreview(other, 1)).totalPaise;
+    expect(owedNow, 'the share moved').not.toBe(promised.approvedAmountPaise);
+
+    const moved = await completedWithRefund(second.returnNumber);
+    const movedWords =
+      `Return ${second.returnNumber}: this refund is ${formatINR(owedNow)}, not the ` +
+      `${formatINR(promised.approvedAmountPaise)} approved, because the order's other returns ` +
+      'or refunds changed after the approval: its units are priced as the order stands now.';
+    expect(moved.refund).toMatchObject({ amountPaise: owedNow, reasonNote: movedWords });
+    expect(await completionAudit(second.id)).toMatchObject({
+      severity: 'WARNING',
+      after: { status: 'COMPLETED', refundedAmountPaise: owedNow, repriced: movedWords },
+    });
+
+    // G1: a refund that is what was approved keeps the plain note and a plain audit row.
+    const plain = await deliveredOrder(2);
+    const whole = await raiseReturn(plain, 1, ADMIN);
+    await approveAll(whole.returnNumber);
+    await receiveApproved(whole.returnNumber);
+    const agreed = await completedWithRefund(whole.returnNumber);
+    expect(agreed.refund).toMatchObject({
+      amountPaise: agreed.completed.approvedAmountPaise,
+      reasonNote: `Return ${whole.returnNumber}`,
+    });
+    expect((await completionAudit(whole.id)).severity).toBe('INFO');
   });
 });
 

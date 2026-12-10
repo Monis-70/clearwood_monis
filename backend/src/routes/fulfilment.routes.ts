@@ -481,7 +481,9 @@ registry.registerPath({
     'or in a status that takes no returns is 422 ORDER_NOT_RETURNABLE). The return window binds ' +
     'staff too: once it has closed (422 RETURN_WINDOW_CLOSED with `closedAt`), `outsideWindow: ' +
     'true` raises a late return on purpose, audited as a warning. No store credit. The lines are ' +
-    'priced by the refund calculator, as their refund will be (A-186). Written in one transaction ' +
+    'priced by the refund calculator, as their refund will be (A-186), after what the order\u2019s ' +
+    'other open returns hold (R-1: two returns of one line are each priced their own units, and ' +
+    'the one taking the order\u2019s last units gives the rounding back). Written in one transaction ' +
     'under the order lock with its audit row and the order\u2019s move to RETURN_REQUESTED: of two ' +
     'raises of the last unit at once, one lands (A-081).',
   security: [{ adminBearer: [] }],
@@ -644,7 +646,12 @@ registry.registerPath({
     'Happens once (A-017): the return is claimed (INSPECTED \u2192 COMPLETING) before anything moves, so ' +
     'a second click answers 409 RETURN_ALREADY_COMPLETING. Each line restocks once and the refund ' +
     'carries the reference `{returnNumber}/REFUND`, so a completion a dead request left in ' +
-    'COMPLETING is finished, not repeated, by calling this again after two minutes.',
+    'COMPLETING is finished, not repeated, by calling this again after two minutes. The refund is ' +
+    'priced as the return was (R-1, A-186), so it pays `approvedAmountPaise` whichever of the ' +
+    'order\u2019s returns completes first. When it cannot (fewer units arrived than were approved, or ' +
+    'the order\u2019s other returns or refunds changed after the approval) it is re-priced, never ' +
+    'refused: it pays what is owed now, `refundedAmountPaise` says so beside the approved amount, ' +
+    'and the refund\u2019s `reasonNote` and the completion\u2019s audit row (WARNING) say why.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,
