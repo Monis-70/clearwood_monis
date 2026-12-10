@@ -12,6 +12,17 @@ import { pageResult, skipTake } from './helpers';
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
+/**
+ * A-079 - which of an order's tax invoices is ITS invoice: the keyed one (`taxInvoiceOrderId`),
+ * else the earliest. Only an order two issues raced for before A-079 has more than one: the
+ * backfill keys its earliest, the ledger checks it, and staff cancel the other by a credit note.
+ */
+const ITS_INVOICE_FIRST: Prisma.OrderDocumentOrderByWithRelationInput[] = [
+  { taxInvoiceOrderId: { sort: 'desc', nulls: 'last' } },
+  { issuedAt: 'asc' },
+  { id: 'asc' },
+];
+
 export const documentRepository = {
   findById(id: string) {
     return prisma.orderDocument.findUnique({ where: { id } });
@@ -25,11 +36,14 @@ export const documentRepository = {
    * A tax invoice is issued once and never regenerated — if the figures change, a credit note is
    * issued instead. So the existence check is the important half of this repository. Pass the
    * transaction to read what it sees under the order's lock (A-079).
+   *
+   * A-079 - the order's invoice is its keyed one, else its earliest (`ITS_INVOICE_FIRST`): what a
+   * replay of the issue answers, the shopper downloads and a credit note is issued against.
    */
   findForOrder(orderId: string, type: string, db: Db = prisma) {
     return db.orderDocument.findFirst({
       where: { orderId, type },
-      orderBy: { issuedAt: 'desc' },
+      orderBy: ITS_INVOICE_FIRST,
     });
   },
 

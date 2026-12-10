@@ -772,6 +772,14 @@ export const invoiceService = {
   },
 
   /**
+   * A-079 - the order's tax invoice: its keyed one, else (an order two issues raced for before
+   * A-079, not keyed yet) its earliest. The same one a replay of the issue answers.
+   */
+  findInvoice(orderId: string) {
+    return documentRepository.findForOrder(orderId, 'TAX_INVOICE');
+  },
+
+  /**
    * Fetches the stored bytes and VERIFIES the checksum.
    *
    * The point of storing a checksum is to use it. A mismatch means the stored document is not the

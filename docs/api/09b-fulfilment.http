@@ -459,6 +459,9 @@ Content-Type: application/json
 POST {{api}}/admin/orders/{{invoiceOrderNumber}}/documents/invoice
 
 ### 24. Again, or twice at once: the same document (one tax invoice per order), and no second email.
+### An order two issues raced for before A-079 has two tax invoices: this answers its keyed one,
+### else its earliest, the one `GET /me/orders/{n}/invoice` serves and credit notes are issued
+### against (staff cancel the later one by a credit note).
 POST {{api}}/admin/orders/{{invoiceOrderNumber}}/documents/invoice
 
 ### 25. Its PDF, checksum-verified (paste step 23's documentNumber, its slashes as %2F). A document

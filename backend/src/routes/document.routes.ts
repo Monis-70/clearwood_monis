@@ -106,7 +106,9 @@ registry.registerPath({
     'document); its number is taken in the transaction that records it, so a failed issue leaves ' +
     'no gap in the series; the PDF is rendered from what the issue froze and stored after it, ' +
     'normally before this answer (otherwise `checksum` is empty and `sizeBytes` 0 for a moment). ' +
-    'The INVOICE_ISSUED email follows once, when the PDF is stored.',
+    'The INVOICE_ISSUED email follows once, when the PDF is stored. An order two issues raced ' +
+    'for before A-079 has two tax invoices: a second call answers its keyed one, else its ' +
+    'earliest (the later one is cancelled by a credit note).',
   security: [{ adminBearer: [] }],
   request: { params: orderNumberParamSchema },
   responses: {
@@ -174,7 +176,8 @@ registry.registerPath({
   summary: 'Download my tax invoice',
   description:
     'A PDF not stored yet is stored first (A-079); when that cannot be done now, 503 ' +
-    'DOCUMENT_NOT_READY with `Retry-After`.',
+    'DOCUMENT_NOT_READY with `Retry-After`. An order two issues raced for before A-079 has two ' +
+    'tax invoices: this serves its keyed one, else its earliest (A-079).',
   security: [{ customerBearer: [] }],
   request: { params: orderNumberParamSchema },
   responses: { ...commonErrorResponses, 200: pdfResponse },

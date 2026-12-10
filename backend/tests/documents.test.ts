@@ -885,6 +885,114 @@ describe('one tax invoice per order, numbered without a gap (A-079)', () => {
     expect(mine(again.duplicates)).toEqual(duplicates);
     expect(await keys()).toEqual(keyed);
   });
+
+  /* ---- an order invoiced twice before A-079: its invoice is the keyed one, else the earliest ---- */
+
+  describe('an order invoiced twice before A-079', () => {
+    /**
+     * An order as the previous release could leave it when two issues raced: its tax invoice
+     * keyless, and a second one a second later (inserted as the backfill's test does) with a stored
+     * PDF of its own, so serving either succeeds and the bytes show which one it was.
+     */
+    async function invoicedTwice() {
+      const order = await placeAndPayOrder({ qty: 2, slug: SLUG });
+      const first = await invoiceService.issueInvoice(order.orderNumber);
+      await prisma.orderDocument.update({
+        where: { id: first.id },
+        data: { taxInvoiceOrderId: null },
+      });
+
+      const documentNumber = `${first.documentNumber}-RACE`;
+      const pdf = await renderInvoicePdf({ ...invoiceService.frozenData(first)!, documentNumber });
+      const later = await prisma.orderDocument.create({
+        data: {
+          orderId: order.orderId,
+          type: 'TAX_INVOICE',
+          documentNumber,
+          storageKey: `${first.storageKey}.race`,
+          checksum: pdf.checksum,
+          sizeBytes: pdf.bytes.length,
+          totalPaise: first.totalPaise,
+          taxPaise: first.taxPaise,
+          issuedAt: new Date(first.issuedAt.getTime() + 1_000),
+        },
+      });
+      await privateStorage.put(later.storageKey, pdf.bytes, { contentType: 'application/pdf' });
+
+      // G1: two stored invoices with different files, so an answer shows which one it was.
+      expect(first.checksum).toMatch(/^[0-9a-f]{64}$/);
+      expect(later.checksum).not.toBe(first.checksum);
+      return { order, first, later };
+    }
+
+    /** Keys `document` as its order's tax invoice, as the backfill (or an issue) does. */
+    async function keyOnly(document: { id: string; orderId: string }): Promise<void> {
+      await prisma.orderDocument.updateMany({
+        where: { taxInvoiceOrderId: document.orderId },
+        data: { taxInvoiceOrderId: null },
+      });
+      await prisma.orderDocument.update({
+        where: { id: document.id },
+        data: { taxInvoiceOrderId: document.orderId },
+      });
+    }
+
+    it('answers a replay of its issue with its earliest invoice until one is keyed, then with the keyed one', async () => {
+      const { order, first, later } = await invoicedTwice();
+      const replay = async () => {
+        const issue = `/orders/${enc(order.orderNumber)}/documents/invoice`;
+        const response = await post(superAdmin, issue);
+        expect(response.status, JSON.stringify(response.body)).toBe(201);
+        const again = await invoiceService.issueInvoice(order.orderNumber);
+        return [response.body.data.documentNumber, again.documentNumber];
+      };
+
+      expect(await replay()).toEqual([first.documentNumber, first.documentNumber]);
+
+      // `npm run documents:backfill-invoice-keys` keys the earliest: the answer stays.
+      const run = await invoiceService.backfillInvoiceKeys({ apply: true });
+      expect(run.keyed).toContainEqual({
+        orderNumber: order.orderNumber,
+        documentNumber: first.documentNumber,
+      });
+      expect(await replay()).toEqual([first.documentNumber, first.documentNumber]);
+
+      // The key decides, whichever invoice carries it (an issue by the previous release racing
+      // one by this release can leave it on the later).
+      await keyOnly(later);
+      expect(await replay()).toEqual([later.documentNumber, later.documentNumber]);
+    });
+
+    it('serves the shopper its earliest invoice until one is keyed, then the keyed one', async () => {
+      const { order, first, later } = await invoicedTwice();
+      const cookie = await ownerCookie(order.orderId);
+      const byChecksum = new Map([
+        [first.checksum, first.documentNumber],
+        [later.checksum, later.documentNumber],
+      ]);
+      const served = async () => {
+        const response = await request(app)
+          .get(`${API}/me/orders/${enc(order.orderNumber)}/invoice`)
+          .set('Cookie', cookie);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+        return byChecksum.get(checksumOf(response.body as Buffer));
+      };
+
+      expect(await served()).toBe(first.documentNumber);
+      await keyOnly(first);
+      expect(await served()).toBe(first.documentNumber);
+      await keyOnly(later);
+      expect(await served()).toBe(later.documentNumber);
+    });
+
+    it('issues its credit notes against its keyed invoice, else its earliest', async () => {
+      const { order, first } = await invoicedTwice();
+
+      const note = await invoiceService.issueCreditNote((await processRefund(order)).id);
+
+      expect(invoiceService.frozenData(note)?.againstDocumentNumber).toBe(first.documentNumber);
+    });
+  });
 });
 
 describe('the documents module reaches the database only through repositories (R1)', () => {

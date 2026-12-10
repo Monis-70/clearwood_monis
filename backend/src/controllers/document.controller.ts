@@ -121,7 +121,7 @@ export const customerDocumentController = {
       throw AppError.notFound('Order not found');
     }
 
-    const invoice = (await invoiceService.listForOrder(order.id, 'TAX_INVOICE'))[0];
+    const invoice = await invoiceService.findInvoice(order.id);
     if (!invoice?.documentNumber) throw AppError.notFound('No invoice has been issued yet');
 
     await send(res, invoice.documentNumber);
