@@ -138,7 +138,8 @@ opens for orders once Phase 9 and the storefront's Prompt 15 are live
   commit written before O1 whose only purpose is COD is not landed (`f0aa060`, recorded under A-090
   in §8); a commit that also serves online orders lands as written.
 - Open items reachable only through cash on delivery are "not needed: owner decision O1": A-026's
-  remaining guest verification (was Phase 7) and A-038's courier COD remittance (was Phase 10).
+  remaining guest verification (was Phase 7), A-038's courier COD remittance (was Phase 10), and the
+  admin's ask that the seeded ORDER_MANAGER role hold `payment.cod.collect` (admin pass 5, 07C).
   Every other open item was checked against its Evidence on 2026-12-09 and also reaches online
   orders, so it keeps its phase.
 - A return's refund (lead decision D2) goes back to source once Razorpay is live; refunds of COD
