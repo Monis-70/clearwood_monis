@@ -346,8 +346,9 @@ registry.registerPath({
     'invited account and signs every session out. An unknown, used or expired token: 400 ' +
     'RESET_TOKEN_INVALID. The token is spent before it sets anything, so of two requests with one ' +
     'token at once one lands and the other answers that; an invitee disabled while the invite was ' +
-    'being accepted stays disabled (400 RESET_TOKEN_INVALID). A-019: limited per client and token; ' +
-    'unknown body keys: 422.',
+    'being accepted stays disabled, and an account deleted while its link was used gets nothing ' +
+    '(400 RESET_TOKEN_INVALID, A-212 class). A-019: limited per client and token; unknown body ' +
+    'keys: 422.',
   request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),
@@ -423,8 +424,9 @@ registry.registerPath({
     'Requires `system.user.update` and holding every permission the target holds (so only a ' +
     'SUPER_ADMIN can set a SUPER_ADMIN\u2019s password). Not for your own account \u2014 use ' +
     '/auth/change-password. Ends all of the target\u2019s sessions, lifts every sign-in cooldown ' +
-    'on the account (A-020) and requires them to choose a new password at sign-in. Audited as ' +
-    'CRITICAL.',
+    'on the account (A-020) and requires them to choose a new password at sign-in. The ' +
+    'password, the end of the sessions and of every reset or invitation link mailed before it ' +
+    'are one write (A-223 class). Audited as CRITICAL.',
   request: {
     params: idParamSchema,
     body: jsonContent(adminPasswordSetSchema, 'The new password (password policy applies)'),

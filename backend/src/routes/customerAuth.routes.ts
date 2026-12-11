@@ -154,11 +154,15 @@ registry.registerPath({
   description:
     'Sets cw_cus_at / cw_cus_rt (httpOnly) and cw_cus_csrf (readable) on `/`. A guest cart on the ' +
     'cart cookie is merged into the account and the report answered as `mergeReport` (BC-26). ' +
+    'The sign-in is recorded, and the session opened, only on the account as it still is after ' +
+    'the password check: one closed meanwhile answers 401 INVALID_CREDENTIALS, one blocked ' +
+    'meanwhile 403 ACCOUNT_DISABLED, and no session is opened (A-212 class). ' +
     THROTTLE_RULES,
   request: { body: { content: { 'application/json': { schema: customerLoginSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(customerSignInSchema), 'Signed in'),
     ...unauthorised,
+    403: jsonContent(errorBodySchema, 'ACCOUNT_DISABLED: the account is blocked'),
     ...commonErrorResponses,
     ...signInCooldown,
   },
@@ -221,6 +225,9 @@ registry.registerPath({
     'A-212: the claim is a compare-and-set, so of two proofs of one unproven account at once (its ' +
     'email and its phone) exactly one claims it; the other finds its identifier gone from the ' +
     'account and gets an account of its own, and no session of it can read the claimed one. ' +
+    'A claim, and the detach of an email, also spend every reset and confirmation link mailed ' +
+    'before it (A-212 class). An ordinary sign-in to an account blocked after the proof read it ' +
+    'answers 403 ACCOUNT_DISABLED and changes nothing (A-225). ' +
     'A CONTACT_CHANGE code never signs in (422). A-002: every guess spends one attempt before ' +
     'the code is compared, atomically, so guesses sent at once cannot share one; past the cap ' +
     '429 OTP_ATTEMPTS_EXCEEDED, and the right code sent twice at once signs in once. A guest ' +
@@ -229,6 +236,7 @@ registry.registerPath({
   request: { body: { content: { 'application/json': { schema: otpVerifySchema } } } },
   responses: {
     200: jsonContent(successBodySchema(customerSignInSchema), 'Signed in'),
+    403: jsonContent(errorBodySchema, 'ACCOUNT_DISABLED: the account is blocked'),
     ...commonErrorResponses,
     ...signInCooldown,
     409: jsonContent(
@@ -276,7 +284,9 @@ registry.registerPath({
     'one needs `emailCode` / `phoneCode`: a one-time code from `POST /auth/otp/request` with ' +
     '`purpose: CONTACT_CHANGE`, sent to the new value. Without it 422 ' +
     'CONTACT_VERIFICATION_REQUIRED (`details.field` says which); a wrong code 400 OTP_INVALID; a ' +
-    'value another account holds 409 (A-001).',
+    'value another account holds 409 (A-001). A new email spends the reset and confirmation ' +
+    'links mailed to the old one, with the change; an account closed while the change was being ' +
+    'saved is not written to (404 NOT_FOUND) (A-212 class).',
   request: {
     body: { content: { 'application/json': { schema: customerProfileUpdateSchema } } },
   },
@@ -284,6 +294,7 @@ registry.registerPath({
     200: jsonContent(successBodySchema(z.object({ customer: customerSchema })), 'Updated'),
     ...unauthorised,
     ...commonErrorResponses,
+    404: jsonContent(errorBodySchema, 'NOT_FOUND: the account was closed meanwhile'),
     409: jsonContent(errorBodySchema, 'The email or phone number belongs to another account'),
     422: jsonContent(errorBodySchema, 'CONTACT_VERIFICATION_REQUIRED, VALIDATION_ERROR'),
   },
@@ -344,7 +355,9 @@ registry.registerPath({
     'Clears any sign-in cooldown on the account (A-020) and signs every session out. An unknown, ' +
     'used or expired token: 400 RESET_TOKEN_INVALID. The token is spent before it sets anything, ' +
     'so of two requests with one token at once one sets its password and the other answers that. ' +
-    'A-019: limited per client and token; unknown body keys: 422.',
+    'A link mailed to an address the account has since left (an email change, a claim by a ' +
+    'one-time code), or to an account closed since, answers the same 400 and sets nothing ' +
+    '(A-212 class). A-019: limited per client and token; unknown body keys: 422.',
   request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),
@@ -360,8 +373,11 @@ registry.registerPath({
   summary: 'Confirm the email address with the emailed token',
   description:
     'An unknown, used or expired token: 400 VERIFY_TOKEN_INVALID; the token is spent before it ' +
-    'confirms anything, so it confirms once. A-019: limited per client and token; unknown body ' +
-    'keys: 422.',
+    'confirms anything, so it confirms once. It confirms the address only: a blocked account ' +
+    'stays blocked (`status: BLOCKED` in the answer), and only a PENDING_VERIFICATION account ' +
+    'becomes ACTIVE. A link mailed to an address the account has since left, or to an account ' +
+    'closed since, answers the same 400 and changes nothing (A-212 class, A-063). A-019: limited ' +
+    'per client and token; unknown body keys: 422.',
   request: { body: { content: { 'application/json': { schema: emailVerifySchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ customer: customerSchema })), 'Confirmed'),
@@ -501,13 +517,18 @@ registry.registerPath({
     'are unlinked and stripped of contact details; an audit row is written. Orders, their ' +
     'addresses and tax documents are kept as statutory records (GST), anonymised by the account ' +
     'they point to. The cookies are cleared and every token of the account stops working at ' +
-    'once. Limited per account (AUTH_RATE_LIMIT_MAX per window). Cookie callers send X-CSRF-Token.',
+    'once. The account closes once: a second request at the same moment answers 200 and writes ' +
+    'nothing; an account blocked while the password or code was checked answers 403 ' +
+    'ACCOUNT_DISABLED and nothing is erased (S1). Customer-group memberships and the reason ' +
+    'staff gave for a block go too (A-232). ' +
+    'Limited per account (AUTH_RATE_LIMIT_MAX per window). Cookie callers send X-CSRF-Token.',
   security: [{ customerBearer: [] }],
   request: { body: jsonContent(closeAccountSchema, 'Confirmation and re-authentication') },
   responses: {
     200: jsonContent(successBodySchema(z.object({ closed: z.literal(true) })), 'Closed'),
     400: jsonContent(errorBodySchema, 'OTP_INVALID'),
     ...unauthorised,
+    403: jsonContent(errorBodySchema, 'ACCOUNT_DISABLED: blocked while the closure was checked'),
     ...commonErrorResponses,
     ...signInCooldown,
     422: jsonContent(errorBodySchema, 'VALIDATION_ERROR (confirmation, destination, no password)'),

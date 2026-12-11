@@ -166,6 +166,10 @@ Authorization: Bearer {{adminToken}}
 ###      someone who holds everything the target holds, so a SUPER_ADMIN only by a SUPER_ADMIN
 ###      (else 403 ADMIN_USER_NOT_MANAGEABLE); never your own (use change-password). Ends every
 ###      session of the target, forces a change at next sign-in, audited CRITICAL PASSWORD_RESET.
+###      The password, the end of the sessions and of every reset or invitation link mailed
+###      before it are one write. (Disabling, suspending or deleting an admin - PATCH or DELETE
+###      /admin/users/{id} - ends their sessions and live access tokens in its own write too:
+###      letting them back in brings none back.)
 # @name managers
 GET {{api}}/admin/users?search=catalog.manager
 Authorization: Bearer {{adminToken}}
@@ -402,6 +406,9 @@ Content-Type: application/json
 
 ### 26a. Email the demo customer (24) a link that confirms their address; MAIL_DRIVER=log prints it.
 ### A profile without an email answers 422; an already-verified address answers 200, sends nothing.
+### Limited per account (AUTH_RATE_LIMIT_MAX a window, 429 RATE_LIMITED): each call mails an address
+### nobody has to have proven. The link confirms the address only - a blocked account stays blocked
+### - and dies when the address leaves the account (an email change, a claim by a code).
 POST {{api}}/auth/email/send-verification
 Authorization: Bearer {{customerLogin.response.body.$.data.tokens.accessToken}}
 
@@ -433,7 +440,8 @@ Content-Type: application/json
 
 { "phone": "919820000779", "purpose": "CONTACT_CHANGE" }
 
-### 27d. …and save it with the code: the phone is stored as verified
+### 27d. …and save it with the code: the phone is stored as verified. A new EMAIL saved this way
+### also spends the reset and confirmation links mailed to the old address, with the change.
 PATCH {{api}}/auth/me
 Authorization: Bearer {{customerToken}}
 Content-Type: application/json
@@ -536,8 +544,11 @@ Content-Type: application/json
 
 ### 29c. Close it: the typed words (any case) plus the code and the `destination` 29b answered. In
 ###      one transaction the sessions end, the name, email, phone and password are erased (status
-###      CLOSED; the number is free for a new account), addresses, wishlists and recently viewed go,
-###      carts and checkout sessions are unlinked; orders, order addresses and invoices stay.
+###      CLOSED; the number is free for a new account), addresses, customer-group memberships,
+###      wishlists and recently viewed go, the reason staff gave for a block is cleared (A-232),
+###      carts and checkout sessions are unlinked; orders, order addresses and invoices stay. Sent
+###      twice at once it closes once (both answer 200); an account blocked while the code was
+###      checked answers 403 ACCOUNT_DISABLED and nothing is erased.
 POST {{api}}/auth/me/close
 Authorization: Bearer {{closer.response.body.$.data.tokens.accessToken}}
 Content-Type: application/json

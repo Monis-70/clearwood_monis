@@ -82,7 +82,14 @@ const customerSchema = registry.register(
           'network, which may not be the customer\u2019s; null when none is running. The account ' +
           'is never locked: every other device signs in as usual (see /sign-in-throttles).',
       }),
-    statusReason: z.string().nullable(),
+    statusReason: z
+      .string()
+      .nullable()
+      .openapi({
+        description:
+          'Why staff last blocked or unblocked the account; null once it is closed (A-232: the ' +
+          'reason stays in the status history).',
+      }),
     statusChangedAt: z.string().nullable(),
     closedAt: z.string().nullable().openapi({ description: 'Set when the customer closed it' }),
     version: z.number().int(),
@@ -135,7 +142,8 @@ registry.registerPath({
     'the one last read (409 STALE_RESOURCE otherwise). Blocking revokes every session of the ' +
     'account in the same transaction, and from then on every call with any of its tokens is ' +
     '401 ACCOUNT_DISABLED and a sign-in 403 ACCOUNT_DISABLED; unblocking lets them sign in ' +
-    'again. A CLOSED account answers 409 CUSTOMER_CLOSED.',
+    'again. A CLOSED account answers 409 CUSTOMER_CLOSED - also when it closed after `version` ' +
+    'was read (a closing moves no version; A-212 class).',
   security: [{ adminBearer: [] }],
   request: { params: idParamSchema, body: jsonContent(customerStatusChangeSchema, 'New status') },
   responses: {
@@ -268,8 +276,9 @@ registry.registerPath({
   description:
     'BC-45 (ADM-38), needs `order.customer.read`. Each group with its code, name, priority, ' +
     'blanket discount and whether it is active, and when the customer was added; a deleted ' +
-    'group is not listed. The highest priority first (`sort` priority or assignedAt), paginated ' +
-    '(R5). Members are added and removed at /admin/pricing/customer-groups/{id}/members.',
+    'group is not listed, and a closed account (BC-29) is in none (A-232). The highest priority ' +
+    'first (`sort` priority or assignedAt), paginated (R5). Members are added and removed at ' +
+    '/admin/pricing/customer-groups/{id}/members.',
   security: [{ adminBearer: [] }],
   request: { params: idParamSchema, query: adminCustomerGroupListQuerySchema },
   responses: {
