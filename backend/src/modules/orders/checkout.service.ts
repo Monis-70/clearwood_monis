@@ -1118,10 +1118,8 @@ export const checkoutService = {
   async markCartConverted(order: OrderWithDetail): Promise<void> {
     if (!order.cartId) return;
 
-    await prisma.cart.updateMany({
-      where: { id: order.cartId, status: 'ACTIVE' },
-      data: { status: 'CONVERTED', convertedOrderId: order.id, activeOwnerKey: null },
-    });
+    // A-051 - an idle (ABANDONED) cart is still its owner's: it converts as an ACTIVE one does.
+    await cartRepository.markConverted(order.cartId, order.id);
   },
 
   /* ----------------------------------------------------- failure paths */

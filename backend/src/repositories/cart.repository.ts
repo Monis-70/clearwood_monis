@@ -51,7 +51,14 @@ const ADMIN_SORTABLE = [
   'quantityTotal',
 ] as const;
 
+/**
+ * A-051 - the statuses of a cart that is still its owner's: ACTIVE, and ABANDONED (idle, marked by
+ * the clean-up, and kept with its owner key). The owner's next write makes it ACTIVE again.
+ */
+export const OWNED_CART_STATUSES = ['ACTIVE', 'ABANDONED'] as const satisfies readonly CartStatus[];
+
 export const cartRepository = {
+  /** The owner's cart: ACTIVE, or ABANDONED and still theirs (A-051); the key is unique. */
   findActiveByOwnerKey(activeOwnerKey: string): Promise<CartWithItems | null> {
     return prisma.cart.findFirst({ where: { activeOwnerKey }, include: withItems });
   },
@@ -79,10 +86,12 @@ export const cartRepository = {
 
   /**
    * A-092 - the cart's one writer. In the caller's transaction it moves the version (and the
-   * activity clock) of an ACTIVE cart, at `expectedVersion` when the shopper named one (`If-Match`),
-   * and holds the row to the commit: every write to a cart's lines and fields queues here, so two
-   * never interleave (A-096) and a write from a stale version lands nowhere. False: another write
-   * moved the version first, or the cart was merged, converted or retired meanwhile.
+   * activity clock) of the owner's cart, at `expectedVersion` when the shopper named one
+   * (`If-Match`), and holds the row to the commit: every write to a cart's lines and fields queues
+   * here, so two never interleave (A-096) and a write from a stale version lands nowhere. A-051: an
+   * ABANDONED cart that still holds its owner's key is theirs, and the write makes it ACTIVE again.
+   * False: another write moved the version first, or the cart was merged, converted or retired
+   * meanwhile.
    */
   async claim(
     id: string,
@@ -92,10 +101,11 @@ export const cartRepository = {
     const { count } = await tx.cart.updateMany({
       where: {
         id,
-        status: 'ACTIVE',
+        status: { in: [...OWNED_CART_STATUSES] },
+        activeOwnerKey: { not: null },
         ...(expectedVersion === null ? {} : { version: expectedVersion }),
       },
-      data: { version: { increment: 1 }, lastActivityAt: new Date() },
+      data: { status: 'ACTIVE', version: { increment: 1 }, lastActivityAt: new Date() },
     });
     return count > 0;
   },
@@ -106,12 +116,13 @@ export const cartRepository = {
   },
 
   /**
-   * A-093 - the source of a merge, taken in the merge's transaction: ACTIVE to MERGED (releasing
-   * its owner key) only while still ACTIVE, so of two merges of one guest cart one takes it.
+   * A-093 - the source of a merge, taken in the merge's transaction: to MERGED (releasing its owner
+   * key) only while it is still its owner's - ACTIVE, or ABANDONED with its key (A-051) - so of two
+   * merges of one guest cart one takes it.
    */
   async retireInto(id: string, intoId: string, tx: Prisma.TransactionClient): Promise<boolean> {
     const { count } = await tx.cart.updateMany({
-      where: { id, status: 'ACTIVE' },
+      where: { id, status: { in: [...OWNED_CART_STATUSES] }, activeOwnerKey: { not: null } },
       data: { status: 'MERGED', activeOwnerKey: null, mergedIntoCartId: intoId },
     });
     return count > 0;
@@ -299,6 +310,26 @@ export const cartRepository = {
     });
   },
 
+  /**
+   * A-051 - an idle cart marked ABANDONED, with its event, in one transaction: only while it is
+   * still ACTIVE, holds lines and is untouched since `idleBefore`, so a cart its owner wrote after
+   * the clean-up read it is left alone. It stays its owner's: the key is kept, and their next write
+   * (`claim`) makes it ACTIVE again. `version` is kept (nothing the shopper sees changed) and so is
+   * `updatedAt`, a guest's activity (A-114): a status the clean-up sets is not the shopper's doing.
+   * False when the cart no longer qualified.
+   */
+  async markAbandoned(id: string, idleBefore: Date): Promise<boolean> {
+    return prisma.$transaction(async (tx) => {
+      const changed = await tx.$executeRaw`
+        UPDATE Cart SET status = 'ABANDONED'
+        WHERE id = ${id} AND status = 'ACTIVE' AND itemCount > 0
+          AND lastActivityAt < ${idleBefore}`;
+      if (changed !== 1) return false;
+      await cartRepository.recordEvent(id, 'ABANDONED', { since: idleBefore.toISOString() }, tx);
+      return true;
+    });
+  },
+
   async markMany(ids: string[], status: CartStatus): Promise<number> {
     if (ids.length === 0) return 0;
 
@@ -307,6 +338,18 @@ export const cartRepository = {
       data: { status, activeOwnerKey: null },
     });
     return count;
+  },
+
+  /**
+   * The cart an order was placed from becomes its history, its owner key released - an idle one
+   * too (A-051: ABANDONED is still its owner's cart). False when it was converted already.
+   */
+  async markConverted(id: string, orderId: string): Promise<boolean> {
+    const { count } = await prisma.cart.updateMany({
+      where: { id, status: { in: [...OWNED_CART_STATUSES] } },
+      data: { status: 'CONVERTED', convertedOrderId: orderId, activeOwnerKey: null },
+    });
+    return count > 0;
   },
 
   /* ----------------------------------------------------------------- admin */

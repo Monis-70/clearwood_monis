@@ -38,8 +38,9 @@ import { canonicalKeyOf, hashCustomization } from './lineKey';
  *  - the most recently set pincode survives;
  *  - the guest cart is marked MERGED with `mergedIntoCartId` and is NEVER deleted.
  *
- * Idempotent: running it twice produces the same cart, because the second run finds a guest cart
- * that is no longer ACTIVE and returns a no-op report.
+ * Idempotent: running it twice produces the same cart, because the second run finds no guest cart
+ * (the first released its owner key) and returns a no-op report. A guest cart the clean-up marked
+ * ABANDONED is still the guest's, and merges as an ACTIVE one does (A-051).
  */
 
 const EMPTY_REPORT = (cartId: string): CartMergeReportDto => ({

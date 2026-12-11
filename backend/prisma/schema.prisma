@@ -1656,10 +1656,10 @@ model Cart {
   customerId              String?   @db.VarChar(64)
   sessionId               String?   @db.VarChar(64)
   status                  String    @default("ACTIVE") @db.VarChar(64)
-  /// `c:<customerId>` or `s:<sessionId>` while ACTIVE, NULL otherwise. The unique index on it is
-  /// what makes "at most one ACTIVE cart per owner" a database guarantee rather than a hope:
-  /// NULLs are never compared, so any number of finished carts can coexist. Portable to MySQL 8,
-  /// which has no partial indexes.
+  /// `c:<customerId>` or `s:<sessionId>` while the cart is its owner's (ACTIVE, or ABANDONED:
+  /// idle, A-051), NULL otherwise. The unique index on it is what makes "at most one cart per
+  /// owner" a database guarantee rather than a hope: NULLs are never compared, so any number of
+  /// finished carts can coexist. Portable to MySQL 8, which has no partial indexes.
   activeOwnerKey          String?   @unique @db.VarChar(191)
   channel                 String    @default("WEB") @db.VarChar(64)
   currency                String    @default("INR") @db.VarChar(64)

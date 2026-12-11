@@ -8,7 +8,8 @@ import { cartRepository } from '../../repositories/cart.repository';
  * Cart lifecycle.
  *
  * ACTIVE -> ABANDONED after `CART_ABANDON_AFTER_HOURS` of silence, then EXPIRED once it is past its
- * TTL. A CONVERTED cart is never touched: it is the history behind an order.
+ * TTL. A CONVERTED cart is never touched: it is the history behind an order. A-051: an ABANDONED
+ * cart stays its owner's (its key is kept) and their next write makes it ACTIVE again.
  *
  * Invoked from the admin cleanup route today; Prompt 17 can schedule the same entry point.
  */
@@ -18,11 +19,10 @@ const BATCH = 500;
 export const cartExpiryService = {
   async markAbandoned(olderThan: Date): Promise<number> {
     const stale = await cartRepository.findStale('ACTIVE', olderThan, BATCH);
-    const ids = stale.filter((cart) => cart.itemCount > 0).map((cart) => cart.id);
 
-    const count = await cartRepository.markMany(ids, 'ABANDONED');
-    for (const id of ids) {
-      await cartRepository.recordEvent(id, 'ABANDONED', { since: olderThan.toISOString() });
+    let count = 0;
+    for (const cart of stale.filter((row) => row.itemCount > 0)) {
+      if (await cartRepository.markAbandoned(cart.id, olderThan)) count += 1;
     }
     return count;
   },

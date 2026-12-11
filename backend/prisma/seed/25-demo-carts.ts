@@ -32,7 +32,11 @@ interface SeedLine {
 
 interface SeedCart {
   id: string;
-  /** ACTIVE carts own their `activeOwnerKey`; finished ones must leave it NULL. */
+  /**
+   * ACTIVE carts own their `activeOwnerKey`. The ABANDONED demo cart is one its customer left
+   * before their current cart, so it holds none (one key per owner); a cart the clean-up marks
+   * ABANDONED today keeps its owner's key (A-051).
+   */
   status: 'ACTIVE' | 'ABANDONED';
   owner: 'CUSTOMER' | 'GUEST';
   couponCode?: string;
@@ -116,7 +120,7 @@ export async function seedDemoCarts(): Promise<void> {
     const customerId = seed.owner === 'CUSTOMER' ? customer.id : null;
     const lastActivityAt = epochMinus(0, seed.idleHours);
 
-    // Only an ACTIVE cart claims the unique owner key; an abandoned one must release it.
+    // Only an ACTIVE demo cart claims the unique owner key (see `SeedCart.status`).
     const activeOwnerKey =
       seed.status === 'ACTIVE' ? (customerId ? `c:${customerId}` : `s:${sessionId}`) : null;
 

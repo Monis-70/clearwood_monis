@@ -36,8 +36,9 @@ import { buildLineKey, canonicalKeyOf, hashCustomization } from './lineKey';
  * Two invariants this file exists to hold:
  *  - RULE 1: nothing here computes money. Every read re-quotes through the Prompt 6 engine and
  *    returns that breakdown verbatim.
- *  - one ACTIVE cart per owner, guaranteed by the unique index on `Cart.activeOwnerKey`. Concurrent
- *    first requests race at the database and exactly one insert wins; the losers re-read.
+ *  - one cart per owner, guaranteed by the unique index on `Cart.activeOwnerKey`. Concurrent
+ *    first requests race at the database and exactly one insert wins; the losers re-read. The key
+ *    stays on the cart while it is ACTIVE, and while it is ABANDONED (idle: A-051).
  */
 
 const CONFLICT_RETRIES = 5;

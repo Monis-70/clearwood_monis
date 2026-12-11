@@ -690,6 +690,167 @@ describe('admin cart cleanup and list', () => {
   });
 });
 
+/* ------------------------------------------- an idle cart stays its owner's */
+
+describe('an idle cart stays its owner’s (A-051)', () => {
+  async function cleanup(): Promise<{ abandoned: number; expired: number }> {
+    const response = await as(orderManager).post('/admin/carts/cleanup').send({});
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    return response.body.data as { abandoned: number; expired: number };
+  }
+
+  const cartRow = (id: string) => prisma.cart.findUniqueOrThrow({ where: { id } });
+
+  it('marks a guest’s idle cart abandoned, and the same cookie still reads its line', async () => {
+    const { guest, cart } = await guestWith('vani-dining-bench');
+    await idleFor(cart.id, 7 * HOUR);
+
+    expect((await cleanup()).abandoned).toBeGreaterThanOrEqual(1);
+    expect(await cartRow(cart.id)).toMatchObject({
+      status: 'ABANDONED',
+      activeOwnerKey: `s:${guest.sessionId}`,
+    });
+
+    const read = await guest.cart();
+    expect(read.id).toBe(cart.id);
+    expect(read.lines.map((line) => line.id)).toEqual([cart.lines[0]!.id]);
+  });
+
+  it('makes an abandoned cart active again with its owner’s next change, guest or customer', async () => {
+    const { guest, cart } = await guestWith('vani-dining-bench');
+    await idleFor(cart.id, 7 * HOUR);
+    await cleanup();
+
+    const added = await guest.post('/cart/items', { ...(await lineOf('taal-bar-stool')), qty: 1 });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    expect(added.body.data.id).toBe(cart.id);
+    expect(added.body.data.lines).toHaveLength(2);
+    expect((await cartRow(cart.id)).status).toBe('ACTIVE');
+
+    const member = await customer('idle');
+    const memberAdd = await as(member)
+      .post('/cart/items')
+      .send({ ...(await lineOf('bindu-side-table')), qty: 1 });
+    expect(memberAdd.status).toBe(201);
+    const memberCart = memberAdd.body.data as CartBody;
+    await idleFor(memberCart.id, 7 * HOUR);
+    await cleanup();
+    expect(await cartRow(memberCart.id)).toMatchObject({
+      status: 'ABANDONED',
+      activeOwnerKey: `c:${member.id}`,
+    });
+
+    // Support still finds it, and so does the customer, at the version they last saw.
+    const support = await as(orderManager).get(`/admin/customers/${member.id}/cart`);
+    expect(support.body.data?.id).toBe(memberCart.id);
+    const read = await as(member).get('/cart');
+    expect(read.body.data.id).toBe(memberCart.id);
+    expect(read.body.data.version).toBe(memberCart.version);
+
+    const raised = await as(member)
+      .patch(`/cart/items/${memberCart.lines[0]!.id}`)
+      .set('If-Match', String(memberCart.version))
+      .send({ qty: 2 });
+    expect(raised.status, JSON.stringify(raised.body)).toBe(200);
+    expect(raised.body.data.lines[0].qty).toBe(2);
+    expect(await cartRow(memberCart.id)).toMatchObject({
+      status: 'ACTIVE',
+      activeOwnerKey: `c:${member.id}`,
+    });
+  });
+
+  it('leaves alone a cart its owner changed after the clean-up read it', async () => {
+    const { guest, cart } = await guestWith('karya-office-chair');
+    await idleFor(cart.id, 7 * HOUR);
+    const second = await lineOf('saath-dual-sofa-chair');
+
+    // The owner adds a line between the clean-up's read and its write.
+    const realFindStale = cartRepository.findStale.bind(cartRepository);
+    let wrote = false;
+    const spy = vi.spyOn(cartRepository, 'findStale').mockImplementation(async (...args) => {
+      const stale = await realFindStale(...args);
+      if (!wrote && args[0] === 'ACTIVE' && stale.some((row) => row.id === cart.id)) {
+        wrote = true;
+        const added = await guest.post('/cart/items', { ...second, qty: 1 });
+        expect(added.status, JSON.stringify(added.body)).toBe(201);
+      }
+      return stale;
+    });
+    try {
+      await cleanup();
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(wrote).toBe(true);
+    expect(await cartRow(cart.id)).toMatchObject({
+      status: 'ACTIVE',
+      activeOwnerKey: `s:${guest.sessionId}`,
+    });
+    expect(await eventsOf(cart.id)).not.toContain('ABANDONED');
+    expect((await guest.cart()).lines).toHaveLength(2);
+  });
+
+  it('folds a guest’s abandoned cart into the account at sign-in', async () => {
+    const { guest, cart, line } = await guestWith('paas-sofa-side-table', 2);
+    await idleFor(cart.id, 7 * HOUR);
+    await cleanup();
+    expect((await cartRow(cart.id)).status).toBe('ABANDONED');
+
+    const member = await customer('folded');
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${member.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', member.csrf)
+      .send({});
+    expect(merged.status, JSON.stringify(merged.body)).toBe(200);
+    expect(merged.body.data).toMatchObject({ merged: true, guestCartId: cart.id, added: 1 });
+
+    expect(await cartRow(cart.id)).toMatchObject({ status: 'MERGED', activeOwnerKey: null });
+    const account = await as(member).get('/cart');
+    expect((account.body.data as CartBody).lines.map((row) => [row.productId, row.qty])).toEqual([
+      [line.productId, 2],
+    ]);
+  });
+
+  it('turns an abandoned cart into the order it pays for, and the shopper’s cart is then empty', async () => {
+    const { guest, cart } = await guestWith('sukhad-foam-mattress');
+    await idleFor(cart.id, 7 * HOUR);
+    await cleanup();
+    expect((await cartRow(cart.id)).status).toBe('ABANDONED');
+
+    const init = await guest.post('/checkout/init', {
+      contact: { email: `upkeep.idle.buyer.${TAG}@example.com` },
+      shippingAddress: {
+        fullName: 'Idle Buyer',
+        phone: '919810000322',
+        line1: '6 Hill Road',
+        city: 'Mumbai',
+        state: 'Maharashtra',
+        stateCode: 'MH',
+        pincode: '400001',
+      },
+      sameAsShipping: true,
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    expect(init.body.data.cartId).toBe(cart.id);
+    const placed = await guest.post(`/checkout/${init.body.data.id}/place`, {
+      paymentProvider: 'RAZORPAY',
+    });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const paid = await guest.post(
+      '/checkout/verify',
+      mock.simulateCheckout(placed.body.data.providerOrderId as string),
+    );
+    expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+
+    expect(await cartRow(cart.id)).toMatchObject({ status: 'CONVERTED', activeOwnerKey: null });
+    const after = await guest.cart();
+    expect(after.itemCount).toBe(0);
+    expect(after.id).not.toBe(cart.id);
+  });
+});
+
 /* ------------------------------------------------------ address book */
 
 describe('the address book', () => {
@@ -1080,6 +1241,14 @@ describe('the cart compare-and-set every cart write claims (A-092)', () => {
       before.version + 1,
     );
 
+    // A-051 - an idle cart that still holds its owner's key is theirs: the claim makes it ACTIVE.
+    await prisma.cart.update({ where: { id: cart.id }, data: { status: 'ABANDONED' } });
+    expect(await claim(before.version + 1)).toBe(true);
+    expect(await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } })).toMatchObject({
+      status: 'ACTIVE',
+      version: before.version + 2,
+    });
+
     // A cart that was merged, converted or retired is nobody's to write any more.
     await prisma.cart.update({
       where: { id: cart.id },
@@ -1087,7 +1256,7 @@ describe('the cart compare-and-set every cart write claims (A-092)', () => {
     });
     expect(await claim(null)).toBe(false);
     expect((await prisma.cart.findUniqueOrThrow({ where: { id: cart.id } })).version).toBe(
-      before.version + 1,
+      before.version + 2,
     );
   });
 });
