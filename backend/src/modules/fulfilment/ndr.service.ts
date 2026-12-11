@@ -1,5 +1,6 @@
 import { NDR_ACTIONS, type NdrAction, type NdrStatus } from '@shared/enums';
 import type { NdrActionInput, NdrListQuery } from '@shared/schemas/fulfilment';
+import { istDateString } from '@shared/time';
 import type { NdrActionResultDto, NdrAllowedAction, NdrRecordDto } from '@shared/types/fulfilment';
 
 import { logger } from '../../config/logger';
@@ -52,6 +53,17 @@ function notActionable(
 /** A-088 - an NDR that still waits on an outcome: a decision can be recorded on it. */
 function waiting(status: string): boolean {
   return (NDR_WAITING_STATUSES as readonly string[]).includes(status);
+}
+
+/**
+ * BC-72 sibling - what makes one decision one courier call in the operation journal: the action,
+ * the failed attempt it answers (`attemptCount` as the decision recorded it) and, for a
+ * reattempt, its day in India. A retried click asks the courier nothing more; a decision after
+ * another failed attempt, or for another day, is a new instruction and is sent.
+ */
+function decisionSalt(input: NdrActionInput, attemptCount: number): string {
+  const day = input.reattemptDate ? istDateString(input.reattemptDate) : '';
+  return `${input.action}:${attemptCount}:${day}`;
 }
 
 /**
@@ -188,7 +200,7 @@ export const ndrService = {
               operation: 'actOnNdr',
               entityType: 'NdrRecord',
               entityId: record.id,
-              salt: input.action,
+              salt: decisionSalt(input, updated.attemptCount),
             },
             (candidate) =>
               candidate.actOnNdr({

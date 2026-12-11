@@ -1301,6 +1301,39 @@ describe('failed deliveries with the courier', () => {
     );
   });
 
+  it('asks the courier again for a second reattempt, on its own day (BC-72 sibling)', async () => {
+    const order = await paidOrder(1);
+    const parcel = await booked(order.orderNumber);
+    courier.advance(parcel.providerShipmentId, 'PICKED_UP');
+    courier.advance(parcel.providerShipmentId, 'UNDELIVERED');
+    await moveTo(parcel.shipmentNumber, 'PICKED_UP');
+    await moveTo(parcel.shipmentNumber, 'UNDELIVERED', 'Customer unavailable');
+    const ndr = await prisma.ndrRecord.findFirstOrThrow({ where: { shipmentId: parcel.id } });
+    const asked = vi.spyOn(courier, 'actOnNdr');
+    const reattempt = (day: string) =>
+      post(`/ndr/${ndr.id}/action`, { action: 'REATTEMPT', reattemptDate: day });
+
+    const first = await reattempt('2026-12-12');
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body.data.providerAccepted).toBe(true);
+
+    // The reattempt fails too: the same NDR counts it, and staff ask the courier for another day.
+    await moveTo(parcel.shipmentNumber, 'OUT_FOR_DELIVERY');
+    await moveTo(parcel.shipmentNumber, 'UNDELIVERED', 'Premises locked');
+    const second = await reattempt('2026-12-14');
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    expect(second.body.data.providerAccepted, 'the courier was asked for the second day').toBe(
+      true,
+    );
+
+    // The same decision again (a retried click) asks the courier nothing more.
+    expect((await reattempt('2026-12-14')).status).toBe(200);
+    expect(asked.mock.calls.map(([input]) => input.reattemptDate?.toISOString())).toEqual([
+      istDayStart('2026-12-12').toISOString(),
+      istDayStart('2026-12-14').toISOString(),
+    ]);
+  });
+
   it('reads a reattempt date as every admin date: India’s day or time, any other form refused (BC-72)', async () => {
     const read = (value: unknown) =>
       ndrActionSchema
