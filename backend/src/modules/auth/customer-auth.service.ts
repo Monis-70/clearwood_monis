@@ -16,7 +16,7 @@ import type { CartMergeReportDto } from '@shared/types/cart';
 import { env, isProduction } from '../../config/env';
 import { logger } from '../../config/logger';
 import { mailer } from '../../container';
-import { customerRepository } from '../../repositories/customer.repository';
+import { customerRepository, type ProvenIdentifier } from '../../repositories/customer.repository';
 import { loginAttemptRepository } from '../../repositories/loginAttempt.repository';
 import { verificationTokenRepository } from '../../repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../../repositories/refreshToken.repository';
@@ -215,7 +215,8 @@ const PROOF_ATTEMPTS = 3;
  * A-212 (S3): the claim is a compare-and-set on the row's own columns. When another write changed
  * them first - a proof of the other identifier at the same moment, a block, the account's closing -
  * nothing is written, and the account is read again and decided afresh: the later of two proofs
- * at once finds its identifier gone from the account, and gets an account of its own.
+ * at once finds its identifier gone from the account, and gets an account of its own. Detaching an
+ * identifier is one as well, so a holder's new, proven number or address is never taken with it.
  */
 async function settleProof(
   req: Request,
@@ -244,6 +245,7 @@ async function settleProofOn(
   who: SignInIdentifier,
 ): Promise<{ customer: Customer | null; claimed: boolean } | null> {
   const isEmail = who.kind === 'EMAIL';
+  const identifier: ProvenIdentifier = { field: isEmail ? 'email' : 'phone', value: who.value };
   const now = new Date();
   const signedIn = { failedLoginCount: 0, lockedUntil: null, lastLoginAt: now };
 
@@ -267,21 +269,21 @@ async function settleProofOn(
   };
 
   if (isEmail ? customer.phoneVerifiedAt : customer.emailVerifiedAt) {
-    await customerRepository.update(
+    const released = await customerRepository.releaseUnproven(
       customer.id,
-      isEmail ? { email: null, emailVerifiedAt: null } : { phone: null, phoneVerifiedAt: null },
+      identifier,
+      auditService.rowFromRequest(req, {
+        ...audit,
+        action: 'UPDATE',
+        meta: { released: isEmail ? 'EMAIL' : 'PHONE', reason: 'PROVEN_BY_SOMEONE_ELSE' },
+      }),
     );
-    void auditService.record({
-      ...audit,
-      action: 'UPDATE',
-      meta: { released: isEmail ? 'EMAIL' : 'PHONE', reason: 'PROVEN_BY_SOMEONE_ELSE' },
-    });
-    return { customer: null, claimed: false };
+    return released ? { customer: null, claimed: false } : null;
   }
 
   const claimed = await customerRepository.claimUnproven(
     customer.id,
-    { field: isEmail ? 'email' : 'phone', value: who.value },
+    identifier,
     {
       ...signedIn,
       ...(isEmail

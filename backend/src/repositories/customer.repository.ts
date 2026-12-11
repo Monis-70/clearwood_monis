@@ -82,6 +82,40 @@ export const customerRepository = {
     });
   },
 
+  /**
+   * A-212 sibling (S3): an identifier a one-time code proved leaves the account that has another
+   * proven identifier - only while the row still carries it unproven, the other proven, live and
+   * not blocked - with its audit row, in one transaction. False: the account changed first (its
+   * holder moved to a new number or address, a block, a closing), and nothing was written.
+   */
+  releaseUnproven(
+    id: string,
+    identifier: ProvenIdentifier,
+    audit: Prisma.AuditLogUncheckedCreateInput,
+  ): Promise<boolean> {
+    const isEmail = identifier.field === 'email';
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.customer.updateMany({
+        where: {
+          id,
+          ...carrying(identifier),
+          ...(isEmail
+            ? { emailVerifiedAt: null, phoneVerifiedAt: { not: null } }
+            : { phoneVerifiedAt: null, emailVerifiedAt: { not: null } }),
+          status: { not: 'BLOCKED' },
+          deletedAt: null,
+        },
+        data: isEmail
+          ? { email: null, emailVerifiedAt: null }
+          : { phone: null, phoneVerifiedAt: null },
+      });
+      if (count === 0) return false;
+
+      await tx.auditLog.create({ data: audit });
+      return true;
+    });
+  },
+
   count(): Promise<number> {
     return prisma.customer.count({ where: notDeleted });
   },

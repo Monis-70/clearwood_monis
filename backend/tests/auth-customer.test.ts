@@ -686,5 +686,87 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
       expect(kept.status, JSON.stringify(kept.body)).toBe(200);
       expect(kept.body.data.customer.id).toBe(accountId);
     });
+
+    /** Holds the prover once it has read the account its code proved, until `go` is called. */
+    function holdAfterTheirRead(phone: string): { reached: Promise<void>; go: () => void } {
+      let proven = false;
+      const verify = otpService.verify.bind(otpService);
+      vi.spyOn(otpService, 'verify').mockImplementation(
+        async (destination, code, purpose, field) => {
+          await verify(destination, code, purpose, field);
+          if (destination === phone && purpose === 'LOGIN') proven = true;
+        },
+      );
+
+      let arrived!: () => void;
+      const reached = new Promise<void>((resolve) => (arrived = resolve));
+      let go!: () => void;
+      const gate = new Promise<void>((resolve) => (go = resolve));
+      const read = customerRepository.findByPhone.bind(customerRepository);
+      vi.spyOn(customerRepository, 'findByPhone').mockImplementation(async (value: string) => {
+        const row = await read(value);
+        if (proven && value === phone) {
+          proven = false;
+          arrived();
+          await gate;
+        }
+        return row;
+      });
+      return { reached, go };
+    }
+
+    it('takes a stray number off an account only while it is still there, unproven (A-212 sibling)', async () => {
+      const email = `holder.${unique()}@example.com`;
+      const phone = `9192${unique()}7`.slice(0, 12);
+      const newPhone = `9191${unique()}8`.slice(0, 12);
+      const holder = await prisma.customer.create({
+        data: {
+          name: 'Proven Holder',
+          email,
+          phone,
+          emailVerifiedAt: new Date(),
+          passwordHash: await passwordService.hash(PASSWORD),
+          referralCode: `CWT${unique()}`,
+        },
+      });
+      const signedIn = await request(app)
+        .post('/api/v1/auth/login')
+        .send({ identifier: email, password: PASSWORD });
+      expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(200);
+      const session = clientOf(signedIn);
+
+      const proverCode = await codeFor(phone);
+      const changing = await request(proxied)
+        .post('/api/v1/auth/otp/request')
+        .set('X-Forwarded-For', nextBrowser())
+        .send({ phone: newPhone, purpose: 'CONTACT_CHANGE' });
+      expect(changing.status, JSON.stringify(changing.body)).toBe(200);
+      const { reached, go } = holdAfterTheirRead(phone);
+
+      // The stranger proves the holder's stray number; while that proof decides, the holder
+      // moves the account to a new number, proven by its own code.
+      const proof = proveWith(phone, proverCode);
+      await reached;
+      const moved = await request(app)
+        .patch('/api/v1/auth/me')
+        .set('Cookie', session.cookie)
+        .set('X-CSRF-Token', session.csrf)
+        .send({ phone: newPhone, phoneCode: changing.body.data.devCode });
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+      go();
+      const proven = await proof;
+
+      expect(proven.status, JSON.stringify(proven.body)).toBe(200);
+      expect(proven.body.data).toMatchObject({
+        isNewAccount: true,
+        claimed: false,
+        customer: { phone, phoneVerified: true },
+      });
+      expect(proven.body.data.customer.id).not.toBe(holder.id);
+      // The holder's new, proven number is not taken away with the stray one.
+      const kept = await prisma.customer.findUniqueOrThrow({ where: { id: holder.id } });
+      expect(kept).toMatchObject({ email, phone: newPhone });
+      expect(kept.phoneVerifiedAt).not.toBeNull();
+    });
   });
 });
