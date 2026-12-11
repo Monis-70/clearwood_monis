@@ -390,7 +390,11 @@ export const checkoutService = {
               sameAsShipping: input.sameAsShipping ?? session.sameAsShipping,
             } as CheckoutInitInput,
             owner,
-            current,
+            {
+              ...current,
+              shippingAddressId: session.shippingAddressId,
+              billingAddressId: session.billingAddressId,
+            },
           )
         : null;
 
@@ -1357,14 +1361,23 @@ export const checkoutService = {
   /**
    * Saved addresses are re-read from the book (and ownership enforced); guests may pass one inline.
    * Either way the result is a SNAPSHOT — the order never points at a mutable address row.
+   *
+   * A-168 - an edit (`current`: the session's addresses and the saved ones they came from) keeps
+   * what it does not replace: a billing-only edit keeps the delivery address and its saved id, and
+   * a delivery-only edit keeps a separate billing address and its saved id.
    */
   async resolveAddresses(
     input: CheckoutInitInput,
     owner: CheckoutOwner,
-    fallback?: { shipping: OrderAddressDto | null; billing: OrderAddressDto | null },
+    current?: {
+      shipping: OrderAddressDto | null;
+      billing: OrderAddressDto | null;
+      shippingAddressId: string | null;
+      billingAddressId: string | null;
+    },
   ): Promise<ResolvedAddresses> {
-    let shipping: OrderAddressDto | null = fallback?.shipping ?? null;
-    let shippingAddressId: string | null = null;
+    let shipping: OrderAddressDto | null = current?.shipping ?? null;
+    let shippingAddressId: string | null = current?.shippingAddressId ?? null;
 
     if (input.shippingAddressId) {
       if (!owner.customerId) {
@@ -1379,6 +1392,7 @@ export const checkoutService = {
       shippingAddressId = row.id;
     } else if (input.shippingAddress) {
       shipping = toOrderAddress(input.shippingAddress, 'SHIPPING');
+      shippingAddressId = null;
     }
 
     if (!shipping) {
@@ -1405,6 +1419,9 @@ export const checkoutService = {
       } else if (input.billingAddress) {
         billing = toOrderAddress(input.billingAddress, 'BILLING');
         billingAddressId = null;
+      } else if (current?.billing) {
+        billing = current.billing;
+        billingAddressId = current.billingAddressId;
       }
     }
 

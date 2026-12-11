@@ -665,6 +665,67 @@ describe('saved addresses at checkout', () => {
     });
   });
 
+  it('keeps the address an edit does not replace, saved one and all (A-168)', async () => {
+    const shopper = await customer('keeps');
+    const home = await saveAddress(shopper, { ...MUMBAI, label: 'Home' });
+    const office = await saveAddress(shopper, { ...SURAT, label: 'Office' });
+
+    await as(shopper)
+      .post('/cart/items')
+      .send({ ...(await lineOf('paas-sofa-side-table')), qty: 1 });
+    const init = await as(shopper)
+      .post('/checkout/init')
+      .send({ shippingAddressId: home.id, sameAsShipping: true });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    const opened = init.body.data as CheckoutBody;
+    const stored = () => prisma.checkoutSession.findUniqueOrThrow({ where: { id: opened.id } });
+
+    // Only the billing address changes: the saved delivery address stays the one it came from.
+    const billingOnly = await as(shopper)
+      .patch(`/checkout/${opened.id}`)
+      .send({ sameAsShipping: false, billingAddressId: office.id });
+    expect(billingOnly.status, JSON.stringify(billingOnly.body)).toBe(200);
+    expect(await stored()).toMatchObject({
+      shippingAddressId: home.id,
+      billingAddressId: office.id,
+      sameAsShipping: false,
+    });
+
+    // Only the delivery address changes: the separate billing address stays, saved one and all.
+    const shippingOnly = await as(shopper)
+      .patch(`/checkout/${opened.id}`)
+      .send({ shippingAddress: { ...MUMBAI, line1: '12 New Road' } });
+    expect(shippingOnly.status, JSON.stringify(shippingOnly.body)).toBe(200);
+    expect(shippingOnly.body.data.shippingAddress).toMatchObject({ line1: '12 New Road' });
+    expect(shippingOnly.body.data.billingAddress).toMatchObject({
+      type: 'BILLING',
+      line1: SURAT.line1,
+    });
+    expect(await stored()).toMatchObject({ shippingAddressId: null, billingAddressId: office.id });
+
+    // Back to the saved home address: the order names both addresses it came from.
+    const back = await as(shopper)
+      .patch(`/checkout/${opened.id}`)
+      .send({ shippingAddressId: home.id });
+    expect(back.status, JSON.stringify(back.body)).toBe(200);
+    const placed = await as(shopper)
+      .post(`/checkout/${opened.id}/place`)
+      .send({ paymentProvider: 'RAZORPAY' });
+    expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id: placed.body.data.orderId },
+      include: { addresses: true },
+    });
+    expect(order.addresses.find((address) => address.type === 'SHIPPING')).toMatchObject({
+      line1: MUMBAI.line1,
+      sourceAddressId: home.id,
+    });
+    expect(order.addresses.find((address) => address.type === 'BILLING')).toMatchObject({
+      line1: SURAT.line1,
+      sourceAddressId: office.id,
+    });
+  });
+
   it('takes an inline billing address in place of a saved one', async () => {
     const shopper = await customer('inline');
     const home = await saveAddress(shopper, { ...MUMBAI, label: 'Home' });
