@@ -5,6 +5,7 @@ import type { AdminUserListQuery } from '@shared/schemas/auth';
 import { prisma } from '../config/prisma';
 
 import { notDeleted, orderBy, pageResult, skipTake, type PageResult } from './helpers';
+import { refreshTokenRepository, type EndSessions } from './refreshToken.repository';
 
 const SORTABLE = ['name', 'email', 'status', 'lastLoginAt', 'createdAt', 'updatedAt'] as const;
 
@@ -92,33 +93,63 @@ export const adminUserRepository = {
   /**
    * A-212 sibling (S3): an invitee's first password makes the account ACTIVE only while it is still
    * INVITED - one compare-and-set on its own status - so an invitee disabled while the invite was
-   * being accepted stays disabled. False: it was no longer INVITED, and nothing was written.
+   * being accepted stays disabled. False: it was no longer INVITED, and nothing was written. A-223:
+   * any session of the account ends in the same transaction.
    */
   async activateInvited(
     id: string,
     data: Prisma.AdminUserUncheckedUpdateManyInput,
+    reason: string,
   ): Promise<boolean> {
-    const { count } = await prisma.adminUser.updateMany({
-      where: { id, status: 'INVITED', deletedAt: null },
-      data: { ...data, status: 'ACTIVE' },
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.adminUser.updateMany({
+        where: { id, status: 'INVITED', deletedAt: null },
+        data: { ...data, status: 'ACTIVE' },
+      });
+      if (count !== 1) return false;
+      await refreshTokenRepository.revokeAllForPrincipal('ADMIN_USER', id, reason, undefined, tx);
+      return true;
     });
-    return count === 1;
   },
 
   /**
    * BC-76 sibling (S3): a changed password lands only over the hash its current password was just
    * proven against, so a password changed or reset meanwhile is never overwritten by a request
-   * that proved the one before it. False: it was, and nothing was written.
+   * that proved the one before it. False: it was, and nothing was written. A-223: the account's
+   * other sessions end in the same transaction.
    */
   async replacePassword(
     id: string,
     from: string,
     data: Prisma.AdminUserUncheckedUpdateManyInput & { passwordHash: string },
+    endSessions: EndSessions,
   ): Promise<boolean> {
-    const { count } = await prisma.adminUser.updateMany({
-      where: { id, passwordHash: from, deletedAt: null },
-      data,
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.adminUser.updateMany({
+        where: { id, passwordHash: from, deletedAt: null },
+        data,
+      });
+      if (count !== 1) return false;
+      await refreshTokenRepository.revokeAllForPrincipal(
+        'ADMIN_USER',
+        id,
+        endSessions.reason,
+        endSessions.exceptFamilyId,
+        tx,
+      );
+      return true;
     });
-    return count === 1;
+  },
+
+  /** A-223: a reset's new password, and every session of the account ended, in one transaction. */
+  async resetPassword(
+    id: string,
+    data: Prisma.AdminUserUncheckedUpdateInput & { passwordHash: string },
+    reason: string,
+  ): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      await tx.adminUser.update({ where: { id }, data });
+      await refreshTokenRepository.revokeAllForPrincipal('ADMIN_USER', id, reason, undefined, tx);
+    });
   },
 };

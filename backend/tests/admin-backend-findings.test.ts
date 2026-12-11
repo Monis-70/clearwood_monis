@@ -1,9 +1,10 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
 /**
  * Regression tests for the backend findings raised by the admin-panel analysis (F2-F11). Each
@@ -372,6 +373,25 @@ describe('F6: an admin can set another admin password', () => {
     expect(audit[0]!.severity).toBe('CRITICAL');
     expect(audit[0]!.actorId).toBe(superAdmin.id);
     expect(JSON.stringify(audit)).not.toContain(newPassword);
+  });
+
+  it('sets nothing when the sessions cannot be ended with it (A-223 class)', async () => {
+    const target = await admin('f6a223', 'CATALOG_MANAGER');
+    const newPassword = 'Sheesham-Oak-Bench-2028';
+    vi.spyOn(refreshTokenRepository, 'revokeAllForPrincipal').mockRejectedValueOnce(
+      new Error('the sessions could not be ended'),
+    );
+
+    const failed = await send('post', superAdmin, `/users/${target.id}/password`, { newPassword });
+    expect(failed.status).toBe(500);
+    // Nothing changed: the old password still signs in, the new one does not.
+    expect((await login(target.email, TEST_PASSWORD)).status).toBe(200);
+    expect((await login(target.email, newPassword)).status).toBe(401);
+    vi.restoreAllMocks();
+
+    const set = await send('post', superAdmin, `/users/${target.id}/password`, { newPassword });
+    expect(set.status, JSON.stringify(set.body)).toBe(200);
+    expect((await send('post', target, '/auth/refresh')).status).toBe(401);
   });
 
   it('lets nobody below SUPER_ADMIN touch a SUPER_ADMIN password', async () => {

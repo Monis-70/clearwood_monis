@@ -351,11 +351,18 @@ export const adminUserService = {
       );
       // Live access tokens carry the permission version; bumping it ends them now, not in 15 min.
       await rbacService.invalidateFor(id, tx);
+      // A-223 class: and every session ends with the new password, in the same transaction.
+      await tokenService.revokeAllForPrincipal(
+        'ADMIN_USER',
+        id,
+        'PASSWORD_SET_BY_ADMIN',
+        undefined,
+        tx,
+      );
 
       return target;
     });
 
-    await tokenService.revokeAllForPrincipal('ADMIN_USER', id, 'PASSWORD_SET_BY_ADMIN');
     await verificationTokenRepository.invalidateOutstanding('ADMIN_USER', id, 'PASSWORD_RESET');
     await verificationTokenRepository.invalidateOutstanding('ADMIN_USER', id, 'ADMIN_INVITE');
     // A-020: a new password lifts every sign-in cooldown on the account.

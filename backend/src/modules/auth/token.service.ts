@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
+import type { Prisma } from '@prisma/client';
 import jwt, { type JwtPayload, type SignOptions } from 'jsonwebtoken';
 
 import type { AuthRealm, PrincipalType } from '@shared/enums';
@@ -262,12 +263,14 @@ export const tokenService = {
     principalId: string,
     reason: string,
     exceptFamilyId?: string,
+    db?: Prisma.TransactionClient,
   ): Promise<number> {
     return refreshTokenRepository.revokeAllForPrincipal(
       principalType,
       principalId,
       reason,
       exceptFamilyId,
+      db,
     );
   },
 

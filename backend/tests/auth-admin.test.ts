@@ -9,6 +9,7 @@ import { mailer } from '../src/container';
 import { cookieService } from '../src/modules/auth/cookie.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { realmConfig } from '../src/modules/auth/realm.config';
+import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
 const app = createApp();
 
@@ -761,6 +762,80 @@ describe('sessions', () => {
     const ended = await request(app).post('/api/v1/admin/auth/logout-all').set(bearer(phoneToken));
     expect(ended.status).toBe(200);
     expect(ended.body.data.sessionsRevoked).toBe(2);
+  });
+
+  describe('a new password and the end of the other sessions are one write (A-223)', () => {
+    const NEW_PASSWORD = 'Padauk-Joinery-2032';
+    const refreshOf = (session: Awaited<ReturnType<typeof loginAs>>) =>
+      request(app)
+        .post('/api/v1/admin/auth/refresh')
+        .set('Cookie', session.header)
+        .set('X-CSRF-Token', session.csrf);
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('changes nothing when a change cannot sign the other devices out', async () => {
+      const email = 'a223-change@clearwood.local';
+      await createAdmin(email, 'CATALOG_MANAGER');
+      const desk = await loginAs(email);
+      const phone = await loginAs(email);
+      vi.spyOn(refreshTokenRepository, 'revokeAllForPrincipal').mockRejectedValueOnce(
+        new Error('the sessions could not be ended'),
+      );
+      const change = () =>
+        request(app)
+          .post('/api/v1/admin/auth/change-password')
+          .set(bearer(desk.accessToken))
+          .send({ currentPassword: TEST_PASSWORD, newPassword: NEW_PASSWORD });
+
+      expect((await change()).status).toBe(500);
+      expect((await loginAs(email)).response.status).toBe(200);
+      expect((await loginAs(email, NEW_PASSWORD)).response.status).toBe(401);
+
+      const changed = await change();
+      expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+      expect((await refreshOf(phone)).status).toBe(401);
+    });
+
+    it('sets no password when a reset cannot sign every session out', async () => {
+      const email = 'a223-reset@clearwood.local';
+      await createAdmin(email, 'CATALOG_MANAGER');
+      const phone = await loginAs(email);
+      const send = vi.spyOn(mailer, 'send');
+      const mailedTokens = async (count: number) =>
+        vi.waitFor(
+          () => {
+            const tokens = send.mock.calls
+              .map(([message]) => message)
+              .filter((message) => message.to === email)
+              .map((message) => message.devToken ?? '');
+            expect(tokens).toHaveLength(count);
+            return tokens;
+          },
+          { timeout: 10_000, interval: 25 },
+        );
+      const forgot = () => request(app).post('/api/v1/admin/auth/forgot-password').send({ email });
+      const reset = (token: string) =>
+        request(app)
+          .post('/api/v1/admin/auth/reset-password')
+          .send({ token, newPassword: NEW_PASSWORD });
+
+      expect((await forgot()).status).toBe(200);
+      const [first] = await mailedTokens(1);
+      vi.spyOn(refreshTokenRepository, 'revokeAllForPrincipal').mockRejectedValueOnce(
+        new Error('the sessions could not be ended'),
+      );
+      expect((await reset(first!)).status).toBe(500);
+      expect((await loginAs(email)).response.status).toBe(200);
+      expect((await loginAs(email, NEW_PASSWORD)).response.status).toBe(401);
+
+      expect((await forgot()).status).toBe(200);
+      const [, second] = await mailedTokens(2);
+      expect((await reset(second!)).status).toBe(200);
+      expect((await refreshOf(phone)).status).toBe(401);
+    });
   });
 });
 

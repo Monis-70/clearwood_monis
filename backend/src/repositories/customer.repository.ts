@@ -5,6 +5,7 @@ import { catalogOutbox } from '../events/catalogOutbox';
 import { runInTransaction } from '../events/outbox';
 
 import { notDeleted } from './helpers';
+import { refreshTokenRepository, type EndSessions } from './refreshToken.repository';
 import { alarmRealm } from './signInThrottle.repository';
 
 /** An email address or a phone number a one-time code proved, as the account stores it. */
@@ -50,18 +51,45 @@ export const customerRepository = {
    * BC-76 (S3): a new password lands only on the one the change was decided from - none, for a
    * first password (`passwordHash IS NULL`), else the hash its current password was proven against
    * - so a password set or changed meanwhile is never overwritten by a request that did not prove
-   * it. False: it was, and nothing was written.
+   * it. False: it was, and nothing was written. A-223: the account's other sessions end in the same
+   * transaction, so a password never changes with them left signed in.
    */
   async replacePassword(
     id: string,
     from: string | null,
     data: Prisma.CustomerUncheckedUpdateManyInput & { passwordHash: string },
+    endSessions: EndSessions,
   ): Promise<boolean> {
-    const { count } = await prisma.customer.updateMany({
-      where: { id, passwordHash: from, deletedAt: null },
-      data,
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.customer.updateMany({
+        where: { id, passwordHash: from, deletedAt: null },
+        data,
+      });
+      if (count !== 1) return false;
+      await refreshTokenRepository.revokeAllForPrincipal(
+        'CUSTOMER',
+        id,
+        endSessions.reason,
+        endSessions.exceptFamilyId,
+        tx,
+      );
+      return true;
     });
-    return count === 1;
+  },
+
+  /**
+   * A-223: a reset's new password, and every session of the account ended, in one transaction (the
+   * link was spent before it, so a failure here sets nothing and the customer asks for another).
+   */
+  async resetPassword(
+    id: string,
+    data: Prisma.CustomerUncheckedUpdateInput & { passwordHash: string },
+    reason: string,
+  ): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      await tx.customer.update({ where: { id }, data });
+      await refreshTokenRepository.revokeAllForPrincipal('CUSTOMER', id, reason, undefined, tx);
+    });
   },
 
   /**

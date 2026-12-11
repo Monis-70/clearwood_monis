@@ -958,22 +958,22 @@ export const customerAuthService = {
       'newPassword',
     );
 
-    const changed = await customerRepository.replacePassword(customer.id, customer.passwordHash, {
-      passwordHash: await passwordService.hash(input.newPassword),
-      // A password that was proven (or set for the first time) clears the failures, as a sign-in does.
-      failedLoginCount: 0,
-      lockedUntil: null,
-    });
+    const changed = await customerRepository.replacePassword(
+      customer.id,
+      customer.passwordHash,
+      {
+        passwordHash: await passwordService.hash(input.newPassword),
+        // A password that was proven (or set for the first time) clears the failures, as a sign-in does.
+        failedLoginCount: 0,
+        lockedUntil: null,
+      },
+      // A-223: every other device is signed out with the change itself; this session keeps working.
+      { reason: 'PASSWORD_CHANGED', exceptFamilyId: auth.sessionId },
+    );
     // Another request set or changed the password after this one read the account.
     if (!changed) throw currentPasswordNeeded(customer.passwordHash ? 'CHANGED' : 'SET');
     // A-020: every count on the account was about the old password.
     await signInThrottleService.forgetAccount(REALM, customer.id);
-    await tokenService.revokeAllForPrincipal(
-      PRINCIPAL,
-      customer.id,
-      'PASSWORD_CHANGED',
-      auth.sessionId,
-    );
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_CHANGE',
@@ -1039,12 +1039,12 @@ export const customerAuthService = {
     if (!(await verificationTokenRepository.claim(record.id))) {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
     }
-    await customerRepository.update(customer.id, {
-      passwordHash,
-      failedLoginCount: 0,
-      lockedUntil: null,
-    });
-    await tokenService.revokeAllForPrincipal(PRINCIPAL, customer.id, 'PASSWORD_RESET');
+    // A-223: the new password and the end of every session commit together.
+    await customerRepository.resetPassword(
+      customer.id,
+      { passwordHash, failedLoginCount: 0, lockedUntil: null },
+      'PASSWORD_RESET',
+    );
     // A-020: a new password lifts every sign-in cooldown on the account.
     await signInThrottleService.forgetAccount(REALM, customer.id);
 

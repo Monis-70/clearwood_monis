@@ -14,6 +14,7 @@ import type { MailDriver, MailMessage } from '../src/drivers/mail/mail.driver';
 import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { cartMergeService } from '../src/modules/cart/cartMerge.service';
+import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
 import { placeAndPayOrder } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
@@ -680,6 +681,30 @@ describe('changing the password (POST /auth/change-password)', () => {
     expect(stale.body.error.code).toBe('TOKEN_INVALID');
   });
 
+  it('signs the other devices out in the change itself: when they cannot be, nothing changes (A-223)', async () => {
+    const session = await register();
+    const otherDevice = await signIn(session.email);
+    vi.spyOn(refreshTokenRepository, 'revokeAllForPrincipal').mockRejectedValueOnce(
+      new Error('the sessions could not be ended'),
+    );
+
+    const failed = await asBrowser(session, '/auth/change-password').send({
+      currentPassword: PASSWORD,
+      newPassword: NEW_PASSWORD,
+    });
+    expect(failed.status).toBe(500);
+    // Nothing changed: the old password still signs in, the new one does not.
+    expect((await login(session.email, PASSWORD)).status).toBe(200);
+    expect((await login(session.email, NEW_PASSWORD)).status).toBe(401);
+
+    const changed = await asBrowser(session, '/auth/change-password').send({
+      currentPassword: PASSWORD,
+      newPassword: NEW_PASSWORD,
+    });
+    expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+    expect((await refresh(otherDevice)).status).toBe(401);
+  });
+
   /** An account made by a one-time code: it has no password until the customer sets one. */
   async function signUpByCode(phone = uniquePhone()): Promise<Session> {
     const issued = await request(app)
@@ -909,6 +934,25 @@ describe('resetting a forgotten password', () => {
     expectRefused(answers[1 - won]!, 'RESET_TOKEN_INVALID');
     expect((await login(session.email, passwords[won]!)).status).toBe(200);
     expect((await login(session.email, passwords[1 - won]!)).status).toBe(401);
+  });
+
+  it('signs every session out in the reset itself: when they cannot be, no password is set (A-223)', async () => {
+    const session = await register();
+    expect((await forgotPassword(session.email)).status).toBe(200);
+    const token = await mailedToken(session.email, RESET_MAIL);
+    vi.spyOn(refreshTokenRepository, 'revokeAllForPrincipal').mockRejectedValueOnce(
+      new Error('the sessions could not be ended'),
+    );
+
+    expect((await resetPassword(token, NEW_PASSWORD)).status).toBe(500);
+    // Nothing was set (the link is spent, so the customer asks for another): it fails closed.
+    expect((await login(session.email, PASSWORD)).status).toBe(200);
+    expect((await login(session.email, NEW_PASSWORD)).status).toBe(401);
+
+    expect((await forgotPassword(session.email)).status).toBe(200);
+    const [, again] = await mailedTokens(session.email, RESET_MAIL, 2);
+    expect((await resetPassword(again!, NEW_PASSWORD)).status).toBe(200);
+    expect((await refresh(session)).status).toBe(401);
   });
 });
 

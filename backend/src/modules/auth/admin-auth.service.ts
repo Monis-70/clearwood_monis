@@ -401,14 +401,20 @@ export const adminAuthService = {
     );
 
     // BC-76 sibling (S3): only over the password just proven; one changed meanwhile is not a guess.
-    const changed = await adminUserRepository.replacePassword(user.id, user.passwordHash, {
-      passwordHash: await passwordService.hash(input.newPassword),
-      passwordChangedAt: new Date(),
-      mustChangePassword: false,
-      // Proving the current password clears the failures, as a sign-in does.
-      failedLoginCount: 0,
-      lockedUntil: null,
-    });
+    // A-223: every other device is signed out with the change itself; this session keeps working.
+    const changed = await adminUserRepository.replacePassword(
+      user.id,
+      user.passwordHash,
+      {
+        passwordHash: await passwordService.hash(input.newPassword),
+        passwordChangedAt: new Date(),
+        mustChangePassword: false,
+        // Proving the current password clears the failures, as a sign-in does.
+        failedLoginCount: 0,
+        lockedUntil: null,
+      },
+      { reason: 'PASSWORD_CHANGED', exceptFamilyId: auth.sessionId },
+    );
     if (!changed) {
       throw new AppError(
         401,
@@ -419,14 +425,6 @@ export const adminAuthService = {
     }
     // A-020: every count on the account was about the old password.
     await signInThrottleService.forgetAccount(REALM, user.id);
-
-    // Every other device is signed out; the current session keeps working.
-    await tokenService.revokeAllForPrincipal(
-      PRINCIPAL,
-      user.id,
-      'PASSWORD_CHANGED',
-      auth.sessionId,
-    );
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_CHANGE',
@@ -531,14 +529,14 @@ export const adminAuthService = {
     if (!(await verificationTokenRepository.claim(record.id))) {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
     }
+    // A-223: the new password and the end of every session commit together.
     if (user.status !== 'INVITED') {
-      await adminUserRepository.update(user.id, changed);
-    } else if (!(await adminUserRepository.activateInvited(user.id, changed))) {
+      await adminUserRepository.resetPassword(user.id, changed, 'PASSWORD_RESET');
+    } else if (!(await adminUserRepository.activateInvited(user.id, changed, 'PASSWORD_RESET'))) {
       // Disabled (or otherwise moved on) while the invite was being accepted: it stays that way.
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
     }
 
-    await tokenService.revokeAllForPrincipal(PRINCIPAL, user.id, 'PASSWORD_RESET');
     // A-020: a new password lifts every sign-in cooldown on the account.
     await signInThrottleService.forgetAccount(REALM, user.id);
 

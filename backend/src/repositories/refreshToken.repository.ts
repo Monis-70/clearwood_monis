@@ -16,6 +16,15 @@ const SESSION_ROW = {
 
 export type SessionRow = Prisma.RefreshTokenGetPayload<{ select: typeof SESSION_ROW }>;
 
+/**
+ * A-223: the sessions a password write ends, in that write's transaction: every session of the
+ * account but `exceptFamilyId`'s (the one that made a change keeps working).
+ */
+export interface EndSessions {
+  reason: string;
+  exceptFamilyId?: string;
+}
+
 /** Shared by both realms — the discriminator is `principalType` (see modules/auth/realm.config). */
 export const refreshTokenRepository = {
   findByHash(tokenHash: string): Promise<RefreshToken | null> {
@@ -55,13 +64,15 @@ export const refreshTokenRepository = {
   /**
    * Ends every session of the principal (but `exceptFamilyId`'s). Answers how many live sessions
    * ended - families with an unexpired token - never how many token rows changed: a session that
-   * renewed twice is one session, not three (A-178).
+   * renewed twice is one session, not three (A-178). Pass `db` to end them inside a write's own
+   * transaction, so the write and the end of the sessions commit together (A-223).
    */
   async revokeAllForPrincipal(
     principalType: PrincipalType,
     principalId: string,
     reason: string,
     exceptFamilyId?: string,
+    db: Prisma.TransactionClient = prisma,
   ): Promise<number> {
     const where = {
       principalType,
@@ -69,12 +80,12 @@ export const refreshTokenRepository = {
       revokedAt: null,
       ...(exceptFamilyId ? { familyId: { not: exceptFamilyId } } : {}),
     };
-    const live = await prisma.refreshToken.findMany({
+    const live = await db.refreshToken.findMany({
       where: { ...where, expiresAt: { gt: new Date() } },
       select: { familyId: true },
       distinct: ['familyId'],
     });
-    await prisma.refreshToken.updateMany({
+    await db.refreshToken.updateMany({
       where,
       data: { revokedAt: new Date(), revokedReason: reason },
     });
