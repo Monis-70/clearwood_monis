@@ -37,7 +37,7 @@ import { providerRefusal } from './providerGateway.service';
 export const RETURN_WINDOW_SETTING = 'fulfilment.return_window_days';
 
 /** Group, type and visibility match the seed (33-fulfilment-settings.ts), for a row a PUT creates. */
-const RETURN_WINDOW_ROW = {
+export const RETURN_WINDOW_ROW = {
   key: RETURN_WINDOW_SETTING,
   group: 'fulfilment',
   valueType: 'number',

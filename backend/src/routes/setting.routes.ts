@@ -30,8 +30,11 @@ const publicSettingsSchema = registry.register(
       'under `?group=order`) is always present: the whole hours after placing in which a shopper ' +
       'may still cancel a confirmed order online, exactly the window `POST ' +
       '/me/orders/{orderNumber}/cancel` holds them to (the admin\u2019s payment settings, or the ' +
-      'default while none is readable); 0 means only staff can cancel. No HTTP caching: the map is ' +
-      'kept server-side for 60 s and every admin settings write invalidates it at once.',
+      'default while none is readable); 0 means only staff can cancel. ' +
+      '`fulfilment.return_window_days` (also under `?group=fulfilment`) is likewise always the ' +
+      'window the returns service enforces: the whole days after delivery a return may still be ' +
+      'raised in (A-185). No HTTP caching: the map is kept server-side for 60 s and every admin ' +
+      'settings write invalidates it at once.',
     example: {
       'site.name': 'ClearWood Furnitures',
       'site.contact_phone': '+91 99999 99999',

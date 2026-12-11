@@ -22,7 +22,8 @@ GET {{baseUrl}}{{apiPrefix}}/version
 Accept: application/json
 
 ### 4. Public settings — flat, typed key/value map (seeded, admin-editable). BC-75:
-###    `order.cancellation_window_hours` is always there, the window a shopper's cancel enforces.
+###    `order.cancellation_window_hours` and `fulfilment.return_window_days` are always there, the
+###    windows a shopper's cancel and a return are held to (whatever their rows hold).
 GET {{baseUrl}}{{apiPrefix}}/settings/public
 Accept: application/json
 

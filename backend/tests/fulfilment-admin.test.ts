@@ -8,6 +8,7 @@ import { publicShipmentTrackingDtoSchema } from '@shared/schemas/fulfilment';
 import type { PublicShipmentTrackingDto } from '@shared/types/fulfilment';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
@@ -17,6 +18,7 @@ import {
   shipmentEventRepository,
   shipmentRepository,
 } from '../src/repositories/shipment.repository';
+import { settingService } from '../src/services/setting.service';
 
 import { placeAndPayOrder, type PaidOrderFixture } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
@@ -1502,6 +1504,36 @@ describe('the shipping settings (A-185)', () => {
         before: { returnWindowDays: 7 },
         after: { returnWindowDays: 21 },
       });
+    } finally {
+      await restore();
+    }
+  });
+
+  it('publishes the return window the returns enforce, whatever its row holds (BC-75 sibling)', async () => {
+    const KEY = 'fulfilment.return_window_days';
+    /** What the storefront reads: the whole public map, and the `fulfilment` group alone. */
+    const published = async () => {
+      const all = await request(app).get(`${API}/settings/public`);
+      const group = await request(app).get(`${API}/settings/public`).query({ group: 'fulfilment' });
+      expect(all.status, JSON.stringify(all.body)).toBe(200);
+      expect(group.body.data[KEY], 'the group answers the same').toEqual(all.body.data[KEY]);
+      return all.body.data[KEY] as unknown;
+    };
+    /** What a return is held to: the window the shipping settings read. */
+    const enforced = async () => (await get(SETTINGS)).body.data.returnWindowDays as number;
+
+    try {
+      // A row nobody can read: returns are held to RETURN_WINDOW_DAYS, and the shop says so.
+      await prisma.appSetting.update({ where: { key: KEY }, data: { value: 'a week' } });
+      await settingService.invalidate();
+      expect(await enforced()).toBe(env.RETURN_WINDOW_DAYS);
+      expect(await published()).toBe(env.RETURN_WINDOW_DAYS);
+
+      // No row at all: the same.
+      await prisma.appSetting.delete({ where: { key: KEY } });
+      await settingService.invalidate();
+      expect(await enforced()).toBe(env.RETURN_WINDOW_DAYS);
+      expect(await published()).toBe(env.RETURN_WINDOW_DAYS);
     } finally {
       await restore();
     }
