@@ -300,6 +300,10 @@ GET {{api}}/dev/outbox?to=919820000777&limit=1
 ### 20. Verify it — signs in, or creates the account when the number is new. A-020: the number may
 ### be typed with +, spaces, brackets or dashes (+91 98200 00777 is 919820000777); an address is
 ### matched only as a plain ASCII email, so no spelling of either tells whether an account has it.
+### A-212: the first proof of anything on an account claims it by compare-and-set. When its email
+### and its phone are proven at the same moment, exactly one claims it (`claimed: true`, every other
+### session ended); the other finds its identifier gone and gets an account of its own
+### (`isNewAccount: true`). Proven by backend/tests/auth-customer.test.ts, not by hand.
 # @name otpVerify
 POST {{api}}/auth/otp/verify
 Content-Type: application/json

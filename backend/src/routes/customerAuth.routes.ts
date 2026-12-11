@@ -218,6 +218,9 @@ registry.registerPath({
     'claims it (`claimed: true`): every other session is signed out and the password and any ' +
     'unproven contact detail are removed. If the account has a different proven identifier, the ' +
     'destination is detached from it and the prover gets a new account (`isNewAccount: true`). ' +
+    'A-212: the claim is a compare-and-set, so of two proofs of one unproven account at once (its ' +
+    'email and its phone) exactly one claims it; the other finds its identifier gone from the ' +
+    'account and gets an account of its own, and no session of it can read the claimed one. ' +
     'A CONTACT_CHANGE code never signs in (422). A-002: every guess spends one attempt before ' +
     'the code is compared, atomically, so guesses sent at once cannot share one; past the cap ' +
     '429 OTP_ATTEMPTS_EXCEEDED, and the right code sent twice at once signs in once. A guest ' +
@@ -228,6 +231,10 @@ registry.registerPath({
     200: jsonContent(successBodySchema(customerSignInSchema), 'Signed in'),
     ...commonErrorResponses,
     ...signInCooldown,
+    409: jsonContent(
+      errorBodySchema,
+      'WRITE_CONFLICT: the account changed under the proof every time it was read (A-212); retry',
+    ),
   },
 });
 

@@ -7,6 +7,17 @@ import { runInTransaction } from '../events/outbox';
 import { notDeleted } from './helpers';
 import { alarmRealm } from './signInThrottle.repository';
 
+/** An email address or a phone number a one-time code proved, as the account stores it. */
+export interface ProvenIdentifier {
+  field: 'email' | 'phone';
+  value: string;
+}
+
+/** The row still carries the identifier: a claim or a release decided from it holds only then. */
+function carrying(identifier: ProvenIdentifier): Prisma.CustomerWhereInput {
+  return identifier.field === 'email' ? { email: identifier.value } : { phone: identifier.value };
+}
+
 export const customerRepository = {
   findById(id: string): Promise<Customer | null> {
     return prisma.customer.findFirst({ where: { id, ...notDeleted } });
@@ -32,6 +43,42 @@ export const customerRepository = {
     return prisma.customer.update({
       where: { id },
       data: { failedLoginCount: 0, lockedUntil: null, lastLoginAt: new Date() },
+    });
+  },
+
+  /**
+   * A-212 (S3): the first proof of anything on an account takes it - one compare-and-set on the
+   * row's own columns (still carrying the proven identifier, nothing on it proven, live and not
+   * blocked), and in the same transaction every session of the account ends and the audit row is
+   * written. Null: another proof, a block or the account's closing got there first, and nothing
+   * was written. The prover's own session is issued after this commits, so it survives.
+   */
+  claimUnproven(
+    id: string,
+    identifier: ProvenIdentifier,
+    data: Prisma.CustomerUncheckedUpdateManyInput,
+    audit: Prisma.AuditLogUncheckedCreateInput,
+  ): Promise<Customer | null> {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.customer.updateMany({
+        where: {
+          id,
+          ...carrying(identifier),
+          emailVerifiedAt: null,
+          phoneVerifiedAt: null,
+          status: { not: 'BLOCKED' },
+          deletedAt: null,
+        },
+        data,
+      });
+      if (count === 0) return null;
+
+      await tx.refreshToken.updateMany({
+        where: { principalType: 'CUSTOMER', principalId: id, revokedAt: null },
+        data: { revokedAt: new Date(), revokedReason: 'OWNERSHIP_PROVEN' },
+      });
+      await tx.auditLog.create({ data: audit });
+      return tx.customer.findUniqueOrThrow({ where: { id } });
     });
   },
 

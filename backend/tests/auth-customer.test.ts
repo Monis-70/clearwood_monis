@@ -1,11 +1,12 @@
 import request from 'supertest';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { prisma } from '../src/config/prisma';
 import { createApp } from '../src/app';
 import { requireCapability } from '../src/middleware/capability';
 import { otpService } from '../src/modules/auth/otp.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { customerRepository } from '../src/repositories/customer.repository';
 
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 
@@ -565,5 +566,125 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
     const moved = await patch({ phone: newPhone, phoneCode: code });
     expect(moved.status, JSON.stringify(moved.body)).toBe(200);
     expect(moved.body.data.customer).toMatchObject({ phone: newPhone, phoneVerified: true });
+  });
+
+  describe('when two proofs of one account arrive at once (A-212)', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** Every request from a browser of its own: no client's code budget or throttle is shared. */
+    let browser = 0;
+    const nextBrowser = () => `203.0.113.${(browser += 1)}`;
+
+    async function codeFor(destination: string): Promise<string> {
+      const payload = destination.includes('@') ? { email: destination } : { phone: destination };
+      const issued = await request(proxied)
+        .post('/api/v1/auth/otp/request')
+        .set('X-Forwarded-For', nextBrowser())
+        .send({ ...payload, purpose: 'LOGIN' });
+      expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+      return issued.body.data.devCode as string;
+    }
+
+    const proveWith = (destination: string, code: string) =>
+      request(proxied)
+        .post('/api/v1/auth/otp/verify')
+        .set('X-Forwarded-For', nextBrowser())
+        .send({ destination, code, purpose: 'LOGIN' })
+        .then((response) => response);
+
+    /**
+     * Holds each prover once it has read the account its code proved, until both have: both
+     * decide from the same unproven row before either writes, every time, not when timing allows.
+     */
+    function bothReadAfterTheirCodes(): void {
+      const proven = new Set<string>();
+      const verify = otpService.verify.bind(otpService);
+      vi.spyOn(otpService, 'verify').mockImplementation(
+        async (destination, code, purpose, field) => {
+          await verify(destination, code, purpose, field);
+          proven.add(destination);
+        },
+      );
+
+      let arrived = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      // Never hang the suite: a prover that fails before its read lets the other go.
+      setTimeout(() => release(), 15_000).unref();
+
+      for (const method of ['findByEmail', 'findByPhone'] as const) {
+        const read = customerRepository[method].bind(customerRepository);
+        vi.spyOn(customerRepository, method).mockImplementation(async (value: string) => {
+          const row = await read(value);
+          if (proven.delete(value)) {
+            arrived += 1;
+            if (arrived === 2) release();
+            await gate;
+          }
+          return row;
+        });
+      }
+    }
+
+    it('lets exactly one claim it; the other prover gets an account of their own', async () => {
+      const email = `contested.${unique()}@example.com`;
+      const phone = `9193${unique()}6`.slice(0, 12);
+      const registered = await request(app)
+        .post('/api/v1/auth/register')
+        .send({ name: 'Registrant', email, phone, password: PASSWORD });
+      expect(registered.status, JSON.stringify(registered.body)).toBe(201);
+      const registrant = clientOf(registered);
+      const accountId = registered.body.data.customer.id as string;
+
+      const emailCode = await codeFor(email);
+      const phoneCode = await codeFor(phone);
+      bothReadAfterTheirCodes();
+
+      const proofs = await Promise.all([proveWith(email, emailCode), proveWith(phone, phoneCode)]);
+
+      for (const proof of proofs) expect(proof.status, JSON.stringify(proof.body)).toBe(200);
+      const claims = proofs.filter((proof) => proof.body.data.claimed === true);
+      expect(claims).toHaveLength(1);
+      const winner = claims[0]!;
+      const loser = proofs.find((proof) => proof !== winner)!;
+      expect(winner.body.data.customer.id).toBe(accountId);
+      expect(loser.body.data).toMatchObject({ isNewAccount: true, claimed: false });
+      expect(loser.body.data.customer.id).not.toBe(accountId);
+
+      // The account keeps the winner's identifier, proven, and nothing else; the loser's identifier
+      // is on the loser's own account, proven.
+      const wonByEmail = winner === proofs[0];
+      const account = await prisma.customer.findUniqueOrThrow({ where: { id: accountId } });
+      expect(account).toMatchObject(
+        wonByEmail ? { email, phone: null, phoneVerifiedAt: null } : { phone, email: null },
+      );
+      expect(wonByEmail ? account.emailVerifiedAt : account.phoneVerifiedAt).not.toBeNull();
+      expect(account.passwordHash).toBeNull();
+      expect(loser.body.data.customer).toMatchObject(
+        wonByEmail ? { phone, phoneVerified: true } : { email, emailVerified: true },
+      );
+
+      // No session of the loser (nor the registrant's) can read the account; the winner's can.
+      const loserSession = clientOf(loser);
+      const me = await request(app).get('/api/v1/auth/me').set('Cookie', loserSession.cookie);
+      expect(me.status).toBe(200);
+      expect(me.body.data.customer.id).toBe(loser.body.data.customer.id);
+      const renewed = await refresh(loserSession);
+      expect(renewed.status, JSON.stringify(renewed.body)).toBe(200);
+      expect(renewed.body.data.customer.id).toBe(loser.body.data.customer.id);
+      expect((await refresh(registrant)).status).toBe(401);
+
+      const live = await prisma.refreshToken.findMany({
+        where: { principalType: 'CUSTOMER', principalId: accountId, revokedAt: null },
+        select: { familyId: true },
+        distinct: ['familyId'],
+      });
+      expect(live).toHaveLength(1);
+      const kept = await refresh(clientOf(winner));
+      expect(kept.status, JSON.stringify(kept.body)).toBe(200);
+      expect(kept.body.data.customer.id).toBe(accountId);
+    });
   });
 });

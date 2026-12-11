@@ -197,6 +197,9 @@ function assertUsable(customer: Customer): void {
   if (customer.status === 'BLOCKED') throw blocked();
 }
 
+/** A-212: how often a proof reads the account again after another write changed it first. */
+const PROOF_ATTEMPTS = 3;
+
 /**
  * AUDIT A-001 — what a freshly proven email or phone number means for the account that already
  * carries it. Whoever registered an identifier did not prove it, so the proof decides:
@@ -208,12 +211,39 @@ function assertUsable(customer: Customer): void {
  *  - unproven, and nothing on the account was ever proven: the prover is the first to prove
  *    anything, so the account is theirs. Every session is revoked and every unproven way in - the
  *    password, the other contact detail - is removed, because whoever set them may not be them.
+ *
+ * A-212 (S3): the claim is a compare-and-set on the row's own columns. When another write changed
+ * them first - a proof of the other identifier at the same moment, a block, the account's closing -
+ * nothing is written, and the account is read again and decided afresh: the later of two proofs
+ * at once finds its identifier gone from the account, and gets an account of its own.
  */
 async function settleProof(
   req: Request,
-  customer: Customer,
-  isEmail: boolean,
+  who: SignInIdentifier,
 ): Promise<{ customer: Customer | null; claimed: boolean }> {
+  for (let attempt = 0; attempt < PROOF_ATTEMPTS; attempt += 1) {
+    const customer = await findSignInAccount(who);
+    if (!customer) return { customer: null, claimed: false };
+    assertUsable(customer);
+
+    const settled = await settleProofOn(req, customer, who);
+    if (settled) return settled;
+  }
+  // The account changed under this proof every time it was read; the request can be retried.
+  throw new AppError(
+    409,
+    'WRITE_CONFLICT',
+    'Another change to the same record landed first - retry the request',
+  );
+}
+
+/** One decision on the account as it was read; null when another write changed it first. */
+async function settleProofOn(
+  req: Request,
+  customer: Customer,
+  who: SignInIdentifier,
+): Promise<{ customer: Customer | null; claimed: boolean } | null> {
+  const isEmail = who.kind === 'EMAIL';
   const now = new Date();
   const signedIn = { failedLoginCount: 0, lockedUntil: null, lastLoginAt: now };
 
@@ -249,26 +279,29 @@ async function settleProof(
     return { customer: null, claimed: false };
   }
 
-  await tokenService.revokeAllForPrincipal(PRINCIPAL, customer.id, 'OWNERSHIP_PROVEN');
-  const claimed = await customerRepository.update(customer.id, {
-    ...signedIn,
-    ...(isEmail
-      ? { emailVerifiedAt: now, phone: null, phoneVerifiedAt: null }
-      : { phoneVerifiedAt: now, email: null, emailVerifiedAt: null }),
-    passwordHash: null,
-    status: 'ACTIVE',
-  });
-  void auditService.record({
-    ...audit,
-    action: 'SESSION_REVOKED',
-    meta: {
-      reason: 'OWNERSHIP_PROVEN',
-      via: isEmail ? 'EMAIL' : 'PHONE',
-      passwordRemoved: customer.passwordHash !== null,
-      contactRemoved: (isEmail ? customer.phone : customer.email) !== null,
+  const claimed = await customerRepository.claimUnproven(
+    customer.id,
+    { field: isEmail ? 'email' : 'phone', value: who.value },
+    {
+      ...signedIn,
+      ...(isEmail
+        ? { emailVerifiedAt: now, phone: null, phoneVerifiedAt: null }
+        : { phoneVerifiedAt: now, email: null, emailVerifiedAt: null }),
+      passwordHash: null,
+      status: 'ACTIVE',
     },
-  });
-  return { customer: claimed, claimed: true };
+    auditService.rowFromRequest(req, {
+      ...audit,
+      action: 'SESSION_REVOKED',
+      meta: {
+        reason: 'OWNERSHIP_PROVEN',
+        via: isEmail ? 'EMAIL' : 'PHONE',
+        passwordRemoved: customer.passwordHash !== null,
+        contactRemoved: (isEmail ? customer.phone : customer.email) !== null,
+      },
+    }),
+  );
+  return claimed ? { customer: claimed, claimed: true } : null;
 }
 
 /** A-001 — a new email or phone number is stored only with a code that was sent to it. */
@@ -505,14 +538,10 @@ export const customerAuthService = {
     await signInThrottleService.succeeded(attempt);
 
     // A code is only ever sent to a valid number or address, so `who.kind` is set from here on.
-    let customer = await findSignInAccount(who);
+    const settled = await settleProof(req, who);
+    let customer = settled.customer;
+    const { claimed } = settled;
     let isNewAccount = false;
-    let claimed = false;
-
-    if (customer) {
-      assertUsable(customer);
-      ({ customer, claimed } = await settleProof(req, customer, isEmail));
-    }
 
     if (!customer) {
       customer = await customerRepository.create({

@@ -24,6 +24,9 @@ export const CONTENTION_CODES = [
   'SLUG_REDIRECT_CONFLICT',
   'COUPON_CONFLICT',
   'REFUND_ALREADY_EXECUTING',
+  // A deadlock (P2034), or a one-time-code proof that found its account changed each time it read
+  // it (A-212): nothing was written, and the same request may simply be retried.
+  'WRITE_CONFLICT',
 ] as const;
 
 export type ContentionCode = (typeof CONTENTION_CODES)[number];
