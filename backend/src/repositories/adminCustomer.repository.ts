@@ -20,7 +20,7 @@ import type {
 import { prisma } from '../config/prisma';
 
 import { notDeleted, pageResult, skipTake, type PageResult } from './helpers';
-import { updateVersioned } from './versioned';
+import { refuseVersionMiss } from './versioned';
 
 /**
  * AG-1 - the admin's customer directory. R1: the only place it talks to Prisma.
@@ -237,20 +237,35 @@ export const adminCustomerRepository = {
    * Version-checked, in one transaction with its consequence and its audit row (S1): blocking
    * revokes every refresh token of the account, and the change commits with the row that records
    * it (who, from what to what, why) or not at all - the customer's status history (BC-45) reads
-   * those rows. Answers how many tokens were revoked.
+   * those rows. Answers how many tokens were revoked; null when the account was closed (BC-29)
+   * after staff read it, and nothing was written (A-212 class: the closure moves no version, so
+   * the compare-and-set also names the status it may not be).
    */
   setStatus(
     id: string,
     input: CustomerStatusChangeInput,
     now: Date,
     audit: (refreshTokensRevoked: number) => Prisma.AuditLogUncheckedCreateInput,
-  ): Promise<number> {
+  ): Promise<number | null> {
     return prisma.$transaction(async (tx) => {
-      await updateVersioned(tx.customer, 'Customer', id, input.version, {
-        status: input.status,
-        statusReason: input.reason,
-        statusChangedAt: now,
+      const { count } = await tx.customer.updateMany({
+        where: { id, version: input.version, status: { not: 'CLOSED' }, deletedAt: null },
+        data: {
+          status: input.status,
+          statusReason: input.reason,
+          statusChangedAt: now,
+          version: { increment: 1 },
+        },
       });
+      if (count === 0) {
+        const current = await tx.customer.findUnique({
+          where: { id },
+          select: { status: true, deletedAt: true },
+        });
+        if (current && (current.status === 'CLOSED' || current.deletedAt !== null)) return null;
+        return refuseVersionMiss(tx.customer, 'Customer', id, input.version);
+      }
+
       const revoked =
         input.status === 'BLOCKED'
           ? (

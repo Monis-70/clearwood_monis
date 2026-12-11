@@ -238,29 +238,30 @@ export const adminCustomerService = {
     id: string,
     input: CustomerStatusChangeInput,
   ): Promise<AdminCustomerDto> {
+    const closed = () =>
+      new AppError(409, 'CUSTOMER_CLOSED', 'A closed account cannot be blocked or unblocked', {
+        id,
+      });
     const before = await loadOrThrow(id);
-    if (before.status === 'CLOSED') {
-      throw new AppError(
-        409,
-        'CUSTOMER_CLOSED',
-        'A closed account cannot be blocked or unblocked',
-        {
-          id,
-        },
-      );
-    }
+    if (before.status === 'CLOSED') throw closed();
 
-    // S1: the audit row commits with the change (the status history reads it, BC-45).
-    await adminCustomerRepository.setStatus(id, input, new Date(), (refreshTokensRevoked) =>
-      auditService.rowFromRequest(req, {
-        action: 'UPDATE',
-        entity: 'Customer',
-        entityId: id,
-        severity: input.status === 'BLOCKED' ? 'CRITICAL' : 'NOTICE',
-        changes: auditService.diff({ status: before.status }, { status: input.status }),
-        meta: { reason: input.reason, refreshTokensRevoked },
-      }),
+    // S1: the audit row commits with the change (the status history reads it, BC-45); a closure
+    // that landed after the read above wins (A-212 class).
+    const written = await adminCustomerRepository.setStatus(
+      id,
+      input,
+      new Date(),
+      (refreshTokensRevoked) =>
+        auditService.rowFromRequest(req, {
+          action: 'UPDATE',
+          entity: 'Customer',
+          entityId: id,
+          severity: input.status === 'BLOCKED' ? 'CRITICAL' : 'NOTICE',
+          changes: auditService.diff({ status: before.status }, { status: input.status }),
+          meta: { reason: input.reason, refreshTokensRevoked },
+        }),
     );
+    if (written === null) throw closed();
 
     return toDto(await loadOrThrow(id));
   },

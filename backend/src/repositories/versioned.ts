@@ -36,7 +36,21 @@ export async function updateVersioned(
 
   if (count > 0) return;
 
-  const current = await model.findUnique({ where: { id } });
+  await refuseVersionMiss(delegate, entity, id, expectedVersion);
+}
+
+/**
+ * Why a write predicated on `expectedVersion` matched no row: 404 when the row is gone, else 409
+ * STALE_RESOURCE with the version to reload. For a write whose own predicate is wider than the
+ * version (it has ruled out its other reasons first).
+ */
+export async function refuseVersionMiss(
+  delegate: unknown,
+  entity: string,
+  id: string,
+  expectedVersion: number,
+): Promise<never> {
+  const current = await asVersioned(delegate).findUnique({ where: { id } });
   if (!current) throw AppError.notFound(`${entity} not found`, { id });
 
   throw new AppError(

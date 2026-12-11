@@ -16,6 +16,7 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { adminCustomerRepository } from '../src/repositories/adminCustomer.repository';
 
 /**
  * AG-1 - customers in the admin: find them (an email or a phone from its start, on an index; a name
@@ -425,6 +426,43 @@ describe('blocking and unblocking a customer (AG-1)', () => {
     });
     expect(refused.status).toBe(409);
     expect(refused.body.error.code).toBe('CUSTOMER_CLOSED');
+  });
+
+  it('refuses a block decided before the account closed (A-212 class)', async () => {
+    const target = await customer('Racing');
+    // Staff read the account; it closes before the block is written. Closing moves no version.
+    const findById = adminCustomerRepository.findById.bind(adminCustomerRepository);
+    let closedOnce = false;
+    vi.spyOn(adminCustomerRepository, 'findById').mockImplementation(async (id: string) => {
+      const row = await findById(id);
+      if (!closedOnce && id === target.id) {
+        closedOnce = true;
+        const closed = await request(app)
+          .post(`${API}/auth/me/close`)
+          .set('Authorization', `Bearer ${target.accessToken}`)
+          .send({ confirm: 'CLOSE MY ACCOUNT', password: CUSTOMER_PASSWORD });
+        expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      }
+      return row;
+    });
+
+    const blocked = await as(orderManager).post(`/customers/${target.id}/status`, {
+      status: 'BLOCKED',
+      reason: 'Asha Rao disputes order CW-14',
+      version: 0,
+    });
+    expect(closedOnce).toBe(true);
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(409);
+    expect(blocked.body.error.code).toBe('CUSTOMER_CLOSED');
+    expect(await prisma.customer.findUniqueOrThrow({ where: { id: target.id } })).toMatchObject({
+      status: 'CLOSED',
+      statusReason: null,
+    });
+    expect(
+      await prisma.auditLog.count({
+        where: { entity: 'Customer', entityId: target.id, action: 'UPDATE' },
+      }),
+    ).toBe(0);
   });
 });
 
