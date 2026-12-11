@@ -1118,6 +1118,75 @@ describe('resetting a forgotten password', () => {
   });
 });
 
+/* -------------------------------------- a reset link proves its address (A-246) */
+
+describe('a reset link proves the email it was mailed to (A-246)', () => {
+  /** A one-time code sent to `destination`, as its holder reads it. */
+  async function codeFor(
+    destination: string,
+    purpose: 'LOGIN' | 'CONTACT_CHANGE',
+  ): Promise<string> {
+    const payload = destination.includes('@') ? { email: destination } : { phone: destination };
+    const issued = await request(app)
+      .post(`${API}/auth/otp/request`)
+      .send({ ...payload, purpose });
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+    return issued.body.data.devCode as string;
+  }
+
+  /** The signed-in holder stores a new number with the code sent to it: the number is proven. */
+  async function proveNewPhone(session: Session): Promise<string> {
+    const phone = uniquePhone();
+    const saved = await request(app)
+      .patch(`${API}/auth/me`)
+      .set('Authorization', `Bearer ${session.accessToken}`)
+      .send({ phone, phoneCode: await codeFor(phone, 'CONTACT_CHANGE') });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect(saved.body.data.customer).toMatchObject({ phone, phoneVerified: true });
+    return phone;
+  }
+
+  /** The holder confirms their address with the link mailed to it (the lead's decision, 3). */
+  async function confirmOwnEmail(session: Session): Promise<void> {
+    expect((await asBrowser(session, '/auth/email/send-verification').send({})).status).toBe(200);
+    const confirmed = await confirmEmail(await mailedToken(session.email, CONFIRM_MAIL));
+    expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
+    expect(confirmed.body.data.customer.emailVerified).toBe(true);
+  }
+
+  const resetLinksOf = (customerId: string) =>
+    prisma.verificationToken.count({
+      where: { principalType: 'CUSTOMER', principalId: customerId, purpose: 'PASSWORD_RESET' },
+    });
+
+  it('mails nothing to an unproven email on an account whose number is proven, and answers as for an unknown address', async () => {
+    // Signed up with an address that may be somebody else's (a typo), then proved their number.
+    const holder = await register();
+    const phone = await proveNewPhone(holder);
+    const stranger = uniqueEmail('nobody');
+
+    const forStranger = await forgotPassword(stranger);
+    const forAccount = await forgotPassword(holder.email);
+
+    expect(forAccount.status).toBe(200);
+    expect(forAccount.body).toEqual({ success: true, data: { sent: true }, meta: null });
+    expect({ status: forStranger.status, body: forStranger.body }).toEqual({
+      status: forAccount.status,
+      body: forAccount.body,
+    });
+    // No mail and no link: whoever reads that inbox has proven nothing about the number's owner.
+    expect(mailsTo(holder.email, RESET_MAIL)).toEqual([]);
+    expect(await resetLinksOf(holder.customerId)).toBe(0);
+    expect((await login(phone, PASSWORD)).status).toBe(200);
+
+    // Once the holder proves the address, a link goes to it again.
+    await confirmOwnEmail(holder);
+    expect((await forgotPassword(holder.email)).status).toBe(200);
+    await mailedToken(holder.email, RESET_MAIL);
+    expect(await resetLinksOf(holder.customerId)).toBe(1);
+  });
+});
+
 /* ------------------------------------------------------ email confirmation */
 
 describe('confirming the email address', () => {

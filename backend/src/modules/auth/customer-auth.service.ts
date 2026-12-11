@@ -1005,6 +1005,11 @@ export const customerAuthService = {
   async forgotPassword(email: string): Promise<void> {
     const customer = await customerRepository.findByEmail(email);
     if (!customer || customer.status === 'BLOCKED') return;
+    // A-246 (the lead's decision, 2026-12-11): a link is a proof of the address it goes to, so it
+    // goes only to an email the account has proven, or to an account on which nothing is proven.
+    // Never to an unproven address on an account whose number is proven: whoever reads that inbox
+    // need not be the number's owner. The answer is the same either way (A-060).
+    if (customer.emailVerifiedAt === null && customer.phoneVerifiedAt !== null) return;
 
     await verificationTokenRepository.invalidateOutstanding(
       PRINCIPAL,

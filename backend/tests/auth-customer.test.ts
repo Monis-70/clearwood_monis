@@ -533,7 +533,25 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
         referralCode: `CWT${unique()}`,
       },
     });
-    const link = await resetLinkFor(email);
+    // A-246: no reset link goes to the unproven address; the number's holder may still ask for a
+    // confirmation link to it (it is their profile's address, as far as they know).
+    const mailed = vi.spyOn(mailer, 'send');
+    expect((await request(app).post('/api/v1/auth/forgot-password').send({ email })).status).toBe(
+      200,
+    );
+    const holder = await signIn(phone, PASSWORD);
+    expect(holder.status, JSON.stringify(holder.body)).toBe(200);
+    const sent = await request(app)
+      .post('/api/v1/auth/email/send-verification')
+      .set('Authorization', `Bearer ${holder.body.data.tokens.accessToken as string}`)
+      .send({});
+    expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+    const toStray = mailed.mock.calls.map(([message]) => message).filter((m) => m.to === email);
+    mailed.mockRestore();
+    expect(toStray.map((message) => message.subject)).toEqual([
+      'Confirm your ClearWood email address',
+    ]);
+    const link = toStray[0]!.devToken!;
 
     // The address's owner proves it: it leaves the account, and they get one of their own.
     const prover = await proveByCode(email);
@@ -541,10 +559,13 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
     expect(prover.body.data).toMatchObject({ isNewAccount: true, claimed: false });
     expect(prover.body.data.customer.id).not.toBe(original.id);
 
-    const reset = await resetWith(link, 'Stranger-Teak-2027');
-    expect(reset.status).toBe(400);
-    expect(reset.body.error.code).toBe('RESET_TOKEN_INVALID');
-    expect((await signIn(phone, 'Stranger-Teak-2027')).status).toBe(401);
+    const confirmed = await request(app).post('/api/v1/auth/email/verify').send({ token: link });
+    expect(confirmed.status).toBe(400);
+    expect(confirmed.body.error.code).toBe('VERIFY_TOKEN_INVALID');
+    expect(await prisma.customer.findUniqueOrThrow({ where: { id: original.id } })).toMatchObject({
+      email: null,
+      emailVerifiedAt: null,
+    });
     expect((await signIn(phone, PASSWORD)).status).toBe(200);
   });
 
