@@ -3,7 +3,7 @@ import type { AppSetting } from '@prisma/client';
 import type { JsonValue } from '@shared/types/api';
 
 import { cache } from '../container';
-import { outbox, runInTransaction, type OutboxEventInput } from '../events/outbox';
+import { outbox, runInTransaction, type OutboxEventInput, type OutboxTx } from '../events/outbox';
 import { settingRepository, type SettingRow } from '../repositories/setting.repository';
 import { jsonColumn } from '../utils/jsonColumn';
 
@@ -128,23 +128,36 @@ export const settingService = {
     follow: readonly OutboxEventInput[] = [],
   ): Promise<void> {
     if (rows.length === 0 && remove.length === 0) return;
+    await runInTransaction((tx) => this.writeIn(tx, aggregate, rows, remove, follow));
+    await this.invalidate();
+  },
+
+  /**
+   * The same write inside the caller's transaction, for a save that writes other rows with its
+   * settings (A-185: the shipping settings' default courier and pickup point). The caller drops
+   * this process's cache once it has committed (`invalidate`).
+   */
+  async writeIn(
+    tx: OutboxTx,
+    aggregate: string,
+    rows: readonly SettingRow[],
+    remove: readonly string[] = [],
+    follow: readonly OutboxEventInput[] = [],
+  ): Promise<void> {
+    if (rows.length === 0 && remove.length === 0) return;
     const keys = [...new Set([...rows.map((row) => row.key), ...remove])];
 
-    await runInTransaction(async (tx) => {
-      await settingRepository.upsertMany(rows, tx);
-      await settingRepository.removeMany(remove, tx);
-      await outbox.enqueue(
-        tx,
-        {
-          topic: 'settings.changed',
-          aggregateType: 'AppSetting',
-          aggregateId: aggregate,
-          payload: { keys },
-        },
-        ...follow,
-      );
-    });
-
-    await this.invalidate();
+    await settingRepository.upsertMany(rows, tx);
+    await settingRepository.removeMany(remove, tx);
+    await outbox.enqueue(
+      tx,
+      {
+        topic: 'settings.changed',
+        aggregateType: 'AppSetting',
+        aggregateId: aggregate,
+        payload: { keys },
+      },
+      ...follow,
+    );
   },
 };

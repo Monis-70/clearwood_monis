@@ -4,6 +4,7 @@ import type { ShippingSettingsDto } from '@shared/types/fulfilment';
 
 import { env } from '../../config/env';
 import { cache } from '../../container';
+import { runInTransaction } from '../../events/outbox';
 import { settingRepository } from '../../repositories/setting.repository';
 import {
   pickupLocationRepository,
@@ -156,13 +157,16 @@ export const shippingSettingsService = {
         ? undefined
         : await activePickupLocation(input.defaultPickupLocationCode);
 
-    await shippingSettingsRepository.save({
-      defaultProviderId,
-      defaultPickupLocationId,
-      setting:
-        input.returnWindowDays === undefined
-          ? undefined
-          : { ...RETURN_WINDOW_ROW, value: String(input.returnWindowDays) },
+    await runInTransaction(async (tx) => {
+      await shippingSettingsRepository.saveDefaults(
+        { defaultProviderId, defaultPickupLocationId },
+        tx,
+      );
+      if (input.returnWindowDays !== undefined) {
+        await settingService.writeIn(tx, 'shipping', [
+          { ...RETURN_WINDOW_ROW, value: String(input.returnWindowDays) },
+        ]);
+      }
     });
 
     // The whole settings namespace: the window above and the public map the storefront reads.

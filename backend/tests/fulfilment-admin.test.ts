@@ -1494,6 +1494,18 @@ describe('the shipping settings (A-185)', () => {
       expect((await get(SETTINGS)).body.data.returnWindowDays).toBe(21);
       const shown = await request(app).get(`${API}/settings/public`);
       expect(shown.body.data['fulfilment.return_window_days']).toBe(21);
+      // A-146 with A-185: the save tells the storefront, as every settings write does.
+      const told = await prisma.outboxEvent.findMany({
+        where: { topic: 'settings.changed', aggregateId: 'shipping' },
+        select: { payloadJson: true },
+      });
+      expect(
+        told.some((row) =>
+          (JSON.parse(row.payloadJson) as { keys: string[] }).keys.includes(
+            'fulfilment.return_window_days',
+          ),
+        ),
+      ).toBe(true);
 
       const audit = await prisma.auditLog.findFirst({
         where: { entity: 'ShippingSettings', actorId: admin.id },

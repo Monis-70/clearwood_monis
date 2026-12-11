@@ -1,50 +1,40 @@
-import { prisma } from '../config/prisma';
+import type { Prisma } from '@prisma/client';
 
 /**
  * A-185 - the shipping settings live in three tables: the default courier and the default pickup
  * point are flags on their own rows (exactly one of each), the return window is an AppSetting. A
- * save writes them together or not at all.
+ * save writes them together or not at all: this writes the two flags in the caller's transaction,
+ * and the window goes through `settingService.writeIn` in the same one (A-146: every AppSetting
+ * write tells the storefront).
  */
 
-export interface ShippingSettingsChange {
+export interface ShippingDefaultsChange {
   defaultProviderId?: string;
   defaultPickupLocationId?: string;
-  /** Only `value` changes on a row that exists: its group, type and visibility are the seed's. */
-  setting?: { key: string; value: string; group: string; valueType: string; isPublic: boolean };
 }
 
 export const shippingSettingsRepository = {
-  async save(change: ShippingSettingsChange): Promise<void> {
-    await prisma.$transaction(async (tx) => {
-      if (change.defaultProviderId) {
-        await tx.shippingProvider.updateMany({
-          where: { isDefault: true, id: { not: change.defaultProviderId } },
-          data: { isDefault: false, version: { increment: 1 } },
-        });
-        await tx.shippingProvider.update({
-          where: { id: change.defaultProviderId },
-          data: { isDefault: true, version: { increment: 1 } },
-        });
-      }
+  async saveDefaults(change: ShippingDefaultsChange, tx: Prisma.TransactionClient): Promise<void> {
+    if (change.defaultProviderId) {
+      await tx.shippingProvider.updateMany({
+        where: { isDefault: true, id: { not: change.defaultProviderId } },
+        data: { isDefault: false, version: { increment: 1 } },
+      });
+      await tx.shippingProvider.update({
+        where: { id: change.defaultProviderId },
+        data: { isDefault: true, version: { increment: 1 } },
+      });
+    }
 
-      if (change.defaultPickupLocationId) {
-        await tx.pickupLocation.updateMany({
-          where: { isDefault: true, id: { not: change.defaultPickupLocationId } },
-          data: { isDefault: false, version: { increment: 1 } },
-        });
-        await tx.pickupLocation.update({
-          where: { id: change.defaultPickupLocationId },
-          data: { isDefault: true, version: { increment: 1 } },
-        });
-      }
-
-      if (change.setting) {
-        await tx.appSetting.upsert({
-          where: { key: change.setting.key },
-          update: { value: change.setting.value },
-          create: change.setting,
-        });
-      }
-    });
+    if (change.defaultPickupLocationId) {
+      await tx.pickupLocation.updateMany({
+        where: { isDefault: true, id: { not: change.defaultPickupLocationId } },
+        data: { isDefault: false, version: { increment: 1 } },
+      });
+      await tx.pickupLocation.update({
+        where: { id: change.defaultPickupLocationId },
+        data: { isDefault: true, version: { increment: 1 } },
+      });
+    }
   },
 };
