@@ -9,6 +9,7 @@ import { prisma } from '../src/config/prisma';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { deliver } from '../src/events/outboxDelivery';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
+import { cartService } from '../src/modules/cart/cart.service';
 import { buildLineKey, hashCustomization } from '../src/modules/cart/lineKey';
 import { cartValidationService } from '../src/modules/cart/cartValidation.service';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -1102,6 +1103,64 @@ describe('cart version (BC-24)', () => {
       expect((await guest.get('/cart')).body.data.version).toBeGreaterThan(current);
     },
   );
+
+  it('saves nothing to the wishlist when a move from a stale view is refused (A-092’s class)', async () => {
+    const guest = new Guest();
+    await guest.post('/cart/items', { productId: sofa.id, variantId: sofa.variantA });
+    const added = (
+      await guest.post('/cart/items', { productId: table.id, variantId: table.variantA })
+    ).body.data;
+    const sofaLine = (added.lines as { id: string; productId: string }[]).find(
+      (line) => line.productId === sofa.id,
+    )!;
+    const seen = added.version as number;
+
+    // The move has checked the version it was sent with when another tab changes the cart.
+    const real = cartService.resolveLine.bind(cartService);
+    let held = false;
+    let arrive!: () => void;
+    let open!: () => void;
+    const reached = new Promise<void>((resolve) => (arrive = resolve));
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    vi.spyOn(cartService, 'resolveLine').mockImplementation(async (input) => {
+      const line = await real(input);
+      if (!held) {
+        held = true;
+        arrive();
+        await gate;
+      }
+      return line;
+    });
+
+    const moving = request(app)
+      .post(`${API}/cart/items/${sofaLine.id}/move-to-wishlist`)
+      .set('Cookie', guest.cookie)
+      .set('If-Match', String(seen))
+      .send({})
+      .then((response) => response);
+    await reached;
+    let other: request.Response;
+    try {
+      other = await guest.put('/cart/pincode', { pincode: '560001' });
+    } finally {
+      open();
+    }
+    const moved = await moving;
+    vi.restoreAllMocks();
+
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+    expect(moved.status, JSON.stringify(moved.body)).toBe(409);
+    expect(moved.body.error.code).toBe('CART_CONFLICT');
+    const cart = (await guest.get('/cart')).body.data as { lines: { id: string }[] };
+    expect(cart.lines.map((line) => line.id)).toContain(sofaLine.id);
+    const lists = (await guest.get('/wishlists')).body.data as {
+      items: { productId: string }[];
+    }[];
+    expect(lists.length).toBeGreaterThan(0);
+    expect(lists.flatMap((list) => list.items.map((item) => item.productId))).not.toContain(
+      sofa.id,
+    );
+  });
 });
 
 /* ---------------------------------------------------------------------- merge */

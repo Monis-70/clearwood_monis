@@ -204,9 +204,10 @@ export const cartController = {
 
     const { wishlistId } = (req.body ?? {}) as { wishlistId?: string };
 
-    await wishlistService.addFromCart(owner, wishlistId ?? null, item);
+    // A-092's class: off the cart and onto the list in one write, on the version the shopper saw.
+    await wishlistService.moveFromCart(owner, wishlistId ?? null, cart, item, version);
 
-    const updated = await cartService.removeItem(cart, lineId, version);
+    const updated = await cartService.reload(cart.id);
     ok(res, await cartService.toDto(updated, written(owner)));
   },
 

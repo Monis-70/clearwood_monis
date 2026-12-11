@@ -11,7 +11,7 @@ import type {
 import type { LineBreakdown } from '@shared/types/pricing';
 
 import { env } from '../../config/env';
-import { outbox } from '../../events/outbox';
+import { outbox, type OutboxTx } from '../../events/outbox';
 import { cartRepository, type CartWithItems } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
@@ -293,21 +293,24 @@ export const cartService = {
     lineId: string,
     expectedVersion: number | null = null,
   ): Promise<CartWithItems> {
-    await writeCart(cart.id, expectedVersion, async (tx) => {
-      const item = await cartRepository.findItem(cart.id, lineId, tx);
-      if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
-
-      await cartRepository.removeItem(item.id, tx);
-      await cartRepository.recount(cart.id, tx);
-      await cartRepository.recordEvent(
-        cart.id,
-        'ITEM_REMOVED',
-        { lineKey: item.lineKey, productId: item.productId },
-        tx,
-      );
-    });
+    await writeCart(cart.id, expectedVersion, (tx) => this.removeLineIn(tx, cart.id, lineId));
 
     return this.reload(cart.id);
+  },
+
+  /** A line off a cart the caller claimed (`writeCart`), with the cart's counts and event. */
+  async removeLineIn(tx: OutboxTx, cartId: string, lineId: string): Promise<void> {
+    const item = await cartRepository.findItem(cartId, lineId, tx);
+    if (!item) throw AppError.notFound('That item is not in your cart', { lineId });
+
+    await cartRepository.removeItem(item.id, tx);
+    await cartRepository.recount(cartId, tx);
+    await cartRepository.recordEvent(
+      cartId,
+      'ITEM_REMOVED',
+      { lineKey: item.lineKey, productId: item.productId },
+      tx,
+    );
   },
 
   async setSaveState(

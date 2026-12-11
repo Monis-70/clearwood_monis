@@ -15,13 +15,14 @@ import type { WishlistPriority } from '@shared/enums';
 
 import { env } from '../../config/env';
 import { catalogOutbox } from '../../events/catalogOutbox';
-import { runInTransaction, type RunInTransactionOptions } from '../../events/outbox';
+import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '../../events/outbox';
 import { wishlistRepository, type WishlistWithItems } from '../../repositories/cart.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
 import { cartIdentity, isGuestActivityStale, type CartOwner } from '../cart/cartIdentity';
-import { cartService } from '../cart/cart.service';
+import { cartService, type ResolvedLine } from '../cart/cart.service';
 import { parseOptions } from '../cart/cartPricing.service';
+import { writeCart } from '../cart/cartWriter';
 import { assertBuyable } from '../cart/lineFacts';
 import { publicImageService } from '../media/publicImage.service';
 import { toProductCard } from '../storefront/card.mapper';
@@ -264,52 +265,80 @@ export const wishlistService = {
 
     const list = id ? await this.ownedForWrite(owner, id) : await this.defaultList(owner);
 
-    // A-129: the item, the list's count and the product's recount commit together. A-096: on the
-    // list's row lock, so a simultaneous save of the same product tops up rather than collides.
-    // A-097's class: the cap is counted under that lock too, so two saves never both take the
-    // last place; a save of an item the list already holds takes none.
-    await runInTransaction(async (tx) => {
-      await wishlistRepository.lock(list.id, tx);
-      const held = await wishlistRepository.findItemByKey(list.id, resolved.lineKey, tx);
-      const count = await wishlistRepository.countItems(list.id, tx);
-      if (!held && count >= env.WISHLIST_MAX_ITEMS) throw wishlistFull();
-
-      await wishlistRepository.upsertItem(
-        list.id,
-        resolved.lineKey,
-        {
-          productId: resolved.productId,
-          variantId: resolved.variantId,
-          selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
+    await runInTransaction(
+      (tx) =>
+        this.saveIn(tx, list.id, resolved, {
           priority: input.priority,
           note: input.note ?? null,
-          addedPricePaise: resolved.unitPricePaise,
-          lastSeenPricePaise: resolved.unitPricePaise,
-          position: count,
-        },
-        tx,
-      );
-      await wishlistRepository.recount(list.id, tx);
-      await catalogOutbox.wishlistCounts(tx, { type: 'Wishlist', id: list.id }, [
-        resolved.productId,
-      ]);
-    }, READ_COMMITTED);
+        }),
+      READ_COMMITTED,
+    );
 
     return this.toDto(await this.owned(owner, list.id));
   },
 
-  /** A cart line moving to a list: refused with 422 when its product can no longer be bought. */
-  async addFromCart(
+  /**
+   * A line saved on a list, in the caller's READ COMMITTED transaction. A-129: the item, the list's
+   * count and the product's recount commit together. A-096: on the list's row lock, so a
+   * simultaneous save of the same product tops up rather than collides. A-097's class: the cap is
+   * counted under that lock too, so two saves never both take the last place; a save of an item
+   * the list already holds takes none.
+   */
+  async saveIn(
+    tx: OutboxTx,
+    listId: string,
+    resolved: ResolvedLine,
+    input: { priority: WishlistPriority; note: string | null },
+  ): Promise<void> {
+    await wishlistRepository.lock(listId, tx);
+    const held = await wishlistRepository.findItemByKey(listId, resolved.lineKey, tx);
+    const count = await wishlistRepository.countItems(listId, tx);
+    if (!held && count >= env.WISHLIST_MAX_ITEMS) throw wishlistFull();
+
+    await wishlistRepository.upsertItem(
+      listId,
+      resolved.lineKey,
+      {
+        productId: resolved.productId,
+        variantId: resolved.variantId,
+        selectedOptionsJson: JSON.stringify(resolved.optionValueIds),
+        priority: input.priority,
+        note: input.note,
+        addedPricePaise: resolved.unitPricePaise,
+        lastSeenPricePaise: resolved.unitPricePaise,
+        position: count,
+      },
+      tx,
+    );
+    await wishlistRepository.recount(listId, tx);
+    await catalogOutbox.wishlistCounts(tx, { type: 'Wishlist', id: listId }, [resolved.productId]);
+  },
+
+  /**
+   * A cart line moving to a list (`POST /cart/items/{lineId}/move-to-wishlist`): refused with 422
+   * when its product can no longer be bought. A-092's class: the line leaves the cart and lands on
+   * the list in ONE transaction, on the cart's claim at the version the shopper saw - a move made
+   * from a stale view saves nothing (409 CART_CONFLICT), and a save the list refuses keeps the line.
+   */
+  async moveFromCart(
     owner: CartOwner,
     id: string | null,
+    cart: { id: string },
     line: { id: string; productId: string; variantId: string | null },
-  ): Promise<WishlistDto> {
+    expectedVersion: number | null,
+  ): Promise<void> {
     await assertBuyable(line, { lineId: line.id });
-    return this.addItem(owner, id, {
+    const resolved = await cartService.resolveLine({
       productId: line.productId,
       variantId: line.variantId,
       optionValueIds: [],
-      priority: 'NORMAL',
+      qty: 1,
+    });
+    const list = id ? await this.ownedForWrite(owner, id) : await this.defaultList(owner);
+
+    await writeCart(cart.id, expectedVersion, async (tx) => {
+      await cartService.removeLineIn(tx, cart.id, line.id);
+      await this.saveIn(tx, list.id, resolved, { priority: 'NORMAL', note: null });
     });
   },
 
