@@ -43,10 +43,32 @@ import { buildLineKey, canonicalKeyOf, hashCustomization } from './lineKey';
 
 const CONFLICT_RETRIES = 5;
 
+/** An add request turned into a concrete line (`resolveLine`), before any cart is touched. */
+export interface ResolvedLine {
+  productId: string;
+  productName: string;
+  productSlug: string;
+  variantId: string | null;
+  variantName: string | null;
+  sku: string;
+  imageMediaId: string | null;
+  optionValueIds: string[];
+  customizationHash: string | null;
+  minOrderQty: number;
+  maxOrderQty: number | null;
+  unitPricePaise: number;
+  lineKey: string;
+}
+
 function isUniqueViolation(error: unknown): boolean {
   return (
     typeof error === 'object' && error !== null && (error as { code?: string }).code === 'P2002'
   );
+}
+
+/** A coupon needs a line it could apply to: a cart with none, or no cart at all, is refused. */
+export function cartEmptyForCoupon(): AppError {
+  return new AppError(422, 'CART_EMPTY', 'Add something to your cart before using a coupon');
 }
 
 export const cartService = {
@@ -92,7 +114,7 @@ export const cartService = {
   },
 
   /** Read-only: never creates a cart, so a GET by a first-time visitor sets no cookie. */
-  async find(owner: CartOwner): Promise<CartWithItems | null> {
+  async find(owner: Pick<CartOwner, 'customerId' | 'sessionId'>): Promise<CartWithItems | null> {
     if (!owner.customerId && !owner.sessionId) return null;
     return cartRepository.findActiveByOwnerKey(cartIdentity.ownerKey(owner));
   },
@@ -115,12 +137,17 @@ export const cartService = {
 
   /* ------------------------------------------------------------- mutations */
 
-  /** Answers the cart and the line the add made or topped up (A-095: the line the shopper changed). */
+  /**
+   * Answers the cart and the line the add made or topped up (A-095: the line the shopper changed).
+   * A-066's class: the caller may resolve the line first (`resolveLine`), so an add it refuses (an
+   * unknown product, an option it does not sell) is refused before any cart is opened for it.
+   */
   async addItem(
     cart: CartWithItems,
     input: CartAddItemInput,
+    line?: ResolvedLine,
   ): Promise<{ cart: CartWithItems; lineId: string }> {
-    const resolved = await this.resolveLine(input);
+    const resolved = line ?? (await this.resolveLine(input));
     const product = {
       id: resolved.productId,
       name: resolved.productName,
@@ -372,9 +399,7 @@ export const cartService = {
       await cartValidationService.factsFor(cart),
       { includeCoupon: false },
     );
-    if (request.items.length === 0) {
-      throw new AppError(422, 'CART_EMPTY', 'Add something to your cart before using a coupon');
-    }
+    if (request.items.length === 0) throw cartEmptyForCoupon();
 
     const result = await pricingFacade.validateCoupon(code, request);
 
@@ -460,7 +485,7 @@ export const cartService = {
    * A-050 - a line is any REACHABLE product (PROJECT_CONTEXT §45: its own page, explicit links,
    * the wishlist and the cart), CATALOG_ONLY included, not only the search set.
    */
-  async resolveLine(input: CartAddItemInput) {
+  async resolveLine(input: CartAddItemInput): Promise<ResolvedLine> {
     assertCustomizationBounded(input.customization);
 
     const product = input.productId

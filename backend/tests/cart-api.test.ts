@@ -411,6 +411,30 @@ describe('a cart request that finds no cart opens none', () => {
 
     expect(await prisma.cart.count()).toBe(before);
   });
+
+  it('opens no cart for an add or a coupon it refuses, for a guest and a customer alike (A-066’s class)', async () => {
+    const session = await customer(`cart.refused.${Date.now().toString(36)}@example.com`);
+    const before = await prisma.cart.count();
+
+    for (const headers of [{}, { Cookie: session.header, 'X-CSRF-Token': session.csrf }]) {
+      const unknown = await request(app)
+        .post(`${API}/cart/items`)
+        .set(headers)
+        .send({ productId: GONE, qty: 1 });
+      expect(unknown.status, JSON.stringify(unknown.body)).toBe(404);
+      expect(guestCookie(unknown)).toBe(false);
+
+      const coupon = await request(app)
+        .post(`${API}/cart/coupon`)
+        .set(headers)
+        .send({ code: 'WELCOME10' });
+      expect(coupon.status, JSON.stringify(coupon.body)).toBe(422);
+      expect(coupon.body.error.code).toBe('CART_EMPTY');
+      expect(guestCookie(coupon)).toBe(false);
+    }
+
+    expect(await prisma.cart.count()).toBe(before);
+  });
 });
 
 /* ------------------------------------------------------------ pricing authority */

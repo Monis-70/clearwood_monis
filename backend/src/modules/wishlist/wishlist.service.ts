@@ -356,8 +356,7 @@ export const wishlistService = {
     if (!item) throw AppError.notFound('That item is not on this list', { itemId });
     await assertBuyable(item, { itemId: item.id });
 
-    const cart = await cartService.getOrCreate(owner);
-    const added = await cartService.addItem(cart, {
+    const add = {
       productId: item.productId,
       variantId: item.variantId,
       optionValueIds: await cartService.keepVariantOptions(
@@ -365,7 +364,11 @@ export const wishlistService = {
         parseOptions(item.selectedOptionsJson),
       ),
       qty: input.qty,
-    });
+    };
+    // A-066's class: a move the cart refuses for its product or options opens no cart.
+    const line = await cartService.resolveLine(add);
+    const cart = await cartService.getOrCreate(owner);
+    const added = await cartService.addItem(cart, add, line);
 
     if (input.removeFromList) await takeOff(list.id, item);
 

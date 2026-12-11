@@ -33,7 +33,7 @@ import { cartAdminService } from '../modules/cart/cartAdmin.service';
 import { assertCleanupThresholds, cartCleanupRunning } from '../modules/cart/cartExpiry.service';
 import { cartIdentity, type CartOwner } from '../modules/cart/cartIdentity';
 import { cartMergeService } from '../modules/cart/cartMerge.service';
-import { cartService } from '../modules/cart/cart.service';
+import { cartEmptyForCoupon, cartService } from '../modules/cart/cart.service';
 import { cartValidationService } from '../modules/cart/cartValidation.service';
 import { assertVersion } from '../modules/cart/cartWriter';
 import { recentlyViewedService } from '../modules/cart/recentlyViewed.service';
@@ -136,8 +136,11 @@ export const cartController = {
 
   async addItem(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
+    const input = req.body as CartAddItemInput;
+    // A-066's class: an add refused for its product or options opens no cart.
+    const line = await cartService.resolveLine(input);
     const cart = await cartService.getOrCreate(owner);
-    const added = await cartService.addItem(cart, req.body as CartAddItemInput);
+    const added = await cartService.addItem(cart, input, line);
 
     ok(res, await cartService.toDto(added.cart, written(owner, [added.lineId])), null, 201);
   },
@@ -245,7 +248,10 @@ export const cartController = {
 
   async applyCoupon(req: Request, res: Response): Promise<void> {
     const owner = ownerForWrite(req, res);
-    const cart = await cartService.getOrCreate(owner);
+    // A-066's class: a coupon needs something to apply to, so it opens no cart.
+    const cart = await cartService.find(owner);
+    if (!cart) throw cartEmptyForCoupon();
+    await cartService.markGuestActive(owner, cart);
 
     const outcome = await cartService.applyCoupon(
       cart,
