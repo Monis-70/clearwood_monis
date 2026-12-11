@@ -1718,39 +1718,71 @@ Prompts 5, 6 and 7.
 
 ---
 
-## 22. Returns are an admin-operated process (scope decision)
+## 22. Returns are an admin-operated process (scope decision; lead decision D2 (Phases 4–5))
 
-**Customer-initiated returns are FROZEN behind `FEATURE_CUSTOMER_RETURNS`, default `false`.**
+**Customer-initiated returns stay FROZEN behind `FEATURE_CUSTOMER_RETURNS`, default `false`.** A
+customer asks by phone, WhatsApp or email, and staff raise and run the return in the admin. Each one
+needs a conversation about collection; a self-service form would mostly create requests somebody has
+to ring back about.
 
-A customer asks for a return by phone or WhatsApp, and an admin raises it in the console. That is
-how a furniture business with a handful of returns a week actually works: each one needs a
-conversation about collection, and a self-service form would mostly generate requests somebody has
-to ring back about anyway.
+### What staff do
 
-Nothing was deleted. The full return service, its state machine, the RESELLABLE-only restock rule,
-the ledger checks and all 16 tests remain exactly as built � they are correct and are exercised by
-the admin path every test run.
+1. **Raise** it from the order (`POST /api/v1/admin/orders/{orderNumber}/returns`, listed as
+   `RAISE_RETURN` in the order's `allowedActions`), with an `Idempotency-Key`: the lines and units,
+   the reason, an optional note and the resolution: REFUND (to the payment it came from), EXCHANGE
+   (arranged by staff) or NONE. There is no store credit. Only delivered units come back, each once.
+   The window (the admin's `fulfilment.return_window_days`, counted in whole IST days from the first
+   delivery; `RETURN_WINDOW_DAYS` only seeds it) binds staff too; a late return is raised only on
+   purpose (`outsideWindow: true`, audited as a warning).
+2. **Approve** all or some units, or **reject** with a reason (staff-only text).
+3. **Arrange the collection** outside the system and record it on the return: who collects
+   (`pickupBy`, a courier's name or "our van") and when (`pickupAt`, an IST day or date-time),
+   editable until inspection (`UPDATE_PICKUP`).
+4. **Receive** the goods, **inspect** each line (only RESELLABLE units may go back on sale), and
+   **complete**: resellable units are restocked through `inventory.service`; the refund is raised for
+   the units received, priced by the refund calculator (the return's amounts are that same preview),
+   then approved and executed like any refund (to source; owner decision O1). A return is priced
+   after the order's other open returns raised before it, as their refunds will take their units, so
+   two returns of one line each pay their own units and the one taking the order's last units gives
+   the rounding back; its refund pays the approved amount whichever completes first. When it cannot
+   (fewer units arrived than were approved, or the order changed after the approval), the refund is
+   re-priced, never refused: it pays what is owed now, and its note says why.
+5. **Cancel** a return the customer no longer sends (`CANCEL`, until the goods are back).
+
+Every step is one transaction with the order's move it causes (S1): the order is RETURN_REQUESTED
+while any return is open, RETURNED once one completed and none is open, and DELIVERED again when every
+return was rejected or cancelled. Staff cannot set RETURN_REQUESTED or RETURNED by hand, nor move an
+order by hand while one of its returns is open (409 `RETURN_OPEN` names it). A refund by hand never
+takes a unit an open return holds (409 `REFUND_UNITS_IN_RETURN` names the return, A-219): it is
+refunded through the return, or the return is cancelled first.
+
+### What the shopper sees
+
+`GET /api/v1/me/orders/{orderNumber}` carries `returns`, read-only: each return's number, status,
+lines and units, the collection day, and its refund's state, amount and date; never an inspection
+note, a reason or a name staff typed. The order's timeline tells the shopper when a return was raised
+and when it was completed; a rejection or a cancellation is the team's entry, and the returns list
+words it. The storefront says "To return something, contact us"; there is no return form. With
+`FEATURE_CUSTOMER_RETURNS` on, the shopper's own return routes answer the same `ShopperReturnDto`.
 
 ### What the flag does
 
-| Surface                                                           | Behaviour                             |
-| ----------------------------------------------------------------- | ------------------------------------- |
-| `GET/POST /api/v1/me/orders/{orderNumber}/returns`, `/returnable` | **404** while the flag is off         |
-| `/api/v1/me/orders/{orderNumber}/shipments`                       | unaffected � tracking is not a return |
-| All `/api/v1/admin/returns/*`                                     | unaffected, always enabled            |
+| Surface                                                                          | Behaviour                            |
+| -------------------------------------------------------------------------------- | ------------------------------------ |
+| `GET/POST /api/v1/me/orders/{orderNumber}/returns`, `/returnable`                | **404** while the flag is off        |
+| `/api/v1/me/orders/{orderNumber}/shipments`                                      | unaffected: tracking is not a return |
+| `GET /api/v1/me/orders/{orderNumber}` (`returns`)                                | always: the read-only summary        |
+| All `/api/v1/admin/returns/*`, `POST /api/v1/admin/orders/{orderNumber}/returns` | unaffected, always enabled           |
 
 **404 and not 403, deliberately.** A 403 says "this exists and you may not have it", which is untrue
-and invites support tickets. The feature does not exist for customers yet.
+and invites support tickets.
 
-### What is NOT built, by decision
+### What stays frozen, by decision
 
-No customer return-request UI, no return policy pages, no return-specific notification templates
-(the enum values exist; no templates reference them), no dedicated `/returns` or `/refunds` admin
-pages. Refunds are reachable from the order detail page as an admin action � there is no separate
-queue, because the queue would be a list of one.
-
-Turning the flag on needs a customer-facing UI and the return notification templates; neither is in
-scope for Prompt 9B.
+No customer return form, no return policy pages, no return-specific notification templates (the
+enum values exist; no template references them), no store credit, no replacement-order mechanism for
+an exchange (staff place it; A-221 asks what an exchange records). Turning the flag on needs a
+customer UI and the return notification templates.
 
 ## 23. Standing rule G1 - no tautological assertions
 

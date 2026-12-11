@@ -724,6 +724,41 @@ Additive: the table `OtpSendGuard` (`keyHash` CHAR(64) `utf8mb4_bin` unique, a S
 - **Rollback.** `DROP TABLE OtpSendGuard`.
 - **Name.** Written as `20261208170000_…`, then `20261208221000_…`; renamed at landing (as 4af).
 
+## 4ah. `20261210173400_return_pickup` (production program Phases 4–5, Part C, lead decision D2, AUDIT A-047)
+
+Additive: `ReturnRequest.pickupBy VARCHAR(120) NULL` (who collects the goods: a courier's name, "our
+van") and `ReturnRequest.pickupAt DATETIME(3) NULL` (when, UTC; a day given without a time is stored
+as 00:00 IST), written only by `POST /api/v1/admin/returns/{returnNumber}/pickup`.
+
+- Online safety: MySQL 8 adds both nullable columns in place (`ALGORITHM=INSTANT`); the previous
+  release neither reads nor writes them, and existing returns read NULL (no collection recorded).
+  Nothing to derive.
+- After deploying: nothing to run.
+- Rollback: redeploy the previous release, then `ALTER TABLE ReturnRequest DROP COLUMN pickupBy,
+DROP COLUMN pickupAt`. Recorded collections are lost from the return (their audit rows keep them).
+
+## 4ai. `20261210173500_refund_item_restocked_qty` (production program Phases 4–5, Part C, AUDIT A-165)
+
+Additive: `RefundItem.restockedQty INT NOT NULL DEFAULT 0`, the units of a refund line put back on
+sale, written only in the stock move's transaction with its RETURN ledger row
+(`inventoryService.restockRefundItem`, predicated `restockedQty < qty`) or by a cancel that restocks
+(A-039). `Refund.restockedAt` is now set only once every line with stock is back.
+
+- Backfill, in the migration and idempotent: lines of refunds already marked restocked
+  (`restockRequested = 1 AND restockedAt IS NOT NULL`) whose order line has a variant get
+  `restockedQty = qty` (what the previous release took the mark to mean); a second run writes the
+  same values. Made-to-order lines (no variant) keep 0.
+- Online safety: `ALGORITHM=INSTANT` add; the backfill updates only restocked refunds' lines (few).
+  The previous release never reads the column. A refund it restocks between the migration and the
+  reload carries `restockedAt` with 0 on its lines: the new release reads such a refund as fully
+  restocked (derived from `restockedAt`, `3e9c85c`) and never restocks a refund that carries it, so
+  no post-deploy command is needed.
+- After deploying: keep `clearwood-worker` running; its reconciliation run (`restocks` step) finishes
+  any refund left short and the attention queue lists it until then (`REFUND_NOT_RESTOCKED`).
+- Rollback: first resolve any `REFUND_NOT_RESTOCKED` entries (the previous release cannot finish
+  them; each line's `restockedQty` says what went back), redeploy the previous release, then
+  `ALTER TABLE RefundItem DROP COLUMN restockedQty`.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
