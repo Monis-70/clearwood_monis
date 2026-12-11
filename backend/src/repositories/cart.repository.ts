@@ -723,9 +723,11 @@ export const wishlistRepository = {
 
   /* ----------------------------------------------------------------- admin */
 
+  /** A-168 - what live lists hold: an item on a deleted (or merged-away) list counts for nothing. */
   async mostWishlisted(take: number) {
     const rows = await prisma.wishlistItem.groupBy({
       by: ['productId'],
+      where: { wishlist: notDeleted },
       _count: { _all: true },
       orderBy: { _count: { productId: 'desc' } },
       take,
@@ -745,9 +747,10 @@ export const wishlistRepository = {
     }));
   },
 
+  /** A-168's class - a price drop is watched by the items of live lists only. */
   findPriceDropCandidates(take: number) {
     return prisma.wishlistItem.findMany({
-      where: { lastSeenPricePaise: { not: null } },
+      where: { lastSeenPricePaise: { not: null }, wishlist: notDeleted },
       orderBy: { addedPricePaise: 'desc' },
       take,
     });
@@ -756,7 +759,7 @@ export const wishlistRepository = {
   async totals(): Promise<{ lists: number; items: number; publicLists: number }> {
     const [lists, items, publicLists] = await Promise.all([
       prisma.wishlist.count({ where: notDeleted }),
-      prisma.wishlistItem.count(),
+      prisma.wishlistItem.count({ where: { wishlist: notDeleted } }),
       prisma.wishlist.count({ where: { ...notDeleted, isPublic: true } }),
     ]);
     return { lists, items, publicLists };

@@ -715,6 +715,79 @@ describe('admin wishlist stats', () => {
     expect(refused.status).toBe(403);
     expect(refused.body.success).toBe(false);
   });
+
+  it('counts only what live lists hold: a list merged at sign-in or deleted counts nothing (A-168)', async () => {
+    type Stats = {
+      mostWishlisted: { productId: string; name: string; sku: string; count: number }[];
+      priceDropCandidates: { productId: string; watchers: number }[];
+      totals: { lists: number; items: number };
+    };
+    const stats = async (): Promise<Stats> => {
+      const read = await as(orderManager).get('/admin/wishlists/stats');
+      expect(read.status).toBe(200);
+      return read.body.data as Stats;
+    };
+    const bench = await product('vani-dining-bench');
+    const save = { productId: bench.id, variantId: bench.variantId };
+    const before = await stats();
+
+    for (const name of ['bench1', 'bench2', 'bench3', 'bench4']) {
+      const shopper = await customer(name);
+      const list = await createList(shopper, 'Bench');
+      expect((await as(shopper).post(`/wishlists/${list.id}/items`).send(save)).status).toBe(201);
+    }
+    // A guest saves it and signs in: the item moves into the account's list, the guest's is deleted.
+    const guest = new Guest();
+    const guestList = (await guest.post('/wishlists', { name: 'As a guest' })).body
+      .data as WishlistBody;
+    expect((await guest.post(`/wishlists/${guestList.id}/items`, save)).status).toBe(201);
+    const signedIn = await customer('bench5');
+    const merged = await request(app)
+      .post(`${API}/cart/merge`)
+      .set('Cookie', `${signedIn.header}; ${guest.cookie}`)
+      .set('X-CSRF-Token', signedIn.csrf)
+      .send({});
+    expect(merged.body.data).toMatchObject({ wishlistItemsMoved: 1 });
+    // Another shopper deletes the list that held it.
+    const leaver = await customer('bench6');
+    const gone = await createList(leaver, 'Gone');
+    expect((await as(leaver).post(`/wishlists/${gone.id}/items`).send(save)).status).toBe(201);
+    expect((await as(leaver).delete(`/wishlists/${gone.id}`)).status).toBe(200);
+
+    const after = await stats();
+    expect(after.mostWishlisted).toContainEqual({
+      productId: bench.id,
+      name: bench.name,
+      sku: bench.sku,
+      count: 5,
+    });
+    expect(after.totals.items - before.totals.items).toBe(5);
+    expect(after.totals.lists - before.totals.lists).toBe(5);
+
+    // A price drop is watched by live lists only.
+    const stool = await product('taal-bar-stool');
+    for (const deletedAt of [null, new Date()]) {
+      await prisma.wishlist.create({
+        data: {
+          sessionId: `a168-${TAG}-${deletedAt ? 'gone' : 'live'}`,
+          name: 'Stool',
+          itemCount: 1,
+          deletedAt,
+          items: {
+            create: {
+              lineKey: `a168-${TAG}-${deletedAt ? 'gone' : 'live'}`,
+              productId: stool.id,
+              variantId: stool.variantId,
+              addedPricePaise: 1_000_000_000,
+              lastSeenPricePaise: 1_000_000_000,
+            },
+          },
+        },
+      });
+    }
+    const drops = (await stats()).priceDropCandidates;
+    expect(drops.find((row) => row.productId === stool.id)).toMatchObject({ watchers: 1 });
+  });
 });
 
 /* -------------------------------------------------------- product counter */
