@@ -80,7 +80,9 @@ function metaOf(req: Request): RequestMeta {
 export const checkoutController = {
   async init(req: Request, res: Response): Promise<void> {
     const owner = ownerOf(req, res);
-    const cart = await cartService.getOrCreate(cartIdentity.resolve(req));
+    // A-066's class: a shopper with no cart has nothing to check out, and none is opened for them.
+    const cart = await cartService.find(owner);
+    if (cart) await cartService.markGuestActive(owner, cart);
 
     created(
       res,

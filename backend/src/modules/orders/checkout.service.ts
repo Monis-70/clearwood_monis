@@ -236,15 +236,17 @@ export const checkoutService = {
    * Opens a checkout for a cart.
    *
    * Refuses on ANY blocking cart issue — `autoFix` is deliberately false, because silently
-   * changing what somebody is about to pay for is worse than making them look at it.
+   * changing what somebody is about to pay for is worse than making them look at it. A shopper
+   * with no cart (`null`: none is opened for them, A-066's class) or an empty one is refused 422
+   * CART_EMPTY.
    */
   async init(
-    cart: CartWithItems,
+    cart: CartWithItems | null,
     input: CheckoutInitInput,
     owner: CheckoutOwner,
     meta: RequestMeta = {},
   ): Promise<CheckoutSessionDto> {
-    if (cartPricingService.activeItems(cart).length === 0) {
+    if (!cart || cartPricingService.activeItems(cart).length === 0) {
       throw new AppError(422, 'CART_EMPTY', 'There is nothing in your cart to check out');
     }
 

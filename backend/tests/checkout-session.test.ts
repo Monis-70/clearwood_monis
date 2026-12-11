@@ -843,6 +843,25 @@ describe('opening a checkout', () => {
     expect(await prisma.checkoutSession.count({ where: { cartId } })).toBe(0);
   });
 
+  it('opens no cart for a shopper who has none, guest or customer (A-066’s class)', async () => {
+    const member = await customer('no-cart');
+    const before = await prisma.cart.count();
+    const body = { contact: newContact(), shippingAddress: MUMBAI, sameAsShipping: true };
+
+    const answers = [
+      await request(app).post(`${API}/checkout/init`).send(body),
+      await request(app).post(`${API}/checkout/init`).send(body),
+      await as(member).post('/checkout/init').send(body),
+    ];
+
+    for (const init of answers) {
+      expect(init.status, JSON.stringify(init.body)).toBe(422);
+      expect(init.body.error.code).toBe('CART_EMPTY');
+      expect(cookiesOf(init).some((cookie) => cookie.startsWith('cw_cart='))).toBe(false);
+    }
+    expect(await prisma.cart.count()).toBe(before);
+  });
+
   it('refuses a guest it could not reach: neither an email nor a mobile number (BC-31)', async () => {
     const shopper = new Shopper();
     const added = await shopper.post('/cart/items', { ...(await lineOf('chai-balcony-table')) });
