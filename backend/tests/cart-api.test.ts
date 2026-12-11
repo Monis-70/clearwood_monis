@@ -10,6 +10,7 @@ import { catalogEvents } from '../src/events/catalogEvents';
 import { deliver } from '../src/events/outboxDelivery';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { buildLineKey, hashCustomization } from '../src/modules/cart/lineKey';
+import { cartValidationService } from '../src/modules/cart/cartValidation.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { cartRepository } from '../src/repositories/cart.repository';
 import { productStatRepository } from '../src/repositories/searchAnalytics.repository';
@@ -902,6 +903,53 @@ describe('validation', () => {
 
     const reported = await guest.post('/cart/validate');
     expect(reported.body.data.droppedCoupon).toBeNull();
+  });
+
+  it('applies autoFix only to the cart it planned on: a change made meanwhile is kept (A-092’s class)', async () => {
+    const piece = await disposableProduct('autofix');
+    const guest = new Guest();
+    const added = await guest.post('/cart/items', {
+      productId: piece.id,
+      variantId: piece.variantA,
+      qty: 6,
+    });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    const lineId = added.body.data.lines[0].id as string;
+    // Only 3 left: autoFix plans to clamp the line from 6 to 3.
+    await setStockForVariant(piece.variantA, 3);
+
+    // The fix is planned on the cart as read; the shopper lowers the line to 1 before it lands.
+    const real = cartValidationService.factsFor.bind(cartValidationService);
+    let held = false;
+    let arrive!: () => void;
+    let open!: () => void;
+    const reached = new Promise<void>((resolve) => (arrive = resolve));
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    vi.spyOn(cartValidationService, 'factsFor').mockImplementation(async (cart) => {
+      const facts = await real(cart);
+      if (!held) {
+        held = true;
+        arrive();
+        await gate;
+      }
+      return facts;
+    });
+
+    const validating = guest.post('/cart/validate?autoFix=true', {});
+    await reached;
+    let lowered: request.Response;
+    try {
+      lowered = await guest.patch(`/cart/items/${lineId}`, { qty: 1 });
+    } finally {
+      open();
+    }
+    const fixed = await validating;
+    vi.restoreAllMocks();
+
+    expect(lowered.status, JSON.stringify(lowered.body)).toBe(200);
+    expect(fixed.status, JSON.stringify(fixed.body)).toBe(200);
+    expect((await prisma.cartItem.findUniqueOrThrow({ where: { id: lineId } })).qty).toBe(1);
+    expect(fixed.body.data.fixes).toEqual([]);
   });
 });
 

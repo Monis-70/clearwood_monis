@@ -4,6 +4,7 @@ import type { CartIssueDto, CartValidationDto } from '@shared/types/cart';
 import { env } from '../../config/env';
 import type { CartWithItems } from '../../repositories/cart.repository';
 import { cartRepository } from '../../repositories/cart.repository';
+import { AppError } from '../../utils/AppError';
 import type { BuyerContact } from '../pricing/buyer';
 import { pricingContextLoader } from '../pricing/pricingContext.loader';
 import { pricingFacade } from '../pricing/pricing.facade';
@@ -36,6 +37,12 @@ function issue(
   return { lineId: null, code, severity, message, ...extra };
 }
 
+/**
+ * A-092's class - how many times autoFix plans again on a cart another write changed first, before
+ * it answers that write's 409 CART_CONFLICT (one shopper's tabs, not a crowd).
+ */
+const FIX_ATTEMPTS = 3;
+
 export const cartValidationService = {
   /** The availability read. Deliberately a read: nothing in Prompt 8 touches `reservedQty`. */
   factsFor(cart: CartWithItems): Promise<LineFacts[]> {
@@ -53,6 +60,7 @@ export const cartValidationService = {
       facts?: Promise<LineFacts[]>;
       quoted?: Promise<QuoteOutcome>;
     } = {},
+    attempt = 1,
   ): Promise<CartValidationDto> {
     const issues: CartIssueDto[] = [];
     const fixes: CartValidationDto['fixes'] = [];
@@ -223,29 +231,39 @@ export const cartValidationService = {
 
     /*
      * A-092 - the fixes are one write: on the cart's claim, so they never interleave with another
-     * write to it, and its version moves once. Each fix lands on the line it was planned for; a line
-     * another write removed meanwhile is simply not there any more.
+     * write to it, and its version moves once. A-092's class: they were planned on the cart as read,
+     * so they land only on that version; a cart another write changed meanwhile (the shopper
+     * lowered a line, saved one for later) is validated again as it is now, and the answer lists
+     * the fixes that were made.
      */
     if (fixes.length > 0 || droppedCoupon) {
-      await writeCart(cart.id, null, async (tx) => {
-        for (const fix of fixes) {
-          if (fix.action === 'REMOVED') await cartRepository.removeLine(cart.id, fix.lineId, tx);
-          else await cartRepository.setLineQty(cart.id, fix.lineId, fix.toQty!, tx);
-        }
-        if (droppedCoupon) {
-          await cartRepository.updateCart(cart.id, { couponCode: null }, tx);
-          await cartRepository.recordEvent(
-            cart.id,
-            'COUPON_DROPPED',
-            { code: droppedCoupon, rejectionCode },
-            tx,
-          );
-        }
-        if (fixes.length > 0) {
-          await cartRepository.recount(cart.id, tx);
-          await cartRepository.recordEvent(cart.id, 'AUTO_FIXED', { fixes }, tx);
-        }
-      });
+      try {
+        await writeCart(cart.id, cart.version, async (tx) => {
+          for (const fix of fixes) {
+            if (fix.action === 'REMOVED') await cartRepository.removeLine(cart.id, fix.lineId, tx);
+            else await cartRepository.setLineQty(cart.id, fix.lineId, fix.toQty!, tx);
+          }
+          if (droppedCoupon) {
+            await cartRepository.updateCart(cart.id, { couponCode: null }, tx);
+            await cartRepository.recordEvent(
+              cart.id,
+              'COUPON_DROPPED',
+              { code: droppedCoupon, rejectionCode },
+              tx,
+            );
+          }
+          if (fixes.length > 0) {
+            await cartRepository.recount(cart.id, tx);
+            await cartRepository.recordEvent(cart.id, 'AUTO_FIXED', { fixes }, tx);
+          }
+        });
+      } catch (error) {
+        const moved = error instanceof AppError && error.code === 'CART_CONFLICT';
+        const current = moved && attempt < FIX_ATTEMPTS && (await cartRepository.findById(cart.id));
+        if (!current) throw error;
+        const { facts: _facts, quoted: _quoted, ...again } = options;
+        return this.validate(current, again, attempt + 1);
+      }
     }
 
     return {
