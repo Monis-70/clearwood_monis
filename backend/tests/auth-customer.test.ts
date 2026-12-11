@@ -687,6 +687,28 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
       expect(kept.body.data.customer.id).toBe(accountId);
     });
 
+    it('answers 409 WRITE_CONFLICT, having written nothing, when the account changes under every reading', async () => {
+      const email = `restless.${unique()}@example.com`;
+      const registered = await request(app)
+        .post('/api/v1/auth/register')
+        .send({ name: 'Registrant', email, password: PASSWORD });
+      expect(registered.status, JSON.stringify(registered.body)).toBe(201);
+      const accountId = registered.body.data.customer.id as string;
+      const code = await codeFor(email);
+      // Another write lands before every claim this proof makes.
+      const claim = vi.spyOn(customerRepository, 'claimUnproven').mockResolvedValue(null);
+
+      const proof = await proveWith(email, code);
+
+      expect(proof.status, JSON.stringify(proof.body)).toBe(409);
+      expect(proof.body.error.code).toBe('WRITE_CONFLICT');
+      expect(claim).toHaveBeenCalledTimes(3);
+      const account = await prisma.customer.findUniqueOrThrow({ where: { id: accountId } });
+      expect(account).toMatchObject({ email, emailVerifiedAt: null });
+      expect(account.passwordHash).not.toBeNull();
+      expect(await prisma.customer.count({ where: { email } })).toBe(1);
+    });
+
     /** Holds the prover once it has read the account its code proved, until `go` is called. */
     function holdAfterTheirRead(phone: string): { reached: Promise<void>; go: () => void } {
       let proven = false;
