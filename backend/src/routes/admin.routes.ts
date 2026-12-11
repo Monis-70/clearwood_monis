@@ -308,8 +308,10 @@ registry.registerPath({
     'checked like a sign-in: a wrong one (401 INVALID_CREDENTIALS) counts in the same throttle of ' +
     'the account and this client, and after `LOGIN_MAX_ATTEMPTS` of them this client answers 429 ' +
     'SIGN_IN_COOLDOWN here and at the sign-in form until the cooldown ends - the session itself ' +
-    'keeps working (A-020). A new password lifts every cooldown on the account. Unknown body keys: ' +
-    '422.',
+    'keeps working (A-020). A new password lifts every cooldown on the account. The new password ' +
+    'is written only over the one just proven: of two changes at once one lands and the other ' +
+    'answers 401 INVALID_CREDENTIALS on `currentPassword`, not counted as a guess. Unknown body ' +
+    'keys: 422.',
   request: { body: { content: { 'application/json': { schema: changePasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ changed: z.literal(true) })), 'Changed'),

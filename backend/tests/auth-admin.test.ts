@@ -94,6 +94,29 @@ async function loginAs(email: string, password = TEST_PASSWORD) {
   };
 }
 
+/**
+ * Holds the first `count` requests once each has hashed its new password - by then it has read
+ * everything it decides from - until they all have (`reached`), then until `go`.
+ */
+function holdAfterHashing(count: number) {
+  const hash = passwordService.hash.bind(passwordService);
+  let arrived = 0;
+  let allArrived!: () => void;
+  const reached = new Promise<void>((resolve) => (allArrived = resolve));
+  let go!: () => void;
+  const gate = new Promise<void>((resolve) => (go = resolve));
+  vi.spyOn(passwordService, 'hash').mockImplementation(async (password: string) => {
+    const hashed = await hash(password);
+    if (arrived < count) {
+      arrived += 1;
+      if (arrived === count) allArrived();
+      await gate;
+    }
+    return hashed;
+  });
+  return { reached, go };
+}
+
 describe('POST /api/v1/admin/auth/login', () => {
   it('signs the seeded bootstrap ADMIN in and sets all three realm cookies', async () => {
     const { response, cookies } = await loginAs(SEEDED_ADMIN.email, SEEDED_ADMIN.password);
@@ -789,6 +812,38 @@ describe('a pending password change is enforced by the server, not the UI', () =
     const me = await request(app).get('/api/v1/admin/auth/me').set(bearer(session.accessToken));
     expect(me.body.data.mustChangePassword).toBe(false);
   });
+
+  it('lets one of two changes from one proven password land, and asks the other again (BC-76 sibling)', async () => {
+    const email = 'two-changes@clearwood.local';
+    await createAdmin(email, 'CATALOG_MANAGER');
+    const session = await loginAs(email);
+    const passwords = ['Sheesham-Walnut-2031', 'Sheesham-Walnut-2032'];
+
+    const held = holdAfterHashing(2);
+    const answers = Promise.all(
+      passwords.map((newPassword) =>
+        request(app)
+          .post('/api/v1/admin/auth/change-password')
+          .set(bearer(session.accessToken))
+          .send({ currentPassword: TEST_PASSWORD, newPassword })
+          .then((response) => response),
+      ),
+    );
+    await held.reached;
+    held.go();
+    const [first, second] = await answers;
+    vi.restoreAllMocks();
+
+    expect([first!.status, second!.status].sort()).toEqual([200, 401]);
+    const won = first!.status === 200 ? 0 : 1;
+    expect((won === 0 ? second : first)!.body.error).toMatchObject({
+      code: 'INVALID_CREDENTIALS',
+      message: 'Your password has just been changed. Enter your current password to change it.',
+      details: { field: 'currentPassword' },
+    });
+    expect((await loginAs(email, passwords[won]!)).response.status).toBe(200);
+    expect((await loginAs(email, passwords[1 - won]!)).response.status).toBe(401);
+  });
 });
 
 /* ------------------------------------------------------------ account status */
@@ -1217,29 +1272,6 @@ describe('admin invites', () => {
       const token = message?.text?.trim().split('\n').at(-1) ?? '';
       expect(token.length).toBeGreaterThan(20);
       return { token, id: created.body.data.id as string, inviter };
-    }
-
-    /**
-     * Holds the first `count` requests once each has hashed its new password - by then it has read
-     * everything it decides from - until they all have (`reached`), then until `go`.
-     */
-    function holdAfterHashing(count: number) {
-      const hash = passwordService.hash.bind(passwordService);
-      let arrived = 0;
-      let allArrived!: () => void;
-      const reached = new Promise<void>((resolve) => (allArrived = resolve));
-      let go!: () => void;
-      const gate = new Promise<void>((resolve) => (go = resolve));
-      vi.spyOn(passwordService, 'hash').mockImplementation(async (password: string) => {
-        const hashed = await hash(password);
-        if (arrived < count) {
-          arrived += 1;
-          if (arrived === count) allArrived();
-          await gate;
-        }
-        return hashed;
-      });
-      return { reached, go };
     }
 
     const accept = (token: string, newPassword: string) =>

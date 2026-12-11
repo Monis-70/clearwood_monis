@@ -400,7 +400,8 @@ export const adminAuthService = {
       'newPassword',
     );
 
-    await adminUserRepository.update(user.id, {
+    // BC-76 sibling (S3): only over the password just proven; one changed meanwhile is not a guess.
+    const changed = await adminUserRepository.replacePassword(user.id, user.passwordHash, {
       passwordHash: await passwordService.hash(input.newPassword),
       passwordChangedAt: new Date(),
       mustChangePassword: false,
@@ -408,6 +409,14 @@ export const adminAuthService = {
       failedLoginCount: 0,
       lockedUntil: null,
     });
+    if (!changed) {
+      throw new AppError(
+        401,
+        'INVALID_CREDENTIALS',
+        'Your password has just been changed. Enter your current password to change it.',
+        { field: 'currentPassword' },
+      );
+    }
     // A-020: every count on the account was about the old password.
     await signInThrottleService.forgetAccount(REALM, user.id);
 

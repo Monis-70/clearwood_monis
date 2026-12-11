@@ -104,4 +104,21 @@ export const adminUserRepository = {
     });
     return count === 1;
   },
+
+  /**
+   * BC-76 sibling (S3): a changed password lands only over the hash its current password was just
+   * proven against, so a password changed or reset meanwhile is never overwritten by a request
+   * that proved the one before it. False: it was, and nothing was written.
+   */
+  async replacePassword(
+    id: string,
+    from: string,
+    data: Prisma.AdminUserUncheckedUpdateManyInput & { passwordHash: string },
+  ): Promise<boolean> {
+    const { count } = await prisma.adminUser.updateMany({
+      where: { id, passwordHash: from, deletedAt: null },
+      data,
+    });
+    return count === 1;
+  },
 };
