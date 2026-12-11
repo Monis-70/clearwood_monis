@@ -2442,3 +2442,51 @@ describe("an order's placed and payment-failed messages commit with the change t
     expect(sent).toEqual(['ORDER_PLACED', 'PAYMENT_FAILED']);
   });
 });
+
+/* ------------------------------------------------------------ the workshop line */
+
+describe('the workshop line (BC-78)', () => {
+  it('says on every cart line and checkout line whether the piece is made in our own workshop', async () => {
+    const ours = await lineOf('veda-armchair');
+    const bought = await lineOf('vishram-storage-ottoman');
+    await prisma.product.update({
+      where: { id: ours.productId },
+      data: { manufacturedInHouse: true },
+    });
+    await prisma.product.update({
+      where: { id: bought.productId },
+      data: { manufacturedInHouse: false },
+    });
+
+    try {
+      const shopper = new Shopper();
+      for (const line of [ours, bought]) {
+        const added = await shopper.post('/cart/items', { ...line, qty: 1 });
+        expect(added.status, JSON.stringify(added.body)).toBe(201);
+      }
+      const workshop = (lines: { productId: string; manufacturedInHouse?: boolean }[]) =>
+        Object.fromEntries(lines.map((line) => [line.productId, line.manufacturedInHouse]));
+      const expected = { [ours.productId]: true, [bought.productId]: false };
+
+      const cart = await shopper.get('/cart');
+      expect(cart.status).toBe(200);
+      expect(workshop(cart.body.data.lines)).toEqual(expected);
+
+      const init = await shopper.post('/checkout/init', {
+        contact: newContact(),
+        shippingAddress: MUMBAI,
+        sameAsShipping: true,
+      });
+      expect(init.status, JSON.stringify(init.body)).toBe(201);
+      expect(workshop(init.body.data.breakdown.lines)).toEqual(expected);
+
+      const read = await shopper.get(`/checkout/${init.body.data.id as string}`);
+      expect(workshop(read.body.data.breakdown.lines)).toEqual(expected);
+    } finally {
+      await prisma.product.update({
+        where: { id: bought.productId },
+        data: { manufacturedInHouse: true },
+      });
+    }
+  });
+});

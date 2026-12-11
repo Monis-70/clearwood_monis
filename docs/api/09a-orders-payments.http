@@ -37,6 +37,7 @@ GET {{api}}/cart
 ### snapshots the address, checks serviceability, and remembers the hash of the quote. No field may
 ### be longer than the order keeps it (`contact.email` 191 characters, an address `state` 64): a
 ### longer one is 422 VALIDATION_ERROR on its path here, never a failure when the order is placed.
+### BC-78: each `breakdown.lines[]` also says `manufacturedInHouse`, as each cart line does.
 # @name checkout
 POST {{api}}/checkout/init
 Content-Type: application/json

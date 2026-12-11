@@ -35,6 +35,8 @@ export interface QuoteOutcome {
   priceChanges: PriceChangeDto[];
   /** A-049 - the IN_CART lines the engine priced, in the breakdown's order. */
   priced: CartLine[];
+  /** What the quote read about each active line's product and variant (A-049, BC-78). */
+  facts: LineFacts[];
 }
 
 type RequestOptions = {
@@ -116,7 +118,13 @@ export const cartPricingService = {
     const items = this.sellableItems(cart, facts);
 
     if (items.length === 0) {
-      return { breakdown: emptyBreakdown(), byLineId: new Map(), priceChanges: [], priced: [] };
+      return {
+        breakdown: emptyBreakdown(),
+        byLineId: new Map(),
+        priceChanges: [],
+        priced: [],
+        facts,
+      };
     }
 
     const breakdown = await pricingFacade.quoteCart(this.buildQuoteRequest(cart, items, options));
@@ -145,7 +153,7 @@ export const cartPricingService = {
       }
     });
 
-    return { breakdown, byLineId, priceChanges, priced: items };
+    return { breakdown, byLineId, priceChanges, priced: items, facts };
   },
 
   /**

@@ -102,7 +102,10 @@ const checkoutSessionSchema = registry.register(
         .string()
         .nullable()
         .describe('BC-36: the note from init, PATCH or place; the order copies it'),
-      breakdown: anyObject.describe('A live quote — frozen onto the order only at placement'),
+      breakdown: anyObject.describe(
+        'A live quote — frozen onto the order only at placement. BC-78: each of its `lines` also ' +
+          'says `manufacturedInHouse` (the piece is made in the shop’s own workshop).',
+      ),
       quotedTotalPaise: z.number().int(),
       priceChanged: z
         .boolean()

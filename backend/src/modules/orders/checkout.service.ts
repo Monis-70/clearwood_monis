@@ -1298,18 +1298,30 @@ export const checkoutService = {
 
   /* ------------------------------------------------------------ helpers */
 
+  /**
+   * The session's quote: the engine's breakdown, its money untouched (RULE 1); BC-78 - each line
+   * also says whether its product is made in the shop's own workshop, from what the quote read
+   * about the line (no further read).
+   */
   async quote(
     cart: CartWithItems,
     customerId: string | null,
     contact: BuyerContact | null = null,
     codFeePaise = 0,
   ): Promise<PriceBreakdown> {
-    const { breakdown } = await cartPricingService.quote(cart, {
+    const { breakdown, priced, facts } = await cartPricingService.quote(cart, {
       customerId,
       ...(contact ? { contact } : {}),
       ...(codFeePaise > 0 ? { codFeePaise } : {}),
     });
-    return breakdown;
+    const workshop = new Map(facts.map((fact) => [fact.lineId, fact.manufacturedInHouse]));
+    return {
+      ...breakdown,
+      lines: breakdown.lines.map((line, index) => ({
+        ...line,
+        manufacturedInHouse: workshop.get(priced[index]?.id ?? '') ?? false,
+      })),
+    };
   },
 
   /**

@@ -790,6 +790,7 @@ export const cartService = {
             ? fact.isMadeToOrder || fact.allowBackorder || fact.availableQty > 0
             : false,
         isMadeToOrder: fact?.isMadeToOrder ?? false,
+        manufacturedInHouse: product?.manufacturedInHouse ?? false,
         leadTimeDays: fact?.leadTimeDays ?? null,
         minOrderQty: fact?.minOrderQty ?? 1,
         maxOrderQty: fact?.maxOrderQty ?? null,

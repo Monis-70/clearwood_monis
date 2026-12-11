@@ -113,7 +113,12 @@ const cartSchema = registry.register(
       isGuest: z.boolean(),
       itemCount: z.number().int(),
       quantityTotal: z.number().int(),
-      lines: z.array(anyObject),
+      lines: z
+        .array(anyObject)
+        .describe(
+          '`CartLineDto` (shared/types/cart.ts). BC-78: `manufacturedInHouse` says whether the ' +
+            "piece is made in the shop's own workshop, beside `isMadeToOrder` and `leadTimeDays`.",
+        ),
       savedForLater: z.array(anyObject),
       breakdown: anyObject.describe('The Prompt 6 PriceBreakdown, verbatim — the only money truth'),
       priceChanges: z.array(anyObject),

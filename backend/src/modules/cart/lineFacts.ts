@@ -20,6 +20,8 @@ export interface LineFacts {
   allowBackorder: boolean;
   isSellable: boolean;
   isMadeToOrder: boolean;
+  /** BC-78 - the product is made in the shop's own workshop. */
+  manufacturedInHouse: boolean;
   leadTimeDays: number | null;
   minOrderQty: number;
   maxOrderQty: number | null;
@@ -79,6 +81,7 @@ export async function factsForLines(items: CartLine[]): Promise<LineFacts[]> {
       allowBackorder: variant?.allowBackorder ?? false,
       isSellable: isLineSellable(item, product, variant, now),
       isMadeToOrder: product?.isMadeToOrder ?? false,
+      manufacturedInHouse: product?.manufacturedInHouse ?? false,
       leadTimeDays: variant?.leadTimeDays ?? product?.leadTimeDays ?? null,
       minOrderQty: product?.minOrderQty ?? 1,
       maxOrderQty: product?.maxOrderQty ?? null,

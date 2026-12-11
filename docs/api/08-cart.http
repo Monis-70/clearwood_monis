@@ -31,6 +31,8 @@ GET {{api}}/catalog/products/kabir-3-seater-fabric-sofa
 @beigeVelvet = {{sofa.response.body.data.variants.1.id}}
 
 ### 3. Add the Beige / Cotton sofa. THIS is the request that mints the httpOnly `cw_cart` cookie.
+### Every line answers `isMadeToOrder`, `leadTimeDays` and (BC-78) `manufacturedInHouse`: whether
+### the piece is made in the shop's own workshop.
 # @name firstAdd
 POST {{api}}/cart/items
 Content-Type: application/json

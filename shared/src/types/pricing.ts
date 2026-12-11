@@ -60,6 +60,11 @@ export interface LineBreakdown {
   savingsPercentBp: number;
   isMadeToOrder: boolean;
   leadTimeDays?: number;
+  /**
+   * BC-78 - on a checkout session's lines (`CheckoutSessionDto.breakdown`): the product is made in
+   * the shop's own workshop. The engine itself never sets it (it is no price fact).
+   */
+  manufacturedInHouse?: boolean;
 }
 
 export interface PriceBreakdown {

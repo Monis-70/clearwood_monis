@@ -76,6 +76,11 @@ export interface CartLineDto {
   availableQty: number;
   inStock: boolean;
   isMadeToOrder: boolean;
+  /**
+   * BC-78 - the product is made in the shop's own workshop (`ProductDetailDto.manufacturedInHouse`):
+   * the cart and the checkout draw their workshop line from it. Always sent since 2026-12-11.
+   */
+  manufacturedInHouse?: boolean;
   leadTimeDays: number | null;
   minOrderQty: number;
   maxOrderQty: number | null;

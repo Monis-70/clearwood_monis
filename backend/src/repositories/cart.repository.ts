@@ -540,6 +540,7 @@ export const cartRepository = {
         isMadeToOrder: true,
         leadTimeDays: true,
         allowCustomization: true,
+        manufacturedInHouse: true,
       },
     });
   },
