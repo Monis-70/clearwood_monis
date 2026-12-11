@@ -352,6 +352,11 @@ export interface CartCleanupReportDto {
   abandoned: number;
   /** Guests' carts marked EXPIRED: no browser can open them any more (A-051). */
   expired: number;
+  /**
+   * S8 - carts no one can open any more (EXPIRED, MERGED, or unlinked from a closed account)
+   * deleted with their lines and events, `RETENTION_ANALYTICS_DAYS` after their last change.
+   */
+  deleted?: number;
   /** A-172 - true when nothing was changed: the counts are what a run would change now. */
   dryRun?: boolean;
   /** A-116 - true when the run's time was up first: the next run (hourly) does the rest. */
@@ -359,7 +364,7 @@ export interface CartCleanupReportDto {
   /** Carts whose change failed (each is logged); the next run tries them again. */
   failed?: number;
   /** A-172 - up to 10 of the carts counted in each, oldest first, to look at before a real run. */
-  sample?: { abandoned: string[]; expired: string[] };
+  sample?: { abandoned: string[]; expired: string[]; deleted: string[] };
 }
 
 export type { MergeStrategy };

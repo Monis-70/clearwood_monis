@@ -24,7 +24,7 @@ export const JOB_CODES = {
   stuckJobReaper: 'stuck-job-reaper',
   /**
    * E3 (A-051, A-116) - idle carts marked ABANDONED (their owners keep them), guests' carts no
-   * browser can open marked EXPIRED.
+   * browser can open marked EXPIRED, and (S8) carts no one can open deleted past their retention.
    */
   cartCleanup: 'cart-cleanup',
 } as const;

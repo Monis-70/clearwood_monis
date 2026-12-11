@@ -70,7 +70,8 @@ registry.registerPath({
     'tables it could not purge in `result.failed`, `carts.cleanup` (options `dryRun`, ' +
     '`abandonAfterHours`, `expireGuestAfterDays`; E3, A-172) `order.customer.update`: the hourly ' +
     'cart clean-up, now - idle carts marked ABANDONED and kept by their owners, guests\u2019 carts ' +
-    'no browser can open EXPIRED; `dryRun` changes nothing and answers the counts the real run ' +
+    'no browser can open EXPIRED, carts no one can open deleted past their retention; `dryRun` ' +
+    'changes nothing and answers the counts the real run ' +
     'would report (`result`: `CartCleanupReportDto`); a threshold below the server\u2019s own is ' +
     '422 with `details.field` and `details.min`; FAILED with CART_CLEANUP_RUNNING while the hourly ' +
     'run holds it, CART_CLEANUP_INCOMPLETE when carts could not be changed (`result.failed`). ' +

@@ -57,6 +57,17 @@ const ADMIN_SORTABLE = [
  */
 export const OWNED_CART_STATUSES = ['ACTIVE', 'ABANDONED'] as const satisfies readonly CartStatus[];
 
+/**
+ * S8 - the statuses of a cart no one can open once it holds no owner key: EXPIRED, MERGED into an
+ * account at sign-in, or ABANDONED and unlinked when its account was closed. A CONVERTED cart is
+ * the history behind an order and is never among them.
+ */
+export const FINISHED_CART_STATUSES = [
+  'EXPIRED',
+  'MERGED',
+  'ABANDONED',
+] as const satisfies readonly CartStatus[];
+
 /** A-116 - what the clean-up decides a cart on. */
 const IDLE_CART = {
   id: true,
@@ -394,6 +405,24 @@ export const cartRepository = {
     const { count } = await prisma.cart.updateMany({
       where: { id, status: { in: [...OWNED_CART_STATUSES] } },
       data: { status: 'CONVERTED', convertedOrderId: orderId, activeOwnerKey: null },
+    });
+    return count > 0;
+  },
+
+  /**
+   * S8 - a guest's cart no one can open any more (no customer, no owner key, finished) deleted
+   * with its lines and events (the foreign keys cascade), only while it is unchanged since
+   * `before`. False when it no longer qualified.
+   */
+  async deleteFinished(id: string, before: Date): Promise<boolean> {
+    const { count } = await prisma.cart.deleteMany({
+      where: {
+        id,
+        customerId: null,
+        activeOwnerKey: null,
+        status: { in: [...FINISHED_CART_STATUSES] },
+        updatedAt: { lt: before },
+      },
     });
     return count > 0;
   },

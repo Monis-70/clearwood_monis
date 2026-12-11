@@ -3,12 +3,17 @@ import type { CartCleanupReportDto } from '@shared/types/cart';
 
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
-import { cartRepository, type CartCursor, type IdleCart } from '../../repositories/cart.repository';
+import {
+  cartRepository,
+  FINISHED_CART_STATUSES,
+  type CartCursor,
+  type IdleCart,
+} from '../../repositories/cart.repository';
 import { liveGuestSessions } from '../../repositories/lifecycle.repository';
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 
-import { GUEST_ACTIVITY_STEP_MS } from './cartIdentity';
+import { GUEST_ACTIVITY_STEP_MS, guestSessionsIdleBefore } from './cartIdentity';
 
 /**
  * The cart clean-up (E3): the `cart-cleanup` job the worker runs every hour
@@ -21,6 +26,12 @@ import { GUEST_ACTIVITY_STEP_MS } from './cartIdentity';
  * product viewed - was stored for the cookie's lifetime (`CART_GUEST_TTL_DAYS`) and a day, the
  * rule the retention purge reads (A-114). A CONVERTED cart is never touched: it is the history
  * behind an order.
+ *
+ * S8 - a cart no one can open any more (EXPIRED, MERGED into an account at sign-in, or unlinked
+ * when its account was closed) is deleted with its lines and events `RETENTION_ANALYTICS_DAYS`
+ * after its last change: the abandonment figures read it until then. Never one changed inside the
+ * guest window, however short that retention: the retention purge reads a guest's carts as the
+ * session's activity before it forgets that guest's lists and views (A-114).
  *
  * A-116 - each step reads its candidates in bounded pages, oldest first, each page starting after
  * the last cart of the one before, so carts it leaves as they are never hold back the rest. Each
@@ -142,16 +153,17 @@ async function eachIdlePage(
 
 export const cartExpiryService = {
   async cleanup(options: CartCleanupOptions = {}): Promise<CartCleanupRun> {
-    const now = clock.now().getTime();
+    const now = clock.now();
     const dryRun = options.dryRun ?? false;
-    const counted = { abandoned: new Sample(), expired: new Sample() };
+    const counted = { abandoned: new Sample(), expired: new Sample(), deleted: new Sample() };
     const run: CartCleanupRun = {
       abandoned: 0,
       expired: 0,
+      deleted: 0,
       dryRun,
       unfinished: false,
       failed: 0,
-      sample: { abandoned: [], expired: [] },
+      sample: { abandoned: [], expired: [], deleted: [] },
     };
 
     /**
@@ -170,14 +182,20 @@ export const cartExpiryService = {
     };
 
     const abandonBefore = new Date(
-      now - (options.abandonAfterHours ?? env.CART_ABANDON_AFTER_HOURS) * HOUR_MS,
+      now.getTime() - (options.abandonAfterHours ?? env.CART_ABANDON_AFTER_HOURS) * HOUR_MS,
     );
     // The cookie lives the guest TTL from the request that last slid it, and that request stored
     // something no more than a step before (cartIdentity `guestSessionsIdleBefore`).
     const guestIdleBefore = new Date(
-      now -
+      now.getTime() -
         (options.expireGuestAfterDays ?? env.CART_GUEST_TTL_DAYS) * DAY_MS -
         GUEST_ACTIVITY_STEP_MS,
+    );
+    const deleteBefore = new Date(
+      Math.min(
+        now.getTime() - env.RETENTION_ANALYTICS_DAYS * DAY_MS,
+        guestSessionsIdleBefore(now).getTime(),
+      ),
     );
 
     try {
@@ -210,6 +228,23 @@ export const cartExpiryService = {
           if (await attempt(cart.id, () => cartRepository.markExpired(cart.id, guestIdleBefore))) {
             run.expired += 1;
             counted.expired.add(cart);
+            // A dry run changes nothing, so the next step would not see this cart finished: what
+            // the real run expires (keeping `updatedAt`) and then deletes is counted here.
+            if (dryRun && cart.updatedAt < deleteBefore) {
+              run.deleted += 1;
+              counted.deleted.add(cart);
+            }
+          }
+        }
+      });
+
+      await eachIdlePage(FINISHED_CART_STATUSES, deleteBefore, options, async (page) => {
+        for (const cart of page) {
+          if (cart.customerId !== null || cart.activeOwnerKey !== null) continue;
+          if (cart.updatedAt >= deleteBefore) continue;
+          if (await attempt(cart.id, () => cartRepository.deleteFinished(cart.id, deleteBefore))) {
+            run.deleted += 1;
+            counted.deleted.add(cart);
           }
         }
       });
@@ -218,7 +253,11 @@ export const cartExpiryService = {
       run.unfinished = true;
     }
 
-    run.sample = { abandoned: counted.abandoned.ids(), expired: counted.expired.ids() };
+    run.sample = {
+      abandoned: counted.abandoned.ids(),
+      expired: counted.expired.ids(),
+      deleted: counted.deleted.ids(),
+    };
     logger.debug({ ...run }, 'cart clean-up finished');
     return run;
   },

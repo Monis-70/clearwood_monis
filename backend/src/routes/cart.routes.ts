@@ -849,6 +849,9 @@ registry.registerPath({
     "(`expireCustomerAfterDays` is accepted and not read). A guest's cart is EXPIRED only once " +
     'no browser can open it: nothing of its guest session (a cart, a list, an item, a product ' +
     'viewed) was stored for `expireGuestAfterDays` (default `CART_GUEST_TTL_DAYS`) and a day. ' +
+    'S8: a cart no one can open any more (EXPIRED, MERGED into an account at sign-in, or ' +
+    'unlinked from a closed account) is deleted with its lines and events ' +
+    '`RETENTION_ANALYTICS_DAYS` after its last change (`deleted`); a CONVERTED cart is kept. ' +
     "A threshold shorter than the server's own is 422 VALIDATION_ERROR with `details.field` and " +
     '`details.min`. `dryRun: true` changes nothing and answers the counts the real run would ' +
     'report now, with up to 10 of the carts of each (`sample`, oldest first). ' +
@@ -865,10 +868,15 @@ registry.registerPath({
         z.object({
           abandoned: z.number().int(),
           expired: z.number().int(),
+          deleted: z.number().int(),
           dryRun: z.boolean(),
           unfinished: z.boolean(),
           failed: z.number().int(),
-          sample: z.object({ abandoned: z.array(z.string()), expired: z.array(z.string()) }),
+          sample: z.object({
+            abandoned: z.array(z.string()),
+            expired: z.array(z.string()),
+            deleted: z.array(z.string()),
+          }),
         }),
       ),
       'How many moved - or, for a dry run, would move (`CartCleanupReportDto`)',

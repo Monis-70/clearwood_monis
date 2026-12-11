@@ -40,6 +40,8 @@ export interface RetentionEntry {
 export const PURGE_JOB = 'retention-purge';
 /** The `stuck-job-reaper` job's code (JOB_CODES.stuckJobReaper). */
 export const REAPER_JOB = 'stuck-job-reaper';
+/** The `cart-cleanup` job's code (JOB_CODES.cartCleanup, E3). */
+export const CART_CLEANUP_JOB = 'cart-cleanup';
 
 const STATUTORY_KEPT =
   'at least 8 years (CGST Act s.36: 72 months after the annual return); never deleted';
@@ -217,9 +219,9 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'Cart',
     class: 'CUSTOMER',
     retention:
-      'guest CART_GUEST_TTL_DAYS (30), customer CART_CUSTOMER_TTL_DAYS (180) after last use; unlinked when the account is closed',
-    enforcedBy: 'TARGET: the cart clean-up (A-051, A-116)',
-    jobs: [],
+      "a customer's: kept while the account is open - idle, it is marked ABANDONED and stays theirs (A-051) - and unlinked when the account is closed. A guest's: while their browser can open it, then EXPIRED (CART_GUEST_TTL_DAYS (30) and a day after its guest session last stored anything). A cart no one can open any more - EXPIRED, MERGED into an account at sign-in, or unlinked from a closed account - is deleted with its lines and events RETENTION_ANALYTICS_DAYS (180) after its last change, never inside the guest window; a CONVERTED cart is kept, the history behind its order",
+    enforcedBy: `the ${CART_CLEANUP_JOB} job (E3); account closure (BC-29) unlinks a customer's`,
+    jobs: [CART_CLEANUP_JOB],
   },
   follows('CartItem', 'cart', 'CUSTOMER'),
   {

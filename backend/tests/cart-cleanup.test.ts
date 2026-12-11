@@ -127,6 +127,53 @@ async function goneFor(cartId: string, ms: number): Promise<void> {
 const statusOf = async (id: string) =>
   (await prisma.cart.findUniqueOrThrow({ where: { id } })).status;
 
+/** A cart stored as it is after its life: a line, an event, last changed `at`. */
+async function cartAt(state: {
+  status: string;
+  at: Date;
+  customerId?: string;
+  sessionId?: string;
+  activeOwnerKey?: string;
+}) {
+  const product = await prisma.product.findUniqueOrThrow({
+    where: { slug: 'taal-bar-stool' },
+    select: { id: true, sku: true, name: true },
+  });
+  return prisma.cart.create({
+    data: {
+      status: state.status,
+      customerId: state.customerId ?? null,
+      sessionId: state.sessionId ?? null,
+      activeOwnerKey: state.activeOwnerKey ?? null,
+      itemCount: 1,
+      quantityTotal: 1,
+      lastActivityAt: state.at,
+      updatedAt: state.at,
+      items: {
+        create: {
+          lineKey: `line-${randomBytes(6).toString('hex')}`,
+          productId: product.id,
+          qty: 1,
+          productNameSnapshot: product.name,
+          skuSnapshot: product.sku,
+        },
+      },
+      events: { create: { type: 'ITEM_ADDED', createdAt: state.at } },
+    },
+  });
+}
+
+/** Whether a cart, its lines and its events are all still stored. */
+async function stored(id: string): Promise<boolean> {
+  const [cart, items, events] = await Promise.all([
+    prisma.cart.count({ where: { id } }),
+    prisma.cartItem.count({ where: { cartId: id } }),
+    prisma.cartEvent.count({ where: { cartId: id } }),
+  ]);
+  expect([items, events].every((count) => (cart === 1 ? count > 0 : count === 0))).toBe(true);
+  return cart === 1;
+}
+
 /** Everything a clean-up could change: every cart's state and its events, and the job's row. */
 async function snapshot() {
   const [carts, events, task] = await Promise.all([
@@ -452,5 +499,76 @@ describe('a dry run first, and the job form (A-172)', () => {
     }
     expect((await hourly).ran).toBe(true);
     expect(await statusOf(cartId)).toBe('ABANDONED');
+  });
+});
+
+describe('a cart no one can open any more is deleted past its retention (S8)', () => {
+  it('deletes an expired, merged or unlinked cart with its lines and events, and keeps the rest', async () => {
+    const old = ago((env.RETENTION_ANALYTICS_DAYS + 1) * DAY);
+    const expired = await cartAt({ status: 'EXPIRED', sessionId: `s8-e-${TAG}`, at: old });
+    const merged = await cartAt({ status: 'MERGED', sessionId: `s8-m-${TAG}`, at: old });
+    // Unlinked when its account was closed (BC-29): no customer, no session, no key.
+    const unlinked = await cartAt({ status: 'ABANDONED', at: old });
+
+    const recent = await cartAt({ status: 'EXPIRED', sessionId: `s8-r-${TAG}`, at: ago(40 * DAY) });
+    const converted = await cartAt({
+      status: 'CONVERTED',
+      sessionId: `s8-c-${TAG}`,
+      at: ago(400 * DAY),
+    });
+    const customers = await cartAt({
+      status: 'ABANDONED',
+      customerId: `s8-customer-${TAG}`,
+      activeOwnerKey: `c:s8-customer-${TAG}`,
+      at: ago(400 * DAY),
+    });
+
+    const run = await runJob(cleanupJob(), { owner: `cleanup-s8-${TAG}`, force: true });
+
+    expect(run.result).toMatchObject({ failed: 0, unfinished: false });
+    expect((run.result as { deleted: number }).deleted).toBeGreaterThanOrEqual(3);
+    for (const gone of [expired, merged, unlinked]) expect(await stored(gone.id)).toBe(false);
+    for (const kept of [recent, converted, customers]) expect(await stored(kept.id)).toBe(true);
+  });
+
+  it('never deletes a cart inside the guest window, however short the analytics retention', async () => {
+    const days = env.RETENTION_ANALYTICS_DAYS;
+    const inside = await cartAt({ status: 'EXPIRED', sessionId: `s8-i-${TAG}`, at: ago(10 * DAY) });
+    const outside = await cartAt({
+      status: 'EXPIRED',
+      sessionId: `s8-o-${TAG}`,
+      at: ago((env.CART_GUEST_TTL_DAYS + 2) * DAY),
+    });
+
+    (env as { RETENTION_ANALYTICS_DAYS: number }).RETENTION_ANALYTICS_DAYS = 1;
+    try {
+      await runJob(cleanupJob(), { owner: `cleanup-window-${TAG}`, force: true });
+    } finally {
+      (env as { RETENTION_ANALYTICS_DAYS: number }).RETENTION_ANALYTICS_DAYS = days;
+    }
+
+    expect(await stored(inside.id)).toBe(true);
+    expect(await stored(outside.id)).toBe(false);
+  });
+
+  it('counts in a dry run what the real run then deletes, a cart it expires first included', async () => {
+    const { cartId } = await guestWith('vani-dining-bench');
+    await goneFor(cartId, (env.RETENTION_ANALYTICS_DAYS + 20) * DAY);
+    const before = await snapshot();
+
+    const dry = await admin.post('/carts/cleanup', { dryRun: true });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    const preview = dry.body.data as CartCleanupReportDto & {
+      deleted: number;
+      sample: { deleted: string[] };
+    };
+    expect(preview.deleted).toBeGreaterThanOrEqual(1);
+    expect(preview.sample.deleted).toContain(cartId);
+    expect(await snapshot()).toEqual(before);
+
+    const real = await admin.post('/carts/cleanup', {});
+    expect(real.status, JSON.stringify(real.body)).toBe(200);
+    expect(real.body.data).toEqual({ ...preview, dryRun: false });
+    expect(await stored(cartId)).toBe(false);
   });
 });

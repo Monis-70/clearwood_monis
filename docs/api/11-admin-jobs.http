@@ -75,9 +75,9 @@ X-CSRF-Token: {{csrf}}
 
 ### 4d. The cart clean-up, first as a dry run (E3, A-172; needs order.customer.update): nothing
 ### changes, and `result` holds the counts the real run would report now - { abandoned, expired,
-### dryRun: true, unfinished, failed, sample { abandoned[], expired[] } (up to 10 cart ids each,
-### oldest first) }. A threshold shorter than the server's own (CART_ABANDON_AFTER_HOURS,
-### CART_GUEST_TTL_DAYS) is 422 with details.field and details.min.
+### deleted, dryRun: true, unfinished, failed, sample { abandoned[], expired[], deleted[] } (up to
+### 10 cart ids each, oldest first) }. A threshold shorter than the server's own
+### (CART_ABANDON_AFTER_HOURS, CART_GUEST_TTL_DAYS) is 422 with details.field and details.min.
 POST {{admin}}/jobs
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
@@ -85,7 +85,8 @@ X-CSRF-Token: {{csrf}}
 { "kind": "carts.cleanup", "options": { "dryRun": true, "abandonAfterHours": 48 } }
 
 ### 4e. Then for real, with the same thresholds: idle carts are marked ABANDONED (their owners keep
-### them; their next change makes them ACTIVE again), guests' carts no browser can open EXPIRED.
+### them; their next change makes them ACTIVE again), guests' carts no browser can open EXPIRED,
+### and carts no one can open any more deleted RETENTION_ANALYTICS_DAYS after their last change.
 ### It replaces POST {{admin}}/carts/cleanup, DEPRECATED (removed after the admin's final pass,
 ### Phase 8). FAILED: CART_CLEANUP_RUNNING (the hourly run is doing it now: start it again in a few
 ### minutes), CART_CLEANUP_INCOMPLETE (`result.failed` carts could not be changed; the hourly run
