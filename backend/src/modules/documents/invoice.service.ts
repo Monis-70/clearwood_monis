@@ -826,6 +826,12 @@ export const invoiceService = {
     return documentRepository.findForOrder(orderId, 'TAX_INVOICE');
   },
 
+  /** BC-77 - one of an order's documents by its id; null when there is none of that order's. */
+  async documentOfOrder(orderId: string, documentId: string) {
+    const document = await documentRepository.findById(documentId);
+    return document?.orderId === orderId ? document : null;
+  },
+
   /**
    * Fetches the stored bytes and VERIFIES the checksum.
    *

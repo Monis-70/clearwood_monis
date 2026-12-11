@@ -331,6 +331,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/me/orders/{orderNumber}',
       '/api/v1/me/orders/{orderNumber}/cancel',
       '/api/v1/me/orders/{orderNumber}/documents',
+      '/api/v1/me/orders/{orderNumber}/documents/{documentId}',
       '/api/v1/me/orders/{orderNumber}/invoice',
       '/api/v1/me/orders/{orderNumber}/returnable',
       '/api/v1/me/orders/{orderNumber}/returns',

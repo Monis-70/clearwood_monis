@@ -311,9 +311,16 @@ GET {{api}}/me/orders/{{myOrderNumber}}/shipments
 
 ### 14. Its tax documents, exactly the shared `OrderDocumentDto`: id, type, documentNumber,
 ### totalPaise, taxPaise, sizeBytes, checksum, issuedAt and refundId (BC-68: the refund a credit
-### note was issued for, null on an invoice). There is no URL in it: the PDF is
-### GET /me/orders/{n}/invoice, behind the same sign-in.
+### note was issued for, null on an invoice). There is no URL in it: the tax invoice's PDF is
+### GET /me/orders/{n}/invoice, and any one of them (a credit note too) step 14c's, behind the same
+### sign-in.
 GET {{api}}/me/orders/{{myOrderNumber}}/documents
+
+### 14c. BC-77: one of its documents as a PDF, by the `id` step 14 answers (paste a credit note's).
+### Another order's document, or one of somebody else's order, is 404; signed out, 401.
+@myDocumentId = paste-the-id-from-step-14
+
+GET {{api}}/me/orders/{{myOrderNumber}}/documents/{{myDocumentId}}
 
 ### 14a. D2: the order itself carries `returns`, newest first and read-only (the shared
 ### `ShopperReturnDto`): returnNumber, status, resolution, requestedAt, pickupAt, completedAt,

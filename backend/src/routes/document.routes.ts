@@ -2,7 +2,7 @@ import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
 import { DOCUMENT_TYPES } from '@shared/enums';
-import { idParamSchema } from '@shared/schemas/common';
+import { idParamSchema, idSchema } from '@shared/schemas/common';
 import { documentListQuerySchema } from '@shared/schemas/fulfilment';
 import { orderNumberParamSchema } from '@shared/schemas/order';
 
@@ -73,6 +73,9 @@ const documentNumberParamSchema = z.object({
     .max(48)
     .regex(/^[A-Z0-9/-]+$/, 'invalid document number'),
 });
+
+/** BC-77: one of an order's documents, by the id the order's documents list answers. */
+const orderDocumentParamSchema = orderNumberParamSchema.extend({ documentId: idSchema });
 
 const pdfResponse = {
   description: 'The stored PDF',
@@ -183,6 +186,21 @@ registry.registerPath({
   responses: { ...commonErrorResponses, 200: pdfResponse },
 });
 
+registry.registerPath({
+  method: 'get',
+  path: `${API_PREFIX}/me/orders/{orderNumber}/documents/{documentId}`,
+  tags: ['My orders'],
+  summary: 'Download one of my order’s documents',
+  description:
+    'BC-77: any document of my own order (its tax invoice, its credit notes), by the `id` that ' +
+    '`GET /me/orders/{orderNumber}/documents` answers. 404 for an order that is not mine or a ' +
+    'document that is not that order’s. A PDF not stored yet is stored first (A-079); when that ' +
+    'cannot be done now, 503 DOCUMENT_NOT_READY with `Retry-After`.',
+  security: [{ customerBearer: [] }],
+  request: { params: orderDocumentParamSchema },
+  responses: { ...commonErrorResponses, 200: pdfResponse },
+});
+
 /* ------------------------------------------------------------------ routes */
 
 adminDocumentRouter.get(
@@ -231,4 +249,11 @@ documentRouter.get(
   authenticate('CUSTOMER'),
   validate({ params: orderNumberParamSchema }),
   asyncHandler(customerDocumentController.download),
+);
+
+documentRouter.get(
+  '/me/orders/:orderNumber/documents/:documentId',
+  authenticate('CUSTOMER'),
+  validate({ params: orderDocumentParamSchema }),
+  asyncHandler(customerDocumentController.downloadOne),
 );

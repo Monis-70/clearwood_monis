@@ -127,6 +127,29 @@ export const customerDocumentController = {
     await send(res, invoice.documentNumber);
   },
 
+  /**
+   * BC-77: a customer may download any document of their own order (its tax invoice, its credit
+   * notes) by the id its documents list answers, and nothing else.
+   */
+  async downloadOne(req: Request, res: Response): Promise<void> {
+    if (req.auth?.realm !== 'CUSTOMER') {
+      throw new AppError(401, 'NOT_AUTHENTICATED', 'Sign in to continue');
+    }
+
+    const { orderNumber, documentId } = req.params as { orderNumber: string; documentId: string };
+    const order = await orderRepository.findByNumber(orderNumber);
+
+    // 404 rather than 403: whether somebody else's order or document exists is not their business.
+    if (!order || order.customerId !== req.auth.principalId) {
+      throw AppError.notFound('Order not found');
+    }
+
+    const document = await invoiceService.documentOfOrder(order.id, documentId);
+    if (!document?.documentNumber) throw AppError.notFound('Document not found');
+
+    await send(res, document.documentNumber);
+  },
+
   async list(req: Request, res: Response): Promise<void> {
     if (req.auth?.realm !== 'CUSTOMER') {
       throw new AppError(401, 'NOT_AUTHENTICATED', 'Sign in to continue');

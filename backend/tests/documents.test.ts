@@ -1515,6 +1515,51 @@ describe('the customer document surface', () => {
       Object.keys(declared).sort(),
     );
   });
+
+  it('downloads each document of its own order, a credit note included, and nobody else’s (BC-77)', async () => {
+    const { order, documentNumber } = await invoicedOrder(2);
+    const refund = await processRefund(order);
+    const note = await post(superAdmin, `/refunds/${refund.id}/credit-note`);
+    expect(note.status, JSON.stringify(note.body)).toBe(201);
+    const cookie = await ownerCookie(order.orderId);
+    const own = `${API}/me/orders/${enc(order.orderNumber)}/documents`;
+
+    const listed = await request(app).get(own).set('Cookie', cookie);
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    const rows = listed.body.data as OrderDocumentDto[];
+    const creditNote = rows.find((row) => row.type === 'CREDIT_NOTE');
+    const invoice = rows.find((row) => row.type === 'TAX_INVOICE');
+    // G1: both are listed with stored PDFs, so a checksum names the bytes each download serves.
+    expect(invoice?.documentNumber).toBe(documentNumber);
+    expect([creditNote?.checksum, invoice?.checksum]).toEqual([
+      expect.stringMatching(/^[0-9a-f]{64}$/),
+      expect.stringMatching(/^[0-9a-f]{64}$/),
+    ]);
+    expect(creditNote?.checksum).not.toBe(invoice?.checksum);
+
+    for (const row of [creditNote!, invoice!]) {
+      const response = await request(app).get(`${own}/${row.id}`).set('Cookie', cookie);
+      expect(response.status, `${row.type}: ${JSON.stringify(response.body)}`).toBe(200);
+      expect(response.headers['content-type']).toContain('application/pdf');
+      expect(checksumOf(response.body as Buffer)).toBe(row.checksum);
+    }
+
+    // Another order's document, under this order or its own (not this shopper's), and a document
+    // that does not exist: not found, never "forbidden". Signed out: 401.
+    const other = await invoicedOrder(1);
+    const theirs = await prisma.orderDocument.findUniqueOrThrow({
+      where: { documentNumber: other.documentNumber },
+    });
+    for (const url of [
+      `${own}/${theirs.id}`,
+      `${API}/me/orders/${enc(other.order.orderNumber)}/documents/${theirs.id}`,
+      `${own}/c${'0'.repeat(24)}`,
+    ]) {
+      const response = await request(app).get(url).set('Cookie', cookie);
+      expect(response.status, url).toBe(404);
+    }
+    expect((await request(app).get(`${own}/${creditNote!.id}`)).status).toBe(401);
+  });
 });
 
 /* ------------------------------------------------------- A-009: never /media */
