@@ -330,14 +330,23 @@ export const cartRepository = {
     });
   },
 
-  async markMany(ids: string[], status: CartStatus): Promise<number> {
-    if (ids.length === 0) return 0;
-
-    const { count } = await prisma.cart.updateMany({
-      where: { id: { in: ids }, status: { notIn: ['CONVERTED'] } },
-      data: { status, activeOwnerKey: null },
+  /**
+   * A-051 - a guest's cart no browser can open any more marked EXPIRED, with its event, in one
+   * transaction, its owner key released: only a guest's (a customer's cart never expires because it
+   * is idle) that is still its owner's and unchanged since `idleBefore`. The caller has found that
+   * nothing else of its session was stored since then either (`liveGuestSessions`). `updatedAt` is
+   * kept, as by `markAbandoned`.
+   */
+  async markExpired(id: string, idleBefore: Date): Promise<boolean> {
+    return prisma.$transaction(async (tx) => {
+      const changed = await tx.$executeRaw`
+        UPDATE Cart SET status = 'EXPIRED', activeOwnerKey = NULL
+        WHERE id = ${id} AND status IN ('ACTIVE', 'ABANDONED') AND customerId IS NULL
+          AND activeOwnerKey IS NOT NULL AND updatedAt < ${idleBefore}`;
+      if (changed !== 1) return false;
+      await cartRepository.recordEvent(id, 'EXPIRED', {}, tx);
+      return true;
     });
-    return count;
   },
 
   /**

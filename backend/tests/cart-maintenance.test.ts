@@ -234,6 +234,12 @@ async function idleFor(cartId: string, ms: number): Promise<void> {
   });
 }
 
+/** A guest who never came back: neither their cart's lines nor its visits moved for `ms`. */
+async function goneFor(cartId: string, ms: number): Promise<void> {
+  const at = new Date(Date.now() - ms);
+  await prisma.cart.update({ where: { id: cartId }, data: { lastActivityAt: at, updatedAt: at } });
+}
+
 async function markUnserviceable(superAdmin: Session, pincode: string): Promise<void> {
   const zone = await prisma.shippingZone.findFirstOrThrow({ where: { code: 'REST_OF_INDIA' } });
   const marked = await as(superAdmin).post('/admin/pricing/shipping-pincodes').send({
@@ -576,7 +582,7 @@ describe('admin cart cleanup and list', () => {
     );
 
     await idleFor(idle.cart.id, 7 * HOUR);
-    await idleFor(stale.cart.id, 40 * DAY);
+    await goneFor(stale.cart.id, 40 * DAY);
     await idleFor(emptied.cart.id, 7 * HOUR);
     await idleFor(memberCartId, 40 * DAY);
     await idleFor(bought.cart.id, 40 * DAY);
@@ -693,13 +699,66 @@ describe('admin cart cleanup and list', () => {
 /* ------------------------------------------- an idle cart stays its owner's */
 
 describe('an idle cart stays its owner’s (A-051)', () => {
-  async function cleanup(): Promise<{ abandoned: number; expired: number }> {
-    const response = await as(orderManager).post('/admin/carts/cleanup').send({});
+  async function cleanup(body: object = {}): Promise<{ abandoned: number; expired: number }> {
+    const response = await as(orderManager).post('/admin/carts/cleanup').send(body);
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     return response.body.data as { abandoned: number; expired: number };
   }
 
   const cartRow = (id: string) => prisma.cart.findUniqueOrThrow({ where: { id } });
+  const ago = (ms: number) => new Date(Date.now() - ms);
+
+  it('keeps a guest’s cart while their browser can still open it, and expires it once it cannot', async () => {
+    const { guest, cart, line } = await guestWith('goli-pouffe');
+    const kept = { status: 'ABANDONED', activeOwnerKey: `s:${guest.sessionId}` };
+
+    // Untouched for 40 days, but the guest came back two days ago: the visit slid the cookie.
+    await prisma.cart.update({
+      where: { id: cart.id },
+      data: { lastActivityAt: ago(40 * DAY), updatedAt: ago(2 * DAY) },
+    });
+    await cleanup();
+    expect(await cartRow(cart.id)).toMatchObject(kept);
+    expect((await guest.cart()).id).toBe(cart.id);
+
+    // The cart is older than the cookie, but the session viewed a product today: still theirs.
+    await prisma.cart.update({ where: { id: cart.id }, data: { updatedAt: ago(40 * DAY) } });
+    const viewed = await guest.post('/me/recently-viewed', { productId: line.productId });
+    expect(viewed.status, JSON.stringify(viewed.body)).toBe(202);
+    await cleanup();
+    expect(await cartRow(cart.id)).toMatchObject(kept);
+
+    // Nothing of the session for the cookie's lifetime and a day: no browser can open it.
+    await prisma.recentlyViewed.updateMany({
+      where: { sessionId: guest.sessionId },
+      data: { viewedAt: ago(40 * DAY) },
+    });
+    expect((await cleanup()).expired).toBeGreaterThanOrEqual(1);
+    expect(await cartRow(cart.id)).toMatchObject({ status: 'EXPIRED', activeOwnerKey: null });
+    expect(await eventsOf(cart.id)).toContain('EXPIRED');
+  });
+
+  it('never expires a customer’s cart because it is idle, whatever the thresholds say', async () => {
+    const member = await customer('dormant');
+    const added = await as(member)
+      .post('/cart/items')
+      .send({ ...(await lineOf('atithi-visitor-chair')), qty: 1 });
+    expect(added.status).toBe(201);
+    const cartId = added.body.data.id as string;
+    await prisma.cart.update({
+      where: { id: cartId },
+      data: { lastActivityAt: ago(400 * DAY), updatedAt: ago(400 * DAY) },
+    });
+
+    await cleanup({ expireGuestAfterDays: 30, expireCustomerAfterDays: 1 });
+
+    expect(await cartRow(cartId)).toMatchObject({
+      status: 'ABANDONED',
+      activeOwnerKey: `c:${member.id}`,
+    });
+    expect(await eventsOf(cartId)).not.toContain('EXPIRED');
+    expect((await as(member).get('/cart')).body.data.id).toBe(cartId);
+  });
 
   it('marks a guest’s idle cart abandoned, and the same cookie still reads its line', async () => {
     const { guest, cart } = await guestWith('vani-dining-bench');

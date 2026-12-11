@@ -92,9 +92,10 @@ export class PartialBatchError extends Error {
  * The guest sessions among `sessionIds` with anything stored at or after `since`: a product viewed,
  * a list or one of its items changed, a cart opened (cart.service `markGuestActive`). Only a guest
  * request that succeeded slides the cookie (A-202), and each stores one of these or records its
- * visit, so a session with none has no live cookie.
+ * visit, so a session with none has no live cookie. The cart clean-up asks the same before it
+ * expires a guest's cart (A-051).
  */
-async function liveGuestSessions(
+export async function liveGuestSessions(
   sessionIds: readonly (string | null)[],
   since: Date,
 ): Promise<Set<string>> {
