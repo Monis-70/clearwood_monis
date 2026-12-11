@@ -25,9 +25,12 @@ import type {
   WishlistUpdateItemInput,
 } from '@shared/schemas/cart';
 
+import { cartCleanupJob } from '../jobs/definitions';
+import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
 import { addressService } from '../modules/address/address.service';
+import { auditService } from '../modules/auth/audit.service';
 import { cartAdminService } from '../modules/cart/cartAdmin.service';
-import { cartExpiryService } from '../modules/cart/cartExpiry.service';
+import { cartCleanupRunning } from '../modules/cart/cartExpiry.service';
 import { cartIdentity, type CartOwner } from '../modules/cart/cartIdentity';
 import { cartMergeService } from '../modules/cart/cartMerge.service';
 import { cartService } from '../modules/cart/cart.service';
@@ -37,6 +40,7 @@ import { recentlyViewedService } from '../modules/cart/recentlyViewed.service';
 import { wishlistService } from '../modules/wishlist/wishlist.service';
 import type { CartWithItems } from '../repositories/cart.repository';
 import { AppError } from '../utils/AppError';
+import { currentDeadline } from '../utils/deadline';
 import { ok, onSuccess, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the owner, call a service, answer through the one envelope. */
@@ -475,8 +479,37 @@ export const adminCartController = {
     ok(res, await cartAdminService.detail(id));
   },
 
+  /**
+   * The clean-up now (A-172): the `cart-cleanup` job's own run under its lease, so it never runs
+   * beside the hourly one (409 CART_CLEANUP_RUNNING), and within this request's deadline (S7): the
+   * hourly run does what did not fit (`unfinished`).
+   */
   async cleanup(req: Request, res: Response): Promise<void> {
-    ok(res, await cartExpiryService.cleanup(req.body as CartCleanupInput));
+    const input = req.body as CartCleanupInput;
+    const deadline = currentDeadline();
+
+    const run = await runJob(cartCleanupJob, {
+      owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
+      force: true,
+      input: {
+        ...(input.abandonAfterHours === undefined
+          ? {}
+          : { abandonAfterHours: input.abandonAfterHours }),
+        ...(input.expireGuestAfterDays === undefined
+          ? {}
+          : { expireGuestAfterDays: input.expireGuestAfterDays }),
+        ...(deadline ? { stopAt: Date.now() + Math.floor(deadline.remainingMs() * 0.8) } : {}),
+      },
+    });
+    if (!run.ran || !run.result) throw cartCleanupRunning();
+
+    await auditService.recordFromRequest(req, {
+      action: 'UPDATE',
+      entity: 'Cart',
+      entityId: null,
+      meta: { cleanup: run.result, thresholds: input },
+    });
+    ok(res, run.result);
   },
 
   async wishlistStats(_req: Request, res: Response): Promise<void> {

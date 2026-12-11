@@ -824,16 +824,16 @@ describe('an idle cart stays its owner’s (A-051)', () => {
     const second = await lineOf('saath-dual-sofa-chair');
 
     // The owner adds a line between the clean-up's read and its write.
-    const realFindStale = cartRepository.findStale.bind(cartRepository);
+    const realIdlePage = cartRepository.idlePage.bind(cartRepository);
     let wrote = false;
-    const spy = vi.spyOn(cartRepository, 'findStale').mockImplementation(async (...args) => {
-      const stale = await realFindStale(...args);
-      if (!wrote && args[0] === 'ACTIVE' && stale.some((row) => row.id === cart.id)) {
+    const spy = vi.spyOn(cartRepository, 'idlePage').mockImplementation(async (...args) => {
+      const page = await realIdlePage(...args);
+      if (!wrote && args[0] === 'ACTIVE' && page.some((row) => row.id === cart.id)) {
         wrote = true;
         const added = await guest.post('/cart/items', { ...second, qty: 1 });
         expect(added.status, JSON.stringify(added.body)).toBe(201);
       }
-      return stale;
+      return page;
     });
     try {
       await cleanup();

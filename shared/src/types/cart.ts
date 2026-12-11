@@ -342,9 +342,19 @@ export interface AdminWishlistStatsDto {
   totals: { lists: number; items: number; publicLists: number };
 }
 
+/**
+ * What a cart clean-up did (`POST /api/v1/admin/carts/cleanup`, and the `cart-cleanup` job's run).
+ * E3 added the optional fields; the server always sends them.
+ */
 export interface CartCleanupReportDto {
+  /** Carts marked ABANDONED: idle past the threshold. Each stays its owner's (A-051). */
   abandoned: number;
+  /** Guests' carts marked EXPIRED: no browser can open them any more (A-051). */
   expired: number;
+  /** A-116 - true when the run's time was up first: the next run (hourly) does the rest. */
+  unfinished?: boolean;
+  /** Carts whose change failed (each is logged); the next run tries them again. */
+  failed?: number;
 }
 
 export type { MergeStrategy };

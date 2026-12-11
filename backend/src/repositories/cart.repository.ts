@@ -1,4 +1,4 @@
-import type { Address, Cart, CartItem, Prisma, RecentlyViewed } from '@prisma/client';
+import type { Address, CartItem, Prisma, RecentlyViewed } from '@prisma/client';
 
 import type { CartStatus } from '@shared/enums';
 import type { AdminCartListQuery } from '@shared/schemas/cart';
@@ -56,6 +56,26 @@ const ADMIN_SORTABLE = [
  * the clean-up, and kept with its owner key). The owner's next write makes it ACTIVE again.
  */
 export const OWNED_CART_STATUSES = ['ACTIVE', 'ABANDONED'] as const satisfies readonly CartStatus[];
+
+/** A-116 - what the clean-up decides a cart on. */
+const IDLE_CART = {
+  id: true,
+  status: true,
+  customerId: true,
+  sessionId: true,
+  activeOwnerKey: true,
+  itemCount: true,
+  lastActivityAt: true,
+  updatedAt: true,
+} satisfies Prisma.CartSelect;
+
+export type IdleCart = Prisma.CartGetPayload<{ select: typeof IDLE_CART }>;
+
+/** A-116 - where the clean-up's next page starts: after this cart, in `(lastActivityAt, id)`. */
+export interface CartCursor {
+  at: Date;
+  id: string;
+}
 
 export const cartRepository = {
   /** The owner's cart: ACTIVE, or ABANDONED and still theirs (A-051); the key is unique. */
@@ -302,11 +322,28 @@ export const cartRepository = {
 
   /* ------------------------------------------------------------- lifecycle */
 
-  findStale(status: CartStatus, olderThan: Date, take: number): Promise<Cart[]> {
+  /**
+   * A-116 - one page of the carts in `status` untouched since `idleBefore`, oldest first, starting
+   * just after `after` (the last cart of the previous page): through `(status, lastActivityAt)`, to
+   * which InnoDB appends the id. A page reads on from where the last one stopped, so carts the
+   * clean-up leaves as they are (empty, a customer's, a guest still visiting) never hold back the
+   * ones behind them, and no statement reads more than `take` rows.
+   */
+  idlePage(
+    status: CartStatus,
+    idleBefore: Date,
+    after: CartCursor | null,
+    take: number,
+  ): Promise<IdleCart[]> {
     return prisma.cart.findMany({
-      where: { status, lastActivityAt: { lt: olderThan } },
+      where: {
+        status,
+        lastActivityAt: { lt: idleBefore, ...(after ? { gte: after.at } : {}) },
+        ...(after ? { OR: [{ lastActivityAt: { gt: after.at } }, { id: { gt: after.id } }] } : {}),
+      },
+      select: IDLE_CART,
+      orderBy: [{ lastActivityAt: 'asc' }, { id: 'asc' }],
       take,
-      orderBy: { lastActivityAt: 'asc' },
     });
   },
 

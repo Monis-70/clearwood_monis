@@ -838,12 +838,35 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/carts/cleanup`,
   tags: ['Cart'],
   summary: 'Admin: mark abandoned and expire stale carts',
+  description:
+    'E3 (A-051, A-116): the `cart-cleanup` job the worker runs every hour, run now. A cart with ' +
+    'lines untouched for `abandonAfterHours` (default `CART_ABANDON_AFTER_HOURS`) is marked ' +
+    "ABANDONED and stays its owner's: the same cookie or account still reads it, and their next " +
+    "change makes it ACTIVE again. A customer's cart never expires because it is idle " +
+    "(`expireCustomerAfterDays` is accepted and not read). A guest's cart is EXPIRED only once " +
+    'no browser can open it: nothing of its guest session (a cart, a list, an item, a product ' +
+    'viewed) was stored for `expireGuestAfterDays` (default `CART_GUEST_TTL_DAYS`) and a day. ' +
+    'Carts are read in pages, each changed on its own; one that could not be changed is counted in ' +
+    "`failed` and tried again by the next run. Runs under the job's lease: 409 " +
+    'CART_CLEANUP_RUNNING while the hourly run is under way, and nothing changes. Does what fits ' +
+    'in the request; `unfinished: true` means the hourly run does the rest.',
   security: [{ adminCookie: [] }],
   request: { body: jsonContent(cartCleanupSchema, 'Thresholds') },
   responses: {
-    200: jsonContent(successBodySchema(anyObject), 'How many moved'),
+    200: jsonContent(
+      successBodySchema(
+        z.object({
+          abandoned: z.number().int(),
+          expired: z.number().int(),
+          unfinished: z.boolean(),
+          failed: z.number().int(),
+        }),
+      ),
+      'How many moved (`CartCleanupReportDto`)',
+    ),
     ...unauthorised,
     ...forbidden,
+    409: jsonContent(errorBodySchema, 'CART_CLEANUP_RUNNING: the hourly clean-up is running'),
     ...commonErrorResponses,
   },
 });

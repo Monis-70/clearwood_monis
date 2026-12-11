@@ -22,6 +22,11 @@ export const JOB_CODES = {
   retentionPurge: 'retention-purge',
   /** A-114 - work a crash left in progress (imports, reindexes, uploads) and stale job leases. */
   stuckJobReaper: 'stuck-job-reaper',
+  /**
+   * E3 (A-051, A-116) - idle carts marked ABANDONED (their owners keep them), guests' carts no
+   * browser can open marked EXPIRED.
+   */
+  cartCleanup: 'cart-cleanup',
 } as const;
 
 export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];

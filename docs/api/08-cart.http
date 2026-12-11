@@ -343,7 +343,10 @@ GET {{api}}/admin/carts/stats
 ### 35. Most-wishlisted products and the price-drop watch list.
 GET {{api}}/admin/wishlists/stats
 
-### 36. The cleanup sweep: ACTIVE -> ABANDONED -> EXPIRED. It never deletes a shopper's lines.
+### 36. The clean-up, now: the hourly `cart-cleanup` job's run, under its lease (409
+### CART_CLEANUP_RUNNING while that runs). A cart with lines idle past CART_ABANDON_AFTER_HOURS is
+### marked ABANDONED and stays its owner's; a guest's is EXPIRED once no browser can open it (its
+### session stored nothing for CART_GUEST_TTL_DAYS and a day); a customer's never expires (A-051).
 POST {{api}}/admin/carts/cleanup
 Content-Type: application/json
 

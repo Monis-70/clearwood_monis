@@ -2,6 +2,11 @@ import type { ReconciliationReportDto } from '@shared/types/order';
 
 import { env } from '../config/env';
 import { deliver, type DeliveryRun } from '../events/outboxDelivery';
+import {
+  cartExpiryService,
+  type CartCleanupOptions,
+  type CartCleanupRun,
+} from '../modules/cart/cartExpiry.service';
 import { reaperService, type ReapRun } from '../modules/lifecycle/reaper.service';
 import { retentionService, type PurgeRun } from '../modules/lifecycle/retention.service';
 import { checkoutService } from '../modules/orders/checkout.service';
@@ -226,6 +231,43 @@ export const stuckJobReaperJob: JobDefinition<ReapRun> = {
   run: (context) => reaperService.run({ limit: context.batchSize, keepAlive: context.keepAlive }),
 };
 
+const CART_CLEANUP_TIMEOUT_SECONDS = 300;
+
+/** What the admin's run of the clean-up may ask for (the scheduled run asks for nothing). */
+export type CartCleanupJobInput = Pick<
+  CartCleanupOptions,
+  'abandonAfterHours' | 'expireGuestAfterDays' | 'stopAt'
+>;
+
+/**
+ * E3 (A-028's cart part, A-051, A-116) - the cart clean-up (src/modules/cart/cartExpiry.service.ts):
+ * carts with lines idle past CART_ABANDON_AFTER_HOURS are marked ABANDONED and stay their owners',
+ * and guests' carts no browser can open any more are marked EXPIRED; in cursor pages of the batch,
+ * each cart in its own transaction. A run stops taking pages half a minute before its timeout and
+ * leaves the rest for the next hour. The admin's run (`POST /admin/carts/cleanup`) takes the same
+ * lease: while one runs, the other is refused.
+ */
+export const cartCleanupJob: JobDefinition<CartCleanupRun, CartCleanupJobInput> = {
+  code: JOB_CODES.cartCleanup,
+  description:
+    "Marks carts idle past CART_ABANDON_AFTER_HOURS abandoned - their owners keep them - and expires guests' carts no browser can open any more.",
+  intervalSeconds: 3_600,
+  jitterSeconds: 300,
+  leaseSeconds: 600,
+  timeoutSeconds: CART_CLEANUP_TIMEOUT_SECONDS,
+  batchSize: 500,
+  run: (context, input) =>
+    cartExpiryService.cleanup({
+      ...input,
+      batchSize: context.batchSize,
+      keepAlive: context.keepAlive,
+      stopAt: Math.min(
+        input?.stopAt ?? Number.POSITIVE_INFINITY,
+        Date.now() + (CART_CLEANUP_TIMEOUT_SECONDS - 30) * 1_000,
+      ),
+    }),
+};
+
 /** Every job the runner offers; a listing interval of 0 switches that one off. */
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
@@ -238,6 +280,7 @@ export function scheduledJobs(): JobDefinition<unknown, never>[] {
     adminJobsJob as JobDefinition<unknown, never>,
     retentionPurgeJob as JobDefinition<unknown, never>,
     stuckJobReaperJob as JobDefinition<unknown, never>,
+    cartCleanupJob as JobDefinition<unknown, never>,
   ];
   if (env.LISTING_RECONCILE_INTERVAL_SECONDS > 0) {
     jobs.push(listingReconcileJob as JobDefinition<unknown, never>);
