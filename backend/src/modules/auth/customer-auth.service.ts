@@ -1111,10 +1111,12 @@ export const customerAuthService = {
     if (!(await verificationTokenRepository.claim(record.id))) {
       throw new AppError(400, 'VERIFY_TOKEN_INVALID', 'This link is invalid or has expired');
     }
-    const customer = await customerRepository.update(record.principalId, {
-      emailVerifiedAt: new Date(),
-      status: 'ACTIVE',
-    });
+    // A-212 class (A-063): the address only - a blocked account stays blocked, and an account
+    // closed since the link was read is not touched.
+    const customer = await customerRepository.confirmEmail(record.principalId, new Date());
+    if (!customer) {
+      throw new AppError(400, 'VERIFY_TOKEN_INVALID', 'This link is invalid or has expired');
+    }
 
     return toCustomerDto(customer);
   },

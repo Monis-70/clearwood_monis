@@ -27,8 +27,6 @@ import { setStockForProduct } from './helpers/stock';
  *
  * Deliberately not asserted, because open AUDIT findings call that behaviour wrong:
  *  - A-061: access tokens issued before a sign-out or password change are not revoked;
- *  - A-063: the confirmation link forces `status: ACTIVE` (since the A-212 class sweep a link
- *    mailed to an address the account has left is spent with the change, and that is asserted);
  *  - A-149: refusing a reset or confirmation token answers 400 rather than R2's 422, and
  *    ACCOUNT_DISABLED has two statuses, so those refusals pin the code and a 4xx only;
  *  - A-062 (an OTP-only account sets a first password with no proof) and A-020 (lockout) are not
@@ -1096,6 +1094,44 @@ describe('confirming the email address', () => {
     });
     // Unlike a claim (A-001), the proof took nothing away: the password still signs in.
     expect((await login(session.email, PASSWORD)).status).toBe(200);
+  });
+
+  it('confirms an address without lifting a block (A-212 class)', async () => {
+    // Blocked after the link was mailed: the link confirms the address, and the block stays.
+    const blocked = await register();
+    expect((await asBrowser(blocked, '/auth/email/send-verification').send({})).status).toBe(200);
+    const link = await mailedToken(blocked.email, CONFIRM_MAIL);
+    await prisma.customer.update({
+      where: { id: blocked.customerId },
+      data: { status: 'BLOCKED' },
+    });
+    const confirmed = await confirmEmail(link);
+    expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
+    expect(confirmed.body.data.customer).toMatchObject({ status: 'BLOCKED', emailVerified: true });
+    expect(
+      await prisma.customer.findUniqueOrThrow({ where: { id: blocked.customerId } }),
+    ).toMatchObject({ status: 'BLOCKED' });
+  });
+
+  it('touches no account closed while its confirmation link was being used (A-212 class)', async () => {
+    // The account closes after the confirmation spent its link and before it writes.
+    const closing = await register();
+    expect((await asBrowser(closing, '/auth/email/send-verification').send({})).status).toBe(200);
+    const token = await mailedToken(closing.email, CONFIRM_MAIL);
+    const claim = verificationTokenRepository.claim.bind(verificationTokenRepository);
+    vi.spyOn(verificationTokenRepository, 'claim').mockImplementation(async (id: string) => {
+      const claimed = await claim(id);
+      const closed = await asBrowser(closing, '/auth/me/close').send({
+        confirm: 'CLOSE MY ACCOUNT',
+        password: PASSWORD,
+      });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      return claimed;
+    });
+    expectRefused(await confirmEmail(token), 'VERIFY_TOKEN_INVALID');
+    expect(
+      await prisma.customer.findUniqueOrThrow({ where: { id: closing.customerId } }),
+    ).toMatchObject({ status: 'CLOSED', emailVerifiedAt: null });
   });
 });
 

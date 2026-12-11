@@ -69,6 +69,27 @@ export const customerRepository = {
     });
   },
 
+  /**
+   * The email confirmation (A-212 class, S1; A-063): the address is proven on a live account that
+   * still has one, and a PENDING_VERIFICATION account becomes ACTIVE by a compare-and-set on that
+   * status - so a block, or a closing that landed after the link was read, is never undone. Null:
+   * the account was closed (or has no address any more), and nothing was written.
+   */
+  confirmEmail(id: string, at: Date): Promise<Customer | null> {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.customer.updateMany({
+        where: { id, deletedAt: null, email: { not: null } },
+        data: { emailVerifiedAt: at },
+      });
+      if (count === 0) return null;
+      await tx.customer.updateMany({
+        where: { id, status: 'PENDING_VERIFICATION' },
+        data: { status: 'ACTIVE' },
+      });
+      return tx.customer.findUniqueOrThrow({ where: { id } });
+    });
+  },
+
   registerSuccessfulLogin(id: string): Promise<Customer> {
     return prisma.customer.update({
       where: { id },
