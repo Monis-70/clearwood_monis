@@ -7,7 +7,7 @@ import type {
   Permission,
   PrincipalType,
 } from '../enums';
-import type { CartMergeReportDto } from './cart';
+import type { AddressDto, CartMergeReportDto } from './cart';
 
 /** Auth DTOs — the exact shapes the API returns and both frontends consume. */
 
@@ -136,6 +136,49 @@ export interface AdminCustomerStatusChangeDto {
   /** The staff member's name; null for the customer (a closed account keeps no name). */
   actorName: string | null;
   at: string;
+}
+
+/**
+ * BC-45: one of a customer's saved addresses as staff read it (`GET /admin/customers/{id}/addresses`):
+ * the address book's own fields, without the live delivery check or the edit version. An address
+ * the customer deleted is not listed; a closed account has none (BC-29).
+ */
+export interface AdminCustomerAddressDto extends Omit<AddressDto, 'serviceability' | 'version'> {
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * BC-45: a customer group the customer belongs to (`GET /admin/customers/{id}/groups`). A deleted
+ * group is not listed.
+ */
+export interface AdminCustomerGroupDto {
+  /** The group's id. */
+  id: string;
+  code: string;
+  name: string;
+  isActive: boolean;
+  isDefault: boolean;
+  priority: number;
+  /** The group's blanket discount in basis points; null for none. */
+  discountBp: number | null;
+  /** When the customer was added to the group. */
+  assignedAt: string;
+}
+
+/**
+ * BC-45: one of a customer's wishlists (`GET /admin/customers/{id}/wishlists`): its name and how
+ * many products it holds - never the items or their prices. A deleted list is not listed.
+ */
+export interface AdminCustomerWishlistDto {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  /** Shared by a link; the link itself is never shown. */
+  isPublic: boolean;
+  itemCount: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 /**

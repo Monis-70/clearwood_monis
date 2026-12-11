@@ -1,8 +1,11 @@
 import type { Request, Response } from 'express';
 
 import type {
+  AdminCustomerAddressListQuery,
+  AdminCustomerGroupListQuery,
   AdminCustomerListQuery,
   AdminCustomerStatusHistoryQuery,
+  AdminCustomerWishlistListQuery,
   CustomerStatusChangeInput,
   SignInThrottleListQuery,
 } from '@shared/schemas/auth';
@@ -29,6 +32,33 @@ export const adminCustomerController = {
     const { items, ...page } = await adminCustomerService.statusHistory(
       (req.params as unknown as IdParam).id,
       req.query as unknown as AdminCustomerStatusHistoryQuery,
+    );
+    paginated(res, items, page);
+  },
+
+  /** BC-45. */
+  async addresses(req: Request, res: Response): Promise<void> {
+    const { items, ...page } = await adminCustomerService.addresses(
+      (req.params as unknown as IdParam).id,
+      req.query as unknown as AdminCustomerAddressListQuery,
+    );
+    paginated(res, items, page);
+  },
+
+  /** BC-45. */
+  async groups(req: Request, res: Response): Promise<void> {
+    const { items, ...page } = await adminCustomerService.groups(
+      (req.params as unknown as IdParam).id,
+      req.query as unknown as AdminCustomerGroupListQuery,
+    );
+    paginated(res, items, page);
+  },
+
+  /** BC-45. */
+  async wishlists(req: Request, res: Response): Promise<void> {
+    const { items, ...page } = await adminCustomerService.wishlists(
+      (req.params as unknown as IdParam).id,
+      req.query as unknown as AdminCustomerWishlistListQuery,
     );
     paginated(res, items, page);
   },

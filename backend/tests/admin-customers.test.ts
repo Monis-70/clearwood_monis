@@ -4,9 +4,12 @@ import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type {
+  AdminCustomerAddressDto,
   AdminCustomerDto,
+  AdminCustomerGroupDto,
   AdminCustomerStatusChangeDto,
   AdminCustomerSummaryDto,
+  AdminCustomerWishlistDto,
 } from '@shared/types/auth';
 
 import { createApp } from '../src/app';
@@ -540,5 +543,185 @@ describe("a customer's records in the admin (BC-45)", () => {
     expect(
       (await as(orderManager).get(`/customers/${target.id}/status-history?sort=reason`)).status,
     ).toBe(422);
+  });
+
+  it("reads a customer's addresses, groups and wishlists - theirs alone, a page at a time", async () => {
+    const addressKeys = {
+      id: true,
+      label: true,
+      type: true,
+      usage: true,
+      fullName: true,
+      phone: true,
+      altPhone: true,
+      line1: true,
+      line2: true,
+      landmark: true,
+      city: true,
+      state: true,
+      stateCode: true,
+      pincode: true,
+      country: true,
+      isDefaultShipping: true,
+      isDefaultBilling: true,
+      deliveryInstructions: true,
+      isVerified: true,
+      createdAt: true,
+      updatedAt: true,
+    } satisfies Record<keyof AdminCustomerAddressDto, true>;
+    const groupKeys = {
+      id: true,
+      code: true,
+      name: true,
+      isActive: true,
+      isDefault: true,
+      priority: true,
+      discountBp: true,
+      assignedAt: true,
+    } satisfies Record<keyof AdminCustomerGroupDto, true>;
+    const wishlistKeys = {
+      id: true,
+      name: true,
+      isDefault: true,
+      isPublic: true,
+      itemCount: true,
+      createdAt: true,
+      updatedAt: true,
+    } satisfies Record<keyof AdminCustomerWishlistDto, true>;
+    const keysOf = (rows: object[]) => rows.map((row) => Object.keys(row).sort());
+
+    const holder = await customer('Records');
+    const neighbour = await customer('Neighbour');
+    const suffix = randomUUID().slice(0, 6).toUpperCase();
+
+    // Addresses: two of theirs (the default shipping one older), one they deleted, a neighbour's.
+    const place = (customerId: string, line1: string, extra: object = {}) =>
+      prisma.address.create({
+        data: {
+          customerId,
+          fullName: 'Asha Rao',
+          phone: '919845012345',
+          line1,
+          city: 'Bengaluru',
+          state: 'Karnataka',
+          stateCode: 'KA',
+          pincode: '560001',
+          ...extra,
+        },
+      });
+    const home = await place(holder.id, '12 Lavelle Road', { isDefaultShipping: true });
+    const office = await place(holder.id, '4 MG Road', { label: 'Office' });
+    await place(holder.id, '9 Deleted Lane', { deletedAt: new Date() });
+    await place(neighbour.id, '1 Next Door');
+
+    // Groups: two live ones and a deleted one; the neighbour shares one.
+    const groupOf = (code: string, priority: number, extra: object = {}) =>
+      prisma.customerGroup.create({
+        data: { code: `${code}_${suffix}`, name: `Records ${code}`, priority, ...extra },
+      });
+    const vip = await groupOf('VIP', 300, { discountBp: 500 });
+    const trade = await groupOf('TRADE', 200);
+    const gone = await groupOf('GONE', 900, { deletedAt: new Date(), isActive: false });
+    await prisma.customerGroupMember.createMany({
+      data: [trade, vip, gone].map((group) => ({ customerId: holder.id, groupId: group.id })),
+    });
+    await prisma.customerGroupMember.create({
+      data: { customerId: neighbour.id, groupId: trade.id },
+    });
+
+    // Wishlists: the default with two products, another with one, a deleted one, a neighbour's.
+    const products = await prisma.product.findMany({
+      where: { status: 'ACTIVE', deletedAt: null },
+      select: { id: true },
+      orderBy: { id: 'asc' },
+      take: 2,
+    });
+    expect(products).toHaveLength(2);
+    const list = async (customerId: string, name: string, items: string[], extra: object = {}) =>
+      prisma.wishlist.create({
+        data: {
+          customerId,
+          name,
+          itemCount: items.length,
+          ...extra,
+          items: {
+            create: items.map((productId) => ({
+              productId,
+              lineKey: productId,
+              addedPricePaise: 1,
+            })),
+          },
+        },
+      });
+    const saved = await list(holder.id, 'Saved', [products[0]!.id, products[1]!.id], {
+      isDefault: true,
+    });
+    const living = await list(holder.id, 'Living room', [products[0]!.id], { isPublic: true });
+    await list(holder.id, 'Thrown away', [], { deletedAt: new Date() });
+    await list(neighbour.id, 'Not theirs', [products[1]!.id]);
+
+    // Addresses: the default shipping one first, then the newest; their own fields, no others.
+    const addresses = await as(orderManager).get(`/customers/${holder.id}/addresses`);
+    expect(addresses.status, JSON.stringify(addresses.body)).toBe(200);
+    const addressRows = addresses.body.data as AdminCustomerAddressDto[];
+    expect(addressRows.map((row) => row.id)).toEqual([home.id, office.id]);
+    expect(keysOf(addressRows)).toEqual(addressRows.map(() => Object.keys(addressKeys).sort()));
+    expect(addressRows[1]).toMatchObject({
+      label: 'Office',
+      line1: '4 MG Road',
+      pincode: '560001',
+    });
+    expect(addresses.body.meta).toMatchObject({ total: 2, hasNext: false });
+    const firstAddress = await as(orderManager).get(`/customers/${holder.id}/addresses?limit=1`);
+    expect((firstAddress.body.data as AdminCustomerAddressDto[]).map((row) => row.id)).toEqual([
+      home.id,
+    ]);
+    expect(firstAddress.body.meta).toMatchObject({ total: 2, hasNext: true });
+
+    // Groups: the highest priority first; a deleted group is not a membership.
+    const groups = await as(orderManager).get(`/customers/${holder.id}/groups`);
+    expect(groups.status, JSON.stringify(groups.body)).toBe(200);
+    const groupRows = groups.body.data as AdminCustomerGroupDto[];
+    expect(groupRows.map((row) => row.id)).toEqual([vip.id, trade.id]);
+    expect(keysOf(groupRows)).toEqual(groupRows.map(() => Object.keys(groupKeys).sort()));
+    expect(groupRows[0]).toMatchObject({
+      code: vip.code,
+      name: vip.name,
+      priority: 300,
+      discountBp: 500,
+      isActive: true,
+      isDefault: false,
+      assignedAt: expect.any(String),
+    });
+    expect(groups.body.meta).toMatchObject({ total: 2 });
+
+    // Wishlists: names and counts, the default first; never an item or a price.
+    const wishlists = await as(orderManager).get(`/customers/${holder.id}/wishlists`);
+    expect(wishlists.status, JSON.stringify(wishlists.body)).toBe(200);
+    const wishlistRows = wishlists.body.data as AdminCustomerWishlistDto[];
+    expect(wishlistRows).toMatchObject([
+      { id: saved.id, name: 'Saved', isDefault: true, isPublic: false, itemCount: 2 },
+      { id: living.id, name: 'Living room', isDefault: false, isPublic: true, itemCount: 1 },
+    ]);
+    expect(keysOf(wishlistRows)).toEqual(wishlistRows.map(() => Object.keys(wishlistKeys).sort()));
+    expect(wishlists.body.meta).toMatchObject({ total: 2 });
+
+    // The neighbour's records are theirs (G1: each read is real for them too).
+    const theirs = await Promise.all(
+      ['addresses', 'groups', 'wishlists'].map((records) =>
+        as(orderManager).get(`/customers/${neighbour.id}/${records}`),
+      ),
+    );
+    expect(theirs.map((response) => (response.body.data as unknown[]).length)).toEqual([1, 1, 1]);
+
+    for (const records of ['addresses', 'groups', 'wishlists']) {
+      expect((await as(orderManager).get(`/customers/no-such-customer/${records}`)).status).toBe(
+        404,
+      );
+      expect((await as(catalogManager).get(`/customers/${holder.id}/${records}`)).status).toBe(403);
+      expect(
+        (await as(orderManager).get(`/customers/${holder.id}/${records}?sort=secret`)).status,
+      ).toBe(422);
+    }
   });
 });

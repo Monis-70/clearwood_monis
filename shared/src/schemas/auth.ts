@@ -180,6 +180,33 @@ export const adminCustomerStatusHistoryQuerySchema = listQuerySchema.extend({
 });
 export type AdminCustomerStatusHistoryQuery = z.infer<typeof adminCustomerStatusHistoryQuerySchema>;
 
+/**
+ * BC-45: a customer's saved addresses in the admin (`GET /admin/customers/{id}/addresses`),
+ * paginated (R5): the default shipping address first, then the newest, unless `sort` says otherwise.
+ */
+export const adminCustomerAddressListQuerySchema = listQuerySchema.extend({
+  sort: z.enum(['createdAt', 'updatedAt']).optional(),
+});
+export type AdminCustomerAddressListQuery = z.infer<typeof adminCustomerAddressListQuerySchema>;
+
+/**
+ * BC-45: the customer groups a customer belongs to (`GET /admin/customers/{id}/groups`), paginated
+ * (R5): the highest priority first unless `sort` says otherwise.
+ */
+export const adminCustomerGroupListQuerySchema = listQuerySchema.extend({
+  sort: z.enum(['priority', 'assignedAt']).optional(),
+});
+export type AdminCustomerGroupListQuery = z.infer<typeof adminCustomerGroupListQuerySchema>;
+
+/**
+ * BC-45: a customer's wishlists (`GET /admin/customers/{id}/wishlists`), paginated (R5): the
+ * default list first, then the latest changed, unless `sort` says otherwise.
+ */
+export const adminCustomerWishlistListQuerySchema = listQuerySchema.extend({
+  sort: z.enum(['createdAt', 'updatedAt', 'name']).optional(),
+});
+export type AdminCustomerWishlistListQuery = z.infer<typeof adminCustomerWishlistListQuerySchema>;
+
 export const forgotPasswordSchema = z.object({ email: emailSchema }).strict();
 export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
 

@@ -1,17 +1,29 @@
-import type { AuditLog, Customer } from '@prisma/client';
+import type { Address, AuditLog, Customer } from '@prisma/client';
 import type { Request } from 'express';
 
-import { isCustomerStatus, type CustomerStatus, type PrincipalType } from '@shared/enums';
+import {
+  isCustomerStatus,
+  type AddressType,
+  type AddressUsage,
+  type CustomerStatus,
+  type PrincipalType,
+} from '@shared/enums';
 import type {
+  AdminCustomerAddressListQuery,
+  AdminCustomerGroupListQuery,
   AdminCustomerListQuery,
   AdminCustomerStatusHistoryQuery,
+  AdminCustomerWishlistListQuery,
   CustomerStatusChangeInput,
   SignInThrottleListQuery,
 } from '@shared/schemas/auth';
 import type {
+  AdminCustomerAddressDto,
   AdminCustomerDto,
+  AdminCustomerGroupDto,
   AdminCustomerStatusChangeDto,
   AdminCustomerSummaryDto,
+  AdminCustomerWishlistDto,
   SignInThrottleDto,
 } from '@shared/types/auth';
 
@@ -94,6 +106,65 @@ function toStatusChange(row: AuditLog): AdminCustomerStatusChangeDto {
   };
 }
 
+/** BC-45 - an address as staff read it: the book's fields, no delivery check, no edit version. */
+function toAddress(row: Address): AdminCustomerAddressDto {
+  return {
+    id: row.id,
+    label: row.label,
+    type: row.type as AddressType,
+    usage: row.usage as AddressUsage,
+    fullName: row.fullName,
+    phone: row.phone,
+    altPhone: row.altPhone,
+    line1: row.line1,
+    line2: row.line2,
+    landmark: row.landmark,
+    city: row.city,
+    state: row.state,
+    stateCode: row.stateCode,
+    pincode: row.pincode,
+    country: row.country,
+    isDefaultShipping: row.isDefaultShipping,
+    isDefaultBilling: row.isDefaultBilling,
+    deliveryInstructions: row.deliveryInstructions,
+    isVerified: row.isVerified,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+type Membership = Awaited<ReturnType<typeof adminCustomerRepository.groups>>['items'][number];
+
+function toGroup({ group, assignedAt }: Membership): AdminCustomerGroupDto {
+  return {
+    id: group.id,
+    code: group.code,
+    name: group.name,
+    isActive: group.isActive,
+    isDefault: group.isDefault,
+    priority: group.priority,
+    discountBp: group.discountBp,
+    assignedAt: assignedAt.toISOString(),
+  };
+}
+
+type CountedWishlist = Awaited<
+  ReturnType<typeof adminCustomerRepository.wishlists>
+>['items'][number];
+
+/** BC-45 - a wishlist's name and how many products it holds: never the items or their prices. */
+function toWishlist(row: CountedWishlist): AdminCustomerWishlistDto {
+  return {
+    id: row.id,
+    name: row.name,
+    isDefault: row.isDefault,
+    isPublic: row.isPublic,
+    itemCount: row._count.items,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
 export const adminCustomerService = {
   async list(query: AdminCustomerListQuery): Promise<PageResult<AdminCustomerSummaryDto>> {
     const page = await adminCustomerRepository.list(query);
@@ -112,6 +183,36 @@ export const adminCustomerService = {
     await loadOrThrow(id);
     const page = await adminCustomerRepository.statusChanges(id, query);
     return { ...page, items: page.items.map(toStatusChange) };
+  },
+
+  /** BC-45: the customer's saved addresses (a closed account has none), paged (R5). */
+  async addresses(
+    id: string,
+    query: AdminCustomerAddressListQuery,
+  ): Promise<PageResult<AdminCustomerAddressDto>> {
+    await loadOrThrow(id);
+    const page = await adminCustomerRepository.addresses(id, query);
+    return { ...page, items: page.items.map(toAddress) };
+  },
+
+  /** BC-45: the customer groups the customer belongs to, paged (R5). */
+  async groups(
+    id: string,
+    query: AdminCustomerGroupListQuery,
+  ): Promise<PageResult<AdminCustomerGroupDto>> {
+    await loadOrThrow(id);
+    const page = await adminCustomerRepository.groups(id, query);
+    return { ...page, items: page.items.map(toGroup) };
+  },
+
+  /** BC-45: the customer's wishlists, names and counts only (a closed account has none). */
+  async wishlists(
+    id: string,
+    query: AdminCustomerWishlistListQuery,
+  ): Promise<PageResult<AdminCustomerWishlistDto>> {
+    await loadOrThrow(id);
+    const page = await adminCustomerRepository.wishlists(id, query);
+    return { ...page, items: page.items.map(toWishlist) };
   },
 
   /** A-020 (ADM-45): the customer's sign-in throttles, one per browser or network. */

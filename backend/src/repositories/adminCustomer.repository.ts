@@ -1,14 +1,25 @@
-import type { AuditLog, Customer, Prisma } from '@prisma/client';
+import type {
+  Address,
+  AuditLog,
+  Customer,
+  CustomerGroup,
+  CustomerGroupMember,
+  Prisma,
+  Wishlist,
+} from '@prisma/client';
 
 import type {
+  AdminCustomerAddressListQuery,
+  AdminCustomerGroupListQuery,
   AdminCustomerListQuery,
   AdminCustomerStatusHistoryQuery,
+  AdminCustomerWishlistListQuery,
   CustomerStatusChangeInput,
 } from '@shared/schemas/auth';
 
 import { prisma } from '../config/prisma';
 
-import { pageResult, skipTake, type PageResult } from './helpers';
+import { notDeleted, pageResult, skipTake, type PageResult } from './helpers';
 import { updateVersioned } from './versioned';
 
 /**
@@ -146,6 +157,78 @@ export const adminCustomerRepository = {
         ...skipTake(query),
       }),
       prisma.auditLog.count({ where }),
+    ]);
+    return pageResult(items, total, query);
+  },
+
+  /**
+   * BC-45 - the addresses the customer has not deleted: the default shipping one first, then the
+   * newest (or as `sort` says); through `Address(customerId)`.
+   */
+  async addresses(id: string, query: AdminCustomerAddressListQuery): Promise<PageResult<Address>> {
+    const where: Prisma.AddressWhereInput = { customerId: id, ...notDeleted };
+    const orderBy: Prisma.AddressOrderByWithRelationInput[] = query.sort
+      ? [{ [query.sort]: query.order }, { id: query.order }]
+      : [{ isDefaultShipping: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }];
+
+    const [items, total] = await Promise.all([
+      prisma.address.findMany({ where, orderBy, ...skipTake(query) }),
+      prisma.address.count({ where }),
+    ]);
+    return pageResult(items, total, query);
+  },
+
+  /**
+   * BC-45 - the groups the customer belongs to, a deleted group left out: the highest priority
+   * first (or as `sort` says); through the membership's `(customerId, groupId)` key.
+   */
+  async groups(
+    id: string,
+    query: AdminCustomerGroupListQuery,
+  ): Promise<PageResult<CustomerGroupMember & { group: CustomerGroup }>> {
+    const where: Prisma.CustomerGroupMemberWhereInput = {
+      customerId: id,
+      group: { ...notDeleted },
+    };
+    const orderBy: Prisma.CustomerGroupMemberOrderByWithRelationInput[] =
+      query.sort === 'assignedAt'
+        ? [{ assignedAt: query.order }, { id: query.order }]
+        : [{ group: { priority: query.sort ? query.order : 'desc' } }, { id: 'asc' }];
+
+    const [items, total] = await Promise.all([
+      prisma.customerGroupMember.findMany({
+        where,
+        include: { group: true },
+        orderBy,
+        ...skipTake(query),
+      }),
+      prisma.customerGroupMember.count({ where }),
+    ]);
+    return pageResult(items, total, query);
+  },
+
+  /**
+   * BC-45 - the customer's wishlists, a deleted one left out, each with how many items it holds
+   * (counted, as the storefront's list counts them): the default first, then the latest changed
+   * (or as `sort` says); through `Wishlist(customerId, updatedAt)`.
+   */
+  async wishlists(
+    id: string,
+    query: AdminCustomerWishlistListQuery,
+  ): Promise<PageResult<Wishlist & { _count: { items: number } }>> {
+    const where: Prisma.WishlistWhereInput = { customerId: id, ...notDeleted };
+    const orderBy: Prisma.WishlistOrderByWithRelationInput[] = query.sort
+      ? [{ [query.sort]: query.order }, { id: query.order }]
+      : [{ isDefault: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }];
+
+    const [items, total] = await Promise.all([
+      prisma.wishlist.findMany({
+        where,
+        include: { _count: { select: { items: true } } },
+        orderBy,
+        ...skipTake(query),
+      }),
+      prisma.wishlist.count({ where }),
     ]);
     return pageResult(items, total, query);
   },
