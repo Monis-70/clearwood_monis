@@ -906,7 +906,9 @@ export const customerAuthService = {
 
   /**
    * BC-76: an account without a password sets its first one without `currentPassword` (one sent is
-   * ignored); an account with one proves it like a sign-in (A-019, A-020).
+   * ignored); an account with one proves it like a sign-in (A-019, A-020). A first password is
+   * written only while the account still has none (S3): of two set at once one lands, and the
+   * other is answered as a change that gave no current password.
    */
   async changePassword(
     req: Request,
@@ -932,12 +934,18 @@ export const customerAuthService = {
       'newPassword',
     );
 
-    await customerRepository.update(customer.id, {
+    const changed = {
       passwordHash: await passwordService.hash(input.newPassword),
       // A password that was proven (or set for the first time) clears the failures, as a sign-in does.
       failedLoginCount: 0,
       lockedUntil: null,
-    });
+    };
+    if (customer.passwordHash) {
+      await customerRepository.update(customer.id, changed);
+    } else if (!(await customerRepository.replacePassword(customer.id, null, changed))) {
+      // Another request set a first password after this one read the account.
+      throw currentPasswordNeeded();
+    }
     // A-020: every count on the account was about the old password.
     await signInThrottleService.forgetAccount(REALM, customer.id);
     await tokenService.revokeAllForPrincipal(

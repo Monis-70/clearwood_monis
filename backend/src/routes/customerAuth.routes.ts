@@ -299,7 +299,9 @@ registry.registerPath({
     'password (`hasPassword: false`) sets its first one with `newPassword` alone; a ' +
     '`currentPassword` sent for it is ignored. An account with a password must give it: without ' +
     'one the answer is 401 INVALID_CREDENTIALS with `details.field: "currentPassword"`, as for a ' +
-    'wrong one, and is not counted as a guess. A-019: limited per account, and ' +
+    'wrong one, and is not counted as a guess. A first password is written only while the ' +
+    'account has none: of two sent at once one lands and the other answers that 401. A-019: ' +
+    'limited per account, and ' +
     'the current password is checked like a sign-in: a wrong one (401 INVALID_CREDENTIALS) counts ' +
     'in the same throttle of the account and this client, and after `LOGIN_MAX_ATTEMPTS` of them ' +
     'this client answers 429 SIGN_IN_COOLDOWN here and at the sign-in form until the cooldown ' +

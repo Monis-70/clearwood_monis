@@ -12,6 +12,7 @@ import { prisma } from '../src/config/prisma';
 import { mailer } from '../src/container';
 import type { MailDriver, MailMessage } from '../src/drivers/mail/mail.driver';
 import { auditService } from '../src/modules/auth/audit.service';
+import { passwordService } from '../src/modules/auth/password.service';
 import { cartMergeService } from '../src/modules/cart/cartMerge.service';
 
 import { placeAndPayOrder } from './helpers/paidOrder';
@@ -728,6 +729,57 @@ describe('changing the password (POST /auth/change-password)', () => {
     });
     expect(wrong.status).toBe(401);
     expect(await wrongTries()).toBe(1);
+  });
+
+  /** Holds each change once it has hashed its new password, until both have: both read first. */
+  function bothHashFirst(): void {
+    const hash = passwordService.hash.bind(passwordService);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(passwordService, 'hash').mockImplementation(async (password: string) => {
+      const hashed = await hash(password);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return hashed;
+    });
+  }
+
+  /** Two changes sent together from one session; which password won, and the answers. */
+  async function race(session: Session, bodies: [object, object], passwords: [string, string]) {
+    bothHashFirst();
+    const answers = await Promise.all(
+      bodies.map((body) =>
+        asBrowser(session, '/auth/change-password')
+          .send(body)
+          .then((response) => response),
+      ),
+    );
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 401]);
+    const won = answers[0]!.status === 200 ? 0 : 1;
+    return { won: passwords[won]!, lost: passwords[1 - won]!, refused: answers[1 - won]! };
+  }
+
+  it('lets one of two first passwords set at once land, and asks the other for it (BC-76)', async () => {
+    const holder = await signUpByCode();
+    const passwords: [string, string] = ['Mango-Joinery-Teak-2027', 'Rosewood-Inlay-Craft-2028'];
+
+    const { won, lost, refused } = await race(
+      holder,
+      [{ newPassword: passwords[0] }, { newPassword: passwords[1] }],
+      passwords,
+    );
+
+    expect(refused.body.error).toMatchObject({
+      code: 'INVALID_CREDENTIALS',
+      message: 'Your account has a password now. Enter your current password to change it.',
+      details: { field: 'currentPassword' },
+    });
+    expect((await login(holder.email, won)).status).toBe(200);
+    expect((await login(holder.email, lost)).status).toBe(401);
   });
 });
 

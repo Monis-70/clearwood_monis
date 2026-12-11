@@ -47,6 +47,24 @@ export const customerRepository = {
   },
 
   /**
+   * BC-76 (S3): a new password lands only on the one the change was decided from - none, for a
+   * first password (`passwordHash IS NULL`), else the hash its current password was proven against
+   * - so a password set or changed meanwhile is never overwritten by a request that did not prove
+   * it. False: it was, and nothing was written.
+   */
+  async replacePassword(
+    id: string,
+    from: string | null,
+    data: Prisma.CustomerUncheckedUpdateManyInput & { passwordHash: string },
+  ): Promise<boolean> {
+    const { count } = await prisma.customer.updateMany({
+      where: { id, passwordHash: from, deletedAt: null },
+      data,
+    });
+    return count === 1;
+  },
+
+  /**
    * A-212 (S3): the first proof of anything on an account takes it - one compare-and-set on the
    * row's own columns (still carrying the proven identifier, nothing on it proven, live and not
    * blocked), and in the same transaction every session of the account ends and the audit row is
