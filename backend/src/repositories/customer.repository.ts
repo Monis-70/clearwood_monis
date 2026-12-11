@@ -245,7 +245,8 @@ export const customerRepository = {
       const recentlyViewed = await tx.recentlyViewed.deleteMany({ where: { customerId: id } });
 
       // A-179 (lead decision D8): a closed enquiry loses the person now; one still being worked
-      // keeps them until it closes. A search the person typed may name them, so it goes rather
+      // keeps them until it closes (enquiryRepository.update locks this account's row first, as
+      // the update above did here). A search the person typed may name them, so it goes rather
       // than being unlinked; it is analytics, purged at 180 days anyway.
       const enquiries = await tx.enquiry.updateMany({
         where: { customerId: id, status: { in: [...CLOSED_ENQUIRY_STATUSES] }, anonymisedAt: null },

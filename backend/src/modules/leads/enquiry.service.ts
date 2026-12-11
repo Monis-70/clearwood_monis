@@ -164,13 +164,16 @@ export const enquiryService = {
     return enquiryRepository.findAssignableAdmins();
   },
 
-  /** `canAssign`: the caller holds lead.enquiry.assign, which moving the owner requires. */
+  /**
+   * `canAssign`: the caller holds lead.enquiry.assign, which moving the owner requires. A-179: an
+   * enquiry of a closed account loses the person as it closes (`enquiryRepository.update`).
+   */
   async update(
     id: string,
     input: EnquiryUpdateInput,
     canAssign: boolean,
   ): Promise<AdminEnquiryDto> {
-    await loadOrThrow(id);
+    const row = await loadOrThrow(id);
 
     if (input.assignedToId !== undefined && !canAssign) {
       throw AppError.forbidden('Assigning an enquiry requires lead.enquiry.assign', {
@@ -184,11 +187,16 @@ export const enquiryService = {
       });
     }
 
-    await enquiryRepository.update(id, input.version, {
-      ...(input.status !== undefined ? { status: input.status } : {}),
-      ...(input.assignedToId !== undefined ? { assignedToId: input.assignedToId } : {}),
-      ...(input.adminNote !== undefined ? { adminNote: input.adminNote } : {}),
-    });
+    await enquiryRepository.update(
+      id,
+      input.version,
+      {
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.assignedToId !== undefined ? { assignedToId: input.assignedToId } : {}),
+        ...(input.adminNote !== undefined ? { adminNote: input.adminNote } : {}),
+      },
+      row.customerId,
+    );
 
     return this.get(id);
   },

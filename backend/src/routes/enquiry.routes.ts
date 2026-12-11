@@ -153,7 +153,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/enquiries/{id}`,
   tags: ['Admin enquiries'],
   summary: 'Move an enquiry through its workflow (optimistic locking via `version`)',
-  description: 'Changing `assignedToId` also needs lead.enquiry.assign.',
+  description:
+    'Changing `assignedToId` also needs lead.enquiry.assign. A-179: closing (CLOSED or SPAM) an ' +
+    'enquiry whose customer closed their account removes the person from it in the same write ' +
+    '(the answer reads `[removed]`, with `anonymisedAt`), and its audit row keeps no note.',
   request: { params: idParamSchema, body: jsonContent(enquiryUpdateSchema, 'Changes') },
   responses: {
     200: jsonContent(successBodySchema(enquirySchema), 'Updated'),

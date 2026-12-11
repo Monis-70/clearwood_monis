@@ -220,9 +220,9 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'Enquiry',
     class: 'CUSTOMER',
     retention:
-      'kept until an admin deletes it (soft); the person is removed from it (anonymised, never deleted: the form, product, status and dates stay for counts) when their account closes, if it is closed by then; anonymised 24 months after its last change once closed',
+      'kept until an admin deletes it (soft); the person is removed from it (anonymised, never deleted: the form, product, status and dates stay for counts) when their account closes, if it is closed by then, or else as it closes; anonymised 24 months after its last change once closed',
     enforcedBy:
-      'account closure (BC-29, A-179); TARGET: the enquiry retention and the close of an open one (A-179)',
+      'account closure (BC-29, A-179) and the close of an enquiry of a closed account; TARGET: the enquiry retention (A-179)',
     jobs: [],
   },
 

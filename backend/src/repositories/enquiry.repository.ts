@@ -108,9 +108,35 @@ export const enquiryRepository = {
     return pageResult(items, total, query);
   },
 
-  /** Optimistic locking: a stale `version` is a 409 STALE_RESOURCE, like every admin write. */
-  update(id: string, version: number, data: Prisma.EnquiryUpdateInput): Promise<void> {
-    return updateVersioned(prisma.enquiry, 'Enquiry', id, version, data as Record<string, unknown>);
+  /**
+   * Optimistic locking: a stale `version` is a 409 STALE_RESOURCE, like every admin write.
+   *
+   * A-179 (lead decision D8): an enquiry of a closed account loses the person as it closes (CLOSED
+   * or SPAM), in the same transaction. Its account's row is locked first (FOR SHARE), the row
+   * account closure locks before it anonymises the account's closed enquiries, so the two are
+   * serialised and neither misses the other: a closure that commits first is seen here, and one
+   * that commits after sees this enquiry closed.
+   */
+  update(
+    id: string,
+    version: number,
+    data: Prisma.EnquiryUpdateInput,
+    customerId: string | null,
+  ): Promise<void> {
+    const fields = data as Record<string, unknown>;
+    if (customerId === null) return updateVersioned(prisma.enquiry, 'Enquiry', id, version, fields);
+
+    return prisma.$transaction(async (tx) => {
+      const [account] = await tx.$queryRaw<{ status: string }[]>`
+        SELECT status FROM Customer WHERE id = ${customerId} FOR SHARE`;
+      await updateVersioned(tx.enquiry, 'Enquiry', id, version, fields);
+      if (account?.status === 'CLOSED') {
+        await tx.enquiry.updateMany({
+          where: { id, status: { in: [...CLOSED_ENQUIRY_STATUSES] }, anonymisedAt: null },
+          data: withoutThePerson(new Date()),
+        });
+      }
+    });
   },
 
   /** The page it was sent from, if a shopper can open it. */

@@ -48,19 +48,20 @@ export const adminEnquiryController = {
       req.auth?.permissions.includes('lead.enquiry.assign') ?? false,
     );
 
-    // Workflow fields only: the customer's personal details never enter the audit trail.
+    // Workflow fields only: the customer's personal details never enter the audit trail. A-179: a
+    // write that removed the person (their account is closed) records no note, old or new.
+    const anonymised = before.anonymisedAt == null && updated.anonymisedAt != null;
+    const workflow = (row: typeof before) => ({
+      status: row.status,
+      assignedToId: row.assignedToId,
+      ...(anonymised ? {} : { adminNote: row.adminNote }),
+    });
     void auditService.recordFromRequest(req, {
       action: 'UPDATE',
       entity: 'Enquiry',
       entityId: id,
-      changes: auditService.diff(
-        { status: before.status, assignedToId: before.assignedToId, adminNote: before.adminNote },
-        {
-          status: updated.status,
-          assignedToId: updated.assignedToId,
-          adminNote: updated.adminNote,
-        },
-      ),
+      changes: auditService.diff(workflow(before), workflow(updated)),
+      ...(anonymised ? { meta: { anonymised: 'ACCOUNT_CLOSED' } } : {}),
     });
 
     ok(res, updated);
