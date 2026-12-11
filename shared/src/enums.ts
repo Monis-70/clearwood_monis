@@ -185,6 +185,19 @@ export const RefundStatus = enumFrom(REFUND_STATUSES);
 export const isRefundStatus = guard(REFUND_STATUSES);
 
 /**
+ * A-210: what an admin can do to a refund now (`allowedActions` on the admin's refunds: the order
+ * detail's `refunds`, the payment attention queue's refund rows, and what the refund routes
+ * answer), from the refund table the routes enforce. APPROVE: `POST /admin/refunds/{id}/approve`
+ * (a REQUESTED refund); EXECUTE: `POST /admin/refunds/{id}/execute` (an APPROVED refund, or a
+ * FAILED one to retry it, which checks its units again). A refund held for verification with the
+ * provider (PENDING_VERIFICATION) lists nothing: only reconciliation settles it.
+ */
+export const REFUND_ACTIONS = ['APPROVE', 'EXECUTE'] as const;
+export type RefundAction = (typeof REFUND_ACTIONS)[number];
+export const RefundAction = enumFrom(REFUND_ACTIONS);
+export const isRefundAction = guard(REFUND_ACTIONS);
+
+/**
  * How a provider failure must be treated.
  *
  * The distinction that matters is not "did it work" but "do we KNOW whether it worked". Only

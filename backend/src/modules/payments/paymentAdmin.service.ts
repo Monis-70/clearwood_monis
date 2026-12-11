@@ -45,6 +45,7 @@ import { signInThrottleService } from '../auth/signInThrottle.service';
 import { COMMITTED_STATUSES } from '../orders/orderStateMachine';
 
 import { COD_COLLECTABLE_STATUSES } from './codCollection.service';
+import { refundAllowedActions } from './paymentStates';
 import { paymentSettingsService } from './paymentSettings.service';
 import { refundRestock } from './refund/refundRestock';
 import { splitService } from './split/split.service';
@@ -407,6 +408,8 @@ export const paymentAdminService = {
         reason: reason(refund),
         // Only reconciliation may resolve a PENDING_VERIFICATION; the UI must not offer a retry.
         canRetry: refund.status === 'FAILED',
+        // A-210 - what the refund routes accept now, as the order detail's refunds say.
+        allowedActions: refundAllowedActions(refund),
       })),
       reversals: reversals.map((reversal) => ({
         kind: reversal.status === 'FAILED' ? 'REVERSAL_FAILED' : 'REVERSAL_UNVERIFIED',

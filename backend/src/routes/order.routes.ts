@@ -630,6 +630,11 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/orders/{id}`,
   tags: ['Orders'],
   summary: 'Admin: one order with payments, transfers, allocations and the ledger check',
+  description:
+    'D10: `allowedActions`, what the order routes accept now. A-210: each of `refunds` carries ' +
+    'its own `allowedActions` (REFUND_ACTIONS: APPROVE for a REQUESTED refund, EXECUTE for an ' +
+    'APPROVED or a FAILED one; none while it is held for verification, executing, processed, ' +
+    'rejected or cancelled), from the refund table the routes enforce.',
   request: { params: idParamSchema },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Order detail'),
@@ -966,7 +971,8 @@ registry.registerPath({
     '`oneTimeCodes` (A-020, no order): numbers and addresses sent ' +
     '`OTP_DESTINATION_MAX_PER_HOUR` one-time codes in the last hour from every client together ' +
     '(OTP_CEILING_REACHED: `destination`, `sent`, `ceiling`), only to staff holding ' +
-    '`order.customer.read`. `total` counts every entry the caller sees.',
+    '`order.customer.read`. `total` counts every entry the caller sees. A-210: each of ' +
+    '`refunds` carries `allowedActions`, as the order detail\u2019s refunds do.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

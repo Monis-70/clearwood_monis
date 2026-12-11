@@ -412,7 +412,9 @@ const ndrRecordSchema = registry.register(
       '(`shipmentId`, `shipmentNumber`, `awbNumber`) and order (`orderId`, `orderNumber`), why ' +
       'it failed and how often, and the decision taken. `providerNdrId` is the courier\u2019s own ' +
       'id for it (null for one recorded here). `shipment` repeats the parcel as the list ' +
-      'answered it before BC-66: deprecated until Phase 8.',
+      'answered it before BC-66: deprecated until Phase 8. A-210: `allowedActions`, the ' +
+      'decisions `POST /admin/ndr/{id}/action` accepts now - every NDR action while the NDR is ' +
+      'OPEN, ACTION_REQUESTED or RTO and its parcel is UNDELIVERED, none otherwise.',
   }),
 );
 
@@ -454,7 +456,8 @@ registry.registerPath({
     'written under the order lock, by compare-and-set on the NDR, with the RETURN parcel moved to ' +
     'RTO_INITIATED in the same transaction: a parcel that moved meanwhile answers 422 ' +
     'NDR_NOT_ACTIONABLE and keeps its settled NDR. The courier is asked only after the decision ' +
-    'is written.',
+    'is written. A-210: the answer\u2019s `allowedActions` say what can be decided next (none ' +
+    'after RETURN, whose parcel is then on its way back).',
   security: [{ adminBearer: [] }],
   request: {
     params: idParamSchema,
@@ -727,6 +730,12 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/refunds/{id}/approve`,
   tags: ['Admin refunds'],
   summary: 'Admin: approve a refund',
+  description:
+    'A REQUESTED refund becomes APPROVED; approving an APPROVED one answers it as it is. Any ' +
+    'other status is 409 REFUND_NOT_APPROVABLE (403 REFUND_AWAITING_VERIFICATION while it is held ' +
+    'for verification). A-210: the refund answered carries `allowedActions` (APPROVE, EXECUTE), ' +
+    'what the refund routes accept now, as the order detail\u2019s refunds do; the raise and ' +
+    'the execution answer them too.',
   security: [{ adminBearer: [] }],
   request: {
     params: idParamSchema,

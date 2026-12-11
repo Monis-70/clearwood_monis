@@ -359,7 +359,7 @@ export const adminRefundController = {
       meta: { refundNumber: refund.refundNumber, amountPaise: refund.amountPaise },
     });
 
-    created(res, refund);
+    created(res, refundService.withActions(refund));
   },
 
   async approve(req: Request, res: Response): Promise<void> {
@@ -374,7 +374,7 @@ export const adminRefundController = {
       meta: { note: (req.body as RefundApproveInput).note ?? null },
     });
 
-    ok(res, refund);
+    ok(res, refundService.withActions(refund));
   },
 
   async execute(req: Request, res: Response): Promise<void> {
@@ -411,7 +411,7 @@ export const adminRefundController = {
       }),
     );
 
-    ok(res, refund);
+    ok(res, refund ? refundService.withActions(refund) : refund);
   },
 };
 

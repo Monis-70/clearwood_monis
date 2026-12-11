@@ -23,6 +23,7 @@ import {
 import { istInstantSchema, istRangeEndSchema, istRangeStartSchema } from '../time';
 import type {
   NdrActionResultDto,
+  NdrAllowedAction,
   NdrRecordDto,
   ReturnAllowedAction,
   ReturnItemDto,
@@ -387,6 +388,11 @@ export const ndrActionSchema = z
   .strict();
 export type NdrActionInput = z.infer<typeof ndrActionSchema>;
 
+/** A-210 - one decision `NdrRecordDto.allowedActions` offers now. */
+export const ndrAllowedActionSchema = z
+  .object({ action: z.enum(NDR_ACTIONS) })
+  .strict() satisfies z.ZodType<NdrAllowedAction>;
+
 /**
  * BC-66 - the Zod twin of `NdrRecordDto` (`@shared/types/fulfilment`): one row of
  * `GET /admin/ndr`. Strict, and it requires every field the type names, those the type keeps
@@ -415,6 +421,7 @@ export const ndrRecordDtoSchema = z
     shipment: z
       .object({ shipmentNumber: z.string(), awbNumber: z.string().nullable(), orderId: idSchema })
       .strict(),
+    allowedActions: z.array(ndrAllowedActionSchema),
   })
   .strict() satisfies z.ZodType<NdrRecordDto>;
 

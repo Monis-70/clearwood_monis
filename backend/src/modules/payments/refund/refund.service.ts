@@ -1,7 +1,8 @@
 import { Prisma, type Order, type OrderItem } from '@prisma/client';
 
-import type { ReversalStatus, TransferStatus } from '@shared/enums';
+import type { RefundStatus, ReversalStatus, TransferStatus } from '@shared/enums';
 import type { RefundRequestInput } from '@shared/schemas/fulfilment';
+import type { RefundAllowedAction } from '@shared/types/order';
 
 import { logger } from '../../../config/logger';
 import { prisma } from '../../../config/prisma';
@@ -33,6 +34,8 @@ import {
 } from '../../fulfilment/returnStateMachine';
 import { shipmentService } from '../../fulfilment/shipment.service';
 import {
+  REFUND_ACTION_FROM,
+  refundAllowedActions,
   refundStatusFromProvider,
   RESERVED_REVERSAL_STATUSES,
   SETTLED_TRANSFER_STATUSES,
@@ -864,6 +867,17 @@ export const refundService = {
     );
   },
 
+  /**
+   * A-210 - a refund as the admin's refund routes answer it (raise, approve, execute): the row, and
+   * what staff can do to it now (`refundAllowedActions`, from the table `approve` and `execute`
+   * enforce).
+   */
+  withActions<T extends { status: string; executionLockedAt: Date | null }>(
+    refund: T,
+  ): T & { allowedActions: RefundAllowedAction[] } {
+    return { ...refund, allowedActions: refundAllowedActions(refund) };
+  },
+
   async approve(refundId: string, actor: Actor) {
     const refund = await refundRepository.findById(refundId);
     if (!refund) throw AppError.notFound('Refund not found');
@@ -880,7 +894,8 @@ export const refundService = {
       );
     }
 
-    if (refund.status !== 'REQUESTED') {
+    // A-210 - the table `allowedActions` reads (APPROVE: from REQUESTED).
+    if (!REFUND_ACTION_FROM.APPROVE.includes(refund.status as RefundStatus)) {
       throw new AppError(
         409,
         'REFUND_NOT_APPROVABLE',
@@ -937,7 +952,8 @@ export const refundService = {
       );
     }
 
-    if (refund.status !== 'APPROVED' && refund.status !== 'FAILED') {
+    // A-210 - the table `allowedActions` reads (EXECUTE: APPROVED, or FAILED for a retry).
+    if (!REFUND_ACTION_FROM.EXECUTE.includes(refund.status as RefundStatus)) {
       throw new AppError(
         409,
         'REFUND_NOT_EXECUTABLE',

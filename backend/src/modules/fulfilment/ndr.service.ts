@@ -1,11 +1,12 @@
-import type { NdrAction, NdrStatus } from '@shared/enums';
+import { NDR_ACTIONS, type NdrAction, type NdrStatus } from '@shared/enums';
 import type { NdrActionInput, NdrListQuery } from '@shared/schemas/fulfilment';
-import type { NdrActionResultDto, NdrRecordDto } from '@shared/types/fulfilment';
+import type { NdrActionResultDto, NdrAllowedAction, NdrRecordDto } from '@shared/types/fulfilment';
 
 import { logger } from '../../config/logger';
 import { runInTransaction } from '../../events/outbox';
 import type { PageResult } from '../../repositories/helpers';
 import {
+  NDR_WAITING_STATUSES,
   ndrRepository,
   shipmentRepository,
   type NdrWithParcel,
@@ -48,9 +49,27 @@ function notActionable(
   );
 }
 
+/** A-088 - an NDR that still waits on an outcome: a decision can be recorded on it. */
+function waiting(status: string): boolean {
+  return (NDR_WAITING_STATUSES as readonly string[]).includes(status);
+}
+
+/**
+ * A-210 - the decisions `act` accepts now, from the rules it enforces: every action while the NDR
+ * still waits on an outcome and its parcel is UNDELIVERED; none otherwise.
+ */
+export function ndrAllowedActions(
+  record: { status: string },
+  parcelStatus: string,
+): NdrAllowedAction[] {
+  return waiting(record.status) && parcelStatus === 'UNDELIVERED'
+    ? NDR_ACTIONS.map((action) => ({ action }))
+    : [];
+}
+
 /**
  * BC-66 - the admin's `NdrRecordDto`: no raw row leaves this module (A-151). `shipment` is kept as
- * the list answered it before (deprecated until Phase 8).
+ * the list answered it before (deprecated until Phase 8). A-210 - with what can be decided now.
  */
 function toDto(record: NdrWithParcel): NdrRecordDto {
   return {
@@ -77,6 +96,7 @@ function toDto(record: NdrWithParcel): NdrRecordDto {
       awbNumber: record.shipment.awbNumber,
       orderId: record.shipment.orderId,
     },
+    allowedActions: ndrAllowedActions(record, record.shipment.status),
   };
 }
 
@@ -107,7 +127,7 @@ export const ndrService = {
   async act(id: string, input: NdrActionInput, actor: Actor): Promise<NdrActionResultDto> {
     const record = await this.get(id);
 
-    if (record.status === 'RESOLVED' || record.status === 'CLOSED') {
+    if (!waiting(record.status)) {
       throw new AppError(409, 'NDR_ALREADY_RESOLVED', 'This NDR has already been dealt with');
     }
 
@@ -147,6 +167,8 @@ export const ndrService = {
         if (!moved) throw notActionable(record, parcel);
         await shipmentService.allocateCod(parcel.orderId, tx);
         await shipmentService.followParcelsIn(tx, parcel.orderId, actor, moved);
+        // A-210 - the answer reads the parcel where the decision left it.
+        return { ...decided, shipment: { ...decided.shipment, status: moved.to } };
       }
 
       return decided;

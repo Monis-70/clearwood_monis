@@ -13,6 +13,7 @@ import type {
   PaymentMethodType,
   PaymentProvider,
   PaymentStatus,
+  RefundAction,
   RefundReason,
   RefundStatus,
   ReservationStatus,
@@ -453,6 +454,17 @@ export interface RefundDto {
   createdAt: string;
   /** A-165: its units going back on sale; null when staff did not ask for that. */
   restock?: RefundRestockDto | null;
+  /**
+   * A-210: what the admin can do to this refund now, from the refund table the routes enforce; a
+   * refund held for verification (PENDING_VERIFICATION) lists nothing. A hint: a change in between
+   * still answers with the route's refusal.
+   */
+  allowedActions?: RefundAllowedAction[];
+}
+
+/** A-210: one action the admin can take on a refund now. */
+export interface RefundAllowedAction {
+  action: RefundAction;
 }
 
 /** A-165: a refund's units going back on sale, when staff asked for that. */
@@ -637,6 +649,8 @@ export interface PaymentAttentionRefundDto extends PaymentAttentionEntryBase {
   capacityHeldPaise: number;
   /** A-165: its units going back on sale (REFUND_NOT_RESTOCKED says how many did). */
   restock?: RefundRestockDto | null;
+  /** A-210: what the admin can do to this refund now, as `RefundDto.allowedActions` says. */
+  allowedActions?: RefundAllowedAction[];
 }
 
 export interface PaymentAttentionReversalDto extends PaymentAttentionEntryBase {

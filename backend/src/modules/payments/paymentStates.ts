@@ -1,4 +1,12 @@
-import type { PaymentStatus, RefundStatus, ReversalStatus, TransferStatus } from '@shared/enums';
+import {
+  REFUND_ACTIONS,
+  type PaymentStatus,
+  type RefundAction,
+  type RefundStatus,
+  type ReversalStatus,
+  type TransferStatus,
+} from '@shared/enums';
+import type { RefundAllowedAction } from '@shared/types/order';
 
 /**
  * M2 - money only moves forward.
@@ -48,6 +56,34 @@ export function refundStatusFromProvider(status: unknown): 'PROCESSED' | 'FAILED
   if (status === 'processed') return 'PROCESSED';
   if (status === 'failed') return 'FAILED';
   return null;
+}
+
+/**
+ * A-210 - the statuses each staff action on a refund starts from, read from the table above:
+ * APPROVE is the move to APPROVED (`POST /admin/refunds/{id}/approve`); EXECUTE is the execution
+ * claim (`POST /admin/refunds/{id}/execute`), the moves to PROCESSING less PENDING_VERIFICATION,
+ * which only reconciliation may settle (H4): an APPROVED refund, or a FAILED one retried. The
+ * routes refuse what this does not list and `refundAllowedActions` offers what it does (S9).
+ */
+export const REFUND_ACTION_FROM: Record<RefundAction, readonly RefundStatus[]> = {
+  APPROVE: REFUND_PREDECESSORS.APPROVED,
+  EXECUTE: REFUND_PREDECESSORS.PROCESSING.filter((status) => status !== 'PENDING_VERIFICATION'),
+};
+
+/**
+ * A-210 - what staff can do to this refund now: each action whose table lists its status, and
+ * EXECUTE only while nobody holds its execution lock (the claim's own predicate). A retried
+ * FAILED refund still checks its units in the claim (409 REFUND_LINE_EXCEEDED).
+ */
+export function refundAllowedActions(refund: {
+  status: string;
+  executionLockedAt: Date | null;
+}): RefundAllowedAction[] {
+  return REFUND_ACTIONS.filter(
+    (action) =>
+      REFUND_ACTION_FROM[action].includes(refund.status as RefundStatus) &&
+      (action !== 'EXECUTE' || refund.executionLockedAt === null),
+  ).map((action) => ({ action }));
 }
 
 /**

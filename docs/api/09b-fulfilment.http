@@ -392,7 +392,10 @@ Content-Type: application/json
 ### `awbNumber`), its order (`orderId`, `orderNumber`), `reason`, `attemptCount`, `status` and the
 ### decision taken, `providerNdrId`, `createdAt`, `updatedAt`; `shipment` repeats the parcel as
 ### before (deprecated until Phase 8). Step 21 answers the record decided the same way, with
-### `providerAccepted`.
+### `providerAccepted`. A-210: `allowedActions` lists the decisions step 21 accepts now - every
+### action (REATTEMPT, RETURN, CONTACT_BUYER, FAKE_ATTEMPT) while the NDR is OPEN,
+### ACTION_REQUESTED or RTO and its parcel is UNDELIVERED; `[]` once it is settled or its parcel
+### moved on (out for delivery again, on its way back).
 GET {{api}}/admin/ndr?status=OPEN
 
 ### 21. Decide a failed delivery: only while its parcel is UNDELIVERED. Once the parcel moved on
@@ -401,6 +404,7 @@ GET {{api}}/admin/ndr?status=OPEN
 ### delivered, CLOSED when it comes back, is cancelled or is lost. The decision is written under the
 ### order's lock (RETURN moves the parcel to RTO_INITIATED with it), and only then is the courier
 ### asked: a delivery that lands while it is being decided keeps the NDR RESOLVED and answers 422.
+### A-210: the answer's `allowedActions` say what can be decided next (`[]` after RETURN).
 POST {{api}}/admin/ndr/{{ndrId}}/action
 Content-Type: application/json
 

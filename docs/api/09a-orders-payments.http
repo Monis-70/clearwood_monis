@@ -222,7 +222,11 @@ Content-Type: application/json
 
 ### ------------------------------------------------------ the order
 
-### 16. The order, rendered from its FROZEN snapshot — never re-quoted.
+### 16. The order, rendered from its FROZEN snapshot — never re-quoted. A-210: each of its
+### `refunds` carries `allowedActions`, what the refund routes accept now: APPROVE for a REQUESTED
+### refund, EXECUTE for an APPROVED one or a FAILED one (a retry); nothing for a refund held for
+### verification (PENDING_VERIFICATION), being executed, processed, rejected or cancelled. The
+### refund routes (raise, approve, execute) answer the refund with them too.
 GET {{api}}/admin/orders/{{orderId}}
 
 ### 16a. The orders created on one day: `from` and `to` are IST calendar days, `to` keeping the
@@ -581,7 +585,8 @@ Content-Type: application/json
 ### order (A-020): `signIns` (SIGN_IN_MANY_CLIENTS) - an admin account's only for staff holding
 ### system.user.read, a customer's only for staff holding order.customer.read - and
 ### `oneTimeCodes` (OTP_CEILING_REACHED), only for staff holding order.customer.read. `total`
-### counts what the caller sees.
+### counts what the caller sees. A-210: each of `refunds` carries `allowedActions`, as the order
+### detail's refunds do (step 16).
 GET {{api}}/admin/payments/attention
 
 ### ------------------------------------ cash on delivery money (A-038, D3)

@@ -67,6 +67,7 @@ import { returnService } from '../fulfilment/return.service';
 import { returnRefundReference, unitsHeld } from '../fulfilment/returnStateMachine';
 import { shipmentService } from '../fulfilment/shipment.service';
 import { codCollectionRefusal } from '../payments/codCollection.service';
+import { refundAllowedActions } from '../payments/paymentStates';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
 import { refundService } from '../payments/refund/refund.service';
 import { refundRestock } from '../payments/refund/refundRestock';
@@ -933,6 +934,7 @@ export const orderService = {
             hasStock: stocked.has(item.orderItemId),
           })),
         }),
+        allowedActions: refundAllowedActions(refund),
       })),
       timeline: order.history.map(toTimelineDto),
       integrity,

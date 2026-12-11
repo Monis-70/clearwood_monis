@@ -340,15 +340,22 @@ export const shipmentEventRepository = {
 
 /* ------------------------------------------------------------------- NDR */
 
-/** A-088 - a delivery problem still waiting on an outcome: open, decided, or sent back. */
-const NDR_WAITING_STATUSES = ['OPEN', 'ACTION_REQUESTED', 'RTO'] as const;
+/**
+ * A-088 - a delivery problem still waiting on an outcome: open, decided, or sent back. A-210 - the
+ * NDRs a decision is accepted on (with its parcel UNDELIVERED): `ndrService` reads it too.
+ */
+export const NDR_WAITING_STATUSES = ['OPEN', 'ACTION_REQUESTED', 'RTO'] as const;
 
-/** BC-66 - what the admin's `NdrRecordDto` names of the parcel and its order. */
+/**
+ * BC-66 - what the admin's `NdrRecordDto` names of the parcel and its order. A-210 - and the
+ * parcel's status, which decides the decisions it still takes (`allowedActions`).
+ */
 const withNdrParcel = {
   shipment: {
     select: {
       shipmentNumber: true,
       awbNumber: true,
+      status: true,
       orderId: true,
       order: { select: { orderNumber: true } },
     },

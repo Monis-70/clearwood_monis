@@ -358,6 +358,18 @@ export interface NdrRecordDto {
    * @deprecated Until Phase 8: read `shipmentNumber`, `awbNumber` and `orderId` instead.
    */
   shipment?: { shipmentNumber: string; awbNumber: string | null; orderId: string };
+  /**
+   * A-210: the decisions `POST /admin/ndr/{id}/action` accepts now: every action while the NDR
+   * still waits on an outcome (OPEN, ACTION_REQUESTED or RTO) and its parcel is UNDELIVERED; none
+   * otherwise (settled, or its parcel moved on: out for delivery again, on its way back). A hint: a
+   * change in between still answers with the route's refusal.
+   */
+  allowedActions?: NdrAllowedAction[];
+}
+
+/** A-210: one decision the admin can record on a failed delivery now. */
+export interface NdrAllowedAction {
+  action: NdrAction;
 }
 
 /** BC-66 - what `POST /admin/ndr/{id}/action` answers: the record, decided. */

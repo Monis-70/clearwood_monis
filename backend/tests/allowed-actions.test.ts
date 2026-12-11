@@ -4,20 +4,36 @@ import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  NDR_ACTIONS,
+  NDR_STATUSES,
   ORDER_ACTIONS,
   ORDER_STATUSES,
+  REFUND_ACTIONS,
+  REFUND_STATUSES,
   RETURN_ACTIONS,
   SHIPMENT_ACTIONS,
   SHIPMENT_STATUSES,
+  type NdrAction,
   type OrderAction,
   type OrderStatus,
+  type RefundAction,
   type ReturnAction,
   type ShipmentAction,
   type ShipmentStatus,
 } from '@shared/enums';
 import { istDateString } from '@shared/time';
-import type { OrderAllowedAction } from '@shared/types/order';
-import type { ReturnAllowedAction, ShipmentAllowedAction } from '@shared/types/fulfilment';
+import type {
+  OrderAllowedAction,
+  PaymentAttentionRefundDto,
+  RefundAllowedAction,
+  RefundDto,
+} from '@shared/types/order';
+import type {
+  NdrAllowedAction,
+  NdrRecordDto,
+  ReturnAllowedAction,
+  ShipmentAllowedAction,
+} from '@shared/types/fulfilment';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
@@ -26,9 +42,12 @@ import type { MockPaymentDriver } from '../src/drivers/payment';
 import { passwordService } from '../src/modules/auth/password.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
 import { checkoutService } from '../src/modules/orders/checkout.service';
+import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
+import { refundRepository } from '../src/repositories/payment.repository';
 import { returnRepository } from '../src/repositories/return.repository';
 import {
+  ndrRepository,
   pickupLocationRepository,
   shippingProviderRepository,
 } from '../src/repositories/shipment.repository';
@@ -126,6 +145,14 @@ const seen = {
   order: { listed: new Set<string>(), refused: new Set<string>(), statuses: new Set<string>() },
   shipment: { listed: new Set<string>(), refused: new Set<string>(), statuses: new Set<string>() },
   return: { listed: new Set<string>(), refused: new Set<string>(), statuses: new Set<string>() },
+  refund: {
+    listed: new Set<string>(),
+    refused: new Set<string>(),
+    statuses: new Set<string>(),
+    /** Refunds the attention queue listed too, and said the same of. */
+    queued: new Set<string>(),
+  },
+  ndr: { listed: new Set<string>(), refused: new Set<string>(), statuses: new Set<string>() },
 };
 
 beforeAll(async () => {
@@ -682,6 +709,252 @@ describe('a return lists exactly the actions its routes accept (D10)', () => {
   }
 });
 
+/* ----------------------------------------------------------------- refunds */
+
+/**
+ * A-210 - one paid order nothing has shipped from: every refund of the walk takes one of its
+ * units (off the shipping, A-078), so the refunds still live never run out of room.
+ */
+let refundOrder: OrderFixture;
+
+type RefundStep =
+  'APPROVE' | 'EXECUTE' | 'CLAIM' | 'AT_RAZORPAY' | 'UNVERIFIED' | 'FAIL' | 'REJECT' | 'CANCEL';
+
+const REFUND_PATHS: [string, RefundStep[]][] = [
+  ['REQUESTED', []],
+  ['APPROVED', ['APPROVE']],
+  ['PROCESSING (being executed)', ['APPROVE', 'CLAIM']],
+  ['PROCESSING (pending at Razorpay)', ['APPROVE', 'AT_RAZORPAY']],
+  ['PENDING_VERIFICATION', ['APPROVE', 'UNVERIFIED']],
+  ['PROCESSED', ['APPROVE', 'EXECUTE']],
+  ['FAILED', ['APPROVE', 'FAIL']],
+  // No route rejects or cancels a refund yet: the repository's own predicated move.
+  ['REJECTED', ['REJECT']],
+  ['CANCELLED', ['CANCEL']],
+];
+
+function attemptRefund(id: string, action: RefundAction) {
+  return action === 'APPROVE'
+    ? post(`/refunds/${id}/approve`, {})
+    : post(`/refunds/${id}/execute`, {});
+}
+
+/** Executes the refund with Razorpay answering as `scenario` says, which fails it. */
+async function executeFailing(
+  id: string,
+  scenario: 'refund-failure' | 'refund-timeout',
+  code: string,
+): Promise<void> {
+  mock.setScenario(scenario);
+  try {
+    await expect(refundService.execute(id)).rejects.toMatchObject({ code });
+  } finally {
+    mock.setScenario('success');
+  }
+}
+
+async function refundIn(steps: RefundStep[]): Promise<string> {
+  const raised = await post(`/orders/${enc(refundOrder.orderNumber)}/refunds`, {
+    lines: [{ orderItemId: refundOrder.itemId, qty: 1 }],
+    reason: 'CUSTOMER_REQUEST',
+  });
+  expectOk(raised, 'raise a refund');
+  const id = raised.body.data.id as string;
+
+  for (const step of steps) {
+    if (step === 'APPROVE' || step === 'EXECUTE') {
+      expectOk(await attemptRefund(id, step), step);
+    } else if (step === 'CLAIM') {
+      expect(await refundRepository.claimForExecution(id, 'APPROVED')).toBe(true);
+    } else if (step === 'AT_RAZORPAY') {
+      // Razorpay answered `pending` (A-013): its id is kept and no lock is held.
+      expect(await refundRepository.claimForExecution(id, 'APPROVED')).toBe(true);
+      await refundRepository.update(id, {
+        providerRefundId: `rfnd_pending_${randomUUID().slice(0, 12)}`,
+        executionLockedAt: null,
+      });
+    } else if (step === 'UNVERIFIED') {
+      await executeFailing(id, 'refund-timeout', 'REFUND_PENDING_VERIFICATION');
+    } else if (step === 'FAIL') {
+      await executeFailing(id, 'refund-failure', 'REFUND_PROVIDER_FAILED');
+    } else {
+      expect(await refundRepository.advance(id, step === 'REJECT' ? 'REJECTED' : 'CANCELLED')).toBe(
+        true,
+      );
+    }
+  }
+  return id;
+}
+
+/** The refund as the admin's order detail lists it. */
+async function refundActions(id: string) {
+  const detail = await get(`/orders/${refundOrder.orderId}`);
+  expect(detail.status, JSON.stringify(detail.body)).toBe(200);
+  const refund = (detail.body.data.refunds as RefundDto[]).find((row) => row.id === id);
+  expect(refund, 'the order detail lists the refund').toBeDefined();
+  return { status: refund!.status, actions: refund!.allowedActions as RefundAllowedAction[] };
+}
+
+/** Approving an approved refund, or executing one Razorpay processed, answers it as it is. */
+function answeredAsItIs(status: string, action: RefundAction): boolean {
+  return (
+    (status === 'APPROVED' && action === 'APPROVE') ||
+    (status === 'PROCESSED' && action === 'EXECUTE')
+  );
+}
+
+/** A-148 (Phase 8): a refund held for verification is still refused with 403. */
+function expectRefundRefused(response: request.Response, what: string): void {
+  if (response.status === 403) {
+    expect(response.body.error?.code, what).toBe('REFUND_AWAITING_VERIFICATION');
+    return;
+  }
+  expectRefused(response, what);
+}
+
+describe('a refund lists exactly the actions its routes accept (A-210)', () => {
+  beforeAll(async () => {
+    const order = await placeAndPayOrder({ qty: 20, slug: SLUG });
+    refundOrder = { orderId: order.orderId, orderNumber: order.orderNumber, itemId: order.itemId };
+  });
+
+  for (const [name, steps] of REFUND_PATHS) {
+    it(
+      `in ${name}`,
+      async () => {
+        const base = await refundIn(steps);
+        const before = await refundActions(base);
+        expect(Array.isArray(before.actions), 'allowedActions is a list').toBe(true);
+        seen.refund.statuses.add(before.status);
+
+        // The attention queue says the same of a refund it lists (held, failed, stuck).
+        const queue = await get('/payments/attention');
+        expect(queue.status, JSON.stringify(queue.body)).toBe(200);
+        const queued = (queue.body.data.refunds as PaymentAttentionRefundDto[]).find(
+          (row) => row.id === base,
+        );
+        if (queued) {
+          seen.refund.queued.add(before.status);
+          expect(queued.allowedActions, 'the attention queue agrees').toEqual(before.actions);
+        }
+
+        const listed = new Set(before.actions.map((entry) => entry.action));
+        for (const action of REFUND_ACTIONS) {
+          if (listed.has(action)) {
+            seen.refund.listed.add(action);
+            const fresh = await refundIn(steps);
+            const answer = await attemptRefund(fresh, action);
+            expectOk(answer, `${name}: ${action}`);
+            // The answer says what can be done next, as the order detail then does.
+            expect(answer.body.data.allowedActions).toEqual((await refundActions(fresh)).actions);
+          } else if (answeredAsItIs(before.status, action)) {
+            expectOk(await attemptRefund(base, action), `${name}: ${action} again`);
+          } else {
+            seen.refund.refused.add(action);
+            expectRefundRefused(await attemptRefund(base, action), `${name}: ${action}`);
+          }
+        }
+
+        expect((await refundActions(base)).status).toBe(before.status);
+      },
+      WALK_TIMEOUT_MS,
+    );
+  }
+});
+
+/* ---------------------------------------------------------------------- NDR */
+
+type NdrStep =
+  'REATTEMPT' | 'RETURN' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'RTO_DELIVERED' | 'COURIER_RTO';
+
+const NDR_PATHS: [string, NdrStep[]][] = [
+  ['OPEN', []],
+  ['ACTION_REQUESTED', ['REATTEMPT']],
+  ['ACTION_REQUESTED (out for delivery again)', ['REATTEMPT', 'OUT_FOR_DELIVERY']],
+  // A courier that reports the return before our parcel moves: the repository's own write.
+  ['RTO (reported, the parcel still undelivered)', ['COURIER_RTO']],
+  ['RTO (sent back)', ['RETURN']],
+  ['RESOLVED', ['OUT_FOR_DELIVERY', 'DELIVERED']],
+  ['CLOSED', ['RETURN', 'RTO_DELIVERED']],
+];
+
+function attemptNdr(id: string, action: NdrAction) {
+  return post(`/ndr/${id}/action`, { action });
+}
+
+/** A one-unit parcel of `order` whose delivery failed, moved on by `steps`: its NDR's id. */
+async function ndrIn(order: OrderFixture, steps: NdrStep[]): Promise<string> {
+  const shipmentNumber = await parcelIn(order, 'UNDELIVERED');
+  const { id } = await prisma.ndrRecord.findFirstOrThrow({
+    where: { shipment: { shipmentNumber } },
+    select: { id: true },
+  });
+
+  for (const step of steps) {
+    if (step === 'REATTEMPT' || step === 'RETURN') {
+      expectOk(await attemptNdr(id, step), step);
+    } else if (step === 'COURIER_RTO') {
+      await ndrRepository.update(id, { status: 'RTO' });
+    } else {
+      expectOk(
+        await post(`/shipments/${enc(shipmentNumber)}/status`, {
+          status: step,
+          isCustomerVisible: true,
+        }),
+        `parcel ${step}`,
+      );
+    }
+  }
+  return id;
+}
+
+/** The NDR as the admin's queue lists it. */
+async function ndrActions(id: string) {
+  const queue = await get('/ndr?limit=100');
+  expect(queue.status, JSON.stringify(queue.body)).toBe(200);
+  const record = (queue.body.data as NdrRecordDto[]).find((row) => row.id === id);
+  expect(record, 'the queue lists the NDR').toBeDefined();
+  return { status: record!.status, actions: record!.allowedActions as NdrAllowedAction[] };
+}
+
+describe('a failed delivery lists exactly the decisions its route accepts (A-210)', () => {
+  for (const [name, steps] of NDR_PATHS) {
+    it(
+      `in ${name}`,
+      async () => {
+        const placed = await placeAndPayOrder({ qty: 6, slug: SLUG });
+        const order: OrderFixture = {
+          orderId: placed.orderId,
+          orderNumber: placed.orderNumber,
+          itemId: placed.itemId,
+        };
+        const base = await ndrIn(order, steps);
+        const before = await ndrActions(base);
+        expect(Array.isArray(before.actions), 'allowedActions is a list').toBe(true);
+        seen.ndr.statuses.add(before.status);
+        const listed = new Set(before.actions.map((entry) => entry.action));
+
+        for (const action of NDR_ACTIONS) {
+          if (listed.has(action)) {
+            seen.ndr.listed.add(action);
+            const fresh = await ndrIn(order, steps);
+            const answer = await attemptNdr(fresh, action);
+            expectOk(answer, `${name}: ${action}`);
+            // The decision's answer says what can be decided next, as the queue then does.
+            expect(answer.body.data.allowedActions).toEqual((await ndrActions(fresh)).actions);
+          } else {
+            seen.ndr.refused.add(action);
+            expectRefused(await attemptNdr(base, action), `${name}: ${action}`);
+          }
+        }
+
+        expect((await ndrActions(base)).status).toBe(before.status);
+      },
+      WALK_TIMEOUT_MS,
+    );
+  }
+});
+
 /* ---------------------------------------------------------------------- G1 */
 
 describe('the walk covered the tables (G1)', () => {
@@ -697,5 +970,16 @@ describe('the walk covered the tables (G1)', () => {
     expect([...seen.return.listed].sort()).toEqual([...RETURN_ACTIONS].sort());
     expect([...seen.return.refused].sort()).toEqual([...RETURN_ACTIONS].sort());
     expect(seen.return.statuses.size).toBeGreaterThanOrEqual(6);
+  });
+
+  it('offered and refused every refund and NDR action, in every status (A-210)', () => {
+    expect([...seen.refund.listed].sort()).toEqual([...REFUND_ACTIONS].sort());
+    expect([...seen.refund.refused].sort()).toEqual([...REFUND_ACTIONS].sort());
+    expect([...seen.refund.statuses].sort()).toEqual([...REFUND_STATUSES].sort());
+    expect([...seen.refund.queued].sort()).toEqual(['FAILED', 'PENDING_VERIFICATION']);
+
+    expect([...seen.ndr.listed].sort()).toEqual([...NDR_ACTIONS].sort());
+    expect([...seen.ndr.refused].sort()).toEqual([...NDR_ACTIONS].sort());
+    expect([...seen.ndr.statuses].sort()).toEqual([...NDR_STATUSES].sort());
   });
 });
