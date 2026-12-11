@@ -7,6 +7,7 @@ import type {
 import type { AdminCartListQuery } from '@shared/schemas/cart';
 import type { CartEventType, CartStatus } from '@shared/enums';
 
+import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import {
   cartRepository,
@@ -16,6 +17,7 @@ import {
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 import { productQueryService } from '../storefront/productQuery.service';
 
 import { cartPricingService } from './cartPricing.service';
@@ -32,7 +34,11 @@ function ageHours(from: Date): number {
 
 export const cartAdminService = {
   async list(query: AdminCartListQuery): Promise<PageResult<AdminCartRowDto>> {
-    const page = await cartRepository.listForAdmin(query);
+    // A-168 - "abandoned" is the clean-up's own threshold.
+    const abandonedBefore = new Date(
+      clock.now().getTime() - env.CART_ABANDON_AFTER_HOURS * 60 * 60 * 1000,
+    );
+    const page = await cartRepository.listForAdmin(query, abandonedBefore);
 
     const customerIds = page.items
       .map((cart) => cart.customerId)

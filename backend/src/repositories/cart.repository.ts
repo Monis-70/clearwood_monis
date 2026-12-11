@@ -429,9 +429,14 @@ export const cartRepository = {
 
   /* ----------------------------------------------------------------- admin */
 
-  async listForAdmin(query: AdminCartListQuery): Promise<PageResult<CartWithItems>> {
-    const abandonThreshold = new Date(Date.now() - 6 * 60 * 60 * 1000);
-
+  /**
+   * `abandonedBefore` is when a cart's last change makes it abandoned (A-168: the clean-up's
+   * threshold, `CART_ABANDON_AFTER_HOURS`, never a figure of its own).
+   */
+  async listForAdmin(
+    query: AdminCartListQuery,
+    abandonedBefore: Date,
+  ): Promise<PageResult<CartWithItems>> {
     const where: Prisma.CartWhereInput = {
       ...(query.status ? { status: query.status } : {}),
       ...(query.hasCustomer === undefined
@@ -439,7 +444,7 @@ export const cartRepository = {
         : query.hasCustomer
           ? { customerId: { not: null } }
           : { customerId: null }),
-      ...(query.abandoned ? { status: 'ACTIVE', lastActivityAt: { lt: abandonThreshold } } : {}),
+      ...(query.abandoned ? { status: 'ACTIVE', lastActivityAt: { lt: abandonedBefore } } : {}),
       ...(query.valueMin ? { lastQuotedTotalPaise: { gte: query.valueMin } } : {}),
       ...(query.updatedSince ? { lastActivityAt: { gte: query.updatedSince } } : {}),
       ...(query.q

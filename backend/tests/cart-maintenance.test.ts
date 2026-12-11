@@ -694,6 +694,27 @@ describe('admin cart cleanup and list', () => {
     expect(byPincode.map((row) => row.id)).toContain(cheap.cart.id);
     expect(byPincode.every((row) => row.pincode?.includes('411045'))).toBe(true);
   });
+
+  it('lists as abandoned the carts idle past CART_ABANDON_AFTER_HOURS, not a fixed 6 hours (A-168)', async () => {
+    const { cart } = await guestWith('saath-dual-sofa-chair');
+    await idleFor(cart.id, 3 * HOUR);
+    const abandoned = async () => {
+      const listed = await as(orderManager).get('/admin/carts?abandoned=true&limit=100');
+      expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+      return (listed.body.data as { id: string }[]).map((row) => row.id);
+    };
+
+    const hours = env.CART_ABANDON_AFTER_HOURS;
+    expect(hours).toBeGreaterThan(3);
+    expect(await abandoned()).not.toContain(cart.id);
+
+    (env as { CART_ABANDON_AFTER_HOURS: number }).CART_ABANDON_AFTER_HOURS = 2;
+    try {
+      expect(await abandoned()).toContain(cart.id);
+    } finally {
+      (env as { CART_ABANDON_AFTER_HOURS: number }).CART_ABANDON_AFTER_HOURS = hours;
+    }
+  });
 });
 
 /* ------------------------------------------- an idle cart stays its owner's */
