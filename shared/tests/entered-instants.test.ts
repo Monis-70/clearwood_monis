@@ -47,6 +47,7 @@ const STARTS = new Set([
   'now',
   'occurredAt',
   'pickupDate',
+  'pickupAt',
   'startsAt',
   'from',
   'updatedSince',
