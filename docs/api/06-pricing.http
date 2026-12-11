@@ -210,3 +210,14 @@ X-CSRF-Token: {{csrf}}
   "count": 5,
   "template": { "name": "Diwali single-use", "type": "PERCENT", "valueBp": 1000, "usageLimit": 1 }
 }
+
+### ------------------------------------------------ customer groups (BC-50)
+
+### 26. The customer groups (order.customer.read), highest priority first.
+# @name groups
+GET {{api}}/admin/pricing/customer-groups?limit=20
+
+### 27. A group's members, the newest 500 first, each with the name, email, phone and status the
+### customer list shows (BC-50, UX-15). A closed account has none of the three; an id no account
+### has answers all four as null.
+GET {{api}}/admin/pricing/customer-groups/{{groups.response.body.data.0.id}}/members

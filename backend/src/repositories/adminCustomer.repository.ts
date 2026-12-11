@@ -96,6 +96,20 @@ export const adminCustomerRepository = {
   },
 
   /**
+   * BC-50 - who these ids are, in one query: the name, email, phone and status the directory shows,
+   * closed accounts included (they answer no name or contact). An id no account has is left out.
+   */
+  findContacts(
+    ids: readonly string[],
+  ): Promise<Pick<Customer, 'id' | 'name' | 'email' | 'phone' | 'status'>[]> {
+    if (ids.length === 0) return Promise.resolve([]);
+    return prisma.customer.findMany({
+      where: { id: { in: [...new Set(ids)] } },
+      select: { id: true, name: true, email: true, phone: true, status: true },
+    });
+  },
+
+  /**
    * Version-checked, in one transaction with its consequence: blocking revokes every refresh
    * token of the account. Answers how many were revoked.
    */

@@ -37,12 +37,18 @@ import type {
   TierPriceUpdateInput,
 } from '@shared/schemas/pricing';
 import type { ListQuery } from '@shared/schemas/common';
-import type { PricingSettings, ShippingPincodeRangeDto } from '@shared/types/pricing';
+import type { CustomerStatus } from '@shared/enums';
+import type {
+  CustomerGroupMemberDto,
+  PricingSettings,
+  ShippingPincodeRangeDto,
+} from '@shared/types/pricing';
 
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
+import { adminCustomerRepository } from '../../repositories/adminCustomer.repository';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import {
   shippingPincodeRangeRepository,
@@ -197,11 +203,34 @@ export const customerGroupService = {
     return count;
   },
 
-  members(groupId: string) {
-    return prisma.customerGroupMember.findMany({
+  /**
+   * The newest 500 members, each with who it is (BC-50): the names come in one query for them
+   * all, never one per member.
+   */
+  async members(groupId: string): Promise<CustomerGroupMemberDto[]> {
+    const rows = await prisma.customerGroupMember.findMany({
       where: { groupId },
       orderBy: { assignedAt: 'desc' },
       take: 500,
+    });
+    const contacts = new Map(
+      (await adminCustomerRepository.findContacts(rows.map((row) => row.customerId))).map(
+        (customer) => [customer.id, customer],
+      ),
+    );
+
+    return rows.map((row) => {
+      const customer = contacts.get(row.customerId);
+      return {
+        id: row.id,
+        customerId: row.customerId,
+        groupId: row.groupId,
+        assignedAt: row.assignedAt.toISOString(),
+        name: customer?.name ?? null,
+        email: customer?.email ?? null,
+        phone: customer?.phone ?? null,
+        status: (customer?.status as CustomerStatus | undefined) ?? null,
+      };
     });
   },
 };

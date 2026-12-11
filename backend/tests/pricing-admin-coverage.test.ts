@@ -1,10 +1,16 @@
+import { randomInt } from 'node:crypto';
+
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
+
+import type { CustomerGroupMemberDto } from '@shared/types/pricing';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
+
+import { countQueries } from './helpers/queryCounter';
 
 /**
  * Coverage gate (Phases 4-5): the pricing admin API end to end - customer groups and their
@@ -295,6 +301,88 @@ describe('customer groups', () => {
       customerIds: both,
     });
     expect(unknown.status).toBe(404);
+  });
+
+  it('lists each member with the name, email, phone and status the customer list shows (BC-50, UX-15)', async () => {
+    const declared = {
+      id: true,
+      customerId: true,
+      groupId: true,
+      assignedAt: true,
+      name: true,
+      email: true,
+      phone: true,
+      status: true,
+    } satisfies Record<keyof CustomerGroupMemberDto, true>;
+
+    const people = [];
+    for (const first of ['Aditi', 'Bhavna', 'Chetan']) {
+      people.push(
+        await prisma.customer.create({
+          data: {
+            name: `${first} Member`,
+            email: `cov.names.${first.toLowerCase()}.${stamp.toLowerCase()}@example.com`,
+            phone: `91${randomInt(6_000_000_000, 10_000_000_000)}`,
+            status: 'ACTIVE',
+          },
+        }),
+      );
+    }
+    // A closed account keeps its id and nothing else (BC-29); an id no account has stays bare.
+    const closed = await prisma.customer.create({
+      data: { status: 'CLOSED', deletedAt: new Date() },
+    });
+    const nobody = 'cnosuchcustomer000000000';
+
+    const group = async (suffix: string, customerIds: string[]) => {
+      const made = await created(
+        post('/customer-groups').send({
+          code: `COV_${stamp}_${suffix}`,
+          name: `Coverage ${suffix}`,
+          isActive: false,
+        }),
+      );
+      await prisma.customerGroupMember.createMany({
+        data: customerIds.map((customerId) => ({ customerId, groupId: made.id })),
+      });
+      return made.id;
+    };
+    const one = await group('ONE', [people[0]!.id]);
+    const many = await group('MANY', [...people.map((person) => person.id), closed.id, nobody]);
+
+    const small = await countQueries(() => get(`/customer-groups/${one}/members`));
+    const large = await countQueries(() => get(`/customer-groups/${many}/members`));
+    expect(large.result.status, JSON.stringify(large.result.body)).toBe(200);
+
+    const rows = large.result.body.data as CustomerGroupMemberDto[];
+    expect(rows).toHaveLength(5);
+    for (const row of rows) expect(Object.keys(row).sort()).toEqual(Object.keys(declared).sort());
+    const byCustomer = new Map(rows.map((row) => [row.customerId, row]));
+    for (const person of people) {
+      expect(byCustomer.get(person.id)).toMatchObject({
+        groupId: many,
+        name: person.name,
+        email: person.email,
+        phone: person.phone,
+        status: 'ACTIVE',
+      });
+    }
+    expect(byCustomer.get(closed.id)).toMatchObject({
+      name: null,
+      email: null,
+      phone: null,
+      status: 'CLOSED',
+    });
+    expect(byCustomer.get(nobody)).toMatchObject({
+      name: null,
+      email: null,
+      phone: null,
+      status: null,
+    });
+
+    // The names come in one query for the page, never one per member.
+    expect(small.count).toBeGreaterThan(0);
+    expect(large.count).toBe(small.count);
   });
 });
 

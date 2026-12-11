@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
+import { CUSTOMER_STATUSES } from '@shared/enums';
 import {
   couponBulkGenerateSchema,
   couponCreateSchema,
@@ -373,6 +374,40 @@ registry.registerPath({
     ...unauthorised,
     ...forbidden,
     ...notFound,
+    ...commonErrorResponses,
+  },
+});
+
+/* BC-50 (UX-15): a customer group's members, each with who it is. `CustomerGroupMemberDto`. */
+const customerGroupMemberSchema = registry.register(
+  'CustomerGroupMember',
+  z.object({
+    id: z.string().describe('The membership'),
+    customerId: z.string(),
+    groupId: z.string(),
+    assignedAt: z.string(),
+    name: z.string().nullable(),
+    email: z.string().nullable(),
+    phone: z.string().nullable(),
+    status: z.enum(CUSTOMER_STATUSES).nullable().describe('Null when no account has `customerId`'),
+  }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/customer-groups/{id}/members`,
+  tags: ['Pricing'],
+  summary: "Admin: a customer group's members",
+  description:
+    'The newest 500 members first. BC-50 (UX-15): each carries the name, email, phone and status ' +
+    'the customer list (`GET /admin/customers`) shows, read in one query for them all; a closed ' +
+    'account (BC-29) has no name or contact, and an id no account has answers all four as null. ' +
+    'Needs `order.customer.read`.',
+  request: { params: idParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(customerGroupMemberSchema)), 'Members'),
+    ...unauthorised,
+    ...forbidden,
     ...commonErrorResponses,
   },
 });

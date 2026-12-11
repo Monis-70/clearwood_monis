@@ -1,6 +1,7 @@
 import type {
   CouponRejectionCode,
   CouponType,
+  CustomerStatus,
   PriceComponentKind,
   PriceSourceType,
   PricingChannel,
@@ -154,6 +155,24 @@ export interface PricingCustomerGroup {
   discountBp: number | null;
   /** The group every anonymous and ungrouped shopper is priced under. */
   isDefault?: boolean;
+}
+
+/**
+ * One member of a customer group (`GET /api/v1/admin/pricing/customer-groups/{id}/members`, the
+ * newest 500 first). BC-50 (UX-15): who the member is - the name, email, phone and status the
+ * customer list shows, never more. A closed account (BC-29) has none of the three; an id no account
+ * has answers them and `status` as null.
+ */
+export interface CustomerGroupMemberDto {
+  /** The membership's own id. */
+  id: string;
+  customerId: string;
+  groupId: string;
+  assignedAt: string;
+  name: string | null;
+  email: string | null;
+  phone: string | null;
+  status: CustomerStatus | null;
 }
 
 export interface PricingTaxClass {
