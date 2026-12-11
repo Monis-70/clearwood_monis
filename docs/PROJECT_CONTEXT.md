@@ -1033,8 +1033,9 @@ Rules that matter:
 - Nothing in `cartIdentity.ts` is logged. The raw cookie and the secret must not reach a log line.
 - A signed-in customer always wins over the cookie — their cart follows the account, not the browser.
 
-**One ACTIVE cart per owner is a database guarantee, not a hope.** `Cart.activeOwnerKey` is
-`c:<customerId>` or `s:<sessionId>` while ACTIVE and NULL otherwise, with a UNIQUE index on it.
+**One cart per owner is a database guarantee, not a hope.** `Cart.activeOwnerKey` is
+`c:<customerId>` or `s:<sessionId>` while the cart is its owner's - ACTIVE, or ABANDONED (idle: the
+clean-up marks it and the owner keeps it, A-051) - and NULL otherwise, with a UNIQUE index on it.
 NULLs are never compared, so any number of finished carts can coexist, and the constraint is
 portable to MySQL 8, which has no partial indexes. `getOrCreate` retries on P2002 rather than
 locking.
@@ -1044,15 +1045,16 @@ locking.
 Merging happens on the SERVER, inside the existing `customer-auth.service` login / OTP-verify /
 register success paths. There is no second auth flow and no client-driven merge in the happy path.
 
-| Situation                         | Outcome                                                         |
-| --------------------------------- | --------------------------------------------------------------- |
-| Line exists on both carts         | Quantities summed (`SUM_QUANTITIES`), then clamped and reported |
-| Clamped by stock or max-order-qty | Reported in `clamped[]` with the requested and final quantity   |
-| Product now unavailable           | Skipped, with a reason in `skipped[]`                           |
-| Both carts have a coupon          | Customer's is kept, then re-validated against the merged cart   |
-| Coupon no longer valid            | Dropped, with `couponOutcome` and `couponReason` saying so      |
-| Guest cart afterwards             | `status=MERGED`, `mergedIntoCartId` set — **never deleted**     |
-| Run twice                         | Second call answers `merged: false` and changes nothing         |
+| Situation                                | Outcome                                                                                                                                                  |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Line exists on both carts                | Quantities summed (`SUM_QUANTITIES`), then clamped and reported                                                                                          |
+| Clamped by stock or max-order-qty        | Reported in `clamped[]` with the requested and final quantity                                                                                            |
+| Product now unavailable                  | Skipped, with a reason in `skipped[]`                                                                                                                    |
+| Both carts have a coupon                 | Customer's is kept, then re-validated against the merged cart                                                                                            |
+| Coupon no longer valid                   | Dropped, with `couponOutcome` and `couponReason` saying so                                                                                               |
+| Guest cart afterwards                    | `status=MERGED`, `mergedIntoCartId` set - never deleted by the merge; the cart clean-up deletes it `RETENTION_ANALYTICS_DAYS` after its last change (S8) |
+| Guest cart the clean-up marked ABANDONED | merged as an ACTIVE one is                                                                                                                               |
+| Run twice                                | Second call answers `merged: false` and changes nothing                                                                                                  |
 
 Wishlists and recently-viewed rows follow the same session id into the account. The merge is one
 transaction, once (A-093); a guest's recently viewed product the account also viewed keeps the
