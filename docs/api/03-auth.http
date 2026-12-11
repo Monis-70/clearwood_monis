@@ -465,6 +465,17 @@ Content-Type: application/json
 
 { "currentPassword": "Not-The-Password-1", "newPassword": "Sheesham-Mortise-2027" }
 
+### 28e. BC-76 — a first password. The account step 20 made with a code has none
+### (`hasPassword: false`): it sets one with `newPassword` alone, and a `currentPassword` sent for
+### it is ignored. Sent again now, without `currentPassword`, it answers 401 INVALID_CREDENTIALS
+### with details.field currentPassword ("Your account has a password now. Enter your current
+### password to change it."), like a wrong one but never counted as a guess.
+POST {{api}}/auth/change-password
+Authorization: Bearer {{customerToken}}
+Content-Type: application/json
+
+{ "newPassword": "Mango-Joinery-Teak-2027" }
+
 ### 29. Sign out
 POST {{api}}/auth/logout
 Authorization: Bearer {{customerToken}}

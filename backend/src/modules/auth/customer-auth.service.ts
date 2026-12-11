@@ -131,6 +131,21 @@ async function proveCurrentPassword(
   await signInThrottleService.succeeded(attempt);
 }
 
+/**
+ * BC-76: a change of password that proved no current password reached an account that has one -
+ * sent without it, or setting a first password another tab set meanwhile. The same 401 and field
+ * as a wrong one, so a client handles both alike; no password was checked, so it is no guess and
+ * the sign-in throttle does not count it.
+ */
+function currentPasswordNeeded(): AppError {
+  return new AppError(
+    401,
+    'INVALID_CREDENTIALS',
+    'Your account has a password now. Enter your current password to change it.',
+    { field: 'currentPassword' },
+  );
+}
+
 /** Refresh token -> httpOnly cookie only. It is never part of a response body. */
 async function establishSession(
   res: Response,
@@ -889,15 +904,20 @@ export const customerAuthService = {
     return toCustomerDto(updated);
   },
 
+  /**
+   * BC-76: an account without a password sets its first one without `currentPassword` (one sent is
+   * ignored); an account with one proves it like a sign-in (A-019, A-020).
+   */
   async changePassword(
     req: Request,
-    input: { currentPassword: string; newPassword: string },
+    input: { currentPassword?: string; newPassword: string },
   ): Promise<void> {
     const auth = req.auth!;
     const customer = await customerRepository.findById(auth.principalId);
     if (!customer) throw AppError.notFound('Account not found');
 
     if (customer.passwordHash) {
+      if (input.currentPassword === undefined) throw currentPasswordNeeded();
       await proveCurrentPassword(
         req,
         { ...customer, passwordHash: customer.passwordHash },

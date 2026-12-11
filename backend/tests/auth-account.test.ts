@@ -657,6 +657,78 @@ describe('changing the password (POST /auth/change-password)', () => {
     expect(stale.status).toBe(401);
     expect(stale.body.error.code).toBe('TOKEN_INVALID');
   });
+
+  /** An account made by a one-time code: it has no password until the customer sets one. */
+  async function signUpByCode(phone = uniquePhone()): Promise<Session> {
+    const issued = await request(app)
+      .post(`${API}/auth/otp/request`)
+      .send({ phone, purpose: 'LOGIN' });
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+    const signedUp = await request(app).post(`${API}/auth/otp/verify`).send({
+      destination: phone,
+      code: issued.body.data.devCode,
+      purpose: 'LOGIN',
+      name: 'Code Only',
+    });
+    expect(signedUp.status, JSON.stringify(signedUp.body)).toBe(200);
+    expect(signedUp.body.data.customer.hasPassword).toBe(false);
+    return sessionOf(signedUp, phone);
+  }
+
+  it('sets a first password without a current one, and ignores one sent (BC-76)', async () => {
+    const holder = await signUpByCode();
+
+    const first = await asBrowser(holder, '/auth/change-password').send({
+      newPassword: NEW_PASSWORD,
+    });
+
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body).toEqual({ success: true, data: { changed: true }, meta: null });
+    expect((await login(holder.email, NEW_PASSWORD)).status).toBe(200);
+    const me = await request(app).get(`${API}/auth/me`).set('Cookie', holder.cookie);
+    expect(me.body.data.customer.hasPassword).toBe(true);
+
+    // What the storefront sent before BC-76, a placeholder, is still read as nothing.
+    const other = await signUpByCode();
+    const placeholder = await asBrowser(other, '/auth/change-password').send({
+      currentPassword: 'placeholder',
+      newPassword: NEW_PASSWORD,
+    });
+    expect(placeholder.status, JSON.stringify(placeholder.body)).toBe(200);
+    expect((await login(other.email, NEW_PASSWORD)).status).toBe(200);
+  });
+
+  it('asks an account with a password for it, and never counts that as a guess (BC-76)', async () => {
+    const session = await register();
+    const wrongTries = () =>
+      prisma.loginAttempt.count({
+        where: { identifier: session.email, reason: 'CHANGE_PASSWORD_BAD_CURRENT' },
+      });
+
+    // More than LOGIN_MAX_ATTEMPTS: had any been counted, this client would now be cooling down.
+    for (let attempt = 0; attempt <= env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+      const response = await asBrowser(session, '/auth/change-password').send({
+        newPassword: NEW_PASSWORD,
+      });
+      expect(response.status, JSON.stringify(response.body)).toBe(401);
+      expect(response.body.error).toMatchObject({
+        code: 'INVALID_CREDENTIALS',
+        message: 'Your account has a password now. Enter your current password to change it.',
+        details: { field: 'currentPassword' },
+      });
+    }
+    expect(await wrongTries()).toBe(0);
+    expect((await login(session.email, PASSWORD)).status).toBe(200);
+    expect((await login(session.email, NEW_PASSWORD)).status).toBe(401);
+
+    // A wrong current password still counts.
+    const wrong = await asBrowser(session, '/auth/change-password').send({
+      currentPassword: 'Not-The-Password-1',
+      newPassword: NEW_PASSWORD,
+    });
+    expect(wrong.status).toBe(401);
+    expect(await wrongTries()).toBe(1);
+  });
 });
 
 /* ------------------------------------------------------- forgotten password */

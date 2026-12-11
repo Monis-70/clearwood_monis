@@ -753,6 +753,14 @@ describe('a pending password change is enforced by the server, not the UI', () =
     expect(before.status).toBe(403);
     expect(before.body.error.code).toBe('PASSWORD_CHANGE_REQUIRED');
 
+    // Staff accounts always have a password: the admin's form keeps asking for it (BC-76).
+    const without = await request(app)
+      .post('/api/v1/admin/auth/change-password')
+      .set(bearer(session.accessToken))
+      .send({ newPassword: 'Sheesham-Walnut-2031' });
+    expect(without.status).toBe(422);
+    expect(without.body.error.code).toBe('VALIDATION_ERROR');
+
     // Re-submitting the same secret would clear the flag without changing anything.
     const same = await request(app)
       .post('/api/v1/admin/auth/change-password')

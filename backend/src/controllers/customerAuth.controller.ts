@@ -1,8 +1,8 @@
 import type { Request, Response } from 'express';
 
 import type {
-  ChangePasswordInput,
   CloseAccountInput,
+  CustomerChangePasswordInput,
   CustomerLoginInput,
   CustomerProfileUpdateInput,
   CustomerRegisterInput,
@@ -78,7 +78,7 @@ export const customerAuthController = {
   },
 
   async changePassword(req: Request, res: Response): Promise<void> {
-    await customerAuthService.changePassword(req, req.body as ChangePasswordInput);
+    await customerAuthService.changePassword(req, req.body as CustomerChangePasswordInput);
     ok(res, { changed: true });
   },
 

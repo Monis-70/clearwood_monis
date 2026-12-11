@@ -2,8 +2,8 @@ import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
 import {
-  changePasswordSchema,
   closeAccountSchema,
+  customerChangePasswordSchema,
   customerForgotPasswordSchema,
   customerLoginSchema,
   customerProfileUpdateSchema,
@@ -295,13 +295,19 @@ registry.registerPath({
   tags: ['Customer auth'],
   summary: 'Change the signed-in customer’s password',
   description:
-    'Signs every other device out; this session keeps working. A-019: limited per account, and ' +
+    'Signs every other device out; this session keeps working. BC-76: an account without a ' +
+    'password (`hasPassword: false`) sets its first one with `newPassword` alone; a ' +
+    '`currentPassword` sent for it is ignored. An account with a password must give it: without ' +
+    'one the answer is 401 INVALID_CREDENTIALS with `details.field: "currentPassword"`, as for a ' +
+    'wrong one, and is not counted as a guess. A-019: limited per account, and ' +
     'the current password is checked like a sign-in: a wrong one (401 INVALID_CREDENTIALS) counts ' +
     'in the same throttle of the account and this client, and after `LOGIN_MAX_ATTEMPTS` of them ' +
     'this client answers 429 SIGN_IN_COOLDOWN here and at the sign-in form until the cooldown ' +
     'ends - the session itself keeps working (A-020). A new password lifts every cooldown on the ' +
     'account. Unknown body keys: 422.',
-  request: { body: { content: { 'application/json': { schema: changePasswordSchema } } } },
+  request: {
+    body: { content: { 'application/json': { schema: customerChangePasswordSchema } } },
+  },
   responses: {
     200: jsonContent(successBodySchema(z.object({ changed: z.literal(true) })), 'Changed'),
     ...unauthorised,
@@ -595,7 +601,7 @@ customerAuthRouter.post(
   ...guard,
   // A-019: a hijacked session must not be able to guess the current password.
   authRateLimit('customer-change-password', { keyBy: 'principal' }),
-  validate({ body: changePasswordSchema }),
+  validate({ body: customerChangePasswordSchema }),
   asyncHandler(customerAuthController.changePassword),
 );
 

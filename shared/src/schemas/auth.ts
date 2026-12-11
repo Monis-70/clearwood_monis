@@ -335,6 +335,21 @@ export const customerProfileUpdateSchema = z
   .refine((value) => Object.keys(value).length > 0, 'nothing to update');
 export type CustomerProfileUpdateInput = z.infer<typeof customerProfileUpdateSchema>;
 
+/**
+ * BC-76: the customer's change-password. An account without a password (`hasPassword: false`, made
+ * by a one-time code) sets its first one with `newPassword` alone, and a `currentPassword` sent for
+ * it is ignored; an account with a password must give it - without one the answer is the same 401
+ * INVALID_CREDENTIALS on `currentPassword` as a wrong one. The admin's form keeps
+ * `changePasswordSchema`: staff accounts always have a password.
+ */
+export const customerChangePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1).max(PASSWORD_MAX_LENGTH).optional(),
+    newPassword: passwordSchema,
+  })
+  .strict();
+export type CustomerChangePasswordInput = z.infer<typeof customerChangePasswordSchema>;
+
 export const customerForgotPasswordSchema = z.object({ email: emailSchema }).strict();
 
 export const emailVerifyRequestSchema = z.object({ email: emailSchema.optional() });
