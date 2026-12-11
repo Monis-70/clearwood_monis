@@ -6,6 +6,7 @@ import { runInTransaction } from '../events/outbox';
 
 import { CLOSED_ENQUIRY_STATUSES, withoutThePerson } from './enquiry.repository';
 import { notDeleted } from './helpers';
+import { verificationTokenRepository } from './otpChallenge.repository';
 import { refreshTokenRepository, type EndSessions } from './refreshToken.repository';
 import { alarmRealm } from './signInThrottle.repository';
 
@@ -66,18 +67,30 @@ export const customerRepository = {
    * The customer's own profile change. A-212 class: only on a live account - null when it was
    * closed after the change read it, and nothing was written (the person stays erased); a new
    * email address spends the reset and confirmation links mailed to the old one, in the same
-   * transaction.
+   * transaction. A-246: so does a number proven while the address stays unproven, for the reset
+   * links mailed to that address - sent while nothing on the account was proven, they are no
+   * proof of whose inbox it is now that someone has proven the number.
    */
   updateProfile(
     id: string,
     data: Prisma.CustomerUncheckedUpdateManyInput,
-    emailChanged: boolean,
+    changed: { email: boolean; phone: boolean },
   ): Promise<Customer | null> {
     return prisma.$transaction(async (tx) => {
       const { count } = await tx.customer.updateMany({ where: { id, deletedAt: null }, data });
       if (count === 0) return null;
-      if (emailChanged) await spendLinks(tx, id);
-      return tx.customer.findUniqueOrThrow({ where: { id } });
+      const updated = await tx.customer.findUniqueOrThrow({ where: { id } });
+      if (changed.email) {
+        await spendLinks(tx, id);
+      } else if (changed.phone && updated.email !== null && updated.emailVerifiedAt === null) {
+        await verificationTokenRepository.invalidateOutstanding(
+          'CUSTOMER',
+          id,
+          'PASSWORD_RESET',
+          tx,
+        );
+      }
+      return updated;
     });
   },
 

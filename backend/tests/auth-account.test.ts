@@ -1400,6 +1400,19 @@ describe('a reset link proves the email it was mailed to (A-246)', () => {
     expectRefused(await resetPassword(token, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
     expect((await login(phone, PASSWORD)).status).toBe(200);
   });
+
+  it('honours no link mailed before the account proved a number, even once the address is proven', async () => {
+    // Mailed while nothing was proven; the holder then proved a number, and later the address.
+    const holder = await register();
+    expect((await forgotPassword(holder.email)).status).toBe(200);
+    const token = await mailedToken(holder.email, RESET_MAIL);
+    const phone = await proveNewPhone(holder);
+    await confirmOwnEmail(holder);
+
+    expectRefused(await resetPassword(token, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
+    expect((await login(phone, NEW_PASSWORD)).status).toBe(401);
+    expect((await login(phone, PASSWORD)).status).toBe(200);
+  });
 });
 
 /* ------------------------------------------------------ email confirmation */

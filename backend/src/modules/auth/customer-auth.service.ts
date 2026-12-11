@@ -921,7 +921,8 @@ export const customerAuthService = {
 
     const now = new Date();
     // A-212 class: a new address spends the links mailed to the old one, with the change; and an
-    // account closed since it was read here stays as the closure left it.
+    // account closed since it was read here stays as the closure left it. A-246: a number proven
+    // while the address is unproven spends the reset links mailed to that address.
     const updated = await customerRepository.updateProfile(
       customer.id,
       {
@@ -931,7 +932,7 @@ export const customerAuthService = {
         ...(input.marketingOptIn === undefined ? {} : { marketingOptIn: input.marketingOptIn }),
         ...(input.acceptsWhatsapp === undefined ? {} : { acceptsWhatsapp: input.acceptsWhatsapp }),
       },
-      emailChanged,
+      { email: emailChanged, phone: phoneChanged },
     );
     if (!updated) throw AppError.notFound('Account not found');
 
