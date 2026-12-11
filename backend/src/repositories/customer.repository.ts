@@ -15,6 +15,15 @@ export interface ProvenIdentifier {
   value: string;
 }
 
+/**
+ * A-246: the account as a reset link's redemption read it - the address the link was mailed to
+ * (while it is unspent, the account's own: `spendLinks`), and whether that address was proven.
+ */
+export interface ResetLink {
+  email: string;
+  emailProven: boolean;
+}
+
 /** The row still carries the identifier: a claim or a release decided from it holds only then. */
 function carrying(identifier: ProvenIdentifier): Prisma.CustomerWhereInput {
   return identifier.field === 'email' ? { email: identifier.value } : { phone: identifier.value };
@@ -160,18 +169,55 @@ export const customerRepository = {
   /**
    * A-223: a reset's new password, and every session of the account ended, in one transaction (the
    * link was spent before it, so a failure here sets nothing and the customer asks for another).
-   * A-212 class (S3): only on a live account - false when it was closed after the link was read,
-   * and nothing was written.
+   *
+   * A-246 (the lead's decision, 2026-12-11): the link proves the address it was mailed to, so the
+   * reset decides on the account's row under its lock (S3). It writes nothing (false) once the
+   * account was closed (A-212 class), once that address has left it, or once the account proved its
+   * number while the address was still unproven when the link was read: whoever reads that inbox
+   * need not be the number's owner. On an account with nothing proven the reset is the first proof,
+   * and claims the account as a code does (A-001, `claimUnproven`): the email is proven, the
+   * unproven number removed (`audit` is written with it) and a PENDING_VERIFICATION account made
+   * ACTIVE; a block stays.
    */
   async resetPassword(
     id: string,
-    data: Prisma.CustomerUncheckedUpdateManyInput & { passwordHash: string },
+    link: ResetLink,
+    data: Prisma.CustomerUncheckedUpdateInput & { passwordHash: string },
     reason: string,
+    audit: Prisma.AuditLogUncheckedCreateInput,
   ): Promise<boolean> {
     return prisma.$transaction(async (tx) => {
-      const { count } = await tx.customer.updateMany({ where: { id, deletedAt: null }, data });
-      if (count !== 1) return false;
+      const [row] = await tx.$queryRaw<
+        {
+          email: string | null;
+          phone: string | null;
+          status: string;
+          emailProven: bigint | number;
+          phoneProven: bigint | number;
+          live: bigint | number;
+        }[]
+      >`SELECT email, phone, status, (emailVerifiedAt IS NOT NULL) AS emailProven,
+          (phoneVerifiedAt IS NOT NULL) AS phoneProven, (deletedAt IS NULL) AS live
+        FROM Customer WHERE id = ${id} FOR UPDATE`;
+      if (!row || Number(row.live) !== 1 || row.email !== link.email) return false;
+      if (Number(row.phoneProven) === 1 && !link.emailProven) return false;
+
+      // Nothing proven (an address proven since the link was read makes this an ordinary reset).
+      const claims = Number(row.emailProven) !== 1;
+      await tx.customer.update({
+        where: { id },
+        data: claims
+          ? {
+              ...data,
+              emailVerifiedAt: new Date(),
+              phone: null,
+              phoneVerifiedAt: null,
+              ...(row.status === 'PENDING_VERIFICATION' ? { status: 'ACTIVE' } : {}),
+            }
+          : data,
+      });
       await refreshTokenRepository.revokeAllForPrincipal('CUSTOMER', id, reason, undefined, tx);
+      if (claims && row.phone !== null) await tx.auditLog.create({ data: audit });
       return true;
     });
   },

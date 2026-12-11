@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
@@ -14,7 +14,9 @@ import type { MailDriver, MailMessage } from '../src/drivers/mail/mail.driver';
 import { auditService } from '../src/modules/auth/audit.service';
 import { otpService } from '../src/modules/auth/otp.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { tokenService } from '../src/modules/auth/token.service';
 import { cartMergeService } from '../src/modules/cart/cartMerge.service';
+import { customerRepository } from '../src/repositories/customer.repository';
 import { verificationTokenRepository } from '../src/repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
@@ -1134,6 +1136,21 @@ describe('a reset link proves the email it was mailed to (A-246)', () => {
     return issued.body.data.devCode as string;
   }
 
+  /** Registered with an email, a number and a password: nothing on the account is proven. */
+  async function registerWithPhone(): Promise<Session & { phone: string }> {
+    const email = uniqueEmail('unproven');
+    const phone = uniquePhone();
+    const response = await request(app)
+      .post(`${API}/auth/register`)
+      .send({ name: 'Two Ways In', email, phone, password: PASSWORD });
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    expect(response.body.data.customer).toMatchObject({
+      emailVerified: false,
+      phoneVerified: false,
+    });
+    return { ...sessionOf(response, email), phone };
+  }
+
   /** The signed-in holder stores a new number with the code sent to it: the number is proven. */
   async function proveNewPhone(session: Session): Promise<string> {
     const phone = uniquePhone();
@@ -1153,6 +1170,16 @@ describe('a reset link proves the email it was mailed to (A-246)', () => {
     expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
     expect(confirmed.body.data.customer.emailVerified).toBe(true);
   }
+
+  /** The number's owner signs in with a code sent to it; A-001 decides what the proof claims. */
+  async function proveByCode(phone: string): Promise<request.Response> {
+    const code = await codeFor(phone, 'LOGIN');
+    return request(app)
+      .post(`${API}/auth/otp/verify`)
+      .send({ destination: phone, code, purpose: 'LOGIN' });
+  }
+
+  const accountOf = (id: string) => prisma.customer.findUniqueOrThrow({ where: { id } });
 
   const resetLinksOf = (customerId: string) =>
     prisma.verificationToken.count({
@@ -1184,6 +1211,194 @@ describe('a reset link proves the email it was mailed to (A-246)', () => {
     expect((await forgotPassword(holder.email)).status).toBe(200);
     await mailedToken(holder.email, RESET_MAIL);
     expect(await resetLinksOf(holder.customerId)).toBe(1);
+  });
+
+  it('proves the email of an account with nothing proven: the unproven number goes and every session ends', async () => {
+    const account = await registerWithPhone();
+    expect((await forgotPassword(account.email)).status).toBe(200);
+    const token = await mailedToken(account.email, RESET_MAIL);
+
+    const reset = await resetPassword(token, NEW_PASSWORD);
+    expect(reset.status, JSON.stringify(reset.body)).toBe(200);
+
+    const after = await accountOf(account.customerId);
+    expect(after).toMatchObject({
+      email: account.email,
+      phone: null,
+      phoneVerifiedAt: null,
+      status: 'ACTIVE',
+    });
+    expect(after.emailVerifiedAt).toBeInstanceOf(Date);
+    expect((await refresh(account)).status).toBe(401);
+    // The number no longer signs in; the address does, with the password its link set.
+    expect((await login(account.phone, NEW_PASSWORD)).status).toBe(401);
+    expect((await login(account.email, NEW_PASSWORD)).status).toBe(200);
+    // Audited in the reset's own transaction, as a claim by a code is (A-001).
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { entity: 'Customer', entityId: account.customerId, action: 'SESSION_REVOKED' },
+    });
+    expect(audit.severity).toBe('CRITICAL');
+    expect(JSON.parse(audit.meta ?? 'null')).toMatchObject({
+      reason: 'OWNERSHIP_PROVEN',
+      via: 'RESET_LINK',
+      contactRemoved: true,
+    });
+
+    // A later proof of that number is somebody else's: it gets an account of its own and takes
+    // nothing from this one (before, it claimed this account and removed the password just set).
+    const prover = await proveByCode(account.phone);
+    expect(prover.status, JSON.stringify(prover.body)).toBe(200);
+    expect(prover.body.data).toMatchObject({ isNewAccount: true, claimed: false });
+    expect(prover.body.data.customer.id).not.toBe(account.customerId);
+    expect((await login(account.email, NEW_PASSWORD)).status).toBe(200);
+  });
+
+  it('resets an account whose email is proven as before: its number stays, proven or not', async () => {
+    // A proven email and a proven number.
+    const both = await register();
+    await confirmOwnEmail(both);
+    const phone = await proveNewPhone(both);
+    const before = await accountOf(both.customerId);
+    expect((await forgotPassword(both.email)).status).toBe(200);
+    const reset = await resetPassword(await mailedToken(both.email, RESET_MAIL), NEW_PASSWORD);
+    expect(reset.status, JSON.stringify(reset.body)).toBe(200);
+
+    expect(await accountOf(both.customerId)).toMatchObject({
+      email: both.email,
+      emailVerifiedAt: before.emailVerifiedAt,
+      phone,
+      phoneVerifiedAt: before.phoneVerifiedAt,
+    });
+    expect(before.phoneVerifiedAt).toBeInstanceOf(Date);
+    expect((await login(phone, NEW_PASSWORD)).status).toBe(200);
+    expect((await refresh(both)).status).toBe(401);
+
+    // A proven email and an unproven number: only a proof of the number decides about it (A-001).
+    const typed = await registerWithPhone();
+    await confirmOwnEmail(typed);
+    expect((await forgotPassword(typed.email)).status).toBe(200);
+    const again = await resetPassword(await mailedToken(typed.email, RESET_MAIL), NEW_PASSWORD);
+    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(await accountOf(typed.customerId)).toMatchObject({
+      phone: typed.phone,
+      phoneVerifiedAt: null,
+    });
+    expect((await login(typed.phone, NEW_PASSWORD)).status).toBe(200);
+    expect(
+      await prisma.auditLog.count({
+        where: { entityId: { in: [both.customerId, typed.customerId] }, action: 'SESSION_REVOKED' },
+      }),
+    ).toBe(0);
+  });
+
+  it.each([
+    ['after reading the account', 'read'],
+    ['after spending its link', 'spent'],
+  ] as const)(
+    'sets nothing when the number’s owner proves it while the reset is held %s',
+    async (_, holdAt) => {
+      const account = await registerWithPhone();
+      expect((await forgotPassword(account.email)).status).toBe(200);
+      const token = await mailedToken(account.email, RESET_MAIL);
+
+      // The number's owner proves it by a code while the reset is held: they claim the account
+      // (A-001), and the address the link was mailed to leaves it.
+      let proof: request.Response | undefined;
+      if (holdAt === 'read') {
+        const findById = customerRepository.findById.bind(customerRepository);
+        vi.spyOn(customerRepository, 'findById').mockImplementationOnce(async (id: string) => {
+          const row = await findById(id);
+          proof = await proveByCode(account.phone);
+          return row;
+        });
+      } else {
+        const claim = verificationTokenRepository.claim.bind(verificationTokenRepository);
+        vi.spyOn(verificationTokenRepository, 'claim').mockImplementationOnce(
+          async (id: string) => {
+            const claimed = await claim(id);
+            proof = await proveByCode(account.phone);
+            return claimed;
+          },
+        );
+      }
+
+      expectRefused(await resetPassword(token, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
+
+      expect(proof?.status, JSON.stringify(proof?.body)).toBe(200);
+      expect(proof!.body.data).toMatchObject({
+        claimed: true,
+        customer: {
+          id: account.customerId,
+          phone: account.phone,
+          phoneVerified: true,
+          email: null,
+        },
+      });
+      // Nothing was set: the claimed account has no password, so the link's does not sign in.
+      expect(await accountOf(account.customerId)).toMatchObject({
+        email: null,
+        passwordHash: null,
+      });
+      expect((await login(account.phone, NEW_PASSWORD)).status).toBe(401);
+    },
+  );
+
+  it('sets nothing once the account proves a number while the address stays unproven', async () => {
+    // The link went out while nothing was proven; then the holder proved a new number.
+    const holder = await register();
+    expect((await forgotPassword(holder.email)).status).toBe(200);
+    const token = await mailedToken(holder.email, RESET_MAIL);
+    const phone = await proveNewPhone(holder);
+
+    expectRefused(await resetPassword(token, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
+    expect((await login(phone, NEW_PASSWORD)).status).toBe(401);
+    expect((await login(phone, PASSWORD)).status).toBe(200);
+    expect(await accountOf(holder.customerId)).toMatchObject({ phone, emailVerifiedAt: null });
+  });
+
+  it('sets nothing when the account proves a number while the reset is held after spending its link', async () => {
+    const holder = await register();
+    expect((await forgotPassword(holder.email)).status).toBe(200);
+    const token = await mailedToken(holder.email, RESET_MAIL);
+
+    let phone: string | undefined;
+    const claim = verificationTokenRepository.claim.bind(verificationTokenRepository);
+    vi.spyOn(verificationTokenRepository, 'claim').mockImplementationOnce(async (id: string) => {
+      const claimed = await claim(id);
+      phone = await proveNewPhone(holder);
+      return claimed;
+    });
+
+    expectRefused(await resetPassword(token, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
+
+    expect(phone).toEqual(expect.any(String));
+    expect(await accountOf(holder.customerId)).toMatchObject({ phone, emailVerifiedAt: null });
+    expect((await login(phone!, NEW_PASSWORD)).status).toBe(401);
+    expect((await login(phone!, PASSWORD)).status).toBe(200);
+  });
+
+  it('sets nothing with a link mailed to an unproven address after the number was proven (the release before)', async () => {
+    const holder = await register();
+    const phone = await proveNewPhone(holder);
+    // The link the release before this rule mailed for that address (A-246's evidence).
+    const token = randomBytes(32).toString('base64url');
+    await prisma.verificationToken.create({
+      data: {
+        purpose: 'PASSWORD_RESET',
+        principalType: 'CUSTOMER',
+        principalId: holder.customerId,
+        tokenHash: tokenService.hashToken(token),
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      },
+    });
+
+    expectRefused(await resetPassword(token, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
+    expect((await login(phone, NEW_PASSWORD)).status).toBe(401);
+
+    // It is spent: proving the address later does not bring it back.
+    await confirmOwnEmail(holder);
+    expectRefused(await resetPassword(token, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
+    expect((await login(phone, PASSWORD)).status).toBe(200);
   });
 });
 

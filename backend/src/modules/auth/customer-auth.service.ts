@@ -1052,6 +1052,16 @@ export const customerAuthService = {
     const customer = await customerRepository.findById(record.principalId);
     if (!customer)
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
+    // A-246: a link proves the address it was mailed to - and so nothing once the account has
+    // proven its number while that address is unproven (a link the release before this rule
+    // mailed there): it is spent, and sets nothing.
+    if (
+      !customer.email ||
+      (customer.emailVerifiedAt === null && customer.phoneVerifiedAt !== null)
+    ) {
+      await verificationTokenRepository.claim(record.id);
+      throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
+    }
 
     passwordService.assertPolicy(
       input.newPassword,
@@ -1064,12 +1074,24 @@ export const customerAuthService = {
     if (!(await verificationTokenRepository.claim(record.id))) {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
     }
-    // A-223: the new password and the end of every session commit together. A-212 class: and
-    // only on the account as it still is - one closed since the link was read gets nothing.
+    // A-223: the new password and the end of every session commit together. A-212 class, A-246:
+    // decided on the account as it is under its lock - closed since the link was read, its address
+    // gone or its number proven meanwhile, and nothing is set; with nothing proven before, the
+    // email now is, and an unproven number goes (as a claim by a code, A-001).
     const reset = await customerRepository.resetPassword(
       customer.id,
+      { email: customer.email, emailProven: customer.emailVerifiedAt !== null },
       { passwordHash, failedLoginCount: 0, lockedUntil: null },
       'PASSWORD_RESET',
+      auditService.rowFromRequest(req, {
+        action: 'SESSION_REVOKED',
+        entity: 'Customer',
+        entityId: customer.id,
+        actorType: 'SYSTEM',
+        realm: REALM,
+        severity: 'CRITICAL',
+        meta: { reason: 'OWNERSHIP_PROVEN', via: 'RESET_LINK', contactRemoved: true },
+      }),
     );
     if (!reset) {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
