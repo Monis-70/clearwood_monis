@@ -177,7 +177,10 @@ Content-Type: application/json
 
 { "formKey": "not-offered", "name": "Test", "email": "t@example.com" }
 
-### 18. The admin queue (lead.enquiry.read)
+### 18. The admin queue (lead.enquiry.read). A-179: `anonymisedAt` is when the person was removed
+###     from an enquiry (their account closed, or RETENTION_ENQUIRY_MONTHS after its last change
+###     once CLOSED or SPAM); their name, email, phone, company, message and the staff note then
+###     read "[removed]". Null while their details are kept.
 # @name enquiries
 GET {{api}}/admin/enquiries?status=NEW&formKey=contract-work
 

@@ -1,6 +1,6 @@
 import type { Enquiry, Prisma } from '@prisma/client';
 
-import { AdminRoleCode } from '@shared/enums';
+import { AdminRoleCode, type EnquiryStatus } from '@shared/enums';
 import type { EnquiryListQuery } from '@shared/schemas/enquiry';
 
 import { prisma } from '../config/prisma';
@@ -10,6 +10,45 @@ import { reachableWhere } from './storefront.repository';
 import { updateVersioned } from './versioned';
 
 /** R1 - enquiries (contract work, custom furniture, interiors, bulk orders) are stored here. */
+
+/**
+ * A-179 (lead decision D8) - the statuses of an enquiry nobody works any more. A closed enquiry
+ * loses the person in it when their account closes, and RETENTION_ENQUIRY_MONTHS after its last
+ * change.
+ */
+export const CLOSED_ENQUIRY_STATUSES = [
+  'CLOSED',
+  'SPAM',
+] as const satisfies readonly EnquiryStatus[];
+
+/** What every removed personal detail of an enquiry reads as: one marker. */
+export const REMOVED = '[removed]';
+
+/**
+ * A-179 - an enquiry without the person in it. Their name, email, phone and company, and every free
+ * text (their message, staff's note about them) read `[removed]`; the form's answers, the link to
+ * their account and their address and browser are cleared. The form, the product and category, the
+ * city and pincode, the quantity and budget, the owner, source, status and dates stay, for counts.
+ *
+ * One shape for every row, so one predicated statement anonymises many and never writes a stale
+ * read back; `version` moves, so a staff edit made from a read before it answers 409.
+ */
+export function withoutThePerson(now: Date): Prisma.EnquiryUpdateManyMutationInput {
+  return {
+    name: REMOVED,
+    email: REMOVED,
+    phone: REMOVED,
+    companyName: REMOVED,
+    message: REMOVED,
+    adminNote: REMOVED,
+    detailsJson: null,
+    customerId: null,
+    ip: null,
+    userAgent: null,
+    anonymisedAt: now,
+    version: { increment: 1 },
+  };
+}
 
 const SORTABLE = ['createdAt', 'updatedAt', 'status'] as const;
 

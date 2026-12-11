@@ -774,6 +774,10 @@ model Enquiry {
   adminNote    String?   @db.Text
   ip           String?   @db.VarChar(45)
   userAgent    String?   @db.VarChar(512)
+  /// A-179 (lead decision D8): when the person was removed from it - at account closure (BC-29),
+  /// when it closes after that, or RETENTION_ENQUIRY_MONTHS after its last change once closed.
+  /// Null while it keeps their details.
+  anonymisedAt DateTime?
   version      Int       @default(0)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -783,6 +787,11 @@ model Enquiry {
   @@index([formKey, createdAt])
   @@index([categoryId])
   @@index([assignedToId, status])
+  // A-179: account closure and the close path find a customer's enquiries by it.
+  @@index([customerId])
+  // A-179: the retention purge reads the enquiries not yet anonymised by the age of their last
+  // change.
+  @@index([anonymisedAt, updatedAt])
 }
 
 /// Replay protection for mutations that would otherwise duplicate work (create, duplicate,
@@ -1450,6 +1459,8 @@ model SearchQueryLog {
 
   @@index([normalizedQuery, createdAt])
   @@index([hasResults, createdAt])
+  // A-179: account closure deletes a customer's rows through it.
+  @@index([customerId])
 }
 
 /// One row per product. Written only by popularity.service; POPULARITY/BEST_SELLING sort from it.

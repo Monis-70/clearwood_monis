@@ -4,6 +4,7 @@ import { prisma } from '../config/prisma';
 import { catalogOutbox } from '../events/catalogOutbox';
 import { runInTransaction } from '../events/outbox';
 
+import { CLOSED_ENQUIRY_STATUSES, withoutThePerson } from './enquiry.repository';
 import { notDeleted } from './helpers';
 import { refreshTokenRepository, type EndSessions } from './refreshToken.repository';
 import { alarmRealm } from './signInThrottle.repository';
@@ -170,12 +171,14 @@ export const customerRepository = {
    * BC-29, in one transaction: every session revoked; outstanding reset and confirmation tokens and
    * one-time codes gone; the customer row anonymised (email and phone free for a new account) and
    * marked CLOSED; addresses, wishlists and recently viewed removed; carts and their checkout
-   * sessions unlinked and stripped of contact details, kept for the orders they became; the audit
-   * row written with it. Orders, their addresses and tax documents are never touched: they are
-   * statutory records (LEAD DECISION, PROJECT_CONTEXT §52).
+   * sessions unlinked and stripped of contact details, kept for the orders they became; the person
+   * removed from their closed enquiries and their search history deleted (A-179, lead decision
+   * D8); the audit row written with it. Orders, their addresses and tax documents are never
+   * touched: they are statutory records (LEAD DECISION, PROJECT_CONTEXT §52).
    *
    * Every statement finds its rows through an index (a scan would lock rows that live checkouts
-   * need): checkout sessions through their carts, one-time codes through their destination.
+   * need): checkout sessions through their carts, one-time codes through their destination,
+   * enquiries and searches through their customer.
    */
   async closeAccount(
     customer: Pick<Customer, 'id' | 'email' | 'phone'>,
@@ -241,6 +244,15 @@ export const customerRepository = {
       );
       const recentlyViewed = await tx.recentlyViewed.deleteMany({ where: { customerId: id } });
 
+      // A-179 (lead decision D8): a closed enquiry loses the person now; one still being worked
+      // keeps them until it closes. A search the person typed may name them, so it goes rather
+      // than being unlinked; it is analytics, purged at 180 days anyway.
+      const enquiries = await tx.enquiry.updateMany({
+        where: { customerId: id, status: { in: [...CLOSED_ENQUIRY_STATUSES] }, anonymisedAt: null },
+        data: withoutThePerson(now),
+      });
+      const searches = await tx.searchQueryLog.deleteMany({ where: { customerId: id } });
+
       const cartIds = (
         await tx.cart.findMany({ where: { customerId: id }, select: { id: true } })
       ).map((cart) => cart.id);
@@ -288,6 +300,8 @@ export const customerRepository = {
         recentlyViewedRemoved: recentlyViewed.count,
         cartsUnlinked: cartIds.length,
         checkoutSessionsUnlinked: checkoutSessions,
+        enquiriesAnonymised: enquiries.count,
+        searchQueriesRemoved: searches.count,
       };
       await tx.auditLog.create({ data: audit(counts) });
       return counts;
@@ -302,4 +316,8 @@ export interface ClosedAccountCounts {
   recentlyViewedRemoved: number;
   cartsUnlinked: number;
   checkoutSessionsUnlinked: number;
+  /** A-179: closed enquiries the person was removed from. */
+  enquiriesAnonymised: number;
+  /** A-179: the person's search history. */
+  searchQueriesRemoved: number;
 }

@@ -220,8 +220,9 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'Enquiry',
     class: 'CUSTOMER',
     retention:
-      'kept until an admin deletes it (soft); anonymised 24 months after its last change once closed',
-    enforcedBy: 'TARGET: the enquiry retention (A-179)',
+      'kept until an admin deletes it (soft); the person is removed from it (anonymised, never deleted: the form, product, status and dates stay for counts) when their account closes, if it is closed by then; anonymised 24 months after its last change once closed',
+    enforcedBy:
+      'account closure (BC-29, A-179); TARGET: the enquiry retention and the close of an open one (A-179)',
     jobs: [],
   },
 
@@ -270,7 +271,10 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     'SignInThrottle',
     "LOGIN_THROTTLE_DECAY_HOURS (24) hours after its last attempt (LOGIN_ALARM_WINDOW_MINUTES if that is longer), never while its cooldown runs: a client's row, an unknown identifier's and an account's alarm alike, so an alarm stays its 24 hours on the attention queue; a success, a new password or a super admin's clear deletes rows at once (A-020)",
   ),
-  purged('SearchQueryLog', 'RETENTION_ANALYTICS_DAYS (180) days; the totals stay in ProductStat'),
+  purged(
+    'SearchQueryLog',
+    "RETENTION_ANALYTICS_DAYS (180) days; the totals stay in ProductStat; a customer's rows are deleted when the account is closed (A-179)",
+  ),
   purged('ContentView', 'RETENTION_ANALYTICS_DAYS (180) days after its IST day'),
   purged('CartEvent', 'RETENTION_ANALYTICS_DAYS (180) days, or with its cart'),
   purged(

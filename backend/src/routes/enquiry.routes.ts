@@ -49,7 +49,7 @@ const enquirySummarySchema = z.object({
   id: z.string(),
   formKey: z.string(),
   status: z.enum(ENQUIRY_STATUSES),
-  name: z.string(),
+  name: z.string().describe('`[removed]` once the person was removed from it'),
   email: z.string().nullable(),
   phone: z.string().nullable(),
   city: z.string().nullable(),
@@ -58,6 +58,15 @@ const enquirySummarySchema = z.object({
   productId: z.string().nullable(),
   assignedToId: z.string().nullable(),
   createdAt: z.string(),
+  anonymisedAt: z
+    .string()
+    .nullable()
+    .describe(
+      'A-179: when the person was removed from it (their account closed, or ' +
+        'RETENTION_ENQUIRY_MONTHS after its last change once closed): their name, email, phone, ' +
+        "company, message and staff's note then read `[removed]`, the details and the account " +
+        'link are gone; the form, product, city, status and dates stay. Null while kept.',
+    ),
 });
 
 const enquirySchema = registry.register(

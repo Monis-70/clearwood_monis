@@ -10,6 +10,7 @@ export interface AdminEnquirySummaryDto {
   id: string;
   formKey: string;
   status: EnquiryStatus;
+  /** `[removed]` once the person was removed from it (`anonymisedAt`), like every detail of theirs. */
   name: string;
   email: string | null;
   phone: string | null;
@@ -19,6 +20,13 @@ export interface AdminEnquirySummaryDto {
   productId: string | null;
   assignedToId: string | null;
   createdAt: string;
+  /**
+   * A-179 (lead decision D8): when the person was removed from it - their account closed, or
+   * RETENTION_ENQUIRY_MONTHS passed since its last change once it was closed. Their name, email,
+   * phone, company, message and staff's note then read `[removed]`; the form's answers and the
+   * link to the account are gone. Null while their details are kept.
+   */
+  anonymisedAt?: string | null;
 }
 
 export interface AdminEnquiryDto extends AdminEnquirySummaryDto {

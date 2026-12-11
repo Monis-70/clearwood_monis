@@ -58,6 +58,7 @@ function toSummary(
     productId: row.productId,
     assignedToId: row.assignedToId,
     createdAt: row.createdAt.toISOString(),
+    anonymisedAt: row.anonymisedAt?.toISOString() ?? null,
   };
 }
 
