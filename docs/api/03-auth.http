@@ -412,6 +412,21 @@ Content-Type: application/json
 POST {{api}}/auth/email/send-verification
 Authorization: Bearer {{customerLogin.response.body.$.data.tokens.accessToken}}
 
+###
+### 26a, continued. Confirm with the token the mail carries (the log driver prints it; 19a's outbox
+### holds it as `token`). An account on which nothing else is proven confirms by the link alone,
+### signed out. A-246 sibling: on an account whose number is proven while this email is not, the
+### link confirms only from that account's own session - a Bearer token as here, or the
+### storefront's session cookie with its X-CSRF-Token (a cookie without it counts as signed out).
+### Otherwise 401 EMAIL_VERIFY_SIGN_IN_REQUIRED ("Sign in to your account, then open the link
+### again to confirm this address."), nothing is set and the link stays usable until it expires.
+@confirmToken = paste-the-token-from-the-mail
+POST {{api}}/auth/email/verify
+Authorization: Bearer {{customerLogin.response.body.$.data.tokens.accessToken}}
+Content-Type: application/json
+
+{ "token": "{{confirmToken}}" }
+
 ### 26b. A-246 — a forgotten password. A fresh account first: an email and a number, neither proven
 ###      (run a second time, change both: they are taken).
 POST {{api}}/auth/register
@@ -427,7 +442,7 @@ Content-Type: application/json
 ### 26c. Ask for a link: always 200 { "sent": true }, whatever the address. It is mailed only to a
 ###      proven email, or to an account on which nothing is proven (this one); an account whose
 ###      number is proven while this email is not gets nothing - its holder signs in with a code
-###      (19, 20) and sets a password there (28e), or confirms the email first (26a).
+###      (19, 20) and sets a password there (28e), or confirms the email first, signed in (26a).
 POST {{api}}/auth/forgot-password
 Content-Type: application/json
 

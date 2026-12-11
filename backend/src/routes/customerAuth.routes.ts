@@ -340,8 +340,8 @@ registry.registerPath({
     'mailed only to an email the account has proven, or to an account on which nothing is proven ' +
     'yet; an account whose phone number is proven while this email is not gets no mail (the same ' +
     'answer) - its holder signs in with a one-time code and sets a password there, or confirms ' +
-    'the email first (`POST /auth/email/send-verification`). A-019: limited per client and ' +
-    'address (trimmed, lower-cased); unknown body keys: 422.',
+    'the email first (`POST /auth/email/send-verification`, the link then opened while signed ' +
+    'in). A-019: limited per client and address (trimmed, lower-cased); unknown body keys: 422.',
   request: {
     body: { content: { 'application/json': { schema: customerForgotPasswordSchema } } },
   },
@@ -382,16 +382,26 @@ registry.registerPath({
   tags: ['Customer auth'],
   summary: 'Confirm the email address with the emailed token',
   description:
-    'An unknown, used or expired token: 400 VERIFY_TOKEN_INVALID; the token is spent before it ' +
-    'confirms anything, so it confirms once. It confirms the address only: a blocked account ' +
+    'An unknown, used or expired token: 400 VERIFY_TOKEN_INVALID; the token is spent once, with ' +
+    'the confirmation, so it confirms once. It confirms the address only: a blocked account ' +
     'stays blocked (`status: BLOCKED` in the answer), and only a PENDING_VERIFICATION account ' +
     'becomes ACTIVE. A link mailed to an address the account has since left, or to an account ' +
-    'closed since, answers the same 400 and changes nothing (A-212 class, A-063). A-019: limited ' +
-    'per client and token; unknown body keys: 422.',
+    'closed since, answers the same 400 and changes nothing (A-212 class, A-063). A-246 sibling: ' +
+    'on an account whose phone number is proven while this email is not, the link proves the ' +
+    'email only for a signed-in session of that same account - a Bearer token, or the session ' +
+    'cookie with its X-CSRF-Token echo (a cookie without the echo counts as signed out). Signed ' +
+    'out, or signed in to another account, it answers 401 EMAIL_VERIFY_SIGN_IN_REQUIRED, sets ' +
+    'nothing and leaves the link usable until it expires, so the owner can sign in and open it ' +
+    'again. An account on which nothing else is proven confirms by the link alone. A-019: ' +
+    'limited per client and token; unknown body keys: 422.',
   request: { body: { content: { 'application/json': { schema: emailVerifySchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ customer: customerSchema })), 'Confirmed'),
     400: jsonContent(errorBodySchema, 'VERIFY_TOKEN_INVALID'),
+    401: jsonContent(
+      errorBodySchema,
+      'EMAIL_VERIFY_SIGN_IN_REQUIRED: sign in to the account, then open the link again',
+    ),
     ...commonErrorResponses,
   },
 });
@@ -405,7 +415,9 @@ registry.registerPath({
     'Without an email on the profile: 422 VALIDATION_ERROR. An already-verified address answers ' +
     '200 and sends nothing. A-019 class: limited per account (`AUTH_RATE_LIMIT_MAX` a ' +
     '`AUTH_RATE_LIMIT_WINDOW_MS`, 429 RATE_LIMITED), since each call mails an address nobody has ' +
-    'to have proven. Cookie callers send X-CSRF-Token.',
+    'to have proven. On an account whose phone number is proven, the link confirms only from ' +
+    'that account\u2019s own signed-in session (`POST /auth/email/verify`, A-246 sibling). Cookie ' +
+    'callers send X-CSRF-Token.',
   responses: {
     200: jsonContent(successBodySchema(z.object({ sent: z.literal(true) })), 'Sent'),
     ...unauthorised,
