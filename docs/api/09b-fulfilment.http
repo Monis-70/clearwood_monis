@@ -451,26 +451,27 @@ Content-Type: application/json
 
 @invoiceOrderNumber = CW/2026-27/000005
 
-### 23. Issue its GST tax invoice: 201 with the document. The number is taken in the transaction
+### 27. Issue its GST tax invoice: 201 with the document. The number is taken in the transaction
 ### that records the invoice, so a failed issue leaves no gap in the series; the PDF is rendered
 ### from what the issue froze (the seller, the parties, the figures) and stored after the commit,
 ### normally before this answer (until then `checksum` is empty and `sizeBytes` 0). The
 ### INVOICE_ISSUED email follows once, when the PDF is stored.
 POST {{api}}/admin/orders/{{invoiceOrderNumber}}/documents/invoice
 
-### 24. Again, or twice at once: the same document (one tax invoice per order), and no second email.
+### 28. Again, or twice at once: the same document (one tax invoice per order), and no second email.
 ### An order two issues raced for before A-079 has two tax invoices: this answers its keyed one,
 ### else its earliest, the one `GET /me/orders/{n}/invoice` serves and credit notes are issued
-### against (staff cancel the later one by a credit note).
+### against (staff cancel the later one by a credit note). `npm run documents:backfill-invoice-keys`
+### keys the earliest, and moves a key it finds on the later one to the earliest.
 POST {{api}}/admin/orders/{{invoiceOrderNumber}}/documents/invoice
 
-### 25. Its PDF, checksum-verified (paste step 23's documentNumber, its slashes as %2F). A document
+### 29. Its PDF, checksum-verified (paste step 27's documentNumber, its slashes as %2F). A document
 ### whose PDF is not stored yet is stored first; with storage down that answers 503
 ### DOCUMENT_NOT_READY with `Retry-After` and details.documentNumber, and nothing changes.
 @invoiceNumber = INV%2F2026-27%2F000001
 
 GET {{api}}/admin/documents/{{invoiceNumber}}/download
 
-### 26. The order's documents, newest first, each the shared `OrderDocumentDto`. A credit note names
+### 30. The order's documents, newest first, each the shared `OrderDocumentDto`. A credit note names
 ### the refund it was issued for in `refundId` (BC-68); the invoice answers null there.
 GET {{api}}/admin/orders/{{invoiceOrderNumber}}/documents
