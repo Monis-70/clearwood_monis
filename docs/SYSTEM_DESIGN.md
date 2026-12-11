@@ -452,6 +452,9 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
 
 ## 8. Security boundaries
 
+- **A new password ends the other sessions in its own write (A-223).** A change, a reset, an
+  invitation's first password and an admin's set password revoke the account's other sessions in
+  the password write's transaction: both commit, or neither.
 - **Sign-in throttling (A-020, lead decision D5).** A failure never ends or refuses a session; only a staff block, a password change or logout-all do. Password and code checks are throttled per account and client (IPv4 address or IPv6 /64), the decision and the count one predicated UPDATE; no account-wide lock (failures from more than `LOGIN_ALARM_CLIENTS` clients in an hour raise an audit row, an error log and an attention entry instead); a cooldown from level 3 up is audited. A SUPER_ADMIN clears an account's throttles in the admin, an operator with `npm run auth:clear-lock` on the server. Identifiers are normalised once, so no spelling tells whether an account exists.
 - **Two realms.** Storefront and admin have separate cookies (`cw_cus_*` / admin cookies),
   JWT secrets and audiences, CSRF tokens (double submit, constant-time compare) and rate-limit
