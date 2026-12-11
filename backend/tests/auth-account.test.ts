@@ -187,6 +187,57 @@ async function mailedToken(address: string, subject: RegExp): Promise<string> {
   return token!;
 }
 
+/** A one-time code sent to `destination`, as its holder reads it. */
+async function codeFor(destination: string, purpose: 'LOGIN' | 'CONTACT_CHANGE'): Promise<string> {
+  const payload = destination.includes('@') ? { email: destination } : { phone: destination };
+  const issued = await request(app)
+    .post(`${API}/auth/otp/request`)
+    .send({ ...payload, purpose });
+  expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+  return issued.body.data.devCode as string;
+}
+
+/** Registered with an email, a number and a password: nothing on the account is proven. */
+async function registerWithPhone(): Promise<Session & { phone: string }> {
+  const email = uniqueEmail('unproven');
+  const phone = uniquePhone();
+  const response = await request(app)
+    .post(`${API}/auth/register`)
+    .send({ name: 'Two Ways In', email, phone, password: PASSWORD });
+  expect(response.status, JSON.stringify(response.body)).toBe(201);
+  expect(response.body.data.customer).toMatchObject({
+    emailVerified: false,
+    phoneVerified: false,
+  });
+  return { ...sessionOf(response, email), phone };
+}
+
+/** The signed-in holder stores a new number with the code sent to it: the number is proven. */
+async function proveNewPhone(session: Session): Promise<string> {
+  const phone = uniquePhone();
+  const saved = await request(app)
+    .patch(`${API}/auth/me`)
+    .set('Authorization', `Bearer ${session.accessToken}`)
+    .send({ phone, phoneCode: await codeFor(phone, 'CONTACT_CHANGE') });
+  expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+  expect(saved.body.data.customer).toMatchObject({ phone, phoneVerified: true });
+  return phone;
+}
+
+/**
+ * The holder confirms their address with the link mailed to it, from their own signed-in browser
+ * (A-246 sibling: an account whose number is proven needs that session).
+ */
+async function confirmOwnEmail(session: Session): Promise<void> {
+  expect((await asBrowser(session, '/auth/email/send-verification').send({})).status).toBe(200);
+  const token = await mailedToken(session.email, CONFIRM_MAIL);
+  const confirmed = await asBrowser(session, '/auth/email/verify').send({ token });
+  expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
+  expect(confirmed.body.data.customer.emailVerified).toBe(true);
+}
+
+const accountOf = (id: string) => prisma.customer.findUniqueOrThrow({ where: { id } });
+
 /* -------------------------------------------------------------- signing out */
 
 describe('signing out (POST /auth/logout)', () => {
@@ -1123,54 +1174,6 @@ describe('resetting a forgotten password', () => {
 /* -------------------------------------- a reset link proves its address (A-246) */
 
 describe('a reset link proves the email it was mailed to (A-246)', () => {
-  /** A one-time code sent to `destination`, as its holder reads it. */
-  async function codeFor(
-    destination: string,
-    purpose: 'LOGIN' | 'CONTACT_CHANGE',
-  ): Promise<string> {
-    const payload = destination.includes('@') ? { email: destination } : { phone: destination };
-    const issued = await request(app)
-      .post(`${API}/auth/otp/request`)
-      .send({ ...payload, purpose });
-    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
-    return issued.body.data.devCode as string;
-  }
-
-  /** Registered with an email, a number and a password: nothing on the account is proven. */
-  async function registerWithPhone(): Promise<Session & { phone: string }> {
-    const email = uniqueEmail('unproven');
-    const phone = uniquePhone();
-    const response = await request(app)
-      .post(`${API}/auth/register`)
-      .send({ name: 'Two Ways In', email, phone, password: PASSWORD });
-    expect(response.status, JSON.stringify(response.body)).toBe(201);
-    expect(response.body.data.customer).toMatchObject({
-      emailVerified: false,
-      phoneVerified: false,
-    });
-    return { ...sessionOf(response, email), phone };
-  }
-
-  /** The signed-in holder stores a new number with the code sent to it: the number is proven. */
-  async function proveNewPhone(session: Session): Promise<string> {
-    const phone = uniquePhone();
-    const saved = await request(app)
-      .patch(`${API}/auth/me`)
-      .set('Authorization', `Bearer ${session.accessToken}`)
-      .send({ phone, phoneCode: await codeFor(phone, 'CONTACT_CHANGE') });
-    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
-    expect(saved.body.data.customer).toMatchObject({ phone, phoneVerified: true });
-    return phone;
-  }
-
-  /** The holder confirms their address with the link mailed to it (the lead's decision, 3). */
-  async function confirmOwnEmail(session: Session): Promise<void> {
-    expect((await asBrowser(session, '/auth/email/send-verification').send({})).status).toBe(200);
-    const confirmed = await confirmEmail(await mailedToken(session.email, CONFIRM_MAIL));
-    expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
-    expect(confirmed.body.data.customer.emailVerified).toBe(true);
-  }
-
   /** The number's owner signs in with a code sent to it; A-001 decides what the proof claims. */
   async function proveByCode(phone: string): Promise<request.Response> {
     const code = await codeFor(phone, 'LOGIN');
@@ -1178,8 +1181,6 @@ describe('a reset link proves the email it was mailed to (A-246)', () => {
       .post(`${API}/auth/otp/verify`)
       .send({ destination: phone, code, purpose: 'LOGIN' });
   }
-
-  const accountOf = (id: string) => prisma.customer.findUniqueOrThrow({ where: { id } });
 
   const resetLinksOf = (customerId: string) =>
     prisma.verificationToken.count({
@@ -1525,24 +1526,148 @@ describe('confirming the email address', () => {
   });
 
   it('touches no account closed while its confirmation link was being used (A-212 class)', async () => {
-    // The account closes after the confirmation spent its link and before it writes.
+    // The account closes after the confirmation read its link and before it writes.
     const closing = await register();
     expect((await asBrowser(closing, '/auth/email/send-verification').send({})).status).toBe(200);
     const token = await mailedToken(closing.email, CONFIRM_MAIL);
-    const claim = verificationTokenRepository.claim.bind(verificationTokenRepository);
-    vi.spyOn(verificationTokenRepository, 'claim').mockImplementation(async (id: string) => {
-      const claimed = await claim(id);
-      const closed = await asBrowser(closing, '/auth/me/close').send({
-        confirm: 'CLOSE MY ACCOUNT',
-        password: PASSWORD,
-      });
-      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
-      return claimed;
-    });
+    const findByHash = verificationTokenRepository.findByHash.bind(verificationTokenRepository);
+    vi.spyOn(verificationTokenRepository, 'findByHash').mockImplementationOnce(
+      async (hash: string) => {
+        const record = await findByHash(hash);
+        const closed = await asBrowser(closing, '/auth/me/close').send({
+          confirm: 'CLOSE MY ACCOUNT',
+          password: PASSWORD,
+        });
+        expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+        return record;
+      },
+    );
     expectRefused(await confirmEmail(token), 'VERIFY_TOKEN_INVALID');
     expect(
       await prisma.customer.findUniqueOrThrow({ where: { id: closing.customerId } }),
     ).toMatchObject({ status: 'CLOSED', emailVerifiedAt: null });
+  });
+});
+
+/* ------------------------- a confirmation link where the number is proven (A-246 sibling) */
+
+describe('a confirmation link on an account whose number is proven (A-246 sibling)', () => {
+  const SIGN_IN_FIRST =
+    'Sign in to your account, then open the link again to confirm this address.';
+
+  /** Signed up with an address that may be somebody else's, proved their number, asked for a link. */
+  async function provenNumberWithLink(): Promise<{ holder: Session; token: string }> {
+    const holder = await register();
+    await proveNewPhone(holder);
+    expect((await asBrowser(holder, '/auth/email/send-verification').send({})).status).toBe(200);
+    return { holder, token: await mailedToken(holder.email, CONFIRM_MAIL) };
+  }
+
+  const linkOf = (customerId: string) =>
+    prisma.verificationToken.findFirstOrThrow({
+      where: { principalType: 'CUSTOMER', principalId: customerId, purpose: 'EMAIL_VERIFY' },
+    });
+
+  function expectSignInFirst(response: request.Response): void {
+    expect(response.status, JSON.stringify(response.body)).toBe(401);
+    expect(response.body).toMatchObject({
+      success: false,
+      error: { code: 'EMAIL_VERIFY_SIGN_IN_REQUIRED', message: SIGN_IN_FIRST },
+    });
+  }
+
+  it('proves the email only for a signed-in session of that account, and keeps the link until then', async () => {
+    const { holder, token } = await provenNumberWithLink();
+    const other = await register();
+
+    // Whoever reads the inbox, signed out; a session of another account; the holder's own cookie
+    // without its CSRF echo (a page on another site can make a browser send the cookie, never
+    // the echo).
+    expectSignInFirst(await confirmEmail(token));
+    expectSignInFirst(await asBrowser(other, '/auth/email/verify').send({ token }));
+    expectSignInFirst(
+      await request(app)
+        .post(`${API}/auth/email/verify`)
+        .set('Cookie', holder.cookie)
+        .send({ token }),
+    );
+
+    // Nothing was set and the link is unspent; the address is still unproven, so no reset link.
+    expect(await accountOf(holder.customerId)).toMatchObject({ emailVerifiedAt: null });
+    expect((await linkOf(holder.customerId)).consumedAt).toBeNull();
+    expect((await forgotPassword(holder.email)).status).toBe(200);
+    expect(mailsTo(holder.email, RESET_MAIL)).toEqual([]);
+
+    // Opened again from the holder's own signed-in browser: the address is proven, once.
+    const confirmed = await asBrowser(holder, '/auth/email/verify').send({ token });
+    expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
+    expect(confirmed.body.data.customer).toMatchObject({
+      id: holder.customerId,
+      emailVerified: true,
+      phoneVerified: true,
+    });
+    expectRefused(
+      await asBrowser(holder, '/auth/email/verify').send({ token }),
+      'VERIFY_TOKEN_INVALID',
+    );
+
+    // Only now does a reset link go to it.
+    expect((await forgotPassword(holder.email)).status).toBe(200);
+    await mailedToken(holder.email, RESET_MAIL);
+  });
+
+  it('confirms by the link alone on an account on which nothing else is proven', async () => {
+    // An email-only account, opened with another account's session: the link alone proves it.
+    const alone = await register();
+    expect((await asBrowser(alone, '/auth/email/send-verification').send({})).status).toBe(200);
+    const other = await register();
+    const confirmed = await asBrowser(other, '/auth/email/verify').send({
+      token: await mailedToken(alone.email, CONFIRM_MAIL),
+    });
+    expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
+    expect(confirmed.body.data.customer).toMatchObject({
+      id: alone.customerId,
+      emailVerified: true,
+    });
+
+    // An unproven number counts for nothing: signed out, the link proves the address.
+    const both = await registerWithPhone();
+    expect((await asBrowser(both, '/auth/email/send-verification').send({})).status).toBe(200);
+    const signedOut = await confirmEmail(await mailedToken(both.email, CONFIRM_MAIL));
+    expect(signedOut.status, JSON.stringify(signedOut.body)).toBe(200);
+    expect(signedOut.body.data.customer).toMatchObject({
+      id: both.customerId,
+      emailVerified: true,
+      phoneVerified: false,
+    });
+  });
+
+  it('sets nothing, and keeps the link, when the account proves a number while the confirmation is held after its read', async () => {
+    const holder = await register();
+    expect((await asBrowser(holder, '/auth/email/send-verification').send({})).status).toBe(200);
+    const token = await mailedToken(holder.email, CONFIRM_MAIL);
+
+    let phone: string | undefined;
+    const findByHash = verificationTokenRepository.findByHash.bind(verificationTokenRepository);
+    vi.spyOn(verificationTokenRepository, 'findByHash').mockImplementationOnce(
+      async (hash: string) => {
+        const record = await findByHash(hash);
+        phone = await proveNewPhone(holder);
+        return record;
+      },
+    );
+
+    expectSignInFirst(await confirmEmail(token));
+    expect(phone).toEqual(expect.any(String));
+    expect(await accountOf(holder.customerId)).toMatchObject({ phone, emailVerifiedAt: null });
+    expect((await linkOf(holder.customerId)).consumedAt).toBeNull();
+
+    const confirmed = await asBrowser(holder, '/auth/email/verify').send({ token });
+    expect(confirmed.status, JSON.stringify(confirmed.body)).toBe(200);
+    expect(confirmed.body.data.customer).toMatchObject({
+      emailVerified: true,
+      phoneVerified: true,
+    });
   });
 });
 

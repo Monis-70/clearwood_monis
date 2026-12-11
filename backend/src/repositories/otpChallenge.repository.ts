@@ -198,11 +198,12 @@ export const verificationTokenRepository = {
   /**
    * A-212 sibling (S3): spends a reset, invite or confirmation link once, by one compare-and-set
    * on its own columns (unspent, unexpired), before anything it allows is written: of two requests
-   * with one link at once, one acts on it. False: another spent it first, or it expired.
+   * with one link at once, one acts on it. False: another spent it first, or it expired. Pass `db`
+   * to spend it inside the write it allows (the email confirmation), so a refusal leaves it unspent.
    */
-  async claim(id: string): Promise<boolean> {
+  async claim(id: string, db: Db = prisma): Promise<boolean> {
     const now = new Date();
-    const { count } = await prisma.verificationToken.updateMany({
+    const { count } = await db.verificationToken.updateMany({
       where: { id, consumedAt: null, expiresAt: { gt: now } },
       data: { consumedAt: now },
     });

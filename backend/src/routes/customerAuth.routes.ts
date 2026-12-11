@@ -617,6 +617,8 @@ customerAuthRouter.post(
   '/auth/email/verify',
   validate({ body: emailVerifySchema }),
   authRateLimit('customer-verify-email', { identify: IDENTIFY.token }),
+  // A-246 sibling: an account whose number is proven confirms only from its own session.
+  optionalAuth('CUSTOMER'),
   asyncHandler(customerAuthController.verifyEmail),
 );
 

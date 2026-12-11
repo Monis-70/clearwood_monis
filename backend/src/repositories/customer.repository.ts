@@ -95,21 +95,47 @@ export const customerRepository = {
   },
 
   /**
-   * The email confirmation (A-212 class, S1; A-063): the address is proven on a live account that
-   * still has one, and a PENDING_VERIFICATION account becomes ACTIVE by a compare-and-set on that
-   * status - so a block, or a closing that landed after the link was read, is never undone. Null:
-   * the account was closed (or has no address any more), and nothing was written.
+   * The email confirmation (A-212 class, S1; A-063), decided on the account's row under its lock:
+   * the address is proven on a live account that still has one, and a PENDING_VERIFICATION
+   * account becomes ACTIVE - a block, or a closing that landed after the link was read, is never
+   * undone. The link is spent here, once, with the confirmation (A-212 sibling).
+   *
+   * A-246 sibling (the lead's decision, 2026-12-11): on an account whose number is proven while
+   * its email is not, the link proves the email only for a signed-in session of that account
+   * (`bySession`); without one the answer is 'SIGN_IN_REQUIRED', nothing is written and the link
+   * stays unspent, so its owner can sign in and open it again. Null: the account was closed or has
+   * no address any more, or the link was spent (or expired) first - nothing was written.
    */
-  confirmEmail(id: string, at: Date): Promise<Customer | null> {
+  confirmEmail(
+    id: string,
+    linkId: string,
+    at: Date,
+    bySession: boolean,
+  ): Promise<Customer | 'SIGN_IN_REQUIRED' | null> {
     return prisma.$transaction(async (tx) => {
-      const { count } = await tx.customer.updateMany({
-        where: { id, deletedAt: null, email: { not: null } },
-        data: { emailVerifiedAt: at },
-      });
-      if (count === 0) return null;
-      await tx.customer.updateMany({
-        where: { id, status: 'PENDING_VERIFICATION' },
-        data: { status: 'ACTIVE' },
+      const [row] = await tx.$queryRaw<
+        {
+          status: string;
+          hasEmail: bigint | number;
+          emailProven: bigint | number;
+          phoneProven: bigint | number;
+          live: bigint | number;
+        }[]
+      >`SELECT status, (email IS NOT NULL) AS hasEmail, (emailVerifiedAt IS NOT NULL) AS emailProven,
+          (phoneVerifiedAt IS NOT NULL) AS phoneProven, (deletedAt IS NULL) AS live
+        FROM Customer WHERE id = ${id} FOR UPDATE`;
+      if (!row || Number(row.live) !== 1 || Number(row.hasEmail) !== 1) return null;
+      if (!bySession && Number(row.phoneProven) === 1 && Number(row.emailProven) !== 1) {
+        return 'SIGN_IN_REQUIRED';
+      }
+      if (!(await verificationTokenRepository.claim(linkId, tx))) return null;
+
+      await tx.customer.update({
+        where: { id },
+        data: {
+          emailVerifiedAt: at,
+          ...(row.status === 'PENDING_VERIFICATION' ? { status: 'ACTIVE' } : {}),
+        },
       });
       return tx.customer.findUniqueOrThrow({ where: { id } });
     });

@@ -28,6 +28,7 @@ import { requestContext } from '../../utils/requestContext';
 import { auditService } from './audit.service';
 import type { AuthRequestContext } from './admin-auth.service';
 import { cookieService } from './cookie.service';
+import { csrfService } from './csrf.service';
 import { otpService } from './otp.service';
 import { passwordService } from './password.service';
 import { signInIdentifier, type SignInIdentifier } from './signInIdentifier';
@@ -236,6 +237,21 @@ function blocked(): AppError {
 /** A failed sign-in never locks an account (A-020): only a staff block keeps one out. */
 function assertUsable(customer: Customer): void {
   if (customer.status === 'BLOCKED') throw blocked();
+}
+
+/**
+ * A-246 sibling: the customer a request on an optionally signed-in route speaks for - a Bearer
+ * token, or a cookie session that echoes its CSRF token. A page on another site can make a browser
+ * send the cookie but never the echo, so without it the request counts as signed out (no 403).
+ */
+function signedInAs(req: Request): string | null {
+  if (req.auth?.principalType !== PRINCIPAL) return null;
+  try {
+    csrfService.assert(req, REALM);
+  } catch {
+    return null;
+  }
+  return req.auth.principalId;
 }
 
 /** A-212: how often a proof reads the account again after another write changed it first. */
@@ -1135,7 +1151,7 @@ export const customerAuthService = {
     });
   },
 
-  async verifyEmail(token: string): Promise<CustomerDto> {
+  async verifyEmail(req: Request, token: string): Promise<CustomerDto> {
     const record = await verificationTokenRepository.findByHash(tokenService.hashToken(token));
 
     if (
@@ -1148,13 +1164,23 @@ export const customerAuthService = {
       throw new AppError(400, 'VERIFY_TOKEN_INVALID', 'This link is invalid or has expired');
     }
 
-    // A-212 sibling (S3): spent before it confirms anything, so it confirms once.
-    if (!(await verificationTokenRepository.claim(record.id))) {
-      throw new AppError(400, 'VERIFY_TOKEN_INVALID', 'This link is invalid or has expired');
-    }
     // A-212 class (A-063): the address only - a blocked account stays blocked, and an account
-    // closed since the link was read is not touched.
-    const customer = await customerRepository.confirmEmail(record.principalId, new Date());
+    // closed since the link was read is not touched; the link is spent once, with the
+    // confirmation (A-212 sibling). A-246 sibling: an account whose number is proven confirms
+    // only from its own signed-in session, and a refusal leaves the link usable.
+    const customer = await customerRepository.confirmEmail(
+      record.principalId,
+      record.id,
+      new Date(),
+      signedInAs(req) === record.principalId,
+    );
+    if (customer === 'SIGN_IN_REQUIRED') {
+      throw new AppError(
+        401,
+        'EMAIL_VERIFY_SIGN_IN_REQUIRED',
+        'Sign in to your account, then open the link again to confirm this address.',
+      );
+    }
     if (!customer) {
       throw new AppError(400, 'VERIFY_TOKEN_INVALID', 'This link is invalid or has expired');
     }

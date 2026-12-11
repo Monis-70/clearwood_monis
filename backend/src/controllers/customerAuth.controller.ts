@@ -99,7 +99,10 @@ export const customerAuthController = {
   },
 
   async verifyEmail(req: Request, res: Response): Promise<void> {
-    const customer = await customerAuthService.verifyEmail((req.body as { token: string }).token);
+    const customer = await customerAuthService.verifyEmail(
+      req,
+      (req.body as { token: string }).token,
+    );
     ok(res, { customer });
   },
 
