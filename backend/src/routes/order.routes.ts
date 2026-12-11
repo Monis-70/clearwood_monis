@@ -305,14 +305,21 @@ registry.registerPath({
     'customer session) must give `contact.email` or `contact.phone` (an Indian mobile): neither ' +
     'is 422 CONTACT_REQUIRED with `details.field` (BC-31). The cart\u2019s open session is reused; ' +
     'if its order failed, expired or was cancelled, the session lets go of it (`orderId` and ' +
-    '`orderNumber` null) so the shopper can place again (A-080).',
+    '`orderNumber` null) so the shopper can place again (A-080). A shopper with no cart, or an ' +
+    'empty one, is 422 CART_EMPTY, and no cart is opened for them (A-066 class). Two inits of one ' +
+    'cart at once answer the same session; while that session\u2019s order is being placed an init ' +
+    'is 409 CHECKOUT_PLACEMENT_IN_PROGRESS and changes nothing (A-096 class).',
   request: { body: { content: { 'application/json': { schema: checkoutInitSchema } } } },
   responses: {
     201: jsonContent(successBodySchema(checkoutSessionSchema), 'Checkout session'),
     ...commonErrorResponses,
+    409: jsonContent(
+      errorBodySchema,
+      'CHECKOUT_PLACEMENT_IN_PROGRESS: the cart\u2019s order is being placed now',
+    ),
     422: jsonContent(
       errorBodySchema,
-      'CART_NOT_CHECKOUT_READY, NOT_SERVICEABLE or CONTACT_REQUIRED (a guest with no contact)',
+      'CART_EMPTY, CART_NOT_CHECKOUT_READY, NOT_SERVICEABLE or CONTACT_REQUIRED (a guest with no contact)',
     ),
   },
 });
@@ -337,7 +344,12 @@ registry.registerPath({
   summary: 'Change the address, contact or payment method and re-quote',
   description:
     'A new delivery address the shop does not deliver to is refused here, as init refuses it: ' +
-    '422 NOT_SERVICEABLE with `details.pincode`, and nothing changes (BC-33).',
+    '422 NOT_SERVICEABLE with `details.pincode`, and nothing changes (BC-33). An amendment is ' +
+    'decided on the session as read and lands only on that version (A-092 class): of two sent at ' +
+    'once (two tabs) both land, the later decided again on what the earlier wrote (after three ' +
+    'tries 409 WRITE_CONFLICT: send it again); while the session\u2019s order is being placed it is ' +
+    '409 CHECKOUT_PLACEMENT_IN_PROGRESS and changes nothing; once the order exists, 409 ' +
+    'CHECKOUT_ALREADY_PLACED.',
   request: {
     params: checkoutSessionParamSchema,
     body: { content: { 'application/json': { schema: checkoutPatchSchema } } },
@@ -345,6 +357,10 @@ registry.registerPath({
   responses: {
     200: jsonContent(successBodySchema(checkoutSessionSchema), 'Checkout session'),
     ...commonErrorResponses,
+    409: jsonContent(
+      errorBodySchema,
+      'CHECKOUT_ALREADY_PLACED, CHECKOUT_PLACEMENT_IN_PROGRESS or WRITE_CONFLICT (send it again)',
+    ),
     422: jsonContent(errorBodySchema, 'NOT_SERVICEABLE (`details.pincode`) or VALIDATION_ERROR'),
   },
 });

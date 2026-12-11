@@ -232,7 +232,9 @@ registry.registerPath({
   summary: 'Add a configured product to the cart',
   description:
     'Lines are keyed by a deterministic lineKey, so re-adding the same configuration increments ' +
-    'the quantity. Supports `Idempotency-Key`. Adding NEVER reserves stock — that is Prompt 9.',
+    'the quantity. Supports `Idempotency-Key`. Adding NEVER reserves stock — that is Prompt 9. ' +
+    'An add refused for its product or options (404, VARIANT_NOT_RESOLVABLE, ' +
+    'CUSTOMIZATION_TOO_LARGE) opens no cart and sets no cookie (A-066 class).',
   request: { body: jsonContent(cartAddItemSchema, 'Item') },
   responses: {
     201: jsonContent(successBodySchema(cartSchema), 'Cart'),
@@ -307,12 +309,14 @@ registry.registerPath({
   summary: 'Apply a coupon',
   description:
     'Delegates to the Prompt 6 discount service; an invalid code is returned with its specific ' +
-    'rejection code and is never stored on the cart.',
+    'rejection code and is never stored on the cart. A shopper with no cart, or nothing in it, is ' +
+    '422 CART_EMPTY, and no cart is opened for them (A-066 class).',
   request: { headers: ifMatchHeaders, body: jsonContent(cartCouponSchema, 'Code') },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Coupon outcome and the re-priced cart'),
     ...staleCart,
     ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'CART_EMPTY: nothing in the cart to apply a coupon to'),
   },
 });
 
@@ -321,10 +325,14 @@ registry.registerPath({
   path: `${API_PREFIX}/cart/validate`,
   tags: ['Cart'],
   summary: 'Check the cart against stock, limits, serviceability and the coupon',
-  description: OPENS_NO_CART,
+  description:
+    `${OPENS_NO_CART} With \`autoFix=true\` the fixes are planned on the cart as read and land ` +
+    'only on that version: a cart another tab changed meanwhile is checked again as it is now, ' +
+    'and `fixes` lists what was done (A-092 class; after three tries 409 CART_CONFLICT).',
   request: { query: cartValidateQuerySchema },
   responses: {
     200: jsonContent(successBodySchema(anyObject), 'Issues, checkout readiness and any auto-fixes'),
+    ...staleCart,
     ...commonErrorResponses,
   },
 });
@@ -459,13 +467,14 @@ const lineMove = (
   summary: string,
   body?: Parameters<typeof jsonContent>[0],
   refused?: string,
+  note?: string,
 ): void => {
   registry.registerPath({
     method: 'post',
     path: `${API_PREFIX}/cart/items/{lineId}/${suffix}`,
     tags: ['Cart'],
     summary,
-    description: OPENS_NO_CART,
+    description: note ? `${OPENS_NO_CART} ${note}` : OPENS_NO_CART,
     request: {
       params: lineParamSchema,
       headers: ifMatchHeaders,
@@ -492,7 +501,10 @@ lineMove(
   'move-to-wishlist',
   'Move a line to a wishlist (the default list unless `wishlistId` is given)',
   moveToWishlistSchema,
-  'PRODUCT_UNAVAILABLE: the line’s product can no longer be bought (A-049)',
+  'PRODUCT_UNAVAILABLE: the line’s product can no longer be bought (A-049); WISHLIST_FULL',
+  'The line leaves the cart and lands on the list in one write, on the cart version the shopper ' +
+    'saw: a move refused for a stale If-Match (409 CART_CONFLICT) or by the list (WISHLIST_FULL) ' +
+    'changes neither (A-092 class).',
 );
 
 registry.registerPath({
@@ -656,6 +668,9 @@ registry.registerPath({
   path: `${API_PREFIX}/wishlists/{id}/share`,
   tags: ['Wishlist'],
   summary: 'Share a wishlist: a token for `GET /wishlists/shared/{token}`',
+  description:
+    'The list keeps one link: sharing a list that has one answers that link, and two shares at ' +
+    'once answer the same link (A-096 class). Stopping the share ends it.',
   request: { params: idParamSchema },
   responses: {
     200: jsonContent(successBodySchema(z.object({ shareToken: z.string() })), 'Share token'),

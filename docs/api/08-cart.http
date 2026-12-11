@@ -18,8 +18,9 @@ GET {{api}}/cart
 
 ### 1a. Nor does a request that finds no cart (A-066's class): validating, clearing, reordering,
 ### taking the coupon off or acknowledging prices answers as for an empty cart (a line: 404),
-### stores nothing and sets no cookie. Only adding a line, setting the pincode and applying a
-### coupon open a cart.
+### stores nothing and sets no cookie. Only adding a line and setting the pincode open a cart; an
+### add refused for its product or options, and a coupon with no cart to apply to (422
+### CART_EMPTY), open none.
 POST {{api}}/cart/validate
 
 ### 2. Find the sofa we are going to configure, and its variants.
@@ -132,7 +133,8 @@ POST {{api}}/cart/items/{{lineId}}/save-for-later
 ### 11. And bring it back.
 POST {{api}}/cart/items/{{lineId}}/move-to-cart
 
-### 12. Move it to the wishlist instead.
+### 12. Move it to the wishlist instead. One write, on the version the page saw (If-Match): a move
+### refused (409 CART_CONFLICT, WISHLIST_FULL) leaves both the cart and the list as they were.
 POST {{api}}/cart/items/{{lineId}}/move-to-wishlist
 Content-Type: application/json
 
@@ -153,7 +155,9 @@ If-Match: 0
 POST {{api}}/cart/validate
 
 ### 15. Same call with autoFix — quantities are clamped and the fixes are reported, never silent.
-### A coupon that no longer applies is taken off and named in `droppedCoupon` (BC-25).
+### A coupon that no longer applies is taken off and named in `droppedCoupon` (BC-25). The fixes
+### land only on the cart version they were planned on: a cart another tab changed meanwhile is
+### checked again as it is now (A-092's class).
 POST {{api}}/cart/validate?autoFix=true
 
 ### ------------------------------------------------------ logging in
@@ -230,7 +234,8 @@ Content-Type: application/json
 # @name oneAddress
 GET {{api}}/me/addresses/{{addressId}}
 
-### 22b. Edit it. `version` is the one last read; an older one answers 409 STALE_RESOURCE.
+### 22b. Edit it. `version` is the one last read; an older one answers 409 STALE_RESOURCE, and of
+### two edits sent from one version exactly one lands (A-092's class).
 PATCH {{api}}/me/addresses/{{addressId}}
 Content-Type: application/json
 
@@ -277,7 +282,8 @@ Content-Type: application/json
 
 { "priority": "LOW", "note": "Check the colour in daylight" }
 
-### 25d. Rename the list. `version` is the one last read; an older one answers 409 STALE_RESOURCE.
+### 25d. Rename the list. `version` is the one last read; an older one answers 409 STALE_RESOURCE,
+### and of two renames sent from one version exactly one lands (A-092's class).
 PATCH {{api}}/wishlists/{{newListId}}
 Content-Type: application/json
 
@@ -295,7 +301,7 @@ DELETE {{api}}/wishlists/{{newListId}}/items/{{itemId}}
 ### 25g. Delete the list. The default list answers 422 WISHLIST_DEFAULT.
 DELETE {{api}}/wishlists/{{newListId}}
 
-### 26. Share it.
+### 26. Share it. A list keeps one link: sharing it again, or twice at once, answers the same one.
 # @name shared
 POST {{api}}/wishlists/{{listId}}/share
 

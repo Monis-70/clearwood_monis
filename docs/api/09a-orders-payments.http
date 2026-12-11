@@ -38,6 +38,9 @@ GET {{api}}/cart
 ### be longer than the order keeps it (`contact.email` 191 characters, an address `state` 64): a
 ### longer one is 422 VALIDATION_ERROR on its path here, never a failure when the order is placed.
 ### BC-78: each `breakdown.lines[]` also says `manufacturedInHouse`, as each cart line does.
+### A shopper with no cart (or an empty one) is 422 CART_EMPTY, and no cart is opened for them
+### (A-066 class). The cart keeps one open session: two inits at once answer the same session, and
+### an init while its order is being placed is 409 CHECKOUT_PLACEMENT_IN_PROGRESS (A-096 class).
 # @name checkout
 POST {{api}}/checkout/init
 Content-Type: application/json
@@ -85,6 +88,10 @@ GET {{api}}/checkout/{{sessionId}}
 
 ### 5b. BC-36 — a note for the delivery team. The session shows it as `customerNote` (init and PATCH
 ### set it; a note sent with place replaces it), and the order copies the session's note.
+### A-092 class: an amendment lands only on the session version it was decided on. Two sent at
+### once (two tabs) both land, the later decided again on what the earlier wrote (after three tries
+### 409 WRITE_CONFLICT: send it again); one sent while the order is being placed is 409
+### CHECKOUT_PLACEMENT_IN_PROGRESS and changes nothing.
 PATCH {{api}}/checkout/{{sessionId}}
 Content-Type: application/json
 
