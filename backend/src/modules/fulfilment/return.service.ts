@@ -925,8 +925,8 @@ export const returnService = {
    * Closes the return: restocks what is resellable, then raises the refund.
    *
    * Restock comes first because it cannot fail the customer — if it goes wrong, the money still
-   * needs to go back, and stock can be corrected by hand. The refund is the part that must not be
-   * skipped.
+   * needs to go back, and the reconciliation run puts the stock back later (the Part C sweep). The
+   * refund is the part that must not be skipped.
    *
    * A-017 — it happens ONCE. The return is claimed (INSPECTED → COMPLETING) before anything moves,
    * so a second click or a retried request answers 409 instead of restocking and refunding again.
@@ -1103,10 +1103,12 @@ export const returnService = {
           { actorType: actor.actorType, actorId: actor.actorId ?? null },
         );
       } catch (error) {
-        // A restock failure must never block the refund the customer is owed.
+        // A restock failure must never block the refund the customer is owed. The Part C sweep
+        // (class 4) - the reconciliation run puts the line back later (`returnRepository.restockDue`):
+        // each line moves once, so do not adjust that stock by hand meanwhile.
         logger.error(
           { returnNumber: request.returnNumber, variantId, err: error },
-          'restock failed — return continues, stock left for manual correction',
+          'restock failed — return continues; the reconciliation run puts the units back',
         );
       }
     }

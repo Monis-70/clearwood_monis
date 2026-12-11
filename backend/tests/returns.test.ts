@@ -7,6 +7,7 @@ import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
 import { auditService } from '../src/modules/auth/audit.service';
+import { inventoryService } from '../src/modules/catalog-admin/inventory.service';
 import { fulfilmentNumberService } from '../src/modules/fulfilment/fulfilmentNumber.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
 import { shipmentService } from '../src/modules/fulfilment/shipment.service';
@@ -14,6 +15,7 @@ import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { orderService } from '../src/modules/orders/order.service';
 import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
+import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { lineTaxParts } from '../src/modules/payments/refund/refundCalculator';
 import { orderRepository } from '../src/repositories/order.repository';
@@ -348,6 +350,54 @@ describe('inspecting and completing', () => {
     });
     expect(ledger).not.toBeNull();
     expect(ledger!.delta).toBe(2);
+  });
+
+  it('finishes in the reconciliation run, once, a restock that failed at the completion (the Part C sweep, class 4)', async () => {
+    const order = await deliveredOrder(2);
+    const variantId = await variantOf(order.itemId);
+    expect(variantId).not.toBeNull();
+
+    const request = await raiseReturn(order, 2, ADMIN);
+    await approveAll(request.returnNumber);
+    await returnService.markReceived(request.returnNumber, ADMIN);
+    await returnService.inspect(
+      request.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: request.items[0]!.id,
+            qtyReceived: 2,
+            condition: 'RESELLABLE',
+            restock: true,
+          },
+        ],
+      },
+      ADMIN,
+    );
+    const before = await stockOf(variantId!);
+
+    // The stock change fails at the completion: the refund still goes, and the return completes.
+    const failing = vi
+      .spyOn(inventoryService, 'restockReturnItem')
+      .mockRejectedValueOnce(new Error('Lock wait timeout exceeded'));
+    const completed = await returnService.complete(request.returnNumber, ADMIN);
+    failing.mockRestore();
+    expect(completed.status).toBe('COMPLETED');
+    expect(completed.refundId).not.toBeNull();
+    expect(completed.items[0]!.qtyRestocked).toBe(0);
+    expect(await stockOf(variantId!)).toBe(before);
+
+    // The reconciliation run puts the units back on sale, once, however often it runs.
+    await reconciliationService.run({ limit: 50 });
+    await reconciliationService.run({ limit: 50 });
+    expect(await stockOf(variantId!)).toBe(before + 2);
+    expect((await returnService.getByNumber(request.returnNumber)).items[0]!.qtyRestocked).toBe(2);
+    expect(
+      await prisma.inventoryLedger.count({
+        where: { refType: 'ReturnRequest', refId: request.id },
+      }),
+    ).toBe(1);
   });
 
   it('does NOT restock damaged goods', async () => {

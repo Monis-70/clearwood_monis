@@ -655,7 +655,10 @@ registry.registerPath({
     'order\u2019s returns completes first. When it cannot (fewer units arrived than were approved, or ' +
     'the order\u2019s other returns or refunds changed after the approval) it is re-priced, never ' +
     'refused: it pays what is owed now, `refundedAmountPaise` says so beside the approved amount, ' +
-    'and the refund\u2019s `reasonNote` and the completion\u2019s audit row (WARNING) say why.',
+    'and the refund\u2019s `reasonNote` and the completion\u2019s audit row (WARNING) say why. A ' +
+    'line whose stock change fails does not stop the refund or the completion: the reconciliation ' +
+    'run puts its resellable units back on sale later, each once, and its `qtyRestocked` then ' +
+    'reaches `qtyReceived` (the Part C sweep, class 4).',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

@@ -17,6 +17,7 @@ import {
   refundRepository,
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
+import { returnRepository } from '../../repositories/return.repository';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import {
   decideOrderPayment,
@@ -336,12 +337,20 @@ export const reconciliationService = {
 
     // A-165 - a booked refund whose units did not all go back on sale is finished here: each line
     // goes back once, so the retry never adds a unit twice. What still fails stays on the
-    // attention queue (REFUND_NOT_RESTOCKED).
+    // attention queue (REFUND_NOT_RESTOCKED). The Part C sweep (class 4) - and so is a completed
+    // return's, whose resellable units' stock change failed at its completion (only logged then).
     await step('restocks', async () => {
       const { refundService } = await import('../payments/refund/refund.service');
       for (const due of await refundRepository.restockDue(limit)) {
         await keepAlive();
         await refundService.restock(due.id, { actorType: 'SYSTEM' });
+      }
+      const { returnService } = await import('../fulfilment/return.service');
+      for (const due of await returnRepository.restockDue(limit)) {
+        await keepAlive();
+        await returnService.restock(await returnService.getByNumber(due.returnNumber), {
+          actorType: 'SYSTEM',
+        });
       }
     });
 

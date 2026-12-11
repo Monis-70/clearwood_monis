@@ -217,6 +217,10 @@ Content-Type: application/json
 ### the order's other returns or refunds changed after the approval - it is re-priced: it pays what
 ### is owed now (`refundedAmountPaise`), and its `reasonNote` ("Return {n}: 2 of the 3 approved
 ### units arrived, so this refund is ...") and the completion's audit row (WARNING) say why.
+### A line whose stock change fails here does not stop the refund or the completion; the
+### reconciliation run (POST /admin/orders/reconcile, and every 5 minutes) puts its resellable
+### units back on sale later, each once (the Part C sweep, class 4): its `qtyRestocked` then
+### reaches `qtyReceived`. Do not adjust that stock by hand meanwhile.
 POST {{api}}/admin/returns/{{returnNumber}}/complete
 
 ### 9. The same click again: 409 RETURN_ALREADY_COMPLETING while the first runs, or

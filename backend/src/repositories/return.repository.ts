@@ -242,4 +242,29 @@ export const returnRepository = {
     const rows = await prisma.returnRequest.groupBy({ by: ['status'], _count: { _all: true } });
     return rows.map((row) => ({ status: row.status, count: row._count._all }));
   },
+
+  /**
+   * The Part C sweep (class 4, A-165's class) - completed returns with a line inspected resellable
+   * and asked back in stock whose units did not all go back on sale (its stock change failed at the
+   * completion): what the reconciliation run finishes. A made-to-order line has no stock to put
+   * back. Oldest first, a bounded batch.
+   */
+  restockDue(limit = 100): Promise<{ returnNumber: string }[]> {
+    return prisma.returnRequest.findMany({
+      where: {
+        status: 'COMPLETED',
+        items: {
+          some: {
+            condition: 'RESELLABLE',
+            restockRequested: true,
+            qtyRestocked: { lt: prisma.returnItem.fields.qtyReceived },
+            orderItem: { variantId: { not: null } },
+          },
+        },
+      },
+      select: { returnNumber: true },
+      orderBy: [{ completedAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+    });
+  },
 };
