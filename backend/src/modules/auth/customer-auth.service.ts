@@ -1012,13 +1012,17 @@ export const customerAuthService = {
       { email: customer.email, phone: customer.phone },
       'newPassword',
     );
+    const passwordHash = await passwordService.hash(input.newPassword);
 
+    // A-212 sibling (S3): the link is spent before it sets anything, so it sets one password once.
+    if (!(await verificationTokenRepository.claim(record.id))) {
+      throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
+    }
     await customerRepository.update(customer.id, {
-      passwordHash: await passwordService.hash(input.newPassword),
+      passwordHash,
       failedLoginCount: 0,
       lockedUntil: null,
     });
-    await verificationTokenRepository.consume(record.id);
     await tokenService.revokeAllForPrincipal(PRINCIPAL, customer.id, 'PASSWORD_RESET');
     // A-020: a new password lifts every sign-in cooldown on the account.
     await signInThrottleService.forgetAccount(REALM, customer.id);
@@ -1071,11 +1075,14 @@ export const customerAuthService = {
       throw new AppError(400, 'VERIFY_TOKEN_INVALID', 'This link is invalid or has expired');
     }
 
+    // A-212 sibling (S3): spent before it confirms anything, so it confirms once.
+    if (!(await verificationTokenRepository.claim(record.id))) {
+      throw new AppError(400, 'VERIFY_TOKEN_INVALID', 'This link is invalid or has expired');
+    }
     const customer = await customerRepository.update(record.principalId, {
       emailVerifiedAt: new Date(),
       status: 'ACTIVE',
     });
-    await verificationTokenRepository.consume(record.id);
 
     return toCustomerDto(customer);
   },

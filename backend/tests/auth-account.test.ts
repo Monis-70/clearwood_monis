@@ -128,6 +128,27 @@ function expectRefused(response: request.Response, code: string): void {
   expect(response.body.error.traceId).toEqual(expect.any(String));
 }
 
+/**
+ * Holds each of two requests once it has hashed its new password - by then it has read everything
+ * it decides from - until both have: they race on the same reading every time, not when timing
+ * allows.
+ */
+function bothHashFirst(): void {
+  const hash = passwordService.hash.bind(passwordService);
+  let arrived = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  vi.spyOn(passwordService, 'hash').mockImplementation(async (password: string) => {
+    const hashed = await hash(password);
+    if (arrived < 2) {
+      arrived += 1;
+      if (arrived === 2) release();
+      await gate;
+    }
+    return hashed;
+  });
+}
+
 let outbox: MockInstance<MailDriver['send']>;
 
 beforeEach(() => {
@@ -731,23 +752,6 @@ describe('changing the password (POST /auth/change-password)', () => {
     expect(await wrongTries()).toBe(1);
   });
 
-  /** Holds each change once it has hashed its new password, until both have: both read first. */
-  function bothHashFirst(): void {
-    const hash = passwordService.hash.bind(passwordService);
-    let arrived = 0;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    vi.spyOn(passwordService, 'hash').mockImplementation(async (password: string) => {
-      const hashed = await hash(password);
-      if (arrived < 2) {
-        arrived += 1;
-        if (arrived === 2) release();
-        await gate;
-      }
-      return hashed;
-    });
-  }
-
   /** Two changes sent together from one session; which password won, and the answers. */
   async function race(session: Session, bodies: [object, object], passwords: [string, string]) {
     bothHashFirst();
@@ -887,6 +891,24 @@ describe('resetting a forgotten password', () => {
     expect((await confirmEmail(confirmToken)).status).toBe(200);
     expect((await resetPassword(resetToken, NEW_PASSWORD)).status).toBe(200);
     expect((await login(session.email, NEW_PASSWORD)).status).toBe(200);
+  });
+
+  it('acts on a reset link once when it arrives twice at once (A-212 sibling)', async () => {
+    const session = await register();
+    expect((await forgotPassword(session.email)).status).toBe(200);
+    const token = await mailedToken(session.email, RESET_MAIL);
+    const passwords = ['Mango-Joinery-Teak-2027', 'Rosewood-Inlay-Craft-2028'];
+
+    bothHashFirst();
+    const answers = await Promise.all(
+      passwords.map((password) => resetPassword(token, password).then((response) => response)),
+    );
+
+    expect(answers.filter((answer) => answer.status === 200)).toHaveLength(1);
+    const won = answers.findIndex((answer) => answer.status === 200);
+    expectRefused(answers[1 - won]!, 'RESET_TOKEN_INVALID');
+    expect((await login(session.email, passwords[won]!)).status).toBe(200);
+    expect((await login(session.email, passwords[1 - won]!)).status).toBe(401);
   });
 });
 

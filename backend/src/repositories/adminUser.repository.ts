@@ -88,4 +88,20 @@ export const adminUserRepository = {
       data: { failedLoginCount: 0, lockedUntil: null, lastLoginAt: new Date(), lastLoginIp: ip },
     });
   },
+
+  /**
+   * A-212 sibling (S3): an invitee's first password makes the account ACTIVE only while it is still
+   * INVITED - one compare-and-set on its own status - so an invitee disabled while the invite was
+   * being accepted stays disabled. False: it was no longer INVITED, and nothing was written.
+   */
+  async activateInvited(
+    id: string,
+    data: Prisma.AdminUserUncheckedUpdateManyInput,
+  ): Promise<boolean> {
+    const { count } = await prisma.adminUser.updateMany({
+      where: { id, status: 'INVITED', deletedAt: null },
+      data: { ...data, status: 'ACTIVE' },
+    });
+    return count === 1;
+  },
 };

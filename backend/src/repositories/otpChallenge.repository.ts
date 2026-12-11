@@ -195,11 +195,18 @@ export const verificationTokenRepository = {
     return prisma.verificationToken.create({ data });
   },
 
-  consume(id: string): Promise<VerificationToken> {
-    return prisma.verificationToken.update({
-      where: { id },
-      data: { consumedAt: new Date() },
+  /**
+   * A-212 sibling (S3): spends a reset, invite or confirmation link once, by one compare-and-set
+   * on its own columns (unspent, unexpired), before anything it allows is written: of two requests
+   * with one link at once, one acts on it. False: another spent it first, or it expired.
+   */
+  async claim(id: string): Promise<boolean> {
+    const now = new Date();
+    const { count } = await prisma.verificationToken.updateMany({
+      where: { id, consumedAt: null, expiresAt: { gt: now } },
+      data: { consumedAt: now },
     });
+    return count === 1;
   },
 
   async invalidateOutstanding(

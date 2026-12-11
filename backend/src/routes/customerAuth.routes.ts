@@ -342,8 +342,9 @@ registry.registerPath({
   summary: 'Choose a new password with the emailed token',
   description:
     'Clears any sign-in cooldown on the account (A-020) and signs every session out. An unknown, ' +
-    'used or expired token: 400 RESET_TOKEN_INVALID. A-019: limited per client and token; unknown ' +
-    'body keys: 422.',
+    'used or expired token: 400 RESET_TOKEN_INVALID. The token is spent before it sets anything, ' +
+    'so of two requests with one token at once one sets its password and the other answers that. ' +
+    'A-019: limited per client and token; unknown body keys: 422.',
   request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),
@@ -358,8 +359,9 @@ registry.registerPath({
   tags: ['Customer auth'],
   summary: 'Confirm the email address with the emailed token',
   description:
-    'An unknown, used or expired token: 400 VERIFY_TOKEN_INVALID. A-019: limited per client and ' +
-    'token; unknown body keys: 422.',
+    'An unknown, used or expired token: 400 VERIFY_TOKEN_INVALID; the token is spent before it ' +
+    'confirms anything, so it confirms once. A-019: limited per client and token; unknown body ' +
+    'keys: 422.',
   request: { body: { content: { 'application/json': { schema: emailVerifySchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ customer: customerSchema })), 'Confirmed'),

@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { DEV_ADMIN_PASSWORD, env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
@@ -1195,6 +1195,98 @@ describe('admin invites', () => {
     } finally {
       send.mockRestore();
     }
+  });
+
+  describe('when an invite is accepted at the same moment as something else (A-212 sibling)', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** Invites `email` as a CONTENT_MANAGER: the token mailed, the invitee's id, the inviter. */
+    async function invite(email: string) {
+      await createAdmin('inviter@clearwood.local', 'ADMIN');
+      const inviter = await loginAs('inviter@clearwood.local');
+      const send = vi.spyOn(mailer, 'send');
+      const created = await request(app)
+        .post('/api/v1/admin/users')
+        .set(bearer(inviter.accessToken))
+        .send({ email, name: 'Invited Person', roleCodes: ['CONTENT_MANAGER'] });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const message = send.mock.calls.map(([sent]) => sent).find((sent) => sent.to === email);
+      send.mockRestore();
+      const token = message?.text?.trim().split('\n').at(-1) ?? '';
+      expect(token.length).toBeGreaterThan(20);
+      return { token, id: created.body.data.id as string, inviter };
+    }
+
+    /**
+     * Holds the first `count` requests once each has hashed its new password - by then it has read
+     * everything it decides from - until they all have (`reached`), then until `go`.
+     */
+    function holdAfterHashing(count: number) {
+      const hash = passwordService.hash.bind(passwordService);
+      let arrived = 0;
+      let allArrived!: () => void;
+      const reached = new Promise<void>((resolve) => (allArrived = resolve));
+      let go!: () => void;
+      const gate = new Promise<void>((resolve) => (go = resolve));
+      vi.spyOn(passwordService, 'hash').mockImplementation(async (password: string) => {
+        const hashed = await hash(password);
+        if (arrived < count) {
+          arrived += 1;
+          if (arrived === count) allArrived();
+          await gate;
+        }
+        return hashed;
+      });
+      return { reached, go };
+    }
+
+    const accept = (token: string, newPassword: string) =>
+      request(app)
+        .post('/api/v1/admin/auth/reset-password')
+        .send({ token, newPassword })
+        .then((response) => response);
+
+    it('lets one of two acceptances of one invite through', async () => {
+      const email = 'invitee-twice@clearwood.local';
+      const { token } = await invite(email);
+      const passwords = ['Invited-Teak-2031', 'Invited-Sal-2032'];
+
+      const held = holdAfterHashing(2);
+      const answers = Promise.all(passwords.map((password) => accept(token, password)));
+      await held.reached;
+      held.go();
+      const [first, second] = await answers;
+
+      expect([first!.status, second!.status].sort()).toEqual([200, 400]);
+      const won = first!.status === 200 ? 0 : 1;
+      expect((won === 0 ? second : first)!.body.error.code).toBe('RESET_TOKEN_INVALID');
+      expect((await loginAs(email, passwords[won]!)).response.status).toBe(200);
+      expect((await loginAs(email, passwords[1 - won]!)).response.status).toBe(401);
+    });
+
+    it('does not bring back an invitee disabled while their invite was being accepted', async () => {
+      const email = 'invitee-disabled@clearwood.local';
+      const { token, id, inviter } = await invite(email);
+
+      const held = holdAfterHashing(1);
+      const accepting = accept(token, 'Invited-Teak-2031');
+      await held.reached;
+      const disabled = await request(app)
+        .patch(`/api/v1/admin/users/${id}`)
+        .set(bearer(inviter.accessToken))
+        .send({ status: 'DISABLED' });
+      expect(disabled.status, JSON.stringify(disabled.body)).toBe(200);
+      held.go();
+      const accepted = await accepting;
+
+      expect(accepted.status).toBe(400);
+      expect(accepted.body.error.code).toBe('RESET_TOKEN_INVALID');
+      expect(await prisma.adminUser.findUniqueOrThrow({ where: { id } })).toMatchObject({
+        status: 'DISABLED',
+      });
+    });
   });
 });
 

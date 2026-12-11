@@ -342,7 +342,10 @@ registry.registerPath({
   description:
     'Clears any sign-in cooldown on the account (A-020) and `mustChangePassword`, activates an ' +
     'invited account and signs every session out. An unknown, used or expired token: 400 ' +
-    'RESET_TOKEN_INVALID. A-019: limited per client and token; unknown body keys: 422.',
+    'RESET_TOKEN_INVALID. The token is spent before it sets anything, so of two requests with one ' +
+    'token at once one lands and the other answers that; an invitee disabled while the invite was ' +
+    'being accepted stays disabled (400 RESET_TOKEN_INVALID). A-019: limited per client and token; ' +
+    'unknown body keys: 422.',
   request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),

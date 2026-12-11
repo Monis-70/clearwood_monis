@@ -481,7 +481,9 @@ export const adminAuthService = {
   /**
    * Completes both a password reset and an invite: `adminUserService.create` issues ADMIN_INVITE
    * tokens and tells the invitee to use them here. An invite is only good while the account is
-   * still INVITED, so an old invite cannot be replayed as a reset later.
+   * still INVITED, so an old invite cannot be replayed as a reset later. A-212 sibling (S3): the
+   * token is spent by compare-and-set before anything is written, and an invited account becomes
+   * ACTIVE only while it is still INVITED.
    */
   async resetPassword(req: Request, input: { token: string; newPassword: string }): Promise<void> {
     const record = await verificationTokenRepository.findByHash(
@@ -508,17 +510,25 @@ export const adminAuthService = {
       { email: user.email, phone: user.phone },
       'newPassword',
     );
-
-    await adminUserRepository.update(user.id, {
+    const changed = {
       passwordHash: await passwordService.hash(input.newPassword),
       passwordChangedAt: new Date(),
       mustChangePassword: false,
       failedLoginCount: 0,
       lockedUntil: null,
-      ...(user.status === 'INVITED' ? { status: 'ACTIVE' } : {}),
-    });
+    };
 
-    await verificationTokenRepository.consume(record.id);
+    // A-212 sibling (S3): the link is spent before it sets anything, so it sets one password once.
+    if (!(await verificationTokenRepository.claim(record.id))) {
+      throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
+    }
+    if (user.status !== 'INVITED') {
+      await adminUserRepository.update(user.id, changed);
+    } else if (!(await adminUserRepository.activateInvited(user.id, changed))) {
+      // Disabled (or otherwise moved on) while the invite was being accepted: it stays that way.
+      throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
+    }
+
     await tokenService.revokeAllForPrincipal(PRINCIPAL, user.id, 'PASSWORD_RESET');
     // A-020: a new password lifts every sign-in cooldown on the account.
     await signInThrottleService.forgetAccount(REALM, user.id);
