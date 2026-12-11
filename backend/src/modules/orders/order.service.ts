@@ -59,13 +59,15 @@ import {
   splitAllocationRepository,
 } from '../../repositories/payment.repository';
 import { returnRepository, type ReturnWithDetail } from '../../repositories/return.repository';
+import { shipmentRepository } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
 import { type StatusActor } from '../auth/audit.service';
 import { inventoryService } from '../catalog-admin/inventory.service';
 import { invoiceable } from '../documents/invoiceRules';
 import { returnService } from '../fulfilment/return.service';
 import { returnRefundReference, unitsHeld } from '../fulfilment/returnStateMachine';
-import { shipmentService } from '../fulfilment/shipment.service';
+import { shipmentService, type Actor as ShipmentActor } from '../fulfilment/shipment.service';
+import { isVoid } from '../fulfilment/shipmentStateMachine';
 import { codCollectionRefusal } from '../payments/codCollection.service';
 import { refundAllowedActions } from '../payments/paymentStates';
 import { paymentSettingsService } from '../payments/paymentSettings.service';
@@ -307,6 +309,62 @@ function windowClosedMessage(hours: number): string {
     ? `Orders can be cancelled online within ${hours} hours of being placed, and this one is past ` +
         'that. Contact us and we will help.'
     : 'Orders cannot be cancelled online. Contact us and we will help.';
+}
+
+/** Parcels no courier holds yet: packed by us (or still being packed) and booked with nobody. */
+const UNBOOKED_PARCEL_STATUSES: readonly string[] = ['DRAFT', 'READY'];
+
+/**
+ * The Part C sweep (class 1, S1) - a cancelled order's parcels that no courier holds yet (a DRAFT,
+ * or one packed READY without a docket) are packed for nobody now: each is cancelled with the
+ * order, in its transaction, through the parcel's own compare-and-set (its timeline entry and its
+ * audit row), so nobody books or ships the goods of a cancelled order, whose sold units went back
+ * on sale with it (A-039) and whose money is refunded. A parcel a courier already holds means the
+ * order left us after all (its status lagged): the cancel is refused as dispatched, and nothing is
+ * written. Read after the cancel's compare-and-set took the order's row, which every parcel move
+ * locks first, so no parcel moves meanwhile.
+ */
+async function cancelUnbookedParcelsIn(
+  tx: OutboxTx,
+  order: OrderWithDetail,
+  actor: ShipmentActor,
+  reason: string,
+): Promise<void> {
+  for (const parcel of await shipmentRepository.listForOrder(order.id, tx)) {
+    if (parcel.direction !== 'FORWARD' || isVoid(parcel.status)) continue;
+
+    const unbooked =
+      UNBOOKED_PARCEL_STATUSES.includes(parcel.status) &&
+      !parcel.awbNumber &&
+      !parcel.providerShipmentId;
+    if (!unbooked) {
+      throw new AppError(409, 'ORDER_NOT_CANCELLABLE', NOT_CANCELLABLE_MESSAGE.DISPATCHED, {
+        status: order.status,
+        reason: 'DISPATCHED',
+        cancellable: CANCELLABLE_STATUSES,
+        shipmentId: parcel.id,
+        shipmentNumber: parcel.shipmentNumber,
+      });
+    }
+
+    const step = await shipmentService.moveIn(tx, parcel, 'CANCELLED', {
+      actor,
+      data: { cancelReason: reason },
+      audit: { cancelReason: reason, orderCancelled: order.orderNumber },
+      event: {
+        description: `Shipment cancelled with order ${order.orderNumber}: ${reason}`,
+        isCustomerVisible: true,
+      },
+    });
+    if (!step) {
+      throw new AppError(
+        409,
+        'ORDER_CHANGED',
+        'This order changed while you were working on it — reload and try again',
+        { shipmentNumber: parcel.shipmentNumber, actual: parcel.status },
+      );
+    }
+  }
 }
 
 /** What `shopperRefund` reads of a refund. */
@@ -657,6 +715,22 @@ export const orderService = {
       // and no refund of it still to restock puts them back again (the Phase 3 sweep). A-129:
       // each returned variant is announced in that transaction too.
       within: async (tx) => {
+        // The Part C sweep (class 1) - a parcel drafted for the order goes with it.
+        await cancelUnbookedParcelsIn(
+          tx,
+          order,
+          {
+            actorType:
+              actor.actorType === 'ADMIN' || actor.actorType === 'CUSTOMER'
+                ? actor.actorType
+                : 'SYSTEM',
+            actorId: actor.actorId ?? null,
+            actorName: actor.actorName,
+            actorEmail: actor.actorEmail,
+            request: actor.request,
+          },
+          input.reason,
+        );
         await inventoryService.returnSold(
           tx,
           order.id,

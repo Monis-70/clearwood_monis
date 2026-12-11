@@ -253,6 +253,11 @@ Content-Type: application/json
 ### without it, both stay the team's, also once the cancellation's refund is paid (its own
 ### CANCELLED -> CANCELLED entry says what went back). An order staff cancelled before this release
 ### (its CANCELLED entry written as SYSTEM, with no mark) shows the customer neither.
+### The Part C sweep (class 1): a parcel drafted for the order that no courier holds yet (DRAFT, or
+### READY without a docket) is cancelled with it, in the same transaction (its `cancelReason` the
+### cancel's `reason`, a timeline entry, an audit row): GET /admin/shipments/{n} then answers it
+### CANCELLED with no `allowedActions`, and moving it answers 409 SHIPMENT_TRANSITION_INVALID. A
+### live parcel a courier holds answers 409 ORDER_NOT_CANCELLABLE, reason DISPATCHED, naming it.
 @otherOrderId = paste-another-paid-order-id
 
 POST {{api}}/admin/orders/{{otherOrderId}}/cancel

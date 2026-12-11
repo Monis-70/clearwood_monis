@@ -2206,6 +2206,108 @@ describe('cancellation', () => {
       });
     }
   });
+
+  /** The hand-arranged courier and the warehouse a parcel is drafted from. */
+  async function handShipping(): Promise<void> {
+    if (!(await shippingProviderRepository.findByCode('MANUAL'))) {
+      await shippingProviderRepository.create({
+        code: 'MANUAL',
+        name: 'Own truck',
+        driver: 'manual',
+        isActive: true,
+        isDefault: true,
+      });
+    }
+    if (!(await pickupLocationRepository.findByCode('MAIN'))) {
+      await pickupLocationRepository.create({
+        code: 'MAIN',
+        name: 'Main warehouse',
+        contactName: 'Dispatch',
+        phone: '919810000010',
+        line1: '1 Industrial Estate',
+        city: 'Mumbai',
+        state: 'Maharashtra',
+        stateCode: 'MH',
+        pincode: '400001',
+        isActive: true,
+        isDefault: true,
+      });
+    }
+  }
+
+  /** A paid order with a parcel drafted for all of it: still cancellable, nothing left with a courier. */
+  async function paidWithDraft(): Promise<{ order: PlacedOrder; shipmentNumber: string }> {
+    await handShipping();
+    const order = await placeOrder({ slug: 'arjun-wingback-lounge-chair', contact: newGuest() });
+    expect((await payFor(order)).status).toBe(200);
+    const drafted = await as(superAdmin)
+      .post(`${API}/admin/orders/${encodeURIComponent(order.orderNumber)}/shipments`)
+      .set('Idempotency-Key', randomUUID())
+      .send({ manual: true });
+    expect(drafted.status, JSON.stringify(drafted.body)).toBe(201);
+    expect(drafted.body.data.status).toBe('DRAFT');
+    return { order, shipmentNumber: drafted.body.data.shipmentNumber as string };
+  }
+
+  const parcelPath = (shipmentNumber: string) =>
+    `${API}/admin/shipments/${encodeURIComponent(shipmentNumber)}`;
+
+  it('cancels the parcel drafted for the order with it, so nobody books or ships it (the Part C sweep, class 1)', async () => {
+    const { order, shipmentNumber } = await paidWithDraft();
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('PROCESSING');
+
+    const cancelled = await as(superAdmin)
+      .post(`${API}/admin/orders/${order.orderId}/cancel`)
+      .send({ reason: 'CUSTOMER_REQUEST' });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    expect(cancelled.body.data.status).toBe('CANCELLED');
+
+    // The draft went with the order, in its transaction: cancelled, audited as a warning, and
+    // offered nothing more.
+    const parcel = await as(superAdmin).get(parcelPath(shipmentNumber));
+    expect(parcel.status, JSON.stringify(parcel.body)).toBe(200);
+    expect(parcel.body.data).toMatchObject({ status: 'CANCELLED', allowedActions: [] });
+    const audited = await prisma.auditLog.findMany({
+      where: { entity: 'Shipment', entityId: parcel.body.data.id as string, severity: 'WARNING' },
+      select: { actorType: true, changesJson: true },
+    });
+    expect(audited).toHaveLength(1);
+    expect(audited[0]!.actorType).toBe('ADMIN_USER');
+    expect(JSON.parse(audited[0]!.changesJson!)).toMatchObject({
+      before: { status: 'DRAFT' },
+      after: { status: 'CANCELLED' },
+    });
+
+    // Packing or booking the goods of the cancelled order is refused.
+    const packed = await as(superAdmin)
+      .post(`${parcelPath(shipmentNumber)}/status`)
+      .send({ status: 'READY', isCustomerVisible: true });
+    expect(packed.status, JSON.stringify(packed.body)).toBe(409);
+    expect(packed.body.error.code).toBe('SHIPMENT_TRANSITION_INVALID');
+    expect((await orderRepository.findById(order.orderId))!.status).toBe('CANCELLED');
+  });
+
+  it('either cancels the order with its draft or packs the draft, never both, when they race (the Part C sweep, class 1)', async () => {
+    const { order, shipmentNumber } = await paidWithDraft();
+
+    const [cancel, pack] = await Promise.all([
+      as(superAdmin)
+        .post(`${API}/admin/orders/${order.orderId}/cancel`)
+        .send({ reason: 'CUSTOMER_REQUEST' }),
+      as(superAdmin)
+        .post(`${parcelPath(shipmentNumber)}/status`)
+        .send({ status: 'READY', isCustomerVisible: true }),
+    ]);
+
+    const orderNow = (await orderRepository.findById(order.orderId))!.status;
+    const parcelNow = (await prisma.shipment.findUniqueOrThrow({ where: { shipmentNumber } }))
+      .status;
+    // Exactly one of them landed; the other was refused with what it lost to.
+    expect([cancel.status, pack.status].sort()).toEqual([200, 409]);
+    expect([orderNow, parcelNow]).toEqual(
+      cancel.status === 200 ? ['CANCELLED', 'CANCELLED'] : ['READY_TO_SHIP', 'READY'],
+    );
+  });
 });
 
 /* ------------------------ A-030: the status endpoint never ends an order */

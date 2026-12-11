@@ -686,13 +686,19 @@ registry.registerPath({
     'The same rule and effects as the customer\u2019s cancel, without the cancellation window. ' +
     'A-200: the cancellation is always on the customer\u2019s timeline, never naming who made it; ' +
     'its `reason` and `note` reach the customer (the entry\u2019s `note`, the order\u2019s ' +
-    '`cancelReason`) only with `isCustomerVisible: true`.',
+    '`cancelReason`) only with `isCustomerVisible: true`. Either cancel takes with it, in its ' +
+    'transaction, every parcel drafted for the order that no courier holds yet (DRAFT, or READY ' +
+    'without a docket): each is CANCELLED with its `cancelReason` the cancel\u2019s `reason`, its ' +
+    'timeline entry and its audit row (WARNING), so nobody books or ships it (the Part C sweep, ' +
+    'class 1). A live parcel a courier holds answers 409 ORDER_NOT_CANCELLABLE, reason ' +
+    'DISPATCHED, naming it (`shipmentId`, `shipmentNumber`), and nothing changes.',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: adminOrderCancelSchema } } },
   },
   responses: {
     200: jsonContent(successBodySchema(orderSchema), 'Order'),
+    409: jsonContent(errorBodySchema, 'ORDER_NOT_CANCELLABLE, ORDER_CHANGED'),
     ...commonErrorResponses,
   },
 });
