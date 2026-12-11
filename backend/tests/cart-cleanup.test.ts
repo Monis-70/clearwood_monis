@@ -15,6 +15,7 @@ import { passwordService } from '../src/modules/auth/password.service';
 import { cartRepository } from '../src/repositories/cart.repository';
 import { maintenanceTaskRepository } from '../src/repositories/maintenanceTask.repository';
 
+import { placeAndPayOrder } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -511,11 +512,6 @@ describe('a cart no one can open any more is deleted past its retention (S8)', (
     const unlinked = await cartAt({ status: 'ABANDONED', at: old });
 
     const recent = await cartAt({ status: 'EXPIRED', sessionId: `s8-r-${TAG}`, at: ago(40 * DAY) });
-    const converted = await cartAt({
-      status: 'CONVERTED',
-      sessionId: `s8-c-${TAG}`,
-      at: ago(400 * DAY),
-    });
     const customers = await cartAt({
       status: 'ABANDONED',
       customerId: `s8-customer-${TAG}`,
@@ -528,7 +524,58 @@ describe('a cart no one can open any more is deleted past its retention (S8)', (
     expect(run.result).toMatchObject({ failed: 0, unfinished: false });
     expect((run.result as { deleted: number }).deleted).toBeGreaterThanOrEqual(3);
     for (const gone of [expired, merged, unlinked]) expect(await stored(gone.id)).toBe(false);
-    for (const kept of [recent, converted, customers]) expect(await stored(kept.id)).toBe(true);
+    for (const kept of [recent, customers]) expect(await stored(kept.id)).toBe(true);
+  });
+
+  it('deletes a converted cart past its retention, counted first by a dry run, and its order reads unchanged (A-254)', async () => {
+    const paid = await placeAndPayOrder({ slug: 'bindu-side-table', qty: 1 });
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: paid.orderId } });
+    expect(order.cartId).not.toBeNull();
+    const cartId = order.cartId!;
+    expect(await prisma.cart.findUniqueOrThrow({ where: { id: cartId } })).toMatchObject({
+      status: 'CONVERTED',
+      convertedOrderId: order.id,
+      activeOwnerKey: null,
+    });
+    expect(await stored(cartId)).toBe(true);
+    // Converted longer ago than the retention, and older than any cart the earlier runs left.
+    await goneFor(cartId, 1_000 * DAY);
+    // A customer's converted cart goes too: the account's next cart is another one.
+    const customers = await cartAt({
+      status: 'CONVERTED',
+      customerId: `a254-customer-${TAG}`,
+      at: ago(999 * DAY),
+    });
+    const recent = await cartAt({
+      status: 'CONVERTED',
+      sessionId: `a254-r-${TAG}`,
+      at: ago((env.RETENTION_ANALYTICS_DAYS - 1) * DAY),
+    });
+    const before = await admin.get(`/orders/${order.id}`);
+    expect(before.status, JSON.stringify(before.body)).toBe(200);
+    expect(before.body.data).toMatchObject({ id: order.id, orderNumber: paid.orderNumber });
+
+    const dry = await admin.post('/carts/cleanup', { dryRun: true });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    const preview = dry.body.data as CartCleanupReportDto & {
+      deleted: number;
+      sample: { deleted: string[] };
+    };
+    expect(preview.deleted).toBeGreaterThanOrEqual(2);
+    expect(preview.sample.deleted.slice(0, 2)).toEqual([cartId, customers.id]);
+    expect(await stored(cartId)).toBe(true);
+
+    const real = await admin.post('/carts/cleanup', {});
+    expect(real.status, JSON.stringify(real.body)).toBe(200);
+    expect(real.body.data).toEqual({ ...preview, dryRun: false });
+    expect(await stored(cartId)).toBe(false);
+    expect(await stored(customers.id)).toBe(false);
+    expect(await stored(recent.id)).toBe(true);
+
+    const after = await admin.get(`/orders/${order.id}`);
+    expect(after.status, JSON.stringify(after.body)).toBe(200);
+    expect(after.body.data).toEqual(before.body.data);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toEqual(order);
   });
 
   it('never deletes a cart inside the guest window, however short the analytics retention', async () => {

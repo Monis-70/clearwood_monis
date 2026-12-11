@@ -6,6 +6,7 @@ import { logger } from '../../config/logger';
 import {
   cartRepository,
   FINISHED_CART_STATUSES,
+  isPastUse,
   type CartCursor,
   type IdleCart,
 } from '../../repositories/cart.repository';
@@ -24,12 +25,14 @@ import { GUEST_ACTIVITY_STEP_MS, guestSessionsIdleBefore } from './cartIdentity'
  * again. A customer's cart never expires because it is idle. A guest's expires (its key released)
  * only once no browser can open it: nothing of its guest session - a cart, a list, an item, a
  * product viewed - was stored for the cookie's lifetime (`CART_GUEST_TTL_DAYS`) and a day, the
- * rule the retention purge reads (A-114). A CONVERTED cart is never touched: it is the history
- * behind an order.
+ * rule the retention purge reads (A-114). A CONVERTED cart is never marked: it is the cart an order
+ * was placed from.
  *
  * S8 - a cart no one can open any more (EXPIRED, MERGED into an account at sign-in, or unlinked
  * when its account was closed) is deleted with its lines and events `RETENTION_ANALYTICS_DAYS`
- * after its last change: the abandonment figures read it until then. Never one changed inside the
+ * after its last change: the abandonment figures read it until then. A-254 - so is a CONVERTED
+ * cart, a guest's or a customer's, `RETENTION_ANALYTICS_DAYS` after its conversion: its order holds
+ * its own lines and addresses and is the record of what was bought. Never one changed inside the
  * guest window, however short that retention: the retention purge reads a guest's carts as the
  * session's activity before it forgets that guest's lists and views (A-114).
  *
@@ -240,8 +243,7 @@ export const cartExpiryService = {
 
       await eachIdlePage(FINISHED_CART_STATUSES, deleteBefore, options, async (page) => {
         for (const cart of page) {
-          if (cart.customerId !== null || cart.activeOwnerKey !== null) continue;
-          if (cart.updatedAt >= deleteBefore) continue;
+          if (!isPastUse(cart) || cart.updatedAt >= deleteBefore) continue;
           if (await attempt(cart.id, () => cartRepository.deleteFinished(cart.id, deleteBefore))) {
             run.deleted += 1;
             counted.deleted.add(cart);

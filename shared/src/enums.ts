@@ -1408,7 +1408,11 @@ export const isRuleMatchMode = guard(RULE_MATCH_MODES);
 
 /* ------------------------------------------- cart, wishlist, address (P8) */
 
-/** A cart is MERGED into another, CONVERTED to an order, or aged out. It is never deleted. */
+/**
+ * A cart is MERGED into another, CONVERTED to an order, or aged out (ABANDONED while idle, EXPIRED
+ * once no browser can open it). A cart no one can open any more is deleted past its retention (S8;
+ * a CONVERTED one after its conversion, A-254): its order is the record.
+ */
 export const CART_STATUSES = ['ACTIVE', 'MERGED', 'CONVERTED', 'ABANDONED', 'EXPIRED'] as const;
 export type CartStatus = (typeof CART_STATUSES)[number];
 export const CartStatus = enumFrom(CART_STATUSES);

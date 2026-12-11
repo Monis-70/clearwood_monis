@@ -36,7 +36,8 @@ import { canonicalKeyOf, hashCustomization } from './lineKey';
  *  - the customer's coupon wins if it is still valid; otherwise the guest's is tried; otherwise the
  *    cart ends up with no coupon and a reason;
  *  - the most recently set pincode survives;
- *  - the guest cart is marked MERGED with `mergedIntoCartId` and is NEVER deleted.
+ *  - the guest cart is marked MERGED with `mergedIntoCartId`, never deleted by the merge; the cart
+ *    clean-up deletes it `RETENTION_ANALYTICS_DAYS` after its last change (S8).
  *
  * Idempotent: running it twice produces the same cart, because the second run finds no guest cart
  * (the first released its owner key) and returns a no-op report. A guest cart the clean-up marked

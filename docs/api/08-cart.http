@@ -350,7 +350,9 @@ GET {{api}}/admin/wishlists/stats
 ### marked ABANDONED and stays its owner's; a guest's is EXPIRED once no browser can open it (its
 ### session stored nothing for CART_GUEST_TTL_DAYS and a day); a customer's never expires (A-051).
 ### A cart no one can open any more (EXPIRED, MERGED, unlinked from a closed account) is deleted
-### with its lines and events RETENTION_ANALYTICS_DAYS after its last change (S8, `deleted`).
+### with its lines and events RETENTION_ANALYTICS_DAYS after its last change (S8, `deleted`); a
+### CONVERTED cart, a guest's or a customer's, RETENTION_ANALYTICS_DAYS after its conversion
+### (A-254): its order is the record and reads as before.
 ### DEPRECATED (A-172): POST /admin/jobs { "kind": "carts.cleanup" } runs the same work
 ### (11-admin-jobs.http); this route is removed after the admin's final pass (Phase 8).
 POST {{api}}/admin/carts/cleanup

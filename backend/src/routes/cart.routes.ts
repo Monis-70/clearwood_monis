@@ -856,7 +856,9 @@ registry.registerPath({
     'viewed) was stored for `expireGuestAfterDays` (default `CART_GUEST_TTL_DAYS`) and a day. ' +
     'S8: a cart no one can open any more (EXPIRED, MERGED into an account at sign-in, or ' +
     'unlinked from a closed account) is deleted with its lines and events ' +
-    '`RETENTION_ANALYTICS_DAYS` after its last change (`deleted`); a CONVERTED cart is kept. ' +
+    '`RETENTION_ANALYTICS_DAYS` after its last change (`deleted`); so is a CONVERTED cart, a ' +
+    "guest's or a customer's, `RETENTION_ANALYTICS_DAYS` after its conversion (A-254): its order " +
+    'is the record, and reads as before. ' +
     "A threshold shorter than the server's own is 422 VALIDATION_ERROR with `details.field` and " +
     '`details.min`. `dryRun: true` changes nothing and answers the counts the real run would ' +
     'report now, with up to 10 of the carts of each (`sample`, oldest first). ' +

@@ -359,7 +359,8 @@ export interface CartCleanupReportDto {
   expired: number;
   /**
    * S8 - carts no one can open any more (EXPIRED, MERGED, or unlinked from a closed account)
-   * deleted with their lines and events, `RETENTION_ANALYTICS_DAYS` after their last change.
+   * deleted with their lines and events, `RETENTION_ANALYTICS_DAYS` after their last change; and
+   * CONVERTED carts, `RETENTION_ANALYTICS_DAYS` after their conversion (A-254).
    */
   deleted?: number;
   /** A-172 - true when nothing was changed: the counts are what a run would change now. */

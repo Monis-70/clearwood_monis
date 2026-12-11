@@ -59,14 +59,32 @@ export const OWNED_CART_STATUSES = ['ACTIVE', 'ABANDONED'] as const satisfies re
 
 /**
  * S8 - the statuses of a cart no one can open once it holds no owner key: EXPIRED, MERGED into an
- * account at sign-in, or ABANDONED and unlinked when its account was closed. A CONVERTED cart is
- * the history behind an order and is never among them.
+ * account at sign-in, or ABANDONED and unlinked when its account was closed - a guest's (no
+ * customer) - and CONVERTED, anyone's: its order is the record of what was bought (A-254).
  */
 export const FINISHED_CART_STATUSES = [
   'EXPIRED',
   'MERGED',
   'ABANDONED',
+  'CONVERTED',
 ] as const satisfies readonly CartStatus[];
+
+/**
+ * S8 - whether a cart is one no one can open any more, as the clean-up deletes them: finished, with
+ * no owner key, and a guest's unless it was converted (a customer's converted cart is history the
+ * order holds; any other cart of a customer's stays theirs while the account is open).
+ */
+export function isPastUse(cart: {
+  status: string;
+  customerId: string | null;
+  activeOwnerKey: string | null;
+}): boolean {
+  return (
+    (FINISHED_CART_STATUSES as readonly string[]).includes(cart.status) &&
+    cart.activeOwnerKey === null &&
+    (cart.customerId === null || cart.status === 'CONVERTED')
+  );
+}
 
 /** A-116 - what the clean-up decides a cart on. */
 const IDLE_CART = {
@@ -410,17 +428,19 @@ export const cartRepository = {
   },
 
   /**
-   * S8 - a guest's cart no one can open any more (no customer, no owner key, finished) deleted
-   * with its lines and events (the foreign keys cascade), only while it is unchanged since
-   * `before`. False when it no longer qualified.
+   * S8 - a cart no one can open any more (`isPastUse`: finished, no owner key, a guest's unless
+   * converted) deleted with its lines and events (the foreign keys cascade), only while it is
+   * unchanged since `before`. A converted cart's order holds its own lines and addresses and points
+   * at the cart by a plain column, so the order reads as it did (A-254). False when the cart no
+   * longer qualified.
    */
   async deleteFinished(id: string, before: Date): Promise<boolean> {
     const { count } = await prisma.cart.deleteMany({
       where: {
         id,
-        customerId: null,
-        activeOwnerKey: null,
         status: { in: [...FINISHED_CART_STATUSES] },
+        activeOwnerKey: null,
+        OR: [{ customerId: null }, { status: 'CONVERTED' }],
         updatedAt: { lt: before },
       },
     });

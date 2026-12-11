@@ -243,7 +243,8 @@ export type CartCleanupJobInput = Pick<
  * E3 (A-028's cart part, A-051, A-116) - the cart clean-up (src/modules/cart/cartExpiry.service.ts):
  * carts with lines idle past CART_ABANDON_AFTER_HOURS are marked ABANDONED and stay their owners',
  * guests' carts no browser can open any more are marked EXPIRED, and (S8) carts no one can open any
- * more are deleted RETENTION_ANALYTICS_DAYS after their last change; in cursor pages of the batch,
+ * more are deleted RETENTION_ANALYTICS_DAYS after their last change, converted ones after their
+ * conversion (A-254); in cursor pages of the batch,
  * each cart in its own transaction. A run stops taking pages half a minute before its timeout and
  * leaves the rest for the next hour. The admin's run (`POST /admin/carts/cleanup`, the job form's
  * `carts.cleanup`) takes the same lease: while one runs, the other is refused. A dry run holds the

@@ -219,7 +219,7 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'Cart',
     class: 'CUSTOMER',
     retention:
-      "a customer's: kept while the account is open - idle, it is marked ABANDONED and stays theirs (A-051) - and unlinked when the account is closed. A guest's: while their browser can open it, then EXPIRED (CART_GUEST_TTL_DAYS (30) and a day after its guest session last stored anything). A cart no one can open any more - EXPIRED, MERGED into an account at sign-in, or unlinked from a closed account - is deleted with its lines and events RETENTION_ANALYTICS_DAYS (180) after its last change, never inside the guest window; a CONVERTED cart is kept, the history behind its order",
+      "a customer's: kept while the account is open - idle, it is marked ABANDONED and stays theirs (A-051) - and unlinked when the account is closed. A guest's: while their browser can open it, then EXPIRED (CART_GUEST_TTL_DAYS (30) and a day after its guest session last stored anything). A cart no one can open any more - EXPIRED, MERGED into an account at sign-in, or unlinked from a closed account - is deleted with its lines and events RETENTION_ANALYTICS_DAYS (180) after its last change, never inside the guest window; a CONVERTED cart, a guest's or a customer's, the same RETENTION_ANALYTICS_DAYS (180) after its conversion: its order is the record (A-254)",
     enforcedBy: `the ${CART_CLEANUP_JOB} job (E3); account closure (BC-29) unlinks a customer's`,
     jobs: [CART_CLEANUP_JOB],
   },

@@ -86,7 +86,8 @@ X-CSRF-Token: {{csrf}}
 
 ### 4e. Then for real, with the same thresholds: idle carts are marked ABANDONED (their owners keep
 ### them; their next change makes them ACTIVE again), guests' carts no browser can open EXPIRED,
-### and carts no one can open any more deleted RETENTION_ANALYTICS_DAYS after their last change.
+### and carts no one can open any more deleted RETENTION_ANALYTICS_DAYS after their last change
+### (converted carts after their conversion, A-254).
 ### It replaces POST {{admin}}/carts/cleanup, DEPRECATED (removed after the admin's final pass,
 ### Phase 8). FAILED: CART_CLEANUP_RUNNING (the hourly run is doing it now: start it again in a few
 ### minutes), CART_CLEANUP_INCOMPLETE (`result.failed` carts could not be changed; the hourly run
