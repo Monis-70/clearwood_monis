@@ -145,6 +145,44 @@ async function refuseWhileReturnOpen(
 }
 
 /**
+ * The Part C sweep (class 1; A-048's class) - an order with a live forward parcel follows its
+ * parcels (A-084, `deriveOrderStatus`). Set by hand it could say "Delivered" with the parcel still
+ * on its way, and nothing would put it right: no step leads back from DELIVERED, so a parcel that
+ * came back would leave it delivered, and the customer's "out for delivery" and "delivered"
+ * messages follow the order's own moves, so neither would ever be sent. Staff move the parcel
+ * instead and the order moves with it (a parcel moved to the status it has repairs an order left
+ * behind). Asked in the change's transaction, after its compare-and-set took the order's row, which
+ * every parcel move locks first: a parcel drafted meanwhile is seen. Once none of its parcels is
+ * live (cancelled, back with us, lost), the order is staff's to move again (goods delivered by
+ * hand); one a return holds is its returns' (`refuseWhileReturnOpen`).
+ */
+async function refuseWhileParcelLive(
+  tx: OutboxTx,
+  orderId: string,
+  from: OrderStatus,
+  to: OrderStatus,
+): Promise<void> {
+  const parcel = await shipmentRepository.liveForwardParcel(orderId, tx);
+  if (!parcel) return;
+
+  throw new AppError(
+    409,
+    'ORDER_FOLLOWS_PARCELS',
+    `This order follows its parcel ${parcel.shipmentNumber}: move the parcel, and the order moves with it.`,
+    {
+      from,
+      to,
+      shipmentId: parcel.id,
+      shipmentNumber: parcel.shipmentNumber,
+      use: `POST ${API_PREFIX}/admin/shipments/${encodeURIComponent(parcel.shipmentNumber)}/status`,
+      // Nothing this endpoint sets moves an order its parcels carry.
+      allowed: [],
+      field: 'status',
+    },
+  );
+}
+
+/**
  * The read side.
  *
  * L2 IN PRACTICE: everything here RENDERS THE SNAPSHOT. `breakdownJson` is parsed and returned as
@@ -791,7 +829,8 @@ export const orderService = {
    * have changed a word. So do the return statuses, which a return's steps set (A-047). Those
    * answer 422 STATUS_REQUIRES_ACTION naming the route to use, and a refused step lists only what
    * this endpoint can set. A-048 - while one of its returns is open, an order is not moved by hand
-   * at all: 409 RETURN_OPEN names the return (`refuseWhileReturnOpen`).
+   * at all: 409 RETURN_OPEN names the return (`refuseWhileReturnOpen`). The Part C sweep - nor while
+   * a live parcel carries it: 409 ORDER_FOLLOWS_PARCELS names the parcel (`refuseWhileParcelLive`).
    */
   async setStatusForAdmin(
     id: string,
@@ -830,9 +869,12 @@ export const orderService = {
         // both; false keeps the whole entry the team's.
         isCustomerVisible: input.isCustomerVisible !== false,
         noteIsCustomerVisible: input.isCustomerVisible === true,
-        ...(from === 'RETURN_REQUESTED'
-          ? { within: (tx: OutboxTx) => refuseWhileReturnOpen(tx, order.id, from, to) }
-          : {}),
+        // A-048 - an order a return holds is its returns'; the Part C sweep - any other one a live
+        // parcel carries is its parcels'.
+        within: (tx: OutboxTx) =>
+          from === 'RETURN_REQUESTED'
+            ? refuseWhileReturnOpen(tx, order.id, from, to)
+            : refuseWhileParcelLive(tx, order.id, from, to),
       });
       return {
         order: this.toDto(updated, undefined, await refundRepository.forOrder(updated.id), 'STAFF'),
@@ -1041,7 +1083,13 @@ export const orderService = {
     const returnOpen =
       order.status === 'RETURN_REQUESTED' &&
       (await returnRepository.openForOrder(order.id)).length > 0;
-    const toStatuses = returnOpen ? [] : settableNow(order);
+    const settable = returnOpen ? [] : settableNow(order);
+    // The Part C sweep - nor is one a live parcel carries: it follows its parcels.
+    const parcelLive =
+      settable.length > 0 &&
+      order.status !== 'RETURN_REQUESTED' &&
+      (await shipmentRepository.liveForwardParcel(order.id)) !== null;
+    const toStatuses = parcelLive ? [] : settable;
     if (toStatuses.length > 0) actions.push({ action: 'CHANGE_STATUS', toStatuses });
     if (cancelDecision(order).cancellable) actions.push({ action: 'CANCEL' });
     if (await refundService.refundable(order)) actions.push({ action: 'REFUND' });

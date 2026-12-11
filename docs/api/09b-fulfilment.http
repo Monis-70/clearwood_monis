@@ -110,6 +110,19 @@ GET {{api}}/admin/orders/{{orderNumber}}/shipments
 ### `weightGrams`, `packageCount`, `packagingType`, `internalNote` and `openNdrs`.
 GET {{api}}/admin/shipments/{{s3.response.body.data.shipmentNumber}}
 
+### 7b. The Part C sweep (class 1): while a live parcel (step 5's) carries the order, the order
+### follows its parcels: setting its status by hand answers 409 ORDER_FOLLOWS_PARCELS, "This order
+### follows its parcel {shipmentNumber}: move the parcel, and the order moves with it.", details
+### { from, to, shipmentId, shipmentNumber, use: "POST /api/v1/admin/shipments/{n}/status",
+### allowed: [], field: "status" }, and the order's `allowedActions` offer no CHANGE_STATUS. Once
+### none of its parcels is live (cancelled, back with us, lost) staff move it by hand again.
+@parcelOrderId = paste-the-order-id
+
+POST {{api}}/admin/orders/{{parcelOrderId}}/status
+Content-Type: application/json
+
+{ "status": "DELIVERED" }
+
 ### ------------------------------------------- staff raise a return (A-047, D2)
 ### Returns are staff-operated (PROJECT_CONTEXT §22): the customer rings or writes and staff raise
 ### the return here, while customer returns stay switched off. For a delivered order with nothing

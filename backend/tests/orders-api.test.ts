@@ -1891,6 +1891,53 @@ describe('signatures', () => {
 
 /* ------------------------------------------------- cancellation and refunds */
 
+/* ---------------------------------------------------------------- parcels */
+
+/** The hand-arranged courier and the warehouse a parcel is drafted from. */
+async function handShipping(): Promise<void> {
+  if (!(await shippingProviderRepository.findByCode('MANUAL'))) {
+    await shippingProviderRepository.create({
+      code: 'MANUAL',
+      name: 'Own truck',
+      driver: 'manual',
+      isActive: true,
+      isDefault: true,
+    });
+  }
+  if (!(await pickupLocationRepository.findByCode('MAIN'))) {
+    await pickupLocationRepository.create({
+      code: 'MAIN',
+      name: 'Main warehouse',
+      contactName: 'Dispatch',
+      phone: '919810000010',
+      line1: '1 Industrial Estate',
+      city: 'Mumbai',
+      state: 'Maharashtra',
+      stateCode: 'MH',
+      pincode: '400001',
+      isActive: true,
+      isDefault: true,
+    });
+  }
+}
+
+/** A paid order with a parcel drafted for all of it: still cancellable, nothing left with a courier. */
+async function paidWithDraft(): Promise<{ order: PlacedOrder; shipmentNumber: string }> {
+  await handShipping();
+  const order = await placeOrder({ slug: 'arjun-wingback-lounge-chair', contact: newGuest() });
+  expect((await payFor(order)).status).toBe(200);
+  const drafted = await as(superAdmin)
+    .post(`${API}/admin/orders/${encodeURIComponent(order.orderNumber)}/shipments`)
+    .set('Idempotency-Key', randomUUID())
+    .send({ manual: true });
+  expect(drafted.status, JSON.stringify(drafted.body)).toBe(201);
+  expect(drafted.body.data.status).toBe('DRAFT');
+  return { order, shipmentNumber: drafted.body.data.shipmentNumber as string };
+}
+
+const parcelPath = (shipmentNumber: string) =>
+  `${API}/admin/shipments/${encodeURIComponent(shipmentNumber)}`;
+
 describe('cancellation', () => {
   it('releases holds, records a refund request and refuses a second cancellation', async () => {
     const session = await customer('order.cancel@example.com');
@@ -2206,51 +2253,6 @@ describe('cancellation', () => {
       });
     }
   });
-
-  /** The hand-arranged courier and the warehouse a parcel is drafted from. */
-  async function handShipping(): Promise<void> {
-    if (!(await shippingProviderRepository.findByCode('MANUAL'))) {
-      await shippingProviderRepository.create({
-        code: 'MANUAL',
-        name: 'Own truck',
-        driver: 'manual',
-        isActive: true,
-        isDefault: true,
-      });
-    }
-    if (!(await pickupLocationRepository.findByCode('MAIN'))) {
-      await pickupLocationRepository.create({
-        code: 'MAIN',
-        name: 'Main warehouse',
-        contactName: 'Dispatch',
-        phone: '919810000010',
-        line1: '1 Industrial Estate',
-        city: 'Mumbai',
-        state: 'Maharashtra',
-        stateCode: 'MH',
-        pincode: '400001',
-        isActive: true,
-        isDefault: true,
-      });
-    }
-  }
-
-  /** A paid order with a parcel drafted for all of it: still cancellable, nothing left with a courier. */
-  async function paidWithDraft(): Promise<{ order: PlacedOrder; shipmentNumber: string }> {
-    await handShipping();
-    const order = await placeOrder({ slug: 'arjun-wingback-lounge-chair', contact: newGuest() });
-    expect((await payFor(order)).status).toBe(200);
-    const drafted = await as(superAdmin)
-      .post(`${API}/admin/orders/${encodeURIComponent(order.orderNumber)}/shipments`)
-      .set('Idempotency-Key', randomUUID())
-      .send({ manual: true });
-    expect(drafted.status, JSON.stringify(drafted.body)).toBe(201);
-    expect(drafted.body.data.status).toBe('DRAFT');
-    return { order, shipmentNumber: drafted.body.data.shipmentNumber as string };
-  }
-
-  const parcelPath = (shipmentNumber: string) =>
-    `${API}/admin/shipments/${encodeURIComponent(shipmentNumber)}`;
 
   it('cancels the parcel drafted for the order with it, so nobody books or ships it (the Part C sweep, class 1)', async () => {
     const { order, shipmentNumber } = await paidWithDraft();
@@ -2600,6 +2602,85 @@ describe('the admin status endpoint leaves cancel, refund and expiry to their ow
       code: 'INVALID_ORDER_TRANSITION',
     });
     expect((await statusOf(order.orderId)).status).toBe('CONFIRMED');
+  });
+});
+
+/* ------------------------- the Part C sweep: an order with a live parcel follows it */
+
+describe('an order with a live parcel follows it, not a status set by hand (the Part C sweep, class 1)', () => {
+  const staff = () => as(superAdmin);
+  const statusOf = async (orderId: string) => (await orderRepository.findById(orderId))!.status;
+  const moveParcel = async (shipmentNumber: string, status: string) => {
+    const moved = await staff()
+      .post(`${parcelPath(shipmentNumber)}/status`)
+      .send({ status, isCustomerVisible: true });
+    expect(moved.status, `${status}: ${JSON.stringify(moved.body)}`).toBe(200);
+  };
+
+  it('refuses to set the order by hand while its parcel is on the way, offers no status, and tells the customer when the parcel arrives', async () => {
+    const { order, shipmentNumber } = await paidWithDraft();
+    const booked = await staff()
+      .post(`${parcelPath(shipmentNumber)}/awb`)
+      .send({ manualAwb: `SWEEPC-${randomUUID().slice(0, 8)}`, manualCourierName: 'Own truck' });
+    expect(booked.status, JSON.stringify(booked.body)).toBe(200);
+    await moveParcel(shipmentNumber, 'PICKED_UP');
+    await moveParcel(shipmentNumber, 'IN_TRANSIT');
+    expect(await statusOf(order.orderId)).toBe('SHIPPED');
+
+    const detail = await staff().get(`${API}/admin/orders/${order.orderId}`);
+    expect(detail.status, JSON.stringify(detail.body)).toBe(200);
+    const offered = (detail.body.data.allowedActions as { action: string }[]).map(
+      (entry) => entry.action,
+    );
+    expect(offered.length).toBeGreaterThan(0);
+    expect(offered).not.toContain('CHANGE_STATUS');
+
+    const refused = await staff()
+      .post(`${API}/admin/orders/${order.orderId}/status`)
+      .send({ status: 'DELIVERED' });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    const parcel = await prisma.shipment.findUniqueOrThrow({ where: { shipmentNumber } });
+    expect(refused.body.error).toMatchObject({
+      code: 'ORDER_FOLLOWS_PARCELS',
+      message: `This order follows its parcel ${shipmentNumber}: move the parcel, and the order moves with it.`,
+      details: {
+        from: 'SHIPPED',
+        to: 'DELIVERED',
+        shipmentId: parcel.id,
+        shipmentNumber,
+        use: `POST /api/v1/admin/shipments/${encodeURIComponent(shipmentNumber)}/status`,
+        allowed: [],
+        field: 'status',
+      },
+    });
+    expect(await statusOf(order.orderId)).toBe('SHIPPED');
+
+    // The parcel delivers it, and its customer is told once.
+    await moveParcel(shipmentNumber, 'OUT_FOR_DELIVERY');
+    await moveParcel(shipmentNumber, 'DELIVERED');
+    expect(await statusOf(order.orderId)).toBe('DELIVERED');
+    expect(
+      await prisma.outboxEvent.count({
+        where: { dedupeKey: `notify:ORDER_DELIVERED:${order.orderId}` },
+      }),
+    ).toBe(1);
+  });
+
+  it('still lets staff move an order by hand once none of its parcels is live (delivered by hand)', async () => {
+    const { order, shipmentNumber } = await paidWithDraft();
+    const voided = await staff()
+      .post(`${parcelPath(shipmentNumber)}/cancel`)
+      .send({ reason: 'Our own van takes it' });
+    expect(voided.status, JSON.stringify(voided.body)).toBe(200);
+    expect(await statusOf(order.orderId)).toBe('PROCESSING');
+
+    for (const status of ['READY_TO_SHIP', 'SHIPPED', 'DELIVERED']) {
+      const moved = await staff()
+        .post(`${API}/admin/orders/${order.orderId}/status`)
+        .send({ status });
+      expect(moved.status, `${status}: ${JSON.stringify(moved.body)}`).toBe(200);
+    }
+    expect(await statusOf(order.orderId)).toBe('DELIVERED');
   });
 });
 

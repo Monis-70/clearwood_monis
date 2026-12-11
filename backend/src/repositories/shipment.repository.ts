@@ -221,6 +221,19 @@ export const shipmentRepository = {
     return new Map(rows.map((row) => [row.orderItemId, row._sum.qty ?? 0]));
   },
 
+  /**
+   * The Part C sweep (class 1) - the order's oldest live FORWARD parcel (neither cancelled, back
+   * with us nor lost), read in the caller's transaction: while it has one, the order follows its
+   * parcels (A-084) and nobody sets its status by hand. Null when none is live.
+   */
+  liveForwardParcel(orderId: string, db: Prisma.TransactionClient = prisma) {
+    return db.shipment.findFirst({
+      where: { orderId, direction: 'FORWARD', status: { notIn: VOID_STATUSES } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, shipmentNumber: true, status: true },
+    });
+  },
+
   async listForAdmin(query: AdminShipmentListQuery): Promise<PageResult<ShipmentWithDetail>> {
     // A docket typed in any case, or as a docket stored before B4 was stored (`awbSpellings`).
     const awbHolding = (typed: string): Prisma.ShipmentWhereInput[] =>

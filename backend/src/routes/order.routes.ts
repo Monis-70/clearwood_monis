@@ -657,6 +657,13 @@ registry.registerPath({
     'RETURN_OPEN, "Return {returnNumber} is open: cancel or reject it first.", details { from, ' +
     'to, returnId, returnNumber, allowed: [], field: "status" }; `allowedActions` then offers no ' +
     'CHANGE_STATUS. An order left RETURN_REQUESTED with no return open can still be set DELIVERED. ' +
+    'The Part C sweep (class 1): while a live forward parcel (not CANCELLED, RTO_DELIVERED or ' +
+    'LOST) carries the order, the order follows its parcels and is not moved by hand either: 409 ' +
+    'ORDER_FOLLOWS_PARCELS, "This order follows its parcel {shipmentNumber}: move the parcel, and ' +
+    'the order moves with it.", details { from, to, shipmentId, shipmentNumber, use: ' +
+    '"POST /api/v1/admin/shipments/{shipmentNumber}/status", allowed: [], field: "status" }; ' +
+    '`allowedActions` then offers no CHANGE_STATUS. Once none of its parcels is live, staff move ' +
+    'it by hand again (goods delivered by hand). ' +
     'A refused step answers 409 ' +
     'INVALID_ORDER_TRANSITION whose details.allowed lists only what this endpoint can set. ' +
     'The steps back (READY_TO_SHIP, SHIPPED or OUT_FOR_DELIVERY to an earlier fulfilment status) ' +
@@ -671,7 +678,10 @@ registry.registerPath({
   },
   responses: {
     200: jsonContent(successBodySchema(orderSchema), 'Order'),
-    409: jsonContent(errorBodySchema, 'INVALID_ORDER_TRANSITION, ORDER_CHANGED, RETURN_OPEN'),
+    409: jsonContent(
+      errorBodySchema,
+      'INVALID_ORDER_TRANSITION, ORDER_CHANGED, RETURN_OPEN, ORDER_FOLLOWS_PARCELS',
+    ),
     ...commonErrorResponses,
     422: jsonContent(errorBodySchema, 'VALIDATION_ERROR, STATUS_REQUIRES_ACTION'),
   },
