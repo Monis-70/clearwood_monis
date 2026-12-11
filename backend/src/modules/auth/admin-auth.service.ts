@@ -190,9 +190,12 @@ export const adminAuthService = {
     }
 
     if (passwordService.needsRehash(user.passwordHash)) {
-      await adminUserRepository.update(user.id, {
-        passwordHash: await passwordService.hash(input.password),
-      });
+      // BC-76 class: only over the hash just proved - a change that landed meanwhile stands.
+      await adminUserRepository.rehashPassword(
+        user.id,
+        user.passwordHash,
+        await passwordService.hash(input.password),
+      );
     }
 
     const fresh = (await adminUserRepository.findById(user.id))!;

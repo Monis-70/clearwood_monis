@@ -91,6 +91,19 @@ export const adminUserRepository = {
   },
 
   /**
+   * A sign-in's rehash under the current hashing profile (BC-76 class, S3): written only over the
+   * hash the sign-in just proved, so a password changed or reset meanwhile is never put back to the
+   * one before it. False: it was, and nothing was written.
+   */
+  async rehashPassword(id: string, from: string, passwordHash: string): Promise<boolean> {
+    const { count } = await prisma.adminUser.updateMany({
+      where: { id, passwordHash: from },
+      data: { passwordHash },
+    });
+    return count === 1;
+  },
+
+  /**
    * A-212 sibling (S3): an invitee's first password makes the account ACTIVE only while it is still
    * INVITED - one compare-and-set on its own status - so an invitee disabled while the invite was
    * being accepted stays disabled. False: it was no longer INVITED, and nothing was written. A-223:

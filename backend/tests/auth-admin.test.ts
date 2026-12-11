@@ -963,6 +963,38 @@ describe('a pending password change is enforced by the server, not the UI', () =
     expect((await loginAs(email, passwords[won]!)).response.status).toBe(200);
     expect((await loginAs(email, passwords[1 - won]!)).response.status).toBe(401);
   });
+
+  it('rehashes a password at sign-in only over the hash it just proved (BC-76 class)', async () => {
+    const email = 'rehash-race@clearwood.local';
+    const NEW_PASSWORD = 'Sheesham-Walnut-2034';
+    await createAdmin(email, 'CATALOG_MANAGER');
+    const desk = await loginAs(email);
+    // The stored hash is due for a rehash; the sign-in proves the old password, and the password
+    // is changed elsewhere before the sign-in writes its rehash.
+    vi.spyOn(passwordService, 'needsRehash').mockReturnValue(true);
+    const hash = passwordService.hash.bind(passwordService);
+    let changed = false;
+    vi.spyOn(passwordService, 'hash').mockImplementation(async (password: string) => {
+      const hashed = await hash(password);
+      if (!changed && password === TEST_PASSWORD) {
+        changed = true;
+        const change = await request(app)
+          .post('/api/v1/admin/auth/change-password')
+          .set(bearer(desk.accessToken))
+          .send({ currentPassword: TEST_PASSWORD, newPassword: NEW_PASSWORD });
+        expect(change.status, JSON.stringify(change.body)).toBe(200);
+      }
+      return hashed;
+    });
+
+    await loginAs(email);
+    expect(changed).toBe(true);
+    vi.restoreAllMocks();
+
+    // The change stands: the old password does not come back.
+    expect((await loginAs(email, NEW_PASSWORD)).response.status).toBe(200);
+    expect((await loginAs(email)).response.status).toBe(401);
+  });
 });
 
 /* ------------------------------------------------------------ account status */
