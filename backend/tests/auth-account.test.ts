@@ -781,6 +781,29 @@ describe('changing the password (POST /auth/change-password)', () => {
     expect((await login(holder.email, won)).status).toBe(200);
     expect((await login(holder.email, lost)).status).toBe(401);
   });
+
+  it('lets one of two changes from one proven password land, and asks the other again (BC-76 sibling)', async () => {
+    const session = await register();
+    const passwords: [string, string] = ['Mango-Joinery-Teak-2027', 'Rosewood-Inlay-Craft-2028'];
+
+    const { won, lost, refused } = await race(
+      session,
+      [
+        { currentPassword: PASSWORD, newPassword: passwords[0] },
+        { currentPassword: PASSWORD, newPassword: passwords[1] },
+      ],
+      passwords,
+    );
+
+    expect(refused.body.error).toMatchObject({
+      code: 'INVALID_CREDENTIALS',
+      message: 'Your password has just been changed. Enter your current password to change it.',
+      details: { field: 'currentPassword' },
+    });
+    expect((await login(session.email, won)).status).toBe(200);
+    expect((await login(session.email, lost)).status).toBe(401);
+    expect((await login(session.email, PASSWORD)).status).toBe(401);
+  });
 });
 
 /* ------------------------------------------------------- forgotten password */

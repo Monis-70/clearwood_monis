@@ -470,7 +470,9 @@ Content-Type: application/json
 ### it is ignored. Sent again now, without `currentPassword`, it answers 401 INVALID_CREDENTIALS
 ### with details.field currentPassword ("Your account has a password now. Enter your current
 ### password to change it."), like a wrong one but never counted as a guess. Two first passwords
-### sent at once: one lands, the other gets that 401 (backend/tests/auth-account.test.ts).
+### sent at once, or two changes from one proven password: one lands, the other gets a 401 on
+### currentPassword ("Your password has just been changed. Enter your current password to change
+### it." for the second) (backend/tests/auth-account.test.ts).
 POST {{api}}/auth/change-password
 Authorization: Bearer {{customerToken}}
 Content-Type: application/json

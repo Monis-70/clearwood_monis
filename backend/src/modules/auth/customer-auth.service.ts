@@ -133,15 +133,18 @@ async function proveCurrentPassword(
 
 /**
  * BC-76: a change of password that proved no current password reached an account that has one -
- * sent without it, or setting a first password another tab set meanwhile. The same 401 and field
- * as a wrong one, so a client handles both alike; no password was checked, so it is no guess and
- * the sign-in throttle does not count it.
+ * sent without it, or setting a first password another request set meanwhile (`SET`) - or the
+ * password it proved was changed before it could land (`CHANGED`). The same 401 and field as a
+ * wrong one, so a client handles them alike; neither is a guess, so the sign-in throttle does not
+ * count it.
  */
-function currentPasswordNeeded(): AppError {
+function currentPasswordNeeded(why: 'SET' | 'CHANGED'): AppError {
   return new AppError(
     401,
     'INVALID_CREDENTIALS',
-    'Your account has a password now. Enter your current password to change it.',
+    why === 'SET'
+      ? 'Your account has a password now. Enter your current password to change it.'
+      : 'Your password has just been changed. Enter your current password to change it.',
     { field: 'currentPassword' },
   );
 }
@@ -906,9 +909,9 @@ export const customerAuthService = {
 
   /**
    * BC-76: an account without a password sets its first one without `currentPassword` (one sent is
-   * ignored); an account with one proves it like a sign-in (A-019, A-020). A first password is
-   * written only while the account still has none (S3): of two set at once one lands, and the
-   * other is answered as a change that gave no current password.
+   * ignored); an account with one proves it like a sign-in (A-019, A-020). The new password is
+   * written only over the one this change was decided from (S3) - none, or the one just proven -
+   * so of two at once one lands, and the other is asked for the password as it is now.
    */
   async changePassword(
     req: Request,
@@ -919,7 +922,7 @@ export const customerAuthService = {
     if (!customer) throw AppError.notFound('Account not found');
 
     if (customer.passwordHash) {
-      if (input.currentPassword === undefined) throw currentPasswordNeeded();
+      if (input.currentPassword === undefined) throw currentPasswordNeeded('SET');
       await proveCurrentPassword(
         req,
         { ...customer, passwordHash: customer.passwordHash },
@@ -934,18 +937,14 @@ export const customerAuthService = {
       'newPassword',
     );
 
-    const changed = {
+    const changed = await customerRepository.replacePassword(customer.id, customer.passwordHash, {
       passwordHash: await passwordService.hash(input.newPassword),
       // A password that was proven (or set for the first time) clears the failures, as a sign-in does.
       failedLoginCount: 0,
       lockedUntil: null,
-    };
-    if (customer.passwordHash) {
-      await customerRepository.update(customer.id, changed);
-    } else if (!(await customerRepository.replacePassword(customer.id, null, changed))) {
-      // Another request set a first password after this one read the account.
-      throw currentPasswordNeeded();
-    }
+    });
+    // Another request set or changed the password after this one read the account.
+    if (!changed) throw currentPasswordNeeded(customer.passwordHash ? 'CHANGED' : 'SET');
     // A-020: every count on the account was about the old password.
     await signInThrottleService.forgetAccount(REALM, customer.id);
     await tokenService.revokeAllForPrincipal(
