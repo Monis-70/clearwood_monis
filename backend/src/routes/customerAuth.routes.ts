@@ -377,7 +377,9 @@ registry.registerPath({
   summary: 'Email the signed-in customer a link to confirm their address',
   description:
     'Without an email on the profile: 422 VALIDATION_ERROR. An already-verified address answers ' +
-    '200 and sends nothing. Cookie callers send X-CSRF-Token.',
+    '200 and sends nothing. A-019 class: limited per account (`AUTH_RATE_LIMIT_MAX` a ' +
+    '`AUTH_RATE_LIMIT_WINDOW_MS`, 429 RATE_LIMITED), since each call mails an address nobody has ' +
+    'to have proven. Cookie callers send X-CSRF-Token.',
   responses: {
     200: jsonContent(successBodySchema(z.object({ sent: z.literal(true) })), 'Sent'),
     ...unauthorised,
@@ -612,6 +614,8 @@ customerAuthRouter.post(
 customerAuthRouter.post(
   '/auth/email/send-verification',
   ...guard,
+  // A-019 class: each call mails the account's address, which nobody has to have proven yet.
+  authRateLimit('customer-send-verification', { keyBy: 'principal' }),
   asyncHandler(customerAuthController.sendEmailVerification),
 );
 
