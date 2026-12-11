@@ -79,10 +79,12 @@ const INCLUSIVE_END_SCHEMAS = new Set([
 ]);
 
 /**
- * Reachable only through the Shiprocket driver, which sends the UTC day of it: both change
- * together in Phase 10 (the courier driver), never one without the other.
+ * BC-72: an ISO day or a zone-less time is read as India reads it (the IST day, IST wall-clock
+ * time), as every date here; and, additively, every other form it took before (one `Date` reads)
+ * still passes, so the refusals below do not hold for it. The backend proves its reading on a UTC
+ * host (`backend/tests/fulfilment-provider.test.ts`, BC-72).
  */
-const PHASE_10 = new Set(['fulfilment.ndrActionSchema.reattemptDate']);
+const LENIENT = new Set(['fulfilment.ndrActionSchema.reattemptDate']);
 
 interface Leaf {
   name: string;
@@ -173,7 +175,7 @@ afterEach(() => {
 });
 
 describe('every date a request schema accepts (S4, A-082 class)', () => {
-  const checked = leaves.filter((leaf) => !PHASE_10.has(leaf.name));
+  const checked = leaves.filter((leaf) => !LENIENT.has(leaf.name));
 
   it('finds the dates admins enter, in every module that has them', () => {
     // G1: the walk reached the schemas this guard is about, so an empty walk cannot pass.
@@ -201,7 +203,7 @@ describe('every date a request schema accepts (S4, A-082 class)', () => {
         'fulfilment.reportQuerySchema.to',
       ]),
     );
-    expect(leaves.map((leaf) => leaf.name)).toEqual(expect.arrayContaining([...PHASE_10]));
+    expect(leaves.map((leaf) => leaf.name)).toEqual(expect.arrayContaining([...LENIENT]));
   });
 
   it.each(checked.map((leaf) => [leaf.name, leaf] as const))('%s', (_name, leaf) => {

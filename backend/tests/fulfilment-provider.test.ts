@@ -6,6 +6,7 @@ import type { z } from 'zod';
 
 import {
   ndrActionResultDtoSchema,
+  ndrActionSchema,
   ndrRecordDtoSchema,
   shipmentDtoSchema,
   type shipmentAllowedActionSchema,
@@ -1253,6 +1254,89 @@ describe('failed deliveries with the courier', () => {
 
     const queue = await get('/ndr?status=OPEN&limit=100');
     expect((queue.body.data as NdrDto[]).some((entry) => entry.id === first.id)).toBe(true);
+  });
+
+  /** Runs `work` as the VPS does, in UTC, where a zone-less time is read as UTC. */
+  async function onUtcServer<T>(work: () => Promise<T> | T): Promise<T> {
+    const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = 'UTC';
+    try {
+      // G1: this process now reads a zone-less time as UTC, so an IST answer is not the host's.
+      expect(new Date('2027-04-01T10:00').toISOString()).toBe('2027-04-01T10:00:00.000Z');
+      return await work();
+    } finally {
+      process.env.TZ = before;
+    }
+  }
+
+  it('asks the courier to reattempt on the day India names, whatever the server zone (BC-72)', async () => {
+    const order = await paidOrder(1);
+    const parcel = await booked(order.orderNumber);
+    courier.advance(parcel.providerShipmentId, 'PICKED_UP');
+    courier.advance(parcel.providerShipmentId, 'UNDELIVERED');
+    await moveTo(parcel.shipmentNumber, 'PICKED_UP');
+    await moveTo(parcel.shipmentNumber, 'UNDELIVERED', 'Customer unavailable');
+    const ndr = await prisma.ndrRecord.findFirstOrThrow({ where: { shipmentId: parcel.id } });
+    const asked = vi.spyOn(courier, 'actOnNdr');
+
+    const acted = await onUtcServer(() =>
+      post(`/ndr/${ndr.id}/action`, { action: 'REATTEMPT', reattemptDate: '2026-12-12' }),
+    );
+
+    expect(acted.status, JSON.stringify(acted.body)).toBe(200);
+    // A day is its first moment in India: 00:00 IST on 12 December, the 11th in UTC.
+    expect(asked).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'REATTEMPT', reattemptDate: istDayStart('2026-12-12') }),
+    );
+  });
+
+  it('reads every reattempt date it took before, an ISO day or time as India reads it (BC-72)', async () => {
+    const read = (value: unknown) =>
+      ndrActionSchema
+        .parse({ action: 'REATTEMPT', reattemptDate: value })
+        .reattemptDate?.toISOString();
+
+    await onUtcServer(() => {
+      expect(read('2026-12-12'), 'a day').toBe('2026-12-11T18:30:00.000Z');
+      expect(read('2026-12-12T10:00'), 'a time without a zone').toBe('2026-12-12T04:30:00.000Z');
+      expect(read('2026-12-12T10:00:00.000Z'), 'an instant').toBe('2026-12-12T10:00:00.000Z');
+      expect(read('2026-12-12T10:00:00+05:30')).toBe('2026-12-12T04:30:00.000Z');
+      // Additive: what it took before still passes, read as before.
+      expect(read('12/12/2026')).toBe(new Date('12/12/2026').toISOString());
+      expect(read(Date.UTC(2026, 11, 12))).toBe('2026-12-12T00:00:00.000Z');
+      expect(read(undefined)).toBeUndefined();
+      expect(
+        ndrActionSchema.safeParse({ action: 'REATTEMPT', reattemptDate: 'next week' }).success,
+      ).toBe(false);
+    });
+  });
+
+  it('asks Shiprocket for the reattempt day India names, never its UTC day (BC-72)', async () => {
+    const sent: { url: string; body: unknown }[] = [];
+    const http: ShippingHttpClient = {
+      async request({ url, body }) {
+        sent.push({ url, body: body === undefined ? null : (JSON.parse(body) as unknown) });
+        return url.endsWith('/auth/login')
+          ? { status: 200, body: { token: 'test-only-token' } }
+          : { status: 200, body: { status_code: 200, message: 'ok' } };
+      },
+    };
+    const shiprocket = new ShiprocketShippingDriver(http, {
+      email: 'desk@example.com',
+      password: 'test-only-password',
+      webhookToken: 'test-only-webhook-token',
+      baseUrl: 'https://shiprocket.test/v1/external',
+    });
+
+    // What `reattemptDate: '2026-12-12'` now becomes: 00:00 IST, which is still the 11th in UTC.
+    await shiprocket.actOnNdr({
+      awbNumber: 'AWB-BC72',
+      action: 'REATTEMPT',
+      reattemptDate: istDayStart('2026-12-12'),
+    });
+
+    const call = sent.find((entry) => entry.url.endsWith('/ndr/AWB-BC72/action'));
+    expect(call?.body).toEqual({ action: 'reattempt', comment: '', deferred_date: '2026-12-12' });
   });
 });
 

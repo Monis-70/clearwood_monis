@@ -749,9 +749,8 @@ export class ShiprocketShippingDriver implements ShippingProviderDriverContract 
         body: {
           action,
           comment: input.note ?? '',
-          ...(input.reattemptDate
-            ? { deferred_date: input.reattemptDate.toISOString().slice(0, 10) }
-            : {}),
+          // BC-72 - the day in India: `reattemptDate` is 00:00 IST on it, the day before in UTC.
+          ...(input.reattemptDate ? { deferred_date: istDateString(input.reattemptDate) } : {}),
         },
         operation: 'NDR action',
       },
