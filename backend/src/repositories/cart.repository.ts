@@ -823,8 +823,22 @@ export const addressRepository = {
     return client.address.create({ data });
   },
 
-  async update(id: string, data: Prisma.AddressUpdateInput): Promise<Address> {
-    return prisma.address.update({ where: { id }, data });
+  /**
+   * A-092's class - the customer's edit, made from the version they saw: it claims that version, so
+   * of two edits made from one version exactly one lands. False when another edit moved the version
+   * first, or the address was deleted meanwhile.
+   */
+  async updateFromVersion(
+    customerId: string,
+    id: string,
+    version: number,
+    data: Prisma.AddressUpdateManyMutationInput,
+  ): Promise<boolean> {
+    const { count } = await prisma.address.updateMany({
+      where: { id, customerId, version, ...notDeleted },
+      data: { ...data, version: { increment: 1 } },
+    });
+    return count > 0;
   },
 
   async softDelete(id: string): Promise<void> {

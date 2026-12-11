@@ -53,6 +53,13 @@ function toDto(
   };
 }
 
+function staleAddress(yourVersion: number, currentVersion: number): AppError {
+  return new AppError(409, 'STALE_RESOURCE', 'This address changed elsewhere — reload', {
+    yourVersion,
+    currentVersion,
+  });
+}
+
 export const addressService = {
   async list(customerId: string): Promise<AddressDto[]> {
     const rows = await addressRepository.findForCustomer(customerId);
@@ -140,25 +147,26 @@ export const addressService = {
     const existing = await addressRepository.findOwned(customerId, id);
     if (!existing) throw AppError.notFound('Address not found', { id });
 
-    if (existing.version !== input.version) {
-      throw new AppError(409, 'STALE_RESOURCE', 'This address changed elsewhere — reload', {
-        yourVersion: input.version,
-        currentVersion: existing.version,
-      });
-    }
+    if (existing.version !== input.version) throw staleAddress(input.version, existing.version);
 
     const state = input.stateCode ? findIndianState(input.stateCode) : null;
     if (input.stateCode && !state) {
       throw AppError.validation('Unknown Indian state code', { field: 'stateCode' });
     }
 
-    const { version: _version, isDefaultShipping, isDefaultBilling, ...rest } = input;
+    const { version, isDefaultShipping, isDefaultBilling, ...rest } = input;
 
-    await addressRepository.update(id, {
+    // A-092's class: the write claims the version the customer saw, so of two edits made from one
+    // version exactly one lands and the other is told the version to reload.
+    const landed = await addressRepository.updateFromVersion(customerId, id, version, {
       ...rest,
       ...(state ? { state: state.name, stateCode: state.code } : {}),
-      version: { increment: 1 },
     });
+    if (!landed) {
+      const current = await addressRepository.findOwned(customerId, id);
+      if (!current) throw AppError.notFound('Address not found', { id });
+      throw staleAddress(version, current.version);
+    }
 
     if (isDefaultShipping || isDefaultBilling) {
       const usage =

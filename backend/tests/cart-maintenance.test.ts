@@ -1008,6 +1008,58 @@ describe('the address book', () => {
     expect(row.line1).toBe('12 Brigade Road');
   });
 
+  it('lets one of two edits made from the same version through (A-092’s class)', async () => {
+    const shopper = await customer('edit-race');
+    const created = await as(shopper)
+      .post('/me/addresses')
+      .send({ ...HOME, label: 'Home' });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const address = created.body.data as { id: string; version: number };
+
+    // Both edits read the address, and check its version, before either writes.
+    const real = addressRepository.findOwned.bind(addressRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+      setTimeout(resolve, 1_000);
+    });
+    vi.spyOn(addressRepository, 'findOwned').mockImplementation(async (...args) => {
+      const row = await real(...args);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return row;
+    });
+
+    let answers: request.Response[];
+    try {
+      answers = await Promise.all(
+        ['3 Marine Drive', '9 Carter Road'].map((line1) =>
+          as(shopper)
+            .patch(`/me/addresses/${address.id}`)
+            .send({ line1, version: address.version }),
+        ),
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(arrived).toBe(2);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+    const landed = answers.find((answer) => answer.status === 200)!;
+    const refused = answers.find((answer) => answer.status === 409)!;
+    expect(refused.body.error).toMatchObject({
+      code: 'STALE_RESOURCE',
+      details: { yourVersion: address.version, currentVersion: address.version + 1 },
+    });
+    const row = await prisma.address.findUniqueOrThrow({ where: { id: address.id } });
+    expect(row).toMatchObject({ version: address.version + 1, line1: landed.body.data.line1 });
+    expect(['3 Marine Drive', '9 Carter Road']).toContain(row.line1);
+  });
+
   it('keeps the cap when two saves take the last place at the same moment (A-097)', async () => {
     const shopper = await customer('last-address');
     await prisma.address.createMany({
