@@ -291,11 +291,10 @@ async function settleProofOn(
   const signedIn = { failedLoginCount: 0, lockedUntil: null, lastLoginAt: now };
 
   if (isEmail ? customer.emailVerifiedAt : customer.phoneVerifiedAt) {
-    const updated = await customerRepository.update(customer.id, {
-      ...signedIn,
-      ...(customer.status === 'PENDING_VERIFICATION' ? { status: 'ACTIVE' } : {}),
-    });
-    return { customer: updated, claimed: false };
+    // A-225 (S1): a block or a closing that landed after the read above stays; the account is
+    // read again, and the block refuses this sign-in (a closing frees the identifier).
+    const updated = await customerRepository.signInProven(customer.id, now);
+    return updated ? { customer: updated, claimed: false } : null;
   }
 
   const { requestId, ip } = requestContext(req);

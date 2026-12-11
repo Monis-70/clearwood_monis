@@ -548,6 +548,53 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
     expect((await signIn(phone, PASSWORD)).status).toBe(200);
   });
 
+  it('keeps a block that lands while a proven number signs in to a pending account (A-225)', async () => {
+    const phone = `9191${unique()}8`.slice(0, 12);
+    // A row from before sign-ups stopped waiting for verification: its number proven, pending.
+    const pending = await prisma.customer.create({
+      data: {
+        name: 'Pending Holder',
+        phone,
+        phoneVerifiedAt: new Date(),
+        status: 'PENDING_VERIFICATION',
+        referralCode: `CWT${unique()}`,
+      },
+    });
+    await clearChallenges(phone);
+    const issued = await requestOtp(phone);
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+
+    // The proof reads the account after the code checks out; staff block it before it writes.
+    const verify = otpService.verify.bind(otpService);
+    let verified = false;
+    vi.spyOn(otpService, 'verify').mockImplementation(async (destination, code, purpose, field) => {
+      await verify(destination, code, purpose, field);
+      verified = true;
+    });
+    const findByPhone = customerRepository.findByPhone.bind(customerRepository);
+    let blocked = false;
+    vi.spyOn(customerRepository, 'findByPhone').mockImplementation(async (value: string) => {
+      const row = await findByPhone(value);
+      if (verified && !blocked && value === phone) {
+        blocked = true;
+        await prisma.customer.update({ where: { id: pending.id }, data: { status: 'BLOCKED' } });
+      }
+      return row;
+    });
+
+    const proof = await request(app)
+      .post('/api/v1/auth/otp/verify')
+      .send({ destination: phone, code: issued.body.data.devCode, purpose: 'LOGIN' });
+    vi.restoreAllMocks();
+
+    expect(blocked).toBe(true);
+    expect(proof.status).toBe(403);
+    expect(proof.body.error.code).toBe('ACCOUNT_DISABLED');
+    expect(await prisma.customer.findUniqueOrThrow({ where: { id: pending.id } })).toMatchObject({
+      status: 'BLOCKED',
+    });
+  });
+
   it('refuses to create an account without a password', async () => {
     const phone = `9196${unique()}3`.slice(0, 12);
     const email = `nopassword.${unique()}@example.com`;

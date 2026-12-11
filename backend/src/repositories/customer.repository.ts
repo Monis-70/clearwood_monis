@@ -101,6 +101,27 @@ export const customerRepository = {
   },
 
   /**
+   * A-225 (S1): a sign-in by an identifier the account proved before - recorded only on a live,
+   * unblocked row, and a PENDING_VERIFICATION account made ACTIVE by a compare-and-set on that
+   * status, both under the row's lock: a block or a closing that landed after the proof read the
+   * account is never undone. Null: one did, and nothing was written (the caller reads again).
+   */
+  signInProven(id: string, at: Date): Promise<Customer | null> {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.customer.updateMany({
+        where: { id, deletedAt: null, status: { not: 'BLOCKED' } },
+        data: { failedLoginCount: 0, lockedUntil: null, lastLoginAt: at },
+      });
+      if (count === 0) return null;
+      await tx.customer.updateMany({
+        where: { id, status: 'PENDING_VERIFICATION' },
+        data: { status: 'ACTIVE' },
+      });
+      return tx.customer.findUniqueOrThrow({ where: { id } });
+    });
+  },
+
+  /**
    * BC-76 (S3): a new password lands only on the one the change was decided from - none, for a
    * first password (`passwordHash IS NULL`), else the hash its current password was proven against
    * - so a password set or changed meanwhile is never overwritten by a request that did not prove
