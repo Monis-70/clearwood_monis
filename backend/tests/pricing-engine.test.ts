@@ -1870,6 +1870,31 @@ describe('automatic CART discount rules and free delivery (A-167, D6)', () => {
     expect(cod.shippingPaise).toBe(5_000);
   });
 
+  it('says a delivery a FREE_SHIPPING rule made free was made free by a rule (BC-44 with A-167)', () => {
+    const freeDelivery = cartRule({
+      id: 'rule-ship',
+      code: 'FREE_DELIVERY',
+      actions: [{ type: 'FREE_SHIPPING' }],
+    });
+
+    const { breakdown } = calculate(
+      context({ shippingRates: [PAID_DELIVERY], discountRules: [freeDelivery] }),
+      request(),
+    );
+
+    expect(breakdown.components.filter((component) => component.kind === 'SHIPPING')).toEqual([
+      {
+        code: 'SHIP_STANDARD',
+        label: 'Standard delivery',
+        kind: 'SHIPPING',
+        amountPaise: 0,
+        sourceType: 'SHIPPING_RATE',
+        sourceId: 'rate-paid',
+        meta: { zone: 'METRO', method: 'STANDARD', etaMinDays: 2, free: 'RULE' },
+      },
+    ]);
+  });
+
   it('lists in appliedRuleIds only the rules that changed the price', () => {
     const rules = [
       lineRule({

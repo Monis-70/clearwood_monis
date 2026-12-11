@@ -127,7 +127,7 @@ const priceBreakdownSchema = registry.register(
       .array(priceComponentSchema)
       .describe(
         'Cart-level components. BC-44: when delivery is free, a zero-amount SHIPPING component ' +
-          '(`SHIP_<method>`, `meta.free` THRESHOLD, COUPON or RATE) says so; there is none when ' +
+          '(`SHIP_<method>`, `meta.free` THRESHOLD, COUPON, RULE or RATE) says so; there is none when ' +
           'there is no delivery at all (no rate for the address, or SELF_PICKUP)',
       ),
     subtotalPaise: z.number().int(),

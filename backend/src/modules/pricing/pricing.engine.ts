@@ -890,7 +890,13 @@ function priceOnce(
           zone: rate.zoneCode,
           method: rate.method,
           etaMinDays: rate.etaMinDays,
-          free: qualifiesFree ? 'THRESHOLD' : couponGrantsFreeShipping ? 'COUPON' : 'RATE',
+          free: qualifiesFree
+            ? 'THRESHOLD'
+            : couponGrantsFreeShipping
+              ? 'COUPON'
+              : ruleGrantsFreeShipping
+                ? 'RULE'
+                : 'RATE',
         },
       });
     }
