@@ -800,6 +800,29 @@ Notes:
   not return (`DELETE FROM OutboxEvent WHERE topic IN ('document.render','notification.invoice') AND
 status = 'PENDING'`).
 
+## 4ak. `20261211174900_enquiry_erasure` (production program Phases 4–5, D6; AUDIT A-179, lead decision D8)
+
+Additive: `Enquiry.anonymisedAt DATETIME(3) NULL` (when the person was removed from the enquiry:
+account closure, the close of an enquiry of a closed account, or `RETENTION_ENQUIRY_MONTHS` after
+its last change once CLOSED or SPAM), and three indexes: `Enquiry_customerId_idx` (closure and the
+close path reach a customer's enquiries without a scan), `Enquiry_anonymisedAt_updatedAt_idx` (the
+retention purge reads enquiries not yet anonymised by the age of their last change, and never reads
+an anonymised one again) and `SearchQueryLog_customerId_idx` (closure deletes a customer's searches
+without a scan).
+
+- **Online safety.** `ALGORITHM=INSTANT` for the nullable column; the three indexes are built in
+  place (`ALGORITHM=INPLACE, LOCK=NONE`). The previous release neither reads nor writes any of
+  them, and NULL is true for every existing row: nothing was anonymised before.
+- **After deploying.** Nothing by hand. The next hourly `retention-purge` anonymises the closed
+  enquiries already past `RETENTION_ENQUIRY_MONTHS` (24), 500 a batch, one predicated statement
+  each; `npm run job --workspace backend -- retention-purge --force` runs it at once. An account
+  closed before this release keeps the person in its closed enquiries until they reach the
+  retention (decision 5.7).
+- **Rollback.** `DROP INDEX Enquiry_customerId_idx ON Enquiry`; `DROP INDEX
+Enquiry_anonymisedAt_updatedAt_idx ON Enquiry`; `DROP INDEX SearchQueryLog_customerId_idx ON
+SearchQueryLog`; `ALTER TABLE Enquiry DROP COLUMN anonymisedAt`. Anonymised enquiries stay
+  anonymised (`[removed]`).
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

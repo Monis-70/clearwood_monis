@@ -4035,8 +4035,11 @@ reset-password,change-password}`, `POST /orders/track`, `POST /enquiries`; every
   date). A customer who closes their account is **anonymised, never hard-deleted**, and orders are
   **never** hard-deleted: their personal data goes; orders, order addresses and tax documents stay
   as statutory records, which the DPDP Act allows where a law requires retention (s.8(7)). See
-  `docs/SYSTEM_DESIGN.md` §9. What closure does not reach yet (enquiries, logs before A-114's purge)
-  is A-179.
+  `docs/SYSTEM_DESIGN.md` §9. Since A-179 (lead decision D8, Phases 4–5 D6) the closure also anonymises the customer's closed
+  enquiries in its transaction (an open one loses the person as it closes) and deletes their
+  search history; an enquiry is anonymised `RETENTION_ENQUIRY_MONTHS` (24) after its last change
+  once closed (the `retention-purge` job); the logs leave by A-114's purge. Audit rows keep what
+  they recorded before the closure (statutory; A-231).
 - **WHY**: shoppers could not close their own account, and every end-to-end run left an account
   behind.
 - **ENDPOINT**: `POST /auth/me/close` (customer auth, CSRF, limited per account as a credential
