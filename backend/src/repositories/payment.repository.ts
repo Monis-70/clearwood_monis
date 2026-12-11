@@ -949,18 +949,29 @@ export const refundRepository = {
 
   /**
    * M2 - moves a refund to `to` only from a status `REFUND_PREDECESSORS` allows, in one predicated
-   * write. False means it was not in such a status (a late or repeated event): nothing changed.
+   * write (in the caller's transaction when it passes one, A-209). False means it was not in such
+   * a status (a late or repeated event): nothing changed.
    */
   async advance(
     id: string,
     to: RefundStatus,
     data: Prisma.RefundUpdateManyMutationInput = {},
+    tx: Prisma.TransactionClient = prisma,
   ): Promise<boolean> {
-    const { count } = await prisma.refund.updateMany({
+    const { count } = await tx.refund.updateMany({
       where: { id, status: { in: [...REFUND_PREDECESSORS[to]] } },
       data: { ...data, status: to, version: { increment: 1 } },
     });
     return count === 1;
+  },
+
+  /** A-209 - the refund's version as the caller's transaction sees it, after its own write. */
+  async versionIn(tx: Prisma.TransactionClient, id: string): Promise<number> {
+    const { version } = await tx.refund.findUniqueOrThrow({
+      where: { id },
+      select: { version: true },
+    });
+    return version;
   },
 
   forOrder(orderId: string) {

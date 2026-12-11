@@ -1,15 +1,19 @@
 import { randomUUID } from 'node:crypto';
 
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { ShipmentTrackingDto } from '@shared/types/fulfilment';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import type { MockPaymentDriver } from '../src/drivers/payment';
+import { outbox } from '../src/events/outbox';
+import { deliver } from '../src/events/outboxDelivery';
 import { passwordService } from '../src/modules/auth/password.service';
+import { shipmentService } from '../src/modules/fulfilment/shipment.service';
 import { ledgerIntegrityService } from '../src/modules/orders/ledgerIntegrity.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { orderRepository } from '../src/repositories/order.repository';
@@ -760,6 +764,47 @@ describe('a refund leaves the order to its parcels (A-078)', () => {
       })
     ).items.map((item) => item.orderItemId);
 
+  /** The "delivered" messages the order's changes wrote: its `notification.order` outbox rows. */
+  const deliveredMessages = async (orderId: string) =>
+    (
+      await prisma.outboxEvent.findMany({
+        where: { topic: 'notification.order', aggregateId: orderId },
+      })
+    ).filter(
+      (row) => (JSON.parse(row.payloadJson) as { event: string }).event === 'ORDER_DELIVERED',
+    );
+
+  /**
+   * A-209 - the worker's drain, past the back-off: delivers the derivations of the order a refund
+   * owed and the process did not finish (what a restarted API's worker would deliver).
+   */
+  async function drainDerivations(orderId: string) {
+    await outbox.settled();
+    const rows = await prisma.outboxEvent.findMany({
+      where: { topic: 'order.followParcels', aggregateId: orderId },
+      select: { id: true },
+    });
+    expect(rows.length, 'the refund owes the order its derivation, as a row').toBeGreaterThan(0);
+    await deliver({
+      owner: 'a209-drain',
+      includeWorkerOnly: true,
+      ids: rows.map((row) => row.id),
+      now: () => new Date(Date.now() + (env.OUTBOX_RETRY_MAX_SECONDS + 60) * 1_000),
+    });
+    expect(
+      await prisma.outboxEvent.count({
+        where: { topic: 'order.followParcels', aggregateId: orderId, status: { not: 'DONE' } },
+      }),
+      'every derivation it owed is done',
+    ).toBe(0);
+  }
+
+  /** The order's derivation fails once (a deadlock, a restart between the commit and it). */
+  const deriveFailsOnce = () =>
+    vi
+      .spyOn(shipmentService, 'syncOrderStatus')
+      .mockRejectedValueOnce(new Error('the order could not be derived'));
+
   it('ships and delivers the rest of an order whose line was refunded before dispatch', async () => {
     const order = await twoLineOrder();
     const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
@@ -799,6 +844,8 @@ describe('a refund leaves the order to its parcels (A-078)', () => {
 
     const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
     await refundService.execute(refund.id);
+    // A-209 - the booking owes the order its derivation: delivered once the booking committed.
+    await outbox.settled();
 
     expect(await stateOf(order.orderId)).toEqual({
       status: 'DELIVERED',
@@ -863,10 +910,66 @@ describe('a refund leaves the order to its parcels (A-078)', () => {
     await deliverFully(order, [{ orderItemId: order.bench.id, qty: 1 }]);
     const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
     await refundService.execute(refund.id);
+    await outbox.settled();
     expect((await stateOf(order.orderId)).fulfillmentStatus).toBe('FULFILLED');
 
     // Razorpay reports the processed refund failed after all (A-013).
     await refundService.settleFailed(refund.id, 'Razorpay answered that this refund failed.');
+    await outbox.settled();
+
+    expect(await stateOf(order.orderId)).toMatchObject({
+      paymentStatus: 'CAPTURED',
+      fulfillmentStatus: 'PARTIALLY_FULFILLED',
+    });
+    const listed = await get(superAdmin, `/orders/${enc(order.orderNumber)}/shipments`);
+    expect(listed.body.data.remaining).toContainEqual(
+      expect.objectContaining({ orderItemId: order.stool.id, withdrawn: 0, remaining: 1 }),
+    );
+  });
+
+  it('delivers the order when the derivation its refund owes fails once (A-209)', async () => {
+    const order = await twoLineOrder();
+    await deliverFully(order, [{ orderItemId: order.bench.id, qty: 1 }]);
+    expect((await stateOf(order.orderId)).status).not.toBe('DELIVERED');
+    const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
+
+    const derive = deriveFailsOnce();
+    try {
+      // The refund is booked whatever its derivation does afterwards.
+      expect((await refundService.execute(refund.id))?.status).toBe('PROCESSED');
+      await outbox.settled();
+      expect(derive).toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+    await drainDerivations(order.orderId);
+
+    expect(await stateOf(order.orderId)).toEqual({
+      status: 'DELIVERED',
+      paymentStatus: 'PARTIALLY_REFUNDED',
+      fulfillmentStatus: 'FULFILLED',
+    });
+    expect(await deliveredMessages(order.orderId), 'the customer is told once').toHaveLength(1);
+  });
+
+  it('owes the unit again when the derivation a failed refund owes fails once (A-209)', async () => {
+    const order = await twoLineOrder();
+    await deliverFully(order, [{ orderItemId: order.bench.id, qty: 1 }]);
+    const refund = await approvedRefundOf(order.orderNumber, order.stool.id);
+    await refundService.execute(refund.id);
+    await outbox.settled();
+    expect((await stateOf(order.orderId)).fulfillmentStatus).toBe('FULFILLED');
+
+    const derive = deriveFailsOnce();
+    try {
+      // Razorpay reports the processed refund failed after all (A-013).
+      await refundService.settleFailed(refund.id, 'Razorpay answered that this refund failed.');
+      await outbox.settled();
+      expect(derive).toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+    await drainDerivations(order.orderId);
 
     expect(await stateOf(order.orderId)).toMatchObject({
       paymentStatus: 'CAPTURED',

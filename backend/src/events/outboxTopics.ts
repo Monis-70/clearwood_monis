@@ -1,5 +1,6 @@
 import { catalogCacheService } from '../modules/catalog-admin/catalogCache.service';
 import { invoiceService } from '../modules/documents/invoice.service';
+import { shipmentService } from '../modules/fulfilment/shipment.service';
 import { notificationService } from '../modules/notifications/notification.service';
 import { listingIndexService } from '../modules/storefront/listingIndex.service';
 import { listingReconciler } from '../modules/storefront/listingReconciler.service';
@@ -91,6 +92,13 @@ export interface OutboxPayloads {
    * says the invoice is ready, so its delivery stores the PDF first.
    */
   'notification.invoice': { orderId: string; documentId: string; documentNumber: string };
+  /**
+   * A-209 - the order's derivation from its parcels (`shipmentService.syncOrderStatus`) that a
+   * change made elsewhere owes it, written in that change's transaction: a refund booked or failed,
+   * whose units taken off the shipping may have been all that was still owed, or are owed again.
+   * Keyed by the change (`order.followParcels:refund:<refundId>:<version>`); `reason` says which.
+   */
+  'order.followParcels': { orderId: string; reason: string };
 }
 
 /**
@@ -363,6 +371,20 @@ export const OUTBOX_TOPICS: { [K in OutboxTopic]: OutboxTopicDefinition<OutboxPa
     async handle({ orderId, documentId, documentNumber }) {
       if (!(await invoiceService.ensureStored(documentId))) return;
       await notificationService.dispatch('INVOICE_ISSUED', { orderId }, { documentNumber });
+    },
+  },
+
+  /*
+   * A-209 - at least once, and idempotent by nature: the derivation reads the order's parcels and
+   * refunds as they are now, under the order's lock, and writes nothing when the order already
+   * follows them; what it tells the customer is keyed per order event (§11), so a second run sends
+   * no second message.
+   */
+  'order.followParcels': {
+    transactional: false,
+    workerOnly: false,
+    async handle({ orderId }) {
+      await shipmentService.syncOrderStatus(orderId, { actorType: 'SYSTEM' });
     },
   },
 };

@@ -15,6 +15,7 @@ import {
   type ProviderRefund,
   type ProviderReversal,
 } from '../../../drivers/payment';
+import { outbox, runInTransaction, type OutboxTx } from '../../../events/outbox';
 import { orderRepository, type OrderWithDetail } from '../../../repositories/order.repository';
 import {
   paymentRepository,
@@ -32,7 +33,6 @@ import {
   returnRefundReference,
   type ReturnHolding,
 } from '../../fulfilment/returnStateMachine';
-import { shipmentService } from '../../fulfilment/shipment.service';
 import {
   REFUND_ACTION_FROM,
   refundAllowedActions,
@@ -389,17 +389,43 @@ function refuseHeldUnits(
 }
 
 /**
- * A-078 - a refund that failed is no longer live, so the units it took off the shipping are owed
- * again: the order's fulfilment is derived anew, and an order fulfilled without them says it is
- * not (the Phase 3 sweep). Derived state only - a failure here is logged and never hides the
- * refund's own (M4: the order's next parcel change derives it again).
+ * A-078, A-209 - the order's derivation from its parcels that a refund's booking or failure owes
+ * (the units it took off the shipping may have been all that was still owed, or are owed again),
+ * as durable work of that write (S2): an `order.followParcels` outbox row written in its
+ * transaction, delivered after the commit and retried until it is done - never a call after the
+ * commit that a crash loses or whose failure is only logged. Keyed on the refund's version after
+ * the write, so each write owes one row and a row is never written twice.
  */
-async function releaseWithdrawal(orderId: string): Promise<void> {
-  await shipmentService
-    .syncOrderStatus(orderId, { actorType: 'SYSTEM' })
-    .catch((error: unknown) =>
-      logger.warn({ err: error, orderId }, 'fulfilment not derived again after a failed refund'),
-    );
+async function followParcelsLater(
+  tx: OutboxTx,
+  refund: { id: string; orderId: string; refundNumber: string },
+  change: 'booked' | 'failed',
+): Promise<void> {
+  const version = await refundRepository.versionIn(tx, refund.id);
+  await outbox.enqueue(tx, {
+    topic: 'order.followParcels',
+    aggregateType: 'Order',
+    aggregateId: refund.orderId,
+    payload: { orderId: refund.orderId, reason: `refund ${refund.refundNumber} ${change}` },
+    dedupeKey: `order.followParcels:refund:${refund.id}:${version}`,
+  });
+}
+
+/**
+ * A-078, A-209 - moves a refund to FAILED (predicated, as `advance`) and, in the same transaction,
+ * records the order's derivation it owes: a failed refund is no longer live, so the units it took
+ * off the shipping are owed again, and an order fulfilled without them must say it is not. False
+ * when the refund was in no status FAILED follows: nothing was written.
+ */
+async function failRefund(
+  refund: { id: string; orderId: string; refundNumber: string },
+  data: Prisma.RefundUpdateManyMutationInput,
+): Promise<boolean> {
+  return runInTransaction(async (tx) => {
+    if (!(await refundRepository.advance(refund.id, 'FAILED', data, tx))) return false;
+    await followParcelsLater(tx, refund, 'failed');
+    return true;
+  });
 }
 
 /**
@@ -999,12 +1025,11 @@ export const refundService = {
     const payment = await paymentRepository.findById(refund.paymentId);
 
     if (!order || !payment?.providerPaymentId) {
-      await refundRepository.advance(refundId, 'FAILED', {
+      await failRefund(refund, {
         failedAt: new Date(),
         executionLockedAt: null,
         errorDescription: 'The original payment cannot be located.',
       });
-      await releaseWithdrawal(refund.orderId);
       throw new AppError(422, 'REFUND_NOT_POSSIBLE', 'The original payment cannot be located');
     }
 
@@ -1196,7 +1221,7 @@ export const refundService = {
         await refundRepository.update(refund.id, { capacityReserved: true });
       } catch (error) {
         // M4 - recorded as state: FAILED keeps the payout staff reported, on the attention queue.
-        await refundRepository.advance(refund.id, 'FAILED', {
+        await failRefund(refund, {
           failedAt: new Date(),
           executionLockedAt: null,
           errorDescription:
@@ -1204,7 +1229,6 @@ export const refundService = {
               error instanceof Error ? error.message : 'the refund does not fit'
             }. Check this order's refunds before paying anything else.`.slice(0, 500),
         });
-        await releaseWithdrawal(refund.orderId);
         throw error;
       }
     }
@@ -1283,15 +1307,16 @@ export const refundService = {
 
   /**
    * A-013 - Razorpay says the refund failed: the customer has not been paid. Moves it to FAILED
-   * (predicated). Capacity still reserved goes back with its planned reversals; a refund already
-   * booked is un-booked by predicated decrements of the order and its lines. Either way the FAILED
-   * refund is on the attention queue with `reason`, for staff to pay the customer another way.
+   * (predicated), with the order's derivation it owes in the same transaction (A-209). Capacity
+   * still reserved goes back with its planned reversals; a refund already booked is un-booked by
+   * predicated decrements of the order and its lines. Either way the FAILED refund is on the
+   * attention queue with `reason`, for staff to pay the customer another way.
    */
   async settleFailed(refundId: string, reason: string): Promise<void> {
     const before = await refundRepository.findById(refundId);
     if (!before) return;
 
-    const moved = await refundRepository.advance(refundId, 'FAILED', {
+    const moved = await failRefund(before, {
       failedAt: new Date(),
       executionLockedAt: null,
       errorDescription: reason.slice(0, 500),
@@ -1343,7 +1368,6 @@ export const refundService = {
     }
 
     await this.cancelPlannedReversals(refundId, 'The refund failed at Razorpay');
-    await releaseWithdrawal(before.orderId);
 
     logger.error(
       { refundNumber: before.refundNumber, wasBooked: before.capacityConfirmed },
@@ -1723,13 +1747,15 @@ export const refundService = {
     await refundReservation.releaseAll(held.orderId, held.amountPaise, held.reservations);
     await this.cancelPlannedReversals(refundId, 'The refund did not go through');
 
-    await refundRepository.advance(refundId, 'FAILED', {
-      failedAt: new Date(),
-      executionLockedAt: null,
-      capacityReserved: false,
-      errorDescription: message.slice(0, 500),
-    });
-    await releaseWithdrawal(held.orderId);
+    await failRefund(
+      { id: refundId, orderId: held.orderId, refundNumber },
+      {
+        failedAt: new Date(),
+        executionLockedAt: null,
+        capacityReserved: false,
+        errorDescription: message.slice(0, 500),
+      },
+    );
 
     logger.error(
       { refundNumber, outcome, err: error },
@@ -2113,7 +2139,8 @@ export const refundService = {
     return { checked: rows.length, resolved };
   },
   /**
-   * Rolls the refund up onto the order and its lines, then moves the order status.
+   * Rolls the refund up onto the order and its lines; the order's status follows its parcels
+   * through the derivation the booking owes (A-209), written with it.
    *
    * H2 - THE OVER-REFUND GUARD IS THE WRITE ITSELF.
    *
@@ -2132,154 +2159,156 @@ export const refundService = {
      * event - matches nothing and books nothing; it can never count this refund twice or consume
      * another refund's reservation.
      */
-    const booked = await prisma
-      .$transaction(async (tx) => {
-        const claimed = await tx.refund.updateMany({
-          where: { id: refundId, capacityConfirmed: false },
-          data: { capacityConfirmed: true, version: { increment: 1 } },
-        });
-        if (claimed.count !== 1) return false;
+    const booked = await runInTransaction(async (tx) => {
+      const claimed = await tx.refund.updateMany({
+        where: { id: refundId, capacityConfirmed: false },
+        data: { capacityConfirmed: true, version: { increment: 1 } },
+      });
+      if (claimed.count !== 1) return false;
 
-        /**
-         * H7 - the reservation becomes settled money.
-         *
-         * The capacity was claimed before the provider call, so this only moves it from reserved to
-         * refunded. A refund adopted by reconciliation may never have reserved, so the plain
-         * predicate remains as the fallback.
-         */
-        const confirmed = refund.capacityReserved
-          ? await refundReservation.confirmOrder(order.id, refund.amountPaise, tx)
-          : false;
+      /**
+       * H7 - the reservation becomes settled money.
+       *
+       * The capacity was claimed before the provider call, so this only moves it from reserved to
+       * refunded. A refund adopted by reconciliation may never have reserved, so the plain
+       * predicate remains as the fallback.
+       */
+      const confirmed = refund.capacityReserved
+        ? await refundReservation.confirmOrder(order.id, refund.amountPaise, tx)
+        : false;
 
-        const guarded = confirmed
-          ? { count: 1 }
-          : await tx.order.updateMany({
-              where: {
-                id: order.id,
-                // Only if this refund still fits within what the customer actually paid.
-                refundedPaise: { lte: order.paidPaise - refund.amountPaise },
-              },
-              data: { refundedPaise: { increment: refund.amountPaise }, version: { increment: 1 } },
-            });
-
-        if (guarded.count !== 1) {
-          const current = await tx.order.findUnique({ where: { id: order.id } });
-
-          logger.error(
-            {
-              orderId: order.id,
-              refundNumber: refund.refundNumber,
-              attempted: refund.amountPaise,
-              alreadyRefunded: current?.refundedPaise,
-              paid: current?.paidPaise,
-            },
-            'refund would exceed what was paid — order not updated',
-          );
-
-          // Rolls the claim back with everything else: the refund stays unbooked, for staff.
-          throw new AppError(
-            409,
-            'REFUND_EXCEEDS_PAID',
-            'This refund would take back more than was paid for the order',
-            {
-              paidPaise: current?.paidPaise ?? order.paidPaise,
-              refundedPaise: current?.refundedPaise ?? order.refundedPaise,
-              attemptedPaise: refund.amountPaise,
-            },
-          );
-        }
-
-        // A-036 - the shipping and the rounding go back once: booked only while still 0.
-        if (refund.shippingPaise !== 0 || refund.roundingPaise !== 0) {
-          const parts = await tx.order.updateMany({
+      const guarded = confirmed
+        ? { count: 1 }
+        : await tx.order.updateMany({
             where: {
               id: order.id,
-              ...(refund.shippingPaise !== 0 ? { refundedShippingPaise: 0 } : {}),
-              ...(refund.roundingPaise !== 0 ? { refundedRoundingPaise: 0 } : {}),
+              // Only if this refund still fits within what the customer actually paid.
+              refundedPaise: { lte: order.paidPaise - refund.amountPaise },
             },
-            data: {
-              refundedShippingPaise: { increment: refund.shippingPaise },
-              refundedRoundingPaise: { increment: refund.roundingPaise },
-            },
-          });
-          if (parts.count !== 1) {
-            throw new AppError(
-              409,
-              'REFUND_EXCEEDS_SHIPPING',
-              'Another refund has already given back this order’s delivery charge or rounding',
-              { refundNumber: refund.refundNumber },
-            );
-          }
-        }
-
-        for (const item of refund.items) {
-          const line = order.items.find((candidate) => candidate.id === item.orderItemId);
-          if (!line) continue;
-
-          // Same predicate shape per line: a line can never be refunded beyond its own total, nor
-          // any head of its tax beyond what the invoice charged on it (A-075).
-          const applied = await tx.orderItem.updateMany({
-            where: {
-              id: item.orderItemId,
-              refundedQty: { lte: line.qty - item.qty },
-              refundedAmountPaise: { lte: line.lineTotalPaise - item.amountPaise },
-              refundedCgstPaise: { lte: line.cgstPaise - item.cgstPaise },
-              refundedSgstPaise: { lte: line.sgstPaise - item.sgstPaise },
-              refundedIgstPaise: { lte: line.igstPaise - item.igstPaise },
-            },
-            data: {
-              refundedQty: { increment: item.qty },
-              refundedAmountPaise: { increment: item.amountPaise },
-              refundedCgstPaise: { increment: item.cgstPaise },
-              refundedSgstPaise: { increment: item.sgstPaise },
-              refundedIgstPaise: { increment: item.igstPaise },
-            },
+            data: { refundedPaise: { increment: refund.amountPaise }, version: { increment: 1 } },
           });
 
-          if (applied.count !== 1) {
-            // M4 - rolls the whole booking back, like REFUND_EXCEEDS_PAID: a line that cannot take
-            // its share must not leave the order's counters disagreeing with the line's.
-            throw new AppError(
-              409,
-              'REFUND_EXCEEDS_LINE',
-              'This refund would take back more of an order line than was ordered',
-              { orderItemId: item.orderItemId, refundNumber: refund.refundNumber },
-            );
-          }
-        }
+      if (guarded.count !== 1) {
+        const current = await tx.order.findUnique({ where: { id: order.id } });
 
-        // A-078 - the refund state is the payment's; the order's status stays with its parcels.
-        // The timeline still says what went back, under the status the order keeps.
-        await syncPaymentStatusIn(tx, order.id);
-        const { status } = await tx.order.findUniqueOrThrow({
-          where: { id: order.id },
-          select: { status: true },
-        });
-        await orderRepository.recordHistory(
+        logger.error(
           {
             orderId: order.id,
-            fromStatus: status,
-            toStatus: status,
-            note: `${refund.refundNumber} — ${refund.amountPaise} paise refunded`,
-            actorType: 'SYSTEM',
-            actorId: null,
-            actorName: null,
-            isCustomerVisible: true,
-            metaJson: JSON.stringify({
-              refundNumber: refund.refundNumber,
-              amountPaise: refund.amountPaise,
-            }),
+            refundNumber: refund.refundNumber,
+            attempted: refund.amountPaise,
+            alreadyRefunded: current?.refundedPaise,
+            paid: current?.paidPaise,
           },
-          tx,
+          'refund would exceed what was paid — order not updated',
         );
-        return true;
-      })
-      .catch(async (error: unknown) => {
-        const words = error instanceof AppError ? UNBOOKABLE[error.code] : undefined;
-        // M4 - recorded as state: PROCESSED and unbooked, listed on the attention queue at once.
-        if (words) await refundRepository.update(refundId, { errorDescription: words });
-        throw error;
+
+        // Rolls the claim back with everything else: the refund stays unbooked, for staff.
+        throw new AppError(
+          409,
+          'REFUND_EXCEEDS_PAID',
+          'This refund would take back more than was paid for the order',
+          {
+            paidPaise: current?.paidPaise ?? order.paidPaise,
+            refundedPaise: current?.refundedPaise ?? order.refundedPaise,
+            attemptedPaise: refund.amountPaise,
+          },
+        );
+      }
+
+      // A-036 - the shipping and the rounding go back once: booked only while still 0.
+      if (refund.shippingPaise !== 0 || refund.roundingPaise !== 0) {
+        const parts = await tx.order.updateMany({
+          where: {
+            id: order.id,
+            ...(refund.shippingPaise !== 0 ? { refundedShippingPaise: 0 } : {}),
+            ...(refund.roundingPaise !== 0 ? { refundedRoundingPaise: 0 } : {}),
+          },
+          data: {
+            refundedShippingPaise: { increment: refund.shippingPaise },
+            refundedRoundingPaise: { increment: refund.roundingPaise },
+          },
+        });
+        if (parts.count !== 1) {
+          throw new AppError(
+            409,
+            'REFUND_EXCEEDS_SHIPPING',
+            'Another refund has already given back this order’s delivery charge or rounding',
+            { refundNumber: refund.refundNumber },
+          );
+        }
+      }
+
+      for (const item of refund.items) {
+        const line = order.items.find((candidate) => candidate.id === item.orderItemId);
+        if (!line) continue;
+
+        // Same predicate shape per line: a line can never be refunded beyond its own total, nor
+        // any head of its tax beyond what the invoice charged on it (A-075).
+        const applied = await tx.orderItem.updateMany({
+          where: {
+            id: item.orderItemId,
+            refundedQty: { lte: line.qty - item.qty },
+            refundedAmountPaise: { lte: line.lineTotalPaise - item.amountPaise },
+            refundedCgstPaise: { lte: line.cgstPaise - item.cgstPaise },
+            refundedSgstPaise: { lte: line.sgstPaise - item.sgstPaise },
+            refundedIgstPaise: { lte: line.igstPaise - item.igstPaise },
+          },
+          data: {
+            refundedQty: { increment: item.qty },
+            refundedAmountPaise: { increment: item.amountPaise },
+            refundedCgstPaise: { increment: item.cgstPaise },
+            refundedSgstPaise: { increment: item.sgstPaise },
+            refundedIgstPaise: { increment: item.igstPaise },
+          },
+        });
+
+        if (applied.count !== 1) {
+          // M4 - rolls the whole booking back, like REFUND_EXCEEDS_PAID: a line that cannot take
+          // its share must not leave the order's counters disagreeing with the line's.
+          throw new AppError(
+            409,
+            'REFUND_EXCEEDS_LINE',
+            'This refund would take back more of an order line than was ordered',
+            { orderItemId: item.orderItemId, refundNumber: refund.refundNumber },
+          );
+        }
+      }
+
+      // A-078 - the refund state is the payment's; the order's status stays with its parcels.
+      // The timeline still says what went back, under the status the order keeps.
+      await syncPaymentStatusIn(tx, order.id);
+      const { status } = await tx.order.findUniqueOrThrow({
+        where: { id: order.id },
+        select: { status: true },
       });
+      await orderRepository.recordHistory(
+        {
+          orderId: order.id,
+          fromStatus: status,
+          toStatus: status,
+          note: `${refund.refundNumber} — ${refund.amountPaise} paise refunded`,
+          actorType: 'SYSTEM',
+          actorId: null,
+          actorName: null,
+          isCustomerVisible: true,
+          metaJson: JSON.stringify({
+            refundNumber: refund.refundNumber,
+            amountPaise: refund.amountPaise,
+          }),
+        },
+        tx,
+      );
+      // A-078, A-209 - the order's status follows its parcels: the units this refund took off
+      // the shipping may have been all that was still owed. Owed by the booking, so written with
+      // it and delivered after its commit, however often that delivery has to be tried.
+      await followParcelsLater(tx, refund, 'booked');
+      return true;
+    }).catch(async (error: unknown) => {
+      const words = error instanceof AppError ? UNBOOKABLE[error.code] : undefined;
+      // M4 - recorded as state: PROCESSED and unbooked, listed on the attention queue at once.
+      if (words) await refundRepository.update(refundId, { errorDescription: words });
+      throw error;
+    });
 
     if (booked) {
       logger.info(
@@ -2287,11 +2316,6 @@ export const refundService = {
         'refund booked on its order',
       );
     }
-
-    // A-078 - the order's status follows its parcels: the units this refund took off the shipping
-    // may have been all that was still owed. Derived and idempotent, so a caller that finds the
-    // refund already booked (a retry, a replayed event) re-derives it too.
-    await shipmentService.syncOrderStatus(order.id, { actorType: 'SYSTEM' });
   },
 
   /**
