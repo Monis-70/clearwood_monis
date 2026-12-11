@@ -47,6 +47,7 @@ const STARTS = new Set([
   'now',
   'occurredAt',
   'pickupDate',
+  // D2: when a return's goods are collected (`returnPickupSchema`).
   'pickupAt',
   'startsAt',
   'from',
@@ -200,6 +201,7 @@ describe('every date a request schema accepts (S4, A-082 class)', () => {
         'order.splitRuleCreateSchema.onHoldUntil',
         'fulfilment.shipmentStatusSchema.occurredAt',
         'fulfilment.schedulePickupSchema.pickupDate',
+        'fulfilment.returnPickupSchema.pickupAt',
         'fulfilment.reportQuerySchema.to',
       ]),
     );
