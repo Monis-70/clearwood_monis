@@ -9,6 +9,7 @@ import { mailer } from '../src/container';
 import { cookieService } from '../src/modules/auth/cookie.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { realmConfig } from '../src/modules/auth/realm.config';
+import { adminUserRepository } from '../src/repositories/adminUser.repository';
 import { verificationTokenRepository } from '../src/repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
@@ -479,6 +480,43 @@ describe('RBAC', () => {
       (value) => value === 1,
     );
     expect(audited).toBe(1);
+  });
+
+  it('takes a permission from every holder with the role edit itself, or changes nothing (A-223 class)', async () => {
+    await createAdmin('role-edit-super@clearwood.local', 'SUPER_ADMIN');
+    const owner = await loginAs('role-edit-super@clearwood.local');
+    const created = await request(app)
+      .post('/api/v1/admin/roles')
+      .set(bearer(owner.accessToken))
+      .send({ code: 'A223_PACKER', name: 'Packer', permissions: ['catalog.category.read'] });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const roleId: string = created.body.data.id;
+    await createAdmin('a223-role-holder@clearwood.local', 'A223_PACKER');
+    const holder = await loginAs('a223-role-holder@clearwood.local');
+    const categories = () =>
+      request(app).get('/api/v1/admin/catalog/categories').set(bearer(holder.accessToken));
+    expect((await categories()).status).toBe(200);
+    const edit = () =>
+      request(app)
+        .patch(`/api/v1/admin/roles/${roleId}`)
+        .set(bearer(owner.accessToken))
+        .send({ permissions: [] });
+
+    // The holders cannot be told: the edit changes nothing, and the holder keeps what it had.
+    const told = vi
+      .spyOn(adminUserRepository, 'bumpPermissionVersion')
+      .mockRejectedValueOnce(new Error('the holders could not be told'));
+    expect((await edit()).status).toBe(500);
+    expect(told).toHaveBeenCalled();
+    vi.restoreAllMocks();
+    expect(await prisma.rolePermission.count({ where: { roleId } })).toBe(1);
+    expect((await categories()).status).toBe(200);
+
+    // Told, the edit and the end of the holder's grant are one change.
+    const edited = await edit();
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    expect(await prisma.rolePermission.count({ where: { roleId } })).toBe(0);
+    expect((await categories()).status).toBe(401);
   });
 });
 

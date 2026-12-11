@@ -47,21 +47,36 @@ export const roleRepository = {
     return prisma.role.create({ data, include: withPermissions });
   },
 
-  update(id: string, data: Prisma.RoleUncheckedUpdateInput): Promise<RoleWithPermissions> {
-    return prisma.role.update({ where: { id }, data, include: withPermissions });
+  update(
+    id: string,
+    data: Prisma.RoleUncheckedUpdateInput,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<RoleWithPermissions> {
+    return tx.role.update({ where: { id }, data, include: withPermissions });
   },
 
   delete(id: string): Promise<Role> {
     return prisma.role.delete({ where: { id } });
   },
 
-  async replacePermissions(roleId: string, permissionIds: string[]): Promise<void> {
-    await prisma.$transaction([
-      prisma.rolePermission.deleteMany({ where: { roleId } }),
-      prisma.rolePermission.createMany({
+  /** Pass `tx` to replace them inside a write's own transaction (A-223 class). */
+  async replacePermissions(
+    roleId: string,
+    permissionIds: string[],
+    tx?: Prisma.TransactionClient,
+  ): Promise<void> {
+    const remove = (db: Prisma.TransactionClient) =>
+      db.rolePermission.deleteMany({ where: { roleId } });
+    const add = (db: Prisma.TransactionClient) =>
+      db.rolePermission.createMany({
         data: permissionIds.map((permissionId) => ({ roleId, permissionId })),
-      }),
-    ]);
+      });
+    if (tx) {
+      await remove(tx);
+      await add(tx);
+      return;
+    }
+    await prisma.$transaction([remove(prisma), add(prisma)]);
   },
 
   /** Used by the seed: adds missing grants without touching the ones an admin curated. */
@@ -167,8 +182,11 @@ export const roleRepository = {
    * role from being deleted, and its permissions need no invalidation. The role's delete cascades
    * to its assignment rows, theirs included.
    */
-  adminUserIdsWithRole(roleId: string): Promise<{ adminUserId: string }[]> {
-    return prisma.adminUserRole.findMany({
+  adminUserIdsWithRole(
+    roleId: string,
+    tx: Prisma.TransactionClient = prisma,
+  ): Promise<{ adminUserId: string }[]> {
+    return tx.adminUserRole.findMany({
       where: { roleId, adminUser: { deletedAt: null } },
       select: { adminUserId: true },
     });

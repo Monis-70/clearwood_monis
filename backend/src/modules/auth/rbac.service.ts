@@ -20,8 +20,8 @@ import { auditService } from './audit.service';
  *  - value      plain JSON (role codes, permission codes, a boolean)
  *  - TTL        300 s
  *  - invalidate every role or permission change bumps `permissionVersion` (in the same
- *               transaction for an admin's own role changes; straight after the commit for an
- *               edit to a role's grants), which moves the key; the old keys are deleted
+ *               transaction as the change, an admin's own role changes and an edit to a role's
+ *               grants alike, A-223 class), which moves the key; the old keys are deleted
  *               best-effort and are unreachable anyway, because a token carrying the old version
  *               is refused by `authenticate`. Keying on the version is what keeps one PM2 worker
  *               from serving another worker's stale grants when the cache is per-process.
@@ -126,10 +126,18 @@ export const rbacService = {
     }
   },
 
-  /** A role's permissions changed — every holder must be re-evaluated immediately. */
-  async invalidateRole(roleId: string): Promise<number> {
-    const holders = await roleRepository.adminUserIdsWithRole(roleId);
-    await Promise.all(holders.map((holder) => this.invalidateFor(holder.adminUserId)));
+  /**
+   * A role's permissions changed - every holder must be re-evaluated immediately. Pass `tx` when
+   * the role edit runs in a transaction (A-223 class): the holders' bumps then commit with it, so
+   * no holder keeps a grant the role no longer confers.
+   */
+  async invalidateRole(roleId: string, tx?: Prisma.TransactionClient): Promise<number> {
+    const holders = await roleRepository.adminUserIdsWithRole(roleId, tx);
+    if (tx) {
+      for (const holder of holders) await this.invalidateFor(holder.adminUserId, tx);
+    } else {
+      await Promise.all(holders.map((holder) => this.invalidateFor(holder.adminUserId)));
+    }
     return holders.length;
   },
 

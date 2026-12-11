@@ -4,6 +4,7 @@ import { permissionGroup } from '@shared/enums';
 import type { RoleCreateInput, RoleUpdateInput } from '@shared/schemas/auth';
 import type { PermissionDto, RoleDto } from '@shared/types/auth';
 
+import { runInTransaction } from '../../events/outbox';
 import {
   roleRepository,
   type RoleWithHolders,
@@ -157,19 +158,26 @@ export const roleService = {
     await assertRoleManageable(req, role, input.permissions);
 
     const before = role.permissions.map((grant) => grant.permission.code).sort();
+    const permissionIds = input.permissions
+      ? await resolvePermissionIds(input.permissions)
+      : undefined;
 
-    await roleRepository.update(id, {
-      ...(input.name === undefined ? {} : { name: input.name }),
-      ...(input.description === undefined ? {} : { description: input.description ?? null }),
-      ...(input.position === undefined ? {} : { position: input.position }),
-      ...(input.isActive === undefined ? {} : { isActive: input.isActive }),
+    // A-223 class: the edit and the end of every holder's live tokens (their permission version)
+    // are one write - a holder never keeps a grant the role no longer confers.
+    const holders = await runInTransaction(async (tx) => {
+      await roleRepository.update(
+        id,
+        {
+          ...(input.name === undefined ? {} : { name: input.name }),
+          ...(input.description === undefined ? {} : { description: input.description ?? null }),
+          ...(input.position === undefined ? {} : { position: input.position }),
+          ...(input.isActive === undefined ? {} : { isActive: input.isActive }),
+        },
+        tx,
+      );
+      if (permissionIds) await roleRepository.replacePermissions(id, permissionIds, tx);
+      return rbacService.invalidateRole(id, tx);
     });
-
-    if (input.permissions) {
-      await roleRepository.replacePermissions(id, await resolvePermissionIds(input.permissions));
-    }
-
-    const holders = await rbacService.invalidateRole(id);
 
     void auditService.recordFromRequest(req, {
       action: input.permissions ? 'ROLE_ASSIGNED' : 'UPDATE',
