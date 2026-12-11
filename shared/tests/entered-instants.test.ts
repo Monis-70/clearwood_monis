@@ -55,10 +55,21 @@ const STARTS = new Set([
   'from',
   'updatedSince',
   'createdFrom',
+  // UX-71: the discount-rule list keeps the rules whose window overlaps this range.
+  'activeFrom',
 ]);
 
 /** The end of a window or range the service keeps while `end > now`: a day keeps all of itself. */
-const ENDS = new Set(['endsAt', 'expiresAt', 'featuredUntil', 'onHoldUntil', 'to', 'createdTo']);
+const ENDS = new Set([
+  'endsAt',
+  'expiresAt',
+  'featuredUntil',
+  'onHoldUntil',
+  'to',
+  'createdTo',
+  // UX-71: the end of the discount-rule list's overlap range.
+  'activeTo',
+]);
 
 /**
  * The pricing windows are closed (`startsAt <= now <= endsAt`: adjustment.matcher,
