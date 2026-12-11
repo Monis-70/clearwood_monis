@@ -643,6 +643,23 @@ export const wishlistRepository = {
     await prisma.wishlist.update({ where: { id }, data });
   },
 
+  /**
+   * A-092's class - the owner's edit, made from the version they saw: it claims that version, so of
+   * two edits made from one version exactly one lands. False when another write moved the version
+   * first, or the list was deleted meanwhile.
+   */
+  async updateFromVersion(
+    id: string,
+    version: number,
+    data: Prisma.WishlistUpdateManyMutationInput,
+  ): Promise<boolean> {
+    const { count } = await prisma.wishlist.updateMany({
+      where: { id, version, ...notDeleted },
+      data: { ...data, version: { increment: 1 } },
+    });
+    return count > 0;
+  },
+
   /** A-114 - a guest read their lists: `updatedAt` only, never the `version` a writer compares. */
   async markSeen(id: string): Promise<void> {
     await prisma.wishlist.updateMany({ where: { id }, data: { updatedAt: new Date() } });

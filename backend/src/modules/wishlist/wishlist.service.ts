@@ -99,6 +99,13 @@ function wishlistFull(): AppError {
   );
 }
 
+function staleList(yourVersion: number, currentVersion: number): AppError {
+  return new AppError(409, 'STALE_RESOURCE', 'This list changed elsewhere — reload', {
+    yourVersion,
+    currentVersion,
+  });
+}
+
 export const wishlistService = {
   /** The owner's default list as stored (the one flagged default, else its oldest), or null. */
   async storedDefault(owner: CartOwner): Promise<WishlistWithItems | null> {
@@ -206,19 +213,19 @@ export const wishlistService = {
       id === DEFAULT_WISHLIST_ID ? await this.storedDefault(owner) : await this.owned(owner, id);
     const currentVersion = stored?.version ?? 0;
 
-    if (currentVersion !== input.version) {
-      throw new AppError(409, 'STALE_RESOURCE', 'This list changed elsewhere — reload', {
-        yourVersion: input.version,
-        currentVersion,
-      });
-    }
+    if (currentVersion !== input.version) throw staleList(input.version, currentVersion);
 
     const list = stored ?? (await this.defaultList(owner));
-    await wishlistRepository.update(list.id, {
+    // A-092's class: the write claims the version the shopper saw, so of two edits made from one
+    // version exactly one lands and the other is told the version to reload.
+    const landed = await wishlistRepository.updateFromVersion(list.id, input.version, {
       ...(input.name === undefined ? {} : { name: input.name }),
       ...(input.isPublic === undefined ? {} : { isPublic: input.isPublic }),
-      version: { increment: 1 },
     });
+    if (!landed) {
+      const current = await this.owned(owner, list.id);
+      throw staleList(input.version, current.version);
+    }
 
     return this.toDto(await this.owned(owner, list.id));
   },

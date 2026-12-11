@@ -312,6 +312,52 @@ describe('named wishlists', () => {
     expect(lists.find((entry) => entry.id === list.id)!.name).toBe('Study corner, final');
   });
 
+  it('lets one of two renames made from the same version through (A-092’s class)', async () => {
+    const shopper = await customer('rename-race');
+    const list = await createList(shopper, 'Hallway');
+
+    // Both renames read the list, and check its version, before either writes.
+    const real = wishlistRepository.findById.bind(wishlistRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+      setTimeout(resolve, 1_000);
+    });
+    vi.spyOn(wishlistRepository, 'findById').mockImplementation(async (id) => {
+      const row = await real(id);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return row;
+    });
+
+    let answers: request.Response[];
+    try {
+      answers = await Promise.all(
+        ['Hallway, left', 'Hallway, right'].map((name) =>
+          as(shopper).patch(`/wishlists/${list.id}`).send({ name, version: list.version }),
+        ),
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(arrived).toBe(2);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+    const landed = answers.find((answer) => answer.status === 200)!;
+    const refused = answers.find((answer) => answer.status === 409)!;
+    expect(refused.body.error).toMatchObject({
+      code: 'STALE_RESOURCE',
+      details: { yourVersion: list.version, currentVersion: list.version + 1 },
+    });
+    const stored = await prisma.wishlist.findUniqueOrThrow({ where: { id: list.id } });
+    expect(stored).toMatchObject({ version: list.version + 1, name: landed.body.data.name });
+    expect(['Hallway, left', 'Hallway, right']).toContain(stored.name);
+  });
+
   it('deletes a named list, revoking its share link, and refuses to delete the default', async () => {
     const shopper = await customer('delete');
     const fallback = await defaultListByMove(shopper, table);
