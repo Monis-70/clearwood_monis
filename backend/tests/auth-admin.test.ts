@@ -1005,6 +1005,87 @@ describe('disabled and suspended admins cannot hold a usable session', () => {
   }
 });
 
+describe('an admin disabled, suspended or deleted loses every session with the change (A-223 class)', () => {
+  const refreshOf = (session: Awaited<ReturnType<typeof loginAs>>) =>
+    request(app).post('/api/v1/admin/auth/refresh').set('Cookie', session.header).send({});
+  const sessionsCannotEnd = () =>
+    vi
+      .spyOn(refreshTokenRepository, 'revokeAllForPrincipal')
+      .mockRejectedValueOnce(new Error('the sessions could not be ended'));
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('changes nothing when a disable cannot sign the account out', async () => {
+    await createAdmin('a223-class-manager@clearwood.local', 'ADMIN');
+    const manager = await loginAs('a223-class-manager@clearwood.local');
+    const email = 'a223-class-disabled@clearwood.local';
+    const id = await createAdmin(email, 'CATALOG_MANAGER');
+    const desk = await loginAs(email);
+    const ending = sessionsCannotEnd();
+
+    const disabled = await request(app)
+      .patch(`/api/v1/admin/users/${id}`)
+      .set(bearer(manager.accessToken))
+      .send({ status: 'DISABLED' });
+    expect(ending).toHaveBeenCalled();
+    expect(disabled.status).toBe(500);
+
+    // Nothing moved: the account is as it was, and its session still renews.
+    expect(await prisma.adminUser.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      status: 'ACTIVE',
+    });
+    expect((await refreshOf(desk)).status).toBe(200);
+  });
+
+  it('keeps the earlier sessions ended when the account is let back in', async () => {
+    await createAdmin('a223-class-manager@clearwood.local', 'ADMIN');
+    const manager = await loginAs('a223-class-manager@clearwood.local');
+    const email = 'a223-class-returning@clearwood.local';
+    const id = await createAdmin(email, 'CATALOG_MANAGER');
+    const desk = await loginAs(email);
+    const categories = () =>
+      request(app).get('/api/v1/admin/catalog/categories').set(bearer(desk.accessToken));
+    // G1: the session works before anything happens to the account.
+    expect((await categories()).status).toBe(200);
+
+    for (const status of ['SUSPENDED', 'ACTIVE'] as const) {
+      const moved = await request(app)
+        .patch(`/api/v1/admin/users/${id}`)
+        .set(bearer(manager.accessToken))
+        .send({ status });
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    }
+
+    // Back in, the access token and the session from before the suspension stay dead.
+    expect((await categories()).status).toBe(401);
+    expect((await refreshOf(desk)).status).toBe(401);
+    expect((await loginAs(email)).response.status).toBe(200);
+  });
+
+  it('deletes nobody when the deletion cannot sign the account out', async () => {
+    await createAdmin('a223-class-super@clearwood.local', 'SUPER_ADMIN');
+    const owner = await loginAs('a223-class-super@clearwood.local');
+    const email = 'a223-class-deleted@clearwood.local';
+    const id = await createAdmin(email, 'CATALOG_MANAGER');
+    const desk = await loginAs(email);
+    const ending = sessionsCannotEnd();
+
+    const deleted = await request(app)
+      .delete(`/api/v1/admin/users/${id}`)
+      .set(bearer(owner.accessToken));
+    expect(ending).toHaveBeenCalled();
+    expect(deleted.status).toBe(500);
+
+    expect(await prisma.adminUser.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      deletedAt: null,
+      status: 'ACTIVE',
+    });
+    expect((await refreshOf(desk)).status).toBe(200);
+  });
+});
+
 /* ----------------------------------------------------------- privilege escalation */
 
 describe('an ordinary ADMIN cannot reach SUPER_ADMIN', () => {

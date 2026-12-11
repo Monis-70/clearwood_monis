@@ -259,12 +259,22 @@ export const adminUserService = {
         tx,
       );
 
+      // A-223 class: an account disabled or suspended loses every session with the change itself -
+      // its refresh tokens, and its live access tokens through the permission version, so letting
+      // it back in later brings none of them back.
+      if (input.status !== undefined && input.status !== 'ACTIVE') {
+        await rbacService.invalidateFor(id, tx);
+        await tokenService.revokeAllForPrincipal(
+          'ADMIN_USER',
+          id,
+          `STATUS_${input.status}`,
+          undefined,
+          tx,
+        );
+      }
+
       return { existing, updated };
     });
-
-    if (input.status && input.status !== 'ACTIVE') {
-      await tokenService.revokeAllForPrincipal('ADMIN_USER', id, `STATUS_${input.status}`);
-    }
 
     void auditService.recordFromRequest(req, {
       action: 'UPDATE',
@@ -295,11 +305,11 @@ export const adminUserService = {
 
       await adminUserRepository.softDelete(id, tx);
       await rbacService.invalidateFor(id, tx);
+      // A-223 class: the account and its sessions end together.
+      await tokenService.revokeAllForPrincipal('ADMIN_USER', id, 'ACCOUNT_DELETED', undefined, tx);
 
       return existing;
     });
-
-    await tokenService.revokeAllForPrincipal('ADMIN_USER', id, 'ACCOUNT_DELETED');
 
     void auditService.recordFromRequest(req, {
       action: 'DELETE',
