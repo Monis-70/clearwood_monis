@@ -110,23 +110,35 @@ export const adminCustomerRepository = {
   },
 
   /**
-   * Version-checked, in one transaction with its consequence: blocking revokes every refresh
-   * token of the account. Answers how many were revoked.
+   * Version-checked, in one transaction with its consequence and its audit row (S1): blocking
+   * revokes every refresh token of the account, and the change commits with the row that records
+   * it (who, from what to what, why) or not at all - the customer's status history (BC-45) reads
+   * those rows. Answers how many tokens were revoked.
    */
-  setStatus(id: string, input: CustomerStatusChangeInput, now: Date): Promise<number> {
+  setStatus(
+    id: string,
+    input: CustomerStatusChangeInput,
+    now: Date,
+    audit: (refreshTokensRevoked: number) => Prisma.AuditLogUncheckedCreateInput,
+  ): Promise<number> {
     return prisma.$transaction(async (tx) => {
       await updateVersioned(tx.customer, 'Customer', id, input.version, {
         status: input.status,
         statusReason: input.reason,
         statusChangedAt: now,
       });
-      if (input.status !== 'BLOCKED') return 0;
+      const revoked =
+        input.status === 'BLOCKED'
+          ? (
+              await tx.refreshToken.updateMany({
+                where: { principalType: 'CUSTOMER', principalId: id, revokedAt: null },
+                data: { revokedAt: now, revokedReason: 'ACCOUNT_BLOCKED' },
+              })
+            ).count
+          : 0;
 
-      const revoked = await tx.refreshToken.updateMany({
-        where: { principalType: 'CUSTOMER', principalId: id, revokedAt: null },
-        data: { revokedAt: now, revokedReason: 'ACCOUNT_BLOCKED' },
-      });
-      return revoked.count;
+      await tx.auditLog.create({ data: audit(revoked) });
+      return revoked;
     });
   },
 };

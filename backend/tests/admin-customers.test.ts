@@ -1,12 +1,13 @@
 import { randomInt, randomUUID } from 'node:crypto';
 
 import request from 'supertest';
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { AdminCustomerDto, AdminCustomerSummaryDto } from '@shared/types/auth';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
 
 /**
@@ -100,6 +101,10 @@ let catalogManager: Session;
 beforeAll(async () => {
   orderManager = await admin('customers.orders@clearwood.local', 'ORDER_MANAGER');
   catalogManager = await admin('customers.catalog@clearwood.local', 'CATALOG_MANAGER');
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe('the customer directory (AG-1)', () => {
@@ -359,6 +364,39 @@ describe('blocking and unblocking a customer (AG-1)', () => {
     ).toBe(200);
 
     expect((await as(orderManager).get('/customers/no-such-customer')).status).toBe(404);
+  });
+
+  it('commits a block with its audit row, or not at all (BC-45, S1)', async () => {
+    const target = await customer('Atomic');
+    // G1: the account has a live session for a block to end.
+    const live = { principalType: 'CUSTOMER', principalId: target.id, revokedAt: null };
+    expect(await prisma.refreshToken.count({ where: live })).toBeGreaterThan(0);
+
+    // The audit row, the transaction's last statement, cannot be stored.
+    const unstorable = vi
+      .spyOn(auditService, 'rowFromRequest')
+      .mockReturnValueOnce({ action: 'UPDATE' } as never);
+    const refused = await as(orderManager).post(`/customers/${target.id}/status`, {
+      status: 'BLOCKED',
+      reason: 'Trying the rollback',
+      version: 0,
+    });
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    expect(refused.body.success).toBe(false);
+    expect(unstorable).toHaveBeenCalledOnce();
+
+    // Nothing moved: the status, its version and reason, the sessions, the audit trail.
+    expect(await prisma.customer.findUniqueOrThrow({ where: { id: target.id } })).toMatchObject({
+      status: 'ACTIVE',
+      version: 0,
+      statusReason: null,
+    });
+    expect(await prisma.refreshToken.count({ where: live })).toBeGreaterThan(0);
+    expect(
+      await prisma.auditLog.count({
+        where: { entity: 'Customer', entityId: target.id, action: 'UPDATE' },
+      }),
+    ).toBe(0);
   });
 
   it('leaves a closed account closed', async () => {

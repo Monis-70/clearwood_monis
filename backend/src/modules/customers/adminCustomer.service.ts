@@ -109,16 +109,17 @@ export const adminCustomerService = {
       );
     }
 
-    const refreshTokensRevoked = await adminCustomerRepository.setStatus(id, input, new Date());
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Customer',
-      entityId: id,
-      severity: input.status === 'BLOCKED' ? 'CRITICAL' : 'NOTICE',
-      changes: auditService.diff({ status: before.status }, { status: input.status }),
-      meta: { reason: input.reason, refreshTokensRevoked },
-    });
+    // S1: the audit row commits with the change (the status history reads it, BC-45).
+    await adminCustomerRepository.setStatus(id, input, new Date(), (refreshTokensRevoked) =>
+      auditService.rowFromRequest(req, {
+        action: 'UPDATE',
+        entity: 'Customer',
+        entityId: id,
+        severity: input.status === 'BLOCKED' ? 'CRITICAL' : 'NOTICE',
+        changes: auditService.diff({ status: before.status }, { status: input.status }),
+        meta: { reason: input.reason, refreshTokensRevoked },
+      }),
+    );
 
     return toDto(await loadOrThrow(id));
   },
