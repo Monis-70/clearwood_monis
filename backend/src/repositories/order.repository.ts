@@ -736,12 +736,30 @@ export const checkoutSessionRepository = {
     });
   },
 
-  create(data: Prisma.CheckoutSessionUncheckedCreateInput) {
-    return prisma.checkoutSession.create({ data });
+  /**
+   * A-096's class - the cart's open session, ACTIVE or being placed, read in the caller's
+   * transaction under the cart's row lock (`cartRepository.lockRow`).
+   */
+  findOpenForCart(cartId: string, tx: Prisma.TransactionClient) {
+    return tx.checkoutSession.findFirst({
+      where: { cartId, status: { in: ['ACTIVE', 'PLACING'] }, expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: 'desc' },
+    });
   },
 
-  update(id: string, data: Prisma.CheckoutSessionUpdateInput) {
-    return prisma.checkoutSession.update({
+  create(
+    data: Prisma.CheckoutSessionUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.checkoutSession.create({ data });
+  },
+
+  update(
+    id: string,
+    data: Prisma.CheckoutSessionUpdateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.checkoutSession.update({
       where: { id },
       data: { ...data, version: { increment: 1 } },
     });

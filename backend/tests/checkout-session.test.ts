@@ -584,6 +584,73 @@ describe('amending a checkout session', () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.contactEmail).toBe(second.email);
   });
+
+  it('opens one session for two checkouts of one cart opened at the same moment (A-096’s class)', async () => {
+    const shopper = new Shopper();
+    const added = await shopper.post('/cart/items', {
+      ...(await lineOf('vishram-storage-ottoman')),
+      qty: 1,
+    });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    const cartId = added.body.data.id as string;
+
+    // Both look for the cart's open session before either has stored one.
+    const real = checkoutSessionRepository.findActiveForCart.bind(checkoutSessionRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+      setTimeout(resolve, 1_000);
+    });
+    vi.spyOn(checkoutSessionRepository, 'findActiveForCart').mockImplementation((async (
+      id: string,
+    ) => {
+      const found = await real(id);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return found;
+    }) as unknown as typeof checkoutSessionRepository.findActiveForCart);
+
+    const contacts = [newContact(), newContact()];
+    const answers = await Promise.all(
+      contacts.map((contact) =>
+        shopper.post('/checkout/init', { contact, shippingAddress: MUMBAI, sameAsShipping: true }),
+      ),
+    );
+    vi.restoreAllMocks();
+
+    expect(arrived).toBe(2);
+    for (const init of answers) expect(init.status, JSON.stringify(init.body)).toBe(201);
+    const ids = answers.map((init) => init.body.data.id as string);
+    expect(ids[0]).toBe(ids[1]);
+    const sessions = await prisma.checkoutSession.findMany({ where: { cartId } });
+    expect(sessions.map((session) => session.id)).toEqual([ids[0]]);
+    expect(contacts.map((contact) => contact.email)).toContain(sessions[0]!.contactEmail);
+  });
+
+  it('opens no second checkout of a cart while its order is being placed', async () => {
+    const { shopper, session } = await readySession('jhula-balcony-swing');
+    expect(await checkoutSessionRepository.claimForPlacement(session.id, new Date(0))).toBe(true);
+
+    try {
+      const again = await shopper.post('/checkout/init', {
+        contact: newContact(),
+        shippingAddress: SURAT,
+        sameAsShipping: true,
+      });
+      expect(again.status, JSON.stringify(again.body)).toBe(409);
+      expect(again.body.error.code).toBe('CHECKOUT_PLACEMENT_IN_PROGRESS');
+    } finally {
+      await checkoutSessionRepository.releasePlacementClaim(session.id);
+    }
+
+    const sessions = await prisma.checkoutSession.findMany({ where: { cartId: session.cartId } });
+    expect(sessions.map((row) => row.id)).toEqual([session.id]);
+    expect(sessions[0]!.addressesJson).toContain(MUMBAI.line1);
+  });
 });
 
 /* ------------------------------------------------------- saved addresses */

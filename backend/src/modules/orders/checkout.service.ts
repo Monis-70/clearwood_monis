@@ -108,6 +108,16 @@ const PLACEMENT_LEASE_MS = 120_000;
 const CLOSED_FOR_PAYMENT: readonly string[] = ['PAYMENT_FAILED', 'EXPIRED', 'CANCELLED'];
 /** How long a concurrent submit waits for the placement in flight before answering 409. */
 const PLACEMENT_WAIT_MS = 15_000;
+
+/** Another request is placing this session's order now: nothing else may change the session. */
+function placementInProgress(sessionId: string): AppError {
+  return new AppError(
+    409,
+    'CHECKOUT_PLACEMENT_IN_PROGRESS',
+    'Your order is still being placed. Check your orders in a moment before trying again.',
+    { sessionId },
+  );
+}
 /**
  * A-027 - the placement's one transaction: how long it may wait for a pooled connection, and run.
  * It holds one connection (A-083) and row locks on the cart's variants and the coupon, so other
@@ -295,9 +305,7 @@ export const checkoutService = {
     const settings = await paymentSettingsService.read();
 
     // A-080 - a session whose order failed, expired or was cancelled starts over.
-    const existing = await this.releaseClosedOrder(
-      await checkoutSessionRepository.findActiveForCart(cart.id),
-    );
+    await this.releaseClosedOrder(await checkoutSessionRepository.findActiveForCart(cart.id));
     const payload = {
       cartId: cart.id,
       customerId: owner.customerId,
@@ -322,9 +330,24 @@ export const checkoutService = {
       status: 'ACTIVE',
     };
 
-    const session = existing
-      ? await checkoutSessionRepository.update(existing.id, payload)
-      : await checkoutSessionRepository.create(payload);
+    // A-096's class - one open session per cart: it is found or created under the cart's row
+    // lock, so two checkouts opened at once meet on one session, and a session whose order is
+    // being placed is never replaced by a second one that could place another order.
+    const placingSince = Date.now() - PLACEMENT_LEASE_MS;
+    const cartId = cart.id;
+    const session = await runInTransaction(
+      async (tx) => {
+        await cartRepository.lockRow(cartId, tx);
+        const open = await checkoutSessionRepository.findOpenForCart(cartId, tx);
+        if (open?.status === 'PLACING' && open.updatedAt.getTime() > placingSince) {
+          throw placementInProgress(open.id);
+        }
+        return open
+          ? checkoutSessionRepository.update(open.id, payload, tx)
+          : checkoutSessionRepository.create(payload, tx);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
 
     return this.present(session, owner, cart, {
       breakdown,

@@ -165,6 +165,15 @@ export const cartRepository = {
   },
 
   /**
+   * A-096's class - holds the cart's row to the caller's commit without moving its version (a
+   * checkout opening is not a change to the cart): what is decided for the cart under it, such as
+   * its one open checkout session, is decided by one request at a time.
+   */
+  async lockRow(id: string, tx: Prisma.TransactionClient): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM Cart WHERE id = ${id} FOR UPDATE`;
+  },
+
+  /**
    * A-093 - the source of a merge, taken in the merge's transaction: to MERGED (releasing its owner
    * key) only while it is still its owner's - ACTIVE, or ABANDONED with its key (A-051) - so of two
    * merges of one guest cart one takes it.
