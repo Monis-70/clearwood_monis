@@ -482,8 +482,17 @@ export const customerAuthService = {
       return fail(attempt.startedCooldown ? 'COOLDOWN_STARTED' : 'BAD_PASSWORD');
     }
 
+    // A-212 class: the sign-in is recorded, and a session opened, only on the account as it still
+    // is - one blocked or closed while its password was checked opens nothing.
+    if (!(await customerRepository.registerSuccessfulLogin(customer.id))) {
+      const current = await customerRepository.findById(customer.id);
+      if (current?.status === 'BLOCKED') {
+        await signInThrottleService.failed(req, attempt);
+        throw blocked();
+      }
+      return fail('ACCOUNT_CLOSED');
+    }
     await signInThrottleService.succeeded(attempt);
-    await customerRepository.registerSuccessfulLogin(customer.id);
     await loginAttemptRepository.record({
       realm: REALM,
       identifier: who.value,

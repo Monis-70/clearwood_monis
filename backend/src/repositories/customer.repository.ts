@@ -93,11 +93,17 @@ export const customerRepository = {
     });
   },
 
-  registerSuccessfulLogin(id: string): Promise<Customer> {
-    return prisma.customer.update({
-      where: { id },
+  /**
+   * A password sign-in, recorded only on the live, unblocked account it was decided on (A-212
+   * class): false when the account was closed or blocked while the password was checked, and
+   * nothing was written.
+   */
+  async registerSuccessfulLogin(id: string): Promise<boolean> {
+    const { count } = await prisma.customer.updateMany({
+      where: { id, deletedAt: null, status: { not: 'BLOCKED' } },
       data: { failedLoginCount: 0, lockedUntil: null, lastLoginAt: new Date() },
     });
+    return count === 1;
   },
 
   /**

@@ -559,6 +559,36 @@ describe('closing my account (BC-29)', () => {
     expect((await refresh(holder)).status).toBe(200);
   });
 
+  it('signs nobody in to an account closed while the password was being checked (A-212 class)', async () => {
+    const holder = await register();
+    // The sign-in has read the account and checked the password; the account closes before the
+    // sign-in is recorded.
+    const verify = passwordService.verify.bind(passwordService);
+    let closedOnce = false;
+    vi.spyOn(passwordService, 'verify').mockImplementation(async (hash, plain) => {
+      const right = await verify(hash, plain);
+      if (!closedOnce) {
+        closedOnce = true;
+        const closed = await close(holder, { confirm: 'CLOSE MY ACCOUNT', password: PASSWORD });
+        expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      }
+      return right;
+    });
+
+    const signedIn = await login(holder.email, PASSWORD);
+    expect(closedOnce).toBe(true);
+    expectRefused(signedIn, 'INVALID_CREDENTIALS');
+    expect(
+      await prisma.customer.findUniqueOrThrow({ where: { id: holder.customerId } }),
+    ).toMatchObject({ status: 'CLOSED', lastLoginAt: null });
+    // No session was opened for the closed account, and none holds its browser and address.
+    expect(
+      await prisma.refreshToken.count({
+        where: { principalType: 'CUSTOMER', principalId: holder.customerId, revokedAt: null },
+      }),
+    ).toBe(0);
+  });
+
   it('keeps the person erased when a profile change was being saved as the account closed (A-212 class)', async () => {
     const holder = await register();
     const newEmail = uniqueEmail('late');
