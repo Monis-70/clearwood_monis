@@ -58,6 +58,25 @@ export const maintenanceTaskRepository = {
     return taken === 1;
   },
 
+  /**
+   * A-172 - the lease alone, for a run that changes nothing (a dry run): it never runs beside a
+   * real run, and leaves the row's schedule and metric as the last real run left them.
+   */
+  async tryAcquirePreview(name: string, owner: string, now: Date, until: Date): Promise<boolean> {
+    const taken = await prisma.$executeRaw`
+      UPDATE MaintenanceTask
+      SET leaseOwner = ${owner}, leaseExpiresAt = ${until}, updatedAt = ${now}
+      WHERE name = ${name} AND (leaseExpiresAt IS NULL OR leaseExpiresAt < ${now})`;
+    return taken === 1;
+  },
+
+  /** Frees a lease its owner still holds, recording nothing (the end of a preview). */
+  async release(name: string, owner: string, now: Date): Promise<void> {
+    await prisma.$executeRaw`
+      UPDATE MaintenanceTask SET leaseOwner = NULL, leaseExpiresAt = NULL, updatedAt = ${now}
+      WHERE name = ${name} AND leaseOwner = ${owner}`;
+  },
+
   /** Extends a lease its owner still holds; false means it was lost and the run must stop. */
   async renew(name: string, owner: string, now: Date, until: Date): Promise<boolean> {
     const renewed = await prisma.$executeRaw`

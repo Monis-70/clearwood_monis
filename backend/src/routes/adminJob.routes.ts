@@ -67,14 +67,22 @@ registry.registerPath({
     '`collections.evaluate-all` (no options) `catalog.collection.update`, `retention.purge` (no ' +
     'options, A-114) `system.setting.update`: the hourly retention purge, now - FAILED with ' +
     'RETENTION_PURGE_RUNNING while the hourly run holds it, RETENTION_PURGE_INCOMPLETE naming the ' +
-    'tables it could not purge in `result.failed`. Answers 202 ' +
+    'tables it could not purge in `result.failed`, `carts.cleanup` (options `dryRun`, ' +
+    '`abandonAfterHours`, `expireGuestAfterDays`; E3, A-172) `order.customer.update`: the hourly ' +
+    'cart clean-up, now - idle carts marked ABANDONED and kept by their owners, guests\u2019 carts ' +
+    'no browser can open EXPIRED; `dryRun` changes nothing and answers the counts the real run ' +
+    'would report (`result`: `CartCleanupReportDto`); a threshold below the server\u2019s own is ' +
+    '422 with `details.field` and `details.min`; FAILED with CART_CLEANUP_RUNNING while the hourly ' +
+    'run holds it, CART_CLEANUP_INCOMPLETE when carts could not be changed (`result.failed`). ' +
+    'Answers 202 ' +
     'with the job at once; the job runner (the `admin-jobs` job, every 5 s) runs it. Poll ' +
     '`GET /admin/jobs/{id}` every 2 s while it is QUEUED or RUNNING. Asking again for the same work ' +
     'while it is queued or running answers that job (same id) instead of queueing another. CSRF; ' +
     'audited; optional `Idempotency-Key`. An unknown kind or an option the kind does not take is ' +
-    '422.\n\nIt replaces two synchronous routes, now **deprecated**: ' +
-    '`POST /admin/catalog/import/jobs/{id}/commit` (kind `catalog.import.commit`) and ' +
-    '`POST /admin/collections/evaluate-all` (kind `collections.evaluate-all`). Both keep their ' +
+    '422.\n\nIt replaces three synchronous routes, now **deprecated**: ' +
+    '`POST /admin/catalog/import/jobs/{id}/commit` (kind `catalog.import.commit`), ' +
+    '`POST /admin/collections/evaluate-all` (kind `collections.evaluate-all`) and ' +
+    '`POST /admin/carts/cleanup` (kind `carts.cleanup`). They keep their ' +
     "status codes and shapes until the admin's final pass (Phase 8), then go. " +
     '`POST /admin/search/reindex` stays: it queues a `search.reindex` job itself.',
   security: [{ adminCookie: [] }],

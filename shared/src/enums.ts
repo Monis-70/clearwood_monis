@@ -1848,6 +1848,8 @@ export const JOB_KINDS = [
   'collections.evaluate-all',
   /** A-114: the retention purge, now (what the hourly `retention-purge` job does). */
   'retention.purge',
+  /** E3 (A-172): the cart clean-up, now or as a dry run (what the hourly `cart-cleanup` job does). */
+  'carts.cleanup',
 ] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 export const JobKind = enumFrom(JOB_KINDS);

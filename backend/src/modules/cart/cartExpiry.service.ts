@@ -28,14 +28,21 @@ import { GUEST_ACTIVITY_STEP_MS } from './cartIdentity';
  * fails is logged and counted, and the run goes on (the next one tries it again). Between pages
  * the run renews its lease (`keepAlive`), and it takes no page at or after `stopAt`, reporting
  * `unfinished`.
+ *
+ * A-172 - a dry run reads as a run does and changes nothing: it answers the counts (and the oldest
+ * carts of each) the real run after it reports.
  */
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 /** A page when the caller names none; the job passes its batch. */
 const DEFAULT_PAGE = 500;
+/** A-172 - the carts a report names of each it counts. */
+const SAMPLE_SIZE = 10;
 
 export interface CartCleanupOptions {
+  /** A-172 - count what a run would change now, and change nothing. */
+  dryRun?: boolean;
   abandonAfterHours?: number;
   expireGuestAfterDays?: number;
   /** A-051: a customer's cart never expires because it is idle; accepted and not read. */
@@ -62,8 +69,52 @@ export function cartCleanupRunning(): AppError {
   );
 }
 
+/**
+ * A-172 - a run asked for now may wait longer than the server's thresholds, never less: a cart is
+ * not abandoned sooner than `CART_ABANDON_AFTER_HOURS` after its last change, and a guest's cart
+ * does not expire while a cookie issued `CART_GUEST_TTL_DAYS` ago could still open it (A-051).
+ * 422 with the field and the least it may be.
+ */
+export function assertCleanupThresholds(options: {
+  abandonAfterHours?: number | undefined;
+  expireGuestAfterDays?: number | undefined;
+}): void {
+  const hours = env.CART_ABANDON_AFTER_HOURS;
+  if (options.abandonAfterHours !== undefined && options.abandonAfterHours < hours) {
+    throw AppError.validation(
+      `A cart is marked abandoned ${hours} hours after its last change at the soonest.`,
+      { field: 'abandonAfterHours', min: hours },
+    );
+  }
+  const days = env.CART_GUEST_TTL_DAYS;
+  if (options.expireGuestAfterDays !== undefined && options.expireGuestAfterDays < days) {
+    throw AppError.validation(
+      `A guest's cart expires ${days} days after their last visit at the soonest: until then their browser can still open it.`,
+      { field: 'expireGuestAfterDays', min: days },
+    );
+  }
+}
+
 /** The run's time is up: what is left waits for the next run. */
 class OutOfTime extends Error {}
+
+/**
+ * The `SAMPLE_SIZE` oldest carts counted, in `(lastActivityAt, id)` order: what a dry run names is
+ * what the real run after it names, whichever step and page each was counted in.
+ */
+class Sample {
+  private readonly kept: { at: number; id: string }[] = [];
+
+  add(cart: IdleCart): void {
+    this.kept.push({ at: cart.lastActivityAt.getTime(), id: cart.id });
+    this.kept.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    this.kept.length = Math.min(this.kept.length, SAMPLE_SIZE);
+  }
+
+  ids(): string[] {
+    return this.kept.map((entry) => entry.id);
+  }
+}
 
 /** Every page of `statuses`' carts untouched since `idleBefore`, oldest first, in turn. */
 async function eachIdlePage(
@@ -92,10 +143,23 @@ async function eachIdlePage(
 export const cartExpiryService = {
   async cleanup(options: CartCleanupOptions = {}): Promise<CartCleanupRun> {
     const now = clock.now().getTime();
-    const run: CartCleanupRun = { abandoned: 0, expired: 0, unfinished: false, failed: 0 };
+    const dryRun = options.dryRun ?? false;
+    const counted = { abandoned: new Sample(), expired: new Sample() };
+    const run: CartCleanupRun = {
+      abandoned: 0,
+      expired: 0,
+      dryRun,
+      unfinished: false,
+      failed: 0,
+      sample: { abandoned: [], expired: [] },
+    };
 
-    /** One cart's change: a failure is logged and counted, never the run's. */
+    /**
+     * One cart's change - in a dry run, none: the cart qualified when it was read, which is what
+     * the change re-checks. A failure is logged and counted, never the run's.
+     */
     const attempt = async (cartId: string, change: () => Promise<boolean>): Promise<boolean> => {
+      if (dryRun) return true;
       try {
         return await change();
       } catch (error) {
@@ -122,6 +186,7 @@ export const cartExpiryService = {
           if (cart.itemCount === 0) continue;
           if (await attempt(cart.id, () => cartRepository.markAbandoned(cart.id, abandonBefore))) {
             run.abandoned += 1;
+            counted.abandoned.add(cart);
           }
         }
       });
@@ -144,6 +209,7 @@ export const cartExpiryService = {
           if (cart.sessionId !== null && live.has(cart.sessionId)) continue;
           if (await attempt(cart.id, () => cartRepository.markExpired(cart.id, guestIdleBefore))) {
             run.expired += 1;
+            counted.expired.add(cart);
           }
         }
       });
@@ -152,6 +218,7 @@ export const cartExpiryService = {
       run.unfinished = true;
     }
 
+    run.sample = { abandoned: counted.abandoned.ids(), expired: counted.expired.ids() };
     logger.debug({ ...run }, 'cart clean-up finished');
     return run;
   },

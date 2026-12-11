@@ -223,9 +223,17 @@ export const adminCartListQuerySchema = listQuerySchema.extend({
 });
 export type AdminCartListQuery = z.infer<typeof adminCartListQuerySchema>;
 
+/**
+ * `POST /api/v1/admin/carts/cleanup` (deprecated, A-172: the job form's `carts.cleanup` replaces
+ * it). A threshold may only be longer than the server's own (`CART_ABANDON_AFTER_HOURS`,
+ * `CART_GUEST_TTL_DAYS`); a shorter one is 422 with `details.field` and `details.min`.
+ */
 export const cartCleanupSchema = z.object({
+  /** A-172: answer how many carts the clean-up would change now, and change nothing. */
+  dryRun: z.boolean().optional(),
   abandonAfterHours: z.number().int().min(1).max(8_760).optional(),
   expireGuestAfterDays: z.number().int().min(1).max(3_650).optional(),
+  /** Deprecated (A-051): a customer's cart never expires because it is idle; not read. */
   expireCustomerAfterDays: z.number().int().min(1).max(3_650).optional(),
 });
 export type CartCleanupInput = z.infer<typeof cartCleanupSchema>;

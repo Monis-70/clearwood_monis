@@ -837,8 +837,11 @@ registry.registerPath({
   method: 'post',
   path: `${ADMIN_PREFIX}/carts/cleanup`,
   tags: ['Cart'],
-  summary: 'Admin: mark abandoned and expire stale carts',
+  summary: 'Admin: mark abandoned and expire stale carts (deprecated)',
   description:
+    'Deprecated (A-172, lead decision D12): use `POST /api/v1/admin/jobs` with kind ' +
+    '`carts.cleanup`, which runs the same work in the job runner; this route keeps its status ' +
+    "code and shape until the admin's final pass (Phase 8) removes it.\n\n" +
     'E3 (A-051, A-116): the `cart-cleanup` job the worker runs every hour, run now. A cart with ' +
     'lines untouched for `abandonAfterHours` (default `CART_ABANDON_AFTER_HOURS`) is marked ' +
     "ABANDONED and stays its owner's: the same cookie or account still reads it, and their next " +
@@ -846,23 +849,29 @@ registry.registerPath({
     "(`expireCustomerAfterDays` is accepted and not read). A guest's cart is EXPIRED only once " +
     'no browser can open it: nothing of its guest session (a cart, a list, an item, a product ' +
     'viewed) was stored for `expireGuestAfterDays` (default `CART_GUEST_TTL_DAYS`) and a day. ' +
+    "A threshold shorter than the server's own is 422 VALIDATION_ERROR with `details.field` and " +
+    '`details.min`. `dryRun: true` changes nothing and answers the counts the real run would ' +
+    'report now, with up to 10 of the carts of each (`sample`, oldest first). ' +
     'Carts are read in pages, each changed on its own; one that could not be changed is counted in ' +
     "`failed` and tried again by the next run. Runs under the job's lease: 409 " +
     'CART_CLEANUP_RUNNING while the hourly run is under way, and nothing changes. Does what fits ' +
-    'in the request; `unfinished: true` means the hourly run does the rest.',
+    'in the request; `unfinished: true` means the hourly run does the rest. A real run is audited.',
+  deprecated: true,
   security: [{ adminCookie: [] }],
-  request: { body: jsonContent(cartCleanupSchema, 'Thresholds') },
+  request: { body: jsonContent(cartCleanupSchema, 'Thresholds, and whether to change nothing') },
   responses: {
     200: jsonContent(
       successBodySchema(
         z.object({
           abandoned: z.number().int(),
           expired: z.number().int(),
+          dryRun: z.boolean(),
           unfinished: z.boolean(),
           failed: z.number().int(),
+          sample: z.object({ abandoned: z.array(z.string()), expired: z.array(z.string()) }),
         }),
       ),
-      'How many moved (`CartCleanupReportDto`)',
+      'How many moved - or, for a dry run, would move (`CartCleanupReportDto`)',
     ),
     ...unauthorised,
     ...forbidden,
@@ -1140,6 +1149,8 @@ adminCartRouter.get(
   asyncHandler(adminCartController.list),
 );
 
+// DEPRECATED (A-172, D12): `POST /admin/jobs` with kind `carts.cleanup` replaces it; it keeps its
+// status codes and shape until the admin's final pass (Phase 8).
 adminCartRouter.post(
   '/carts/cleanup',
   ...adminGuard,

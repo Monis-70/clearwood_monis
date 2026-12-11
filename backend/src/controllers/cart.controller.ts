@@ -30,7 +30,7 @@ import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
 import { addressService } from '../modules/address/address.service';
 import { auditService } from '../modules/auth/audit.service';
 import { cartAdminService } from '../modules/cart/cartAdmin.service';
-import { cartCleanupRunning } from '../modules/cart/cartExpiry.service';
+import { assertCleanupThresholds, cartCleanupRunning } from '../modules/cart/cartExpiry.service';
 import { cartIdentity, type CartOwner } from '../modules/cart/cartIdentity';
 import { cartMergeService } from '../modules/cart/cartMerge.service';
 import { cartService } from '../modules/cart/cart.service';
@@ -480,18 +480,23 @@ export const adminCartController = {
   },
 
   /**
-   * The clean-up now (A-172): the `cart-cleanup` job's own run under its lease, so it never runs
-   * beside the hourly one (409 CART_CLEANUP_RUNNING), and within this request's deadline (S7): the
-   * hourly run does what did not fit (`unfinished`).
+   * Deprecated (A-172): the job form's `carts.cleanup` replaces it. The clean-up now - or, with
+   * `dryRun`, what it would change, changing nothing - as the `cart-cleanup` job's own run under
+   * its lease, so it never runs beside the hourly one (409 CART_CLEANUP_RUNNING), and within this
+   * request's deadline (S7): the hourly run does what did not fit (`unfinished`).
    */
   async cleanup(req: Request, res: Response): Promise<void> {
     const input = req.body as CartCleanupInput;
+    assertCleanupThresholds(input);
+    const dryRun = input.dryRun ?? false;
     const deadline = currentDeadline();
 
     const run = await runJob(cartCleanupJob, {
       owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
       force: true,
+      preview: dryRun,
       input: {
+        dryRun,
         ...(input.abandonAfterHours === undefined
           ? {}
           : { abandonAfterHours: input.abandonAfterHours }),
@@ -503,12 +508,14 @@ export const adminCartController = {
     });
     if (!run.ran || !run.result) throw cartCleanupRunning();
 
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Cart',
-      entityId: null,
-      meta: { cleanup: run.result, thresholds: input },
-    });
+    if (!dryRun) {
+      await auditService.recordFromRequest(req, {
+        action: 'UPDATE',
+        entity: 'Cart',
+        entityId: null,
+        meta: { cleanup: run.result, thresholds: input },
+      });
+    }
     ok(res, run.result);
   },
 

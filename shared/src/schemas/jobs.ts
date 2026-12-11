@@ -36,6 +36,20 @@ export const importCommitJobOptionsSchema = z.object({ importJobId: idSchema }).
  */
 export const retentionPurgeJobOptionsSchema = z.object({}).strict();
 
+/**
+ * `carts.cleanup` (E3, A-172): what the hourly `cart-cleanup` job does, now - what
+ * `POST /api/v1/admin/carts/cleanup` (deprecated) did. `dryRun` answers how many carts it would
+ * change, and changes nothing. A threshold may only be longer than the server's own
+ * (`CART_ABANDON_AFTER_HOURS`, `CART_GUEST_TTL_DAYS`): a shorter one is 422.
+ */
+export const cartCleanupJobOptionsSchema = z
+  .object({
+    dryRun: z.boolean().default(false),
+    abandonAfterHours: z.number().int().min(1).max(8_760).optional(),
+    expireGuestAfterDays: z.number().int().min(1).max(3_650).optional(),
+  })
+  .strict();
+
 export const adminJobCreateSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -59,6 +73,12 @@ export const adminJobCreateSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('retention.purge'),
       options: retentionPurgeJobOptionsSchema.default({}),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('carts.cleanup'),
+      options: cartCleanupJobOptionsSchema.default({}),
     })
     .strict(),
 ]);

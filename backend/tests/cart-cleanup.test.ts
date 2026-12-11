@@ -6,7 +6,9 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { CartCleanupReportDto } from '@shared/types/cart';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { adminJobRunner } from '../src/jobs/adminJobRunner';
 import { scheduledJobs } from '../src/jobs/definitions';
 import { runJob, type JobDefinition } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -39,13 +41,35 @@ type CleanupInput = {
 };
 
 let token = '';
+let contentToken = '';
 
 const admin = {
   get: (path: string) =>
     request(app).get(`${API}/admin${path}`).set('Authorization', `Bearer ${token}`),
-  post: (path: string, body: object) =>
-    request(app).post(`${API}/admin${path}`).set('Authorization', `Bearer ${token}`).send(body),
+  post: (path: string, body: object, bearer = token) =>
+    request(app).post(`${API}/admin${path}`).set('Authorization', `Bearer ${bearer}`).send(body),
 };
+
+async function signIn(roleCode: string): Promise<string> {
+  const email = `cleanup.${roleCode.toLowerCase()}.${TAG}@clearwood.local`;
+  const role = await prisma.role.findUniqueOrThrow({ where: { code: roleCode } });
+  await prisma.adminUser.create({
+    data: {
+      email,
+      name: `Cart clean-up ${roleCode}`,
+      passwordHash: await passwordService.hash(PASSWORD),
+      status: 'ACTIVE',
+      roles: { create: { roleId: role.id } },
+    },
+  });
+  const login = await request(app)
+    .post(`${API}/admin/auth/login`)
+    .send({ email, password: PASSWORD });
+  expect(login.status, JSON.stringify(login.body)).toBe(200);
+  const bearer = login.body.data.tokens.accessToken as string;
+  expect(bearer.length).toBeGreaterThan(20);
+  return bearer;
+}
 
 function cookiesOf(response: request.Response): string[] {
   const raw = response.headers['set-cookie'];
@@ -92,8 +116,55 @@ async function idleFor(cartId: string, ms: number): Promise<void> {
   await prisma.cart.update({ where: { id: cartId }, data: { lastActivityAt: ago(ms) } });
 }
 
+/** A guest who never came back: neither their cart's lines nor its visits moved for `ms`. */
+async function goneFor(cartId: string, ms: number): Promise<void> {
+  await prisma.cart.update({
+    where: { id: cartId },
+    data: { lastActivityAt: ago(ms), updatedAt: ago(ms) },
+  });
+}
+
 const statusOf = async (id: string) =>
   (await prisma.cart.findUniqueOrThrow({ where: { id } })).status;
+
+/** Everything a clean-up could change: every cart's state and its events, and the job's row. */
+async function snapshot() {
+  const [carts, events, task] = await Promise.all([
+    prisma.cart.findMany({
+      select: {
+        id: true,
+        status: true,
+        activeOwnerKey: true,
+        version: true,
+        updatedAt: true,
+        lastActivityAt: true,
+      },
+      orderBy: { id: 'asc' },
+    }),
+    prisma.cartEvent.count(),
+    prisma.maintenanceTask.findUnique({
+      where: { name: 'cart-cleanup' },
+      select: { nextRunAt: true, runCount: true, lastResultJson: true, lastStartedAt: true },
+    }),
+  ]);
+  return { carts, events, task };
+}
+
+/** The worker's ticks, as the clearwood-worker runs them, until the admin job has ended. */
+async function runToEnd(id: string) {
+  for (let tick = 0; tick < 5; tick += 1) {
+    const job = await prisma.adminJob.findUniqueOrThrow({ where: { id } });
+    if (job.status !== 'QUEUED' && job.status !== 'RUNNING') break;
+    await adminJobRunner.tick(`cleanup-worker-${TAG}-${tick}`);
+  }
+  const polled = await admin.get(`/jobs/${id}`);
+  expect(polled.status, JSON.stringify(polled.body)).toBe(200);
+  return polled.body.data as {
+    status: string;
+    result: (CartCleanupReportDto & { dryRun?: boolean }) | null;
+    error: { code: string; message: string } | null;
+  };
+}
 
 /** The scheduled job, as the clearwood-worker offers it. */
 function cleanupJob(): JobDefinition<CartCleanupReportDto, CleanupInput> {
@@ -112,24 +183,8 @@ function gate(): { reached: Promise<void>; arrive(): void; open(): void; wait: P
 }
 
 beforeAll(async () => {
-  const email = `cleanup.orders.${TAG}@clearwood.local`;
-  const role = await prisma.role.findUniqueOrThrow({ where: { code: 'ORDER_MANAGER' } });
-  await prisma.adminUser.create({
-    data: {
-      email,
-      name: 'Cart clean-up',
-      passwordHash: await passwordService.hash(PASSWORD),
-      status: 'ACTIVE',
-      roles: { create: { roleId: role.id } },
-    },
-  });
-  const login = await request(app)
-    .post(`${API}/admin/auth/login`)
-    .send({ email, password: PASSWORD });
-  expect(login.status, JSON.stringify(login.body)).toBe(200);
-  token = login.body.data.tokens.accessToken as string;
-  expect(token.length).toBeGreaterThan(20);
-
+  token = await signIn('ORDER_MANAGER');
+  contentToken = await signIn('CONTENT_MANAGER');
   for (const slug of SLUGS) await setStockForProduct(slug, 50);
 });
 
@@ -269,6 +324,133 @@ describe('the cart clean-up job (A-028, A-116)', () => {
 
     const finished = await runJob(job, { owner: `cleanup-finished-${TAG}`, force: true });
     expect(finished.result).toMatchObject({ unfinished: false });
+    expect(await statusOf(cartId)).toBe('ABANDONED');
+  });
+});
+
+describe('a dry run first, and the job form (A-172)', () => {
+  type Report = CartCleanupReportDto & {
+    dryRun: boolean;
+    sample: { abandoned: string[]; expired: string[] };
+  };
+
+  it('answers the counts the real run then reports, and changes nothing - not even the schedule', async () => {
+    // The hourly run is due in a while, and the job's metric is that last real run's.
+    await runJob(cleanupJob(), { owner: `cleanup-last-${TAG}`, force: true });
+    const idle = await guestWith('taal-bar-stool');
+    const gone = await guestWith('goli-pouffe');
+    await idleFor(idle.cartId, 7 * HOUR);
+    await goneFor(gone.cartId, 40 * DAY);
+
+    const before = await snapshot();
+    const dry = await admin.post('/carts/cleanup', { dryRun: true, abandonAfterHours: 6 });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    const preview = dry.body.data as Report;
+    expect(preview).toMatchObject({ dryRun: true, unfinished: false, failed: 0 });
+    expect(preview.abandoned).toBeGreaterThanOrEqual(1);
+    expect(preview.expired).toBeGreaterThanOrEqual(1);
+    expect(preview.sample.abandoned).toHaveLength(Math.min(preview.abandoned, 10));
+    expect(preview.sample.expired).toHaveLength(Math.min(preview.expired, 10));
+    expect(await snapshot()).toEqual(before);
+
+    const real = await admin.post('/carts/cleanup', { abandonAfterHours: 6 });
+    expect(real.status, JSON.stringify(real.body)).toBe(200);
+    expect(real.body.data).toEqual({ ...preview, dryRun: false });
+    expect(await statusOf(idle.cartId)).toBe('ABANDONED');
+    expect(await statusOf(gone.cartId)).toBe('EXPIRED');
+    for (const id of preview.sample.expired) expect(await statusOf(id)).toBe('EXPIRED');
+    for (const id of preview.sample.abandoned) {
+      expect(['ABANDONED', 'EXPIRED']).toContain(await statusOf(id));
+    }
+  });
+
+  it('refuses a threshold shorter than the server’s own, naming the field, and changes nothing', async () => {
+    const { cartId } = await guestWith('vani-dining-bench');
+    await idleFor(cartId, 2 * HOUR);
+    const before = await snapshot();
+
+    const hours = await admin.post('/carts/cleanup', { abandonAfterHours: 1 });
+    expect(hours.status, JSON.stringify(hours.body)).toBe(422);
+    expect(hours.body.error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      details: { field: 'abandonAfterHours', min: env.CART_ABANDON_AFTER_HOURS },
+    });
+
+    const days = await admin.post('/carts/cleanup', { expireGuestAfterDays: 1, dryRun: true });
+    expect(days.status, JSON.stringify(days.body)).toBe(422);
+    expect(days.body.error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      details: { field: 'expireGuestAfterDays', min: env.CART_GUEST_TTL_DAYS },
+    });
+
+    const queued = await admin.post('/jobs', {
+      kind: 'carts.cleanup',
+      options: { abandonAfterHours: 1 },
+    });
+    expect(queued.status, JSON.stringify(queued.body)).toBe(422);
+    expect(queued.body.error.details).toMatchObject({ field: 'abandonAfterHours' });
+
+    expect(await snapshot()).toEqual(before);
+    expect(await statusOf(cartId)).toBe('ACTIVE');
+  });
+
+  it("runs the same work as the job form's carts.cleanup, reported in the job's result", async () => {
+    const { cartId } = await guestWith('bindu-side-table');
+    await idleFor(cartId, 7 * HOUR);
+
+    const refused = await admin.post('/jobs', { kind: 'carts.cleanup' }, contentToken);
+    expect(refused.status).toBe(403);
+    expect(refused.body.error.details).toMatchObject({ required: ['order.customer.update'] });
+
+    const preview = await admin.post('/jobs', { kind: 'carts.cleanup', options: { dryRun: true } });
+    expect(preview.status, JSON.stringify(preview.body)).toBe(202);
+    expect(preview.body.data).toMatchObject({ kind: 'carts.cleanup', status: 'QUEUED' });
+    const counted = await runToEnd(preview.body.data.id as string);
+    expect(counted.status).toBe('SUCCEEDED');
+    expect(counted.result).toMatchObject({ dryRun: true, failed: 0 });
+    expect(counted.result!.abandoned).toBeGreaterThanOrEqual(1);
+    expect(await statusOf(cartId)).toBe('ACTIVE');
+
+    const queued = await admin.post('/jobs', { kind: 'carts.cleanup' });
+    expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+    const done = await runToEnd(queued.body.data.id as string);
+    expect(done.status).toBe('SUCCEEDED');
+    expect(done.result).toEqual({ ...counted.result, dryRun: false });
+    expect(await statusOf(cartId)).toBe('ABANDONED');
+  });
+
+  it('ends the job form’s run CART_CLEANUP_RUNNING while the hourly run holds the lease', async () => {
+    const { cartId } = await guestWith('taal-bar-stool');
+    await idleFor(cartId, 7 * HOUR);
+
+    const held = gate();
+    const realMark = cartRepository.markAbandoned.bind(cartRepository);
+    vi.spyOn(cartRepository, 'markAbandoned').mockImplementation(async (id, before) => {
+      held.arrive();
+      await held.wait;
+      return realMark(id, before);
+    });
+    const hourly = runJob(cleanupJob(), { owner: `cleanup-hourly-form-${TAG}`, force: true });
+    await held.reached;
+    try {
+      const queued = await admin.post('/jobs', {
+        kind: 'carts.cleanup',
+        options: { dryRun: true },
+      });
+      expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+      const job = await runToEnd(queued.body.data.id as string);
+      expect(job).toMatchObject({
+        status: 'FAILED',
+        result: null,
+        error: {
+          code: 'CART_CLEANUP_RUNNING',
+          message: 'The cart clean-up is running right now. Try again in a few minutes.',
+        },
+      });
+    } finally {
+      held.open();
+    }
+    expect((await hourly).ran).toBe(true);
     expect(await statusOf(cartId)).toBe('ABANDONED');
   });
 });

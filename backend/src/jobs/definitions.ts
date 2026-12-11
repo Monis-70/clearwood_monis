@@ -151,7 +151,7 @@ export const listingReconcileJob: JobDefinition<{ ran: boolean }> = {
 export const adminJobsJob: JobDefinition<AdminJobTick> = {
   code: JOB_CODES.adminJobs,
   description:
-    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection, the retention purge.',
+    'Runs the admin jobs staff queued: the search reindex, an import commit, evaluating every collection, the retention purge, the cart clean-up.',
   intervalSeconds: 5,
   jitterSeconds: 2,
   // Each AdminJob row's own lease; a run is bounded by its kind's timeout.
@@ -236,7 +236,7 @@ const CART_CLEANUP_TIMEOUT_SECONDS = 300;
 /** What the admin's run of the clean-up may ask for (the scheduled run asks for nothing). */
 export type CartCleanupJobInput = Pick<
   CartCleanupOptions,
-  'abandonAfterHours' | 'expireGuestAfterDays' | 'stopAt'
+  'dryRun' | 'abandonAfterHours' | 'expireGuestAfterDays' | 'stopAt'
 >;
 
 /**
@@ -244,8 +244,9 @@ export type CartCleanupJobInput = Pick<
  * carts with lines idle past CART_ABANDON_AFTER_HOURS are marked ABANDONED and stay their owners',
  * and guests' carts no browser can open any more are marked EXPIRED; in cursor pages of the batch,
  * each cart in its own transaction. A run stops taking pages half a minute before its timeout and
- * leaves the rest for the next hour. The admin's run (`POST /admin/carts/cleanup`) takes the same
- * lease: while one runs, the other is refused.
+ * leaves the rest for the next hour. The admin's run (`POST /admin/carts/cleanup`, the job form's
+ * `carts.cleanup`) takes the same lease: while one runs, the other is refused. A dry run holds the
+ * lease too, as a preview (`runJob`), and leaves the schedule and the metric alone.
  */
 export const cartCleanupJob: JobDefinition<CartCleanupRun, CartCleanupJobInput> = {
   code: JOB_CODES.cartCleanup,

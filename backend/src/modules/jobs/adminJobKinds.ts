@@ -3,6 +3,7 @@ import type { z } from 'zod';
 
 import type { AuditSeverity, JobKind, Permission } from '@shared/enums';
 import {
+  cartCleanupJobOptionsSchema,
   evaluateAllJobOptionsSchema,
   importCommitJobOptionsSchema,
   retentionPurgeJobOptionsSchema,
@@ -15,6 +16,7 @@ import { runJob } from '../../jobs/jobRunner';
 import type { AuthContext } from '../../types/express';
 import { AppError } from '../../utils/AppError';
 import { rbacService } from '../auth/rbac.service';
+import { assertCleanupThresholds, cartCleanupRunning } from '../cart/cartExpiry.service';
 import { importService, mayImportAnything } from '../catalog-admin/import-export/import.service';
 import { collectionRulesService } from '../storefront/collectionRules.service';
 import { searchAdminService } from '../storefront/searchAdmin.service';
@@ -210,11 +212,66 @@ const retentionPurge = define({
   },
 });
 
+/**
+ * E3 (A-172) - `POST /api/v1/admin/carts/cleanup` (deprecated), as a job: what the hourly
+ * `cart-cleanup` job does, under that job's own lease, so it never runs beside the hourly run (a
+ * dry run takes it as a preview: the schedule and metric stay the last real run's); `dryRun`
+ * answers the counts and changes nothing. The route's permission, and its thresholds' floors at
+ * request time and again at run time. Carts that could not be changed end it FAILED, with the run
+ * as its result.
+ */
+const cartsCleanup = define({
+  kind: 'carts.cleanup',
+  options: cartCleanupJobOptionsSchema,
+  required: ['order.customer.update'],
+  authorise(_auth, options) {
+    assertCleanupThresholds(options);
+    return Promise.resolve();
+  },
+  auditSeverity: 'NOTICE',
+  // Longer than the clean-up's own timeout (300 s): the run stops itself first.
+  timeoutSeconds: 600,
+  async run(context, options): Promise<AdminJobOutcome> {
+    assertCleanupThresholds(options);
+    // Loaded when it runs: src/jobs/definitions.ts reads this module's kinds as it loads.
+    const { cartCleanupJob } = await import('../../jobs/definitions');
+    const run = await runJob(cartCleanupJob, {
+      owner: `admin-job:${context.jobId}`,
+      force: true,
+      preview: options.dryRun,
+      keepAlive: context.keepAlive,
+      input: {
+        dryRun: options.dryRun,
+        ...(options.abandonAfterHours === undefined
+          ? {}
+          : { abandonAfterHours: options.abandonAfterHours }),
+        ...(options.expireGuestAfterDays === undefined
+          ? {}
+          : { expireGuestAfterDays: options.expireGuestAfterDays }),
+      },
+    });
+    if (!run.ran || !run.result) {
+      const running = cartCleanupRunning();
+      return { result: null, failure: { code: running.code, message: running.message } };
+    }
+
+    if (run.result.failed === 0) return { result: run.result };
+    return {
+      result: run.result,
+      failure: {
+        code: 'CART_CLEANUP_INCOMPLETE',
+        message: `${run.result.failed} carts could not be changed; the hourly clean-up tries them again.`,
+      },
+    };
+  },
+});
+
 const KINDS: Record<JobKind, AnyAdminJobKind> = {
   'search.reindex': searchReindex,
   'catalog.import.commit': importCommit,
   'collections.evaluate-all': evaluateAllCollections,
   'retention.purge': retentionPurge,
+  'carts.cleanup': cartsCleanup,
 };
 
 /** The definition of `kind`, or null for a kind this release does not know. */

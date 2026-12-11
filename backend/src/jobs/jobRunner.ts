@@ -93,13 +93,16 @@ export function reportsNothing(result: unknown): boolean {
 
 /**
  * One leased run of a job. `force` is the admin's run-now: it ignores the schedule but never a
- * live lease. The error of a failed run is rethrown for the caller (the scheduler logs it).
+ * live lease. `preview` is a run that changes nothing (a dry run): it holds the lease like any
+ * run, so it never runs beside one, and leaves the row's schedule and metric as the last real run
+ * left them. The error of a failed run is rethrown for the caller (the scheduler logs it).
  */
 export async function runJob<TResult, TInput>(
   job: JobDefinition<TResult, TInput>,
   options: {
     owner?: string;
     force?: boolean;
+    preview?: boolean;
     batchSize?: number;
     input?: TInput;
     /**
@@ -142,11 +145,33 @@ export async function runJob<TResult, TInput>(
   }
 
   await maintenanceTaskRepository.ensure(job.code);
+  const leaseUntil = new Date(start + leaseMs);
+  if (options.preview) {
+    const held = await maintenanceTaskRepository.tryAcquirePreview(
+      job.code,
+      owner,
+      startedAt,
+      leaseUntil,
+    );
+    if (!held) return { ran: false, owner };
+    try {
+      const result = await job.run(context, options.input);
+      return { ran: true, owner, result, durationMs: Date.now() - start };
+    } finally {
+      await maintenanceTaskRepository
+        .release(job.code, owner, new Date())
+        // Safe to drop: the lease then expires on its own.
+        .catch((error: unknown) =>
+          logger.warn({ err: error, job: job.code }, 'could not free a preview lease'),
+        );
+    }
+  }
+
   const acquired = await maintenanceTaskRepository.tryAcquireJob(
     job.code,
     owner,
     startedAt,
-    new Date(start + leaseMs),
+    leaseUntil,
     options.force ?? false,
   );
   if (!acquired) return { ran: false, owner };
