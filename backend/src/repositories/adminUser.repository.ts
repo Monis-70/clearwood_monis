@@ -141,15 +141,21 @@ export const adminUserRepository = {
     });
   },
 
-  /** A-223: a reset's new password, and every session of the account ended, in one transaction. */
+  /**
+   * A-223: a reset's new password, and every session of the account ended, in one transaction.
+   * A-212 class (S3): only on an account that still exists - false when it was deleted after the
+   * link was read, and nothing was written.
+   */
   async resetPassword(
     id: string,
-    data: Prisma.AdminUserUncheckedUpdateInput & { passwordHash: string },
+    data: Prisma.AdminUserUncheckedUpdateManyInput & { passwordHash: string },
     reason: string,
-  ): Promise<void> {
-    await prisma.$transaction(async (tx) => {
-      await tx.adminUser.update({ where: { id }, data });
+  ): Promise<boolean> {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.adminUser.updateMany({ where: { id, deletedAt: null }, data });
+      if (count !== 1) return false;
       await refreshTokenRepository.revokeAllForPrincipal('ADMIN_USER', id, reason, undefined, tx);
+      return true;
     });
   },
 };

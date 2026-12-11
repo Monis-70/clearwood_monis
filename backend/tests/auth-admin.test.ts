@@ -9,6 +9,7 @@ import { mailer } from '../src/container';
 import { cookieService } from '../src/modules/auth/cookie.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { realmConfig } from '../src/modules/auth/realm.config';
+import { verificationTokenRepository } from '../src/repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
 const app = createApp();
@@ -1083,6 +1084,41 @@ describe('an admin disabled, suspended or deleted loses every session with the c
       status: 'ACTIVE',
     });
     expect((await refreshOf(desk)).status).toBe(200);
+  });
+
+  it('sets no password on an admin deleted while the reset link was being used (A-212 class)', async () => {
+    await createAdmin('a223-class-super@clearwood.local', 'SUPER_ADMIN');
+    const owner = await loginAs('a223-class-super@clearwood.local');
+    const email = 'a212-class-reset-deleted@clearwood.local';
+    const id = await createAdmin(email, 'CATALOG_MANAGER');
+    const mailed = vi.spyOn(mailer, 'send');
+    expect(
+      (await request(app).post('/api/v1/admin/auth/forgot-password').send({ email })).status,
+    ).toBe(200);
+    const token = mailed.mock.calls.map(([message]) => message).find((m) => m.to === email)
+      ?.devToken as string;
+    expect(token).toEqual(expect.any(String));
+    const before = await prisma.adminUser.findUniqueOrThrow({ where: { id } });
+
+    // The reset has read the account and spent its link; the account is deleted before it writes.
+    const claim = verificationTokenRepository.claim.bind(verificationTokenRepository);
+    vi.spyOn(verificationTokenRepository, 'claim').mockImplementation(async (tokenId: string) => {
+      const claimed = await claim(tokenId);
+      const deleted = await request(app)
+        .delete(`/api/v1/admin/users/${id}`)
+        .set(bearer(owner.accessToken));
+      expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+      return claimed;
+    });
+
+    const reset = await request(app)
+      .post('/api/v1/admin/auth/reset-password')
+      .send({ token, newPassword: 'Padauk-Joinery-2033' });
+    expect(reset.status).toBe(400);
+    expect(reset.body.error.code).toBe('RESET_TOKEN_INVALID');
+    const after = await prisma.adminUser.findUniqueOrThrow({ where: { id } });
+    expect(after.deletedAt).not.toBeNull();
+    expect(after.passwordHash).toBe(before.passwordHash);
   });
 });
 

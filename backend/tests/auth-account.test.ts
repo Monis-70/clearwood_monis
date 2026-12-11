@@ -14,6 +14,7 @@ import type { MailDriver, MailMessage } from '../src/drivers/mail/mail.driver';
 import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { cartMergeService } from '../src/modules/cart/cartMerge.service';
+import { verificationTokenRepository } from '../src/repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
 import { placeAndPayOrder } from './helpers/paidOrder';
@@ -953,6 +954,29 @@ describe('resetting a forgotten password', () => {
     const [, again] = await mailedTokens(session.email, RESET_MAIL, 2);
     expect((await resetPassword(again!, NEW_PASSWORD)).status).toBe(200);
     expect((await refresh(session)).status).toBe(401);
+  });
+
+  it('sets no password on an account closed while its link was being used (A-212 class)', async () => {
+    const session = await register();
+    expect((await forgotPassword(session.email)).status).toBe(200);
+    const token = await mailedToken(session.email, RESET_MAIL);
+
+    // The reset has read the account and spent its link; the account closes before it writes.
+    const claim = verificationTokenRepository.claim.bind(verificationTokenRepository);
+    vi.spyOn(verificationTokenRepository, 'claim').mockImplementation(async (id: string) => {
+      const claimed = await claim(id);
+      const closed = await asBrowser(session, '/auth/me/close').send({
+        confirm: 'CLOSE MY ACCOUNT',
+        password: PASSWORD,
+      });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      return claimed;
+    });
+
+    expectRefused(await resetPassword(token, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
+    expect(
+      await prisma.customer.findUniqueOrThrow({ where: { id: session.customerId } }),
+    ).toMatchObject({ status: 'CLOSED', email: null, passwordHash: null });
   });
 });
 

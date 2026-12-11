@@ -1041,12 +1041,16 @@ export const customerAuthService = {
     if (!(await verificationTokenRepository.claim(record.id))) {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
     }
-    // A-223: the new password and the end of every session commit together.
-    await customerRepository.resetPassword(
+    // A-223: the new password and the end of every session commit together. A-212 class: and
+    // only on the account as it still is - one closed since the link was read gets nothing.
+    const reset = await customerRepository.resetPassword(
       customer.id,
       { passwordHash, failedLoginCount: 0, lockedUntil: null },
       'PASSWORD_RESET',
     );
+    if (!reset) {
+      throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
+    }
     // A-020: a new password lifts every sign-in cooldown on the account.
     await signInThrottleService.forgetAccount(REALM, customer.id);
 

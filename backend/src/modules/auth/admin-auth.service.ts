@@ -529,11 +529,14 @@ export const adminAuthService = {
     if (!(await verificationTokenRepository.claim(record.id))) {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
     }
-    // A-223: the new password and the end of every session commit together.
-    if (user.status !== 'INVITED') {
-      await adminUserRepository.resetPassword(user.id, changed, 'PASSWORD_RESET');
-    } else if (!(await adminUserRepository.activateInvited(user.id, changed, 'PASSWORD_RESET'))) {
-      // Disabled (or otherwise moved on) while the invite was being accepted: it stays that way.
+    // A-223: the new password and the end of every session commit together. A-212 class: an
+    // account deleted (or, for an invite, moved on from INVITED) since the link was read gets
+    // nothing.
+    const applied =
+      user.status !== 'INVITED'
+        ? await adminUserRepository.resetPassword(user.id, changed, 'PASSWORD_RESET')
+        : await adminUserRepository.activateInvited(user.id, changed, 'PASSWORD_RESET');
+    if (!applied) {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
     }
 

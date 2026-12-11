@@ -81,15 +81,19 @@ export const customerRepository = {
   /**
    * A-223: a reset's new password, and every session of the account ended, in one transaction (the
    * link was spent before it, so a failure here sets nothing and the customer asks for another).
+   * A-212 class (S3): only on a live account - false when it was closed after the link was read,
+   * and nothing was written.
    */
   async resetPassword(
     id: string,
-    data: Prisma.CustomerUncheckedUpdateInput & { passwordHash: string },
+    data: Prisma.CustomerUncheckedUpdateManyInput & { passwordHash: string },
     reason: string,
-  ): Promise<void> {
-    await prisma.$transaction(async (tx) => {
-      await tx.customer.update({ where: { id }, data });
+  ): Promise<boolean> {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.customer.updateMany({ where: { id, deletedAt: null }, data });
+      if (count !== 1) return false;
       await refreshTokenRepository.revokeAllForPrincipal('CUSTOMER', id, reason, undefined, tx);
+      return true;
     });
   },
 
