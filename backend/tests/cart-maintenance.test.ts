@@ -715,6 +715,28 @@ describe('admin cart cleanup and list', () => {
       (env as { CART_ABANDON_AFTER_HOURS: number }).CART_ABANDON_AFTER_HOURS = hours;
     }
   });
+
+  it('applies every filter it is given together, the abandoned one included (A-168 class)', async () => {
+    const quiet = await guestWith('karya-office-chair');
+    await idleFor(quiet.cart.id, 7 * HOUR);
+    const busy = await guestWith('bindu-side-table');
+    const ids = async (query: string) => {
+      const listed = await as(orderManager).get(`/admin/carts?limit=100&${query}`);
+      expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+      return listed.body.data as { id: string; status: string; lastActivityAt: string }[];
+    };
+
+    const since = new Date(Date.now() - 8 * HOUR).toISOString();
+    const quietSince = await ids(`abandoned=true&updatedSince=${encodeURIComponent(since)}`);
+    expect(quietSince.map((row) => row.id)).toContain(quiet.cart.id);
+    expect(quietSince.map((row) => row.id)).not.toContain(busy.cart.id);
+    expect(quietSince.every((row) => Date.parse(row.lastActivityAt) >= Date.parse(since))).toBe(
+      true,
+    );
+
+    // A status and "abandoned" both hold: an EXPIRED cart is never an idle ACTIVE one.
+    expect(await ids('abandoned=true&status=EXPIRED')).toEqual([]);
+  });
 });
 
 /* ------------------------------------------- an idle cart stays its owner's */

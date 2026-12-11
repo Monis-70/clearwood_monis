@@ -431,31 +431,34 @@ export const cartRepository = {
 
   /**
    * `abandonedBefore` is when a cart's last change makes it abandoned (A-168: the clean-up's
-   * threshold, `CART_ABANDON_AFTER_HOURS`, never a figure of its own).
+   * threshold, `CART_ABANDON_AFTER_HOURS`, never a figure of its own). Every filter given holds
+   * together: "abandoned" with `updatedSince`, or with a `status`, narrows, never replaces.
    */
   async listForAdmin(
     query: AdminCartListQuery,
     abandonedBefore: Date,
   ): Promise<PageResult<CartWithItems>> {
     const where: Prisma.CartWhereInput = {
-      ...(query.status ? { status: query.status } : {}),
-      ...(query.hasCustomer === undefined
-        ? {}
-        : query.hasCustomer
-          ? { customerId: { not: null } }
-          : { customerId: null }),
-      ...(query.abandoned ? { status: 'ACTIVE', lastActivityAt: { lt: abandonedBefore } } : {}),
-      ...(query.valueMin ? { lastQuotedTotalPaise: { gte: query.valueMin } } : {}),
-      ...(query.updatedSince ? { lastActivityAt: { gte: query.updatedSince } } : {}),
-      ...(query.q
-        ? {
-            OR: [
-              { id: query.q },
-              { couponCode: { contains: query.q } },
-              { pincode: { contains: query.q } },
-            ],
-          }
-        : {}),
+      AND: [
+        query.status ? { status: query.status } : {},
+        query.hasCustomer === undefined
+          ? {}
+          : query.hasCustomer
+            ? { customerId: { not: null } }
+            : { customerId: null },
+        query.abandoned ? { status: 'ACTIVE', lastActivityAt: { lt: abandonedBefore } } : {},
+        query.valueMin ? { lastQuotedTotalPaise: { gte: query.valueMin } } : {},
+        query.updatedSince ? { lastActivityAt: { gte: query.updatedSince } } : {},
+        query.q
+          ? {
+              OR: [
+                { id: query.q },
+                { couponCode: { contains: query.q } },
+                { pincode: { contains: query.q } },
+              ],
+            }
+          : {},
+      ],
     };
 
     const [items, total] = await Promise.all([
