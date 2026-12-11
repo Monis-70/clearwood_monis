@@ -528,6 +528,14 @@ products/2026/01/clx8s2k10000-teak-sideboard-medium.webp  ← rendition
   family for a copy or a delete.
 - `normaliseStorageKey()` rejects traversal, null bytes, drive letters, reserved Windows names and
   keys over 900 characters — on **every** driver.
+- Drivers classify their own I/O errors (`storageCall`, S5). A failure of the store - a disk
+  reporting ENOSPC, EDQUOT, EROFS, EIO, EMFILE, ENFILE, EBUSY, EAGAIN, ETIMEDOUT, EACCES, EPERM,
+  ESTALE or ENOTCONN; a bucket answering 5xx or 429, timing out, throttling or unreachable - is
+  logged at error with its cause and answered 503 `STORAGE_UNAVAILABLE` with `Retry-After: 60`; a
+  refused key or a missing object is not an outage and passes through. Upload, replace and
+  reprocess decode the image before writing anything (422 `MEDIA_UNPROCESSABLE` naming the file,
+  nothing stored), and removing replaced files never fails a change that has landed (leftovers are
+  orphans for `GET /admin/media/gc`). Every S3 call gives up after 3 s to connect or 30 s idle.
 - Private assets are served through `GET /media-signed/*?expires=&signature=`, an HMAC-SHA256
   (base64url, constant-time compare) stand-in for an S3 presigned GET so both drivers behave alike.
   `MEDIA_SIGNING_SECRET` must be changed in production; the app refuses to boot with the default.
@@ -544,18 +552,24 @@ products/2026/01/clx8s2k10000-teak-sideboard-medium.webp  ← rendition
 
 Defined once in `shared/src/constants.ts` as `RENDITION_PRESETS`. The processor never upscales, so a
 small source simply produces fewer renditions. Each preset emits WebP plus the source format (and
-AVIF when `ENABLE_AVIF=true`).
+AVIF when `ENABLE_AVIF=true`), except FULL_BLEED and MOBILE_LARGE (D9, BC-46): WebP only
+(`formatsOnly`). FULL_BLEED is made at the source's own width from 1920 px (`minWidth`) up to 2560.
 
-| Label   | Longest edge | Fit    | Device target | Typical use            |
-| ------- | ------------ | ------ | ------------- | ---------------------- |
-| THUMB   | 160          | cover  | ALL           | admin grid, cart line  |
-| SMALL   | 320          | inside | ALL           | list rows, swatches    |
-| MEDIUM  | 640          | inside | ALL           | product cards          |
-| LARGE   | 1024         | inside | ALL           | PDP main image         |
-| XLARGE  | 1600         | inside | ALL           | zoom / lightbox        |
-| MOBILE  | 750          | inside | MOBILE        | mobile hero            |
-| DESKTOP | 1920         | inside | DESKTOP       | desktop hero / banners |
-| SQUARE  | 800          | cover  | ALL           | social cards, tiles    |
+| Label        | Longest edge     | Fit    | Device target | Typical use                   |
+| ------------ | ---------------- | ------ | ------------- | ----------------------------- |
+| THUMB        | 160              | cover  | ALL           | admin grid, cart line         |
+| SMALL        | 320              | inside | ALL           | list rows, swatches           |
+| MEDIUM       | 640              | inside | ALL           | product cards                 |
+| LARGE        | 1024             | inside | ALL           | PDP main image                |
+| XLARGE       | 1600             | inside | ALL           | zoom / lightbox               |
+| MOBILE       | 750              | inside | MOBILE        | mobile hero                   |
+| DESKTOP      | 1920             | inside | DESKTOP       | desktop hero / banners        |
+| SQUARE       | 800              | cover  | ALL           | social cards, tiles           |
+| FULL_BLEED   | 2560 (from 1920) | inside | DESKTOP       | full-bleed heroes and banners |
+| MOBILE_LARGE | 1080             | inside | MOBILE        | full-width images on phones   |
+
+The admin job `media.renditions.backfill` gives images uploaded before a label existed the
+renditions they lack, from each stored original (a dry run by default; a second run writes nothing).
 
 Originals are auto-rotated from EXIF, downscaled to `MAX_IMAGE_DIMENSION` and stripped of metadata.
 Every asset also carries a blurhash, a sub-1.5KB LQIP data URI and a dominant colour, which is what
@@ -566,6 +580,10 @@ placeholder.
 
 - Uploads are hashed (SHA-256). An identical file returns the existing asset with
   `deduplicated: true` and stores nothing twice.
+  Only a READY asset is a duplicate (A-055): the bytes of a FAILED upload, or of one silent past
+  `MEDIA_UPLOAD_STALE_SECONDS`, are processed again into the same asset, and the same bytes sent
+  while they are processing are 409 `MEDIA_UPLOAD_IN_PROGRESS`. A replace or a reprocess is all or
+  nothing and one at a time; public reads skip an asset that is not READY.
 - The declared `Content-Type` is never trusted: the type is sniffed from the magic bytes. That
   sniffing is hand-rolled in `upload.validator.ts` because `file-type` is ESM-only and the backend
   is CommonJS — add new signatures there rather than pulling the dependency in.
@@ -3172,8 +3190,8 @@ Categories, attributes, collections and navigation items that exist are the admi
 (every deploy) only adds what is missing. A category is matched by slug or by a slug it was
 renamed from (`SlugRedirect`); a deleted one stays deleted with its seeded subtree; attribute links
 are written only for categories the run creates. Navigation items match on what they point at,
-menu-wide for categories (§48: a deleted item is no longer re-added). Demo data (`SEED_DEMO`)
-still resets itself in development.
+menu-wide for categories (§48: a deleted item is no longer re-added). Demo data (`SEED_DEMO`,
+development only) is create-only too (A-121): a demo row an admin or a shopper changed stays so.
 
 ## 48. Catalog hardening: production seeds, scoped invalidation, relationships (Prompt 6)
 
@@ -3197,13 +3215,17 @@ is missing but never rewrite, reorder, re-activate or resurrect what an admin ch
 - Settings seeds are create-only too (AUDIT A-008): an existing row, value and metadata alike, is
   never written, and `payment.split.enabled` takes `SPLIT_ENABLED` only when it is created.
   Changing an existing install's setting is the admin's job or a migration's, never the seed's.
-  The one resynced row is `address.indian_states`, reference data no admin API can write.
+  No setting is resynced: `address.indian_states`, the one that was, is no longer written (A-185).
 - Money and logistics configuration (A-008): split accounts, the pickup location and shipping
   providers are matched on their immutable `key`/`code` and never updated. Split rules are
   hard-deleted by the admin API, and a shipping zone's code and a rate's name are editable, so
   neither has a stable key: their starter sets are written once, recorded by the private
   `seed.split_rules` and `seed.shipping` settings (an install seeded before the markers existed
   is marked, not re-filled).
+- Roles, the system media folders and pages, and the CMS content (FAQ, help centre, testimonials,
+  stores) are created once (A-121); those the admin API hard-deletes or lets the admin re-key,
+  rename or rewrite are remembered by private `seed.*` marker settings, so an edit or a deletion
+  stays. A permission's group and danger flag are derived from its code and still resync.
 
 `tests/seed-idempotency.test.ts` edits and deletes every one of these before re-seeding.
 
