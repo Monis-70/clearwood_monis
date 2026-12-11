@@ -3,7 +3,9 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { mailer } from '../src/container';
 import { passwordService } from '../src/modules/auth/password.service';
+import { verificationTokenRepository } from '../src/repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
 
 /**
@@ -392,6 +394,47 @@ describe('F6: an admin can set another admin password', () => {
     const set = await send('post', superAdmin, `/users/${target.id}/password`, { newPassword });
     expect(set.status, JSON.stringify(set.body)).toBe(200);
     expect((await send('post', target, '/auth/refresh')).status).toBe(401);
+  });
+
+  it('ends the reset links with the password it sets, or sets nothing (A-223 class)', async () => {
+    const target = await admin('f6links', 'CATALOG_MANAGER');
+    const newPassword = 'Sheesham-Oak-Bench-2029';
+    const mailed = vi.spyOn(mailer, 'send');
+    const forgot = await request(app)
+      .post(`${ADMIN_API}/auth/forgot-password`)
+      .send({ email: target.email });
+    expect(forgot.status).toBe(200);
+    const link = await vi.waitFor(
+      () => {
+        const token = mailed.mock.calls
+          .map(([message]) => message)
+          .find((message) => message.to === target.email)?.devToken;
+        expect(token).toEqual(expect.any(String));
+        return token!;
+      },
+      { timeout: 10_000, interval: 25 },
+    );
+    const ending = vi
+      .spyOn(verificationTokenRepository, 'invalidateOutstanding')
+      .mockRejectedValueOnce(new Error('the links could not be ended'));
+
+    const failed = await send('post', superAdmin, `/users/${target.id}/password`, { newPassword });
+    expect(ending).toHaveBeenCalled();
+    expect(failed.status).toBe(500);
+    // Nothing changed: the old password still signs in, the new one does not.
+    expect((await login(target.email, TEST_PASSWORD)).status).toBe(200);
+    expect((await login(target.email, newPassword)).status).toBe(401);
+    vi.restoreAllMocks();
+
+    const set = await send('post', superAdmin, `/users/${target.id}/password`, { newPassword });
+    expect(set.status, JSON.stringify(set.body)).toBe(200);
+    // The link mailed before it sets nothing now.
+    const reset = await request(app)
+      .post(`${ADMIN_API}/auth/reset-password`)
+      .send({ token: link, newPassword: 'Sheesham-Oak-Bench-2030' });
+    expect(reset.status).toBe(400);
+    expect(reset.body.error.code).toBe('RESET_TOKEN_INVALID');
+    expect((await login(target.email, newPassword)).status).toBe(200);
   });
 
   it('lets nobody below SUPER_ADMIN touch a SUPER_ADMIN password', async () => {

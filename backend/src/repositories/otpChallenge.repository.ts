@@ -209,12 +209,17 @@ export const verificationTokenRepository = {
     return count === 1;
   },
 
+  /**
+   * Spends every unspent link of `purpose` the principal holds. Pass `db` to end them inside a
+   * write's own transaction, so the write and the end of its links commit together (A-223 class).
+   */
   async invalidateOutstanding(
     principalType: PrincipalType,
     principalId: string,
     purpose: TokenPurpose,
+    db: Db = prisma,
   ): Promise<number> {
-    const result = await prisma.verificationToken.updateMany({
+    const result = await db.verificationToken.updateMany({
       where: { principalType, principalId, purpose, consumedAt: null },
       data: { consumedAt: new Date() },
     });
