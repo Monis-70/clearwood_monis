@@ -90,7 +90,9 @@ export interface CreditNoteRefund {
 /**
  * A-036 - a credit note's rows and totals, from the refund's frozen parts only: each item with the
  * CGST, SGST and IGST stored on it, the delivery charge with its own tax, and the rounding. The
- * total is what the rows add up to, so a refund whose parts disagree with its amount shows it.
+ * total is what the rows add up to, so a refund whose parts disagree with its amount shows it. The
+ * Part C sweep (class 3) - an item's rate is the one its invoice printed for that unit (the order
+ * line's frozen unit price), never the refund per unit with its tax, a second price for one thing.
  */
 export function creditNoteBody(
   order: Pick<OrderWithDetail, 'breakdownJson' | 'items'>,
@@ -119,7 +121,11 @@ export function creditNoteBody(
         : 'Refunded item',
       hsnCode: source?.hsnCode ?? null,
       qty: entry.qty,
-      unitPricePaise: entry.qty > 0 ? Math.round(entry.amountPaise / entry.qty) : 0,
+      unitPricePaise: source
+        ? source.unitPricePaise
+        : entry.qty > 0
+          ? Math.round(entry.amountPaise / entry.qty)
+          : 0,
       discountPaise: 0,
       taxablePaise: entry.amountPaise - taxPaise,
       taxRateBp: source?.taxRateBp ?? 0,

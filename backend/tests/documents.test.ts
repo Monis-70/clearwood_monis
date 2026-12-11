@@ -1414,6 +1414,45 @@ describe('a credit note reverses the tax the invoice charged (A-036)', () => {
     expect(failing('refunded_igst_within_invoice')).toBe(false);
     expect(failing('refund_tax_heads_match_')).toBe(false);
   });
+
+  it('prints a refunded line at the rate its invoice printed, never its refund per unit with tax (the Part C sweep, class 3)', async () => {
+    const paid = await placeAndPayOrder({ qty: 3, slug: STOOL, address: MUMBAI });
+    await invoice(paid.orderNumber);
+    const refund = await refundService.request(
+      paid.orderNumber,
+      {
+        lines: [{ orderItemId: paid.itemId, qty: 2 }],
+        reason: 'CUSTOMER_REQUEST',
+        includeShipping: false,
+        restock: false,
+        reversalPolicy: 'PROPORTIONAL',
+      },
+      ADMIN,
+    );
+    await refundService.approve(refund.id, ADMIN);
+    await refundService.execute(refund.id);
+
+    const issued = await post(superAdmin, `/refunds/${refund.id}/credit-note`);
+    expect(issued.status, JSON.stringify(issued.body)).toBe(201);
+    const stored = await prisma.orderDocument.findUniqueOrThrow({ where: { refundId: refund.id } });
+    const note = invoiceService.frozenData(stored)!;
+    const { invoice: invoiceData, order } = await documentsOf(paid.orderId, refund.id);
+
+    const line = order.items.find((item) => item.id === paid.itemId)!;
+    expect(line.taxPaise).toBeGreaterThan(0);
+    const invoiced = invoiceData.lines.find((row) => row.qty === line.qty)!;
+    expect(invoiced.unitPricePaise).toBe(line.unitPricePaise);
+    expect(note.lines).toHaveLength(1);
+    // The same unit at the same rate on both documents; what went back is in its taxable value
+    // and tax, which add up to the refund.
+    expect(note.lines[0]).toMatchObject({ qty: 2, unitPricePaise: invoiced.unitPricePaise });
+    expect(
+      note.lines[0]!.taxablePaise +
+        note.lines[0]!.cgstPaise +
+        note.lines[0]!.sgstPaise +
+        note.lines[0]!.igstPaise,
+    ).toBe(refund.amountPaise);
+  });
 });
 
 /* ------------------------------------------------------------------ ledger */

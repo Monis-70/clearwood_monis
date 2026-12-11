@@ -136,7 +136,10 @@ registry.registerPath({
     'duplicate payment, a capture after it closed), or a cancellation refund recorded before ' +
     'refunds kept their parts. A-079: its number is taken in the transaction that records it ' +
     '(two issues at once answer the same note, and a failed issue leaves no gap); its PDF is ' +
-    'stored after the commit, normally before this answer.',
+    'stored after the commit, normally before this answer. Each item\u2019s Rate is the one its ' +
+    'tax invoice printed for that unit (the order line\u2019s frozen unit price), not the refund ' +
+    'per unit with its tax; what went back is its Taxable value and its tax (the Part C sweep, ' +
+    'class 3). A note issued before keeps what it printed.',
   security: [{ adminBearer: [] }],
   request: { params: idParamSchema },
   responses: {
