@@ -282,6 +282,10 @@ section 5). A cash-on-delivery order now gets its confirmation email (A-183, sec
 
 **At the Part B push (2026-12-10)** your `e2e-real/fidelity.spec.ts` fails until your fake adds `noteIsCustomerVisible` to the order timeline and track entries (section 3: `75e0a08`). `e2e-real/outbox.spec.ts:95` (forgot and reset) failed once on a race with your own `PageNotice`, which removes `?done=reset` from the URL (`src/components/account/page-notice.tsx:23`) before the assertion read it, and passed twice alone: assert the notice rather than the URL.
 
+**At the Part C and D push (2026-12-11)** your `e2e-real/fidelity.spec.ts` also fails until your fake
+adds `returns` (an array, empty when there are none) to the shopper's order (section 3: `9d3cf1e`),
+besides `noteIsCustomerVisible` (`75e0a08`): the only 3 differences in 51 steps.
+
 **13B is done** (pushed `41332c3`, pinned to `07d3c2e`); it was re-scoped without cash on delivery
 (owner decision O1, below). 13C starts once Phases 4–5 are pushed.
 

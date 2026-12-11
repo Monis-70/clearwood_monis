@@ -446,6 +446,13 @@ to Phases 4–5 (D5; lead decision D1).
   shopper routes from a Playwright request context with no `Origin`, through the static server on
   :7184, which forwards the headers as they are. The admin's origins in `.env.example` stay :3000,
   :7183, :7184 and :7186.
+- **AG-6** (the dev account's sessions): `e2e-real/mobile.spec.ts:58` ("account sessions and the
+  command palette") times out in `expectAccessible` on `/account` while the dev super admin holds
+  thousands of live sessions: every real-stack sign-in opens one, and `GET /api/v1/admin/auth/sessions`
+  answers them all, unpaged (903,795 bytes at the backend's Part C and D push; class (c), shared data).
+  Until the backend pages that list (H2, A-115), sign the dev account out everywhere before a run
+  ("Sign out everywhere" on `/account`, or `POST /api/v1/admin/auth/logout-all`), or let the
+  real-stack specs reuse one signed-in state per run.
 
 Your risk register (`docs/CURRENT_STATE.md` §5) in the backend's `docs/AUDIT.md`:
 
