@@ -592,7 +592,7 @@ export const retentionRepository = {
   /**
    * A-179 - one page of closed enquiries (CLOSED, SPAM) the person is still in whose last change
    * was before `changedBefore`, oldest first, starting after `after`; through
-   * `(anonymisedAt, updatedAt)` (migration 20261211163500), so an anonymised one is never read
+   * `(anonymisedAt, updatedAt)` (migration 20261211174900), so an anonymised one is never read
    * again.
    */
   staleEnquiries(
