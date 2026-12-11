@@ -759,6 +759,47 @@ sale, written only in the stock move's transaction with its RETURN ledger row
   them; each line's `restockedQty` says what went back), redeploy the previous release, then
   `ALTER TABLE RefundItem DROP COLUMN restockedQty`.
 
+## 4aj. `20261211163800_tax_invoice_once` (production program Phases 4–5, Part C, AUDIT A-079)
+
+Additive, on `OrderDocument`:
+
+- `taxInvoiceOrderId VARCHAR(64) NULL`, unique — the order's id on its TAX_INVOICE, NULL on every
+  other document, so an order has one tax invoice however its issues race (MySQL has no partial
+  unique index; NULLs never collide).
+- `dataJson MEDIUMTEXT NULL` — what the PDF prints (`InvoiceDocumentData` through `jsonColumn`),
+  frozen in the issue's transaction; NULL on documents stored before this release.
+- `checksum CHAR(64) NULL` (was NOT NULL), still `COLLATE utf8mb4_bin` (restated in the SQL; listed
+  in `src/db/caseSensitiveColumns.ts`) — NULL until the PDF is stored after the issue's commit.
+
+Notes:
+
+- Online safety: one in-place rebuild of `OrderDocument` (one row per invoice or credit note) plus an
+  in-place unique index, both without blocking writes (`ALGORITHM=INPLACE, LOCK=NONE`). The previous
+  release keeps working during the deploy: it never reads the new columns, and writes `checksum` as
+  before. It cannot read a row whose `checksum` is NULL; the new release leaves one NULL only between
+  an issue's commit and the render that follows it in the same call.
+- After deploying: `npm run documents:backfill-invoice-keys --workspace backend` (a dry run listing
+  the invoices it would key and every order with two tax invoices), then the same with
+  `-- --apply`, repeated while it prints `more: true`. It keys the earliest tax invoice of each order
+  that has none keyed (one update fenced on the key being empty, 500 orders a batch, 10,000 a run);
+  a second run keys nothing and changes nothing. An order whose key sits on a later tax
+  invoice (two issues while a deploy reloaded) has the key moved to its earliest (one transaction
+  fenced on both rows; listed under `moved`). An order listed under `duplicates` had two tax
+  invoices issued, its invoice (the earliest) listed first: the accountant keeps it and cancels each
+  other one with a credit note for its full value, prepared by hand (the credit-note route issues
+  notes against refunds only). Exit 1 names failures. Correctness of new issues does not wait for it (they find
+  unkeyed invoices too); the key is the backstop.
+- Check: `SELECT COUNT(*) FROM OrderDocument WHERE checksum IS NULL` is 0 (or drains within
+  seconds); a document whose PDF cannot be stored shows as a `document.render` row on the attention
+  queue once DEAD.
+- Rollback: first let the pending renders finish (`npm run job --workspace backend -- outbox-drain
+--force` until the count above is 0), then redeploy the previous release. The schema can stay;
+  to drop it: `DROP INDEX OrderDocument_taxInvoiceOrderId_key`, drop `taxInvoiceOrderId` and
+  `dataJson`, and `MODIFY checksum CHAR(64) COLLATE utf8mb4_bin NOT NULL`. PENDING
+  `document.render` / `notification.invoice` rows wait for this release; delete them only if it will
+  not return (`DELETE FROM OutboxEvent WHERE topic IN ('document.render','notification.invoice') AND
+status = 'PENDING'`).
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
