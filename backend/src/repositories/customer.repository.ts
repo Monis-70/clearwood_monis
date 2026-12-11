@@ -268,18 +268,34 @@ export const customerRepository = {
    * Every statement finds its rows through an index (a scan would lock rows that live checkouts
    * need): checkout sessions through their carts, one-time codes through their destination,
    * enquiries and searches through their customer.
+   *
+   * S1 (A-212 class): the closure decides on the account's row as it is under its lock, taken
+   * first - every statement below, and an enquiry close's (`enquiryRepository.update`), waits for
+   * it. A closure that arrives twice at once closes once (the second finds it CLOSED), and a block
+   * that landed while the password or code was checked stays: neither writes anything.
    */
   async closeAccount(
-    customer: Pick<Customer, 'id' | 'email' | 'phone'>,
-    audit: (counts: ClosedAccountCounts) => Prisma.AuditLogUncheckedCreateInput,
-  ): Promise<ClosedAccountCounts> {
+    id: string,
+    audit: (closed: {
+      counts: ClosedAccountCounts;
+      statusBefore: string;
+    }) => Prisma.AuditLogUncheckedCreateInput,
+  ): Promise<AccountClosure> {
     const now = new Date();
-    const id = customer.id;
-    const destinations = [customer.email, customer.phone].filter(
-      (value): value is string => value !== null,
-    );
 
     return runInTransaction(async (tx) => {
+      const [current] = await tx.$queryRaw<
+        { email: string | null; phone: string | null; status: string; live: bigint | number }[]
+      >`SELECT email, phone, status, (deletedAt IS NULL) AS live FROM Customer
+        WHERE id = ${id} FOR UPDATE`;
+      if (!current || Number(current.live) !== 1 || current.status === 'CLOSED') {
+        return { outcome: 'ALREADY_CLOSED' };
+      }
+      if (current.status === 'BLOCKED') return { outcome: 'BLOCKED' };
+      const destinations = [current.email, current.phone].filter(
+        (value): value is string => value !== null,
+      );
+
       const sessions = await tx.refreshToken.updateMany({
         where: { principalType: 'CUSTOMER', principalId: id, revokedAt: null },
         data: { revokedAt: now, revokedReason: 'ACCOUNT_CLOSED' },
@@ -342,7 +358,7 @@ export const customerRepository = {
 
       // A-179 (lead decision D8): a closed enquiry loses the person now; one still being worked
       // keeps them until it closes (enquiryRepository.update locks this account's row first, as
-      // the update above did here). A search the person typed may name them, so it goes rather
+      // the lock above did here). A search the person typed may name them, so it goes rather
       // than being unlinked; it is analytics, purged at 180 days anyway.
       const enquiries = await tx.enquiry.updateMany({
         where: { customerId: id, status: { in: [...CLOSED_ENQUIRY_STATUSES] }, anonymisedAt: null },
@@ -401,11 +417,17 @@ export const customerRepository = {
         enquiriesAnonymised: enquiries.count,
         searchQueriesRemoved: searches.count,
       };
-      await tx.auditLog.create({ data: audit(counts) });
-      return counts;
+      await tx.auditLog.create({ data: audit({ counts, statusBefore: current.status }) });
+      return { outcome: 'CLOSED', counts };
     });
   },
 };
+
+/** What a closure did: closed the account, or nothing (already closed; blocked meanwhile). */
+export type AccountClosure =
+  | { outcome: 'CLOSED'; counts: ClosedAccountCounts }
+  | { outcome: 'ALREADY_CLOSED' }
+  | { outcome: 'BLOCKED' };
 
 export interface ClosedAccountCounts {
   refreshTokensRevoked: number;

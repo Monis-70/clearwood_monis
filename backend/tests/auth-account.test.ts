@@ -559,6 +559,58 @@ describe('closing my account (BC-29)', () => {
     expect((await refresh(holder)).status).toBe(200);
   });
 
+  it('closes an account once when the closure arrives twice at once (S1, A-212 class)', async () => {
+    const holder = await register();
+    // Both requests have checked the password before either closes the account.
+    const verify = passwordService.verify.bind(passwordService);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(passwordService, 'verify').mockImplementation(async (hash, plain) => {
+      const right = await verify(hash, plain);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return right;
+    });
+
+    const body = { confirm: 'CLOSE MY ACCOUNT', password: PASSWORD };
+    const answers = await Promise.all([
+      close(holder, body).then((response) => response),
+      close(holder, body).then((response) => response),
+    ]);
+
+    // Both are told the account is closed; it was closed, and its history says so, once.
+    expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
+    expect(
+      await prisma.auditLog.count({
+        where: { entity: 'Customer', entityId: holder.customerId, action: 'DELETE' },
+      }),
+    ).toBe(1);
+  });
+
+  it('closes nothing when a block lands while the closure checks the password (S1, A-212 class)', async () => {
+    const holder = await register();
+    const verify = passwordService.verify.bind(passwordService);
+    vi.spyOn(passwordService, 'verify').mockImplementation(async (hash, plain) => {
+      const right = await verify(hash, plain);
+      await prisma.customer.update({
+        where: { id: holder.customerId },
+        data: { status: 'BLOCKED', statusReason: 'Chargeback under review' },
+      });
+      return right;
+    });
+
+    const closed = await close(holder, { confirm: 'CLOSE MY ACCOUNT', password: PASSWORD });
+    expectRefused(closed, 'ACCOUNT_DISABLED');
+    // The block stands, and nothing was erased: staff still see whose account it is.
+    expect(
+      await prisma.customer.findUniqueOrThrow({ where: { id: holder.customerId } }),
+    ).toMatchObject({ status: 'BLOCKED', email: holder.email, deletedAt: null });
+  });
+
   it('signs nobody in to an account closed while the password was being checked (A-212 class)', async () => {
     const holder = await register();
     // The sign-in has read the account and checked the password; the account closes before the

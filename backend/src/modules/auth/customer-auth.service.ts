@@ -854,7 +854,7 @@ export const customerAuthService = {
       via = 'CODE';
     }
 
-    await customerRepository.closeAccount(customer, (counts) =>
+    const closure = await customerRepository.closeAccount(customer.id, ({ counts, statusBefore }) =>
       auditService.rowFromRequest(req, {
         action: 'DELETE',
         entity: 'Customer',
@@ -864,10 +864,13 @@ export const customerAuthService = {
         actorName: null,
         actorEmail: null,
         // BC-45: the status it left, for the customer's status history in the admin.
-        changes: auditService.diff({ status: customer.status }, { status: 'CLOSED' }),
+        changes: auditService.diff({ status: statusBefore }, { status: 'CLOSED' }),
         meta: { scope: 'ACCOUNT_CLOSED', via, ...counts },
       }),
     );
+    // S1 (A-212 class): blocked while the password or code was checked - the block stands. Closed
+    // by another request at the same moment - it is closed, as asked.
+    if (closure.outcome === 'BLOCKED') throw blocked();
 
     cookieService.clearAuthCookies(res, REALM);
   },
