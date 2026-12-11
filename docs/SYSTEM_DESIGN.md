@@ -455,8 +455,10 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
 - **Sign-in throttling (A-020, lead decision D5).** A failure never ends or refuses a session; only a staff block, a password change or logout-all do. Password and code checks are throttled per account and client (IPv4 address or IPv6 /64), the decision and the count one predicated UPDATE; no account-wide lock (failures from more than `LOGIN_ALARM_CLIENTS` clients in an hour raise an audit row, an error log and an attention entry instead); a cooldown from level 3 up is audited. A SUPER_ADMIN clears an account's throttles in the admin, an operator with `npm run auth:clear-lock` on the server. Identifiers are normalised once, so no spelling tells whether an account exists.
 - **Two realms.** Storefront and admin have separate cookies (`cw_cus_*` / admin cookies),
   JWT secrets and audiences, CSRF tokens (double submit, constant-time compare) and rate-limit
-  buckets. CORS is an allowlist (never `*`). TARGET P5: the admin routes refuse the storefront
-  origin (A-021).
+  buckets. CORS is an allowlist per realm (never `*`, A-021): the admin routes answer only the
+  admin's origins and refuse the storefront's with 403, preflights included; the admin's CSRF
+  cookie is host-only; boot refuses a contradiction (an origin in both realms, a `CORS_ORIGINS`
+  entry no realm lists) and `check:production` refuses local, `http:` and `*` origins.
 - **Edge.** Only nginx is public; the API, MySQL, Redis and the storefront bind loopback. nginx
   strips `X-CW-Internal`; the API skips its global limiter only for that header **and** a loopback
   socket (BC-5); `TRUST_PROXY=loopback` makes `req.ip` the client nginx saw.

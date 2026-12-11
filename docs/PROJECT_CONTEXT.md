@@ -230,9 +230,11 @@ NODE_ENV=development
 APP_NAME=ClearWood Furnitures
 API_PORT=7180
 API_PREFIX=/api/v1
-WEB_ORIGIN=http://localhost:7181
-ADMIN_ORIGIN=http://localhost:7182
-CORS_ORIGINS=http://localhost:7181,http://localhost:7182
+WEB_ORIGIN=http://localhost:3001
+WEB_ORIGINS=http://localhost:3001,http://localhost:3101,http://localhost:3102
+ADMIN_ORIGIN=http://localhost:3000
+ADMIN_ORIGINS=http://localhost:3000,http://localhost:7183,http://localhost:7184,http://localhost:7186
+CORS_ORIGINS=
 DATABASE_PROVIDER=sqlite
 DATABASE_URL="file:./dev.db"
 # later: DATABASE_PROVIDER=mysql  DATABASE_URL="mysql://user:pass@host:3306/clearwood"
@@ -350,6 +352,14 @@ mean an admin token can never authenticate a storefront request (and vice-versa)
 admin panel moves to `admin.<domain>`. Storage is shared — one `RefreshToken` table with a
 `principalType` discriminator — because duplicating rotation and reuse detection would violate
 rules 3/5. What stays separate is guards, secrets, cookies and TTLs.
+
+**Realms are isolated at the origin layer too (A-021, Phases 4–5).** `/api/v1/admin/**` answers
+only `ADMIN_ORIGIN` and `ADMIN_ORIGINS`; every other `/api/v1` route answers only `WEB_ORIGIN` and
+`WEB_ORIGINS`, plus the admin's origins on the four storefront reads the admin makes (`GET /version`,
+`/search`, `/catalog/resolve`, `/catalog/products/{slug}/gallery`). Another realm's origin gets 403
+`CORS_ORIGIN_NOT_ALLOWED` with no `Access-Control-Allow-Origin`, preflights included; a request with
+no Origin (a server-side render) passes. `CORS_ORIGINS` only narrows. The admin's readable CSRF
+cookie is host-only, and boot refuses an `ADMIN_COOKIE_DOMAIN` that covers a storefront origin.
 
 |                           | **ADMIN**                      | **CUSTOMER**                       |
 | ------------------------- | ------------------------------ | ---------------------------------- |
