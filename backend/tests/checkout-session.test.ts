@@ -18,9 +18,11 @@ import { checkoutService } from '../src/modules/orders/checkout.service';
 import { orderService } from '../src/modules/orders/order.service';
 import { orderFollowUpService } from '../src/modules/orders/orderFollowUp.service';
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
+import { DEFAULT_CANCELLATION_WINDOW_HOURS } from '../src/modules/payments/paymentSettings.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
 import { splitAllocationRepository } from '../src/repositories/payment.repository';
+import { settingService } from '../src/services/setting.service';
 import { AppError } from '../src/utils/AppError';
 
 import { processFollowUps } from './helpers/followUps';
@@ -2032,6 +2034,39 @@ describe('the admin payment settings are in effect (A-037)', () => {
     expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status).toBe(
       'CANCELLED',
     );
+  });
+
+  it('publishes the window the cancel enforces, whatever its row holds (BC-75)', async () => {
+    const KEY = 'order.cancellation_window_hours';
+    /** What the storefront reads: the whole public map, and the `order` group alone. */
+    const published = async () => {
+      const all = await request(app).get(`${API}/settings/public`);
+      const group = await request(app).get(`${API}/settings/public`).query({ group: 'order' });
+      expect(all.status, JSON.stringify(all.body)).toBe(200);
+      expect(group.body.data[KEY], 'the group answers the same').toEqual(all.body.data[KEY]);
+      return all.body.data[KEY] as unknown;
+    };
+    /** What the cancel holds a shopper to: the payment settings as checkout reads them. */
+    const enforced = async () =>
+      ((await as(superAdmin).get('/admin/payments/settings')).body.data as Settings)
+        .cancellationWindowHours;
+
+    // The admin's window, at once: the settings write drops the public map.
+    expect((await settings({ cancellationWindowHours: 6 })).status).toBe(200);
+    expect(await enforced()).toBe(6);
+    expect(await published()).toBe(6);
+
+    // A row nobody can read: the cancel holds shoppers to the default window, and says that one.
+    await prisma.appSetting.update({ where: { key: KEY }, data: { value: 'six' } });
+    await settingService.invalidate();
+    expect(await enforced()).toBe(DEFAULT_CANCELLATION_WINDOW_HOURS);
+    expect(await published()).toBe(DEFAULT_CANCELLATION_WINDOW_HOURS);
+
+    // No row at all (an install whose seed never wrote it): the same.
+    await prisma.appSetting.delete({ where: { key: KEY } });
+    await settingService.invalidate();
+    expect(await enforced()).toBe(DEFAULT_CANCELLATION_WINDOW_HOURS);
+    expect(await published()).toBe(DEFAULT_CANCELLATION_WINDOW_HOURS);
   });
 
   it('refuses to switch on a COD confirmation hold that does not exist', async () => {

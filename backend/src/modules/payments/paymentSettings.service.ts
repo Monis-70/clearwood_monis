@@ -121,6 +121,12 @@ export const DEFAULT_CAPTURE_WINDOW_MINUTES = 4320;
 
 export const DEFAULT_CANCELLATION_WINDOW_HOURS = 24;
 
+/**
+ * BC-75 - where the cancellation window is stored (a public `order` setting): `GET
+ * /settings/public` serves it as `read()` gives it, the window the cancel enforces.
+ */
+export const CANCELLATION_WINDOW_SETTING = SETTING_KEYS.cancellationWindowHours;
+
 export { DEFAULT_COD_CAPS };
 
 const CACHE_KEY = 'settings:payment:v1';

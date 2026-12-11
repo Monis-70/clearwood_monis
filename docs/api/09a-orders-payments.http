@@ -529,6 +529,9 @@ GET {{api}}/me/orders
 
 ### 37. BC-9 - `cancellable` says whether step 39 would be accepted now, from the same rule, and
 ### `cancelBlockedReason` why not (DISPATCHED, DELIVERED, PAYMENT_FAILED, CANCELLED, ...).
+### BC-75: WINDOW_CLOSED is past the window `GET /settings/public` publishes as
+### `order.cancellation_window_hours` (the one this cancel enforces; 0 = only staff can cancel), so
+### the page words it from the API's number without a refused request.
 GET {{api}}/me/orders/{{orderNumber}}
 
 ### 38. The customer-visible entries. A-200: `actorName` is null on every entry the customer did

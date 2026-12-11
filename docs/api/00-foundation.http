@@ -21,11 +21,12 @@ Accept: application/json
 GET {{baseUrl}}{{apiPrefix}}/version
 Accept: application/json
 
-### 4. Public settings — flat, typed key/value map (seeded, admin-editable)
+### 4. Public settings — flat, typed key/value map (seeded, admin-editable). BC-75:
+###    `order.cancellation_window_hours` is always there, the window a shopper's cancel enforces.
 GET {{baseUrl}}{{apiPrefix}}/settings/public
 Accept: application/json
 
-### 5. Public settings filtered by group
+### 5. Public settings filtered by group (`?group=order`: the cancellation window alone)
 GET {{baseUrl}}{{apiPrefix}}/settings/public?group=site
 Accept: application/json
 

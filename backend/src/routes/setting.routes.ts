@@ -26,13 +26,18 @@ const publicSettingsSchema = registry.register(
       '`site.email` are copies of `site.contact_phone`, `site.whatsapp_number` and ' +
       '`site.support_email`, empty when they are; read those instead. `site.currency`, ' +
       '`site.gst_percent` and `address.indian_states` are no longer created (nothing read them); ' +
-      'an older install still answers its rows. No HTTP caching: the map is kept server-side for ' +
-      '60 s and every admin settings write invalidates it at once.',
+      'an older install still answers its rows. BC-75: `order.cancellation_window_hours` (also ' +
+      'under `?group=order`) is always present: the whole hours after placing in which a shopper ' +
+      'may still cancel a confirmed order online, exactly the window `POST ' +
+      '/me/orders/{orderNumber}/cancel` holds them to (the admin\u2019s payment settings, or the ' +
+      'default while none is readable); 0 means only staff can cancel. No HTTP caching: the map is ' +
+      'kept server-side for 60 s and every admin settings write invalidates it at once.',
     example: {
       'site.name': 'ClearWood Furnitures',
       'site.contact_phone': '+91 99999 99999',
       'site.usp_line': '100% in-house manufacturing. Zero outsourcing.',
       'fulfilment.return_window_days': 7,
+      'order.cancellation_window_hours': 24,
       'checkout.assisted_enquiry_form': 'bulk-order',
       'shipping.typical_eta_days': { min: 3, max: 6 },
     },

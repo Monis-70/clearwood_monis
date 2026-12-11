@@ -355,7 +355,10 @@ export const CANCEL_BLOCKED_REASONS = [
   'REFUNDED',
   'CANCELLED',
   'EXPIRED',
-  /** A-037: past the payment settings' cancellation window - the shopper asks staff instead. */
+  /**
+   * A-037: past the payment settings' cancellation window - the shopper asks staff instead.
+   * BC-75: its length is `order.cancellation_window_hours` in `GET /settings/public`.
+   */
   'WINDOW_CLOSED',
 ] as const;
 export type CancelBlockedReason = (typeof CANCEL_BLOCKED_REASONS)[number];
