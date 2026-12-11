@@ -724,4 +724,70 @@ describe("a customer's records in the admin (BC-45)", () => {
       ).toBe(422);
     }
   });
+
+  it('forgets the groups and the reason staff wrote when the account closes; the history keeps it (A-232)', async () => {
+    const holder = await customer('Leaving');
+    const neighbour = await customer('Staying');
+    const suffix = randomUUID().slice(0, 6).toUpperCase();
+    const group = await prisma.customerGroup.create({
+      data: { code: `LEAVING_${suffix}`, name: 'Leaving trade', priority: 150 },
+    });
+    await prisma.customerGroupMember.createMany({
+      data: [holder.id, neighbour.id].map((customerId) => ({ customerId, groupId: group.id })),
+    });
+
+    // Staff blocked the account once, with a reason about the person, then let it back in.
+    for (const [status, reason, version] of [
+      ['BLOCKED', 'Asha Rao disputes order CW-12 by phone', 0],
+      ['ACTIVE', 'Asha Rao called back: resolved', 1],
+    ] as const) {
+      const moved = await as(orderManager).post(`/customers/${holder.id}/status`, {
+        status,
+        reason,
+        version,
+      });
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    }
+    // G1: what the closure must forget is there before it.
+    const before = await as(orderManager).get(`/customers/${holder.id}`);
+    expect(before.body.data.statusReason).toBe('Asha Rao called back: resolved');
+    expect(
+      ((await as(orderManager).get(`/customers/${holder.id}/groups`)).body.data as unknown[])
+        .length,
+    ).toBe(1);
+
+    const closed = await request(app)
+      .post(`${API}/auth/me/close`)
+      .set('Authorization', `Bearer ${holder.accessToken}`)
+      .send({ confirm: 'CLOSE MY ACCOUNT', password: CUSTOMER_PASSWORD });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+
+    const after = await as(orderManager).get(`/customers/${holder.id}`);
+    expect(after.body.data).toMatchObject({ status: 'CLOSED', statusReason: null });
+    const groups = await as(orderManager).get(`/customers/${holder.id}/groups`);
+    expect(groups.status, JSON.stringify(groups.body)).toBe(200);
+    expect(groups.body.data).toEqual([]);
+    expect(await prisma.customerGroupMember.count({ where: { customerId: holder.id } })).toBe(0);
+    // The neighbour stays in the group.
+    expect(
+      await prisma.customerGroupMember.count({
+        where: { customerId: neighbour.id, groupId: group.id },
+      }),
+    ).toBe(1);
+
+    // The reasons stay in the audit rows that recorded them: the status history still tells them.
+    const history = await as(orderManager).get(`/customers/${holder.id}/status-history`);
+    expect(
+      (history.body.data as AdminCustomerStatusChangeDto[]).map((row) => [row.to, row.reason]),
+    ).toEqual([
+      ['CLOSED', null],
+      ['ACTIVE', 'Asha Rao called back: resolved'],
+      ['BLOCKED', 'Asha Rao disputes order CW-12 by phone'],
+    ]);
+    // The closure's audit row counts the memberships it ended.
+    const closure = await prisma.auditLog.findFirstOrThrow({
+      where: { entity: 'Customer', entityId: holder.id, action: 'DELETE' },
+    });
+    expect(closure.meta).toContain('"groupMembershipsRemoved":1');
+  });
 });

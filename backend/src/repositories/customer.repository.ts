@@ -169,8 +169,9 @@ export const customerRepository = {
 
   /**
    * BC-29, in one transaction: every session revoked; outstanding reset and confirmation tokens and
-   * one-time codes gone; the customer row anonymised (email and phone free for a new account) and
-   * marked CLOSED; addresses, wishlists and recently viewed removed; carts and their checkout
+   * one-time codes gone; the customer row anonymised (email and phone free for a new account, the
+   * reason staff gave for a block or unblock cleared, A-232) and marked CLOSED; addresses, customer
+   * group memberships (A-232), wishlists and recently viewed removed; carts and their checkout
    * sessions unlinked and stripped of contact details, kept for the orders they became; the person
    * removed from their closed enquiries and their search history deleted (A-179, lead decision
    * D8); the audit row written with it. Orders, their addresses and tax documents are never
@@ -225,11 +226,18 @@ export const customerRepository = {
           avatarMediaId: null,
           referralCode: null,
           notesJson: null,
+          // A-232: what staff wrote about the person when blocking or unblocking; its audit row
+          // keeps it (statutory), the status history reads it from there.
+          statusReason: null,
           deletedAt: now,
         },
       });
 
       const addresses = await tx.address.deleteMany({ where: { customerId: id } });
+      // A-232: a closed account belongs to no group (through `(customerId, groupId)`).
+      const groupMemberships = await tx.customerGroupMember.deleteMany({
+        where: { customerId: id },
+      });
       // A-129: the products the account's lists held are recounted without them.
       const wishedFor = await tx.wishlistItem.findMany({
         where: { wishlist: { customerId: id, deletedAt: null } },
@@ -297,6 +305,7 @@ export const customerRepository = {
       const counts: ClosedAccountCounts = {
         refreshTokensRevoked: sessions.count,
         addressesRemoved: addresses.count,
+        groupMembershipsRemoved: groupMemberships.count,
         wishlistsRemoved: wishlists.count,
         recentlyViewedRemoved: recentlyViewed.count,
         cartsUnlinked: cartIds.length,
@@ -313,6 +322,8 @@ export const customerRepository = {
 export interface ClosedAccountCounts {
   refreshTokensRevoked: number;
   addressesRemoved: number;
+  /** A-232: the customer groups it was in. */
+  groupMembershipsRemoved: number;
   wishlistsRemoved: number;
   recentlyViewedRemoved: number;
   cartsUnlinked: number;
