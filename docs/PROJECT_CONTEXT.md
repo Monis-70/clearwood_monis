@@ -753,6 +753,14 @@ chunk and is reported as `{ row, column, message }` — a half-written product i
 are keyed on natural business keys (sku / slug / attribute code + value code), so re-running the
 same file changes nothing. Imports never publish; status stays `DRAFT`.
 
+Number cells take the admin API's limits within INT, so a value the commit would refuse fails the
+dry run on its column. A row the server fails to save is reported with the generic server-error
+message and logged at error with the job id, entity and row, never with the server's text. The
+price-rule export's last column `attributeCode` names each value's attribute, so a value code two
+attributes share imports back; a name several live rules share is refused on `name`. An inventory
+chunk moves stock in its own transaction (`inventoryService.adjustIn`), never below the reserved
+units (checked at the dry run and again under the variant's lock).
+
 ### Publish gate
 
 `POST /admin/catalog/products/:id/publish` refuses with 422 `PRODUCT_NOT_PUBLISHABLE` and returns
