@@ -412,6 +412,38 @@ Content-Type: application/json
 POST {{api}}/auth/email/send-verification
 Authorization: Bearer {{customerLogin.response.body.$.data.tokens.accessToken}}
 
+### 26b. A-246 — a forgotten password. A fresh account first: an email and a number, neither proven
+###      (run a second time, change both: they are taken).
+POST {{api}}/auth/register
+Content-Type: application/json
+
+{
+  "name": "Forgetful Shopper",
+  "email": "forgetful.shopper@example.com",
+  "phone": "919820000781",
+  "password": "Walnut-Dovetail-2026"
+}
+
+### 26c. Ask for a link: always 200 { "sent": true }, whatever the address. It is mailed only to a
+###      proven email, or to an account on which nothing is proven (this one); an account whose
+###      number is proven while this email is not gets nothing - its holder signs in with a code
+###      (19, 20) and sets a password there (28e), or confirms the email first (26a).
+POST {{api}}/auth/forgot-password
+Content-Type: application/json
+
+{ "email": "forgetful.shopper@example.com" }
+
+### 26d. Redeem the token the mail carries (MAIL_DRIVER=log prints it; 19a's outbox holds it as
+###      `token`). It proves the email it was mailed to: here the address becomes proven, the
+###      unproven number is removed (a CRITICAL audit row says so) and every session ends, so the
+###      number no longer signs in. A link whose account proved its number since it was mailed, or
+###      whose address has left the account, answers 400 RESET_TOKEN_INVALID and sets nothing.
+@resetToken = paste-the-token-from-the-mail
+POST {{api}}/auth/reset-password
+Content-Type: application/json
+
+{ "token": "{{resetToken}}", "newPassword": "Sheesham-Mortise-2027" }
+
 ### 27. A blocked customer cannot even request a code (403 ACCOUNT_DISABLED)
 POST {{api}}/auth/otp/request
 Content-Type: application/json
@@ -441,7 +473,8 @@ Content-Type: application/json
 { "phone": "919820000779", "purpose": "CONTACT_CHANGE" }
 
 ### 27d. …and save it with the code: the phone is stored as verified. A new EMAIL saved this way
-### also spends the reset and confirmation links mailed to the old address, with the change.
+### also spends the reset and confirmation links mailed to the old address, with the change; a new
+### number saved while the email is unproven spends the reset links mailed to that email (A-246).
 PATCH {{api}}/auth/me
 Authorization: Bearer {{customerToken}}
 Content-Type: application/json

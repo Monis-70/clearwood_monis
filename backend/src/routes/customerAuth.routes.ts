@@ -285,8 +285,9 @@ registry.registerPath({
     '`purpose: CONTACT_CHANGE`, sent to the new value. Without it 422 ' +
     'CONTACT_VERIFICATION_REQUIRED (`details.field` says which); a wrong code 400 OTP_INVALID; a ' +
     'value another account holds 409 (A-001). A new email spends the reset and confirmation ' +
-    'links mailed to the old one, with the change; an account closed while the change was being ' +
-    'saved is not written to (404 NOT_FOUND) (A-212 class).',
+    'links mailed to the old one, with the change; a new phone number saved while the email is ' +
+    'unproven spends the reset links mailed to that email (A-246); an account closed while the ' +
+    'change was being saved is not written to (404 NOT_FOUND) (A-212 class).',
   request: {
     body: { content: { 'application/json': { schema: customerProfileUpdateSchema } } },
   },
@@ -335,8 +336,12 @@ registry.registerPath({
   tags: ['Customer auth'],
   summary: 'Email a link to choose a new password',
   description:
-    'Always 200 `{ sent: true }`, whether or not an account uses the address. A-019: limited per ' +
-    'client and address (trimmed, lower-cased); unknown body keys: 422.',
+    'Always 200 `{ sent: true }`, whether or not an account uses the address. A-246: the link is ' +
+    'mailed only to an email the account has proven, or to an account on which nothing is proven ' +
+    'yet; an account whose phone number is proven while this email is not gets no mail (the same ' +
+    'answer) - its holder signs in with a one-time code and sets a password there, or confirms ' +
+    'the email first (`POST /auth/email/send-verification`). A-019: limited per client and ' +
+    'address (trimmed, lower-cased); unknown body keys: 422.',
   request: {
     body: { content: { 'application/json': { schema: customerForgotPasswordSchema } } },
   },
@@ -357,7 +362,12 @@ registry.registerPath({
     'so of two requests with one token at once one sets its password and the other answers that. ' +
     'A link mailed to an address the account has since left (an email change, a claim by a ' +
     'one-time code), or to an account closed since, answers the same 400 and sets nothing ' +
-    '(A-212 class). A-019: limited per client and token; unknown body keys: 422.',
+    '(A-212 class). A-246: the link proves the email it was mailed to. On an account on which ' +
+    'nothing was proven, the email becomes proven, an unproven phone number is removed and a ' +
+    'PENDING_VERIFICATION account becomes ACTIVE (a block stays); on one whose email is proven, ' +
+    'the phone number stays as it is. A link whose account proved its phone number while the ' +
+    'email was unproven answers the same 400 and sets nothing. A-019: limited per client and ' +
+    'token; unknown body keys: 422.',
   request: { body: { content: { 'application/json': { schema: resetPasswordSchema } } } },
   responses: {
     200: jsonContent(successBodySchema(z.object({ reset: z.literal(true) })), 'Password reset'),
