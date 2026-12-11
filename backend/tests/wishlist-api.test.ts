@@ -358,6 +358,48 @@ describe('named wishlists', () => {
     expect(['Hallway, left', 'Hallway, right']).toContain(stored.name);
   });
 
+  it('answers one link to two shares of a list made at the same moment (A-096’s class)', async () => {
+    const shopper = await customer('share-race');
+    const list = await createList(shopper, 'Verandah');
+
+    // Both shares read the list, with no link yet, before either stores one.
+    const real = wishlistRepository.findById.bind(wishlistRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+      setTimeout(resolve, 1_000);
+    });
+    vi.spyOn(wishlistRepository, 'findById').mockImplementation(async (id) => {
+      const row = await real(id);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return row;
+    });
+
+    let answers: request.Response[];
+    try {
+      answers = await Promise.all(
+        [0, 1].map(() => as(shopper).post(`/wishlists/${list.id}/share`)),
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(arrived).toBe(2);
+    for (const shared of answers) expect(shared.status, JSON.stringify(shared.body)).toBe(200);
+    const tokens = answers.map((shared) => shared.body.data.shareToken as string);
+    expect(tokens[0]!.length).toBeGreaterThanOrEqual(16);
+    expect(tokens[1]).toBe(tokens[0]);
+    expect((await prisma.wishlist.findUniqueOrThrow({ where: { id: list.id } })).shareToken).toBe(
+      tokens[0],
+    );
+    expect((await request(app).get(`${API}/wishlists/shared/${tokens[0]}`)).status).toBe(200);
+  });
+
   it('deletes a named list, revoking its share link, and refuses to delete the default', async () => {
     const shopper = await customer('delete');
     const fallback = await defaultListByMove(shopper, table);

@@ -695,6 +695,24 @@ export const wishlistRepository = {
   },
 
   /**
+   * A-096's class - a list shared: `token` is stored only when the list has no link yet (a
+   * predicated write, so of two shares at once the second keeps the first's link), and the list is
+   * public, its version moved, in the same transaction. The caller reads back the link it has.
+   */
+  async share(id: string, token: string): Promise<void> {
+    await prisma.$transaction([
+      prisma.wishlist.updateMany({
+        where: { id, shareToken: null, ...notDeleted },
+        data: { shareToken: token },
+      }),
+      prisma.wishlist.updateMany({
+        where: { id, ...notDeleted },
+        data: { isPublic: true, version: { increment: 1 } },
+      }),
+    ]);
+  },
+
+  /**
    * A-096 - writes to one list's items queue on the list row (held to the commit): of two
    * simultaneous saves of one product the second finds the first's item, never a duplicate key.
    */

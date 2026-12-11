@@ -386,14 +386,12 @@ export const wishlistService = {
 
   async share(owner: CartOwner, id: string): Promise<{ shareToken: string }> {
     const list = await this.ownedForWrite(owner, id);
-    const shareToken = list.shareToken ?? randomBytes(16).toString('base64url');
+    // A-096's class: a new link is stored only on a list that has none, so two shares at once
+    // answer the one link that was stored, never one the other overwrote.
+    await wishlistRepository.share(list.id, randomBytes(16).toString('base64url'));
 
-    await wishlistRepository.update(list.id, {
-      shareToken,
-      isPublic: true,
-      version: { increment: 1 },
-    });
-    return { shareToken };
+    const shared = await this.owned(owner, list.id);
+    return { shareToken: shared.shareToken! };
   },
 
   async revokeShare(owner: CartOwner, id: string): Promise<void> {
