@@ -54,18 +54,21 @@ export const customerRepository = {
   },
 
   /**
-   * The customer's own profile change. A-212 class: a new email address spends the reset and
-   * confirmation links mailed to the old one, in the same transaction.
+   * The customer's own profile change. A-212 class: only on a live account - null when it was
+   * closed after the change read it, and nothing was written (the person stays erased); a new
+   * email address spends the reset and confirmation links mailed to the old one, in the same
+   * transaction.
    */
   updateProfile(
     id: string,
-    data: Prisma.CustomerUncheckedUpdateInput,
+    data: Prisma.CustomerUncheckedUpdateManyInput,
     emailChanged: boolean,
-  ): Promise<Customer> {
+  ): Promise<Customer | null> {
     return prisma.$transaction(async (tx) => {
-      const updated = await tx.customer.update({ where: { id }, data });
+      const { count } = await tx.customer.updateMany({ where: { id, deletedAt: null }, data });
+      if (count === 0) return null;
       if (emailChanged) await spendLinks(tx, id);
-      return updated;
+      return tx.customer.findUniqueOrThrow({ where: { id } });
     });
   },
 

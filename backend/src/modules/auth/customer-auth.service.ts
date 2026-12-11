@@ -909,7 +909,8 @@ export const customerAuthService = {
     if (phoneChanged) await proveNewContact(input.phone!, input.phoneCode, 'phone');
 
     const now = new Date();
-    // A-212 class: a new address spends the links mailed to the old one, with the change.
+    // A-212 class: a new address spends the links mailed to the old one, with the change; and an
+    // account closed since it was read here stays as the closure left it.
     const updated = await customerRepository.updateProfile(
       customer.id,
       {
@@ -921,6 +922,7 @@ export const customerAuthService = {
       },
       emailChanged,
     );
+    if (!updated) throw AppError.notFound('Account not found');
 
     void auditService.recordFromRequest(req, {
       action: 'UPDATE',

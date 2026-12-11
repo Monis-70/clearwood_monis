@@ -12,6 +12,7 @@ import { prisma } from '../src/config/prisma';
 import { mailer } from '../src/container';
 import type { MailDriver, MailMessage } from '../src/drivers/mail/mail.driver';
 import { auditService } from '../src/modules/auth/audit.service';
+import { otpService } from '../src/modules/auth/otp.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { cartMergeService } from '../src/modules/cart/cartMerge.service';
 import { verificationTokenRepository } from '../src/repositories/otpChallenge.repository';
@@ -556,6 +557,37 @@ describe('closing my account (BC-29)', () => {
     });
     expect(await prisma.address.count({ where: { customerId: id } })).toBe(1);
     expect((await refresh(holder)).status).toBe(200);
+  });
+
+  it('keeps the person erased when a profile change was being saved as the account closed (A-212 class)', async () => {
+    const holder = await register();
+    const newEmail = uniqueEmail('late');
+    const issued = await request(app)
+      .post(`${API}/auth/otp/request`)
+      .send({ email: newEmail, purpose: 'CONTACT_CHANGE' });
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+
+    // The change has read the account and proven the new address; the account closes before it
+    // writes.
+    const verify = otpService.verify.bind(otpService);
+    vi.spyOn(otpService, 'verify').mockImplementation(async (destination, code, purpose, field) => {
+      await verify(destination, code, purpose, field);
+      const closed = await asBrowser(holder, '/auth/me/close').send({
+        confirm: 'CLOSE MY ACCOUNT',
+        password: PASSWORD,
+      });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+    });
+    const saved = await request(app)
+      .patch(`${API}/auth/me`)
+      .set('Authorization', `Bearer ${holder.accessToken}`)
+      .send({ name: 'Asha Rao', email: newEmail, emailCode: issued.body.data.devCode });
+
+    expectRefused(saved, 'NOT_FOUND');
+    expect(
+      await prisma.customer.findUniqueOrThrow({ where: { id: holder.customerId } }),
+    ).toMatchObject({ status: 'CLOSED', name: null, email: null, emailVerifiedAt: null });
+    expect(await prisma.customer.count({ where: { email: newEmail } })).toBe(0);
   });
 
   it('closes an account without a password with a fresh code sent to its own number', async () => {
