@@ -333,7 +333,8 @@ GET {{api}}/me/orders/{{myOrderNumber}}
 ### 14b. Only with FEATURE_CUSTOMER_RETURNS=true (404 while it is off, its default): the order's
 ### returns on the shopper's own route, newest first, each the same `ShopperReturnDto` as step 14a
 ### (and `POST` here answers the raised return in that shape too) - never who collects it, a
-### reason or a note staff typed (D2).
+### reason or a note staff typed (D2). A-220: `POST` takes `resolution` REFUND, EXCHANGE or NONE,
+### as staff raise one; STORE_CREDIT is 422 VALIDATION_ERROR naming `resolution` (no store credit).
 GET {{api}}/me/orders/{{myOrderNumber}}/returns
 
 ### ------------------------------------------------ reports in IST days (A-082)

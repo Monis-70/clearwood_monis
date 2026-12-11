@@ -85,6 +85,20 @@ async function shopper(email: string): Promise<Session> {
 
 const keys = (value: object): string[] => Object.keys(value).sort();
 
+/** A paid order of the shopper's, delivered (moved along the order table, as a fixture). */
+async function deliveredOrderOf(customerId: string) {
+  const order = await placeAndPayOrder({ qty: 3, slug: SLUG });
+  await prisma.order.update({
+    where: { id: order.orderId },
+    data: { customerId, isGuest: false },
+  });
+  for (const status of ['PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'DELIVERED'] as const) {
+    const row = (await orderRepository.findById(order.orderId))!;
+    await orderStateMachine.transition(row, status, { actorType: 'SYSTEM', note: 'fixture' });
+  }
+  return order;
+}
+
 beforeAll(async () => {
   mock.setScenario('success');
   await setStockForProduct(SLUG, 200);
@@ -198,5 +212,30 @@ describe("the shopper's return routes, with customer returns switched on (D2)", 
 
     const shown = JSON.stringify(read.body);
     for (const text of typed) expect(shown, text).not.toContain(text);
+  });
+
+  it('refuses store credit, which nothing gives, naming the resolution (A-220)', async () => {
+    const session = await shopper(`returns.credit.${Date.now()}@example.com`);
+    const order = await deliveredOrderOf(session.id);
+    const ask = (resolution: string) =>
+      request(app)
+        .post(`${API}/me/orders/${encodeURIComponent(order.orderNumber)}/returns`)
+        .set('Cookie', session.header)
+        .set('X-CSRF-Token', session.csrf)
+        .set('Idempotency-Key', randomUUID())
+        .send({ reason: 'DEFECTIVE', resolution, items: [{ orderItemId: order.itemId, qty: 1 }] });
+
+    const refused = await ask('STORE_CREDIT');
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error.code).toBe('VALIDATION_ERROR');
+    expect(refused.body.error.details).toEqual([
+      expect.objectContaining({ location: 'body', path: 'resolution' }),
+    ]);
+    expect(await prisma.returnRequest.count({ where: { orderId: order.orderId } })).toBe(0);
+
+    // What staff may raise, the shopper may ask for: an exchange is taken as before.
+    const exchange = await ask('EXCHANGE');
+    expect(exchange.status, JSON.stringify(exchange.body)).toBe(201);
+    expect(exchange.body.data.resolution).toBe('EXCHANGE');
   });
 });

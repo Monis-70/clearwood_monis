@@ -918,7 +918,9 @@ registry.registerPath({
   summary: 'Request a return',
   description:
     'FEATURE-FLAGGED (FEATURE_CUSTOMER_RETURNS, default off). 201 with the return as its ' +
-    'shopper reads it (`ShopperReturn`, D2).',
+    'shopper reads it (`ShopperReturn`, D2). `resolution` is REFUND (the default), EXCHANGE or ' +
+    'NONE, as staff raise one: there is no store credit (A-220: 422 VALIDATION_ERROR naming ' +
+    '`resolution`).',
   security: [{ customerBearer: [] }],
   request: {
     ...orderNumberParam,

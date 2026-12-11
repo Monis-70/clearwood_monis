@@ -463,7 +463,11 @@ export const returnCreateSchema = z
       .regex(/^[A-Z0-9/-]+$/, 'invalid order number'),
     reason: z.enum(RETURN_REASONS),
     reasonNote: z.string().trim().max(1000).optional(),
-    resolution: z.enum(RETURN_RESOLUTIONS).default('REFUND'),
+    /**
+     * A-220: as staff's (`adminReturnCreateSchema`), no store credit: nothing issues it (lead
+     * decision D2), so a shopper asking for it is 422 VALIDATION_ERROR naming `resolution`.
+     */
+    resolution: z.enum(RETURN_RESOLUTIONS).exclude(['STORE_CREDIT']).default('REFUND'),
     isExchange: z.boolean().default(false),
     items: z.array(shipmentLineSchema).min(1).max(200),
   })
