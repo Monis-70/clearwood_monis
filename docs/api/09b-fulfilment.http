@@ -406,9 +406,10 @@ GET {{api}}/admin/ndr?status=OPEN
 ### order's lock (RETURN moves the parcel to RTO_INITIATED with it), and only then is the courier
 ### asked: a delivery that lands while it is being decided keeps the NDR RESOLVED and answers 422.
 ### A-210: the answer's `allowedActions` say what can be decided next (`[]` after RETURN).
-### BC-72: `reattemptDate` (a REATTEMPT's day; only Shiprocket reads it) is a day in India:
-### "2026-12-12" is 00:00 IST on 12 December whatever the server's zone, a time without a zone is
-### IST, and Shiprocket is asked for that day (`deferred_date` 2026-12-12).
+### BC-72: `reattemptDate` (a REATTEMPT's day; only Shiprocket reads it) is read as every admin
+### date: "2026-12-12" is 00:00 IST on 12 December whatever the server's zone, a time without a zone
+### is IST, and any other form, or a day that does not exist, is 422 VALIDATION_ERROR naming
+### `reattemptDate`. Shiprocket is asked for that day in India (`deferred_date` 2026-12-12).
 POST {{api}}/admin/ndr/{{ndrId}}/action
 Content-Type: application/json
 

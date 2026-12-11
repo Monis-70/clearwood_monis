@@ -49,6 +49,8 @@ const STARTS = new Set([
   'pickupDate',
   // D2: when a return's goods are collected (`returnPickupSchema`).
   'pickupAt',
+  // BC-72: the day a courier is asked to deliver again (`ndrActionSchema`).
+  'reattemptDate',
   'startsAt',
   'from',
   'updatedSince',
@@ -78,14 +80,6 @@ const INCLUSIVE_END_SCHEMAS = new Set([
   'order.splitRuleCreateSchema',
   'order.splitRuleUpdateSchema',
 ]);
-
-/**
- * BC-72: an ISO day or a zone-less time is read as India reads it (the IST day, IST wall-clock
- * time), as every date here; and, additively, every other form it took before (one `Date` reads)
- * still passes, so the refusals below do not hold for it. The backend proves its reading on a UTC
- * host (`backend/tests/fulfilment-provider.test.ts`, BC-72).
- */
-const LENIENT = new Set(['fulfilment.ndrActionSchema.reattemptDate']);
 
 interface Leaf {
   name: string;
@@ -176,12 +170,10 @@ afterEach(() => {
 });
 
 describe('every date a request schema accepts (S4, A-082 class)', () => {
-  const checked = leaves.filter((leaf) => !LENIENT.has(leaf.name));
-
   it('finds the dates admins enter, in every module that has them', () => {
     // G1: the walk reached the schemas this guard is about, so an empty walk cannot pass.
-    expect(checked.length).toBeGreaterThanOrEqual(60);
-    expect(checked.map((leaf) => leaf.name)).toEqual(
+    expect(leaves.length).toBeGreaterThanOrEqual(60);
+    expect(leaves.map((leaf) => leaf.name)).toEqual(
       expect.arrayContaining([
         'catalogAdmin.productPublishSchema.publishAt',
         'catalogAdmin.productCreateSchema.featuredUntil',
@@ -202,13 +194,13 @@ describe('every date a request schema accepts (S4, A-082 class)', () => {
         'fulfilment.shipmentStatusSchema.occurredAt',
         'fulfilment.schedulePickupSchema.pickupDate',
         'fulfilment.returnPickupSchema.pickupAt',
+        'fulfilment.ndrActionSchema.reattemptDate',
         'fulfilment.reportQuerySchema.to',
       ]),
     );
-    expect(leaves.map((leaf) => leaf.name)).toEqual(expect.arrayContaining([...LENIENT]));
   });
 
-  it.each(checked.map((leaf) => [leaf.name, leaf] as const))('%s', (_name, leaf) => {
+  it.each(leaves.map((leaf) => [leaf.name, leaf] as const))('%s', (_name, leaf) => {
     // G1: this process reads a zone-less time as UTC, so an IST answer is not the host's.
     expect(new Date('2027-04-01T10:00').getHours()).toBe(10);
     const edge = edgeOf(leaf);

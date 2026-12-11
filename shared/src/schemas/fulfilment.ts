@@ -20,14 +20,7 @@ import {
   SHIPMENT_STATUSES,
   SHIPPING_PROVIDER_DRIVERS,
 } from '../enums';
-import {
-  isDateOnly,
-  istDayStart,
-  istInstantSchema,
-  istLocalToInstant,
-  istRangeEndSchema,
-  istRangeStartSchema,
-} from '../time';
+import { istInstantSchema, istRangeEndSchema, istRangeStartSchema } from '../time';
 import type {
   NdrActionResultDto,
   NdrAllowedAction,
@@ -382,28 +375,17 @@ export const ndrListQuerySchema = listQuerySchema.extend({
 });
 export type NdrListQuery = z.infer<typeof ndrListQuerySchema>;
 
-/**
- * BC-72 (A-082 class) - a reattempt day as every admin date is read since A1 (`../time`): a
- * date-only `YYYY-MM-DD` is 00:00 IST that day and a date-time without a zone is IST wall-clock
- * time, whatever the server's zone. Additive: anything else it took before (an ISO instant with
- * its zone, an epoch, any form `Date` reads) is read as before.
- */
-function reattemptDay(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
-  const text = value.trim();
-  if (isDateOnly(text)) return istDayStart(text);
-  return istLocalToInstant(text) ?? value;
-}
-
 export const ndrActionSchema = z
   .object({
     action: z.enum(NDR_ACTIONS),
     note: z.string().trim().max(500).optional(),
     /**
      * Only meaningful for REATTEMPT, and only the Shiprocket driver reads it (its `deferred_date`,
-     * the IST day). BC-72: `"2026-12-12"` is 00:00 IST on 12 December.
+     * the IST day). BC-72: read as every moment an admin enters (S4): `"2026-12-12"` is 00:00 IST
+     * on 12 December, a time without a zone is IST, and any other form, or a day or a time that
+     * does not exist, is refused.
      */
-    reattemptDate: z.preprocess(reattemptDay, z.coerce.date()).optional(),
+    reattemptDate: istInstantSchema.optional(),
   })
   .strict();
 export type NdrActionInput = z.infer<typeof ndrActionSchema>;

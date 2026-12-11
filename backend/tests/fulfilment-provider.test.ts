@@ -14,7 +14,7 @@ import {
   type shipmentItemDtoSchema,
   type shipmentPackageDtoSchema,
 } from '@shared/schemas/fulfilment';
-import { istDayStart } from '@shared/time';
+import { istDayStart, istLocalToInstant } from '@shared/time';
 import type {
   CourierOptionDto,
   NdrActionResultDto,
@@ -1279,9 +1279,20 @@ describe('failed deliveries with the courier', () => {
     const ndr = await prisma.ndrRecord.findFirstOrThrow({ where: { shipmentId: parcel.id } });
     const asked = vi.spyOn(courier, 'actOnNdr');
 
-    const acted = await onUtcServer(() =>
-      post(`/ndr/${ndr.id}/action`, { action: 'REATTEMPT', reattemptDate: '2026-12-12' }),
-    );
+    const acted = await onUtcServer(async () => {
+      // A form the server's zone would decide is refused, naming the field, and asks nobody.
+      const refused = await post(`/ndr/${ndr.id}/action`, {
+        action: 'REATTEMPT',
+        reattemptDate: '12/12/2026',
+      });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.error.details).toEqual([
+        expect.objectContaining({ location: 'body', path: 'reattemptDate' }),
+      ]);
+      expect(asked).not.toHaveBeenCalled();
+
+      return post(`/ndr/${ndr.id}/action`, { action: 'REATTEMPT', reattemptDate: '2026-12-12' });
+    });
 
     expect(acted.status, JSON.stringify(acted.body)).toBe(200);
     // A day is its first moment in India: 00:00 IST on 12 December, the 11th in UTC.
@@ -1290,24 +1301,24 @@ describe('failed deliveries with the courier', () => {
     );
   });
 
-  it('reads every reattempt date it took before, an ISO day or time as India reads it (BC-72)', async () => {
+  it('reads a reattempt date as every admin date: India’s day or time, any other form refused (BC-72)', async () => {
     const read = (value: unknown) =>
       ndrActionSchema
         .parse({ action: 'REATTEMPT', reattemptDate: value })
         .reattemptDate?.toISOString();
+    const refused = (value: unknown) =>
+      !ndrActionSchema.safeParse({ action: 'REATTEMPT', reattemptDate: value }).success;
 
     await onUtcServer(() => {
       expect(read('2026-12-12'), 'a day').toBe('2026-12-11T18:30:00.000Z');
       expect(read('2026-12-12T10:00'), 'a time without a zone').toBe('2026-12-12T04:30:00.000Z');
       expect(read('2026-12-12T10:00:00.000Z'), 'an instant').toBe('2026-12-12T10:00:00.000Z');
       expect(read('2026-12-12T10:00:00+05:30')).toBe('2026-12-12T04:30:00.000Z');
-      // Additive: what it took before still passes, read as before.
-      expect(read('12/12/2026')).toBe(new Date('12/12/2026').toISOString());
-      expect(read(Date.UTC(2026, 11, 12))).toBe('2026-12-12T00:00:00.000Z');
       expect(read(undefined)).toBeUndefined();
-      expect(
-        ndrActionSchema.safeParse({ action: 'REATTEMPT', reattemptDate: 'next week' }).success,
-      ).toBe(false);
+      // Forms the server's zone would decide, and days that do not exist, are refused (S4).
+      for (const value of ['12/12/2026', 'Dec 12 2026', '2026-02-30', 'next week']) {
+        expect(refused(value), value).toBe(true);
+      }
     });
   });
 
@@ -1334,9 +1345,18 @@ describe('failed deliveries with the courier', () => {
       action: 'REATTEMPT',
       reattemptDate: istDayStart('2026-12-12'),
     });
+    // 01:00 IST on the 13th is still the 12th in UTC: India's 13th is asked for.
+    await shiprocket.actOnNdr({
+      awbNumber: 'AWB-BC72',
+      action: 'REATTEMPT',
+      reattemptDate: istLocalToInstant('2026-12-13T01:00')!,
+    });
 
-    const call = sent.find((entry) => entry.url.endsWith('/ndr/AWB-BC72/action'));
-    expect(call?.body).toEqual({ action: 'reattempt', comment: '', deferred_date: '2026-12-12' });
+    const calls = sent.filter((entry) => entry.url.endsWith('/ndr/AWB-BC72/action'));
+    expect(calls.map((entry) => entry.body)).toEqual([
+      { action: 'reattempt', comment: '', deferred_date: '2026-12-12' },
+      { action: 'reattempt', comment: '', deferred_date: '2026-12-13' },
+    ]);
   });
 });
 
