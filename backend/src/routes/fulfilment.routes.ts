@@ -758,7 +758,10 @@ registry.registerPath({
     'are checked again inside that reservation: a retried FAILED refund whose units another refund ' +
     'has taken since answers 409 REFUND_LINE_EXCEEDED and calls nobody (A-017); so does one whose ' +
     'tax, delivery charge or rounding another refund has taken since (A-036), and one whose units ' +
-    'a parcel took while it was FAILED (A-078: the customer has those goods).',
+    'a parcel took while it was FAILED (A-078: the customer has those goods). A retried FAILED ' +
+    'refund one of whose units an open return holds now (raised while it was FAILED) answers 409 ' +
+    'REFUND_UNITS_IN_RETURN with the raise\u2019s words and details, but no `field`, and calls ' +
+    'nobody: that unit is the return\u2019s to refund (the Part C sweep, A-219\u2019s class).',
   security: [{ adminBearer: [] }],
   request: {
     params: idParamSchema,
@@ -767,6 +770,7 @@ registry.registerPath({
   responses: {
     ...commonErrorResponses,
     200: jsonContent(successBodySchema(anyObject), 'Refund executed'),
+    409: jsonContent(errorBodySchema, 'REFUND_UNITS_IN_RETURN, REFUND_LINE_EXCEEDED'),
   },
 });
 

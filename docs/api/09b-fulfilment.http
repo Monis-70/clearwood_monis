@@ -240,6 +240,20 @@ Content-Type: application/json
   "reversalPolicy": "PROPORTIONAL"
 }
 
+### 10y. The Part C sweep (A-219's class): a FAILED refund by hand whose unit a return was raised
+### for while it was FAILED (failing gave the unit back). Paste the refund's id.
+
+@failedRefundId = paste-a-failed-refund-id
+
+### Its retry answers 409 REFUND_UNITS_IN_RETURN with 10x's words and details, but no `field` (this
+### route sends no lines), and calls nobody: the refund stays FAILED, nothing reserved; the return
+### refunds that unit.
+POST {{api}}/admin/refunds/{{failedRefundId}}/execute
+Content-Type: application/json
+Idempotency-Key: retry-failed-refund-0001
+
+{}
+
 ### ------------------------------- a partly refunded order still ships and delivers (A-078)
 ### For a paid, CONFIRMED order with two lines and no parcel yet. Paste its number and the line to
 ### refund (approve and execute the refund as in 09a).

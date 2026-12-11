@@ -349,11 +349,13 @@ function heldOf(
  * return in the way, in words for staff: refund it through that return, or cancel the return first.
  * The units no return holds are refunded, and priced, as the order stands: a held unit has not come
  * back yet, so it never lets a refund close the order (its delivery charge, its rounding) early.
+ * `namesField`: the lines are the request's own (`lines.{n}.qty`); a stored refund's are not.
  */
 function refuseHeldUnits(
   context: RefundOrderContext,
   holdings: readonly ReturnHolding[],
   lines: readonly { orderItemId: string; qty: number }[],
+  namesField = true,
 ): void {
   for (const [index, request] of lines.entries()) {
     const line = context.lines.find((entry) => entry.orderItemId === request.orderItemId);
@@ -382,7 +384,7 @@ function refuseHeldUnits(
         returnId: holders[0]!.returnId,
         returnNumber: numbers[0],
         returnNumbers: numbers,
-        field: `lines.${index}.qty`,
+        ...(namesField ? { field: `lines.${index}.qty` } : {}),
       },
     );
   }
@@ -1596,13 +1598,16 @@ export const refundService = {
    * FAILED refund gave its claim back, so retrying one has to win it again here. A-036 - so must
    * its tax per head, and the shipping and rounding, which go back once. A-078 - and the units it
    * takes off the shipping must still be off it: a parcel that took them while it was FAILED
-   * means the customer has those goods.
+   * means the customer has those goods. The Part C sweep (A-219's class) - and none of its units
+   * may be one an open return holds: while it was FAILED a return could be raised for them, and
+   * that return's refund pays them. A return's own refund is not held off by its return.
    */
   async assertLinesStillFit(
     refund: {
       id: string;
       orderId: string;
       refundNumber: string;
+      clientReference: string | null;
       shippingPaise: number;
       roundingPaise: number;
       items: {
@@ -1639,6 +1644,13 @@ export const refundService = {
         { refundNumber: refund.refundNumber, orderItemIds: exceeded },
       );
     }
+
+    refuseHeldUnits(
+      context,
+      await returnHoldingsIn(tx, order.id, refund.clientReference ?? undefined),
+      refund.items,
+      false,
+    );
 
     const shippingTaken = refund.shippingPaise > 0 && (context.refundedShippingPaise ?? 0) > 0;
     const roundingTaken = refund.roundingPaise !== 0 && (context.refundedRoundingPaise ?? 0) !== 0;

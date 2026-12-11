@@ -1292,6 +1292,84 @@ describe('a refund by hand never takes a unit an open return holds (S-1)', () =>
       refundService.request(order.orderNumber, byHand(order, 1), ADMIN),
     ).rejects.toMatchObject({ code: 'REFUND_UNITS_IN_RETURN', details: { available: 0 } });
   });
+
+  it('refuses the retry of a failed refund by hand whose unit a return took meanwhile (the Part C sweep, class 2)', async () => {
+    const order = await deliveredOrder(1);
+    const { sku } = await prisma.orderItem.findUniqueOrThrow({ where: { id: order.itemId } });
+
+    // A refund by hand of the only unit, refused by the provider: FAILED gives the unit back.
+    const refund = await refundService.request(order.orderNumber, byHand(order, 1), ADMIN);
+    await refundService.approve(refund.id, ADMIN);
+    mock.setScenario('refund-failure');
+    try {
+      await expect(refundService.execute(refund.id, {}, ADMIN)).rejects.toMatchObject({
+        code: 'REFUND_PROVIDER_FAILED',
+      });
+    } finally {
+      mock.setScenario('success');
+    }
+    expect((await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } })).status).toBe(
+      'FAILED',
+    );
+
+    // The customer sends the unit back instead: staff raise a return for it.
+    const held = await raiseReturn(order, 1, ADMIN);
+
+    // Retried, the failed refund would pay for the unit the return holds: refused, naming it. The
+    // execution route sends no lines, so the refusal names no request field.
+    const retried = await refundService
+      .execute(refund.id, {}, ADMIN)
+      .catch((error: unknown) => error);
+    expect(retried).toMatchObject({
+      statusCode: 409,
+      code: 'REFUND_UNITS_IN_RETURN',
+      message:
+        `1 unit of ${sku} is coming back in return ${held.returnNumber}: refund it through that ` +
+        'return, or cancel that return first. None can be refunded here.',
+      details: {
+        returnId: held.id,
+        returnNumber: held.returnNumber,
+        requested: 1,
+        available: 0,
+        held: 1,
+      },
+    });
+    expect((retried as { details: object }).details).not.toHaveProperty('field');
+    const refused = await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } });
+    expect(refused).toMatchObject({
+      status: 'FAILED',
+      capacityReserved: false,
+      executionLockedAt: null,
+      providerRefundId: null,
+    });
+    const untouched = await prisma.order.findUniqueOrThrow({ where: { id: order.orderId } });
+    expect(untouched.paidPaise).toBeGreaterThan(0);
+    expect(untouched).toMatchObject({ refundedPaise: 0, refundReservedPaise: 0 });
+
+    // The return refunds the unit, once.
+    await approveAll(held.returnNumber);
+    await returnService.markReceived(held.returnNumber, ADMIN);
+    await returnService.inspect(
+      held.returnNumber,
+      {
+        refundNow: false,
+        items: [
+          {
+            returnItemId: held.items[0]!.id,
+            qtyReceived: 1,
+            condition: 'RESELLABLE',
+            restock: false,
+          },
+        ],
+      },
+      ADMIN,
+    );
+    const completed = await returnService.complete(held.returnNumber, ADMIN);
+    expect(completed.status).toBe('COMPLETED');
+    const paid = await prisma.refund.findUniqueOrThrow({ where: { id: completed.refundId! } });
+    expect(paid.amountPaise).toBeGreaterThan(0);
+    expect(paid.amountPaise).toBe(completed.approvedAmountPaise);
+  });
 });
 
 /* ---------------------------------------------- A-048: the order ends RETURNED */
