@@ -188,10 +188,7 @@ export interface InvoiceKeyBackfill {
   checked: number;
   /** The invoice keyed for each order: its earliest. */
   keyed: { orderNumber: string; documentNumber: string | null }[];
-  /**
-   * Orders with more than one tax invoice, every one listed, the order's invoice first (the keyed
-   * one, else the earliest): each after it is a duplicate, cancelled by a credit note.
-   */
+  /** Orders with more than one tax invoice, every one listed, the earliest (the keyed) first. */
   duplicates: { orderNumber: string; documentNumbers: (string | null)[] }[];
   failures: { orderNumber: string; error: string }[];
   /** Stopped at its limit with orders left: run it again. */
@@ -596,10 +593,9 @@ export const invoiceService = {
    * A-079 - `npm run documents:backfill-invoice-keys`. The release of A-079 keys every tax invoice
    * it issues (`taxInvoiceOrderId`, unique); those issued before it, and by the previous release
    * while it deployed, carry no key. This keys the earliest tax invoice of each order that has none
-   * keyed (one fenced update each) and lists every order with more than one, its invoice first
-   * (the keyed one, else the earliest): each after it is a duplicate of the same supply, which the
-   * accountant cancels with a credit note for its full value, prepared by hand (the credit-note
-   * route issues notes against refunds only).
+   * keyed (one fenced update each) and lists every order with more than one: the later invoice is
+   * a duplicate of the same supply, which the accountant cancels with a credit note for its full
+   * value, prepared by hand (the credit-note route issues notes against refunds only).
    *
    * A dry run (`apply: false`) changes nothing. Batched by order id, at most `limit` orders a run
    * (`more` asks for another); a second run keys nothing and lists the same duplicates.
@@ -631,10 +627,9 @@ export const invoiceService = {
       for (const orderId of orderIds) {
         report.checked += 1;
         const invoices = await documentRepository.taxInvoicesOf(orderId);
-        // Its invoice first: the keyed one, else the earliest (the one to key).
-        const ordersInvoice = invoices[0];
-        if (!ordersInvoice) continue;
-        const orderNumber = ordersInvoice.order.orderNumber;
+        const earliest = invoices[0];
+        if (!earliest) continue;
+        const orderNumber = earliest.order.orderNumber;
 
         if (invoices.length > 1) {
           report.duplicates.push({
@@ -644,13 +639,13 @@ export const invoiceService = {
         }
         if (invoices.some((invoice) => invoice.taxInvoiceOrderId !== null)) continue;
 
-        const entry = { orderNumber, documentNumber: ordersInvoice.documentNumber };
+        const entry = { orderNumber, documentNumber: earliest.documentNumber };
         if (!options.apply) {
           report.keyed.push(entry);
           continue;
         }
         try {
-          if (await documentRepository.keyTaxInvoice(ordersInvoice.id, orderId)) {
+          if (await documentRepository.keyTaxInvoice(earliest.id, orderId)) {
             report.keyed.push(entry);
           }
         } catch (error) {

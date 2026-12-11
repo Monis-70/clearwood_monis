@@ -8,9 +8,9 @@
 //
 // Bounded (10,000 orders a run; "more": true asks for another run) and safe to run again: a keyed
 // order is not found again, and a second run changes nothing. Every order listed under
-// "duplicates" had two tax invoices issued for one supply, its invoice listed first (the keyed one,
-// else the earliest): each after it is cancelled with a credit note for its full value, prepared
-// by hand (the credit-note route issues notes against refunds only). Exits 1 when an order failed.
+// "duplicates" had two tax invoices issued for one supply: the later one is cancelled with a credit
+// note for its full value, prepared by hand (the credit-note route issues notes against refunds
+// only); the key stays on the earliest. Exits 1 when an order failed.
 import { disconnectPrisma } from '../src/config/prisma';
 import { closeDrivers } from '../src/container';
 import { invoiceService } from '../src/modules/documents/invoice.service';
@@ -26,9 +26,8 @@ async function main(): Promise<void> {
   }
   if (report.duplicates.length > 0) {
     console.log(
-      `[documents] ${report.duplicates.length} order(s) have two tax invoices: keep the first ` +
-        'listed of each (the one the order answers) and cancel each other one with a credit ' +
-        'note for its full value, prepared by hand',
+      `[documents] ${report.duplicates.length} order(s) have two tax invoices: cancel the later ` +
+        'one of each with a credit note for its full value, prepared by hand',
     );
   }
   if (report.more) console.log('[documents] more remain - run it again');
