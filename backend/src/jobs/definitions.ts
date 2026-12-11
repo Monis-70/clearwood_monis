@@ -188,12 +188,13 @@ const PURGE_TIMEOUT_SECONDS = 600;
 /**
  * A-114, S8 - operational rows past their retention (SYSTEM_DESIGN §9, src/db/retentionRegister.ts),
  * a bounded batch per statement, every table in turn; one table's failure never stops the others.
- * A run stops taking batches a minute before its timeout and leaves the rest for the next hour.
+ * A-179: closed enquiries past RETENTION_ENQUIRY_MONTHS are anonymised, never deleted. A run stops
+ * taking batches a minute before its timeout and leaves the rest for the next hour.
  */
 export const retentionPurgeJob: JobDefinition<PurgeRun> = {
   code: JOB_CODES.retentionPurge,
   description:
-    'Deletes what is past its retention (tokens, logs, journals, finished jobs, settled outbox events, idle guest wishlists and views), a bounded batch at a time; statutory records are never touched.',
+    'Deletes what is past its retention (tokens, logs, journals, finished jobs, settled outbox events, idle guest wishlists and views), a bounded batch at a time, and removes the person from closed enquiries RETENTION_ENQUIRY_MONTHS after their last change; statutory records are never touched.',
   intervalSeconds: 3_600,
   jitterSeconds: 300,
   leaseSeconds: 900,

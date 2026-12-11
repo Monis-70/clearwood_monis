@@ -6,6 +6,8 @@ import { prisma } from '../config/prisma';
 import { catalogOutbox } from '../events/catalogOutbox';
 import { runInTransaction, type RunInTransactionOptions } from '../events/outbox';
 
+import { CLOSED_ENQUIRY_STATUSES, withoutThePerson } from './enquiry.repository';
+
 /**
  * A-114 - the retention purge's statements (SYSTEM_DESIGN §9) and the stuck-job reaper's, R1.
  *
@@ -70,6 +72,20 @@ export interface PurgeCursor {
 export interface PurgedPage {
   deleted: number;
   next: PurgeCursor | null;
+}
+
+/**
+ * A batch that did part of its work before some of it failed: `done` rows went (or were
+ * anonymised); the retention purge counts them and reports the failure.
+ */
+export class PartialBatchError extends Error {
+  constructor(
+    message: string,
+    readonly done: number,
+  ) {
+    super(message);
+    this.name = 'PartialBatchError';
+  }
 }
 
 /**
@@ -571,6 +587,48 @@ export const retentionRepository = {
             return count;
           }, READ_COMMITTED);
     return { deleted, next: more ? { at: last.updatedAt, id: last.id } : null };
+  },
+
+  /**
+   * A-179 - one page of closed enquiries (CLOSED, SPAM) the person is still in whose last change
+   * was before `changedBefore`, oldest first, starting after `after`; through
+   * `(anonymisedAt, updatedAt)` (migration 20261211163500), so an anonymised one is never read
+   * again.
+   */
+  staleEnquiries(
+    changedBefore: Date,
+    limit: number,
+    after: PurgeCursor | null,
+  ): Promise<{ id: string; updatedAt: Date }[]> {
+    return prisma.enquiry.findMany({
+      where: {
+        anonymisedAt: null,
+        status: { in: [...CLOSED_ENQUIRY_STATUSES] },
+        updatedAt: { lt: changedBefore, ...(after ? { gte: after.at } : {}) },
+        ...(after ? { OR: [{ updatedAt: { gt: after.at } }, { id: { gt: after.id } }] } : {}),
+      },
+      select: { id: true, updatedAt: true },
+      orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+    });
+  },
+
+  /**
+   * A-179 - removes the person from one enquiry, predicated again on "closed, not anonymised,
+   * unchanged since `changedBefore`": one reopened or worked on since it was read is left alone.
+   * Answers 1, or 0 for one left alone.
+   */
+  async anonymiseEnquiry(id: string, changedBefore: Date, now: Date): Promise<number> {
+    const { count } = await prisma.enquiry.updateMany({
+      where: {
+        id,
+        anonymisedAt: null,
+        status: { in: [...CLOSED_ENQUIRY_STATUSES] },
+        updatedAt: { lt: changedBefore },
+      },
+      data: withoutThePerson(now),
+    });
+    return count;
   },
 };
 

@@ -377,6 +377,11 @@ const envSchema = z
     RETENTION_OUTBOX_DEAD_DAYS: z.coerce.number().int().min(7).max(3_650).default(90),
     /** A passed dry run's file, kept privately for its commit (A-132): days after the dry run. */
     RETENTION_IMPORT_FILE_DAYS: z.coerce.number().int().min(1).max(365).default(7),
+    /**
+     * A-179 (lead decision D8): months after its last change that a closed (CLOSED or SPAM)
+     * enquiry loses the person in it - anonymised by the retention purge, never deleted.
+     */
+    RETENTION_ENQUIRY_MONTHS: z.coerce.number().int().min(1).max(120).default(24),
     /** An import, reindex, upload or notification silent this long was stopped by a crash. */
     REAPER_STALE_MINUTES: z.coerce.number().int().min(5).max(1_440).default(30),
 

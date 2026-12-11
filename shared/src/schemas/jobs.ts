@@ -31,7 +31,8 @@ export const importCommitJobOptionsSchema = z.object({ importJobId: idSchema }).
 
 /**
  * `retention.purge` (A-114): what the hourly `retention-purge` job does, now - every operational
- * row and kept import file past its retention goes. No options.
+ * row and kept import file past its retention goes, and (A-179) every closed enquiry past its
+ * retention loses the person in it. No options.
  */
 export const retentionPurgeJobOptionsSchema = z.object({}).strict();
 

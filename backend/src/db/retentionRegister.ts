@@ -220,10 +220,9 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'Enquiry',
     class: 'CUSTOMER',
     retention:
-      'kept until an admin deletes it (soft); the person is removed from it (anonymised, never deleted: the form, product, status and dates stay for counts) when their account closes, if it is closed by then, or else as it closes; anonymised 24 months after its last change once closed',
-    enforcedBy:
-      'account closure (BC-29, A-179) and the close of an enquiry of a closed account; TARGET: the enquiry retention (A-179)',
-    jobs: [],
+      'kept until an admin deletes it (soft); the person is removed from it (anonymised, never deleted: the form, product, status and dates stay for counts) when their account closes, if it is closed by then, or else as it closes; and RETENTION_ENQUIRY_MONTHS (24) months after its last change once closed (CLOSED or SPAM)',
+    enforcedBy: `account closure (BC-29, A-179), the close of an enquiry of a closed account, and the ${PURGE_JOB} job (it anonymises, never deletes)`,
+    jobs: [PURGE_JOB],
   },
 
   // --- statutory: orders, money, stock, the audit trail ---

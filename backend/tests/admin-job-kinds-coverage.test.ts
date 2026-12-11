@@ -231,11 +231,15 @@ describe('retention.purge', () => {
     const job = await runToEnd(await queue({ kind: 'retention.purge' }));
 
     expect(job.status).toBe('FAILED');
-    const result = job.result as { tables: Record<string, number>; failed: Record<string, string> };
+    const result = job.result as {
+      tables: Record<string, number>;
+      anonymised: Record<string, number>;
+      failed: Record<string, string>;
+    };
     expect(result.failed).toEqual({
       OtpChallenge: 'Lock wait timeout exceeded; try restarting transaction',
     });
-    const tables = Object.keys(result.tables);
+    const tables = [...Object.keys(result.tables), ...Object.keys(result.anonymised)];
     expect(tables.length).toBeGreaterThan(1);
     expect(job.error).toEqual({
       code: 'RETENTION_PURGE_INCOMPLETE',

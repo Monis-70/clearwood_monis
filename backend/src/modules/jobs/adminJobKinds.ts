@@ -165,9 +165,10 @@ const evaluateAllCollections = define({
 
 /**
  * A-114 - the retention purge, now: what the hourly `retention-purge` job does (every operational
- * row and kept import file past its retention), under that job's own lease, so it never runs beside
- * the hourly run; system maintenance, so `system.setting.update`. Tables that could not be purged
- * end it FAILED, with the run as its result.
+ * row and kept import file past its retention; A-179: closed enquiries past theirs anonymised),
+ * under that job's own lease, so it never runs beside the hourly run; system maintenance, so
+ * `system.setting.update`. Tables that could not be purged end it FAILED, with the run as its
+ * result.
  */
 const retentionPurge = define({
   kind: 'retention.purge',
@@ -197,11 +198,13 @@ const retentionPurge = define({
 
     const failed = Object.keys(run.result.failed);
     if (failed.length === 0) return { result: run.result };
+    const tables =
+      Object.keys(run.result.tables).length + Object.keys(run.result.anonymised).length;
     return {
       result: run.result,
       failure: {
         code: 'RETENTION_PURGE_INCOMPLETE',
-        message: `${failed.length} of ${Object.keys(run.result.tables).length} tables could not be purged; the result names them. The hourly purge tries them again.`,
+        message: `${failed.length} of ${tables} tables could not be purged; the result names them. The hourly purge tries them again.`,
       },
     };
   },

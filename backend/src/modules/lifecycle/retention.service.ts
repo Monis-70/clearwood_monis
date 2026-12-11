@@ -5,6 +5,7 @@ import { logger } from '../../config/logger';
 import { privateStorage } from '../../container';
 import { purgeExpiredIdempotencyKeys } from '../../middleware/idempotency';
 import {
+  PartialBatchError,
   retentionRepository,
   type PurgeCursor,
   type PurgedPage,
@@ -29,7 +30,9 @@ export type { PurgeCursor, PurgedPage };
  * products go once no browser can read them any more, a bounded batch at a time.
  * `src/db/retentionRegister.ts` says which these are and for how long, and
  * `tests/retention-register.test.ts` holds the two together. Statutory records, configuration and
- * a customer's own data are never here.
+ * a customer's own data are never deleted here. One customer table is anonymised instead (A-179,
+ * lead decision D8): a closed enquiry loses the person in it RETENTION_ENQUIRY_MONTHS after its
+ * last change, and keeps its product, status and dates for counts.
  *
  * A run is fair and bounded: each target takes up to BATCHES_PER_TURN batches, then the next has
  * its turn, round after round until nothing expired is left or the run's time is up (what is left
@@ -45,6 +48,22 @@ const BATCHES_PER_TURN = 10;
 
 const daysBefore = (now: Date, days: number): Date => new Date(now.getTime() - days * DAY_MS);
 
+/**
+ * `months` calendar months before `now`, at the same time of day (on the month's last day when it
+ * is shorter). An instant nobody reads as a date, so UTC months serve.
+ */
+function monthsBefore(now: Date, months: number): Date {
+  const shifted = new Date(now.getTime());
+  const day = shifted.getUTCDate();
+  shifted.setUTCDate(1);
+  shifted.setUTCMonth(shifted.getUTCMonth() - months);
+  const lastDay = new Date(
+    Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  shifted.setUTCDate(Math.min(day, lastDay));
+  return shifted;
+}
+
 export interface PurgeTarget {
   /**
    * What the target empties, as the retention register names it: a Prisma model, or a set of kept
@@ -52,9 +71,16 @@ export interface PurgeTarget {
    */
   name: string;
   /**
-   * Deletes one batch of at most `limit` rows (or files) past their retention: how many went. A
-   * target that skips rows it must keep (a guest session still in use) pages instead: it starts
-   * `after` the cursor its previous batch in this run returned, and returns the next one.
+   * True when the target anonymises the rows past their retention instead of deleting them (A-179:
+   * an enquiry keeps its product, status and dates for counts). Its counts are the run's
+   * `anonymised`, never `deleted`.
+   */
+  anonymises?: boolean;
+  /**
+   * Deletes (or anonymises) one batch of at most `limit` rows (or files) past their retention: how
+   * many went. A target that skips rows it must keep (a guest session still in use) pages instead:
+   * it starts `after` the cursor its previous batch in this run returned, and returns the next one.
+   * A batch that did part of its work before failing throws PartialBatchError with what it did.
    */
   purge(now: Date, limit: number, after: PurgeCursor | null): Promise<number | PurgedPage>;
 }
@@ -201,7 +227,54 @@ export const PURGE_TARGETS: readonly PurgeTarget[] = [
   },
   // After ImportJob: the file of an import purged in this run goes in this run too.
   { name: 'ImportJob kept file', purge: (now, limit) => purgeKeptImportFiles(now, limit) },
+  // A-179 (lead decision D8): anonymised, never deleted.
+  {
+    name: 'Enquiry',
+    anonymises: true,
+    purge: (now, limit, after) => anonymiseStaleEnquiries(now, limit, after),
+  },
 ];
+
+/**
+ * A-179 (lead decision D8) - closed enquiries RETENTION_ENQUIRY_MONTHS after their last change lose
+ * the person in them (`withoutThePerson`). One at a time, each predicated again, so one failure
+ * never fails the batch: the others are anonymised, the batch reports the failure with what it
+ * did, and the next run tries the failed one again.
+ */
+async function anonymiseStaleEnquiries(
+  now: Date,
+  limit: number,
+  after: PurgeCursor | null,
+): Promise<PurgedPage> {
+  const changedBefore = monthsBefore(now, env.RETENTION_ENQUIRY_MONTHS);
+  const rows = await retentionRepository.staleEnquiries(changedBefore, limit, after);
+  const last = rows[rows.length - 1];
+  if (!last) return { deleted: 0, next: null };
+
+  let anonymised = 0;
+  const failures: string[] = [];
+  for (const row of rows) {
+    try {
+      anonymised += await retentionRepository.anonymiseEnquiry(row.id, changedBefore, now);
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
+      logger.error(
+        { err: error, enquiryId: row.id },
+        'an enquiry could not be anonymised; the next run tries it again',
+      );
+    }
+  }
+  if (failures.length > 0) {
+    throw new PartialBatchError(
+      `${failures.length} of ${rows.length} enquiries could not be anonymised (the next run tries them again): ${failures[0]}`,
+      anonymised,
+    );
+  }
+  return {
+    deleted: anonymised,
+    next: rows.length < limit ? null : { at: last.updatedAt, id: last.id },
+  };
+}
 
 const IMPORT_IN_PROGRESS = new Set(['PENDING', 'VALIDATING', 'IMPORTING']);
 const IMPORT_ENDED = new Set(['COMPLETED', 'FAILED']);
@@ -263,6 +336,11 @@ export interface PurgeRun {
   deleted: number;
   /** Rows deleted per table, every table named. */
   tables: Record<string, number>;
+  /**
+   * A-179: rows anonymised per table - kept for counts, the person removed - every table the purge
+   * anonymises named (`Enquiry`). Never counted in `deleted` or `tables`.
+   */
+  anonymised: Record<string, number>;
   /** Tables whose purge failed in this run, with the error; the others still ran. */
   failed: Record<string, string>;
 }
@@ -282,8 +360,21 @@ export const retentionService = {
     const run: PurgeRun = {
       unfinished: false,
       deleted: 0,
-      tables: Object.fromEntries(targets.map((target) => [target.name, 0])),
+      tables: Object.fromEntries(
+        targets.filter((target) => !target.anonymises).map((target) => [target.name, 0]),
+      ),
+      anonymised: Object.fromEntries(
+        targets.filter((target) => target.anonymises).map((target) => [target.name, 0]),
+      ),
       failed: {},
+    };
+    const tally = (target: PurgeTarget, rows: number): void => {
+      if (target.anonymises) {
+        run.anonymised[target.name] = (run.anonymised[target.name] ?? 0) + rows;
+        return;
+      }
+      run.tables[target.name] = (run.tables[target.name] ?? 0) + rows;
+      run.deleted += rows;
     };
 
     let pending = [...targets];
@@ -307,16 +398,18 @@ export const retentionService = {
               options.batchSize,
               cursors.get(target.name) ?? null,
             );
-            const deleted = typeof result === 'number' ? result : result.deleted;
-            run.tables[target.name] = (run.tables[target.name] ?? 0) + deleted;
-            run.deleted += deleted;
+            const done = typeof result === 'number' ? result : result.deleted;
+            tally(target, done);
             if (typeof result === 'number') {
-              full = deleted >= options.batchSize;
+              full = done >= options.batchSize;
             } else {
               cursors.set(target.name, result.next);
               full = result.next !== null;
             }
           } catch (error) {
+            // A batch that did part of its work counts it (A-179: an enquiry that could not be
+            // anonymised fails its batch, never the others in it).
+            if (error instanceof PartialBatchError) tally(target, error.done);
             const message = error instanceof Error ? error.message : String(error);
             run.failed[target.name] = message.slice(0, 200);
             logger.error(

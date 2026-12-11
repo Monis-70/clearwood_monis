@@ -62,9 +62,11 @@ X-CSRF-Token: {{csrf}}
 
 ### 4c. Run the retention purge now instead of waiting for the hourly run (A-114; needs
 ### system.setting.update): tokens, logs, journals and finished jobs past their RETENTION_* period
-### and kept import files past theirs are deleted. SUCCEEDED: `result` { complete, deleted,
-### tables { <table>: rows }, failed {} }. FAILED: RETENTION_PURGE_RUNNING (the hourly run is doing
-### it now), RETENTION_PURGE_INCOMPLETE (`result.failed` names the tables; the next run retries).
+### and kept import files past theirs are deleted; closed enquiries past RETENTION_ENQUIRY_MONTHS
+### lose the person in them (A-179: anonymised, never deleted). SUCCEEDED: `result` { complete,
+### deleted, tables { <table>: rows }, anonymised { Enquiry: rows }, failed {} }. FAILED:
+### RETENTION_PURGE_RUNNING (the hourly run is doing it now), RETENTION_PURGE_INCOMPLETE
+### (`result.failed` names the tables; the next run retries).
 POST {{admin}}/jobs
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}

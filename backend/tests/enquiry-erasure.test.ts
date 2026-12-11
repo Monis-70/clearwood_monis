@@ -5,15 +5,22 @@ import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { retentionPurgeJob } from '../src/jobs/definitions';
+import { runJob } from '../src/jobs/jobRunner';
 import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { PURGE_TARGETS, retentionService } from '../src/modules/lifecycle/retention.service';
+import { retentionRepository } from '../src/repositories/lifecycle.repository';
 
 /**
  * A-179 (lead decision D8) - an enquiry outlives neither the person's wish to be forgotten nor its
  * purpose: closing an account removes the person from their closed enquiries in the closure's own
  * transaction, and deletes their search history; an enquiry of a closed account that was still
- * open loses the person as it closes. The product, the status and the dates stay, for counts.
+ * open loses the person as it closes; and the retention purge removes the person from a closed
+ * enquiry RETENTION_ENQUIRY_MONTHS after its last change. The product, the status and the dates
+ * stay, for counts.
  */
 
 const app = createApp();
@@ -22,6 +29,8 @@ const PASSWORD = 'Walnut-Dovetail-2026';
 const STAFF_PASSWORD = 'Rosewood-Teak-2026';
 const REMOVED = '[removed]';
 const WAIT = { timeout: 15_000, interval: 20 };
+const MINUTE = 60_000;
+const DAY = 86_400_000;
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -360,3 +369,101 @@ async function waitsOn(...tables: string[]): Promise<number> {
     WHERE DB = DATABASE() AND COMMAND <> 'Sleep' AND TIME >= 1`;
   return rows.filter((row) => tables.some((table) => row.info?.includes(table))).length;
 }
+
+/** RETENTION_ENQUIRY_MONTHS before now, shifted by `days` (negative: further back). */
+function retentionEdge(days: number): Date {
+  const edge = new Date();
+  edge.setUTCMonth(edge.getUTCMonth() - env.RETENTION_ENQUIRY_MONTHS);
+  return new Date(edge.getTime() + days * DAY);
+}
+
+/** An enquiry whose last change was at `changedAt`. */
+const changed = (status: string, changedAt: Date, customerId: string | null = null) =>
+  enquiry(customerId, status, { createdAt: changedAt, updatedAt: changedAt });
+
+const enquiryRetention = () => PURGE_TARGETS.filter((target) => target.name === 'Enquiry');
+
+describe('the enquiry retention (A-179, RETENTION_ENQUIRY_MONTHS)', () => {
+  it('removes the person from a closed enquiry once its last change is that old, and from nothing else', async () => {
+    const holder = await register();
+    const past = retentionEdge(-2);
+    const oldClosed = await changed('CLOSED', past);
+    const oldSpam = await changed('SPAM', past, holder.id);
+    const recentClosed = await changed('CLOSED', retentionEdge(2));
+    const oldOpen = await changed('QUOTED', past, holder.id);
+
+    const run = await runJob(retentionPurgeJob, {
+      owner: `erasure-${randomUUID().slice(0, 8)}`,
+      force: true,
+    });
+    expect(run.ran).toBe(true);
+    expect(run.result!.failed).toEqual({});
+
+    expectAnonymised(await reload(oldClosed), oldClosed);
+    expectAnonymised(await reload(oldSpam), oldSpam);
+    expectUntouched(await reload(recentClosed), recentClosed);
+    expectUntouched(await reload(oldOpen), oldOpen);
+    // Reported as what it is: anonymised, never deleted.
+    expect(run.result!.anonymised.Enquiry).toBeGreaterThanOrEqual(2);
+    expect(run.result!.tables).not.toHaveProperty('Enquiry');
+
+    // Done once: the next run leaves them as they are.
+    const again = await runJob(retentionPurgeJob, {
+      owner: `erasure-${randomUUID().slice(0, 8)}`,
+      force: true,
+    });
+    expect(again.result!.anonymised.Enquiry).toBe(0);
+    expect((await reload(oldClosed)).version).toBe(oldClosed.version + 1);
+  });
+
+  it('reads bounded batches, paging past every enquiry it leaves', async () => {
+    const past = retentionEdge(-3);
+    // Two closed ones changed after three open ones: batches of two reach them only by paging.
+    const open = [];
+    for (let index = 0; index < 3; index += 1) {
+      open.push(await changed('CONTACTED', new Date(past.getTime() - (10 - index) * MINUTE)));
+    }
+    const closed = [];
+    for (let index = 0; index < 2; index += 1) {
+      closed.push(await changed('CLOSED', new Date(past.getTime() - (5 - index) * MINUTE)));
+    }
+    const reads = vi.spyOn(retentionRepository, 'staleEnquiries');
+
+    const run = await retentionService.purge({ batchSize: 2, targets: enquiryRetention() });
+
+    expect(run.failed).toEqual({});
+    for (const row of closed) expectAnonymised(await reload(row), row);
+    for (const row of open) expectUntouched(await reload(row), row);
+    expect(run.anonymised.Enquiry).toBe(2);
+    // G1: it read more than one batch, none larger than two.
+    expect(reads.mock.calls.length).toBeGreaterThan(1);
+    for (const [, limit] of reads.mock.calls) expect(limit).toBe(2);
+    for (const result of reads.mock.results) {
+      expect(((await result.value) as unknown[]).length).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it('goes on past an enquiry it cannot anonymise, says so, and anonymises it on the next run', async () => {
+    const past = retentionEdge(-4);
+    const stuck = await changed('CLOSED', new Date(past.getTime() - 2 * MINUTE));
+    const fine = await changed('CLOSED', new Date(past.getTime() - MINUTE));
+    const anonymise = retentionRepository.anonymiseEnquiry.bind(retentionRepository);
+    vi.spyOn(retentionRepository, 'anonymiseEnquiry').mockImplementation(async (id, ...rest) => {
+      if (id === stuck.id)
+        throw new Error('Lock wait timeout exceeded; try restarting transaction');
+      return anonymise(id, ...rest);
+    });
+
+    const run = await retentionService.purge({ batchSize: 10, targets: enquiryRetention() });
+
+    expect(run.failed.Enquiry).toContain('Lock wait timeout exceeded');
+    expect(run.anonymised.Enquiry).toBe(1);
+    expectUntouched(await reload(stuck), stuck);
+    expectAnonymised(await reload(fine), fine);
+
+    vi.restoreAllMocks();
+    const next = await retentionService.purge({ batchSize: 10, targets: enquiryRetention() });
+    expect(next.failed).toEqual({});
+    expectAnonymised(await reload(stuck), stuck);
+  });
+});
