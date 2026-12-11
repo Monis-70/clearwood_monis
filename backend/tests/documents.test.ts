@@ -992,6 +992,72 @@ describe('one tax invoice per order, numbered without a gap (A-079)', () => {
 
       expect(invoiceService.frozenData(note)?.againstDocumentNumber).toBe(first.documentNumber);
     });
+
+    /** What `taxInvoiceOrderId` holds on each of the two invoices, the earliest first. */
+    async function keysOf(...documents: { id: string }[]): Promise<(string | null)[]> {
+      const rows = await prisma.orderDocument.findMany({
+        where: { id: { in: documents.map((document) => document.id) } },
+        select: { id: true, taxInvoiceOrderId: true },
+      });
+      return documents.map(
+        (document) => rows.find((row) => row.id === document.id)?.taxInvoiceOrderId ?? null,
+      );
+    }
+
+    it('moves a key that sits on its later invoice to its earliest in the backfill, so its invoice is its earliest everywhere (decision 2)', async () => {
+      const { order, first, later } = await invoicedTwice();
+      // As two issues while a deploy reloaded can leave it: the keyed one is the later.
+      await keyOnly(later);
+      const ours = <T extends { orderNumber: string }>(rows: T[]) =>
+        rows.filter((row) => row.orderNumber === order.orderNumber);
+      const move = {
+        orderNumber: order.orderNumber,
+        documentNumber: first.documentNumber,
+        from: later.documentNumber,
+      };
+
+      const dry = await invoiceService.backfillInvoiceKeys({ apply: false });
+      expect(ours(dry.moved)).toEqual([move]);
+      expect(ours(dry.duplicates)).toEqual([
+        {
+          orderNumber: order.orderNumber,
+          documentNumbers: [first.documentNumber, later.documentNumber],
+        },
+      ]);
+      expect(await keysOf(first, later)).toEqual([null, order.orderId]);
+
+      const run = await invoiceService.backfillInvoiceKeys({ apply: true });
+      expect(run.failures).toEqual([]);
+      expect(ours(run.moved)).toEqual([move]);
+      expect(ours(run.keyed)).toEqual([]);
+      expect(await keysOf(first, later)).toEqual([order.orderId, null]);
+      // Its invoice is its earliest wherever one is read: a repeat of the issue answers it.
+      expect((await invoiceService.issueInvoice(order.orderNumber)).documentNumber).toBe(
+        first.documentNumber,
+      );
+
+      const again = await invoiceService.backfillInvoiceKeys({ apply: true });
+      expect(ours(again.moved)).toEqual([]);
+      expect(await keysOf(first, later)).toEqual([order.orderId, null]);
+    });
+
+    it('moves a key only while it is where the backfill read it (decision 2)', async () => {
+      const { order, first, later } = await invoicedTwice();
+      // The backfill read the key on the later invoice; meanwhile it moved to the earliest.
+      await keyOnly(first);
+
+      expect(await documentRepository.moveTaxInvoiceKey(later.id, first.id, order.orderId)).toBe(
+        false,
+      );
+      expect(await keysOf(first, later)).toEqual([order.orderId, null]);
+
+      // And while it is there, it moves, in one step.
+      await keyOnly(later);
+      expect(await documentRepository.moveTaxInvoiceKey(later.id, first.id, order.orderId)).toBe(
+        true,
+      );
+      expect(await keysOf(first, later)).toEqual([order.orderId, null]);
+    });
   });
 });
 

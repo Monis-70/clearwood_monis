@@ -23,6 +23,9 @@ const ITS_INVOICE_FIRST: Prisma.OrderDocumentOrderByWithRelationInput[] = [
   { id: 'asc' },
 ];
 
+/** A fence of `moveTaxInvoiceKey` found the key moved meanwhile: its transaction rolls back. */
+class KeyMoveRefused extends Error {}
+
 export const documentRepository = {
   findById(id: string) {
     return prisma.orderDocument.findUnique({ where: { id } });
@@ -121,6 +124,32 @@ export const documentRepository = {
       data: { taxInvoiceOrderId: orderId },
     });
     return count === 1;
+  },
+
+  /**
+   * A-079 - moves an order's tax-invoice key from one of its invoices to another, in one
+   * transaction fenced on both rows: the key still on `fromId`, none on `toId`. False, with nothing
+   * changed, when either moved meanwhile. (The key is unique, so it must leave `fromId` first.)
+   */
+  async moveTaxInvoiceKey(fromId: string, toId: string, orderId: string): Promise<boolean> {
+    try {
+      await prisma.$transaction(async (tx) => {
+        const off = await tx.orderDocument.updateMany({
+          where: { id: fromId, orderId, type: 'TAX_INVOICE', taxInvoiceOrderId: { not: null } },
+          data: { taxInvoiceOrderId: null },
+        });
+        if (off.count !== 1) throw new KeyMoveRefused();
+        const on = await tx.orderDocument.updateMany({
+          where: { id: toId, orderId, type: 'TAX_INVOICE', taxInvoiceOrderId: null },
+          data: { taxInvoiceOrderId: orderId },
+        });
+        if (on.count !== 1) throw new KeyMoveRefused();
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof KeyMoveRefused) return false;
+      throw error;
+    }
   },
 
   /** Every stored document's key, for the one-off `documents:privatise` audit. */

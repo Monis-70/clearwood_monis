@@ -188,6 +188,11 @@ export interface InvoiceKeyBackfill {
   checked: number;
   /** The invoice keyed for each order: its earliest. */
   keyed: { orderNumber: string; documentNumber: string | null }[];
+  /**
+   * Orders whose key sat on a later tax invoice (two issues while a deploy reloaded: the previous
+   * release's and this one's), the key moved to the earliest; `from` is the invoice that carried it.
+   */
+  moved: { orderNumber: string; documentNumber: string | null; from: string | null }[];
   /** Orders with more than one tax invoice, every one listed, the earliest (the keyed) first. */
   duplicates: { orderNumber: string; documentNumbers: (string | null)[] }[];
   failures: { orderNumber: string; error: string }[];
@@ -593,12 +598,15 @@ export const invoiceService = {
    * A-079 - `npm run documents:backfill-invoice-keys`. The release of A-079 keys every tax invoice
    * it issues (`taxInvoiceOrderId`, unique); those issued before it, and by the previous release
    * while it deployed, carry no key. This keys the earliest tax invoice of each order that has none
-   * keyed (one fenced update each) and lists every order with more than one: the later invoice is
-   * a duplicate of the same supply, which the accountant cancels with a credit note for its full
-   * value, prepared by hand (the credit-note route issues notes against refunds only).
+   * keyed (one fenced update each), moves a key that sits on a later invoice to the earliest (two
+   * issues while a deploy reloaded can leave it there; one transaction fenced on both rows), and
+   * lists every order with more than one: the later invoice is a duplicate of the same supply,
+   * which the accountant cancels with a credit note for its full value, prepared by hand (the
+   * credit-note route issues notes against refunds only). Once it has run, an order's invoice is
+   * its earliest wherever one is read.
    *
    * A dry run (`apply: false`) changes nothing. Batched by order id, at most `limit` orders a run
-   * (`more` asks for another); a second run keys nothing and lists the same duplicates.
+   * (`more` asks for another); a second run keys and moves nothing and lists the same duplicates.
    */
   async backfillInvoiceKeys(options: {
     apply: boolean;
@@ -611,6 +619,7 @@ export const invoiceService = {
       applied: options.apply,
       checked: 0,
       keyed: [],
+      moved: [],
       duplicates: [],
       failures: [],
       more: false,
@@ -637,7 +646,32 @@ export const invoiceService = {
             documentNumbers: invoices.map((invoice) => invoice.documentNumber),
           });
         }
-        if (invoices.some((invoice) => invoice.taxInvoiceOrderId !== null)) continue;
+        const keyedOne = invoices.find((invoice) => invoice.taxInvoiceOrderId !== null);
+        if (keyedOne?.id === earliest.id) continue;
+
+        if (keyedOne) {
+          const move = {
+            orderNumber,
+            documentNumber: earliest.documentNumber,
+            from: keyedOne.documentNumber,
+          };
+          if (!options.apply) {
+            report.moved.push(move);
+            continue;
+          }
+          try {
+            // False: the key moved meanwhile, so nothing is left to do for this order.
+            if (await documentRepository.moveTaxInvoiceKey(keyedOne.id, earliest.id, orderId)) {
+              report.moved.push(move);
+            }
+          } catch (error) {
+            report.failures.push({
+              orderNumber,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          continue;
+        }
 
         const entry = { orderNumber, documentNumber: earliest.documentNumber };
         if (!options.apply) {
