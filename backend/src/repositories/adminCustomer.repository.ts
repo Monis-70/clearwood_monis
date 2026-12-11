@@ -1,6 +1,10 @@
-import type { Customer, Prisma } from '@prisma/client';
+import type { AuditLog, Customer, Prisma } from '@prisma/client';
 
-import type { AdminCustomerListQuery, CustomerStatusChangeInput } from '@shared/schemas/auth';
+import type {
+  AdminCustomerListQuery,
+  AdminCustomerStatusHistoryQuery,
+  CustomerStatusChangeInput,
+} from '@shared/schemas/auth';
 
 import { prisma } from '../config/prisma';
 
@@ -70,6 +74,15 @@ function ordering(
   return [{ [sort]: direction }, { id: direction }];
 }
 
+/**
+ * BC-45 - how a status change's audit row is told from the customer's other rows: a staff block or
+ * unblock is an UPDATE whose changes name `status` (a bare quote before the colon is only ever a
+ * key: a value's quotes are escaped in JSON), and the closure is the DELETE of scope
+ * ACCOUNT_CLOSED (BC-29).
+ */
+const STATUS_CHANGED = '"status":';
+const ACCOUNT_CLOSED = '"scope":"ACCOUNT_CLOSED"';
+
 export const adminCustomerRepository = {
   async list(query: AdminCustomerListQuery): Promise<PageResult<Customer>> {
     const search = customerSearch(query.q);
@@ -107,6 +120,34 @@ export const adminCustomerRepository = {
       where: { id: { in: [...new Set(ids)] } },
       select: { id: true, name: true, email: true, phone: true, status: true },
     });
+  },
+
+  /**
+   * BC-45 - the audit rows that record a change of this customer's status, newest first unless
+   * asked otherwise; through `AuditLog(entity, entityId)`, so one customer's rows, never the trail.
+   */
+  async statusChanges(
+    id: string,
+    query: AdminCustomerStatusHistoryQuery,
+  ): Promise<PageResult<AuditLog>> {
+    const where: Prisma.AuditLogWhereInput = {
+      entity: 'Customer',
+      entityId: id,
+      OR: [
+        { action: 'UPDATE', changesJson: { contains: STATUS_CHANGED } },
+        { action: 'DELETE', meta: { contains: ACCOUNT_CLOSED } },
+      ],
+    };
+
+    const [items, total] = await Promise.all([
+      prisma.auditLog.findMany({
+        where,
+        orderBy: [{ createdAt: query.order }, { id: query.order }],
+        ...skipTake(query),
+      }),
+      prisma.auditLog.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   /**

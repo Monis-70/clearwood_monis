@@ -1,14 +1,16 @@
-import type { Customer } from '@prisma/client';
+import type { AuditLog, Customer } from '@prisma/client';
 import type { Request } from 'express';
 
-import type { CustomerStatus } from '@shared/enums';
+import { isCustomerStatus, type CustomerStatus, type PrincipalType } from '@shared/enums';
 import type {
   AdminCustomerListQuery,
+  AdminCustomerStatusHistoryQuery,
   CustomerStatusChangeInput,
   SignInThrottleListQuery,
 } from '@shared/schemas/auth';
 import type {
   AdminCustomerDto,
+  AdminCustomerStatusChangeDto,
   AdminCustomerSummaryDto,
   SignInThrottleDto,
 } from '@shared/types/auth';
@@ -16,6 +18,7 @@ import type {
 import { adminCustomerRepository } from '../../repositories/adminCustomer.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
+import { jsonColumn } from '../../utils/jsonColumn';
 import { auditService } from '../auth/audit.service';
 import { signInThrottleService } from '../auth/signInThrottle.service';
 
@@ -64,6 +67,33 @@ async function loadOrThrow(id: string): Promise<Customer> {
   return customer;
 }
 
+const changesColumn = jsonColumn<{
+  before?: Record<string, unknown>;
+  after?: Record<string, unknown>;
+}>(undefined, 'AuditLog.changesJson');
+const metaColumn = jsonColumn<Record<string, unknown>>(undefined, 'AuditLog.meta');
+
+/**
+ * BC-45 - one status change as its audit row tells it: a staff block or unblock names the status
+ * before and after and the reason in `meta`; a closure (BC-29) goes to CLOSED, and names the
+ * status before since the history exists.
+ */
+function toStatusChange(row: AuditLog): AdminCustomerStatusChangeDto {
+  const changes = changesColumn.parseOrNull(row.changesJson);
+  const reason = metaColumn.parseOrNull(row.meta)?.reason;
+  const from = changes?.before?.status;
+  return {
+    id: row.id,
+    from: isCustomerStatus(from) ? from : null,
+    to: row.action === 'DELETE' ? 'CLOSED' : (changes?.after?.status as CustomerStatus),
+    reason: typeof reason === 'string' ? reason : null,
+    actorType: row.actorType as PrincipalType,
+    actorId: row.actorId,
+    actorName: row.actorName,
+    at: row.createdAt.toISOString(),
+  };
+}
+
 export const adminCustomerService = {
   async list(query: AdminCustomerListQuery): Promise<PageResult<AdminCustomerSummaryDto>> {
     const page = await adminCustomerRepository.list(query);
@@ -72,6 +102,16 @@ export const adminCustomerService = {
 
   async get(id: string): Promise<AdminCustomerDto> {
     return toDto(await loadOrThrow(id));
+  },
+
+  /** BC-45: every change of the customer's status, newest first, paged (R5). */
+  async statusHistory(
+    id: string,
+    query: AdminCustomerStatusHistoryQuery,
+  ): Promise<PageResult<AdminCustomerStatusChangeDto>> {
+    await loadOrThrow(id);
+    const page = await adminCustomerRepository.statusChanges(id, query);
+    return { ...page, items: page.items.map(toStatusChange) };
   },
 
   /** A-020 (ADM-45): the customer's sign-in throttles, one per browser or network. */

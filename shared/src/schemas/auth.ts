@@ -171,6 +171,15 @@ export const customerStatusChangeSchema = z
   .strict();
 export type CustomerStatusChangeInput = z.infer<typeof customerStatusChangeSchema>;
 
+/**
+ * BC-45: a customer's status history in the admin (`GET /admin/customers/{id}/status-history`),
+ * paginated (R5), newest first unless `order` says otherwise.
+ */
+export const adminCustomerStatusHistoryQuerySchema = listQuerySchema.extend({
+  sort: z.enum(['createdAt']).optional(),
+});
+export type AdminCustomerStatusHistoryQuery = z.infer<typeof adminCustomerStatusHistoryQuerySchema>;
+
 export const forgotPasswordSchema = z.object({ email: emailSchema }).strict();
 export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
 

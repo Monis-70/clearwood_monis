@@ -165,6 +165,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/customers/{id}',
       '/api/v1/admin/customers/{id}/sign-in-throttles',
       '/api/v1/admin/customers/{id}/status',
+      '/api/v1/admin/customers/{id}/status-history',
       '/api/v1/admin/documents/{documentNumber}/download',
       '/api/v1/admin/enquiries',
       '/api/v1/admin/enquiries/assignees',

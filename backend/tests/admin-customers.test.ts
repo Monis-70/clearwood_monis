@@ -3,7 +3,11 @@ import { randomInt, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import type { AdminCustomerDto, AdminCustomerSummaryDto } from '@shared/types/auth';
+import type {
+  AdminCustomerDto,
+  AdminCustomerStatusChangeDto,
+  AdminCustomerSummaryDto,
+} from '@shared/types/auth';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
@@ -418,5 +422,123 @@ describe('blocking and unblocking a customer (AG-1)', () => {
     });
     expect(refused.status).toBe(409);
     expect(refused.body.error.code).toBe('CUSTOMER_CLOSED');
+  });
+});
+
+describe("a customer's records in the admin (BC-45)", () => {
+  const staffId = async (): Promise<{ id: string; name: string }> =>
+    prisma.adminUser.findUniqueOrThrow({
+      where: { email: 'customers.orders@clearwood.local' },
+      select: { id: true, name: true },
+    });
+
+  it('lists the status changes - who, when, from what to what and why - newest first, paged', async () => {
+    const declared = {
+      id: true,
+      from: true,
+      to: true,
+      reason: true,
+      actorType: true,
+      actorId: true,
+      actorName: true,
+      at: true,
+    } satisfies Record<keyof AdminCustomerStatusChangeDto, true>;
+
+    const target = await customer('History');
+    const other = await customer('Elsewhere');
+    const staff = await staffId();
+    const move = async (id: string, status: 'ACTIVE' | 'BLOCKED', reason: string) => {
+      const read = await as(orderManager).get(`/customers/${id}`);
+      const moved = await as(orderManager).post(`/customers/${id}/status`, {
+        status,
+        reason,
+        version: read.body.data.version as number,
+      });
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    };
+    await move(target.id, 'BLOCKED', 'Chargeback under review');
+    await move(other.id, 'BLOCKED', 'Someone else entirely');
+    await move(target.id, 'ACTIVE', 'Resolved with the bank');
+
+    // Neither a sign-in nor a profile change is a status change.
+    const signedIn = await request(app)
+      .post(`${API}/auth/login`)
+      .send({ identifier: target.email, password: CUSTOMER_PASSWORD });
+    expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(200);
+    const renamed = await request(app)
+      .patch(`${API}/auth/me`)
+      .set('Authorization', `Bearer ${signedIn.body.data.tokens.accessToken as string}`)
+      .send({ name: `${tag} History Renamed` });
+    expect(renamed.status, JSON.stringify(renamed.body)).toBe(200);
+
+    const history = await as(orderManager).get(`/customers/${target.id}/status-history`);
+    expect(history.status, JSON.stringify(history.body)).toBe(200);
+    const rows = history.body.data as AdminCustomerStatusChangeDto[];
+    for (const row of rows) expect(Object.keys(row).sort()).toEqual(Object.keys(declared).sort());
+    const byStaff = { actorType: 'ADMIN_USER', actorId: staff.id, actorName: staff.name };
+    expect(rows).toEqual([
+      {
+        ...byStaff,
+        id: expect.any(String),
+        from: 'BLOCKED',
+        to: 'ACTIVE',
+        reason: 'Resolved with the bank',
+        at: expect.any(String),
+      },
+      {
+        ...byStaff,
+        id: expect.any(String),
+        from: 'ACTIVE',
+        to: 'BLOCKED',
+        reason: 'Chargeback under review',
+        at: expect.any(String),
+      },
+    ]);
+    expect(Date.parse(rows[0]!.at)).toBeGreaterThanOrEqual(Date.parse(rows[1]!.at));
+    expect(history.body.meta).toMatchObject({ page: 1, total: 2, hasNext: false });
+
+    // A page at a time (R5).
+    const first = await as(orderManager).get(`/customers/${target.id}/status-history?limit=1`);
+    expect((first.body.data as AdminCustomerStatusChangeDto[]).map((row) => row.id)).toEqual([
+      rows[0]!.id,
+    ]);
+    expect(first.body.meta).toMatchObject({ total: 2, totalPages: 2, hasNext: true });
+
+    // Each customer's own: the other block is listed under them alone.
+    const theirs = await as(orderManager).get(`/customers/${other.id}/status-history`);
+    expect((theirs.body.data as AdminCustomerStatusChangeDto[]).map((row) => row.reason)).toEqual([
+      'Someone else entirely',
+    ]);
+
+    // Closing the account is the customer's own change, and keeps no name (BC-29).
+    const closing = await customer('Closing');
+    const closed = await request(app)
+      .post(`${API}/auth/me/close`)
+      .set('Authorization', `Bearer ${closing.accessToken}`)
+      .send({ confirm: 'CLOSE MY ACCOUNT', password: CUSTOMER_PASSWORD });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+    const closure = await as(orderManager).get(`/customers/${closing.id}/status-history`);
+    expect(closure.body.data).toEqual([
+      {
+        id: expect.any(String),
+        from: 'ACTIVE',
+        to: 'CLOSED',
+        reason: null,
+        actorType: 'CUSTOMER',
+        actorId: closing.id,
+        actorName: null,
+        at: expect.any(String),
+      },
+    ]);
+
+    expect((await as(orderManager).get('/customers/no-such-customer/status-history')).status).toBe(
+      404,
+    );
+    expect((await as(catalogManager).get(`/customers/${target.id}/status-history`)).status).toBe(
+      403,
+    );
+    expect(
+      (await as(orderManager).get(`/customers/${target.id}/status-history?sort=reason`)).status,
+    ).toBe(422);
   });
 });

@@ -855,6 +855,8 @@ export const customerAuthService = {
         // The closed account's contact details must not survive in its own audit row.
         actorName: null,
         actorEmail: null,
+        // BC-45: the status it left, for the customer's status history in the admin.
+        changes: auditService.diff({ status: customer.status }, { status: 'CLOSED' }),
         meta: { scope: 'ACCOUNT_CLOSED', via, ...counts },
       }),
     );

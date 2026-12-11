@@ -1,9 +1,10 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { CUSTOMER_STATUSES } from '@shared/enums';
+import { CUSTOMER_STATUSES, PRINCIPAL_TYPES } from '@shared/enums';
 import {
   adminCustomerListQuerySchema,
+  adminCustomerStatusHistoryQuerySchema,
   customerStatusChangeSchema,
   signInThrottleListQuerySchema,
 } from '@shared/schemas/auth';
@@ -37,8 +38,9 @@ import {
 
 /**
  * AG-1 - customers in the admin. Reading needs `order.customer.read`; blocking and unblocking need
- * `order.customer.block`, CSRF and the version last read, and are audited. A-020 (ADM-45): their
- * sign-in throttles are read with `order.customer.read` and cleared by a SUPER_ADMIN.
+ * `order.customer.block`, CSRF and the version last read, and are audited in their own transaction.
+ * A-020 (ADM-45): their sign-in throttles are read with `order.customer.read` and cleared by a
+ * SUPER_ADMIN. BC-45 (ADM-38): their status history, read with `order.customer.read`.
  */
 
 const ADMIN_PREFIX = `${API_PREFIX}/admin`;
@@ -124,7 +126,8 @@ registry.registerPath({
   tags: ['Admin customers'],
   summary: 'Admin: block or unblock a customer',
   description:
-    'AG-1, needs `order.customer.block`; CSRF; audited (CRITICAL when blocking). `version` is ' +
+    'AG-1, needs `order.customer.block`; CSRF; audited (CRITICAL when blocking) in the same ' +
+    'transaction, so the status history (BC-45) lists every change. `version` is ' +
     'the one last read (409 STALE_RESOURCE otherwise). Blocking revokes every session of the ' +
     'account in the same transaction, and from then on every call with any of its tokens is ' +
     '401 ACCOUNT_DISABLED and a sign-in 403 ACCOUNT_DISABLED; unblocking lets them sign in ' +
@@ -135,6 +138,46 @@ registry.registerPath({
     200: jsonContent(successBodySchema(customerSchema), 'Customer'),
     404: jsonContent(errorBodySchema, 'NOT_FOUND'),
     409: jsonContent(errorBodySchema, 'STALE_RESOURCE, CUSTOMER_CLOSED'),
+    ...commonErrorResponses,
+  },
+});
+
+/* BC-45 (ADM-38): `AdminCustomerStatusChangeDto` in @shared/types/auth. */
+const statusChangeSchema = registry.register(
+  'AdminCustomerStatusChange',
+  z.object({
+    id: z.string().openapi({ description: 'The audit row that records the change' }),
+    from: z
+      .enum(CUSTOMER_STATUSES)
+      .nullable()
+      .openapi({ description: 'Null for a closure recorded before the history existed' }),
+    to: z.enum(CUSTOMER_STATUSES),
+    reason: z.string().nullable().openapi({ description: 'Why staff blocked or unblocked it' }),
+    actorType: z.enum(PRINCIPAL_TYPES),
+    actorId: z.string().nullable(),
+    actorName: z
+      .string()
+      .nullable()
+      .openapi({ description: 'The staff member; null when the customer closed the account' }),
+    at: z.string(),
+  }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/customers/{id}/status-history`,
+  tags: ['Admin customers'],
+  summary: "Admin: a customer's status history",
+  description:
+    'BC-45 (ADM-38), needs `order.customer.read`. Every change of the status, newest first ' +
+    '(`order=asc` for oldest), paginated (R5): a staff block or unblock with who made it, the ' +
+    'status before and after and the reason given, and the customer closing the account ' +
+    '(BC-29: CUSTOMER, no name kept). Read from the audit rows each change commits with.',
+  security: [{ adminBearer: [] }],
+  request: { params: idParamSchema, query: adminCustomerStatusHistoryQuerySchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(statusChangeSchema)), 'Status changes (paginated)'),
+    404: jsonContent(errorBodySchema, 'NOT_FOUND'),
     ...commonErrorResponses,
   },
 });
@@ -195,6 +238,14 @@ adminCustomerRouter.post(
   requirePermission('order.customer.block'),
   validate({ params: idParamSchema, body: customerStatusChangeSchema }),
   asyncHandler(adminCustomerController.setStatus),
+);
+
+adminCustomerRouter.get(
+  '/customers/:id/status-history',
+  authenticate('ADMIN'),
+  requirePermission('order.customer.read'),
+  validate({ params: idParamSchema, query: adminCustomerStatusHistoryQuerySchema }),
+  asyncHandler(adminCustomerController.statusHistory),
 );
 
 adminCustomerRouter.get(

@@ -118,6 +118,27 @@ export interface AdminCustomerDto extends AdminCustomerSummaryDto {
 }
 
 /**
+ * BC-45: one change of a customer's status (`GET /admin/customers/{id}/status-history`), as the
+ * audit row written with it tells it: a staff block or unblock, with the reason they gave, or the
+ * customer closing the account (BC-29).
+ */
+export interface AdminCustomerStatusChangeDto {
+  /** The audit row's id. */
+  id: string;
+  /** The status before; null for a closure recorded before the history existed. */
+  from: CustomerStatus | null;
+  to: CustomerStatus;
+  /** Why staff blocked or unblocked the account; null for a closure. */
+  reason: string | null;
+  /** ADMIN_USER for staff; CUSTOMER when the customer closed the account. */
+  actorType: PrincipalType;
+  actorId: string | null;
+  /** The staff member's name; null for the customer (a closed account keeps no name). */
+  actorName: string | null;
+  at: string;
+}
+
+/**
  * One signed-in device: a refresh-token family (`id` = `familyId`). For the customer's own list
  * (BC-27): `createdAt` is the sign-in, `lastUsedAt` the session's latest renewal (null until it has
  * renewed once), `expiresAt` when it ends unless it renews again, and ip / userAgent / deviceLabel

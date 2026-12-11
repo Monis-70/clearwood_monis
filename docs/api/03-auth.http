@@ -258,6 +258,12 @@ Content-Type: application/json
   "version": {{blockedCustomer.response.body.data.version}}
 }
 
+### 17d-history. BC-45 (ADM-38) — every change of their status, newest first (`order=asc` for
+###      oldest), paginated: 17c and 17d with who made them, `from`, `to` and the `reason`; a
+###      closure is the customer's own (actorType CUSTOMER, no name). Needs order.customer.read.
+GET {{api}}/admin/customers/{{directory.response.body.data.0.id}}/status-history?limit=20
+Authorization: Bearer {{adminToken}}
+
 ### 17e. A-020 (ADM-45) — where this customer is cooling down after failed sign-ins: one entry per
 ###      browser or network (`client` is an IPv4 address or an IPv6 /64) with `failures`, `level`
 ###      and `cooldownUntil` (null when none is running). Needs order.customer.read; paginated, the

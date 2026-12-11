@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 
 import type {
   AdminCustomerListQuery,
+  AdminCustomerStatusHistoryQuery,
   CustomerStatusChangeInput,
   SignInThrottleListQuery,
 } from '@shared/schemas/auth';
@@ -21,6 +22,15 @@ export const adminCustomerController = {
 
   async get(req: Request, res: Response): Promise<void> {
     ok(res, await adminCustomerService.get((req.params as unknown as IdParam).id));
+  },
+
+  /** BC-45. */
+  async statusHistory(req: Request, res: Response): Promise<void> {
+    const { items, ...page } = await adminCustomerService.statusHistory(
+      (req.params as unknown as IdParam).id,
+      req.query as unknown as AdminCustomerStatusHistoryQuery,
+    );
+    paginated(res, items, page);
   },
 
   /** A-020 (ADM-45). */
