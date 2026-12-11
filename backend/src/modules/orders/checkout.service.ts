@@ -102,6 +102,11 @@ export type ConfirmationOutcome = 'CONFIRMED' | 'REFUND_REQUESTED' | 'UNCHANGED'
 /** A placement claim older than this belonged to a request that died; another may take over. */
 const PLACEMENT_LEASE_MS = 120_000;
 /**
+ * A-092's class - how many times an amendment is decided again after another write moved the
+ * session first, before it answers 409 WRITE_CONFLICT (one shopper's tabs, not a crowd).
+ */
+const AMEND_ATTEMPTS = 3;
+/**
  * A-080 - orders a checkout can no longer take payment for. A session pinned to one lets go of it,
  * so the shopper places a new order rather than being answered with a dead one.
  */
@@ -392,17 +397,84 @@ export const checkoutService = {
     });
   },
 
+  /**
+   * A-092's class - an amendment is decided on the session as it was read, and lands only on that
+   * version (`updateFromVersion`): of two amendments made at once, the one that finds the version
+   * moved is decided again on what the other wrote, so neither loses the other; one that finds a
+   * placement holding the session is refused (409 CHECKOUT_PLACEMENT_IN_PROGRESS), because the
+   * order being placed is made from the session as the placement read it.
+   */
   async patch(
     sessionId: string,
     input: CheckoutPatchInput,
     owner: CheckoutOwner,
     meta: RequestMeta = {},
   ): Promise<CheckoutSessionDto> {
-    const session = await this.releaseClosedOrder(await this.owned(sessionId, owner));
-    if (session.orderId) {
-      throw new AppError(409, 'CHECKOUT_ALREADY_PLACED', 'This checkout already created an order');
+    let written: { version: number; resolved: ResolvedAddresses | null } | null = null;
+    for (let attempt = 1; written === null; attempt += 1) {
+      const session = await this.releaseClosedOrder(await this.owned(sessionId, owner));
+      if (session.orderId) {
+        throw new AppError(
+          409,
+          'CHECKOUT_ALREADY_PLACED',
+          'This checkout already created an order',
+        );
+      }
+      if (
+        session.status === 'PLACING' &&
+        session.updatedAt.getTime() > Date.now() - PLACEMENT_LEASE_MS
+      ) {
+        throw placementInProgress(session.id);
+      }
+
+      const { data, resolved } = await this.amendment(session, input, owner);
+      if (await checkoutSessionRepository.updateFromVersion(session.id, session.version, data)) {
+        written = { version: session.version + 1, resolved };
+      } else if (attempt >= AMEND_ATTEMPTS) {
+        throw new AppError(
+          409,
+          'WRITE_CONFLICT',
+          'Your checkout changed while we saved this. Please try again.',
+          { sessionId },
+        );
+      }
+    }
+    const { resolved } = written;
+
+    // A changed address can change shipping and tax, so the agreed quote is re-established here.
+    const refreshed = await this.owned(sessionId, owner);
+    const cart = await cartService.reload(refreshed.cartId);
+
+    if (resolved && cart.pincode !== resolved.shipping.pincode) {
+      await cartService.setPincode(cart, resolved.shipping.pincode);
     }
 
+    const reloaded = await cartService.reload(refreshed.cartId);
+    const [breakdown, settings] = await Promise.all([
+      this.quote(reloaded, owner.customerId, sessionContactOf(owner, refreshed)),
+      paymentSettingsService.read(),
+    ]);
+
+    // Only on the session this amendment wrote: a later write (another amendment, which quotes
+    // again itself, or a placement's claim, which compares the quote itself) is left as it is.
+    await checkoutSessionRepository.updateFromVersion(sessionId, written.version, {
+      quoteHash: hashQuote(breakdown, settings.codFeePaise),
+      quotedTotalPaise: breakdown.grandTotalPaise,
+      quotedAt: new Date(),
+    });
+
+    return this.get(sessionId, owner, meta);
+  },
+
+  /** What an amendment writes, decided on the session as read (`patch`). */
+  async amendment(
+    session: NonNullable<SessionRow>,
+    input: CheckoutPatchInput,
+    owner: CheckoutOwner,
+  ): Promise<{
+    data: Prisma.CheckoutSessionUpdateManyMutationInput;
+    resolved: ResolvedAddresses | null;
+  }> {
     const current = this.addressesOf(session);
     const resolved =
       input.shippingAddressId ||
@@ -431,7 +503,7 @@ export const checkoutService = {
       );
     }
 
-    const data: Prisma.CheckoutSessionUpdateInput = {
+    const data: Prisma.CheckoutSessionUpdateManyMutationInput = {
       ...(input.contact?.email !== undefined ? { contactEmail: input.contact.email } : {}),
       ...(input.contact?.phone !== undefined ? { contactPhone: input.contact.phone } : {}),
       ...(input.paymentProvider ? { paymentProvider: input.paymentProvider } : {}),
@@ -451,29 +523,7 @@ export const checkoutService = {
         : {}),
     };
 
-    await checkoutSessionRepository.update(sessionId, data);
-
-    // A changed address can change shipping and tax, so the agreed quote is re-established here.
-    const refreshed = await this.owned(sessionId, owner);
-    const cart = await cartService.reload(refreshed.cartId);
-
-    if (resolved && cart.pincode !== resolved.shipping.pincode) {
-      await cartService.setPincode(cart, resolved.shipping.pincode);
-    }
-
-    const reloaded = await cartService.reload(refreshed.cartId);
-    const [breakdown, settings] = await Promise.all([
-      this.quote(reloaded, owner.customerId, sessionContactOf(owner, refreshed)),
-      paymentSettingsService.read(),
-    ]);
-
-    await checkoutSessionRepository.update(sessionId, {
-      quoteHash: hashQuote(breakdown, settings.codFeePaise),
-      quotedTotalPaise: breakdown.grandTotalPaise,
-      quotedAt: new Date(),
-    });
-
-    return this.get(sessionId, owner, meta);
+    return { data, resolved };
   },
 
   /* ------------------------------------------------------------- place */

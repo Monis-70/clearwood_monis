@@ -766,6 +766,23 @@ export const checkoutSessionRepository = {
   },
 
   /**
+   * A-092's class - a change decided on the session as it was read at `version`: it lands only on
+   * that version, so a change another request made meanwhile (an amendment, a placement's claim) is
+   * never overwritten. False when the version moved first.
+   */
+  async updateFromVersion(
+    id: string,
+    version: number,
+    data: Prisma.CheckoutSessionUpdateManyMutationInput,
+  ): Promise<boolean> {
+    const { count } = await prisma.checkoutSession.updateMany({
+      where: { id, version },
+      data: { ...data, version: { increment: 1 } },
+    });
+    return count === 1;
+  },
+
+  /**
    * A-003 — the one writer that may place this session's order. A conditional update on the row's
    * own columns, so of N simultaneous submits exactly one matches; a claim older than
    * `staleBefore` belonged to a request that died and may be taken over.

@@ -92,6 +92,7 @@ interface CheckoutBody {
   codAvailable: boolean;
   contactPhoneVerified: boolean;
   expiresAt: string;
+  version: number;
 }
 
 function cookiesOf(response: request.Response): string[] {
@@ -650,6 +651,97 @@ describe('amending a checkout session', () => {
     const sessions = await prisma.checkoutSession.findMany({ where: { cartId: session.cartId } });
     expect(sessions.map((row) => row.id)).toEqual([session.id]);
     expect(sessions[0]!.addressesJson).toContain(MUMBAI.line1);
+  });
+
+  it('keeps both of two amendments read from one version: neither loses the other (A-092’s class)', async () => {
+    const shopper = new Shopper();
+    expect(
+      (await shopper.post('/cart/items', { ...(await lineOf('veda-armchair')), qty: 1 })).status,
+    ).toBe(201);
+    const init = await shopper.post('/checkout/init', {
+      contact: newContact(),
+      shippingAddress: MUMBAI,
+      sameAsShipping: false,
+      billingAddress: { ...MUMBAI, fullName: 'First Billing' },
+    });
+    expect(init.status, JSON.stringify(init.body)).toBe(201);
+    const opened = init.body.data as CheckoutBody;
+
+    // Both amendments read the session, and decide on it, before either writes.
+    const real = checkoutSessionRepository.findById.bind(checkoutSessionRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+      setTimeout(resolve, 1_000);
+    });
+    vi.spyOn(checkoutSessionRepository, 'findById').mockImplementation((async (id: string) => {
+      const row = await real(id);
+      if (arrived < 2) {
+        arrived += 1;
+        if (arrived === 2) release();
+        await gate;
+      }
+      return row;
+    }) as unknown as typeof checkoutSessionRepository.findById);
+
+    const [billing, delivery] = await Promise.all([
+      shopper.patch(`/checkout/${opened.id}`, {
+        billingAddress: { ...SURAT, fullName: 'Accounts Desk' },
+      }),
+      shopper.patch(`/checkout/${opened.id}`, { shippingAddress: BHUBANESWAR }),
+    ]);
+    vi.restoreAllMocks();
+
+    expect(arrived).toBe(2);
+    expect(billing!.status, JSON.stringify(billing!.body)).toBe(200);
+    expect(delivery!.status, JSON.stringify(delivery!.body)).toBe(200);
+    const stored = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: opened.id } });
+    const addresses = JSON.parse(stored.addressesJson!) as {
+      shipping: { city: string };
+      billing: { fullName: string; city: string };
+    };
+    expect(addresses.shipping.city).toBe(BHUBANESWAR.city);
+    expect(addresses.billing).toMatchObject({ fullName: 'Accounts Desk', city: SURAT.city });
+    expect(stored.version).toBeGreaterThanOrEqual(opened.version + 2);
+  });
+
+  it('refuses an amendment that would land while the order is being placed, and changes nothing', async () => {
+    const { shopper, session } = await readySession('neel-single-seater-sofa');
+
+    // The amendment has read the session when a placement claims it.
+    const real = checkoutSessionRepository.findById.bind(checkoutSessionRepository);
+    let held = false;
+    let arrive!: () => void;
+    let open!: () => void;
+    const reached = new Promise<void>((resolve) => (arrive = resolve));
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    vi.spyOn(checkoutSessionRepository, 'findById').mockImplementation((async (id: string) => {
+      const row = await real(id);
+      if (!held) {
+        held = true;
+        arrive();
+        await gate;
+      }
+      return row;
+    }) as unknown as typeof checkoutSessionRepository.findById);
+
+    const amending = shopper.patch(`/checkout/${session.id}`, { shippingAddress: SURAT });
+    await reached;
+    try {
+      expect(await checkoutSessionRepository.claimForPlacement(session.id, new Date(0))).toBe(true);
+    } finally {
+      open();
+    }
+    const refused = await amending;
+    vi.restoreAllMocks();
+    await checkoutSessionRepository.releasePlacementClaim(session.id);
+
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error.code).toBe('CHECKOUT_PLACEMENT_IN_PROGRESS');
+    const stored = await prisma.checkoutSession.findUniqueOrThrow({ where: { id: session.id } });
+    expect(stored.addressesJson).toContain(MUMBAI.line1);
+    expect(stored.addressesJson).not.toContain(SURAT.line1);
   });
 });
 
