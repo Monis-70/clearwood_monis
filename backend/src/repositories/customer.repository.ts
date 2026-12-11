@@ -20,6 +20,18 @@ function carrying(identifier: ProvenIdentifier): Prisma.CustomerWhereInput {
   return identifier.field === 'email' ? { email: identifier.value } : { phone: identifier.value };
 }
 
+/**
+ * A-212 class: every reset and confirmation link of the account still unspent is spent, in the
+ * transaction of a write after which they were mailed to an address that is no longer the
+ * account's (or the account changed hands): whoever reads that inbox opens nothing here any more.
+ */
+async function spendLinks(tx: Prisma.TransactionClient, customerId: string): Promise<void> {
+  await tx.verificationToken.updateMany({
+    where: { principalType: 'CUSTOMER', principalId: customerId, consumedAt: null },
+    data: { consumedAt: new Date() },
+  });
+}
+
 export const customerRepository = {
   findById(id: string): Promise<Customer | null> {
     return prisma.customer.findFirst({ where: { id, ...notDeleted } });
@@ -39,6 +51,22 @@ export const customerRepository = {
 
   update(id: string, data: Prisma.CustomerUncheckedUpdateInput): Promise<Customer> {
     return prisma.customer.update({ where: { id }, data });
+  },
+
+  /**
+   * The customer's own profile change. A-212 class: a new email address spends the reset and
+   * confirmation links mailed to the old one, in the same transaction.
+   */
+  updateProfile(
+    id: string,
+    data: Prisma.CustomerUncheckedUpdateInput,
+    emailChanged: boolean,
+  ): Promise<Customer> {
+    return prisma.$transaction(async (tx) => {
+      const updated = await tx.customer.update({ where: { id }, data });
+      if (emailChanged) await spendLinks(tx, id);
+      return updated;
+    });
   },
 
   registerSuccessfulLogin(id: string): Promise<Customer> {
@@ -100,9 +128,11 @@ export const customerRepository = {
   /**
    * A-212 (S3): the first proof of anything on an account takes it - one compare-and-set on the
    * row's own columns (still carrying the proven identifier, nothing on it proven, live and not
-   * blocked), and in the same transaction every session of the account ends and the audit row is
-   * written. Null: another proof, a block or the account's closing got there first, and nothing
-   * was written. The prover's own session is issued after this commits, so it survives.
+   * blocked), and in the same transaction every session of the account ends, every reset or
+   * confirmation link mailed before it is spent (A-212 class: the address it went to may be the
+   * one the claim removes), and the audit row is written. Null: another proof, a block or the
+   * account's closing got there first, and nothing was written. The prover's own session is
+   * issued after this commits, so it survives.
    */
   claimUnproven(
     id: string,
@@ -128,6 +158,7 @@ export const customerRepository = {
         where: { principalType: 'CUSTOMER', principalId: id, revokedAt: null },
         data: { revokedAt: new Date(), revokedReason: 'OWNERSHIP_PROVEN' },
       });
+      await spendLinks(tx, id);
       await tx.auditLog.create({ data: audit });
       return tx.customer.findUniqueOrThrow({ where: { id } });
     });
@@ -136,7 +167,8 @@ export const customerRepository = {
   /**
    * A-212 sibling (S3): an identifier a one-time code proved leaves the account that has another
    * proven identifier - only while the row still carries it unproven, the other proven, live and
-   * not blocked - with its audit row, in one transaction. False: the account changed first (its
+   * not blocked - with its audit row, in one transaction; an email address takes the reset and
+   * confirmation links mailed to it along (A-212 class). False: the account changed first (its
    * holder moved to a new number or address, a block, a closing), and nothing was written.
    */
   releaseUnproven(
@@ -162,6 +194,7 @@ export const customerRepository = {
       });
       if (count === 0) return false;
 
+      if (isEmail) await spendLinks(tx, id);
       await tx.auditLog.create({ data: audit });
       return true;
     });

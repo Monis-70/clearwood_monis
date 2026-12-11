@@ -27,7 +27,8 @@ import { setStockForProduct } from './helpers/stock';
  *
  * Deliberately not asserted, because open AUDIT findings call that behaviour wrong:
  *  - A-061: access tokens issued before a sign-out or password change are not revoked;
- *  - A-063: the confirmation token is not bound to the address and forces `status: ACTIVE`;
+ *  - A-063: the confirmation link forces `status: ACTIVE` (since the A-212 class sweep a link
+ *    mailed to an address the account has left is spent with the change, and that is asserted);
  *  - A-149: refusing a reset or confirmation token answers 400 rather than R2's 422, and
  *    ACCOUNT_DISABLED has two statuses, so those refusals pin the code and a 4xx only;
  *  - A-062 (an OTP-only account sets a first password with no proof) and A-020 (lockout) are not
@@ -977,6 +978,31 @@ describe('resetting a forgotten password', () => {
     expect(
       await prisma.customer.findUniqueOrThrow({ where: { id: session.customerId } }),
     ).toMatchObject({ status: 'CLOSED', email: null, passwordHash: null });
+  });
+
+  it('spends the links mailed to the old address when the email changes (A-212 class)', async () => {
+    const session = await register();
+    expect((await forgotPassword(session.email)).status).toBe(200);
+    const resetLink = await mailedToken(session.email, RESET_MAIL);
+    expect((await asBrowser(session, '/auth/email/send-verification').send({})).status).toBe(200);
+    const confirmLink = await mailedToken(session.email, CONFIRM_MAIL);
+
+    const newEmail = uniqueEmail('moved');
+    const issued = await request(app)
+      .post(`${API}/auth/otp/request`)
+      .send({ email: newEmail, purpose: 'CONTACT_CHANGE' });
+    expect(issued.status, JSON.stringify(issued.body)).toBe(200);
+    const moved = await request(app)
+      .patch(`${API}/auth/me`)
+      .set('Authorization', `Bearer ${session.accessToken}`)
+      .send({ email: newEmail, emailCode: issued.body.data.devCode });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+
+    // Whoever reads the old inbox can no longer reset the account, nor confirm an address on it.
+    expectRefused(await resetPassword(resetLink, NEW_PASSWORD), 'RESET_TOKEN_INVALID');
+    expectRefused(await confirmEmail(confirmLink), 'VERIFY_TOKEN_INVALID');
+    expect((await login(newEmail, PASSWORD)).status).toBe(200);
+    expect((await login(newEmail, NEW_PASSWORD)).status).toBe(401);
   });
 });
 

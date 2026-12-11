@@ -909,13 +909,18 @@ export const customerAuthService = {
     if (phoneChanged) await proveNewContact(input.phone!, input.phoneCode, 'phone');
 
     const now = new Date();
-    const updated = await customerRepository.update(customer.id, {
-      ...(input.name === undefined ? {} : { name: input.name }),
-      ...(emailChanged ? { email, emailVerifiedAt: now } : {}),
-      ...(phoneChanged ? { phone: input.phone, phoneVerifiedAt: now } : {}),
-      ...(input.marketingOptIn === undefined ? {} : { marketingOptIn: input.marketingOptIn }),
-      ...(input.acceptsWhatsapp === undefined ? {} : { acceptsWhatsapp: input.acceptsWhatsapp }),
-    });
+    // A-212 class: a new address spends the links mailed to the old one, with the change.
+    const updated = await customerRepository.updateProfile(
+      customer.id,
+      {
+        ...(input.name === undefined ? {} : { name: input.name }),
+        ...(emailChanged ? { email, emailVerifiedAt: now } : {}),
+        ...(phoneChanged ? { phone: input.phone, phoneVerifiedAt: now } : {}),
+        ...(input.marketingOptIn === undefined ? {} : { marketingOptIn: input.marketingOptIn }),
+        ...(input.acceptsWhatsapp === undefined ? {} : { acceptsWhatsapp: input.acceptsWhatsapp }),
+      },
+      emailChanged,
+    );
 
     void auditService.recordFromRequest(req, {
       action: 'UPDATE',

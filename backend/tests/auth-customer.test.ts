@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { prisma } from '../src/config/prisma';
 import { createApp } from '../src/app';
+import { mailer } from '../src/container';
 import { requireCapability } from '../src/middleware/capability';
 import { otpService } from '../src/modules/auth/otp.service';
 import { passwordService } from '../src/modules/auth/password.service';
@@ -480,6 +481,71 @@ describe('an identifier belongs to whoever proves it (A-001)', () => {
       .post('/api/v1/auth/login')
       .send({ identifier: email, password: PASSWORD });
     expect(login.status).toBe(200);
+  });
+
+  /** The reset link `forgot-password` mails to `email`, as its owner reads it. */
+  async function resetLinkFor(email: string): Promise<string> {
+    const mailed = vi.spyOn(mailer, 'send');
+    const asked = await request(app).post('/api/v1/auth/forgot-password').send({ email });
+    expect(asked.status).toBe(200);
+    const link = mailed.mock.calls
+      .map(([message]) => message)
+      .find((m) => m.to === email)?.devToken;
+    mailed.mockRestore();
+    expect(link).toEqual(expect.any(String));
+    return link!;
+  }
+
+  const resetWith = (token: string, newPassword: string) =>
+    request(app).post('/api/v1/auth/reset-password').send({ token, newPassword });
+  const signIn = (identifier: string, password: string) =>
+    request(app).post('/api/v1/auth/login').send({ identifier, password });
+
+  it('spends the squatter’s reset link when the phone’s owner claims the account (A-212 class)', async () => {
+    const email = `squatter.${unique()}@example.com`;
+    const phone = `9193${unique()}6`.slice(0, 12);
+    await register({ email, phone });
+    // The squatter asks for a reset link to the address they typed: it is theirs.
+    const link = await resetLinkFor(email);
+
+    const owner = await proveByCode(phone);
+    expect(owner.status, JSON.stringify(owner.body)).toBe(200);
+    expect(owner.body.data).toMatchObject({ claimed: true, customer: { email: null } });
+
+    // The link sets no password on the account its address has left ...
+    const reset = await resetWith(link, 'Squatter-Back-In-2027');
+    expect(reset.status).toBe(400);
+    expect(reset.body.error.code).toBe('RESET_TOKEN_INVALID');
+    // ... so the squatter cannot sign in with the owner's number.
+    expect((await signIn(phone, 'Squatter-Back-In-2027')).status).toBe(401);
+  });
+
+  it('spends the links of an address detached from an account with a proven number (A-212 class)', async () => {
+    const phone = `9192${unique()}7`.slice(0, 12);
+    const email = `stray.${unique()}@example.com`;
+    const original = await prisma.customer.create({
+      data: {
+        name: 'Proven Number',
+        email,
+        phone,
+        phoneVerifiedAt: new Date(),
+        passwordHash: await passwordService.hash(PASSWORD),
+        referralCode: `CWT${unique()}`,
+      },
+    });
+    const link = await resetLinkFor(email);
+
+    // The address's owner proves it: it leaves the account, and they get one of their own.
+    const prover = await proveByCode(email);
+    expect(prover.status, JSON.stringify(prover.body)).toBe(200);
+    expect(prover.body.data).toMatchObject({ isNewAccount: true, claimed: false });
+    expect(prover.body.data.customer.id).not.toBe(original.id);
+
+    const reset = await resetWith(link, 'Stranger-Teak-2027');
+    expect(reset.status).toBe(400);
+    expect(reset.body.error.code).toBe('RESET_TOKEN_INVALID');
+    expect((await signIn(phone, 'Stranger-Teak-2027')).status).toBe(401);
+    expect((await signIn(phone, PASSWORD)).status).toBe(200);
   });
 
   it('refuses to create an account without a password', async () => {
