@@ -10,8 +10,9 @@ import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 
 /**
- * AG-1 - customers in the admin: find them (a prefix search on an index for every shape), view one,
- * block and unblock (version-checked, CSRF-protected, audited; blocking ends every session at once).
+ * AG-1 - customers in the admin: find them (an email or a phone from its start, on an index; a name
+ * anywhere in it, BC-61), view one, block and unblock (version-checked, CSRF-protected, audited;
+ * blocking ends every session at once).
  */
 
 const app = createApp();
@@ -166,7 +167,39 @@ describe('the customer directory (AG-1)', () => {
     expect((await as(catalogManager).get('/customers')).status).toBe(403);
   });
 
-  it('searches every shape through an index (EXPLAIN)', async () => {
+  it('finds a customer by any part of the name, a page at a time (BC-61, UX-66)', async () => {
+    // A part no other name holds, inside a word in the middle of each name: never at its start.
+    const part = `mid${randomUUID().slice(0, 6)}`;
+    const made: string[] = [];
+    for (const first of ['Anaya', 'Ishaan', 'Zoya']) {
+      const row = await prisma.customer.create({
+        data: {
+          name: `${first} Ra${part}war`,
+          email: `${first.toLowerCase()}.${part}@example.com`,
+          status: 'ACTIVE',
+        },
+      });
+      made.push(row.id);
+    }
+    const ids = (response: request.Response) =>
+      (response.body.data as AdminCustomerSummaryDto[]).map((row) => row.id);
+
+    // Found in name order, whatever the case typed.
+    const found = await as(orderManager).get(`/customers?q=${part.toUpperCase()}`);
+    expect(found.status, JSON.stringify(found.body)).toBe(200);
+    expect(ids(found)).toEqual(made);
+    expect(found.body.meta).toMatchObject({ page: 1, total: 3, hasNext: false });
+
+    // Bounded by the page asked for (R5).
+    const first = await as(orderManager).get(`/customers?q=${part}&limit=2`);
+    expect(ids(first)).toEqual(made.slice(0, 2));
+    expect(first.body.meta).toMatchObject({ total: 3, totalPages: 2, hasNext: true });
+    const second = await as(orderManager).get(`/customers?q=${part}&limit=2&page=2`);
+    expect(ids(second)).toEqual(made.slice(2));
+    expect(second.body.meta).toMatchObject({ total: 3, hasNext: false });
+  });
+
+  it('searches an email or a phone through an index, and lists the newest without a scan (EXPLAIN)', async () => {
     /** EXPLAIN's columns; Prisma names them positionally (f4 type, f5 possible_keys, f6 key, f11 Extra). */
     const explain = async (sql: string) => {
       const [row] = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(`EXPLAIN ${sql}`);
@@ -209,11 +242,8 @@ describe('the customer directory (AG-1)', () => {
       '`phone` ASC, `id` ASC',
       'Customer_phone_key',
     );
-    await offered(
-      "(`name` LIKE 'Meera%' OR `email` LIKE 'meera%')",
-      '`name` ASC, `id` ASC',
-      'Customer_name_idx',
-    );
+    // A name is matched anywhere in it (BC-61), which no index serves: the page bounds what it
+    // answers, and an index for it is Phase 6's.
 
     // Newest first walks the createdAt index backwards: no filesort, no scan.
     const newest = await explain(

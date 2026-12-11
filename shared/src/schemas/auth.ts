@@ -149,10 +149,10 @@ export const closeAccountSchema = z
 export type CloseAccountInput = z.infer<typeof closeAccountSchema>;
 
 /**
- * AG-1: the admin's customer directory, paginated (R5). `q` is matched from the start: the email
- * when it holds an @, the phone when it is digits (with or without 91), else the name or the
- * email - each on an index. Results follow that field unless `sort` says otherwise; with no `q`,
- * newest first.
+ * AG-1: the admin's customer directory, paginated (R5). `q` is the email from its start when it
+ * holds an @, the phone from its start when it is digits (with or without 91), else any part of the
+ * name (BC-61) or the start of the email. Results follow that field unless `sort` says otherwise;
+ * with no `q`, newest first.
  */
 export const adminCustomerListQuerySchema = listQuerySchema.extend({
   q: z.string().trim().min(2).max(120).optional(),

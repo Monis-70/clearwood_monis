@@ -89,11 +89,11 @@ registry.registerPath({
   tags: ['Admin customers'],
   summary: 'Admin: find customers',
   description:
-    'AG-1, needs `order.customer.read`. `q` is matched from the start: the email when it holds ' +
-    'an @, the phone when it is digits (with or without 91), else the name or the email - each ' +
-    'on an index, results in that field\u2019s order unless `sort` says otherwise; with no `q`, ' +
-    'newest first. Paginated (R5). CLOSED accounts are listed (their orders remain) with no ' +
-    'name or contact.',
+    'AG-1, needs `order.customer.read`. `q` is the email from its start when it holds an @, the ' +
+    'phone from its start when it is digits (with or without 91) - each on an index - else any ' +
+    'part of the name (BC-61; a scan the page bounds) or the start of the email; results in that ' +
+    'field\u2019s order unless `sort` says otherwise; with no `q`, newest first. Paginated (R5). ' +
+    'CLOSED accounts are listed (their orders remain) with no name or contact.',
   security: [{ adminBearer: [] }],
   request: { query: adminCustomerListQuerySchema },
   responses: {

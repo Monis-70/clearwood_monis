@@ -10,16 +10,17 @@ import { updateVersioned } from './versioned';
 /**
  * AG-1 - the admin's customer directory. R1: the only place it talks to Prisma.
  *
- * Every search is a prefix match on an index - the email's and the phone's unique indexes,
- * `Customer_name_idx` - and the unfiltered list walks `Customer_createdAt_idx` backwards, so no
- * request scans the table (EXPLAIN in docs/DB_MIGRATION_PLAN.md section 4k).
+ * An email or a phone search is a prefix match on its unique index, and the unfiltered list walks
+ * `Customer_createdAt_idx` backwards (EXPLAIN in docs/DB_MIGRATION_PLAN.md section 4k). A name
+ * search matches anywhere in the name (BC-61): a leading-wildcard LIKE, which no index serves, so it
+ * reads the table; the page bounds what it answers (R5), and an index for it is Phase 6's.
  */
 
 type SearchField = 'email' | 'phone' | 'name';
 
 /**
- * What `q` is: an email when it holds an @, a phone when it is only digits, else a name or the
- * start of an email. Each branch is a prefix match on an index (two ranges for the last).
+ * What `q` is: an email when it holds an @, a phone when it is only digits, else a part of a name
+ * (anywhere in it, BC-61) or the start of an email. Parameterised by Prisma, like every value.
  */
 export function customerSearch(q: string | undefined): {
   field: SearchField | null;
@@ -48,7 +49,7 @@ export function customerSearch(q: string | undefined): {
   return {
     field: 'name',
     where: {
-      OR: [{ name: { startsWith: value } }, { email: { startsWith: value.toLowerCase() } }],
+      OR: [{ name: { contains: value } }, { email: { startsWith: value.toLowerCase() } }],
     },
   };
 }

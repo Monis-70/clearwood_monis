@@ -220,9 +220,10 @@ Content-Type: application/json
 
 { "email": "{{adminEmail}}", "password": "{{adminNewPassword}}" }
 
-### 17a. AG-1 — the customer directory (order.customer.read). `q` matches from the start: an email
-###      (with an @), a phone (digits, with or without 91) or a name; paginated, newest first
-###      without `q`. Each shape uses an index (DB_MIGRATION_PLAN §4k).
+### 17a. AG-1 — the customer directory (order.customer.read). `q` is an email (with an @) or a phone
+###      (digits, with or without 91), each from its start on an index, else any part of a name
+###      (BC-61: "rao" finds Asha Rao and Sarojini Raote; a scan the page bounds) or the start of an
+###      email; paginated, newest first without `q` (DB_MIGRATION_PLAN §4k).
 # @name directory
 GET {{api}}/admin/customers?q=aarav&limit=20
 Authorization: Bearer {{adminToken}}
