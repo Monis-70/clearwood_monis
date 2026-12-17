@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { promises as fsPromises } from 'node:fs';
 import path from 'node:path';
 
+import type { Prisma } from '@prisma/client';
 import sharp from 'sharp';
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -1124,6 +1125,68 @@ describe('replacing and reprocessing the file of an asset', () => {
     // The old files stay behind as orphans (no row names them), which the garbage report lists.
     expect(after.files).toEqual([...before.keys, ...after.keys].sort());
     for (const key of before.keys) expect(after.keys).not.toContain(key);
+  });
+
+  it("lands a replace that adds renditions beside a reprocess of the asset next to it (S3, F14-10, b732497's class)", async () => {
+    // Two neighbours in MediaVariant's (mediaId, label, format) index, nothing between them.
+    const left = await uploadAs('neighbour-left.png', '#3B5A2F');
+    const right = await uploadAs('neighbour-right.png', '#5A2F3B');
+    expect(
+      await prisma.mediaVariant.count({ where: { mediaId: { gt: left.id, lt: right.id } } }),
+    ).toBe(0);
+    const lockWaits = async (tx: Prisma.TransactionClient) => {
+      const [row] = await tx.$queryRaw<{ n: bigint }[]>`
+        SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w
+        JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+        WHERE l.OBJECT_SCHEMA = DATABASE() AND l.OBJECT_NAME = 'MediaVariant'`;
+      return Number(row?.n ?? 0);
+    };
+    const settles = (pending: request.Test) => {
+      const run = {
+        done: false,
+        answer: Promise.resolve(undefined as unknown as request.Response),
+      };
+      run.answer = pending.then((answer) => {
+        run.done = true;
+        return answer;
+      });
+      return run;
+    };
+    /** Polls until `ready` holds or `limitMs` passes. */
+    const until = async (ready: () => Promise<boolean>, limitMs: number) => {
+      for (const start = Date.now(); Date.now() - start < limitMs;) {
+        if (await ready()) return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    };
+
+    // A transaction of the test's own holds the gap in front of the right asset's first
+    // rendition, where the larger file's new LARGE rendition goes, so the replace stops at that
+    // write with everything before it done; the reprocess of the left asset runs meanwhile; then
+    // the gap is let go and the two meet.
+    let replaced!: ReturnType<typeof settles>;
+    let reprocessed!: ReturnType<typeof settles>;
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM MediaVariant
+          WHERE mediaId = ${right.id} AND label = 'LARGE' AND format = 'PNG' FOR UPDATE`;
+        replaced = settles(replaceWith(right.id, await png(1100, 1100, '#2F3B5A'), 'larger.png'));
+        await until(async () => replaced.done || (await lockWaits(tx)) >= 1, 15_000);
+        reprocessed = settles(reprocess(left.id));
+        await until(async () => reprocessed.done || (await lockWaits(tx)) >= 2, 15_000);
+      },
+      { timeout: 60_000 },
+    );
+    const answers = [await replaced.answer, await reprocessed.answer];
+
+    expect(
+      answers.map((answer) => answer.status),
+      JSON.stringify(answers.map((answer) => answer.body)),
+    ).toEqual([200, 200]);
+    const larger = await prisma.mediaVariant.findMany({ where: { mediaId: right.id } });
+    expect(larger.map((variant) => variant.label)).toContain('LARGE');
+    expect((await stateOf(right.id)).files).toEqual((await stateOf(right.id)).keys);
+    expect((await stateOf(left.id)).files).toEqual((await stateOf(left.id)).keys);
   });
 });
 

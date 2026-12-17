@@ -223,6 +223,12 @@ export const mediaRepository = {
    * attempt or a replace moved the row on, and nothing was written. Otherwise the keys of the
    * renditions it replaced, read in the transaction - so one the rendition backfill added a moment
    * earlier is among them, and goes with the rest.
+   *
+   * F14-10 (b732497's class) - a rendition whose (label, format) stays is updated in place; only a
+   * new one is inserted and only one no longer made is deleted. Deleting a key and inserting it
+   * again made the insert's unique check take next-key locks on the delete-marked row and on the
+   * row after it - the next asset's first rendition - even under READ COMMITTED, so a replace or a
+   * reprocess beside a neighbour's could deadlock with it, and one answered 409 WRITE_CONFLICT.
    */
   completeProcessing(
     id: string,
@@ -237,17 +243,34 @@ export const mediaRepository = {
       });
       if (count !== 1) return null;
 
-      const replaced = await tx.mediaVariant.findMany({
+      const current = await tx.mediaVariant.findMany({
         where: { mediaId: id },
-        select: { path: true },
+        select: { id: true, label: true, format: true, path: true },
       });
-      await tx.mediaVariant.deleteMany({ where: { mediaId: id } });
-      if (variants.length > 0) {
+      const keyOf = (variant: { label: string; format: string }) =>
+        `${variant.label}\u0000${variant.format}`;
+      const held = new Map(current.map((variant) => [keyOf(variant), variant.id]));
+
+      const added: typeof variants = [];
+      for (const variant of variants) {
+        const keptId = held.get(keyOf(variant));
+        if (keptId === undefined) {
+          added.push(variant);
+          continue;
+        }
+        held.delete(keyOf(variant));
+        const { label: _label, format: _format, ...columns } = variant;
+        await tx.mediaVariant.update({ where: { id: keptId }, data: columns });
+      }
+      if (added.length > 0) {
         await tx.mediaVariant.createMany({
-          data: variants.map((variant) => ({ ...variant, mediaId: id })),
+          data: added.map((variant) => ({ ...variant, mediaId: id })),
         });
       }
-      return replaced.map((variant) => variant.path);
+      if (held.size > 0) {
+        await tx.mediaVariant.deleteMany({ where: { id: { in: [...held.values()] } } });
+      }
+      return current.map((variant) => variant.path);
     }, RENDITION_WRITE);
   },
 
