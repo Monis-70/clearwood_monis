@@ -9,10 +9,51 @@ import {
   DEVICE_KINDS,
   DEVICE_VISIBILITIES,
   FAQ_VISIBILITIES,
+  NAVIGATION_ITEM_TYPES,
+  PAGE_ACTIONS,
+  PAGE_PUBLICATION_STATES,
   PAGE_STATUSES,
   PAGE_TYPES,
 } from '../enums';
 import { istInstantSchema, istWindowEndSchema } from '../time';
+import type { JsonValue } from '../types/api';
+import type {
+  AdminAnnouncementDto,
+  AdminBannerDto,
+  AdminFaqDto,
+  AdminHelpArticleDto,
+  AdminNavigationItemDto,
+  AdminNavigationMenuDetailDto,
+  AdminNavigationMenuDto,
+  AdminPageBlockDto,
+  AdminPageDto,
+  AnnouncementDto,
+  BannerDto,
+  BannerStatsDto,
+  CmsMediaDto,
+  ContentSettingsDto,
+  ContentViewDayDto,
+  FaqCategoryDto,
+  FaqDto,
+  HelpArticleDto,
+  HelpArticleSummaryDto,
+  HelpCategoryDto,
+  HelpCategoryNodeDto,
+  HelpCategoryPageDto,
+  HelpOverviewDto,
+  OpeningHoursDto,
+  PageRevisionDto,
+  PublicSettingsDto,
+  PublicStoreDto,
+  PublicTestimonialDto,
+  RenderedBlockDto,
+  RenderedPageDto,
+  SeoMetaDto,
+  SitemapRebuildDto,
+  StoreDto,
+  TestimonialDto,
+} from '../types/cms';
+import { publicImageDtoSchema } from './catalog';
 import { booleanQuerySchema, fitsTextColumn, idSchema, listQuerySchema } from './common';
 import { leadFormKeySchema, versionSchema } from './catalogAdmin';
 
@@ -579,3 +620,575 @@ export const contentSettingsSchema = z
     }
   });
 export type ContentSettingsInput = z.infer<typeof contentSettingsSchema>;
+
+/* ------------------------------------------------------ response DTOs (BC-39) */
+
+/*
+ * BC-39, A-151 - the Zod twins of the CMS, content and settings DTOs (`types/cms.ts`): what each
+ * route answers, field for field. Strict, so a field the API starts sending without its DTO
+ * changing fails the contract tests; the OpenAPI components are built from these.
+ */
+
+const instantDto = z.string().datetime();
+const idDto = z.string().min(1);
+const countDto = z.number().int().min(0);
+const idListDto = z.array(z.string());
+const deletedAtDto = instantDto
+  .nullable()
+  .describe('Deprecated (A-151): always null here, a deleted record is never answered');
+const jsonTextDto = (replacement: string) =>
+  z
+    .string()
+    .nullable()
+    .describe(`Deprecated (A-151): the JSON text of \`${replacement}\`; read that instead`);
+
+export const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
+  z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(jsonValueSchema),
+    z.record(jsonValueSchema),
+  ]),
+);
+
+export const adminPageBlockDtoSchema = z
+  .object({
+    id: idDto,
+    type: z.enum(BLOCK_TYPES),
+    position: z.number().int(),
+    isActive: z.boolean(),
+    deviceVisibility: z.enum(DEVICE_VISIBILITIES),
+    config: z.record(z.unknown()),
+    rawConfig: z.record(z.unknown()).nullable(),
+    startsAt: instantDto.nullable(),
+    endsAt: instantDto.nullable(),
+    anchorId: z.string().nullable(),
+    cssClass: z.string().nullable(),
+    version: countDto,
+  })
+  .strict() satisfies z.ZodType<AdminPageBlockDto>;
+
+export const adminPageDtoSchema = z
+  .object({
+    id: idDto,
+    slug: z.string(),
+    title: z.string(),
+    type: z.enum(PAGE_TYPES),
+    status: z.enum(PAGE_STATUSES),
+    template: z.string().nullable(),
+    excerpt: z.string().nullable(),
+    heroMediaId: z.string().nullable(),
+    ogMediaId: z.string().nullable(),
+    seoTitle: z.string().nullable(),
+    seoDescription: z.string().nullable(),
+    seoKeywords: z.string().nullable(),
+    canonicalUrl: z.string().nullable(),
+    noIndex: z.boolean(),
+    isSystem: z.boolean(),
+    publishedAt: instantDto.nullable(),
+    scheduledAt: instantDto.nullable(),
+    expiresAt: instantDto.nullable(),
+    viewCount: countDto,
+    version: countDto,
+    updatedAt: instantDto,
+    liveSlug: z.string().nullable(),
+    state: z.enum(PAGE_PUBLICATION_STATES),
+    liveFrom: instantDto.nullable(),
+    liveUntil: instantDto.nullable(),
+    hasUnpublishedChanges: z.boolean(),
+    allowedActions: z.array(z.enum(PAGE_ACTIONS)),
+    blocks: z.array(adminPageBlockDtoSchema),
+  })
+  .strict() satisfies z.ZodType<AdminPageDto>;
+
+export const pageRevisionDtoSchema = z
+  .object({
+    id: idDto,
+    version: z.number().int().min(1),
+    editedById: z.string().nullable(),
+    editedByName: z.string().nullable(),
+    note: z.string().nullable(),
+    createdAt: instantDto,
+    isPublished: z.boolean(),
+    isScheduled: z.boolean(),
+  })
+  .strict() satisfies z.ZodType<PageRevisionDto>;
+
+export const cmsMediaDtoSchema = z
+  .object({
+    id: idDto,
+    url: z.string(),
+    width: z.number().int().nullable(),
+    height: z.number().int().nullable(),
+    altText: z.string().nullable(),
+    blurhash: z.string().nullable(),
+    lqip: z.string().nullable(),
+    dominantColorHex: z.string().nullable(),
+    mimeType: z.string(),
+    sources: z.array(
+      z
+        .object({
+          label: z.string(),
+          path: z.string(),
+          url: z.string(),
+          width: z.number().int().nullable(),
+          height: z.number().int().nullable(),
+          format: z.string(),
+          deviceTarget: z.string(),
+        })
+        .strict(),
+    ),
+  })
+  .strict() satisfies z.ZodType<CmsMediaDto>;
+
+export const renderedBlockDtoSchema = z
+  .object({
+    id: idDto,
+    type: z.enum(BLOCK_TYPES),
+    position: z.number().int(),
+    deviceVisibility: z.enum(DEVICE_VISIBILITIES),
+    anchorId: z.string().nullable(),
+    cssClass: z.string().nullable(),
+    config: z.record(z.unknown()),
+    data: z.record(z.unknown()),
+  })
+  .strict() satisfies z.ZodType<RenderedBlockDto>;
+
+export const renderedPageDtoSchema = z
+  .object({
+    id: idDto,
+    slug: z.string(),
+    title: z.string(),
+    type: z.string(),
+    status: z.string(),
+    excerpt: z.string().nullable(),
+    seo: z
+      .object({
+        title: z.string(),
+        description: z.string().nullable(),
+        keywords: z.string().nullable(),
+        canonicalUrl: z.string().nullable(),
+        noIndex: z.boolean(),
+        ogMedia: cmsMediaDtoSchema.nullable(),
+      })
+      .strict(),
+    heroMedia: cmsMediaDtoSchema.nullable(),
+    publishedAt: instantDto.nullable(),
+    updatedAt: instantDto,
+    pricingBasis: z.string(),
+    blocks: z.array(renderedBlockDtoSchema),
+  })
+  .strict() satisfies z.ZodType<RenderedPageDto>;
+
+export const bannerDtoSchema = z
+  .object({
+    id: idDto,
+    name: z.string(),
+    placement: z.enum(BANNER_PLACEMENTS),
+    mediaId: z.string().nullable(),
+    mobileMediaId: z.string().nullable(),
+    media: publicImageDtoSchema.nullable(),
+    mobileMedia: publicImageDtoSchema.nullable(),
+    altText: z.string().nullable(),
+    headline: z.string().nullable(),
+    subheadline: z.string().nullable(),
+    ctaLabel: z.string().nullable(),
+    ctaUrl: z.string().nullable(),
+    ctaStyle: z.string().nullable(),
+    backgroundHex: z.string().nullable(),
+    textHex: z.string().nullable(),
+    position: z.number().int(),
+    deviceVisibility: z.enum(DEVICE_VISIBILITIES),
+  })
+  .strict() satisfies z.ZodType<BannerDto>;
+
+export const adminBannerDtoSchema = z
+  .object({
+    id: idDto,
+    name: z.string(),
+    placement: z.enum(BANNER_PLACEMENTS),
+    mediaId: z.string().nullable(),
+    mobileMediaId: z.string().nullable(),
+    altText: z.string().nullable(),
+    headline: z.string().nullable(),
+    subheadline: z.string().nullable(),
+    ctaLabel: z.string().nullable(),
+    ctaUrl: z.string().nullable(),
+    ctaStyle: z.string().nullable(),
+    backgroundHex: z.string().nullable(),
+    textHex: z.string().nullable(),
+    position: z.number().int(),
+    isActive: z.boolean(),
+    deviceVisibility: z.enum(DEVICE_VISIBILITIES),
+    startsAt: instantDto.nullable(),
+    endsAt: instantDto.nullable(),
+    targetCategoryIds: idListDto,
+    targetCollectionIds: idListDto,
+    targetCategoryIdsJson: jsonTextDto('targetCategoryIds'),
+    targetCollectionIdsJson: jsonTextDto('targetCollectionIds'),
+    impressionCount: countDto,
+    clickCount: countDto,
+    version: countDto,
+    createdAt: instantDto,
+    updatedAt: instantDto,
+    deletedAt: deletedAtDto,
+  })
+  .strict() satisfies z.ZodType<AdminBannerDto>;
+
+export const contentViewDayDtoSchema = z
+  .object({
+    id: idDto,
+    entityType: z.string(),
+    entityId: z.string(),
+    dayKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    viewCount: countDto,
+  })
+  .strict() satisfies z.ZodType<ContentViewDayDto>;
+
+export const bannerStatsDtoSchema = z
+  .object({
+    id: idDto,
+    name: z.string(),
+    impressionCount: countDto,
+    clickCount: countDto,
+    clickThroughBp: countDto,
+    daily: z.array(contentViewDayDtoSchema),
+  })
+  .strict() satisfies z.ZodType<BannerStatsDto>;
+
+const announcementFields = {
+  id: idDto,
+  message: z.string(),
+  linkUrl: z.string().nullable(),
+  linkLabel: z.string().nullable(),
+  backgroundHex: z.string().nullable(),
+  textHex: z.string().nullable(),
+  isDismissible: z.boolean(),
+};
+
+export const announcementDtoSchema = z
+  .object(announcementFields)
+  .strict() satisfies z.ZodType<AnnouncementDto>;
+
+export const adminAnnouncementDtoSchema = z
+  .object({
+    ...announcementFields,
+    startsAt: instantDto.nullable(),
+    endsAt: instantDto.nullable(),
+    isActive: z.boolean(),
+    position: z.number().int(),
+    deviceVisibility: z.enum(DEVICE_VISIBILITIES),
+    version: countDto,
+    createdAt: instantDto,
+    updatedAt: instantDto,
+    deletedAt: deletedAtDto,
+  })
+  .strict() satisfies z.ZodType<AdminAnnouncementDto>;
+
+const testimonialFields = {
+  id: idDto,
+  authorName: z.string(),
+  authorLocation: z.string().nullable(),
+  authorRole: z.string().nullable(),
+  avatarMediaId: z.string().nullable(),
+  quote: z.string(),
+  ratingBp: z.number().int().nullable(),
+  productId: z.string().nullable(),
+  mediaIds: idListDto,
+  mediaIdsJson: jsonTextDto('mediaIds'),
+  isFeatured: z.boolean(),
+  position: z.number().int(),
+  isActive: z.boolean(),
+  capturedAt: instantDto.nullable(),
+  version: countDto,
+  createdAt: instantDto,
+  updatedAt: instantDto,
+  deletedAt: deletedAtDto,
+};
+
+export const testimonialDtoSchema = z
+  .object(testimonialFields)
+  .strict() satisfies z.ZodType<TestimonialDto>;
+
+export const publicTestimonialDtoSchema = z
+  .object({ ...testimonialFields, avatar: publicImageDtoSchema.nullable() })
+  .strict() satisfies z.ZodType<PublicTestimonialDto>;
+
+export const openingHoursDtoSchema = z
+  .object({
+    day: z.enum(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']),
+    opens: z.string(),
+    closes: z.string(),
+    closed: z.boolean(),
+  })
+  .strict() satisfies z.ZodType<OpeningHoursDto>;
+
+const storeFields = {
+  id: idDto,
+  name: z.string(),
+  slug: z.string(),
+  addressLine1: z.string(),
+  addressLine2: z.string().nullable(),
+  city: z.string(),
+  state: z.string(),
+  stateCode: z.string(),
+  pincode: z.string(),
+  phone: z.string().nullable(),
+  email: z.string().nullable(),
+  mapsUrl: z.string().nullable(),
+  latitude: z.number().nullable(),
+  longitude: z.number().nullable(),
+  openingHours: z.array(openingHoursDtoSchema).nullable(),
+  openingHoursJson: jsonTextDto('openingHours'),
+  mediaIds: idListDto,
+  mediaIdsJson: jsonTextDto('mediaIds'),
+  isActive: z.boolean(),
+  position: z.number().int(),
+  isFlagship: z.boolean(),
+  version: countDto,
+  createdAt: instantDto,
+  updatedAt: instantDto,
+  deletedAt: deletedAtDto,
+};
+
+export const storeDtoSchema = z.object(storeFields).strict() satisfies z.ZodType<StoreDto>;
+
+export const publicStoreDtoSchema = z
+  .object({ ...storeFields, images: z.array(publicImageDtoSchema) })
+  .strict() satisfies z.ZodType<PublicStoreDto>;
+
+const navigationMenuFields = {
+  id: idDto,
+  key: z.string(),
+  name: z.string(),
+  isActive: z.boolean(),
+  version: countDto.optional(),
+  createdAt: instantDto,
+  updatedAt: instantDto,
+};
+
+export const adminNavigationMenuDtoSchema = z
+  .object(navigationMenuFields)
+  .strict() satisfies z.ZodType<AdminNavigationMenuDto>;
+
+export const adminNavigationItemDtoSchema = z
+  .object({
+    id: idDto,
+    menuId: idDto,
+    parentId: z.string().nullable(),
+    label: z.string(),
+    type: z.enum(NAVIGATION_ITEM_TYPES),
+    position: z.number().int(),
+    isActive: z.boolean(),
+    isHighlighted: z.boolean(),
+    badgeText: z.string().nullable(),
+    badgeColor: z.string().nullable(),
+    url: z.string().nullable(),
+    categoryId: z.string().nullable(),
+    collectionId: z.string().nullable(),
+    leadFormKey: z.string().nullable(),
+    iconMediaId: z.string().nullable(),
+    menuColumn: z.number().int().nullable(),
+    openInNewTab: z.boolean(),
+    createdAt: instantDto,
+    updatedAt: instantDto,
+    menuVersion: countDto.optional(),
+  })
+  .strict() satisfies z.ZodType<AdminNavigationItemDto>;
+
+export const adminNavigationMenuDetailDtoSchema = z
+  .object({ ...navigationMenuFields, items: z.array(adminNavigationItemDtoSchema) })
+  .strict() satisfies z.ZodType<AdminNavigationMenuDetailDto>;
+
+const faqFields = {
+  id: idDto,
+  faqCategoryId: z.string().nullable(),
+  question: z.string(),
+  answer: z.string(),
+  visibility: z.enum(FAQ_VISIBILITIES),
+  position: z.number().int(),
+  helpfulYes: countDto,
+  helpfulNo: countDto,
+};
+
+export const faqDtoSchema = z.object(faqFields).strict() satisfies z.ZodType<FaqDto>;
+
+export const adminFaqDtoSchema = z
+  .object({
+    ...faqFields,
+    isActive: z.boolean(),
+    targetProductIds: idListDto,
+    targetCategoryIds: idListDto,
+    targetProductIdsJson: jsonTextDto('targetProductIds'),
+    targetCategoryIdsJson: jsonTextDto('targetCategoryIds'),
+    viewCount: countDto,
+    version: countDto,
+    createdAt: instantDto,
+    updatedAt: instantDto,
+    deletedAt: deletedAtDto,
+  })
+  .strict() satisfies z.ZodType<AdminFaqDto>;
+
+export const faqCategoryDtoSchema = z
+  .object({
+    id: idDto,
+    name: z.string(),
+    slug: z.string(),
+    description: z.string().nullable(),
+    iconMediaId: z.string().nullable(),
+    position: z.number().int(),
+    isActive: z.boolean(),
+    version: countDto,
+    createdAt: instantDto,
+    updatedAt: instantDto,
+    deletedAt: deletedAtDto,
+  })
+  .strict() satisfies z.ZodType<FaqCategoryDto>;
+
+const helpCategoryFields = {
+  id: idDto,
+  name: z.string(),
+  slug: z.string(),
+  description: z.string().nullable(),
+  iconMediaId: z.string().nullable(),
+  parentId: z.string().nullable(),
+  path: z.string(),
+  depth: z.number().int().min(0),
+  position: z.number().int(),
+  isActive: z.boolean(),
+  version: countDto,
+  createdAt: instantDto,
+  updatedAt: instantDto,
+  deletedAt: deletedAtDto,
+};
+
+export const helpCategoryDtoSchema = z
+  .object(helpCategoryFields)
+  .strict() satisfies z.ZodType<HelpCategoryDto>;
+
+export const helpCategoryNodeDtoSchema: z.ZodType<HelpCategoryNodeDto> = z
+  .object({
+    ...helpCategoryFields,
+    children: z.lazy(() => z.array(helpCategoryNodeDtoSchema)),
+  })
+  .strict();
+
+export const helpArticleSummaryDtoSchema = z
+  .object({
+    id: idDto,
+    slug: z.string(),
+    title: z.string(),
+    excerpt: z.string().nullable(),
+  })
+  .strict() satisfies z.ZodType<HelpArticleSummaryDto>;
+
+export const helpOverviewDtoSchema = z
+  .object({
+    categories: z.array(helpCategoryNodeDtoSchema),
+    featured: z.array(helpArticleSummaryDtoSchema.extend({ helpCategoryId: idDto }).strict()),
+  })
+  .strict() satisfies z.ZodType<HelpOverviewDto>;
+
+export const helpCategoryPageDtoSchema = z
+  .object({
+    id: idDto,
+    slug: z.string(),
+    name: z.string(),
+    description: z.string().nullable(),
+    children: z.array(helpCategoryDtoSchema),
+    articles: z.array(helpArticleSummaryDtoSchema),
+  })
+  .strict() satisfies z.ZodType<HelpCategoryPageDto>;
+
+export const helpArticleDtoSchema = z
+  .object({
+    id: idDto,
+    slug: z.string(),
+    title: z.string(),
+    excerpt: z.string().nullable(),
+    bodyHtml: z.string(),
+    helpCategoryId: idDto,
+    helpfulYes: countDto,
+    helpfulNo: countDto,
+    seoTitle: z.string().nullable(),
+    seoDescription: z.string().nullable(),
+    publishedAt: instantDto.nullable(),
+    related: z.array(helpArticleSummaryDtoSchema),
+  })
+  .strict() satisfies z.ZodType<HelpArticleDto>;
+
+export const adminHelpArticleDtoSchema = z
+  .object({
+    id: idDto,
+    helpCategoryId: idDto,
+    slug: z.string(),
+    title: z.string(),
+    excerpt: z.string().nullable(),
+    bodyMarkdown: z.string(),
+    bodyHtml: z.string(),
+    status: z.enum(CONTENT_STATUSES),
+    position: z.number().int(),
+    viewCount: countDto,
+    helpfulYes: countDto,
+    helpfulNo: countDto,
+    relatedArticleIds: idListDto,
+    relatedArticleIdsJson: jsonTextDto('relatedArticleIds'),
+    seoTitle: z.string().nullable(),
+    seoDescription: z.string().nullable(),
+    publishedAt: instantDto.nullable(),
+    version: countDto,
+    createdAt: instantDto,
+    updatedAt: instantDto,
+    deletedAt: deletedAtDto,
+  })
+  .strict() satisfies z.ZodType<AdminHelpArticleDto>;
+
+export const contentSettingsDtoSchema = z.record(
+  jsonValueSchema,
+) satisfies z.ZodType<ContentSettingsDto>;
+
+export const publicSettingsDtoSchema = z
+  .object({
+    'order.cancellation_window_hours': z.number().int().min(0).optional(),
+    'fulfilment.return_window_days': z.number().int().min(0).optional(),
+    'checkout.assisted_enquiry_form': z.string().optional(),
+    'shipping.typical_eta_days': z
+      .object({ min: z.number().int(), max: z.number().int() })
+      .strict()
+      .optional(),
+  })
+  .catchall(jsonValueSchema) satisfies z.ZodType<PublicSettingsDto>;
+
+export const seoMetaDtoSchema = z.union([
+  z.object({ found: z.literal(false) }).strict(),
+  z
+    .object({
+      found: z.literal(true),
+      entityType: z.enum(['PAGE', 'PRODUCT', 'CATEGORY', 'COLLECTION', 'HELP_ARTICLE']),
+      title: z.string(),
+      description: z.string().nullable(),
+      canonical: z.string(),
+      noIndex: z.boolean(),
+      robots: z.string(),
+      openGraph: z
+        .object({
+          title: z.string(),
+          description: z.string().nullable(),
+          url: z.string(),
+          type: z.string(),
+          mediaId: z.string().nullable(),
+        })
+        .strict(),
+      twitter: z
+        .object({ card: z.string(), title: z.string(), description: z.string().nullable() })
+        .strict(),
+      jsonLd: z.record(z.unknown()),
+    })
+    .strict(),
+]) satisfies z.ZodType<SeoMetaDto>;
+
+export const sitemapRebuildDtoSchema = z
+  .object({ sections: z.record(countDto) })
+  .strict() satisfies z.ZodType<SitemapRebuildDto>;

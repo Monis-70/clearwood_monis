@@ -15,6 +15,7 @@ export * from './types/fulfilment';
 export * from './types/enquiry';
 export * from './types/dev';
 export * from './types/jobs';
+export * from './types/cms';
 export * from './schemas/common';
 export * from './schemas/catalog';
 export * from './schemas/auth';

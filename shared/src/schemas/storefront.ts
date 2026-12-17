@@ -1,6 +1,20 @@
 import { z } from 'zod';
 
-import { PRODUCT_RELATION_TYPES, PRODUCT_SORTS, SEARCH_ENTITY_TYPES } from '../enums';
+import {
+  PRODUCT_RELATION_TYPES,
+  PRODUCT_SORTS,
+  SEARCH_ENTITY_TYPES,
+  SEARCH_INDEX_JOB_STATUSES,
+} from '../enums';
+import type {
+  SearchDocumentDto,
+  SearchDocumentInspectionDto,
+  SearchIndexJobDto,
+  SearchReindexCountsDto,
+  SearchReindexResultDto,
+  StoredSearchDocumentDto,
+  SynonymDto,
+} from '../types/storefront';
 
 import { collectionRulesSchema } from './catalogAdmin';
 import {
@@ -10,6 +24,7 @@ import {
   paginationQuerySchema,
   slugSchema,
 } from './common';
+import { jobErrorDtoSchema, jobProgressDtoSchema } from './jobs';
 
 /**
  * Prompt 7 request contracts. R2 — nothing reaches a service without passing through here first,
@@ -250,3 +265,103 @@ export const analyticsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 export type AnalyticsQuery = z.infer<typeof analyticsQuerySchema>;
+
+/* ------------------------------------------------ admin search answers (BC-39) */
+
+/*
+ * BC-39, A-151 - the Zod twins of the search module's admin DTOs (`types/storefront.ts`): strict,
+ * so a field the API starts sending without its DTO changing fails the contract tests.
+ */
+
+const searchInstant = z.string().datetime();
+const searchCount = z.number().int().min(0);
+
+export const synonymDtoSchema = z
+  .object({
+    term: z.string(),
+    synonyms: z.array(z.string()),
+    isTwoWay: z.boolean(),
+    isActive: z.boolean(),
+    note: z.string().nullable(),
+    updatedAt: searchInstant,
+  })
+  .strict() satisfies z.ZodType<SynonymDto>;
+
+const searchDocumentFields = {
+  entityType: z.enum(SEARCH_ENTITY_TYPES),
+  entityId: z.string(),
+  title: z.string(),
+  subtitle: z.string().nullable(),
+  bodyText: z.string(),
+  keywordsText: z.string(),
+  brandText: z.string().nullable(),
+  categoryText: z.string(),
+  attributeText: z.string(),
+  sku: z.string().nullable(),
+  slug: z.string(),
+  locale: z.string(),
+  minPricePaise: z.number().int().nullable(),
+  maxPricePaise: z.number().int().nullable(),
+  inStock: z.boolean(),
+  isActive: z.boolean(),
+  popularityScore: z.number().int(),
+  boostScore: z.number().int(),
+  checksum: z.string(),
+};
+
+export const searchDocumentDtoSchema = z
+  .object(searchDocumentFields)
+  .strict() satisfies z.ZodType<SearchDocumentDto>;
+
+export const storedSearchDocumentDtoSchema = z
+  .object({ ...searchDocumentFields, id: z.string(), indexedAt: searchInstant })
+  .strict() satisfies z.ZodType<StoredSearchDocumentDto>;
+
+export const searchDocumentInspectionDtoSchema = z
+  .object({
+    stored: storedSearchDocumentDtoSchema.nullable(),
+    rebuilt: searchDocumentDtoSchema.nullable(),
+  })
+  .strict() satisfies z.ZodType<SearchDocumentInspectionDto>;
+
+export const searchReindexCountsDtoSchema = z
+  .object({
+    total: searchCount,
+    processed: searchCount,
+    written: searchCount,
+    deleted: searchCount,
+    failed: searchCount,
+  })
+  .strict() satisfies z.ZodType<SearchReindexCountsDto>;
+
+export const searchReindexResultDtoSchema = searchReindexCountsDtoSchema
+  .extend({
+    errors: z.array(z.string()),
+    entities: z.record(z.enum(SEARCH_ENTITY_TYPES), searchReindexCountsDtoSchema),
+  })
+  .strict() satisfies z.ZodType<SearchReindexResultDto>;
+
+/**
+ * `SearchIndexJobDto`: the job form's fields are always sent since Phases 4-5; `result` is the
+ * job's result (a `SearchReindexResultDto` once it ends), and null on a row from before the job
+ * form (A-132).
+ */
+export const searchIndexJobDtoSchema = z
+  .object({
+    id: idSchema,
+    status: z.enum(SEARCH_INDEX_JOB_STATUSES),
+    entityType: z.enum(SEARCH_ENTITY_TYPES).nullable(),
+    isFull: z.boolean(),
+    total: searchCount,
+    processed: searchCount,
+    failed: searchCount,
+    startedAt: searchInstant.nullable(),
+    finishedAt: searchInstant.nullable(),
+    errors: z.array(z.string()),
+    kind: z.literal('search.reindex'),
+    queuedAt: searchInstant,
+    progress: jobProgressDtoSchema.nullable(),
+    result: z.unknown(),
+    error: jobErrorDtoSchema.nullable(),
+  })
+  .strict() satisfies z.ZodType<SearchIndexJobDto>;

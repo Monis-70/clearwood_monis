@@ -458,6 +458,77 @@ export interface SearchIndexJobDto {
   error?: JobErrorDto | null;
 }
 
+/** A search synonym (`/admin/search/synonyms`; BC-39, A-151). */
+export interface SynonymDto {
+  term: string;
+  synonyms: string[];
+  isTwoWay: boolean;
+  isActive: boolean;
+  note: string | null;
+  updatedAt: string;
+}
+
+/** A search document: what the index holds for one entity, or what it would be rebuilt as. */
+export interface SearchDocumentDto {
+  entityType: SearchEntityType;
+  entityId: string;
+  title: string;
+  subtitle: string | null;
+  bodyText: string;
+  keywordsText: string;
+  brandText: string | null;
+  categoryText: string;
+  attributeText: string;
+  sku: string | null;
+  slug: string;
+  locale: string;
+  minPricePaise: number | null;
+  maxPricePaise: number | null;
+  inStock: boolean;
+  isActive: boolean;
+  popularityScore: number;
+  boostScore: number;
+  checksum: string;
+}
+
+/** A stored document also says when it was written. */
+export interface StoredSearchDocumentDto extends SearchDocumentDto {
+  id: string;
+  indexedAt: string;
+}
+
+/**
+ * `GET /admin/catalog/products/{id}/search-document`: what the index holds for the product, and
+ * what a rebuild would write now (a checksum that differs means the text drifted); either is null
+ * when there is none (not indexed; not searchable).
+ */
+export interface SearchDocumentInspectionDto {
+  stored: StoredSearchDocumentDto | null;
+  rebuilt: SearchDocumentDto | null;
+}
+
+/** What a search rebuild did for one entity type (BC-71). */
+export interface SearchReindexCountsDto {
+  /** Entities that qualified when the rebuild began. */
+  total: number;
+  /** Entities it went through: written, already current, or failed. */
+  processed: number;
+  /** Documents it wrote (an unchanged one is skipped unless the rebuild is full). */
+  written: number;
+  /** Documents it removed because their entity no longer qualifies (A-054). */
+  deleted: number;
+  /** Entities whose document could not be built or written; they keep the one they had. */
+  failed: number;
+}
+
+/** The `result` of a `search.reindex` job and of its `SearchIndexJobDto` (A-054, BC-71). */
+export interface SearchReindexResultDto extends SearchReindexCountsDto {
+  /** The failed entities, each with why (at most fifty). */
+  errors: string[];
+  /** The same counts per entity type rebuilt. */
+  entities: Partial<Record<SearchEntityType, SearchReindexCountsDto>>;
+}
+
 export interface RelatedQuery {
   type?: ProductRelationType;
   limit?: number;
