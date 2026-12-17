@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import sharp from 'sharp';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -457,6 +458,12 @@ describe.each<
         destroy() {
           /* nothing to release in the fake */
         },
+        // What lib-storage's single PUT (`putStream`) reads from its client beside `send`.
+        config: {
+          requestHandler: undefined,
+          forcePathStyle: false,
+          endpoint: async () => ({ hostname: 's3.ap-south-1.amazonaws.com', protocol: 'https:' }),
+        },
       };
 
       const driver = new S3StorageDriver({
@@ -534,6 +541,30 @@ describe.each<
     await expect(driver.put('../escape.png', Buffer.from('x'))).rejects.toThrow();
   });
 
+  it('streams a put and a get, moves and deletes an object, and answers a missing one as missing', async () => {
+    const key = 'parity/2026/02/stream.png';
+    const moved = 'parity/2026/02/moved.png';
+    const body = await png(24, 24);
+
+    const stored = await driver.putStream(key, Readable.from(body), { contentType: 'image/png' });
+    expect(stored).toMatchObject({ key, size: body.length });
+
+    const chunks: Buffer[] = [];
+    for await (const chunk of await driver.getStream(key)) {
+      chunks.push(Buffer.from(chunk as Uint8Array));
+    }
+    expect(Buffer.concat(chunks).equals(body)).toBe(true);
+
+    await driver.move(key, moved);
+    expect(await driver.exists(key)).toBe(false);
+    expect((await driver.stat(moved))?.size).toBe(body.length);
+
+    await driver.delete(moved);
+    expect(await driver.exists(moved)).toBe(false);
+    expect(await driver.stat(moved)).toBeNull();
+    expect((await driver.list('parity-never-written/')).keys).toEqual([]);
+  });
+
   it('calls a store that cannot work unavailable - 503 with Retry-After - and nothing else (S5)', async () => {
     failNextWrite();
     const failure = await driver
@@ -555,6 +586,46 @@ describe.each<
     await expect(driver.get('parity/2026/01/never-written.png')).rejects.not.toMatchObject({
       code: 'STORAGE_UNAVAILABLE',
     });
+  });
+});
+
+describe('the S3 driver signs what a browser may fetch or upload (no network)', () => {
+  const driver = new S3StorageDriver({
+    bucket: 'clearwood-test',
+    region: 'ap-south-1',
+    prefix: '',
+    publicBaseUrl: 'https://cdn.example.test',
+    acl: 'private',
+    forcePathStyle: false,
+    accessKeyId: 'local-fake-key',
+    secretAccessKey: 'local-fake-secret',
+    defaultSignedTtlSeconds: 300,
+  });
+
+  it('presigns an upload of the normalised key for the time asked, to be stored encrypted', async () => {
+    const upload = await driver.presignedUploadUrl('uploads/2026/01/sofa.png', 'image/png', 120);
+    const url = new URL(upload.url);
+
+    expect(upload.key).toBe('uploads/2026/01/sofa.png');
+    expect(url.pathname).toBe('/uploads/2026/01/sofa.png');
+    expect(url.searchParams.get('X-Amz-Expires')).toBe('120');
+    expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
+    // The browser must send these, or S3 refuses the signed request.
+    expect(upload.headers).toEqual({
+      'Content-Type': 'image/png',
+      'x-amz-server-side-encryption': 'AES256',
+    });
+    await expect(driver.presignedUploadUrl('../escape.png', 'image/png')).rejects.toThrow();
+  });
+
+  it('signs a read for the default time unless asked for another', async () => {
+    const byDefault = new URL(await driver.signedUrl('documents/2026/inv.pdf'));
+    const short = new URL(await driver.signedUrl('documents/2026/inv.pdf', 60));
+
+    expect(byDefault.pathname).toBe('/documents/2026/inv.pdf');
+    expect(byDefault.searchParams.get('X-Amz-Expires')).toBe('300');
+    expect(short.searchParams.get('X-Amz-Expires')).toBe('60');
+    expect(short.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
   });
 });
 

@@ -23,7 +23,9 @@ import { passwordService } from '../src/modules/auth/password.service';
 import { STOREFRONT_CACHE_PREFIXES } from '../src/modules/catalog-admin/catalogCache.service';
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { listingReconciler } from '../src/modules/storefront/listingReconciler.service';
+import { popularityService } from '../src/modules/storefront/popularity.service';
 import { maintenanceTaskRepository } from '../src/repositories/maintenanceTask.repository';
+import { storefrontRepository } from '../src/repositories/storefront.repository';
 
 import { Shopper, placeAndPayOrder, placeOnlineOrder } from './helpers/paidOrder';
 import { setStockForProduct } from './helpers/stock';
@@ -434,6 +436,24 @@ describe('the job runner (A-028)', () => {
     expect(after).toMatchObject({ leaseOwner: null, lastError: null });
     expect(JSON.parse(after.lastResultJson!)).toEqual({ updated: stats });
     expect(after.nextRunAt!.getTime()).toBeGreaterThan(Date.now() + 86_000_000);
+  });
+
+  it("seeds a stat row for each indexable product that has none, once, and drops the listings it sorted (the seed's backfill)", async () => {
+    const [productId] = await storefrontRepository.listIndexableIds();
+    expect(productId).toBeDefined();
+    await prisma.productStat.deleteMany({ where: { productId } });
+    const listing = `${STOREFRONT_CACHE_PREFIXES.listing}backfill-probe`;
+    await cache.set(listing, { stale: true }, 300);
+
+    expect(await popularityService.backfill()).toBeGreaterThanOrEqual(1);
+    const stat = await prisma.productStat.findUniqueOrThrow({ where: { productId } });
+    expect(stat.popularityScore).toBe(0);
+    expect(await cache.get(listing)).toBeNull();
+
+    // Every indexable product has its row now: nothing to seed, and the grids stay cached.
+    await cache.set(listing, { stale: true }, 300);
+    expect(await popularityService.backfill()).toBe(0);
+    expect(await cache.get(listing)).toEqual({ stale: true });
   });
 
   it("answers the admin's popularity click 409 beside a running recompute, and runs it once free (A-187)", async () => {
