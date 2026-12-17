@@ -118,7 +118,9 @@ X-CSRF-Token: {{csrf}}
 ### 13. The current gallery links for that product
 GET {{api}}/admin/products/{{productId}}/media
 
-### 14. Reorder the gallery (positions are rewritten in the order given)
+### 14. Reorder the gallery (positions are rewritten in the order given). A-261: at most 200 items
+### per request (`PRODUCT_MEDIA_REORDER_MAX` in shared); a longer list is 422 VALIDATION_ERROR on
+### `items` (code too_big, maximum 200) and moves nothing.
 PATCH {{api}}/admin/products/{{productId}}/media/reorder
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}

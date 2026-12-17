@@ -142,8 +142,17 @@ export const productMediaUpdateSchema = z
   .refine((value) => Object.keys(value).length > 0, 'nothing to update');
 export type ProductMediaUpdateInput = z.infer<typeof productMediaUpdateSchema>;
 
+/**
+ * A-261 (S7) - the most items one gallery reorder may list. The reorder checks and writes each of
+ * them under the product's lock, so a longer list would hold that lock for as long as it takes.
+ */
+export const PRODUCT_MEDIA_REORDER_MAX = 200;
+
 export const productMediaReorderSchema = z.object({
-  items: z.array(z.object({ id: idSchema, position: z.number().int().min(0).max(999) })).min(1),
+  items: z
+    .array(z.object({ id: idSchema, position: z.number().int().min(0).max(999) }))
+    .min(1)
+    .max(PRODUCT_MEDIA_REORDER_MAX),
 });
 export type ProductMediaReorderInput = z.infer<typeof productMediaReorderSchema>;
 

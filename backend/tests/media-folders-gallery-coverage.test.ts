@@ -1008,4 +1008,31 @@ describe("a product's gallery", () => {
       }),
     ]);
   });
+
+  it('refuses a reorder of more than 200 items on items, and moves nothing (A-261)', async () => {
+    const [item] = await attached([{ mediaId: (await asset()).id, position: 14 }]);
+    const list = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({ id: item!.id, position: 100 + index }));
+
+    const refused = await write('patch', `/products/${productId}/media/reorder`, {
+      items: list(201),
+    });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error.code).toBe('VALIDATION_ERROR');
+    expect(refused.body.error.details).toEqual([
+      expect.objectContaining({ path: 'items', code: 'too_big', type: 'array', maximum: 200 }),
+    ]);
+    expect(
+      (await prisma.productMedia.findUniqueOrThrow({ where: { id: item!.id } })).position,
+    ).toBe(14);
+
+    // The cap itself is a list the reorder takes: the last position given wins.
+    const accepted = await write('patch', `/products/${productId}/media/reorder`, {
+      items: list(200),
+    });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    expect(
+      (await prisma.productMedia.findUniqueOrThrow({ where: { id: item!.id } })).position,
+    ).toBe(299);
+  });
 });
