@@ -68,14 +68,6 @@ async function completeAndAnnounce(tx: OutboxTx, productId: string, reason: stri
   await catalogOutbox.product(tx, productId, reason);
 }
 
-/**
- * For a write made of several steps (create, categories, specs, duplicate): its last write, the
- * completeness refresh, carries the announcement, so the document is built from every step.
- */
-function finishWrite(productId: string, reason: string): Promise<void> {
-  return runInTransaction((tx) => completeAndAnnounce(tx, productId, reason));
-}
-
 /** Fields that describe *this* product instance rather than its configuration. */
 const NON_COPYABLE = [
   'id',
@@ -1127,6 +1119,8 @@ export const productAdminService = {
     const sku = await nextFreeSku(input.sku ?? `${source.sku}-COPY`);
     const name = input.name ?? `${source.name} (copy)`;
     const slug = await ensureUniqueSlug(productRepository, slugify(input.slug ?? name));
+    // A-099: as a create does, a slug a redirect still holds for another product is refused.
+    await slugRedirectService.assertSlugFree('PRODUCT', slug, null);
 
     // Read the row without relations: a relation key (even a null one) would turn the create into
     // a checked write and reject the scalar foreign keys we want to copy verbatim.
@@ -1138,105 +1132,111 @@ export const productAdminService = {
       copyable[key] = value;
     }
 
-    const created = await prisma.product.create({
-      data: {
-        ...(copyable as Prisma.ProductUncheckedCreateInput),
-        sku,
-        slug,
-        name,
-        status: 'DRAFT',
-        publishedAt: null,
-        lastPublishedAt: null,
-        publishBlockersJson: null,
-        completenessScore: 0,
-        soldCount: 0,
-        ratingCount: 0,
-        ratingAvgBp: 0,
-        version: 0,
-      },
-      select: { id: true },
-    });
+    const adjustments = input.includePriceAdjustments
+      ? await prisma.priceAdjustment.findMany({ where: { productId: id, deletedAt: null } })
+      : [];
 
-    if (source.categories.length > 0) {
-      await prisma.productCategory.createMany({
-        data: source.categories.map((row) => ({
-          productId: created.id,
-          categoryId: row.categoryId,
-          isPrimary: row.isPrimary,
-          primaryMark: mark(row.isPrimary),
-          position: row.position,
-        })),
-      });
-    }
-
-    for (const row of source.attributeValues) {
-      await prisma.productAttributeValue.create({
+    // A-099: the copy, every part of it, its completeness and its announcement are one
+    // transaction: a failure anywhere leaves no half-copied draft, so a retry makes exactly one.
+    const created = await runInTransaction(async (tx) => {
+      const copy = await tx.product.create({
         data: {
-          productId: created.id,
-          attributeId: row.attributeId,
-          attributeValueId: row.attributeValueId,
-          valueText: row.valueText,
-          valueNumber: row.valueNumber,
-          valueBoolean: row.valueBoolean,
-          position: row.position,
+          ...(copyable as Prisma.ProductUncheckedCreateInput),
+          sku,
+          slug,
+          name,
+          status: 'DRAFT',
+          publishedAt: null,
+          lastPublishedAt: null,
+          publishBlockersJson: null,
+          completenessScore: 0,
+          soldCount: 0,
+          ratingCount: 0,
+          ratingAvgBp: 0,
+          version: 0,
         },
+        select: { id: true },
       });
-    }
 
-    const variantIdMap = new Map<string, string>();
-
-    if (input.includeVariants) {
-      for (const variant of source.variants) {
-        const variantSku = await nextFreeVariantSku(`${variant.sku}-COPY`);
-        const copy = await prisma.productVariant.create({
-          data: {
-            productId: created.id,
-            sku: variantSku,
-            name: variant.name,
-            pricePaise: variant.pricePaise,
-            compareAtPricePaise: variant.compareAtPricePaise,
-            costPricePaise: variant.costPricePaise,
-            weightGrams: variant.weightGrams,
-            barcode: null,
-            position: variant.position,
-            isDefault: variant.isDefault,
-            defaultMark: mark(variant.isDefault),
-            // Keys depend only on the options, so the copy's are as unique as the source's.
-            combinationKey: variant.combinationKey,
-            isActive: variant.isActive,
-            // Stock belongs to the original: the copy starts empty and gets its own ledger.
-            stockQty: 0,
-            reservedQty: 0,
-            stockStatus: variant.allowBackorder ? 'PREORDER' : 'OUT_OF_STOCK',
-            lowStockThreshold: variant.lowStockThreshold,
-            allowBackorder: variant.allowBackorder,
-            leadTimeDays: variant.leadTimeDays,
-            lengthMm: variant.lengthMm,
-            widthMm: variant.widthMm,
-            heightMm: variant.heightMm,
-          },
-          select: { id: true },
+      if (source.categories.length > 0) {
+        await tx.productCategory.createMany({
+          data: source.categories.map((row) => ({
+            productId: copy.id,
+            categoryId: row.categoryId,
+            isPrimary: row.isPrimary,
+            primaryMark: mark(row.isPrimary),
+            position: row.position,
+          })),
         });
+      }
 
-        variantIdMap.set(variant.id, copy.id);
+      if (source.attributeValues.length > 0) {
+        await tx.productAttributeValue.createMany({
+          data: source.attributeValues.map((row) => ({
+            productId: copy.id,
+            attributeId: row.attributeId,
+            attributeValueId: row.attributeValueId,
+            valueText: row.valueText,
+            valueNumber: row.valueNumber,
+            valueBoolean: row.valueBoolean,
+            position: row.position,
+          })),
+        });
+      }
 
-        if (variant.attributeValues.length > 0) {
-          await prisma.variantAttributeValue.createMany({
-            data: variant.attributeValues.map((row) => ({
-              variantId: copy.id,
-              attributeId: row.attributeId,
-              attributeValueId: row.attributeValueId,
-            })),
+      const variantIdMap = new Map<string, string>();
+
+      if (input.includeVariants) {
+        for (const variant of source.variants) {
+          const variantSku = await nextFreeVariantSku(`${variant.sku}-COPY`, tx);
+          const variantCopy = await tx.productVariant.create({
+            data: {
+              productId: copy.id,
+              sku: variantSku,
+              name: variant.name,
+              pricePaise: variant.pricePaise,
+              compareAtPricePaise: variant.compareAtPricePaise,
+              costPricePaise: variant.costPricePaise,
+              weightGrams: variant.weightGrams,
+              barcode: null,
+              position: variant.position,
+              isDefault: variant.isDefault,
+              defaultMark: mark(variant.isDefault),
+              // Keys depend only on the options, so the copy's are as unique as the source's.
+              combinationKey: variant.combinationKey,
+              isActive: variant.isActive,
+              // Stock belongs to the original: the copy starts empty and gets its own ledger.
+              stockQty: 0,
+              reservedQty: 0,
+              stockStatus: variant.allowBackorder ? 'PREORDER' : 'OUT_OF_STOCK',
+              lowStockThreshold: variant.lowStockThreshold,
+              allowBackorder: variant.allowBackorder,
+              leadTimeDays: variant.leadTimeDays,
+              lengthMm: variant.lengthMm,
+              widthMm: variant.widthMm,
+              heightMm: variant.heightMm,
+            },
+            select: { id: true },
           });
+
+          variantIdMap.set(variant.id, variantCopy.id);
+
+          if (variant.attributeValues.length > 0) {
+            await tx.variantAttributeValue.createMany({
+              data: variant.attributeValues.map((row) => ({
+                variantId: variantCopy.id,
+                attributeId: row.attributeId,
+                attributeValueId: row.attributeValueId,
+              })),
+            });
+          }
         }
       }
-    }
 
-    if (input.includeMedia) {
-      for (const row of source.media) {
-        await prisma.productMedia.create({
-          data: {
-            productId: created.id,
+      if (input.includeMedia && source.media.length > 0) {
+        await tx.productMedia.createMany({
+          data: source.media.map((row) => ({
+            productId: copy.id,
             mediaId: row.mediaId,
             role: row.role,
             primaryMark: mark(row.role === 'PRIMARY'),
@@ -1245,31 +1245,21 @@ export const productAdminService = {
             deviceTarget: row.deviceTarget,
             attributeValueId: row.attributeValueId,
             variantId: row.variantId ? (variantIdMap.get(row.variantId) ?? null) : null,
-          },
-        });
-        await mediaUsageService.attach({
-          mediaId: row.mediaId,
-          usageType: 'PRODUCT',
-          entityId: created.id,
+          })),
         });
       }
-    }
 
-    if (input.includeRelations && source.relations.length > 0) {
-      await prisma.productRelation.createMany({
-        data: source.relations.map((row) => ({
-          productId: created.id,
-          relatedProductId: row.relatedProductId,
-          type: row.type,
-          position: row.position,
-        })),
-      });
-    }
+      if (input.includeRelations && source.relations.length > 0) {
+        await tx.productRelation.createMany({
+          data: source.relations.map((row) => ({
+            productId: copy.id,
+            relatedProductId: row.relatedProductId,
+            type: row.type,
+            position: row.position,
+          })),
+        });
+      }
 
-    if (input.includePriceAdjustments) {
-      const adjustments = await prisma.priceAdjustment.findMany({
-        where: { productId: id, deletedAt: null },
-      });
       for (const adjustment of adjustments) {
         const {
           id: _id,
@@ -1278,17 +1268,29 @@ export const productAdminService = {
           version: _version,
           ...rest
         } = adjustment;
-        await prisma.priceAdjustment.create({
+        await tx.priceAdjustment.create({
           data: {
             ...rest,
-            productId: created.id,
+            productId: copy.id,
             variantId: rest.variantId ? (variantIdMap.get(rest.variantId) ?? null) : null,
           },
         });
       }
-    }
 
-    await finishWrite(created.id, 'duplicate');
+      await completeAndAnnounce(tx, copy.id, 'duplicate');
+      return copy;
+    }, LINKS_WRITE);
+
+    // The usage ledger follows the committed copy (it is not part of the catalogue write).
+    if (input.includeMedia) {
+      for (const row of source.media) {
+        await mediaUsageService.attach({
+          mediaId: row.mediaId,
+          usageType: 'PRODUCT',
+          entityId: created.id,
+        });
+      }
+    }
     await catalogCacheService.invalidateProduct();
 
     return this.get(created.id);
@@ -1372,11 +1374,14 @@ async function nextFreeSku(base: string): Promise<string> {
   return candidate;
 }
 
-async function nextFreeVariantSku(base: string): Promise<string> {
+async function nextFreeVariantSku(
+  base: string,
+  client: Prisma.TransactionClient = prisma,
+): Promise<string> {
   let candidate = base;
   let suffix = 2;
 
-  while ((await prisma.productVariant.count({ where: { sku: candidate } })) > 0) {
+  while ((await client.productVariant.count({ where: { sku: candidate } })) > 0) {
     candidate = `${base}-${suffix}`;
     suffix += 1;
   }

@@ -97,6 +97,11 @@ beforeAll(async () => {
   sofasId = (await prisma.category.findFirstOrThrow({ where: { slug: 'sofas' } })).id;
 });
 
+// A spy one test left behind (a failed assertion before its own restore) never reaches the next.
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 afterAll(async () => {
   await prisma.productRelation.deleteMany({
     where: {
@@ -145,6 +150,15 @@ async function createProduct(
   expect(response.status).toBe(201);
   createdProductIds.push(response.body.data.id);
   return response.body.data;
+}
+
+/** A-099 - fails a write at its last step, the announcement written in its own transaction. */
+function failAnnouncing(reason: string): void {
+  const announce = catalogOutbox.product.bind(catalogOutbox);
+  vi.spyOn(catalogOutbox, 'product').mockImplementation(async (tx, productId, why) => {
+    if (why === reason) throw new Error(`injected failure: ${reason}`);
+    return announce(tx, productId, why);
+  });
 }
 
 describe('optimistic locking', () => {
@@ -701,19 +715,6 @@ describe('publishing', () => {
 });
 
 describe('a product write of several steps is one transaction (A-099)', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  /** Fails a write at its last step, the announcement written in its own transaction. */
-  function failAnnouncing(reason: string): void {
-    const announce = catalogOutbox.product.bind(catalogOutbox);
-    vi.spyOn(catalogOutbox, 'product').mockImplementation(async (tx, productId, why) => {
-      if (why === reason) throw new Error(`injected failure: ${reason}`);
-      return announce(tx, productId, why);
-    });
-  }
-
   const linksOf = (productId: string) =>
     prisma.productCategory.findMany({
       where: { productId },
@@ -896,6 +897,68 @@ describe('duplicate', () => {
     expect(
       (await prisma.productVariant.findFirstOrThrow({ where: { productId: source.id } })).stockQty,
     ).toBe(12);
+  });
+
+  it('refuses a slug a redirect still holds for another product, on slug (A-099)', async () => {
+    const renamed = await createProduct({ name: 'Oak Table Original' });
+    const moved = await as(catalogManager)
+      .patch(`/api/v1/admin/catalog/products/${renamed.id}`)
+      .send({ slug: `${renamed.slug}-v2`, version: renamed.version });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    const other = await createProduct({ name: 'Oak Table Other' });
+
+    const response = await as(catalogManager)
+      .post(`/api/v1/admin/catalog/products/${other.id}/duplicate`)
+      .send({ slug: renamed.slug });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(response.body.error).toMatchObject({
+      code: 'SLUG_REDIRECT_CONFLICT',
+      details: { slug: renamed.slug, redirectsTo: `${renamed.slug}-v2`, field: 'slug' },
+    });
+    expect(await prisma.product.count({ where: { slug: renamed.slug } })).toBe(0);
+    expect(await prisma.product.count({ where: { sku: `${other.sku}-COPY` } })).toBe(0);
+  });
+
+  it('leaves no half-copied draft when a duplicate fails at its last step, and a retry makes one (A-099)', async () => {
+    const media = await prisma.media.findFirstOrThrow({
+      where: { status: 'READY', deletedAt: null, kind: 'IMAGE' },
+    });
+    const source = await createProduct({ name: 'Half Copied Source', primaryCategoryId: sofasId });
+    const variant = await prisma.productVariant.create({
+      data: { productId: source.id, sku: `${source.sku}-A` },
+    });
+    await prisma.productMedia.create({
+      data: { productId: source.id, mediaId: media.id, role: 'PRIMARY', primaryMark: true },
+    });
+    const copies = () => prisma.product.count({ where: { sku: `${source.sku}-COPY` } });
+
+    failAnnouncing('duplicate');
+    const failed = await as(catalogManager)
+      .post(`/api/v1/admin/catalog/products/${source.id}/duplicate`)
+      .send({});
+    expect(failed.status, JSON.stringify(failed.body)).toBe(500);
+    expect(await copies()).toBe(0);
+    expect(await prisma.productVariant.count({ where: { sku: `${variant.sku}-COPY` } })).toBe(0);
+
+    vi.restoreAllMocks();
+    const retried = await as(catalogManager)
+      .post(`/api/v1/admin/catalog/products/${source.id}/duplicate`)
+      .send({});
+    expect(retried.status, JSON.stringify(retried.body)).toBe(201);
+    createdProductIds.push(retried.body.data.id);
+    expect(await copies()).toBe(1);
+    expect(retried.body.data).toMatchObject({
+      sku: `${source.sku}-COPY`,
+      primaryCategoryId: sofasId,
+      variantCount: 1,
+      mediaCount: 1,
+    });
+    expect(
+      await prisma.mediaUsage.count({
+        where: { mediaId: media.id, usageType: 'PRODUCT', entityId: retried.body.data.id },
+      }),
+    ).toBe(1);
   });
 });
 

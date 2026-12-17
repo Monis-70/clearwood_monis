@@ -117,7 +117,10 @@ Idempotency-Key: demo-product-0001
   "basePricePaise": 4599900
 }
 
-### 13. Categories (the parent "All X" bucket is added automatically)
+### 13. Categories (the parent "All X" bucket is added automatically). A-099: the links, the
+### completeness they move and the announcement are one transaction under the product's lock (READ
+### COMMITTED), so writes on different products never deadlock and a failure changes nothing; a
+### create with `primaryCategoryId` writes the product and its links the same way.
 PUT {{api}}/admin/catalog/products/{{productId}}/categories
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
@@ -231,7 +234,10 @@ X-CSRF-Token: {{csrf}}
 POST {{api}}/admin/catalog/products/{{productId}}/publish
 X-CSRF-Token: {{csrf}}
 
-### 24. Duplicate it. New SKU and slug, DRAFT, no stock and no sales history.
+### 24. Duplicate it. New SKU and slug, DRAFT, no stock and no sales history. A-099: one transaction,
+### so a failure leaves no half-copied draft and a retry makes exactly one copy. A `slug` (or the
+### one made from `name`) that a redirect still holds for another product is 409
+### SLUG_REDIRECT_CONFLICT, details { entityType, slug, redirectsTo, field: "slug" }, as a create is.
 POST {{api}}/admin/catalog/products/{{productId}}/duplicate
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
