@@ -173,10 +173,12 @@ const cardInclude = {
     },
   },
   // The PRIMARY (whatever its scope, as before) and the first generic HOVER, in this one statement.
+  // A-105 - a PRIMARY whose file is in the trash or not READY is skipped, as the gallery skips it:
+  // the card then shows no image, as a product without a PRIMARY does (BC-2).
   media: {
     where: {
       OR: [
-        { role: 'PRIMARY' },
+        { role: 'PRIMARY', media: { deletedAt: null, status: 'READY' } },
         { role: 'HOVER', variantId: null, attributeValueId: null, media: { deletedAt: null } },
       ],
     },

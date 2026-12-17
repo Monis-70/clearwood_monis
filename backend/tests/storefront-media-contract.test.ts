@@ -13,6 +13,7 @@ import {
   catalogCacheService,
 } from '../src/modules/catalog-admin/catalogCache.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
+import { galleryResolver } from '../src/modules/media/gallery.resolver';
 import { mediaService } from '../src/modules/media/media.service';
 import { publicImageService, swatchImageOf } from '../src/modules/media/publicImage.service';
 import { requestScope } from '../src/utils/requestScope';
@@ -348,6 +349,34 @@ describe('BC-2 cards carry the first generic HOVER image', () => {
     const card = (await cardsFor([product.id])).get(product.id)!;
     expect(card.image).toBeNull();
     expect(card.hoverImage?.mediaId).toBe(product.hover.mediaId);
+  });
+
+  it('skips a PRIMARY whose file is in the trash or not READY, as the gallery does (A-105)', async () => {
+    const product = products[4]!;
+    const card = async () => (await cardsFor([product.id])).get(product.id)!;
+    const inGallery = async () =>
+      (await galleryResolver.resolveProductGallery(product.id)).some(
+        (item) => item.mediaId === product.primary.mediaId,
+      );
+
+    // G1: before the file changes, the card and the gallery both show it.
+    expect((await card()).image?.mediaId).toBe(product.primary.mediaId);
+    expect(await inGallery()).toBe(true);
+
+    for (const change of [{ deletedAt: new Date() }, { status: 'FAILED' }]) {
+      await prisma.media.update({ where: { id: product.primary.mediaId }, data: change });
+      try {
+        const shown = await card();
+        expect(await inGallery(), JSON.stringify(change)).toBe(false);
+        expect(shown.image, JSON.stringify(change)).toBeNull();
+        expect(shown.hoverImage?.mediaId).toBe(product.hover.mediaId);
+      } finally {
+        await prisma.media.update({
+          where: { id: product.primary.mediaId },
+          data: { deletedAt: null, status: 'READY' },
+        });
+      }
+    }
   });
 });
 
