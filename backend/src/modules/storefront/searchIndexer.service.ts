@@ -38,7 +38,8 @@ import { isFeaturedAt } from './merchandising';
  * search answers throughout, an interrupted rebuild leaves the previous documents in place, and
  * the job runner's next attempt carries on from where it stopped (`ReindexCheckpoint`). One
  * entity whose document cannot be built or written is named in the outcome and never fails the
- * rest.
+ * rest. The daily `search-reconcile` job (`reconcile`) finds the documents missing for what should
+ * be findable and those left for what no longer is, and repairs a bounded number a run.
  */
 
 const NO_PRICE: PriceRange = { minPricePaise: null, maxPricePaise: null };
@@ -746,6 +747,46 @@ async function writeStep(
   }
 }
 
+/* -------------------------------------------------------------- the reconciler */
+
+/** What the reconciler found and did for one entity type. */
+export interface ReconcileEntityRun {
+  /** Entities that qualify, each looked up in the index. */
+  checked: number;
+  /** Of them, without a document. */
+  missing: number;
+  /** Missing documents written. */
+  repaired: number;
+  /** Documents whose entity no longer qualifies. */
+  orphaned: number;
+  /** Orphaned documents removed. */
+  removed: number;
+  /** Missing documents that could not be built or written. */
+  failed: number;
+}
+
+export interface SearchReconcileRun extends ReconcileEntityRun {
+  /** The run stopped at its time before it had looked at everything; the next run starts over. */
+  unfinished: boolean;
+  entities: Partial<Record<SearchEntityType, ReconcileEntityRun>>;
+  errors: string[];
+}
+
+export interface ReconcileOptions {
+  /** Entities or documents read at a time. */
+  batchSize?: number;
+  /** Repairs per entity type and run, of each kind; past it a run only counts. */
+  maxRepairs?: number;
+  keepAlive?: () => Promise<void>;
+  /** `Date.now()` past which the run stops between pages (`unfinished`). */
+  stopAt?: number;
+}
+
+/** A reconcile run's own time is up. */
+class OutOfTime extends Error {}
+
+const DEFAULT_MAX_REPAIRS = 1_000;
+
 /* ------------------------------------------------------------------- the service */
 
 export const searchIndexerService = {
@@ -941,5 +982,133 @@ export const searchIndexerService = {
       await rebuildType(type, start, run);
     }
     return outcome;
+  },
+
+  /**
+   * A-054 - the `search-reconcile` job: for each entity type, the entities that qualify but have no
+   * document are indexed, and the documents whose entity no longer qualifies are removed (never
+   * one written after that was read), at most `maxRepairs` of each kind per type and run; past it,
+   * and past `stopAt`, a run only counts. What it found is its result, per entity type.
+   */
+  async reconcile(options: ReconcileOptions = {}): Promise<SearchReconcileRun> {
+    const take = options.batchSize ?? env.SEARCH_INDEX_BATCH;
+    const cap = options.maxRepairs ?? DEFAULT_MAX_REPAIRS;
+    const run: SearchReconcileRun = {
+      checked: 0,
+      missing: 0,
+      repaired: 0,
+      orphaned: 0,
+      removed: 0,
+      failed: 0,
+      unfinished: false,
+      entities: {},
+      errors: [],
+    };
+
+    const between = async (): Promise<void> => {
+      if (options.stopAt !== undefined && Date.now() >= options.stopAt) throw new OutOfTime();
+      if (options.keepAlive) await options.keepAlive();
+    };
+
+    /** Writes the missing ones among `entries`, within the type's repairs. */
+    const repair = async (
+      type: SearchEntityType,
+      counts: ReconcileEntityRun,
+      missing: BuiltEntry[],
+    ): Promise<void> => {
+      const room = Math.max(0, cap - counts.repaired - counts.failed);
+      const now = missing.slice(0, room);
+      if (now.length === 0) return;
+      const tally: WriteTally = { written: 0, failed: 0 };
+      await writeEntries(type, now, false, tally, run.errors);
+      counts.repaired += tally.written;
+      counts.failed += tally.failed;
+    };
+
+    try {
+      for (const type of REBUILD_ORDER) {
+        const counts: ReconcileEntityRun = {
+          checked: 0,
+          missing: 0,
+          repaired: 0,
+          orphaned: 0,
+          removed: 0,
+          failed: 0,
+        };
+        run.entities[type] = counts;
+
+        if (isFamily(type)) {
+          const entries = await familyEntries(type, new Date());
+          for (let index = 0; index < entries.length; index += take) {
+            await between();
+            const page = entries.slice(index, index + take);
+            const present = await search.indexedIds(
+              type,
+              page.map((entry) => entry.id),
+            );
+            const missing = page.filter((entry) => !present.has(entry.id));
+            counts.checked += page.length;
+            counts.missing += missing.length;
+            await repair(type, counts, missing);
+          }
+        } else {
+          let cursor: string | null = null;
+          for (;;) {
+            await between();
+            const ids: string[] = await storefrontRepository.listIndexableIdsAfter(cursor, take);
+            if (ids.length === 0) break;
+            const present = await search.indexedIds(type, ids);
+            const missingIds = ids.filter((id) => !present.has(id));
+            counts.checked += ids.length;
+            counts.missing += missingIds.length;
+            const room = Math.max(0, cap - counts.repaired - counts.failed);
+            if (missingIds.length > 0 && room > 0) {
+              const rows = await storefrontRepository.findIndexableByIds(missingIds.slice(0, room));
+              await repair(type, counts, await this.productEntries(rows));
+            }
+            cursor = ids[ids.length - 1]!;
+          }
+        }
+
+        await eachDocumentPage(type, null, take, async (page) => {
+          await between();
+          counts.orphaned += page.stale.length;
+          const room = Math.max(0, cap - counts.removed);
+          if (page.stale.length > 0 && room > 0) {
+            counts.removed += await search.removeStale(
+              type,
+              page.stale.slice(0, room),
+              page.checkedAt,
+            );
+          }
+        });
+      }
+    } catch (error) {
+      if (!(error instanceof OutOfTime)) throw error;
+      run.unfinished = true;
+    }
+
+    for (const counts of Object.values(run.entities)) {
+      run.checked += counts.checked;
+      run.missing += counts.missing;
+      run.repaired += counts.repaired;
+      run.orphaned += counts.orphaned;
+      run.removed += counts.removed;
+      run.failed += counts.failed;
+    }
+    if (run.missing > 0 || run.orphaned > 0) {
+      // Something wrote the catalogue or the content without its search document following.
+      logger.warn(
+        {
+          missing: run.missing,
+          repaired: run.repaired,
+          orphaned: run.orphaned,
+          removed: run.removed,
+          failed: run.failed,
+        },
+        'search reconcile found documents out of step with what is findable',
+      );
+    }
+    return run;
   },
 };

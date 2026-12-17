@@ -196,6 +196,10 @@ export class SqlSearchDriver implements SearchDriver {
     return searchDocumentRepository.listDocuments(entityType, afterEntityId, take);
   }
 
+  async indexedIds(entityType: SearchEntityType, entityIds: string[]): Promise<Set<string>> {
+    return new Set(await searchDocumentRepository.indexedIds(entityType, entityIds));
+  }
+
   removeStale(entityType: SearchEntityType, entityIds: string[], checkedAt: Date): Promise<number> {
     return searchDocumentRepository.removeStale(entityType, entityIds, checkedAt);
   }

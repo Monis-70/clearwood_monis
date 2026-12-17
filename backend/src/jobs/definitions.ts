@@ -14,6 +14,10 @@ import { reconciliationService } from '../modules/orders/reconciliation.service'
 import { webhookService, type WebhookRun } from '../modules/orders/webhook.service';
 import { refundService } from '../modules/payments/refund/refund.service';
 import { listingReconciler } from '../modules/storefront/listingReconciler.service';
+import {
+  searchIndexerService,
+  type SearchReconcileRun,
+} from '../modules/storefront/searchIndexer.service';
 import { ADMIN_JOB_MAX_TIMEOUT_SECONDS } from '../modules/jobs/adminJobKinds';
 
 import { ADMIN_JOB_LEASE_SECONDS, adminJobRunner, type AdminJobTick } from './adminJobRunner';
@@ -282,6 +286,32 @@ export const cmsSnapshotLiveJob: JobDefinition<{
     }),
 };
 
+const SEARCH_RECONCILE_TIMEOUT_SECONDS = 600;
+
+/**
+ * A-054 - the search index against what is findable, entity type by entity type: an entity that
+ * qualifies but has no document is indexed, a document whose entity no longer qualifies is removed
+ * (never one written after that was read), at most 1,000 of each kind per type and run; past that,
+ * and in the last minute of its time, a run only counts. What it found is its result. Drift means a
+ * write's search document was lost on the way (A-129), so a run that finds some logs at warn.
+ */
+export const searchReconcileJob: JobDefinition<SearchReconcileRun> = {
+  code: JOB_CODES.searchReconcile,
+  description:
+    'Indexes what should be findable but has no search entry, and removes the entries of what no longer is, entity type by entity type, a bounded number a run.',
+  intervalSeconds: 86_400,
+  jitterSeconds: 600,
+  leaseSeconds: 900,
+  timeoutSeconds: SEARCH_RECONCILE_TIMEOUT_SECONDS,
+  batchSize: 500,
+  run: (context) =>
+    searchIndexerService.reconcile({
+      batchSize: context.batchSize,
+      keepAlive: context.keepAlive,
+      stopAt: Date.now() + (SEARCH_RECONCILE_TIMEOUT_SECONDS - 60) * 1_000,
+    }),
+};
+
 /** Every job the runner offers; a listing interval of 0 switches that one off. */
 export function scheduledJobs(): JobDefinition<unknown, never>[] {
   const jobs: JobDefinition<unknown, never>[] = [
@@ -297,6 +327,7 @@ export function scheduledJobs(): JobDefinition<unknown, never>[] {
     cartCleanupJob as JobDefinition<unknown, never>,
     popularityRecomputeJob as JobDefinition<unknown, never>,
     cmsSnapshotLiveJob as JobDefinition<unknown, never>,
+    searchReconcileJob as JobDefinition<unknown, never>,
   ];
   if (env.LISTING_RECONCILE_INTERVAL_SECONDS > 0) {
     jobs.push(listingReconcileJob as JobDefinition<unknown, never>);

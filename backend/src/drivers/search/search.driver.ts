@@ -103,6 +103,8 @@ export interface SearchDriver {
     afterEntityId: string | null,
     take: number,
   ): Promise<IndexedDocumentRef[]>;
+  /** Which of these entities have a document. */
+  indexedIds(entityType: SearchEntityType, entityIds: string[]): Promise<Set<string>>;
   /**
    * Removes these entities' documents, except one written after `checkedAt` - the moment the
    * caller learnt they no longer qualify: a newer write knows better. Returns how many went.

@@ -180,6 +180,17 @@ export const searchDocumentRepository = {
     return [...seen.values()];
   },
 
+  /** Which of these entities have a document, in any locale. */
+  async indexedIds(entityType: SearchEntityType, entityIds: string[]): Promise<string[]> {
+    if (entityIds.length === 0) return [];
+    const rows = await prisma.searchDocument.findMany({
+      where: { entityType, entityId: { in: entityIds } },
+      select: { entityId: true },
+      distinct: ['entityId'],
+    });
+    return rows.map((row) => row.entityId);
+  },
+
   /**
    * A-054 - removes these entities' documents, but never one written after `checkedAt`, when the
    * caller read that they no longer qualify: a write since then (the outbox indexing it again)

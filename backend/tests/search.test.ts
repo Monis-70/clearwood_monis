@@ -15,8 +15,8 @@ import type {
 } from '../src/drivers/search';
 import { SqlSearchDriver, normalise, tokenise } from '../src/drivers/search';
 import { catalogEvents } from '../src/events/catalogEvents';
-import { adminJobsJob } from '../src/jobs/definitions';
-import { JobLeaseLostError, runJob } from '../src/jobs/jobRunner';
+import { adminJobsJob, scheduledJobs } from '../src/jobs/definitions';
+import { JobLeaseLostError, runJob, type JobDefinition } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
 import { listingIndexService } from '../src/modules/storefront/listingIndex.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
@@ -316,6 +316,7 @@ describe('the driver interface is what the API depends on', () => {
       indexMany: async () => 0,
       remove: async () => undefined,
       listDocuments: async () => [],
+      indexedIds: async () => new Set<string>(),
       removeStale: async () => 0,
       search: async (query: SearchQuery): Promise<SearchResult> => ({
         hits: [],
@@ -1014,5 +1015,90 @@ describe('the rebuild never empties the index (A-054)', () => {
     await searchIndexerService.reindexAll('PRODUCT');
 
     expect(await documentsOf('PRODUCT', product.id)).toBe(1);
+  });
+});
+
+describe('the search reconciler (A-054)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const reconcileJob = () =>
+    scheduledJobs().find((entry) => entry.code === 'search-reconcile') as
+      JobDefinition<Record<string, unknown>, never> | undefined;
+
+  it('writes the documents missing for what is findable and removes those left for what is not', async () => {
+    const job = reconcileJob();
+    expect(job, 'a scheduled search-reconcile job').toBeDefined();
+    await searchIndexerService.reindexAll();
+
+    const tag = Math.random().toString(36).slice(2, 8);
+    const lost = await prisma.product.findFirstOrThrow({
+      where: { slug: 'kabir-3-seater-fabric-sofa' },
+    });
+    const category = await prisma.category.findFirstOrThrow({
+      where: { id: { in: [...(await categoryService.liveIds())] } },
+      orderBy: { id: 'desc' },
+    });
+    await prisma.searchDocument.deleteMany({ where: { entityId: { in: [lost.id, category.id] } } });
+    const offSale = await offSaleBehindSearch();
+    const brand = await prisma.brand.create({ data: { name: `Gone ${tag}`, slug: `gone-${tag}` } });
+    await searchIndexerService.indexBrands();
+    await prisma.brand.update({ where: { id: brand.id }, data: { deletedAt: new Date() } });
+    expect(await documentsOf('BRAND', brand.id)).toBe(1);
+
+    try {
+      const run = await runJob(job!, { owner: 'reconcile-test', force: true });
+
+      expect(run.ran).toBe(true);
+      expect(run.result).toMatchObject({
+        unfinished: false,
+        failed: 0,
+        entities: {
+          PRODUCT: { missing: 1, repaired: 1, orphaned: 1, removed: 1 },
+          CATEGORY: { missing: 1, repaired: 1, orphaned: 0, removed: 0 },
+          BRAND: { missing: 0, orphaned: 1, removed: 1 },
+        },
+      });
+      expect(await documentsOf('PRODUCT', lost.id)).toBe(1);
+      expect(await documentsOf('CATEGORY', category.id)).toBe(1);
+      expect(await documentsOf('PRODUCT', offSale.id)).toBe(0);
+      expect(await documentsOf('BRAND', brand.id)).toBe(0);
+      expect((await searchFor('Kabir')).slugs[0]).toBe('kabir-3-seater-fabric-sofa');
+
+      // Its run is the job's: on its own row, with what it found.
+      const task = await prisma.maintenanceTask.findUniqueOrThrow({
+        where: { name: 'search-reconcile' },
+      });
+      expect(task.runCount).toBeGreaterThanOrEqual(1);
+      expect(JSON.parse(task.lastResultJson ?? '{}')).toMatchObject({ repaired: 2, removed: 2 });
+    } finally {
+      await offSale.restore();
+      await prisma.brand.delete({ where: { id: brand.id } });
+    }
+  });
+
+  it('repairs at most its bound a run and counts the rest, and stops at its time', async () => {
+    expect(reconcileJob(), 'a scheduled search-reconcile job').toBeDefined();
+    await searchIndexerService.reindexAll('PRODUCT');
+    const two = await prisma.product.findMany({
+      where: searchableWhere(),
+      select: { id: true },
+      orderBy: { id: 'asc' },
+      take: 2,
+    });
+    await prisma.searchDocument.deleteMany({
+      where: { entityType: 'PRODUCT', entityId: { in: two.map((row) => row.id) } },
+    });
+
+    const bounded = await searchIndexerService.reconcile({ maxRepairs: 1 });
+    expect(bounded.entities.PRODUCT).toMatchObject({ missing: 2, repaired: 1 });
+
+    const late = await searchIndexerService.reconcile({ stopAt: Date.now() - 1 });
+    expect(late).toMatchObject({ unfinished: true, checked: 0, repaired: 0 });
+
+    const rest = await searchIndexerService.reconcile();
+    expect(rest.entities.PRODUCT).toMatchObject({ missing: 1, repaired: 1 });
+    for (const row of two) expect(await documentsOf('PRODUCT', row.id)).toBe(1);
   });
 });

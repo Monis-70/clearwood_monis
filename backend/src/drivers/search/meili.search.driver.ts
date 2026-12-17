@@ -63,6 +63,10 @@ export class MeiliSearchDriver implements SearchDriver {
     this.notImplemented('listDocuments');
   }
 
+  indexedIds(_entityType: SearchEntityType, _entityIds: string[]): Promise<Set<string>> {
+    this.notImplemented('indexedIds');
+  }
+
   removeStale(
     _entityType: SearchEntityType,
     _entityIds: string[],

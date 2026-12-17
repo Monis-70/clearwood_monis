@@ -34,6 +34,11 @@ export const JOB_CODES = {
    * live revision from its rows; idle once every page has one.
    */
   cmsSnapshotLive: 'cms-snapshot-live',
+  /**
+   * A-054 - the search index against what is findable, per entity type: a document missing for an
+   * entity that qualifies is written, one left for an entity that no longer does is removed.
+   */
+  searchReconcile: 'search-reconcile',
 } as const;
 
 export type JobCode = (typeof JOB_CODES)[keyof typeof JOB_CODES];

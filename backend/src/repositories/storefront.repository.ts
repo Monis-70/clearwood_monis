@@ -315,6 +315,17 @@ export const storefrontRepository = {
     return rows.map((row) => row.id);
   },
 
+  /** A-054 - a page of the searchable products' ids, keyset on the id (the reconciler's walk). */
+  async listIndexableIdsAfter(afterId: string | null, take: number): Promise<string[]> {
+    const rows = await prisma.product.findMany({
+      where: { ...searchableWhere(), ...(afterId ? { id: { gt: afterId } } : {}) },
+      select: { id: true },
+      orderBy: { id: 'asc' },
+      take,
+    });
+    return rows.map((row) => row.id);
+  },
+
   /** A-054 - which of these products are searchable now (a rebuild's prune asks per page). */
   async searchableIdsAmong(ids: string[]): Promise<string[]> {
     if (ids.length === 0) return [];
