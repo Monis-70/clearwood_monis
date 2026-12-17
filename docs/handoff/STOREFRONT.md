@@ -11,7 +11,7 @@ repeats the storefront's part of every row since the pin, word for word.
 
 | Storefront branch                 | Backend commit in `contracts/manifest.json`                                | Holds                                                                       |
 | --------------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `origin/main` (pushed, `41332c3`) | `07d3c2e` (Phases 0 to 3 and Phases 4–5 Part A; your 13B)                  | every CONTRACT_CHANGES row up to `3a33ffd`, the newest that `07d3c2e` holds |
+| `origin/main` (pushed, `286b72d`) | `07d3c2e` (Phases 0 to 3 and Phases 4–5 Part A; your 13B)                  | every CONTRACT_CHANGES row up to `3a33ffd`, the newest that `07d3c2e` holds |
 | —                                 | backend `main` after `07d3c2e` (Phases 4–5 Parts B – H, as each is pushed) | the rows in section 3 (after `3a33ffd`); the next re-pin (13C) adopts them  |
 
 When the pushed pin moves, set `pinned-through` (above) to the newest CONTRACT_CHANGES commit the
@@ -367,6 +367,10 @@ section 5). A cash-on-delivery order now gets its confirmation email (A-183, sec
 **At the Part C and D push (2026-12-11)** your `e2e-real/fidelity.spec.ts` also fails until your fake
 adds `returns` (an array, empty when there are none) to the shopper's order (section 3: `9d3cf1e`),
 besides `noteIsCustomerVisible` (`75e0a08`): the only 3 differences in 51 steps.
+
+**At the Part E and F push (2026-12-18)** it also needs `availability` on the cart's lines (section 3:
+`ed1f4a2`) and `manufacturedInHouse` on the cart's and the breakdown's lines (`2e8739c`, your BC-78): 12 of
+51 steps differ, 17 keys in all, every one additive. The rest of your `e2e:real` passed (53).
 
 **13B is done** (pushed `41332c3`, pinned to `07d3c2e`); it was re-scoped without cash on delivery
 (owner decision O1, below). 13C starts once Phases 4–5 are pushed.
