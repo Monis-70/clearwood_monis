@@ -79,7 +79,9 @@ GET {{api}}/content/help/help-delivery
 GET {{api}}/content/help/articles/what-to-check-on-arrival
 
 ### Testimonials and showrooms. (BC-3) Each testimonial has `avatar`; each store `images`, in
-### `mediaIdsJson` order - the STORE_LOCATOR block's stores too.
+### `mediaIdsJson` order - the STORE_LOCATOR block's stores too. BC-39 (A-151): they are the shared
+### `PublicTestimonialDto` and `PublicStoreDto`: `mediaIds` and a store's `openingHours` come parsed
+### beside `mediaIdsJson` and `openingHoursJson`, which stay (deprecated, removed in Phase 8).
 GET {{api}}/content/testimonials?featured=true
 
 ###
@@ -364,20 +366,23 @@ GET {{api}}/navigation/MAIN
 # ADMIN — banners, FAQs, settings, SEO
 ################################################################################
 
-### Banners.
+### Banners. BC-39: each is the shared `AdminBannerDto`, `targetCategoryIds` and
+### `targetCollectionIds` parsed beside their deprecated `…Json` texts.
 GET {{admin}}/cms/banners
 
 ### Impressions and clicks for one.
 GET {{admin}}/cms/banners/REPLACE_WITH_BANNER_ID/stats
 
-### FAQs, inactive ones included.
+### FAQs, inactive ones included. BC-39: `AdminFaqDto`, `targetProductIds` and `targetCategoryIds`
+### parsed beside their deprecated `…Json` texts.
 GET {{admin}}/cms/faqs
 
 ### Narrowed by visibility (GLOBAL, PRODUCT, CATEGORY, ORDER, SHIPPING, PAYMENT, WARRANTY or CARE)
 ### and FAQ category (its id). Any other value answers 422 VALIDATION_ERROR naming the key.
 GET {{admin}}/cms/faqs?visibility=SHIPPING&categoryId=REPLACE_WITH_FAQ_CATEGORY_ID
 
-### Help articles, drafts included.
+### Help articles, drafts included. BC-39: `AdminHelpArticleDto`, `relatedArticleIds` parsed beside
+### the deprecated `relatedArticleIdsJson`.
 GET {{admin}}/cms/help/articles
 
 ### Narrowed by category (its id) and status: DRAFT, PUBLISHED or ARCHIVED. Any other value, or a

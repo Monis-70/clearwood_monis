@@ -5,6 +5,7 @@ import {
   type ContentDevice,
   type DeviceVisibility,
 } from '@shared/enums';
+import type { CmsMediaDto, RenderedBlockDto, RenderedPageDto } from '@shared/types/cms';
 
 import { logger } from '../../config/logger';
 import { storage } from '../../container';
@@ -53,41 +54,12 @@ export interface RenderOptions {
   preview?: boolean;
 }
 
-export interface RenderedBlock {
-  id: string;
-  type: BlockType;
-  position: number;
-  /** BC-8: which devices show this block, so one `device=ALL` page can serve every device. */
-  deviceVisibility: DeviceVisibility;
-  anchorId: string | null;
-  cssClass: string | null;
-  config: Record<string, unknown>;
-  data: Record<string, unknown>;
-}
+/** BC-39: the rendered page is the shared `RenderedPageDto`, each block a `RenderedBlockDto`. */
+export type RenderedBlock = RenderedBlockDto;
 
-export interface RenderedPage {
-  id: string;
-  slug: string;
-  title: string;
-  type: string;
-  status: string;
-  excerpt: string | null;
-  seo: {
-    title: string;
-    description: string | null;
-    keywords: string | null;
-    canonicalUrl: string | null;
-    noIndex: boolean;
-    ogMedia: unknown;
-  };
-  heroMedia: unknown;
-  publishedAt: string | null;
-  updatedAt: string;
-  pricingBasis: string;
-  blocks: RenderedBlock[];
-}
+export type RenderedPage = RenderedPageDto;
 
-function mediaDto(row: CmsMediaRow | undefined) {
+function mediaDto(row: CmsMediaRow | undefined): CmsMediaDto | null {
   if (!row) return null;
 
   // Resolved by the driver, never read from the column written at upload time: a base-URL or CDN

@@ -1,3 +1,5 @@
+import type { StoreLocation } from '@prisma/client';
+
 import { PUBLIC_IMAGE_RENDITIONS } from '@shared/constants';
 import {
   ASSISTED_ENQUIRY_FORM_SETTING,
@@ -12,6 +14,7 @@ import {
   type TestimonialCreateInput,
   type TestimonialUpdateInput,
 } from '@shared/schemas/cms';
+import type { ContentSettingsDto, PublicStoreDto, PublicTestimonialDto } from '@shared/types/cms';
 import type { PublicImageDto } from '@shared/types/storefront';
 
 import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
@@ -31,6 +34,7 @@ import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { cmsCacheService } from './cmsCache.service';
+import { toPublicStoreDto, toPublicTestimonialDto } from './cmsDto';
 
 const idList = jsonColumn<string[]>(undefined, 'media id list');
 const hours = jsonColumn<unknown[]>(undefined, 'StoreLocation.openingHoursJson');
@@ -63,14 +67,14 @@ export const testimonialService = {
   },
 
   /** The public list: every testimonial with its avatar resolved (PROJECT_CONTEXT §51). */
-  async listPublic(filter: { featured?: boolean } = {}) {
+  async listPublic(filter: { featured?: boolean } = {}): Promise<PublicTestimonialDto[]> {
     const rows = await testimonialRepository.list(filter);
     const labels = PUBLIC_IMAGE_RENDITIONS.avatar;
     const images = await publicImageService.load([
       { ids: rows.map((row) => row.avatarMediaId), labels },
     ]);
 
-    return rows.map((row) => ({ ...row, avatar: images.get(row.avatarMediaId, labels) }));
+    return rows.map((row) => toPublicTestimonialDto(row, images.get(row.avatarMediaId, labels)));
   },
 
   async get(id: string) {
@@ -153,7 +157,7 @@ export const storeService = {
   },
 
   /** The public list: every store with its photos resolved (PROJECT_CONTEXT §51). */
-  async listPublic() {
+  async listPublic(): Promise<PublicStoreDto[]> {
     const rows = await storeRepository.list(false);
     const images = await publicImageService.load([
       {
@@ -169,14 +173,14 @@ export const storeService = {
     return idList.parseOrNull(store.mediaIdsJson) ?? [];
   },
 
-  /** In `mediaIdsJson` order; a photo that is deleted or not READY is left out. */
-  withImages<T extends { mediaIdsJson: string | null }>(store: T, images: PublicImages) {
-    return {
-      ...store,
-      images: this.mediaIdsOf(store)
+  /** In `mediaIdsJson` order; a photo that is deleted or not READY is left out (BC-39: the DTO). */
+  withImages(store: StoreLocation, images: PublicImages): PublicStoreDto {
+    return toPublicStoreDto(
+      store,
+      this.mediaIdsOf(store)
         .map((id) => images.get(id, PUBLIC_IMAGE_RENDITIONS.storePhoto))
         .filter((image): image is PublicImageDto => image !== null),
-    };
+    );
   },
 
   async get(id: string) {
@@ -587,7 +591,7 @@ const OPTIONAL_SETTINGS: ReadonlyMap<string, { valueType: 'string' | 'json'; gro
   ]);
 
 export const siteSettingsService = {
-  async get(): Promise<Record<string, unknown>> {
+  async get(): Promise<ContentSettingsDto> {
     const [content, seo, cms, optional] = await Promise.all([
       settingService.getGroup('content'),
       settingService.getGroup('seo'),
@@ -602,7 +606,7 @@ export const siteSettingsService = {
    * Writes only whitelisted keys. An open key/value writer over AppSetting would let the content
    * screen change the payment or pricing configuration, which is emphatically not content.
    */
-  async set(input: ContentSettingsInput): Promise<Record<string, unknown>> {
+  async set(input: ContentSettingsInput): Promise<ContentSettingsDto> {
     const rejected = Object.keys(input).filter(
       (key) => !WRITABLE_SETTINGS.has(key) && !OPTIONAL_SETTINGS.has(key),
     );

@@ -14,6 +14,13 @@ import type {
 
 import { auditService } from '../modules/auth/audit.service';
 import {
+  toAdminNavigationItemDto,
+  toAdminNavigationMenuDetailDto,
+  toAdminNavigationMenuDto,
+  toStoreDto,
+  toTestimonialDto,
+} from '../modules/cms/cmsDto';
+import {
   navigationAdminService,
   siteSettingsService,
   storeService,
@@ -38,7 +45,7 @@ export const publicContentController = {
 
 export const adminTestimonialController = {
   async list(_req: Request, res: Response): Promise<void> {
-    ok(res, await testimonialService.list({ includeInactive: true }));
+    ok(res, (await testimonialService.list({ includeInactive: true })).map(toTestimonialDto));
   },
 
   async create(req: Request, res: Response): Promise<void> {
@@ -51,7 +58,7 @@ export const adminTestimonialController = {
       severity: 'NOTICE',
     });
 
-    created(res, row);
+    created(res, toTestimonialDto(row));
   },
 
   async update(req: Request, res: Response): Promise<void> {
@@ -65,7 +72,7 @@ export const adminTestimonialController = {
       severity: 'NOTICE',
     });
 
-    ok(res, row);
+    ok(res, toTestimonialDto(row));
   },
 
   async remove(req: Request, res: Response): Promise<void> {
@@ -98,7 +105,7 @@ export const adminTestimonialController = {
 
 export const adminStoreController = {
   async list(_req: Request, res: Response): Promise<void> {
-    ok(res, await storeService.list(true));
+    ok(res, (await storeService.list(true)).map(toStoreDto));
   },
 
   async create(req: Request, res: Response): Promise<void> {
@@ -111,7 +118,7 @@ export const adminStoreController = {
       severity: 'NOTICE',
     });
 
-    created(res, row);
+    created(res, toStoreDto(row));
   },
 
   async update(req: Request, res: Response): Promise<void> {
@@ -125,7 +132,7 @@ export const adminStoreController = {
       severity: 'NOTICE',
     });
 
-    ok(res, row);
+    ok(res, toStoreDto(row));
   },
 
   async remove(req: Request, res: Response): Promise<void> {
@@ -158,12 +165,12 @@ export const adminStoreController = {
 
 export const adminNavigationController = {
   async listMenus(_req: Request, res: Response): Promise<void> {
-    ok(res, await navigationAdminService.listMenus());
+    ok(res, (await navigationAdminService.listMenus()).map(toAdminNavigationMenuDto));
   },
 
   async menu(req: Request, res: Response): Promise<void> {
     const { key } = req.params as { key: string };
-    ok(res, await navigationAdminService.menu(key));
+    ok(res, toAdminNavigationMenuDetailDto(await navigationAdminService.menu(key)));
   },
 
   async createItem(req: Request, res: Response): Promise<void> {
@@ -181,7 +188,7 @@ export const adminNavigationController = {
       meta: { menu: key, label: item.label },
     });
 
-    created(res, item);
+    created(res, toAdminNavigationItemDto(item));
   },
 
   async updateItem(req: Request, res: Response): Promise<void> {
@@ -195,7 +202,7 @@ export const adminNavigationController = {
       severity: 'NOTICE',
     });
 
-    ok(res, item);
+    ok(res, toAdminNavigationItemDto(item));
   },
 
   async removeItem(req: Request, res: Response): Promise<void> {

@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import { Prisma, type Faq } from '@prisma/client';
 import MarkdownIt from 'markdown-it';
 
 import type {
@@ -14,6 +14,12 @@ import type {
   HelpCategoryUpdateInput,
 } from '@shared/schemas/cms';
 import { utf8ByteLength } from '@shared/schemas/common';
+import type {
+  FaqDto,
+  HelpArticleDto,
+  HelpCategoryPageDto,
+  HelpOverviewDto,
+} from '@shared/types/cms';
 
 import { prisma } from '../../config/prisma';
 import { TEXT_MAX_BYTES } from '../../db/columnSizes';
@@ -34,6 +40,12 @@ import {
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { cmsCacheService } from './cmsCache.service';
+import {
+  toFaqDto,
+  toHelpArticleSummaryDto,
+  toHelpCategoryDto,
+  toHelpCategoryNodeDto,
+} from './cmsDto';
 import { sanitizeRichHtml, toPlainText } from './htmlSanitizer';
 
 const idList = jsonColumn<string[]>(undefined, 'FAQ/help targets');
@@ -256,19 +268,8 @@ export const faqService = {
     return matched.slice(0, query.limit).map((faq) => this.toDto(faq));
   },
 
-  toDto(faq: Awaited<ReturnType<typeof faqRepository.findById>>) {
-    if (!faq) return null;
-
-    return {
-      id: faq.id,
-      faqCategoryId: faq.faqCategoryId,
-      question: faq.question,
-      answer: faq.answer,
-      visibility: faq.visibility,
-      position: faq.position,
-      helpfulYes: faq.helpfulYes,
-      helpfulNo: faq.helpfulNo,
-    };
+  toDto(faq: Faq): FaqDto {
+    return toFaqDto(faq);
   },
 
   async vote(id: string, helpful: boolean): Promise<{ counted: boolean }> {
@@ -583,7 +584,7 @@ export const helpService = {
 
   /* ------------------------------------------------------------ public */
 
-  async publicArticle(slug: string) {
+  async publicArticle(slug: string): Promise<HelpArticleDto> {
     const article = await helpRepository.findArticleBySlug(slug);
 
     if (!article || article.status !== 'PUBLISHED') {
@@ -608,11 +609,11 @@ export const helpService = {
       seoTitle: article.seoTitle,
       seoDescription: article.seoDescription,
       publishedAt: article.publishedAt?.toISOString() ?? null,
-      related,
+      related: related.map(toHelpArticleSummaryDto),
     };
   },
 
-  async publicCategory(slug: string) {
+  async publicCategory(slug: string): Promise<HelpCategoryPageDto> {
     const category = await helpRepository.findCategoryBySlug(slug);
     if (!category || !category.isActive)
       throw AppError.notFound('Help category not found', { slug });
@@ -627,26 +628,18 @@ export const helpService = {
       slug: category.slug,
       name: category.name,
       description: category.description,
-      children: children.filter((child) => child.isActive),
-      articles: articles.map((article) => ({
-        id: article.id,
-        slug: article.slug,
-        title: article.title,
-        excerpt: article.excerpt,
-      })),
+      children: children.filter((child) => child.isActive).map(toHelpCategoryDto),
+      articles: articles.map(toHelpArticleSummaryDto),
     };
   },
 
-  async overview() {
+  async overview(): Promise<HelpOverviewDto> {
     const [tree, featured] = await Promise.all([this.tree(), helpRepository.listArticles({})]);
 
     return {
-      categories: tree,
+      categories: tree.map(toHelpCategoryNodeDto),
       featured: featured.slice(0, 8).map((article) => ({
-        id: article.id,
-        slug: article.slug,
-        title: article.title,
-        excerpt: article.excerpt,
+        ...toHelpArticleSummaryDto(article),
         helpCategoryId: article.helpCategoryId,
       })),
     };

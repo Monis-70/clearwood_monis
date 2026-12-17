@@ -27,6 +27,17 @@ import {
   publicHelpController,
 } from '../controllers/faq.controller';
 import {
+  adminFaqComponent,
+  adminHelpArticleComponent,
+  faqCategoryComponent,
+  faqComponent,
+  helpArticleComponent,
+  helpCategoryComponent,
+  helpCategoryNodeComponent,
+  helpCategoryPageComponent,
+  helpOverviewComponent,
+} from '../docs/contentComponents';
+import {
   commonErrorResponses,
   jsonContent,
   nullDataResponse,
@@ -52,31 +63,9 @@ export const adminFaqRouter: Router = Router();
 
 const anyObject = z.record(z.unknown());
 
-const faqSchema = registry.register(
-  'Faq',
-  z
-    .object({
-      id: z.string(),
-      question: z.string(),
-      answer: z.string(),
-      visibility: z.string().openapi({ example: 'SHIPPING' }),
-      position: z.number().int(),
-    })
-    .passthrough(),
-);
-
-const helpArticleSchema = registry.register(
-  'HelpArticle',
-  z
-    .object({
-      id: z.string(),
-      slug: z.string(),
-      title: z.string(),
-      excerpt: z.string().nullable(),
-      bodyHtml: z.string().describe('Sanitised at write time against the shared allowlist'),
-    })
-    .passthrough(),
-);
+// BC-39 (A-151): the components are the shared DTO twins (docs/contentComponents.ts).
+const faqSchema = faqComponent;
+const helpArticleSchema = helpArticleComponent;
 
 /* ----------------------------------------------------------- OpenAPI docs */
 
@@ -102,7 +91,7 @@ registry.registerPath({
   summary: 'FAQ categories',
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Categories'),
+    200: jsonContent(successBodySchema(z.array(faqCategoryComponent)), 'Categories'),
   },
 });
 
@@ -133,7 +122,7 @@ registry.registerPath({
   summary: 'Help centre: category tree and featured articles',
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(anyObject), 'Help centre'),
+    200: jsonContent(successBodySchema(helpOverviewComponent), 'Help centre'),
   },
 });
 
@@ -145,7 +134,7 @@ registry.registerPath({
   request: { params: categorySlugParamSchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(anyObject), 'Category'),
+    200: jsonContent(successBodySchema(helpCategoryPageComponent), 'Category'),
   },
 });
 
@@ -162,43 +151,59 @@ registry.registerPath({
 });
 
 for (const entry of [
-  { method: 'get' as const, path: '/cms/faq-categories', summary: 'Admin: list FAQ categories' },
+  {
+    method: 'get' as const,
+    path: '/cms/faq-categories',
+    summary: 'Admin: list FAQ categories',
+    item: faqCategoryComponent,
+  },
   {
     method: 'post' as const,
     path: '/cms/faq-categories',
     summary: 'Admin: create a FAQ category',
     body: faqCategoryCreateSchema,
+    item: faqCategoryComponent,
   },
   {
     method: 'get' as const,
     path: '/cms/faqs',
     summary: 'Admin: list FAQs',
     query: faqListQuerySchema,
+    item: adminFaqComponent,
   },
   {
     method: 'post' as const,
     path: '/cms/faqs',
     summary: 'Admin: create a FAQ',
     body: faqCreateSchema,
+    item: adminFaqComponent,
   },
-  { method: 'get' as const, path: '/cms/help/categories', summary: 'Admin: help category tree' },
+  {
+    method: 'get' as const,
+    path: '/cms/help/categories',
+    summary: 'Admin: help category tree',
+    item: helpCategoryNodeComponent,
+  },
   {
     method: 'post' as const,
     path: '/cms/help/categories',
     summary: 'Admin: create a help category',
     body: helpCategoryCreateSchema,
+    item: helpCategoryComponent,
   },
   {
     method: 'get' as const,
     path: '/cms/help/articles',
     summary: 'Admin: list help articles',
     query: helpArticleListQuerySchema,
+    item: adminHelpArticleComponent,
   },
   {
     method: 'post' as const,
     path: '/cms/help/articles',
     summary: 'Admin: create a help article',
     body: helpArticleCreateSchema,
+    item: adminHelpArticleComponent,
   },
 ]) {
   registry.registerPath({
@@ -214,8 +219,8 @@ for (const entry of [
     responses: {
       ...commonErrorResponses,
       ...(entry.method === 'post'
-        ? { 201: jsonContent(successBodySchema(anyObject), 'Created') }
-        : { 200: jsonContent(successBodySchema(z.array(anyObject)), 'Items') }),
+        ? { 201: jsonContent(successBodySchema(entry.item), 'Created') }
+        : { 200: jsonContent(successBodySchema(z.array(entry.item)), 'Items') }),
     },
   });
 }
@@ -226,6 +231,7 @@ for (const entry of [
     path: '/cms/faq-categories/{id}',
     summary: 'Admin: update a FAQ category',
     body: faqCategoryUpdateSchema,
+    item: faqCategoryComponent,
   },
   {
     method: 'delete' as const,
@@ -237,6 +243,7 @@ for (const entry of [
     path: '/cms/faqs/{id}',
     summary: 'Admin: update a FAQ',
     body: faqUpdateSchema,
+    item: adminFaqComponent,
   },
   { method: 'delete' as const, path: '/cms/faqs/{id}', summary: 'Admin: delete a FAQ' },
   {
@@ -244,6 +251,7 @@ for (const entry of [
     path: '/cms/help/categories/{id}',
     summary: 'Admin: update a help category',
     body: helpCategoryUpdateSchema,
+    item: helpCategoryComponent,
   },
   {
     method: 'delete' as const,
@@ -255,6 +263,7 @@ for (const entry of [
     path: '/cms/help/articles/{id}',
     summary: 'Admin: update a help article',
     body: helpArticleUpdateSchema,
+    item: adminHelpArticleComponent,
   },
   {
     method: 'delete' as const,
@@ -277,7 +286,7 @@ for (const entry of [
       200:
         entry.method === 'delete'
           ? nullDataResponse
-          : jsonContent(successBodySchema(anyObject), 'Item'),
+          : jsonContent(successBodySchema(('item' in entry && entry.item) || anyObject), 'Item'),
     },
   });
 }

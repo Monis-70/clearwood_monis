@@ -23,6 +23,18 @@ import {
   publicContentController,
 } from '../controllers/content.controller';
 import {
+  adminNavigationItemComponent,
+  adminNavigationMenuComponent,
+  adminNavigationMenuDetailComponent,
+  contentSettingsComponent,
+  publicStoreComponent,
+  publicTestimonialComponent,
+  seoMetaComponent,
+  sitemapRebuildComponent,
+  storeComponent,
+  testimonialComponent,
+} from '../docs/contentComponents';
+import {
   commonErrorResponses,
   jsonContent,
   nullDataResponse,
@@ -54,7 +66,7 @@ registry.registerPath({
   request: { query: z.object({ featured: z.coerce.boolean().optional() }) },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Testimonials'),
+    200: jsonContent(successBodySchema(z.array(publicTestimonialComponent)), 'Testimonials'),
   },
 });
 
@@ -68,7 +80,7 @@ registry.registerPath({
     'unprocessed photo is left out (PROJECT_CONTEXT \u00a751).',
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Stores'),
+    200: jsonContent(successBodySchema(z.array(publicStoreComponent)), 'Stores'),
   },
 });
 
@@ -78,6 +90,7 @@ for (const entry of [
     path: '/cms/testimonials',
     summary: 'Admin: list testimonials',
     list: true,
+    item: testimonialComponent,
   },
   {
     method: 'post' as const,
@@ -85,25 +98,35 @@ for (const entry of [
     summary: 'Admin: create a testimonial',
     body: testimonialCreateSchema,
     created: true,
+    item: testimonialComponent,
   },
-  { method: 'get' as const, path: '/cms/stores', summary: 'Admin: list stores', list: true },
+  {
+    method: 'get' as const,
+    path: '/cms/stores',
+    summary: 'Admin: list stores',
+    list: true,
+    item: storeComponent,
+  },
   {
     method: 'post' as const,
     path: '/cms/stores',
     summary: 'Admin: create a store',
     body: storeCreateSchema,
     created: true,
+    item: storeComponent,
   },
   {
     method: 'get' as const,
     path: '/navigation',
     summary: 'Admin: list navigation menus',
     list: true,
+    item: adminNavigationMenuComponent,
   },
   {
     method: 'get' as const,
     path: '/content/settings',
     summary: 'Admin: read the content settings',
+    item: contentSettingsComponent,
   },
   {
     method: 'put' as const,
@@ -117,11 +140,13 @@ for (const entry of [
       'either, so GET /settings/public no longer carries it. Every write invalidates the settings ' +
       'cache at once.',
     body: contentSettingsSchema,
+    item: contentSettingsComponent,
   },
   {
     method: 'post' as const,
     path: '/seo/sitemap/rebuild',
     summary: 'Admin: rebuild the sitemap cache',
+    item: sitemapRebuildComponent,
   },
 ]) {
   registry.registerPath({
@@ -137,10 +162,10 @@ for (const entry of [
     responses: {
       ...commonErrorResponses,
       ...('created' in entry && entry.created
-        ? { 201: jsonContent(successBodySchema(anyObject), 'Created') }
+        ? { 201: jsonContent(successBodySchema(entry.item), 'Created') }
         : 'list' in entry && entry.list
-          ? { 200: jsonContent(successBodySchema(z.array(anyObject)), 'Items') }
-          : { 200: jsonContent(successBodySchema(anyObject), 'Result') }),
+          ? { 200: jsonContent(successBodySchema(z.array(entry.item)), 'Items') }
+          : { 200: jsonContent(successBodySchema(entry.item), 'Result') }),
     },
   });
 }
@@ -151,6 +176,7 @@ for (const entry of [
     path: '/cms/testimonials/{id}',
     summary: 'Admin: update a testimonial',
     body: testimonialUpdateSchema,
+    item: testimonialComponent,
   },
   {
     method: 'delete' as const,
@@ -162,6 +188,7 @@ for (const entry of [
     path: '/cms/stores/{id}',
     summary: 'Admin: update a store',
     body: storeUpdateSchema,
+    item: storeComponent,
   },
   { method: 'delete' as const, path: '/cms/stores/{id}', summary: 'Admin: delete a store' },
   {
@@ -175,6 +202,7 @@ for (const entry of [
       'the admin final pass (Phase 8). A `parentId` that is not an item of the same menu is 422 ' +
       'on parentId; the item itself or one inside it, 409 NAVIGATION_CYCLE.',
     body: navigationItemUpdateSchema,
+    item: adminNavigationItemComponent,
   },
   {
     method: 'delete' as const,
@@ -198,7 +226,7 @@ for (const entry of [
       200:
         entry.method === 'delete'
           ? nullDataResponse
-          : jsonContent(successBodySchema(anyObject), 'Item'),
+          : jsonContent(successBodySchema(('item' in entry && entry.item) || anyObject), 'Item'),
     },
   });
 }
@@ -225,7 +253,10 @@ registry.registerPath({
     'it with an item change or a reorder.',
   security: [{ adminBearer: [] }],
   request: { params: menuKeyParamSchema },
-  responses: { ...commonErrorResponses, 200: jsonContent(successBodySchema(anyObject), 'Menu') },
+  responses: {
+    ...commonErrorResponses,
+    200: jsonContent(successBodySchema(adminNavigationMenuDetailComponent), 'Menu'),
+  },
 });
 
 registry.registerPath({
@@ -240,7 +271,10 @@ registry.registerPath({
     'this menu is 422 on parentId.',
   security: [{ adminBearer: [] }],
   request: { params: menuKeyParamSchema, body: jsonContent(navigationItemCreateSchema, 'Item') },
-  responses: { ...commonErrorResponses, 201: jsonContent(successBodySchema(anyObject), 'Created') },
+  responses: {
+    ...commonErrorResponses,
+    201: jsonContent(successBodySchema(adminNavigationItemComponent), 'Created'),
+  },
 });
 
 registry.registerPath({
@@ -263,7 +297,10 @@ registry.registerPath({
   summary: 'Admin: the meta tags an entity will render with',
   security: [{ adminBearer: [] }],
   request: { params: z.object({ type: z.string(), id: z.string() }) },
-  responses: { ...commonErrorResponses, 200: jsonContent(successBodySchema(anyObject), 'Meta') },
+  responses: {
+    ...commonErrorResponses,
+    200: jsonContent(successBodySchema(seoMetaComponent), 'Meta'),
+  },
 });
 
 /*

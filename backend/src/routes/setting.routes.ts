@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
+import { publicSettingsDtoSchema } from '@shared/schemas/cms';
 
 import { settingController } from '../controllers/setting.controller';
 import {
@@ -13,9 +14,10 @@ import {
 import { asyncHandler, validate } from '../middleware';
 import { publicSettingsQuerySchema } from '../schemas/setting.schema';
 
+// BC-39: the shared DTO's named keys; every other public setting rides beside them as stored.
 const publicSettingsSchema = registry.register(
   'PublicSettings',
-  z.record(z.any()).openapi({
+  publicSettingsDtoSchema.catchall(z.any()).openapi({
     description:
       'Flat key/value map of every AppSetting with isPublic=true. R8/R9 — the storefront reads its ' +
       'contact details, USP lines, free-delivery threshold and so on from here, never from ' +

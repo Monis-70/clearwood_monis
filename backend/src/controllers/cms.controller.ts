@@ -21,20 +21,32 @@ import type {
   PageScheduleInput,
   PageUpdateInput,
 } from '@shared/schemas/cms';
-import type { ContentDevice, DeviceKind } from '@shared/enums';
+import type {
+  BlockType,
+  ContentDevice,
+  DeviceKind,
+  DeviceVisibility,
+  PageStatus,
+  PageType,
+} from '@shared/enums';
+import type { AdminPageDto, PageRevisionDto } from '@shared/types/cms';
 
 import { env } from '../config/env';
 import { auditService } from '../modules/auth/audit.service';
 import { announcementService, bannerService } from '../modules/cms/banner.service';
+import { toAdminAnnouncementDto, toAdminBannerDto } from '../modules/cms/cmsDto';
 import { pageRendererService } from '../modules/cms/pageRenderer.service';
 import { pagePublicationService, type PageView } from '../modules/cms/pagePublication.service';
 import { pageService, type Actor } from '../modules/cms/page.service';
 import { logger } from '../config/logger';
 import { AppError } from '../utils/AppError';
 import { sendCacheHeaders } from '../utils/httpCache';
+import { jsonColumn } from '../utils/jsonColumn';
 import { created, noContent, ok, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
+
+const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.configJson');
 
 function actorOf(req: Request): Actor {
   return {
@@ -75,17 +87,17 @@ function withETag(req: Request, res: Response, body: unknown, choice: DeviceChoi
 }
 
 /**
- * The admin page: its DRAFT fields and blocks, and how they stand against what customers see
- * (D3): `liveSlug` (the URL live now, null when nothing is), `hasUnpublishedChanges` and the
- * `allowedActions` the transition table gives (all additive).
+ * The admin page (`AdminPageDto`): its DRAFT fields and blocks, and how they stand against what
+ * customers see (D3): `liveSlug` (the URL live now, null when nothing is), `hasUnpublishedChanges`
+ * and the `allowedActions` the transition table gives (all additive).
  */
-function pageDto(page: PageView) {
+function pageDto(page: PageView): AdminPageDto {
   return {
     id: page.id,
     slug: page.slug,
     title: page.title,
-    type: page.type,
-    status: page.status,
+    type: page.type as PageType,
+    status: page.status as PageStatus,
     template: page.template,
     excerpt: page.excerpt,
     heroMediaId: page.heroMediaId,
@@ -111,12 +123,12 @@ function pageDto(page: PageView) {
     allowedActions: page.allowedActions,
     blocks: page.blocks.map((block) => ({
       id: block.id,
-      type: block.type,
+      type: block.type as BlockType,
       position: block.position,
       isActive: block.isActive,
-      deviceVisibility: block.deviceVisibility,
-      config: JSON.parse(block.configJson) as unknown,
-      rawConfig: block.rawConfigJson ? (JSON.parse(block.rawConfigJson) as unknown) : null,
+      deviceVisibility: block.deviceVisibility as DeviceVisibility,
+      config: blockConfig.parse(block.configJson, {}),
+      rawConfig: blockConfig.parseOrNull(block.rawConfigJson),
       startsAt: block.startsAt?.toISOString() ?? null,
       endsAt: block.endsAt?.toISOString() ?? null,
       anchorId: block.anchorId,
@@ -124,6 +136,29 @@ function pageDto(page: PageView) {
       // A-074: sent back with an edit, it makes the edit a compare-and-set.
       version: block.version,
     })),
+  };
+}
+
+/** BC-39: a revision as the history lists it, with whether it is live or waiting. */
+function revisionDto(revision: {
+  id: string;
+  version: number;
+  editedById: string | null;
+  editedByName: string | null;
+  note: string | null;
+  createdAt: Date;
+  isPublished: boolean;
+  isScheduled: boolean;
+}): PageRevisionDto {
+  return {
+    id: revision.id,
+    version: revision.version,
+    editedById: revision.editedById,
+    editedByName: revision.editedByName,
+    note: revision.note,
+    createdAt: revision.createdAt.toISOString(),
+    isPublished: revision.isPublished,
+    isScheduled: revision.isScheduled,
   };
 }
 
@@ -323,13 +358,7 @@ export const adminPageController = {
     const { id } = req.params as { id: string };
     const page = await pageService.get(id);
 
-    ok(
-      res,
-      (await pageService.listRevisions(page)).map((revision) => ({
-        ...revision,
-        createdAt: revision.createdAt.toISOString(),
-      })),
-    );
+    ok(res, (await pageService.listRevisions(page)).map(revisionDto));
   },
 
   async restoreRevision(req: Request, res: Response): Promise<void> {
@@ -355,7 +384,7 @@ export const adminPageController = {
 export const adminBannerController = {
   async list(req: Request, res: Response): Promise<void> {
     const page = await bannerService.list(req.query as unknown as BannerListQuery);
-    paginated(res, page.items, page);
+    paginated(res, page.items.map(toAdminBannerDto), page);
   },
 
   async create(req: Request, res: Response): Promise<void> {
@@ -369,7 +398,7 @@ export const adminBannerController = {
       meta: { placement: banner.placement },
     });
 
-    created(res, banner);
+    created(res, toAdminBannerDto(banner));
   },
 
   async update(req: Request, res: Response): Promise<void> {
@@ -383,7 +412,7 @@ export const adminBannerController = {
       severity: 'NOTICE',
     });
 
-    ok(res, banner);
+    ok(res, toAdminBannerDto(banner));
   },
 
   async remove(req: Request, res: Response): Promise<void> {
@@ -421,7 +450,7 @@ export const adminBannerController = {
 
 export const adminAnnouncementController = {
   async list(_req: Request, res: Response): Promise<void> {
-    ok(res, await announcementService.list());
+    ok(res, (await announcementService.list()).map(toAdminAnnouncementDto));
   },
 
   async create(req: Request, res: Response): Promise<void> {
@@ -434,7 +463,7 @@ export const adminAnnouncementController = {
       severity: 'NOTICE',
     });
 
-    created(res, row);
+    created(res, toAdminAnnouncementDto(row));
   },
 
   async update(req: Request, res: Response): Promise<void> {
@@ -448,7 +477,7 @@ export const adminAnnouncementController = {
       severity: 'NOTICE',
     });
 
-    ok(res, row);
+    ok(res, toAdminAnnouncementDto(row));
   },
 
   async remove(req: Request, res: Response): Promise<void> {

@@ -9,7 +9,8 @@ import type {
   BannerUpdateInput,
   CmsReorderInput,
 } from '@shared/schemas/cms';
-import type { ContentDevice, DeviceKind } from '@shared/enums';
+import type { BannerPlacement, ContentDevice, DeviceKind, DeviceVisibility } from '@shared/enums';
+import type { AnnouncementDto, BannerDto, BannerStatsDto } from '@shared/types/cms';
 
 import { prisma } from '../../config/prisma';
 import {
@@ -24,6 +25,7 @@ import { mediaUsageService } from '../media/media-usage.service';
 import { publicImageService, type PublicImages } from '../media/publicImage.service';
 
 import { cmsCacheService } from './cmsCache.service';
+import { toBannerStatsDto } from './cmsDto';
 
 const idList = jsonColumn<string[]>(undefined, 'Banner targets');
 
@@ -169,11 +171,11 @@ export const bannerService = {
     );
   },
 
-  toDto(banner: Banner, images: PublicImages) {
+  toDto(banner: Banner, images: PublicImages): BannerDto {
     return {
       id: banner.id,
       name: banner.name,
-      placement: banner.placement,
+      placement: banner.placement as BannerPlacement,
       mediaId: banner.mediaId,
       mobileMediaId: banner.mobileMediaId,
       media: images.get(banner.mediaId, PUBLIC_IMAGE_RENDITIONS.banner),
@@ -187,7 +189,7 @@ export const bannerService = {
       backgroundHex: banner.backgroundHex,
       textHex: banner.textHex,
       position: banner.position,
-      deviceVisibility: banner.deviceVisibility,
+      deviceVisibility: banner.deviceVisibility as DeviceVisibility,
     };
   },
 
@@ -202,21 +204,17 @@ export const bannerService = {
     await bannerRepository.bumpClick(id);
   },
 
-  async stats(id: string) {
+  async stats(id: string): Promise<BannerStatsDto> {
     const banner = await this.get(id);
     const daily = await contentViewRepository.listFor(['BANNER_IMPRESSION', 'BANNER_CLICK'], id);
 
-    return {
-      id: banner.id,
-      name: banner.name,
-      impressionCount: banner.impressionCount,
-      clickCount: banner.clickCount,
-      clickThroughBp:
-        banner.impressionCount === 0
-          ? 0
-          : Math.round((banner.clickCount / banner.impressionCount) * 10_000),
+    return toBannerStatsDto(
+      banner,
       daily,
-    };
+      banner.impressionCount === 0
+        ? 0
+        : Math.round((banner.clickCount / banner.impressionCount) * 10_000),
+    );
   },
 };
 
@@ -265,7 +263,7 @@ export const announcementService = {
   },
 
   /** The one bar showing right now, or null. Position breaks ties. */
-  async current(device: DeviceKind = 'DESKTOP', now = new Date()) {
+  async current(device: DeviceKind = 'DESKTOP', now = new Date()): Promise<AnnouncementDto | null> {
     const rows = await announcementRepository.live(now);
     const match = rows.find((row) => matchesDevice(row.deviceVisibility, device));
 

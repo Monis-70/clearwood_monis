@@ -1,3 +1,5 @@
+import type { SeoMetaDto } from '@shared/types/cms';
+
 import { env } from '../../config/env';
 import { helpRepository } from '../../repositories/faq.repository';
 import { pageRepository } from '../../repositories/page.repository';
@@ -263,7 +265,7 @@ export const seoService = {
   async metaFor(
     entityType: 'PAGE' | 'PRODUCT' | 'CATEGORY' | 'COLLECTION' | 'HELP_ARTICLE',
     id: string,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<SeoMetaDto> {
     const [template, fallbackDescription, ogMediaId] = await Promise.all([
       settingService.getValue('seo.default_title_template'),
       settingService.getValue('seo.default_description'),

@@ -1,8 +1,6 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { DEVICE_VISIBILITIES, PAGE_ACTIONS, PAGE_PUBLICATION_STATES } from '@shared/enums';
-import { publicImageDtoSchema } from '@shared/schemas/catalog';
 import { idParamSchema } from '@shared/schemas/common';
 import {
   announcementCreateSchema,
@@ -32,6 +30,16 @@ import {
   adminPageController,
   contentController,
 } from '../controllers/cms.controller';
+import {
+  adminAnnouncementComponent,
+  adminBannerComponent,
+  adminPageComponent,
+  announcementComponent,
+  bannerComponent,
+  bannerStatsComponent,
+  pageRevisionComponent,
+  renderedPageComponent,
+} from '../docs/contentComponents';
 import {
   commonErrorResponses,
   jsonContent,
@@ -64,83 +72,11 @@ export const adminCmsRouter: Router = Router();
 
 const anyObject = z.record(z.unknown());
 
-const renderedPageSchema = registry.register(
-  'RenderedPage',
-  z
-    .object({
-      slug: z.string(),
-      title: z.string(),
-      type: z.string(),
-      pricingBasis: z.string().describe('DEFAULT_GROUP, or CUSTOMER_GROUP:{code}'),
-      seo: anyObject,
-      blocks: z.array(
-        z.object({
-          id: z.string(),
-          type: z.string().openapi({ example: 'HERO_SLIDER' }),
-          position: z.number().int(),
-          deviceVisibility: z
-            .enum(DEVICE_VISIBILITIES)
-            .describe('Which devices show the block (BC-8); `device=ALL` returns every block'),
-          config: anyObject,
-          data: anyObject.describe('Hydrated, render-ready payload for this block type'),
-        }),
-      ),
-    })
-    .passthrough(),
-);
-
-const adminPageSchema = registry.register(
-  'AdminPage',
-  z
-    .object({
-      id: z.string(),
-      slug: z.string().describe('The DRAFT slug (D3); the URL customers see is `liveSlug`'),
-      title: z.string(),
-      status: z.string().openapi({ example: 'PUBLISHED' }),
-      isSystem: z.boolean(),
-      version: z.number().int(),
-      liveSlug: z
-        .string()
-        .nullable()
-        .describe('The slug of the revision customers see now; null when nothing is live (D3)'),
-      hasUnpublishedChanges: z
-        .boolean()
-        .describe(
-          'The draft differs from the revision the page was last published or scheduled as (D3)',
-        ),
-      allowedActions: z
-        .array(z.enum(PAGE_ACTIONS))
-        .describe('What the publication transition table allows from here (D3, D10)'),
-      state: z
-        .enum(PAGE_PUBLICATION_STATES)
-        .describe('What customers see of the page right now (BC-53)'),
-      liveFrom: z
-        .string()
-        .nullable()
-        .describe('When what customers see started (LIVE, ENDED) or starts (SCHEDULED)'),
-      liveUntil: z.string().nullable().describe('When it stops or stopped; null: no end'),
-      blocks: z.array(anyObject),
-    })
-    .passthrough(),
-);
-
-const bannerSchema = registry.register(
-  'Banner',
-  z
-    .object({
-      id: z.string(),
-      name: z.string(),
-      placement: z.string().openapi({ example: 'HOME_HERO' }),
-      position: z.number().int(),
-      mediaId: z.string().nullable(),
-      mobileMediaId: z.string().nullable(),
-      media: publicImageDtoSchema
-        .nullable()
-        .describe('DESKTOP, MOBILE, LARGE and XLARGE renditions (PROJECT_CONTEXT \u00a751)'),
-      mobileMedia: publicImageDtoSchema.nullable(),
-    })
-    .passthrough(),
-);
+// BC-39 (A-151): the page and banner components are the shared DTO twins, registered once in
+// docs/contentComponents.ts.
+const renderedPageSchema = renderedPageComponent;
+const adminPageSchema = adminPageComponent;
+const bannerSchema = bannerComponent;
 
 const blockTypeSchema = registry.register(
   'BlockTypeDefinition',
@@ -244,7 +180,7 @@ registry.registerPath({
   request: { query: contentAnnouncementQuerySchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(anyObject.nullable()), 'Announcement'),
+    200: jsonContent(successBodySchema(announcementComponent.nullable()), 'Announcement'),
   },
 });
 
@@ -441,7 +377,7 @@ registry.registerPath({
   request: { params: idParamSchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Revisions'),
+    200: jsonContent(successBodySchema(z.array(pageRevisionComponent)), 'Revisions'),
   },
 });
 
@@ -470,19 +406,27 @@ for (const entry of [
     path: '/cms/banners',
     summary: 'Admin: list banners',
     query: bannerListQuerySchema,
+    item: adminBannerComponent,
   },
   {
     method: 'post' as const,
     path: '/cms/banners',
     summary: 'Admin: create a banner',
     body: bannerCreateSchema,
+    item: adminBannerComponent,
   },
-  { method: 'get' as const, path: '/cms/announcements', summary: 'Admin: list announcement bars' },
+  {
+    method: 'get' as const,
+    path: '/cms/announcements',
+    summary: 'Admin: list announcement bars',
+    item: adminAnnouncementComponent,
+  },
   {
     method: 'post' as const,
     path: '/cms/announcements',
     summary: 'Admin: create an announcement bar',
     body: announcementCreateSchema,
+    item: adminAnnouncementComponent,
   },
 ]) {
   registry.registerPath({
@@ -498,8 +442,8 @@ for (const entry of [
     responses: {
       ...commonErrorResponses,
       ...(entry.method === 'post'
-        ? { 201: jsonContent(successBodySchema(bannerSchema), 'Created') }
-        : { 200: jsonContent(successBodySchema(z.array(bannerSchema)), 'Items') }),
+        ? { 201: jsonContent(successBodySchema(entry.item), 'Created') }
+        : { 200: jsonContent(successBodySchema(z.array(entry.item)), 'Items') }),
     },
   });
 }
@@ -510,6 +454,7 @@ for (const entry of [
     path: '/cms/banners/{id}',
     summary: 'Admin: update a banner',
     body: bannerUpdateSchema,
+    item: adminBannerComponent,
   },
   { method: 'delete' as const, path: '/cms/banners/{id}', summary: 'Admin: delete a banner' },
   {
@@ -517,6 +462,7 @@ for (const entry of [
     path: '/cms/announcements/{id}',
     summary: 'Admin: update an announcement bar',
     body: announcementUpdateSchema,
+    item: adminAnnouncementComponent,
   },
   {
     method: 'delete' as const,
@@ -545,8 +491,11 @@ for (const entry of [
         entry.method === 'delete'
           ? nullDataResponse
           : entry.path.endsWith('/stats')
-            ? jsonContent(successBodySchema(anyObject), 'Impressions and clicks')
-            : jsonContent(successBodySchema(bannerSchema), 'Item'),
+            ? jsonContent(successBodySchema(bannerStatsComponent), 'Impressions and clicks')
+            : jsonContent(
+                successBodySchema(('item' in entry && entry.item) || bannerSchema),
+                'Item',
+              ),
     },
   });
 }

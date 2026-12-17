@@ -17,6 +17,13 @@ import type {
 } from '@shared/schemas/cms';
 
 import { auditService } from '../modules/auth/audit.service';
+import {
+  toAdminFaqDto,
+  toAdminHelpArticleDto,
+  toFaqCategoryDto,
+  toHelpCategoryDto,
+  toHelpCategoryNodeDto,
+} from '../modules/cms/cmsDto';
 import { faqService, helpService } from '../modules/cms/faq.service';
 import { created, noContent, ok } from '../utils/response';
 
@@ -28,7 +35,7 @@ export const publicFaqController = {
   },
 
   async categories(_req: Request, res: Response): Promise<void> {
-    ok(res, await faqService.listCategories());
+    ok(res, (await faqService.listCategories()).map(toFaqCategoryDto));
   },
 
   async vote(req: Request, res: Response): Promise<void> {
@@ -64,7 +71,7 @@ export const publicHelpController = {
 
 export const adminFaqController = {
   async listCategories(_req: Request, res: Response): Promise<void> {
-    ok(res, await faqService.listCategories(true));
+    ok(res, (await faqService.listCategories(true)).map(toFaqCategoryDto));
   },
 
   async createCategory(req: Request, res: Response): Promise<void> {
@@ -77,7 +84,7 @@ export const adminFaqController = {
       severity: 'NOTICE',
     });
 
-    created(res, row);
+    created(res, toFaqCategoryDto(row));
   },
 
   async updateCategory(req: Request, res: Response): Promise<void> {
@@ -91,7 +98,7 @@ export const adminFaqController = {
       severity: 'NOTICE',
     });
 
-    ok(res, row);
+    ok(res, row ? toFaqCategoryDto(row) : null);
   },
 
   async removeCategory(req: Request, res: Response): Promise<void> {
@@ -110,7 +117,7 @@ export const adminFaqController = {
 
   async list(req: Request, res: Response): Promise<void> {
     const query = req.query as unknown as FaqListQuery;
-    ok(res, await faqService.list({ ...query, includeInactive: true }));
+    ok(res, (await faqService.list({ ...query, includeInactive: true })).map(toAdminFaqDto));
   },
 
   async create(req: Request, res: Response): Promise<void> {
@@ -123,7 +130,7 @@ export const adminFaqController = {
       severity: 'NOTICE',
     });
 
-    created(res, faq);
+    created(res, toAdminFaqDto(faq));
   },
 
   async update(req: Request, res: Response): Promise<void> {
@@ -137,7 +144,7 @@ export const adminFaqController = {
       severity: 'NOTICE',
     });
 
-    ok(res, faq);
+    ok(res, toAdminFaqDto(faq));
   },
 
   async remove(req: Request, res: Response): Promise<void> {
@@ -170,7 +177,7 @@ export const adminFaqController = {
 
 export const adminHelpController = {
   async tree(_req: Request, res: Response): Promise<void> {
-    ok(res, await helpService.tree(true));
+    ok(res, (await helpService.tree(true)).map(toHelpCategoryNodeDto));
   },
 
   async createCategory(req: Request, res: Response): Promise<void> {
@@ -183,7 +190,7 @@ export const adminHelpController = {
       severity: 'NOTICE',
     });
 
-    created(res, row);
+    created(res, toHelpCategoryDto(row));
   },
 
   async updateCategory(req: Request, res: Response): Promise<void> {
@@ -197,7 +204,7 @@ export const adminHelpController = {
       severity: 'NOTICE',
     });
 
-    ok(res, row);
+    ok(res, row ? toHelpCategoryDto(row) : null);
   },
 
   async removeCategory(req: Request, res: Response): Promise<void> {
@@ -216,7 +223,12 @@ export const adminHelpController = {
 
   async listArticles(req: Request, res: Response): Promise<void> {
     const query = req.query as unknown as HelpArticleListQuery;
-    ok(res, await helpService.listArticles({ ...query, includeDrafts: true }));
+    ok(
+      res,
+      (await helpService.listArticles({ ...query, includeDrafts: true })).map(
+        toAdminHelpArticleDto,
+      ),
+    );
   },
 
   async createArticle(req: Request, res: Response): Promise<void> {
@@ -230,7 +242,7 @@ export const adminHelpController = {
       meta: { slug: article.slug },
     });
 
-    created(res, article);
+    created(res, toAdminHelpArticleDto(article));
   },
 
   async updateArticle(req: Request, res: Response): Promise<void> {
@@ -244,7 +256,7 @@ export const adminHelpController = {
       severity: 'NOTICE',
     });
 
-    ok(res, article);
+    ok(res, toAdminHelpArticleDto(article));
   },
 
   async removeArticle(req: Request, res: Response): Promise<void> {

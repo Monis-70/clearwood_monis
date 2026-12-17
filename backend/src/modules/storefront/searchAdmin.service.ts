@@ -4,7 +4,12 @@ import type { SearchEntityType } from '@shared/enums';
 import type { ListQuery } from '@shared/schemas/common';
 import type { SynonymCreateInput, SynonymUpdateInput } from '@shared/schemas/storefront';
 import type { JobErrorDto } from '@shared/types/jobs';
-import type { SearchIndexJobDto } from '@shared/types/storefront';
+import type {
+  SearchDocumentInspectionDto,
+  SearchIndexJobDto,
+  StoredSearchDocumentDto,
+  SynonymDto,
+} from '@shared/types/storefront';
 
 import { logger } from '../../config/logger';
 import { search } from '../../container';
@@ -31,15 +36,7 @@ import { searchIndexerService } from './searchIndexer.service';
 const synonymList = jsonColumn<string[]>(undefined, 'SearchSynonym.synonymsJson');
 const errorList = jsonColumn<string[]>(undefined, 'SearchIndexJob.errorsJson');
 
-export interface SynonymDto {
-  term: string;
-  synonyms: string[];
-  isTwoWay: boolean;
-  isActive: boolean;
-  note: string | null;
-  updatedAt: string;
-}
-
+/** BC-39: a synonym as `SynonymDto` (shared), never the row. */
 function toDto(row: {
   term: string;
   synonymsJson: string;
@@ -296,22 +293,43 @@ export const searchAdminService = {
   },
 
   /** What the index actually holds for one product — the first thing to check when relevance lies. */
-  async documentFor(productId: string): Promise<{
-    stored: SearchDocument | null;
-    rebuilt: Record<string, unknown> | null;
-  }> {
+  async documentFor(productId: string): Promise<SearchDocumentInspectionDto> {
     const stored = await searchDocumentRepository.findActive('PRODUCT', productId, 'en');
 
     const product = await storefrontRepository.findIndexableById(productId);
     // Rebuilt from the prices the index holds, so a mismatch means the text drifted.
     const prices = (await listingIndexService.read([productId])).get(productId);
     const rebuilt = product
-      ? ((await searchIndexerService.buildProductDocument(product, prices)) as unknown as Record<
-          string,
-          unknown
-        >)
+      ? await searchIndexerService.buildProductDocument(product, prices)
       : null;
 
-    return { stored: stored ?? null, rebuilt };
+    return { stored: stored ? toStoredDocumentDto(stored) : null, rebuilt };
   },
 };
+
+/** BC-39, A-151: the stored search document as its DTO, never the row. */
+function toStoredDocumentDto(row: SearchDocument): StoredSearchDocumentDto {
+  return {
+    id: row.id,
+    entityType: row.entityType as SearchEntityType,
+    entityId: row.entityId,
+    title: row.title,
+    subtitle: row.subtitle,
+    bodyText: row.bodyText,
+    keywordsText: row.keywordsText,
+    brandText: row.brandText,
+    categoryText: row.categoryText,
+    attributeText: row.attributeText,
+    sku: row.sku,
+    slug: row.slug,
+    locale: row.locale,
+    minPricePaise: row.minPricePaise,
+    maxPricePaise: row.maxPricePaise,
+    inStock: row.inStock,
+    isActive: row.isActive,
+    popularityScore: row.popularityScore,
+    boostScore: row.boostScore,
+    checksum: row.checksum,
+    indexedAt: row.indexedAt.toISOString(),
+  };
+}
