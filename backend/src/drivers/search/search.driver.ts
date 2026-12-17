@@ -75,13 +75,39 @@ export interface SearchHealth {
   detail?: string;
 }
 
+export interface IndexOptions {
+  /** Write the document even when its checksum says it is unchanged (a full rebuild). */
+  force?: boolean;
+}
+
+/** A stored document as the rebuild's prune and the reconciler walk them. */
+export interface IndexedDocumentRef {
+  entityId: string;
+  indexedAt: Date;
+}
+
+/**
+ * A-054 - there is no way to empty the index: a rebuild writes every current document over the
+ * one it replaces and then removes only those whose entity no longer qualifies, so search answers
+ * throughout and an interrupted rebuild leaves the previous documents in place.
+ */
 export interface SearchDriver {
   readonly name: SearchDriverName;
-  indexOne(doc: SearchDocumentInput): Promise<boolean>;
+  indexOne(doc: SearchDocumentInput, options?: IndexOptions): Promise<boolean>;
   /** Returns how many documents actually changed (checksum-skipped ones do not count). */
-  indexMany(docs: SearchDocumentInput[]): Promise<number>;
+  indexMany(docs: SearchDocumentInput[], options?: IndexOptions): Promise<number>;
   remove(entityType: SearchEntityType, entityId: string): Promise<void>;
-  clear(entityType?: SearchEntityType): Promise<void>;
+  /** Up to `take` documents of one entity type after `afterEntityId`, in entity id order. */
+  listDocuments(
+    entityType: SearchEntityType,
+    afterEntityId: string | null,
+    take: number,
+  ): Promise<IndexedDocumentRef[]>;
+  /**
+   * Removes these entities' documents, except one written after `checkedAt` - the moment the
+   * caller learnt they no longer qualify: a newer write knows better. Returns how many went.
+   */
+  removeStale(entityType: SearchEntityType, entityIds: string[], checkedAt: Date): Promise<number>;
   search(query: SearchQuery): Promise<SearchResult>;
   suggest(prefix: string, limit: number): Promise<SearchSuggestion[]>;
   health(): Promise<SearchHealth>;

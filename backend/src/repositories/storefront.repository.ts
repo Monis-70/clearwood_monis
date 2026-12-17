@@ -315,6 +315,16 @@ export const storefrontRepository = {
     return rows.map((row) => row.id);
   },
 
+  /** A-054 - which of these products are searchable now (a rebuild's prune asks per page). */
+  async searchableIdsAmong(ids: string[]): Promise<string[]> {
+    if (ids.length === 0) return [];
+    const rows = await prisma.product.findMany({
+      where: { id: { in: ids }, ...searchableWhere() },
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
+  },
+
   /** Products linked anywhere in these categories' subtrees, deleted nodes included. */
   async findProductIdsInCategorySubtrees(categoryIds: string[]): Promise<string[]> {
     if (categoryIds.length === 0) return [];
@@ -392,8 +402,26 @@ export const storefrontRepository = {
     });
   },
 
+  /** A-054 - the ids `findIndexableCollections` answers, without counting their products. */
+  async listIndexableCollectionIds(): Promise<string[]> {
+    const rows = await prisma.collection.findMany({
+      where: liveCollectionWhere(),
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
+  },
+
   findIndexableBrands(): Promise<Brand[]> {
     return prisma.brand.findMany({ where: { ...notDeleted, isActive: true } });
+  },
+
+  /** A-054 - the ids `findIndexableBrands` answers. */
+  async listIndexableBrandIds(): Promise<string[]> {
+    const rows = await prisma.brand.findMany({
+      where: { ...notDeleted, isActive: true },
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
   },
 
   /* -------------------------------------------------------------- listing */

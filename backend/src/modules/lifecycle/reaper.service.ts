@@ -36,9 +36,10 @@ export const STUCK_WORK_MESSAGES = {
   validation:
     'This validation stopped part-way: the server restarted while it ran. Nothing was imported; ' +
     'upload the file again to validate it.',
+  // A-054: a rebuild never empties the index, so what it had not reached yet is still findable.
   reindex:
-    'This reindex stopped part-way: the server restarted while it ran. Search may miss products ' +
-    'until a reindex finishes: start it again.',
+    'This reindex stopped part-way: the server restarted while it ran. Search kept every entry ' +
+    'it had; start the reindex again to bring the rest up to date.',
   // Sending the same file again takes this row over (A-055): there is nothing to delete first.
   unstoredUpload:
     'This upload stopped before its file was stored: the server restarted while it ran. Upload ' +

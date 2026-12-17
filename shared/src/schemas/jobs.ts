@@ -11,8 +11,8 @@ import { reconcileSchema } from './order';
  */
 
 /**
- * `search.reindex`: what `POST /api/v1/admin/search/reindex` does - one entity type, or every one;
- * `full` clears the index of that type first.
+ * `search.reindex`: what `POST /api/v1/admin/search/reindex` does - one entity type, or every one.
+ * A-054: the index is never cleared; `full` writes every document again, even an unchanged one.
  */
 export const searchReindexJobOptionsSchema = z
   .object({

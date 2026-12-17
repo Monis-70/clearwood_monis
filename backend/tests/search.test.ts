@@ -16,10 +16,13 @@ import type {
 import { SqlSearchDriver, normalise, tokenise } from '../src/drivers/search';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { adminJobsJob } from '../src/jobs/definitions';
-import { runJob } from '../src/jobs/jobRunner';
+import { JobLeaseLostError, runJob } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
+import { listingIndexService } from '../src/modules/storefront/listingIndex.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
-import { searchableWhere } from '../src/repositories/storefront.repository';
+import { searchDocumentRepository } from '../src/repositories/searchDocument.repository';
+import { searchableWhere, storefrontRepository } from '../src/repositories/storefront.repository';
+import { categoryService } from '../src/services/category.service';
 
 /**
  * Prompt 7 — the search driver, relevance, synonyms, the index write paths and the analytics
@@ -312,7 +315,8 @@ describe('the driver interface is what the API depends on', () => {
       indexOne: async (_doc: SearchDocumentInput) => true,
       indexMany: async () => 0,
       remove: async () => undefined,
-      clear: async () => undefined,
+      listDocuments: async () => [],
+      removeStale: async () => 0,
       search: async (query: SearchQuery): Promise<SearchResult> => ({
         hits: [],
         total: 0,
@@ -728,5 +732,287 @@ describe('admin search management', () => {
     // G1: two null/empty checksums also match, which would prove nothing about the rebuild.
     expect(response.body.data.stored.checksum).toMatch(/^[0-9a-f]{16,}$/);
     expect(response.body.data.rebuilt.checksum).toBe(response.body.data.stored.checksum);
+  });
+});
+
+/* ------------------------------------------- A-054: the rebuild and the reconciler */
+
+/** What the index holds, per entity type. */
+async function documentCounts(): Promise<Record<string, number>> {
+  const rows = await prisma.searchDocument.groupBy({ by: ['entityType'], _count: { _all: true } });
+  return Object.fromEntries(rows.map((row) => [row.entityType, row._count._all]));
+}
+
+function documentsOf(entityType: string, entityId: string): Promise<number> {
+  return prisma.searchDocument.count({ where: { entityType, entityId } });
+}
+
+/** A rebuild as staff start it: queued by the route, run by the worker's tick, then read. */
+async function rebuild(query: string, owner: string) {
+  const queued = await as(superAdmin).post(`${API}/admin/search/reindex${query}`);
+  expect(queued.status, JSON.stringify(queued.body)).toBe(202);
+  await runJob(adminJobsJob, { owner });
+  const read = await as(superAdmin).get(`${API}/admin/search/jobs/${queued.body.data.id}`);
+  expect(read.status).toBe(200);
+  return read.body.data as Record<string, unknown> & {
+    id: string;
+    status: string;
+    errors: string[];
+    result: Record<string, unknown> | null;
+  };
+}
+
+/** SEARCH_INDEX_BATCH for one test; call what it returns to put it back. */
+function withBatch(size: number): () => void {
+  const previous = env.SEARCH_INDEX_BATCH;
+  (env as { SEARCH_INDEX_BATCH: number }).SEARCH_INDEX_BATCH = size;
+  return () => {
+    (env as { SEARCH_INDEX_BATCH: number }).SEARCH_INDEX_BATCH = previous;
+  };
+}
+
+/** A product taken off sale by a write whose search document never followed (a lost event). */
+async function offSaleBehindSearch(): Promise<{ id: string; restore: () => Promise<void> }> {
+  const product = await prisma.product.findFirstOrThrow({
+    where: { ...searchableWhere(), slug: { notIn: ['kabir-3-seater-fabric-sofa', 'goli-pouffe'] } },
+    orderBy: { id: 'desc' },
+  });
+  await prisma.product.update({ where: { id: product.id }, data: { status: 'DRAFT' } });
+  return {
+    id: product.id,
+    restore: async () => {
+      await prisma.product.update({ where: { id: product.id }, data: { status: product.status } });
+      await searchIndexerService.indexProduct(product.id);
+    },
+  };
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('the rebuild never empties the index (A-054)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('keeps every document when a full rebuild stops before it writes one, and completes when run again', async () => {
+    await searchIndexerService.reindexAll();
+    const before = await documentCounts();
+    // G1: the index holds products, categories and pages before the rebuild starts.
+    expect(before.PRODUCT).toBeGreaterThan(4);
+    expect(before.CATEGORY).toBeGreaterThan(0);
+    expect(before.PAGE).toBeGreaterThan(0);
+
+    vi.spyOn(listingIndexService, 'rebuildAll').mockRejectedValueOnce(
+      new Error('the database went away'),
+    );
+    const stopped = await rebuild('?full=true', 'a054-full');
+    expect(stopped).toMatchObject({ status: 'FAILED', isFull: true });
+    expect(stopped.queuedAt).toEqual(expect.any(String));
+
+    // Search never went empty: every document is still there, and a product is found by its name.
+    expect(await documentCounts()).toEqual(before);
+    expect((await searchFor('Kabir')).slugs[0]).toBe('kabir-3-seater-fabric-sofa');
+
+    const done = await rebuild('?full=true', 'a054-full');
+    expect(done).toMatchObject({ status: 'COMPLETED', failed: 0, error: null });
+    expect(await documentCounts()).toEqual(before);
+  });
+
+  it('answers from the previous documents half-way through, and the rebuild run again drops a product off sale', async () => {
+    await searchIndexerService.reindexAll('PRODUCT');
+    const products = await prisma.searchDocument.count({ where: { entityType: 'PRODUCT' } });
+    expect(products).toBeGreaterThan(4);
+    const gone = await offSaleBehindSearch();
+    expect(await documentsOf('PRODUCT', gone.id)).toBe(1);
+
+    const restoreBatch = withBatch(2);
+    const realPage = storefrontRepository.findIndexable.bind(storefrontRepository);
+    let pages = 0;
+    let during: { documents: number; found: string[] } | null = null;
+    const page = vi
+      .spyOn(storefrontRepository, 'findIndexable')
+      .mockImplementation(async (afterId, take) => {
+        pages += 1;
+        if (pages === 2) {
+          // Half-way: what search answers while the rebuild is under way, just before it stops.
+          during = {
+            documents: await prisma.searchDocument.count({ where: { entityType: 'PRODUCT' } }),
+            found: (await searchFor('Kabir')).slugs,
+          };
+          throw new Error('the worker stopped');
+        }
+        return realPage(afterId, take);
+      });
+
+    try {
+      const stopped = await rebuild('?entityType=PRODUCT&full=true', 'a054-half');
+      expect(stopped.status).toBe('FAILED');
+      expect(during).toEqual({
+        documents: products,
+        found: expect.arrayContaining(['kabir-3-seater-fabric-sofa']),
+      });
+      expect(await prisma.searchDocument.count({ where: { entityType: 'PRODUCT' } })).toBe(
+        products,
+      );
+      page.mockRestore();
+
+      const done = await rebuild('?entityType=PRODUCT&full=true', 'a054-half');
+      expect(done).toMatchObject({
+        status: 'COMPLETED',
+        failed: 0,
+        total: products - 1,
+        processed: products - 1,
+      });
+      expect(done.result).toMatchObject({ written: products - 1, deleted: 1 });
+      expect(await documentsOf('PRODUCT', gone.id)).toBe(0);
+      expect(await prisma.searchDocument.count({ where: { entityType: 'PRODUCT' } })).toBe(
+        products - 1,
+      );
+    } finally {
+      restoreBatch();
+      await gone.restore();
+    }
+  });
+
+  it('carries on from the last page it finished when its worker died, never from the start', async () => {
+    const ids = (
+      await prisma.product.findMany({
+        where: searchableWhere(),
+        select: { id: true },
+        orderBy: { id: 'asc' },
+      })
+    ).map((row) => row.id);
+    expect(ids.length).toBeGreaterThan(6);
+
+    const restoreBatch = withBatch(2);
+    const realPage = storefrontRepository.findIndexable.bind(storefrontRepository);
+    let pages = 0;
+    const page = vi
+      .spyOn(storefrontRepository, 'findIndexable')
+      .mockImplementation(async (afterId, take) => {
+        pages += 1;
+        // The second page takes over a second, so the job stores where it got to after it...
+        if (pages === 2) await sleep(1_100);
+        // ...and the worker dies asking for the third.
+        if (pages === 3) throw new JobLeaseLostError('search.reindex');
+        return realPage(afterId, take);
+      });
+    const built = vi.spyOn(searchIndexerService, 'buildProductDocument');
+
+    try {
+      const queued = await as(superAdmin).post(`${API}/admin/search/reindex?entityType=PRODUCT`);
+      const id = queued.body.data.id as string;
+      const first = await runJob(adminJobsJob, { owner: 'a054-died' });
+      expect(first.result?.ran).toEqual({ id, kind: 'search.reindex', outcome: 'LEASE_LOST' });
+
+      // While it waits, the job answers how far it got - and nothing else.
+      const waiting = (await as(superAdmin).get(`${API}/admin/jobs/${id}`)).body.data;
+      expect(waiting.status).toBe('RUNNING');
+      expect(waiting.progress).toEqual({ processed: 4, total: ids.length });
+
+      // Its lease runs out: the next tick queues it again, and it carries on after the fourth.
+      page.mockRestore();
+      built.mockClear();
+      await prisma.adminJob.update({
+        where: { id },
+        data: { leaseExpiresAt: new Date(Date.now() - 1_000) },
+      });
+      const second = await runJob(adminJobsJob, { owner: 'a054-alive' });
+      expect(second.result).toMatchObject({ requeued: 1, ran: { id, outcome: 'SUCCEEDED' } });
+
+      expect(built.mock.calls.map(([product]) => product.id)).toEqual(ids.slice(4));
+      const job = (await as(superAdmin).get(`${API}/admin/search/jobs/${id}`)).body.data;
+      expect(job).toMatchObject({
+        status: 'COMPLETED',
+        total: ids.length,
+        processed: ids.length,
+        failed: 0,
+      });
+    } finally {
+      restoreBatch();
+    }
+  });
+
+  it("writes every other entity when one entity's document cannot be written, and keeps that one's", async () => {
+    const live = await categoryService.liveIds();
+    const victim = await prisma.category.findFirstOrThrow({
+      where: { id: { in: [...live] } },
+      orderBy: { id: 'asc' },
+    });
+    const kept = await prisma.searchDocument.findFirstOrThrow({
+      where: { entityType: 'CATEGORY', entityId: victim.id },
+    });
+    const realUpsert = searchDocumentRepository.upsert.bind(searchDocumentRepository);
+    vi.spyOn(searchDocumentRepository, 'upsert').mockImplementation(async (doc) => {
+      if (doc.entityId === victim.id) throw new Error('Data too long for column');
+      return realUpsert(doc);
+    });
+
+    const job = await rebuild('?entityType=CATEGORY&full=true', 'a054-one');
+
+    expect(job).toMatchObject({
+      status: 'FAILED',
+      failed: 1,
+      total: live.size,
+      processed: live.size,
+      error: { code: 'REINDEX_INCOMPLETE' },
+    });
+    expect(job.errors).toEqual([`category ${victim.slug}: Data too long for column`]);
+    expect(job.result).toMatchObject({ written: live.size - 1, failed: 1 });
+    // G1: the others were all written; the one that could not be keeps the document it had.
+    expect(live.size).toBeGreaterThan(2);
+    expect(
+      await prisma.searchDocument.findFirst({
+        where: { entityType: 'CATEGORY', entityId: victim.id },
+      }),
+    ).toMatchObject({ checksum: kept.checksum });
+  });
+
+  it('counts every entity type it rebuilds, not only products (BC-71)', async () => {
+    const brands = await prisma.brand.count({ where: { deletedAt: null, isActive: true } });
+    expect(brands).toBeGreaterThan(0);
+
+    const job = await rebuild('?entityType=BRAND', 'bc71');
+
+    expect(job).toMatchObject({ status: 'COMPLETED', total: brands, processed: brands });
+    expect(job.progress).toEqual({ processed: brands, total: brands });
+    expect(job.result).toMatchObject({
+      total: brands,
+      processed: brands,
+      entities: { BRAND: { total: brands, processed: brands, failed: 0 } },
+    });
+  });
+
+  it('never removes a document written after it read that its entity no longer qualifies', async () => {
+    await searchIndexerService.reindexAll('PRODUCT');
+    const product = await prisma.product.findFirstOrThrow({
+      where: { slug: 'kabir-3-seater-fabric-sofa' },
+    });
+
+    /** A stale answer: the product left off, while its document is written again meanwhile. */
+    const staleAnswer = async (live: string[]): Promise<string[]> => {
+      if (!live.includes(product.id)) return live;
+      await sleep(5);
+      await prisma.searchDocument.updateMany({
+        where: { entityType: 'PRODUCT', entityId: product.id },
+        data: { indexedAt: new Date() },
+      });
+      return live.filter((id) => id !== product.id);
+    };
+    // Whichever read of what is searchable the prune makes.
+    const realAmong = storefrontRepository.searchableIdsAmong?.bind(storefrontRepository);
+    if (realAmong) {
+      vi.spyOn(storefrontRepository, 'searchableIdsAmong').mockImplementation(async (ids) =>
+        staleAnswer(await realAmong(ids)),
+      );
+    }
+    const realAll = storefrontRepository.listIndexableIds.bind(storefrontRepository);
+    vi.spyOn(storefrontRepository, 'listIndexableIds').mockImplementation(async () =>
+      staleAnswer(await realAll()),
+    );
+
+    await searchIndexerService.reindexAll('PRODUCT');
+
+    expect(await documentsOf('PRODUCT', product.id)).toBe(1);
   });
 });

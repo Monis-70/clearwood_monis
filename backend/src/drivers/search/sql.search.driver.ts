@@ -16,6 +16,8 @@ import {
   EXACT_PHRASE_BONUS,
   FIELD_WEIGHTS,
   PREFIX_BONUS,
+  type IndexedDocumentRef,
+  type IndexOptions,
   type SearchDocumentInput,
   type SearchDriver,
   type SearchHealth,
@@ -140,35 +142,37 @@ export class SqlSearchDriver implements SearchDriver {
     this.synonymCache = null;
   }
 
-  async indexOne(doc: SearchDocumentInput): Promise<boolean> {
-    const [existing] = await searchDocumentRepository.findChecksums(
-      doc.entityType,
-      [doc.entityId],
-      doc.locale,
-    );
-
-    if (existing?.checksum === doc.checksum) return false;
+  async indexOne(doc: SearchDocumentInput, options: IndexOptions = {}): Promise<boolean> {
+    if (!options.force) {
+      const [existing] = await searchDocumentRepository.findChecksums(
+        doc.entityType,
+        [doc.entityId],
+        doc.locale,
+      );
+      if (existing?.checksum === doc.checksum) return false;
+    }
 
     await searchDocumentRepository.upsert(doc);
     return true;
   }
 
-  async indexMany(docs: SearchDocumentInput[]): Promise<number> {
+  async indexMany(docs: SearchDocumentInput[], options: IndexOptions = {}): Promise<number> {
     if (docs.length === 0) return 0;
 
-    const byType = new Map<SearchEntityType, SearchDocumentInput[]>();
-    for (const doc of docs) {
-      byType.set(doc.entityType, [...(byType.get(doc.entityType) ?? []), doc]);
-    }
-
     const known = new Map<string, string>();
-    for (const [entityType, group] of byType) {
-      const rows = await searchDocumentRepository.findChecksums(
-        entityType,
-        group.map((doc) => doc.entityId),
-        group[0]!.locale,
-      );
-      for (const row of rows) known.set(`${entityType}:${row.entityId}`, row.checksum);
+    if (!options.force) {
+      const byType = new Map<SearchEntityType, SearchDocumentInput[]>();
+      for (const doc of docs) {
+        byType.set(doc.entityType, [...(byType.get(doc.entityType) ?? []), doc]);
+      }
+      for (const [entityType, group] of byType) {
+        const rows = await searchDocumentRepository.findChecksums(
+          entityType,
+          group.map((doc) => doc.entityId),
+          group[0]!.locale,
+        );
+        for (const row of rows) known.set(`${entityType}:${row.entityId}`, row.checksum);
+      }
     }
 
     let written = 0;
@@ -184,8 +188,16 @@ export class SqlSearchDriver implements SearchDriver {
     await searchDocumentRepository.remove(entityType, entityId);
   }
 
-  async clear(entityType?: SearchEntityType): Promise<void> {
-    await searchDocumentRepository.clear(entityType);
+  listDocuments(
+    entityType: SearchEntityType,
+    afterEntityId: string | null,
+    take: number,
+  ): Promise<IndexedDocumentRef[]> {
+    return searchDocumentRepository.listDocuments(entityType, afterEntityId, take);
+  }
+
+  removeStale(entityType: SearchEntityType, entityIds: string[], checkedAt: Date): Promise<number> {
+    return searchDocumentRepository.removeStale(entityType, entityIds, checkedAt);
   }
 
   async search(query: SearchQuery): Promise<SearchResult> {

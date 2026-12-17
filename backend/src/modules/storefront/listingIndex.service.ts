@@ -167,13 +167,18 @@ export const listingIndexService = {
     return listingIndexRepository.findByProductIds(productIds);
   },
 
-  /** Every ACTIVE product, in id order, then drops rows nothing can list any more. */
+  /**
+   * Every ACTIVE product, in id order, then drops rows nothing can list any more. `onBatch` hears
+   * the last id of every page done, and `startAfter` carries on after one (A-054: a search rebuild
+   * the job runner runs again after its worker died resumes its re-pricing there).
+   */
   async rebuildAll(
-    onBatch?: () => Promise<void>,
+    onBatch?: (afterId: string) => Promise<void>,
+    startAfter: string | null = null,
   ): Promise<{ processed: number; failed: number; removed: number }> {
     let processed = 0;
     let failed = 0;
-    let afterId: string | null = null;
+    let afterId: string | null = startAfter;
 
     for (;;) {
       const ids: string[] = await listingIndexRepository.listPriceableIds(afterId, 200);
@@ -190,7 +195,7 @@ export const listingIndexService = {
         processed += batch.length;
       }
       afterId = ids[ids.length - 1]!;
-      if (onBatch) await onBatch();
+      if (onBatch) await onBatch(afterId);
     }
 
     const removed = await listingIndexRepository.pruneUnpriceable();

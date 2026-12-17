@@ -42,7 +42,11 @@ GET {{admin}}/jobs/{{jobId}}
 GET {{admin}}/jobs?kind=collections.evaluate-all&status=SUCCEEDED&page=1&limit=20
 
 ### 4a. Rebuild the search index for brands (needs catalog.product.update). The same as
-### POST {{admin}}/search/reindex?entityType=BRAND - both answer the one job, same id.
+### POST {{admin}}/search/reindex?entityType=BRAND - both answer the one job, same id. A-054:
+### nothing is cleared (`full: true` only writes every entry again); SUCCEEDED has `result`
+### { total, processed, written, failed, errors, deleted, entities { BRAND: { ... } } }; FAILED
+### with REINDEX_INCOMPLETE names the entries it could not rebuild (each keeps the one it had).
+### A job whose worker died is run again and carries on from the last page it finished.
 POST {{admin}}/jobs
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}

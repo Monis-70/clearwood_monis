@@ -15,7 +15,8 @@ export async function seedSearchIndex(): Promise<void> {
 
   log(
     'search-index',
-    `${outcome.processed} products scanned, ${outcome.written} documents written, ` +
+    `${outcome.processed} entries scanned (${outcome.entities.PRODUCT?.processed ?? 0} products), ` +
+      `${outcome.written} documents written, ` +
       `${created} stat rows created${outcome.failed > 0 ? `, ${outcome.failed} failed` : ''}`,
   );
 }

@@ -152,28 +152,47 @@ export const searchDocumentRepository = {
     await prisma.searchDocument.deleteMany({ where: { entityType, entityId } });
   },
 
-  async clear(entityType?: SearchEntityType): Promise<void> {
-    await prisma.searchDocument.deleteMany({
-      where: entityType ? { entityType } : {},
-    });
-  },
-
   count(entityType?: SearchEntityType): Promise<number> {
     return prisma.searchDocument.count({ where: entityType ? { entityType } : {} });
   },
 
-  async listEntityIds(entityType: SearchEntityType): Promise<string[]> {
+  /**
+   * A-054 - one page of a type's documents, keyset on the entity id (the unique
+   * (entityType, entityId, locale) index serves it): what the rebuild's prune and the reconciler
+   * walk, a page at a time. Every locale's row of an entity is on the same page or the next.
+   */
+  async listDocuments(
+    entityType: SearchEntityType,
+    afterEntityId: string | null,
+    take: number,
+  ): Promise<{ entityId: string; indexedAt: Date }[]> {
     const rows = await prisma.searchDocument.findMany({
-      where: { entityType },
-      select: { entityId: true },
+      where: { entityType, ...(afterEntityId ? { entityId: { gt: afterEntityId } } : {}) },
+      select: { entityId: true, indexedAt: true },
+      orderBy: [{ entityId: 'asc' }, { locale: 'asc' }],
+      take,
     });
-    return rows.map((row) => row.entityId);
+    const seen = new Map<string, { entityId: string; indexedAt: Date }>();
+    for (const row of rows) {
+      const known = seen.get(row.entityId);
+      if (!known || row.indexedAt > known.indexedAt) seen.set(row.entityId, row);
+    }
+    return [...seen.values()];
   },
 
-  async removeMany(entityType: SearchEntityType, entityIds: string[]): Promise<number> {
+  /**
+   * A-054 - removes these entities' documents, but never one written after `checkedAt`, when the
+   * caller read that they no longer qualify: a write since then (the outbox indexing it again)
+   * knew better than the caller.
+   */
+  async removeStale(
+    entityType: SearchEntityType,
+    entityIds: string[],
+    checkedAt: Date,
+  ): Promise<number> {
     if (entityIds.length === 0) return 0;
     const result = await prisma.searchDocument.deleteMany({
-      where: { entityType, entityId: { in: entityIds } },
+      where: { entityType, entityId: { in: entityIds }, indexedAt: { lte: checkedAt } },
     });
     return result.count;
   },

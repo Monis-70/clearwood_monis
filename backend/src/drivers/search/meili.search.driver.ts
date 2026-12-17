@@ -3,6 +3,8 @@ import type { SearchEntityType } from '@shared/enums';
 import { AppError } from '../../utils/AppError';
 
 import type {
+  IndexedDocumentRef,
+  IndexOptions,
   SearchDocumentInput,
   SearchDriver,
   SearchHealth,
@@ -16,7 +18,7 @@ import type {
  * scan. Nothing wires it yet — `SEARCH_DRIVER=meili` is rejected by the factory until the methods
  * below are real.
  *
- * The shape is fixed by `SearchDriver`, so the migration is: implement these seven methods against
+ * The shape is fixed by `SearchDriver`, so the migration is: implement these methods against
  * `MEILI_HOST`/`MEILI_API_KEY`, flip the env var, run a full reindex. No route, service or test
  * changes — that is the entire point of the interface.
  *
@@ -24,9 +26,12 @@ import type {
  *   - one Meili index per locale, primary key `entityType_entityId`
  *   - searchableAttributes in weight order: title, sku, brandText, categoryText, attributeText,
  *     keywordsText, bodyText (Meili ranks by attribute position, so the order IS the weighting)
- *   - filterableAttributes: entityType, isActive, inStock, minPricePaise, entityId
- *   - sortableAttributes: popularityScore, minPricePaise
+ *   - filterableAttributes: entityType, isActive, inStock, minPricePaise, entityId, indexedAt
+ *   - sortableAttributes: popularityScore, minPricePaise, entityId (the rebuild's prune and the
+ *     reconciler walk a type's documents in entity id order)
  *   - synonyms: push SearchSynonym rows into the index settings instead of expanding at query time
+ *   - A-054: never empty or swap out the index during a rebuild; `removeStale` deletes by filter
+ *     (`entityId IN … AND indexedAt <= checkedAt`), so a newer write survives
  */
 export class MeiliSearchDriver implements SearchDriver {
   readonly name = 'meili' as const;
@@ -38,11 +43,11 @@ export class MeiliSearchDriver implements SearchDriver {
     });
   }
 
-  indexOne(_doc: SearchDocumentInput): Promise<boolean> {
+  indexOne(_doc: SearchDocumentInput, _options?: IndexOptions): Promise<boolean> {
     this.notImplemented('indexOne');
   }
 
-  indexMany(_docs: SearchDocumentInput[]): Promise<number> {
+  indexMany(_docs: SearchDocumentInput[], _options?: IndexOptions): Promise<number> {
     this.notImplemented('indexMany');
   }
 
@@ -50,8 +55,20 @@ export class MeiliSearchDriver implements SearchDriver {
     this.notImplemented('remove');
   }
 
-  clear(_entityType?: SearchEntityType): Promise<void> {
-    this.notImplemented('clear');
+  listDocuments(
+    _entityType: SearchEntityType,
+    _afterEntityId: string | null,
+    _take: number,
+  ): Promise<IndexedDocumentRef[]> {
+    this.notImplemented('listDocuments');
+  }
+
+  removeStale(
+    _entityType: SearchEntityType,
+    _entityIds: string[],
+    _checkedAt: Date,
+  ): Promise<number> {
+    this.notImplemented('removeStale');
   }
 
   search(_query: SearchQuery): Promise<SearchResult> {

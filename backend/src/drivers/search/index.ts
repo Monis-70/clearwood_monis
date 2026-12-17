@@ -13,6 +13,8 @@ export type {
   SearchHit,
   SearchSuggestion,
   SearchHealth,
+  IndexOptions,
+  IndexedDocumentRef,
 } from './search.driver';
 export { FIELD_WEIGHTS, DEFAULT_LOCALE } from './search.driver';
 export { SqlSearchDriver } from './sql.search.driver';

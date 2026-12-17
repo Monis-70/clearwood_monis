@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 
+import type { Brand, Category, Collection } from '@prisma/client';
+
 import type { SearchEntityType } from '@shared/enums';
 
 import { env } from '../../config/env';
+import { logger } from '../../config/logger';
 import { search } from '../../container';
 import type { SearchDocumentInput } from '../../drivers/search';
 import { DEFAULT_LOCALE } from '../../drivers/search';
-import { searchDocumentRepository } from '../../repositories/searchDocument.repository';
 import { cmsSearchRepository } from '../../repositories/cms.repository';
+import { pageRepository } from '../../repositories/page.repository';
 import {
   storefrontRepository,
   type ProductForIndex,
@@ -16,6 +19,7 @@ import { categoryService } from '../../services/category.service';
 import { isVariantAvailable } from '../catalog-admin/availability';
 import { toPlainText } from '../cms/htmlSanitizer';
 import { pageLive } from '../cms/pageLive';
+import type { PageSnapshot } from '../cms/pageSnapshot';
 
 import { listingIndexService, type PriceRange } from './listingIndex.service';
 import { isFeaturedAt } from './merchandising';
@@ -27,12 +31,26 @@ import { isFeaturedAt } from './merchandising';
  * index (listingIndex.service), which resolves them through the Prompt 6 pricing facade for the
  * DEFAULT customer group. There is no pricing arithmetic in this file, and prices are computed
  * once per product change for the listing and the search document together.
+ *
+ * A-054 - nothing here ever empties the index. A rebuild (`reindexAll`) writes every current
+ * document over the one it replaces (skipping unchanged checksums unless it is full), then removes
+ * only the documents whose entity no longer qualifies, a page at a time in entity id order; so
+ * search answers throughout, an interrupted rebuild leaves the previous documents in place, and
+ * the job runner's next attempt carries on from where it stopped (`ReindexCheckpoint`). One
+ * entity whose document cannot be built or written is named in the outcome and never fails the
+ * rest.
  */
 
 const NO_PRICE: PriceRange = { minPricePaise: null, maxPricePaise: null };
 
-function hash(payload: Omit<SearchDocumentInput, 'checksum'>): string {
+type DocumentPayload = Omit<SearchDocumentInput, 'checksum'>;
+
+function hash(payload: DocumentPayload): string {
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 32);
+}
+
+function finalise(payload: DocumentPayload): SearchDocumentInput {
+  return { ...payload, checksum: hash(payload) };
 }
 
 /**
@@ -129,12 +147,364 @@ function stockRollup(product: ProductForIndex): boolean {
   );
 }
 
-export interface ReindexOutcome {
-  total: number;
-  processed: number;
+/* ------------------------------------------------- the small families' documents */
+
+function categoryPayload(category: Category): DocumentPayload {
+  return {
+    entityType: 'CATEGORY',
+    entityId: category.id,
+    title: category.name,
+    subtitle: category.shortDescription,
+    bodyText: collapse(category.description),
+    keywordsText: collapse(category.seoKeywords, category.path.replace(/[-/]/g, ' ')),
+    brandText: null,
+    categoryText: category.path.replace(/[-/]/g, ' '),
+    attributeText: '',
+    sku: null,
+    slug: category.slug,
+    locale: DEFAULT_LOCALE,
+    minPricePaise: null,
+    maxPricePaise: null,
+    inStock: true,
+    isActive: category.isActive,
+    popularityScore: category.productCountCache,
+    boostScore: category.isFeatured ? 5 : 0,
+  };
+}
+
+function collectionPayload(collection: Collection & { _count: { products: number } }) {
+  const payload: DocumentPayload = {
+    entityType: 'COLLECTION',
+    entityId: collection.id,
+    title: collection.name,
+    subtitle: null,
+    bodyText: collapse(collection.description),
+    keywordsText: collection.slug.replace(/-/g, ' '),
+    brandText: null,
+    categoryText: '',
+    attributeText: '',
+    sku: null,
+    slug: collection.slug,
+    locale: DEFAULT_LOCALE,
+    minPricePaise: null,
+    maxPricePaise: null,
+    inStock: true,
+    isActive: collection.isActive,
+    popularityScore: collection._count.products,
+    boostScore: 0,
+  };
+  return payload;
+}
+
+function brandPayload(brand: Brand): DocumentPayload {
+  return {
+    entityType: 'BRAND',
+    entityId: brand.id,
+    title: brand.name,
+    subtitle: null,
+    bodyText: collapse(brand.description),
+    keywordsText: brand.slug.replace(/-/g, ' '),
+    brandText: brand.name,
+    categoryText: '',
+    attributeText: '',
+    sku: null,
+    slug: brand.slug,
+    locale: DEFAULT_LOCALE,
+    minPricePaise: null,
+    maxPricePaise: null,
+    inStock: true,
+    isActive: brand.isActive,
+    popularityScore: 0,
+    boostScore: 0,
+  };
+}
+
+/**
+ * Published CMS pages (Prompt B1 Task 4), as their live revision shows them (D3, A-052): site
+ * search returning the shipping policy is expected behaviour, and the body is the SANITISED html
+ * flattened to text, the copy that actually reaches a reader.
+ */
+function pagePayload(live: { id: string; viewCount: number; snapshot: PageSnapshot }) {
+  const { id, viewCount, snapshot: page } = live;
+  const payload: DocumentPayload = {
+    entityType: 'PAGE',
+    entityId: id,
+    title: page.seoTitle ?? page.title,
+    subtitle: null,
+    bodyText: collapse(
+      page.excerpt,
+      page.seoDescription,
+      ...page.blocks.filter((block) => block.isActive).map((block) => blockText(block.configJson)),
+    ).slice(0, 8_000),
+    keywordsText: collapse(page.seoKeywords, page.slug.replace(/-/g, ' ')),
+    brandText: null,
+    categoryText: '',
+    attributeText: '',
+    sku: null,
+    slug: page.slug,
+    locale: DEFAULT_LOCALE,
+    minPricePaise: null,
+    maxPricePaise: null,
+    inStock: true,
+    // A noIndex page is excluded from search for the same reason it is kept out of the sitemap.
+    isActive: !page.noIndex,
+    popularityScore: viewCount,
+    boostScore: page.type === 'HOME' ? 100 : 0,
+  };
+  return payload;
+}
+
+type IndexableHelpArticle = Awaited<
+  ReturnType<typeof cmsSearchRepository.indexableHelpArticles>
+>[number];
+
+function helpArticlePayload(article: IndexableHelpArticle): DocumentPayload {
+  return {
+    entityType: 'HELP_ARTICLE',
+    entityId: article.id,
+    title: article.seoTitle ?? article.title,
+    subtitle: article.category?.name ?? null,
+    bodyText: toPlainText(article.bodyHtml, 8_000),
+    keywordsText: collapse(article.slug.replace(/-/g, ' '), article.category?.name),
+    brandText: null,
+    categoryText: collapse(article.category?.name),
+    attributeText: '',
+    sku: null,
+    slug: article.slug,
+    locale: DEFAULT_LOCALE,
+    minPricePaise: null,
+    maxPricePaise: null,
+    inStock: true,
+    isActive: true,
+    popularityScore: article.viewCount,
+    boostScore: 0,
+  };
+}
+
+/* ------------------------------------------------------------ building, writing */
+
+const FAMILIES = ['CATEGORY', 'COLLECTION', 'BRAND', 'PAGE', 'HELP_ARTICLE'] as const;
+type Family = (typeof FAMILIES)[number];
+
+const isFamily = (type: SearchEntityType): type is Family =>
+  (FAMILIES as readonly string[]).includes(type);
+
+/** A rebuild of everything takes the small families first and the products last. */
+export const REBUILD_ORDER: readonly SearchEntityType[] = [...FAMILIES, 'PRODUCT'];
+
+const FAMILY_WORDS: Record<Family, string> = {
+  CATEGORY: 'category',
+  COLLECTION: 'collection',
+  BRAND: 'brand',
+  PAGE: 'page',
+  HELP_ARTICLE: 'help article',
+};
+
+/** One entity's document, or why it could not be built: entities are built one by one. */
+interface BuiltEntry {
+  id: string;
+  /** How the outcome names it: a product's SKU, any other entity's slug. */
+  label: string;
+  document: SearchDocumentInput | null;
+  error: string | null;
+}
+
+/** What an outcome keeps of errors: enough to act on, never an unbounded list. */
+const MAX_ERRORS = 50;
+const MAX_ERROR_LENGTH = 300;
+
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? error.message : 'unknown error';
+
+function noteError(errors: string[], type: SearchEntityType, label: string, message: string) {
+  if (errors.length >= MAX_ERRORS) return;
+  const subject = isFamily(type) ? `${FAMILY_WORDS[type]} ${label}` : label;
+  errors.push(`${subject}: ${message}`.slice(0, MAX_ERROR_LENGTH));
+}
+
+function buildEach<Row extends { id: string }>(
+  rows: Row[],
+  label: (row: Row) => string,
+  build: (row: Row) => DocumentPayload,
+): BuiltEntry[] {
+  return rows
+    .map((row): BuiltEntry => {
+      try {
+        return { id: row.id, label: label(row), document: finalise(build(row)), error: null };
+      } catch (error) {
+        return { id: row.id, label: label(row), document: null, error: messageOf(error) };
+      }
+    })
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/** Every entity of a small family that qualifies now, built, in id order. */
+async function familyEntries(type: Family, now: Date): Promise<BuiltEntry[]> {
+  switch (type) {
+    case 'CATEGORY': {
+      // A hidden category (or one under a hidden parent) is not findable.
+      const live = await categoryService.liveIds();
+      const rows = (await storefrontRepository.findIndexableCategories()).filter((category) =>
+        live.has(category.id),
+      );
+      return buildEach(rows, (row) => row.slug, categoryPayload);
+    }
+    case 'COLLECTION':
+      return buildEach(
+        await storefrontRepository.findIndexableCollections(),
+        (row) => row.slug,
+        collectionPayload,
+      );
+    case 'BRAND':
+      return buildEach(
+        await storefrontRepository.findIndexableBrands(),
+        (row) => row.slug,
+        brandPayload,
+      );
+    case 'PAGE':
+      // D3 (A-052): what a live page's revision shows, never the draft an editor is changing.
+      return buildEach(await pageLive.snapshots(now), (row) => row.snapshot.slug, pagePayload);
+    case 'HELP_ARTICLE':
+      return buildEach(
+        await cmsSearchRepository.indexableHelpArticles(),
+        (row) => row.slug,
+        helpArticlePayload,
+      );
+  }
+}
+
+/** The ids of a small family that qualify now: what decides that a document must go. */
+async function familyIds(type: Family, now: Date): Promise<Set<string>> {
+  switch (type) {
+    case 'CATEGORY':
+      return categoryService.liveIds();
+    case 'COLLECTION':
+      return new Set(await storefrontRepository.listIndexableCollectionIds());
+    case 'BRAND':
+      return new Set(await storefrontRepository.listIndexableBrandIds());
+    case 'PAGE':
+      return new Set((await pageRepository.listLive(now)).map((row) => row.id));
+    case 'HELP_ARTICLE':
+      return new Set(await cmsSearchRepository.indexableHelpArticleIds());
+  }
+}
+
+interface WriteTally {
   written: number;
   failed: number;
-  errors: string[];
+}
+
+/**
+ * Writes a page of built entries. An entity that could not be built, or whose document the store
+ * refuses, is counted and named; the others are written all the same.
+ */
+async function writeEntries(
+  type: SearchEntityType,
+  entries: BuiltEntry[],
+  force: boolean,
+  tally: WriteTally,
+  errors: string[],
+): Promise<void> {
+  for (const entry of entries) {
+    if (entry.error === null) continue;
+    tally.failed += 1;
+    noteError(errors, type, entry.label, entry.error);
+  }
+
+  const documents = entries.flatMap((entry) => (entry.document ? [entry.document] : []));
+  if (documents.length === 0) return;
+
+  try {
+    tally.written += await search.indexMany(documents, { force });
+  } catch (error) {
+    // One refused document must not fail its page: the page is written again one by one. What the
+    // failed attempt wrote is current by then, so outside a full rebuild it is not counted.
+    logger.warn({ err: error, entityType: type }, 'search: a page of documents failed; one by one');
+    for (const entry of entries) {
+      if (!entry.document) continue;
+      try {
+        if (await search.indexOne(entry.document, { force })) tally.written += 1;
+      } catch (entryError) {
+        tally.failed += 1;
+        noteError(errors, type, entry.label, messageOf(entryError));
+      }
+    }
+  }
+}
+
+/** Writes every document of a small family; throws after the others are written if one failed. */
+async function writeFamily(type: Family): Promise<number> {
+  const entries = await familyEntries(type, new Date());
+  const tally: WriteTally = { written: 0, failed: 0 };
+  const errors: string[] = [];
+  for (let index = 0; index < entries.length; index += env.SEARCH_INDEX_BATCH) {
+    await writeEntries(
+      type,
+      entries.slice(index, index + env.SEARCH_INDEX_BATCH),
+      false,
+      tally,
+      errors,
+    );
+  }
+  // The outbox delivers this again after its back-off: the others are current by then.
+  if (tally.failed > 0) {
+    throw new Error(`${tally.failed} ${type} search documents could not be written: ${errors[0]}`);
+  }
+  return tally.written;
+}
+
+/**
+ * Every document of `type` after `afterId`, a page at a time in entity id order, with the entities
+ * that no longer qualify and the moment that was read (`checkedAt`: a document written later knows
+ * better and is never removed for it). Products are judged a page at a time; a small family's
+ * qualifying ids are read once.
+ */
+async function eachDocumentPage(
+  type: SearchEntityType,
+  afterId: string | null,
+  take: number,
+  visit: (page: {
+    ids: string[];
+    stale: string[];
+    checkedAt: Date;
+    lastId: string;
+  }) => Promise<void>,
+): Promise<void> {
+  let cursor = afterId;
+  let family: { checkedAt: Date; ids: Set<string> } | null = null;
+
+  for (;;) {
+    const documents = await search.listDocuments(type, cursor, take);
+    if (documents.length === 0) return;
+    const ids = documents.map((document) => document.entityId);
+
+    let checkedAt: Date;
+    let live: Set<string>;
+    if (isFamily(type)) {
+      if (!family) {
+        const at = new Date();
+        family = { checkedAt: at, ids: await familyIds(type, at) };
+      }
+      checkedAt = family.checkedAt;
+      live = family.ids;
+    } else {
+      checkedAt = new Date();
+      live = new Set(await storefrontRepository.searchableIdsAmong(ids));
+    }
+
+    cursor = ids[ids.length - 1]!;
+    await visit({ ids, stale: ids.filter((id) => !live.has(id)), checkedAt, lastId: cursor });
+  }
+}
+
+/** Removes every document of `type` whose entity no longer qualifies; returns how many went. */
+async function pruneType(type: SearchEntityType): Promise<number> {
+  let removed = 0;
+  await eachDocumentPage(type, null, env.SEARCH_INDEX_BATCH, async (page) => {
+    if (page.stale.length > 0)
+      removed += await search.removeStale(type, page.stale, page.checkedAt);
+  });
+  return removed;
 }
 
 /** One whole-family rebuild at a time: an overlapping older snapshot would prune newer documents. */
@@ -156,6 +526,228 @@ function oneAtATime(rebuild: () => Promise<number>): () => Promise<number> {
   };
 }
 
+/** A small family written and then pruned (the outbox's category, collection and brand events). */
+async function rebuildFamily(type: Family): Promise<number> {
+  let written = 0;
+  let failure: unknown = null;
+  try {
+    written = await writeFamily(type);
+  } catch (error) {
+    failure = error;
+  }
+  // The entities that could not be written still qualify, so the prune keeps their documents.
+  await pruneType(type);
+  if (failure) throw failure;
+  return written;
+}
+
+/* ----------------------------------------------------------------- the rebuild */
+
+/** What one entity type's part of a rebuild did (BC-71: every type is counted). */
+export interface EntityReindexOutcome {
+  /** Entities that qualified when the rebuild began. */
+  total: number;
+  /** Entities it went through: written, already current, or failed. */
+  processed: number;
+  /** Documents it wrote (an unchanged one is skipped unless the rebuild is full). */
+  written: number;
+  /** Documents it removed because their entity no longer qualifies. */
+  deleted: number;
+  /** Entities whose document could not be built or written; they keep the one they had. */
+  failed: number;
+}
+
+export interface ReindexOutcome extends EntityReindexOutcome {
+  /** The failed entities, each with why (at most fifty). */
+  errors: string[];
+  /** The same counts for each entity type the rebuild covered. */
+  entities: Partial<Record<SearchEntityType, EntityReindexOutcome>>;
+}
+
+type RebuildStep = 'prices' | 'write' | 'prune';
+
+const stepsOf = (type: SearchEntityType): readonly RebuildStep[] =>
+  type === 'PRODUCT' ? ['prices', 'write', 'prune'] : ['write', 'prune'];
+
+const CHECKPOINT_VERSION = 1;
+
+/**
+ * Where a rebuild got to, reported after every page it finished: the job form keeps it with the
+ * job's progress, so the attempt that runs a job again after its worker died carries on from it.
+ */
+export interface ReindexCheckpoint {
+  version: typeof CHECKPOINT_VERSION;
+  /** What the rebuild covers: one entity type, or every one. */
+  scope: SearchEntityType | 'ALL';
+  full: boolean;
+  entityType: SearchEntityType;
+  step: RebuildStep;
+  /** The last entity id the step finished; it carries on after it. */
+  afterId: string | null;
+  outcome: ReindexOutcome;
+}
+
+export interface ReindexOptions {
+  /** Write every document again, even an unchanged one. Nothing is ever cleared first. */
+  full?: boolean;
+  /** The checkpoint an earlier attempt of this same rebuild reported last. */
+  resumeFrom?: unknown;
+}
+
+const emptyTally = (): EntityReindexOutcome => ({
+  total: 0,
+  processed: 0,
+  written: 0,
+  deleted: 0,
+  failed: 0,
+});
+
+const isCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+function isTally(value: unknown): value is EntityReindexOutcome {
+  if (typeof value !== 'object' || value === null) return false;
+  const tally = value as Record<string, unknown>;
+  return ['total', 'processed', 'written', 'deleted', 'failed'].every((key) => isCount(tally[key]));
+}
+
+/** The checkpoint to carry on from, or null to start over (none, or not this rebuild's). */
+function resumable(
+  value: unknown,
+  scope: SearchEntityType | 'ALL',
+  full: boolean,
+  types: readonly SearchEntityType[],
+): ReindexCheckpoint | null {
+  if (value === null || value === undefined) return null;
+  const checkpoint = value as Partial<ReindexCheckpoint>;
+  const outcome = checkpoint.outcome as Partial<ReindexOutcome> | undefined;
+  const outcomeFits =
+    isTally(checkpoint.outcome) &&
+    Array.isArray(outcome?.errors) &&
+    typeof outcome?.entities === 'object' &&
+    outcome.entities !== null &&
+    Object.values(outcome.entities).every(isTally);
+  const fits =
+    checkpoint.version === CHECKPOINT_VERSION &&
+    checkpoint.scope === scope &&
+    checkpoint.full === full &&
+    checkpoint.entityType !== undefined &&
+    types.includes(checkpoint.entityType) &&
+    checkpoint.step !== undefined &&
+    stepsOf(checkpoint.entityType).includes(checkpoint.step) &&
+    (checkpoint.afterId === null || typeof checkpoint.afterId === 'string') &&
+    outcomeFits;
+
+  if (!fits) {
+    logger.warn(
+      { scope, full },
+      'search rebuild: the saved resume point does not fit; starting over',
+    );
+    return null;
+  }
+  return structuredClone(checkpoint as ReindexCheckpoint);
+}
+
+interface RebuildRun {
+  scope: SearchEntityType | 'ALL';
+  full: boolean;
+  outcome: ReindexOutcome;
+  onProgress?: (processed: number, total: number, checkpoint: ReindexCheckpoint) => Promise<void>;
+  keepAlive?: () => Promise<void>;
+}
+
+function tallyWrite(run: RebuildRun, type: SearchEntityType, entries: number, tally: WriteTally) {
+  const counts = (run.outcome.entities[type] ??= emptyTally());
+  counts.processed += entries;
+  counts.written += tally.written;
+  counts.failed += tally.failed;
+  run.outcome.processed += entries;
+  run.outcome.written += tally.written;
+  run.outcome.failed += tally.failed;
+}
+
+/** One entity type of a rebuild: (products: re-price,) write every document, prune the rest. */
+async function rebuildType(
+  type: SearchEntityType,
+  start: { step: RebuildStep; afterId: string | null } | null,
+  run: RebuildRun,
+): Promise<void> {
+  const steps = stepsOf(type);
+  const first = start ? Math.max(0, steps.indexOf(start.step)) : 0;
+  run.outcome.entities[type] ??= emptyTally();
+
+  for (let index = first; index < steps.length; index += 1) {
+    const step = steps[index]!;
+    const from = index === first ? (start?.afterId ?? null) : null;
+    const done = async (afterId: string): Promise<void> => {
+      if (run.onProgress) {
+        await run.onProgress(run.outcome.processed, run.outcome.total, {
+          version: CHECKPOINT_VERSION,
+          scope: run.scope,
+          full: run.full,
+          entityType: type,
+          step,
+          afterId,
+          outcome: structuredClone(run.outcome),
+        });
+      }
+      if (run.keepAlive) await run.keepAlive();
+    };
+
+    if (step === 'prices') {
+      // Prices first, into the catalog's own index; the documents below copy them.
+      await listingIndexService.rebuildAll(done, from);
+    } else if (step === 'write') {
+      await writeStep(type, from, run, done);
+    } else {
+      await eachDocumentPage(type, from, env.SEARCH_INDEX_BATCH, async (page) => {
+        if (page.stale.length > 0) {
+          const went = await search.removeStale(type, page.stale, page.checkedAt);
+          run.outcome.entities[type]!.deleted += went;
+          run.outcome.deleted += went;
+        }
+        await done(page.lastId);
+      });
+    }
+  }
+}
+
+async function writeStep(
+  type: SearchEntityType,
+  afterId: string | null,
+  run: RebuildRun,
+  done: (afterId: string) => Promise<void>,
+): Promise<void> {
+  if (!isFamily(type)) {
+    // Keyset on the id, strictly after the last page (A-206 class): a product unpublished while
+    // this runs leaves the filter without the page after it skipping anything.
+    let cursor = afterId;
+    for (;;) {
+      const batch = await storefrontRepository.findIndexable(cursor, env.SEARCH_INDEX_BATCH);
+      if (batch.length === 0) return;
+      const entries = await searchIndexerService.productEntries(batch);
+      const tally: WriteTally = { written: 0, failed: 0 };
+      await writeEntries(type, entries, run.full, tally, run.outcome.errors);
+      tallyWrite(run, type, entries.length, tally);
+      cursor = batch[batch.length - 1]!.id;
+      await done(cursor);
+    }
+  }
+
+  const entries = (await familyEntries(type, new Date())).filter(
+    (entry) => afterId === null || entry.id > afterId,
+  );
+  for (let index = 0; index < entries.length; index += env.SEARCH_INDEX_BATCH) {
+    const page = entries.slice(index, index + env.SEARCH_INDEX_BATCH);
+    const tally: WriteTally = { written: 0, failed: 0 };
+    await writeEntries(type, page, run.full, tally, run.outcome.errors);
+    tallyWrite(run, type, page.length, tally);
+    await done(page[page.length - 1]!.id);
+  }
+}
+
+/* ------------------------------------------------------------------- the service */
+
 export const searchIndexerService = {
   async buildProductDocument(
     product: ProductForIndex,
@@ -166,7 +758,7 @@ export const searchIndexerService = {
     // A hidden category must not keep making its products findable under its name.
     const liveCategories = live ?? (await categoryService.liveIds());
 
-    const payload: Omit<SearchDocumentInput, 'checksum'> = {
+    return finalise({
       entityType: 'PRODUCT',
       entityId: product.id,
       title: product.name,
@@ -192,9 +784,39 @@ export const searchIndexerService = {
       popularityScore: product.soldCount,
       // `featuredUntil` in the past: no longer featured. The reconciler reindexes at the boundary.
       boostScore: (isFeaturedAt(product, new Date()) ? 10 : 0) + (product.isBestSeller ? 5 : 0),
-    };
+    });
+  },
 
-    return { ...payload, checksum: hash(payload) };
+  /**
+   * A page of products' documents, each built on its own from the prices in the listing index: a
+   * product whose document cannot be built is named, and the others are built all the same.
+   */
+  async productEntries(products: ProductForIndex[]): Promise<BuiltEntry[]> {
+    if (products.length === 0) return [];
+    const [prices, live] = await Promise.all([
+      listingIndexService.read(products.map((product) => product.id)),
+      categoryService.liveIds(),
+    ]);
+
+    const entries: BuiltEntry[] = [];
+    for (const product of products) {
+      try {
+        entries.push({
+          id: product.id,
+          label: product.sku,
+          document: await this.buildProductDocument(product, prices.get(product.id), live),
+          error: null,
+        });
+      } catch (error) {
+        entries.push({
+          id: product.id,
+          label: product.sku,
+          document: null,
+          error: messageOf(error),
+        });
+      }
+    }
+    return entries;
   },
 
   /**
@@ -248,310 +870,76 @@ export const searchIndexerService = {
     return written;
   },
 
-  indexCategories: oneAtATime(async (): Promise<number> => {
-    const live = await categoryService.liveIds();
-    const categories = (await storefrontRepository.findIndexableCategories()).filter((category) =>
-      live.has(category.id),
-    );
+  indexCategories: oneAtATime(() => rebuildFamily('CATEGORY')),
 
-    const documents = categories.map((category) => {
-      const payload: Omit<SearchDocumentInput, 'checksum'> = {
-        entityType: 'CATEGORY',
-        entityId: category.id,
-        title: category.name,
-        subtitle: category.shortDescription,
-        bodyText: collapse(category.description),
-        keywordsText: collapse(category.seoKeywords, category.path.replace(/[-/]/g, ' ')),
-        brandText: null,
-        categoryText: category.path.replace(/[-/]/g, ' '),
-        attributeText: '',
-        sku: null,
-        slug: category.slug,
-        locale: DEFAULT_LOCALE,
-        minPricePaise: null,
-        maxPricePaise: null,
-        inStock: true,
-        isActive: category.isActive,
-        popularityScore: category.productCountCache,
-        boostScore: category.isFeatured ? 5 : 0,
-      };
-      return { ...payload, checksum: hash(payload) };
-    });
+  indexCollections: oneAtATime(() => rebuildFamily('COLLECTION')),
 
-    const written = await search.indexMany(documents);
-    await searchIndexerService.pruneEntities(
-      'CATEGORY',
-      categories.map((category) => category.id),
-    );
-    return written;
-  }),
+  indexBrands: oneAtATime(() => rebuildFamily('BRAND')),
 
-  indexCollections: oneAtATime(async (): Promise<number> => {
-    const collections = await storefrontRepository.findIndexableCollections();
-
-    const documents = collections.map((collection) => {
-      const payload: Omit<SearchDocumentInput, 'checksum'> = {
-        entityType: 'COLLECTION',
-        entityId: collection.id,
-        title: collection.name,
-        subtitle: null,
-        bodyText: collapse(collection.description),
-        keywordsText: collection.slug.replace(/-/g, ' '),
-        brandText: null,
-        categoryText: '',
-        attributeText: '',
-        sku: null,
-        slug: collection.slug,
-        locale: DEFAULT_LOCALE,
-        minPricePaise: null,
-        maxPricePaise: null,
-        inStock: true,
-        isActive: collection.isActive,
-        popularityScore: collection._count.products,
-        boostScore: 0,
-      };
-      return { ...payload, checksum: hash(payload) };
-    });
-
-    const written = await search.indexMany(documents);
-    await searchIndexerService.pruneEntities(
-      'COLLECTION',
-      collections.map((collection) => collection.id),
-    );
-    return written;
-  }),
-
-  indexBrands: oneAtATime(async (): Promise<number> => {
-    const brands = await storefrontRepository.findIndexableBrands();
-
-    const documents = brands.map((brand) => {
-      const payload: Omit<SearchDocumentInput, 'checksum'> = {
-        entityType: 'BRAND',
-        entityId: brand.id,
-        title: brand.name,
-        subtitle: null,
-        bodyText: collapse(brand.description),
-        keywordsText: brand.slug.replace(/-/g, ' '),
-        brandText: brand.name,
-        categoryText: '',
-        attributeText: '',
-        sku: null,
-        slug: brand.slug,
-        locale: DEFAULT_LOCALE,
-        minPricePaise: null,
-        maxPricePaise: null,
-        inStock: true,
-        isActive: brand.isActive,
-        popularityScore: 0,
-        boostScore: 0,
-      };
-      return { ...payload, checksum: hash(payload) };
-    });
-
-    const written = await search.indexMany(documents);
-    await searchIndexerService.pruneEntities(
-      'BRAND',
-      brands.map((brand) => brand.id),
-    );
-    return written;
-  }),
-
-  /** Removes the documents of one entity family that are no longer in `liveIds`. */
-  async pruneEntities(
-    entityType: 'CATEGORY' | 'COLLECTION' | 'BRAND',
-    liveIds: string[],
-  ): Promise<number> {
-    const live = new Set(liveIds);
-    const stale = (await searchDocumentRepository.listEntityIds(entityType)).filter(
-      (id) => !live.has(id),
-    );
-    for (const id of stale) await search.remove(entityType, id);
-    return stale.length;
+  /** Published CMS pages, from their live revisions (D3); `pruneContent` drops withdrawn ones. */
+  indexPages(): Promise<number> {
+    return writeFamily('PAGE');
   },
 
-  /** Chunked and resumable: a failure mid-run leaves every earlier chunk correctly indexed. */
-  /**
-   * Published CMS pages and help articles (Prompt B1 Task 4).
-   *
-   * Site search returning the shipping policy or "what to check on arrival" is expected behaviour:
-   * customers search for answers as often as for products, and until now the only way to find a
-   * policy was to know the URL. The body is indexed from the SANITISED html, flattened to text,
-   * because that is the copy that actually reaches a reader.
-   */
-  async indexPages(): Promise<number> {
-    // D3 (A-052): what a live page's revision shows, never the draft an editor is changing.
-    const pages = await pageLive.snapshots(new Date());
-
-    const documents = pages.map(({ id, viewCount, snapshot: page }) => {
-      const payload: Omit<SearchDocumentInput, 'checksum'> = {
-        entityType: 'PAGE',
-        entityId: id,
-        title: page.seoTitle ?? page.title,
-        subtitle: null,
-        bodyText: collapse(
-          page.excerpt,
-          page.seoDescription,
-          ...page.blocks
-            .filter((block) => block.isActive)
-            .map((block) => blockText(block.configJson)),
-        ).slice(0, 8_000),
-        keywordsText: collapse(page.seoKeywords, page.slug.replace(/-/g, ' ')),
-        brandText: null,
-        categoryText: '',
-        attributeText: '',
-        sku: null,
-        slug: page.slug,
-        locale: DEFAULT_LOCALE,
-        minPricePaise: null,
-        maxPricePaise: null,
-        inStock: true,
-        // A noIndex page is excluded from search for the same reason it is kept out of the sitemap.
-        isActive: !page.noIndex,
-        popularityScore: viewCount,
-        boostScore: page.type === 'HOME' ? 100 : 0,
-      };
-      return { ...payload, checksum: hash(payload) };
-    });
-
-    return search.indexMany(documents);
+  /** Published help articles, from their sanitised html; `pruneContent` drops withdrawn ones. */
+  indexHelpArticles(): Promise<number> {
+    return writeFamily('HELP_ARTICLE');
   },
 
-  async indexHelpArticles(): Promise<number> {
-    const articles = await cmsSearchRepository.indexableHelpArticles();
-
-    const documents = articles.map((article) => {
-      const payload: Omit<SearchDocumentInput, 'checksum'> = {
-        entityType: 'HELP_ARTICLE',
-        entityId: article.id,
-        title: article.seoTitle ?? article.title,
-        subtitle: article.category?.name ?? null,
-        bodyText: toPlainText(article.bodyHtml, 8_000),
-        keywordsText: collapse(article.slug.replace(/-/g, ' '), article.category?.name),
-        brandText: null,
-        categoryText: collapse(article.category?.name),
-        attributeText: '',
-        sku: null,
-        slug: article.slug,
-        locale: DEFAULT_LOCALE,
-        minPricePaise: null,
-        maxPricePaise: null,
-        inStock: true,
-        isActive: true,
-        popularityScore: article.viewCount,
-        boostScore: 0,
-      };
-      return { ...payload, checksum: hash(payload) };
-    });
-
-    return search.indexMany(documents);
-  },
-
-  /** Drops indexed content that is no longer published. */
+  /** Drops indexed content that is no longer published, a page at a time. */
   async pruneContent(): Promise<number> {
-    const now = new Date();
-
-    const [indexedPages, livePages, indexedArticles, liveArticles] = await Promise.all([
-      searchDocumentRepository.listEntityIds('PAGE'),
-      pageLive.snapshots(now).then((rows) => rows.map((row) => row.id)),
-      searchDocumentRepository.listEntityIds('HELP_ARTICLE'),
-      cmsSearchRepository.indexableHelpArticles().then((rows) => rows.map((row) => row.id)),
-    ]);
-
-    const livePageIds = new Set(livePages);
-    const liveArticleIds = new Set(liveArticles);
-
-    const stale = [
-      ...indexedPages
-        .filter((id) => !livePageIds.has(id))
-        .map((id) => ({ type: 'PAGE' as const, id })),
-      ...indexedArticles
-        .filter((id) => !liveArticleIds.has(id))
-        .map((id) => ({ type: 'HELP_ARTICLE' as const, id })),
-    ];
-
-    for (const entry of stale) await search.remove(entry.type, entry.id);
-
-    return stale.length;
+    return (await pruneType('PAGE')) + (await pruneType('HELP_ARTICLE'));
   },
 
+  /**
+   * A-054 - rebuilds the documents of one entity type, or of every one (`REBUILD_ORDER`), without
+   * ever emptying the index: each type's current documents are written over the ones they replace
+   * (an unchanged one is skipped unless `full`), then the documents whose entity no longer
+   * qualifies are removed; products are re-priced into the listing index first. In pages of
+   * `SEARCH_INDEX_BATCH` in id order; after each page `onProgress` hears the counts and the
+   * checkpoint to carry on from, and `keepAlive` runs (the job's lease). `resumeFrom`: the last
+   * checkpoint an earlier attempt of the same rebuild reported.
+   */
   async reindexAll(
     entityType?: SearchEntityType,
-    onProgress?: (processed: number, total: number) => Promise<void>,
-    /** Called between batches of both phases; the leased reconciler renews its lease here. */
+    onProgress?: (processed: number, total: number, checkpoint: ReindexCheckpoint) => Promise<void>,
     keepAlive?: () => Promise<void>,
+    options: ReindexOptions = {},
   ): Promise<ReindexOutcome> {
-    const outcome: ReindexOutcome = {
-      total: 0,
-      processed: 0,
-      written: 0,
-      failed: 0,
-      errors: [],
+    const types = entityType ? [entityType] : REBUILD_ORDER;
+    const scope = entityType ?? 'ALL';
+    const full = options.full ?? false;
+    const resume = resumable(options.resumeFrom, scope, full, types);
+
+    let outcome: ReindexOutcome;
+    if (resume) {
+      outcome = resume.outcome;
+    } else {
+      outcome = { ...emptyTally(), errors: [], entities: {} };
+      for (const type of types) {
+        const total = isFamily(type)
+          ? (await familyIds(type, new Date())).size
+          : await storefrontRepository.countIndexable();
+        outcome.entities[type] = { ...emptyTally(), total };
+        outcome.total += total;
+      }
+    }
+
+    const run: RebuildRun = {
+      scope,
+      full,
+      outcome,
+      ...(onProgress ? { onProgress } : {}),
+      ...(keepAlive ? { keepAlive } : {}),
     };
 
-    if (!entityType || entityType === 'CATEGORY') outcome.written += await this.indexCategories();
-    if (!entityType || entityType === 'COLLECTION')
-      outcome.written += await this.indexCollections();
-    if (!entityType || entityType === 'BRAND') outcome.written += await this.indexBrands();
-    if (!entityType || entityType === 'PAGE') outcome.written += await this.indexPages();
-    if (!entityType || entityType === 'HELP_ARTICLE')
-      outcome.written += await this.indexHelpArticles();
-
-    if (!entityType || entityType === 'PAGE' || entityType === 'HELP_ARTICLE') {
-      await this.pruneContent();
+    let reached = resume === null;
+    for (const type of types) {
+      if (!reached && type !== resume!.entityType) continue;
+      const start = reached ? null : { step: resume!.step, afterId: resume!.afterId };
+      reached = true;
+      await rebuildType(type, start, run);
     }
-
-    if (entityType && entityType !== 'PRODUCT') return outcome;
-
-    // Prices first, once, into the catalog's own index; the documents below copy them.
-    await listingIndexService.rebuildAll(keepAlive);
-
-    outcome.total = await storefrontRepository.countIndexable();
-
-    let afterId: string | null = null;
-    for (;;) {
-      const batch: ProductForIndex[] = await storefrontRepository.findIndexable(
-        afterId,
-        env.SEARCH_INDEX_BATCH,
-      );
-      if (batch.length === 0) break;
-
-      const prices = await listingIndexService.read(batch.map((product) => product.id));
-      const live = await categoryService.liveIds();
-      const documents: SearchDocumentInput[] = [];
-      for (const product of batch) {
-        try {
-          documents.push(await this.buildProductDocument(product, prices.get(product.id), live));
-        } catch (error) {
-          outcome.failed += 1;
-          outcome.errors.push(
-            `${product.sku}: ${error instanceof Error ? error.message : 'unknown error'}`,
-          );
-        }
-      }
-
-      outcome.written += await search.indexMany(documents);
-      outcome.processed += batch.length;
-      afterId = batch[batch.length - 1]!.id;
-
-      if (onProgress) await onProgress(outcome.processed, outcome.total);
-      if (keepAlive) await keepAlive();
-    }
-
-    /* Anything indexed but no longer publishable has to go. */
-    await this.pruneProducts();
     return outcome;
-  },
-
-  /** Drops documents whose product is gone, archived, hidden or unpublished. */
-  async pruneProducts(): Promise<number> {
-    const [indexedIds, liveIds] = await Promise.all([
-      searchDocumentRepository.listEntityIds('PRODUCT'),
-      storefrontRepository.listIndexableIds(),
-    ]);
-
-    const live = new Set(liveIds);
-    const stale = indexedIds.filter((id) => !live.has(id));
-
-    return searchDocumentRepository.removeMany('PRODUCT', stale);
   },
 };

@@ -213,4 +213,13 @@ export const cmsSearchRepository = {
       },
     });
   },
+
+  /** A-054 - the ids `indexableHelpArticles` answers, without their bodies. */
+  async indexableHelpArticleIds(): Promise<string[]> {
+    const rows = await prisma.helpArticle.findMany({
+      where: { deletedAt: null, status: 'PUBLISHED' },
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
+  },
 };

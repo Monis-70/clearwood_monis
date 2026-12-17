@@ -198,8 +198,10 @@ export const searchAdminService = {
 
   /**
    * The rebuild itself, run by the job runner on the job's lease (A-132): chunked, its progress on
-   * both rows, the lease renewed between batches. How it clears and fills the index is unchanged
-   * (A-054 is its own item).
+   * both rows, the lease renewed between pages. A-054: it never clears the index - every current
+   * document is written over the one it replaces (`full`: even an unchanged one), then only those
+   * whose entity no longer qualifies are removed - so search answers throughout, and an attempt
+   * that runs the job again after its worker died carries on from the last page it finished.
    */
   async runReindex(
     context: AdminJobContext,
@@ -216,15 +218,14 @@ export const searchAdminService = {
     });
 
     try {
-      if (options.full) await search.clear(options.entityType);
-
       const outcome = await searchIndexerService.reindexAll(
         options.entityType,
-        async (processed, total) => {
+        async (processed, total, checkpoint) => {
           await searchIndexJobRepository.update(jobId, { processed, total });
-          await context.progress(processed, total);
+          await context.progress(processed, total, checkpoint);
         },
         context.keepAlive,
+        { full: options.full, resumeFrom: context.resumeFrom },
       );
 
       // A runner that lost the job must not write its end over the one now running it.
@@ -245,13 +246,15 @@ export const searchAdminService = {
         written: outcome.written,
         failed: outcome.failed,
         errors: outcome.errors,
+        deleted: outcome.deleted,
+        entities: outcome.entities,
       };
       return outcome.failed > 0
         ? {
             result,
             failure: {
               code: 'REINDEX_INCOMPLETE',
-              message: `${outcome.failed} of ${outcome.total} products could not be indexed; the result names them.`,
+              message: `${outcome.failed} of ${outcome.total} search entries could not be rebuilt; each keeps the entry it had, and the result names them.`,
             },
           }
         : { result };

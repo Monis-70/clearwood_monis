@@ -249,8 +249,17 @@ GET {{api}}/search?q=takht&limit=5
 DELETE {{api}}/admin/search/synonyms/takht
 X-CSRF-Token: {{csrf}}
 
-### 30. Reindex (chunked, returns a job)
+### 30. Reindex (returns a job at once; the worker runs it). A-054: it never clears the index -
+### every current document is written over the one it replaces, then only the documents of what is
+### no longer findable go, so search answers throughout and a rebuild cut short leaves what it had.
+### `full=true` writes every document again, even an unchanged one. Poll the job: `total` and
+### `processed` count every entity type it rebuilds (BC-71), `result.entities` per type, and
+### `result.deleted` the documents it removed.
 POST {{api}}/admin/search/reindex?entityType=PRODUCT
+X-CSRF-Token: {{csrf}}
+
+###
+POST {{api}}/admin/search/reindex?full=true
 X-CSRF-Token: {{csrf}}
 
 ###

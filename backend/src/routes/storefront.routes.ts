@@ -460,7 +460,13 @@ registry.registerPath({
     'this request. Poll `GET /admin/search/jobs/{id}` - or `GET /admin/jobs/{id}`, the same id - ' +
     'every 2 s while it is PENDING or RUNNING. Asking again while the same rebuild is queued or ' +
     'running answers that job. The job carries the job form fields `kind`, `queuedAt`, ' +
-    '`progress`, `result` and `error`.',
+    '`progress`, `result` and `error`. A-054: the index is never cleared - every current document ' +
+    'is written over the one it replaces (`full=true`: even an unchanged one), then only the ' +
+    'documents of what is no longer findable are removed, so search answers throughout and a ' +
+    'rebuild cut short leaves the documents it had; a job whose worker died carries on from the ' +
+    'last page it finished. `total` and `processed` count every entity type rebuilt (BC-71); ' +
+    '`result` adds `deleted` and `entities` (the same counts per type). FAILED with ' +
+    '`REINDEX_INCOMPLETE`: the entries it names could not be rebuilt and keep the ones they had.',
   security: [{ adminCookie: [] }],
   request: { query: reindexQuerySchema },
   responses: {
