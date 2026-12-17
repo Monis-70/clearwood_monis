@@ -791,6 +791,25 @@ async function assertRangeZone(zoneId: string): Promise<void> {
   }
 }
 
+/**
+ * The create's band rule (`shippingRateCreateSchema`), judged on the rate a change leaves (A-275's
+ * class): a band that ends below where it starts matches no cart, so the rate saves, shows as active
+ * and is never offered. A bound sent alone is judged against the other one as stored; 422 with
+ * `details.field` naming the bound that was sent (`maxValue` when both were).
+ */
+function assertRateBand(
+  input: { minValue?: number | null; maxValue?: number | null },
+  stored: { minValue: number | null; maxValue: number | null },
+): void {
+  const minValue = input.minValue === undefined ? stored.minValue : input.minValue;
+  const maxValue = input.maxValue === undefined ? stored.maxValue : input.maxValue;
+  if (minValue !== null && maxValue !== null && maxValue < minValue) {
+    throw AppError.validation('maxValue must be greater than or equal to minValue', {
+      field: input.maxValue === undefined ? 'minValue' : 'maxValue',
+    });
+  }
+}
+
 export const shippingAdminService = {
   zones(): Promise<ShippingZone[]> {
     return prisma.shippingZone.findMany({ where: notDeleted, orderBy: { priority: 'asc' } });
@@ -855,6 +874,9 @@ export const shippingAdminService = {
   },
 
   async updateRate(id: string, input: ShippingRateUpdateInput): Promise<ShippingRate> {
+    const stored = await prisma.shippingRate.findFirst({ where: { id, ...notDeleted } });
+    if (!stored) throw AppError.notFound('Shipping rate not found', { id });
+    assertRateBand(input, stored);
     const { version, ...rest } = input;
 
     const data: Record<string, unknown> = {};

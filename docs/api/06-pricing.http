@@ -359,6 +359,20 @@ X-CSRF-Token: {{csrf}}
 ### 24. Serviceability after the delete (matchedBy DEFAULT, unless another range holds it).
 GET {{api}}/shipping/serviceability/682030
 
+### 24b. The Part F sweep (A-275's class): a shipping rate change keeps its band in order, as the
+### create does - a `maxValue` below the `minValue` (here, a minimum moved above the stored
+### maximum) is 422 VALIDATION_ERROR naming the bound sent in `details.field` (`maxValue` when both
+### are sent); a deleted rate is 404. Paste a rate and its version from
+### GET {{api}}/admin/pricing/shipping-rates.
+@rateId = paste-a-rate-id
+@rateVersion = 0
+
+PATCH {{api}}/admin/pricing/shipping-rates/{{rateId}}
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "minValue": 99999999, "version": {{rateVersion}} }
+
 ### ------------------------------------------------- coupon batches (A-182)
 ### 25. Generate a batch of single-use codes (A-182) -> 201 { codes: ["DIWALI...", ...] }
 ###     Every character comes from crypto.randomInt; the batch is one transaction, all or nothing.

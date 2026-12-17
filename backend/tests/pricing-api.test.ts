@@ -1718,6 +1718,48 @@ describe('a pricing record that could never apply is refused (A-167 sibling)', (
     );
     expect(await prisma.coupon.count({ where: { code: { startsWith: prefix } } })).toBe(0);
   });
+
+  it('refuses a shipping rate change whose band would end below its start (A-275 class)', async () => {
+    const zone = await prisma.shippingZone.findFirstOrThrow({ where: { deletedAt: null } });
+    const created = await as(superAdmin).post('/api/v1/admin/pricing/shipping-rates').send({
+      zoneId: zone.id,
+      method: 'STANDARD',
+      name: 'Band probe',
+      conditionType: 'PRICE',
+      minValue: 100_000,
+      maxValue: 500_000,
+      basePaise: 10_000,
+      isActive: false,
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const url = `/api/v1/admin/pricing/shipping-rates/${created.body.data.id}`;
+    const { version } = created.body.data;
+
+    try {
+      // One bound moved past the other as stored, and both sent reversed.
+      expectRefused(
+        await as(superAdmin).patch(url).send({ minValue: 600_000, version }),
+        'minValue',
+      );
+      expectRefused(
+        await as(superAdmin).patch(url).send({ maxValue: 50_000, version }),
+        'maxValue',
+      );
+      expectRefused(
+        await as(superAdmin).patch(url).send({ minValue: 600_000, maxValue: 50_000, version }),
+        'maxValue',
+      );
+      expect(
+        await prisma.shippingRate.findUniqueOrThrow({ where: { id: created.body.data.id } }),
+      ).toMatchObject({ minValue: 100_000, maxValue: 500_000, version });
+
+      const widened = await as(superAdmin).patch(url).send({ maxValue: 900_000, version });
+      expect(widened.status, JSON.stringify(widened.body)).toBe(200);
+      expect(widened.body.data.maxValue).toBe(900_000);
+    } finally {
+      await as(superAdmin).delete(url);
+    }
+  });
 });
 
 describe('automatic coupons (F1)', () => {
