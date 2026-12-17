@@ -140,18 +140,32 @@ GET {{api}}/admin/catalog/collections/{{collectionId}}/products?limit=20
 
 ### 14b. A-059 - MANUAL only: who is in, never the order. A product already in keeps its place, a
 ### new one goes at the end, one not listed leaves; a product listed twice is 422.
+### BC-48: send the collection's `version` (collections.data.0.version, or the `version` the last
+### save answered): a change made since - its members, their order or the collection itself -
+### answers 409 STALE_RESOURCE, details { entity: "Collection", id, yourVersion, currentVersion },
+### and writes nothing. A save that sends it moves the version; the answer is
+### { products, version }. Optional until the admin's final pass (Phase 8): without it, the save
+### is applied as before and the version stays.
+# @name membersSaved
 PUT {{api}}/admin/catalog/collections/{{collectionId}}/products
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
 
-{ "productIds": ["{{collectionMembers.response.body.data.0.productId}}"] }
+{
+  "productIds": ["{{collectionMembers.response.body.data.0.productId}}"],
+  "version": {{collections.response.body.data.0.version}}
+}
 
-### 14c. The order changes here, and only here
+### 14c. The order changes here, and only here. BC-48: the same `version` (here the one the save
+### above answered); the answer is { reordered, version }.
 POST {{api}}/admin/catalog/collections/{{collectionId}}/products/reorder
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
 
-{ "items": [{ "id": "PRODUCT_ID", "position": 0 }] }
+{
+  "items": [{ "id": "PRODUCT_ID", "position": 0 }],
+  "version": {{membersSaved.response.body.data.version}}
+}
 
 ### ------------------------------------------------------------ contract work
 

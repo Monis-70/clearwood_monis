@@ -627,6 +627,17 @@ export const collectionUpdateSchema = collectionFields
 
 export const collectionProductsSchema = z.object({
   productIds: z.array(idSchema).max(1_000).default([]),
+  /**
+   * BC-48 - the collection's `version` as last read: a change made since (its members, their order
+   * or the collection itself) answers 409 STALE_RESOURCE, and a save that sends it moves the
+   * version. Optional until the admin's final pass (Phase 8): a save without it is applied as before.
+   */
+  version: versionSchema.optional(),
+});
+
+/** BC-48 - a collection's members reordered, with the collection's `version` as above. */
+export const collectionReorderSchema = reorderSchema.extend({
+  version: versionSchema.optional(),
 });
 
 /** `includeDeleted`: the trash view, from which a collection is restored. */
@@ -815,6 +826,7 @@ export type LowStockQuery = z.infer<typeof lowStockQuerySchema>;
 export type CollectionCreateInput = z.infer<typeof collectionCreateSchema>;
 export type CollectionUpdateInput = z.infer<typeof collectionUpdateSchema>;
 export type CollectionProductsInput = z.infer<typeof collectionProductsSchema>;
+export type CollectionReorderInput = z.infer<typeof collectionReorderSchema>;
 export type CollectionRules = z.infer<typeof collectionRulesSchema>;
 
 export type PriceAdjustmentCreateInput = z.infer<typeof priceAdjustmentCreateSchema>;

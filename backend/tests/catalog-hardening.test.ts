@@ -1376,3 +1376,77 @@ describe('a manual collection keeps its order through membership edits (A-059)',
     expect(await order()).toEqual([c!.id, b!.id, d!.id]);
   });
 });
+
+describe('a collection membership save carries the collection version (BC-48)', () => {
+  it('lands one of two saves from one version and refuses the other, for the members and their order', async () => {
+    const home = await category('bc48-home');
+    const [a, b, c] = await Promise.all(
+      ['a', 'b', 'c'].map((key) => product(`bc48-${key}`, home.id)),
+    );
+    const created = await api()
+      .post('/admin/catalog/collections')
+      .send({ name: `CH BC48 ${tag}`, slug: `ch-bc48-${tag}` });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const id = created.body.data.id as string;
+    const version = async () =>
+      (await prisma.collection.findUniqueOrThrow({ where: { id } })).version;
+    const members = async () =>
+      (
+        await prisma.collectionProduct.findMany({
+          where: { collectionId: id },
+          select: { productId: true, position: true },
+          orderBy: { position: 'asc' },
+        })
+      ).map((row) => row.productId);
+    const start = await version();
+
+    const lists = [[a!.id, b!.id], [c!.id]];
+    const saves = await Promise.all(
+      lists.map((productIds) =>
+        api().put(`/admin/catalog/collections/${id}/products`).send({ productIds, version: start }),
+      ),
+    );
+    expect(saves.map((save) => save.status).sort()).toEqual([200, 409]);
+    const won = saves.findIndex((save) => save.status === 200);
+    expect(saves[1 - won]!.body.error).toMatchObject({
+      code: 'STALE_RESOURCE',
+      details: { entity: 'Collection', id, yourVersion: start, currentVersion: start + 1 },
+    });
+    expect(saves[won]!.body.data).toEqual({ products: lists[won]!.length, version: start + 1 });
+    expect(await members()).toEqual(lists[won]);
+    expect(await version()).toBe(start + 1);
+
+    // The order is a write of its own: two reorders from one version, one lands.
+    await api()
+      .put(`/admin/catalog/collections/${id}/products`)
+      .send({ productIds: [a!.id, b!.id, c!.id] })
+      .expect(200);
+    const current = await version();
+    const reorders = await Promise.all(
+      [
+        [c!.id, b!.id, a!.id],
+        [b!.id, c!.id, a!.id],
+      ].map((order) =>
+        api()
+          .post(`/admin/catalog/collections/${id}/products/reorder`)
+          .send({
+            items: order.map((productId, position) => ({ id: productId, position })),
+            version: current,
+          }),
+      ),
+    );
+    expect(reorders.map((reorder) => reorder.status).sort()).toEqual([200, 409]);
+    const placed = reorders.findIndex((reorder) => reorder.status === 200);
+    expect(reorders[1 - placed]!.body.error.code).toBe('STALE_RESOURCE');
+    expect(reorders[placed]!.body.data).toEqual({ reordered: 3, version: current + 1 });
+    expect(await members()).toEqual(placed === 0 ? [c!.id, b!.id, a!.id] : [b!.id, c!.id, a!.id]);
+
+    // Without a version: applied as before, and the version stays where it is.
+    const plain = await api()
+      .put(`/admin/catalog/collections/${id}/products`)
+      .send({ productIds: [a!.id] });
+    expect(plain.status, JSON.stringify(plain.body)).toBe(200);
+    expect(plain.body.data).toEqual({ products: 1, version: current + 1 });
+    expect(await version()).toBe(current + 1);
+  });
+});

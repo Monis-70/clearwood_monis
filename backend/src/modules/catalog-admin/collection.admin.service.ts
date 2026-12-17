@@ -5,8 +5,8 @@ import type {
   AdminCollectionListQuery,
   CollectionCreateInput,
   CollectionProductsInput,
+  CollectionReorderInput,
   CollectionUpdateInput,
-  ReorderInput,
 } from '@shared/schemas/catalogAdmin';
 import type { CollectionRules } from '@shared/schemas/catalogAdmin';
 import type { ListQuery } from '@shared/schemas/common';
@@ -14,7 +14,7 @@ import type { AdminCollectionProductDto } from '@shared/types/catalogAdmin';
 
 import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
-import { runInTransaction } from '../../events/outbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { collectionRepository } from '../../repositories/collection.repository';
 import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
@@ -72,6 +72,26 @@ async function syncMediaUsage(collection: Collection, previous?: Collection): Pr
       await mediaUsageService.attach({ mediaId: next, usageType, entityId: collection.id, field });
     }
   }
+}
+
+/**
+ * BC-48 - the first statement of a membership write, which serialises it with every other one on
+ * the collection (one at a time: both would read the same members). With the `version` the caller
+ * read, it claims it (409 STALE_RESOURCE when another change came first) and moves it by one;
+ * without, it only locks the row, as before the version existed. Answers the version after it.
+ */
+async function claimMembership(
+  tx: OutboxTx,
+  id: string,
+  version: number | undefined,
+): Promise<number> {
+  if (version === undefined) {
+    await tx.$queryRaw`SELECT id FROM Collection WHERE id = ${id} FOR UPDATE`;
+    const row = await tx.collection.findUniqueOrThrow({ where: { id }, select: { version: true } });
+    return row.version;
+  }
+  await updateVersioned(tx.collection, 'Collection', id, version, {});
+  return version + 1;
 }
 
 /** An automatic collection's membership follows its rules from the moment they change. */
@@ -222,7 +242,10 @@ export const collectionAdminService = {
    * an absent one leaves; `POST …/products/reorder` is how the order changes. It used to delete
    * every member and renumber from the array, so each add or remove re-sorted the collection.
    */
-  async setProducts(id: string, input: CollectionProductsInput): Promise<number> {
+  async setProducts(
+    id: string,
+    input: CollectionProductsInput,
+  ): Promise<{ products: number; version: number }> {
     const collection = await this.get(id);
     if (collection.type !== 'MANUAL') {
       throw new AppError(
@@ -256,9 +279,8 @@ export const collectionAdminService = {
       });
     }
 
-    await runInTransaction(async (tx) => {
-      // One membership write at a time per collection: both would read the same "existing".
-      await tx.$queryRaw`SELECT id FROM Collection WHERE id = ${id} FOR UPDATE`;
+    const version = await runInTransaction(async (tx) => {
+      const after = await claimMembership(tx, id, input.version);
 
       const wanted = new Set(input.productIds);
       const existing = await tx.collectionProduct.findMany({
@@ -275,22 +297,23 @@ export const collectionAdminService = {
 
       const kept = existing.filter((row) => wanted.has(row.productId));
       const present = new Set(kept.map((row) => row.productId));
-      const after = kept.reduce((last, row) => Math.max(last, row.position), -1);
+      const last = kept.reduce((highest, row) => Math.max(highest, row.position), -1);
       const joining = input.productIds.filter((productId) => !present.has(productId));
       if (joining.length > 0) {
         await tx.collectionProduct.createMany({
           data: joining.map((productId, index) => ({
             collectionId: id,
             productId,
-            position: after + 1 + index,
+            position: last + 1 + index,
           })),
         });
       }
       await catalogOutbox.collection(tx, { type: 'Collection', id });
+      return after;
     });
 
     await catalogCacheService.invalidateCollection();
-    return input.productIds.length;
+    return { products: input.productIds.length, version };
   },
 
   /** A-059 — the members in the collection's own order, as the storefront shows them. */
@@ -312,9 +335,13 @@ export const collectionAdminService = {
     };
   },
 
-  async reorderProducts(id: string, input: ReorderInput): Promise<number> {
+  async reorderProducts(
+    id: string,
+    input: CollectionReorderInput,
+  ): Promise<{ reordered: number; version: number }> {
     await this.get(id);
-    await runInTransaction(async (tx) => {
+    const version = await runInTransaction(async (tx) => {
+      const after = await claimMembership(tx, id, input.version);
       for (const item of input.items) {
         await tx.collectionProduct.updateMany({
           where: { collectionId: id, productId: item.id },
@@ -322,8 +349,9 @@ export const collectionAdminService = {
         });
       }
       await catalogOutbox.collection(tx, { type: 'Collection', id });
+      return after;
     });
     await catalogCacheService.invalidateCollection();
-    return input.items.length;
+    return { reordered: input.items.length, version };
   },
 };

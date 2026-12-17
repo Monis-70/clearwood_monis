@@ -25,6 +25,7 @@ import {
   collectionCreateSchema,
   adminCollectionListQuerySchema,
   collectionProductsSchema,
+  collectionReorderSchema,
   collectionUpdateSchema,
   exportQuerySchema,
   importEntityParamSchema,
@@ -387,21 +388,28 @@ registry.registerPath({
     'A-059: a product already in the collection keeps its position, a new one is appended after ' +
     'the last retained one in the order given, and one not listed leaves. Change the order with ' +
     '`POST …/products/reorder`. A product listed twice is 422; an AUTOMATIC collection is 409 ' +
-    'COLLECTION_NOT_MANUAL.',
+    'COLLECTION_NOT_MANUAL. BC-48: send the collection `version` you read; a change made since ' +
+    'answers 409 STALE_RESOURCE and writes nothing, and a save that sends it moves the version ' +
+    '(the answer carries it). Optional until the admin final pass (Phase 8).',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: collectionProductsSchema } } },
   },
   responses: {
     200: jsonContent(
-      successBodySchema(z.object({ products: z.number().int() })),
+      successBodySchema(
+        z.object({
+          products: z.number().int(),
+          version: z.number().int().describe('BC-48: the collection version after the change'),
+        }),
+      ),
       'How many products the collection now has',
     ),
     ...unauthorised,
     ...forbidden,
     ...notFound,
     ...commonErrorResponses,
-    409: jsonContent(errorBodySchema, 'COLLECTION_NOT_MANUAL'),
+    409: jsonContent(errorBodySchema, 'COLLECTION_NOT_MANUAL, STALE_RESOURCE'),
   },
 });
 
@@ -410,19 +418,29 @@ registry.registerPath({
   path: path('/catalog/collections/{id}/products/reorder'),
   tags: ['Admin catalog'],
   summary: "Set members' positions inside a collection's order",
+  description:
+    'BC-48: send the collection `version` you read; a change made since answers 409 ' +
+    'STALE_RESOURCE and moves nothing, and a reorder that sends it moves the version (the answer ' +
+    'carries it). Optional until the admin final pass (Phase 8).',
   request: {
     params: idParamSchema,
-    body: { content: { 'application/json': { schema: reorderSchema } } },
+    body: { content: { 'application/json': { schema: collectionReorderSchema } } },
   },
   responses: {
     200: jsonContent(
-      successBodySchema(z.object({ reordered: z.number().int() })),
+      successBodySchema(
+        z.object({
+          reordered: z.number().int(),
+          version: z.number().int().describe('BC-48: the collection version after the change'),
+        }),
+      ),
       'Positions written',
     ),
     ...unauthorised,
     ...forbidden,
     ...notFound,
     ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'STALE_RESOURCE'),
   },
 });
 
@@ -1348,7 +1366,7 @@ adminCatalogRouter.post(
   '/catalog/collections/:id/products/reorder',
   ...guard,
   requirePermission('catalog.collection.update'),
-  validate({ params: idParamSchema, body: reorderSchema }),
+  validate({ params: idParamSchema, body: collectionReorderSchema }),
   asyncHandler(adminCollectionController.reorderProducts),
 );
 

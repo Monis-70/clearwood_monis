@@ -22,6 +22,7 @@ import type {
   CollectionCreateInput,
   AdminCollectionListQuery,
   CollectionProductsInput,
+  CollectionReorderInput,
   CollectionUpdateInput,
   ExportQuery,
   ImportJobListQuery,
@@ -934,14 +935,18 @@ export const adminCollectionController = {
 
   async setProducts(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const count = await collectionAdminService.setProducts(id, req.body as CollectionProductsInput);
+    const result = await collectionAdminService.setProducts(
+      id,
+      req.body as CollectionProductsInput,
+    );
     void auditService.recordFromRequest(req, {
       action: 'UPDATE',
       entity: 'Collection',
       entityId: id,
-      meta: { products: count },
+      meta: { products: result.products },
     });
-    ok(res, { products: count });
+    // BC-48 - with the collection's version after the change, for the next save.
+    ok(res, result);
   },
 
   async products(req: Request, res: Response): Promise<void> {
@@ -952,14 +957,17 @@ export const adminCollectionController = {
 
   async reorderProducts(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const count = await collectionAdminService.reorderProducts(id, req.body as ReorderInput);
+    const result = await collectionAdminService.reorderProducts(
+      id,
+      req.body as CollectionReorderInput,
+    );
     void auditService.recordFromRequest(req, {
       action: 'UPDATE',
       entity: 'Collection',
       entityId: id,
-      meta: { reordered: count },
+      meta: { reordered: result.reordered },
     });
-    ok(res, { reordered: count });
+    ok(res, result);
   },
 };
 
