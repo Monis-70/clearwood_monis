@@ -2,6 +2,8 @@ import type { Prisma } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
 
+import { updateVersioned } from './versioned';
+
 /** R1 — testimonials, stores and admin navigation reach Prisma only through this file. */
 
 export const testimonialRepository = {
@@ -95,8 +97,8 @@ export const navigationAdminRepository = {
     return prisma.navigationMenu.findMany({ orderBy: { key: 'asc' } });
   },
 
-  findItem(id: string) {
-    return prisma.navigationItem.findUnique({ where: { id } });
+  findItem(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.navigationItem.findUnique({ where: { id } });
   },
 
   itemsForMenu(menuId: string) {
@@ -106,31 +108,64 @@ export const navigationAdminRepository = {
     });
   },
 
-  createItem(data: Prisma.NavigationItemUncheckedCreateInput) {
-    return prisma.navigationItem.create({ data });
+  createItem(
+    data: Prisma.NavigationItemUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.navigationItem.create({ data });
   },
 
-  updateItem(id: string, data: Prisma.NavigationItemUncheckedUpdateInput) {
-    return prisma.navigationItem.update({ where: { id }, data });
+  updateItem(
+    id: string,
+    data: Prisma.NavigationItemUncheckedUpdateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.navigationItem.update({ where: { id }, data });
   },
 
-  deleteItem(id: string) {
-    return prisma.navigationItem.delete({ where: { id } });
+  deleteItem(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.navigationItem.delete({ where: { id } });
   },
 
-  childCount(parentId: string): Promise<number> {
-    return prisma.navigationItem.count({ where: { parentId } });
+  childCount(parentId: string, client: Prisma.TransactionClient = prisma): Promise<number> {
+    return client.navigationItem.count({ where: { parentId } });
   },
 
-  reorder(menuId: string, order: { id: string; position: number }[]) {
-    return prisma.$transaction(
-      order.map((entry) =>
-        prisma.navigationItem.updateMany({
-          where: { id: entry.id, menuId },
-          data: { position: entry.position },
-        }),
-      ),
-    );
+  async reorder(
+    menuId: string,
+    order: { id: string; position: number }[],
+    client: Prisma.TransactionClient,
+  ): Promise<void> {
+    for (const entry of order) {
+      await client.navigationItem.updateMany({
+        where: { id: entry.id, menuId },
+        data: { position: entry.position },
+      });
+    }
+  },
+
+  /**
+   * F4 (A-170) - the first statement of every write to a menu or one of its items: it moves the
+   * menu's version, and takes the menu's row lock to the commit, so writes to one menu run one at a
+   * time and each reads the menu as the last one left it. With the `version` the caller read, it
+   * claims it (409 STALE_RESOURCE when another write came first; nothing is written). Answers the
+   * version after the write.
+   */
+  async claimMenu(
+    menuId: string,
+    version: number | undefined,
+    client: Prisma.TransactionClient,
+  ): Promise<number> {
+    if (version !== undefined) {
+      await updateVersioned(client.navigationMenu, 'NavigationMenu', menuId, version, {});
+      return version + 1;
+    }
+    const row = await client.navigationMenu.update({
+      where: { id: menuId },
+      data: { version: { increment: 1 } },
+      select: { version: true },
+    });
+    return row.version;
   },
 
   /** Referential checks for the item validator, batched. */

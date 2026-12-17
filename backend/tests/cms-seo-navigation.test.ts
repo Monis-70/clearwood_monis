@@ -265,6 +265,70 @@ describe('navigation administration', () => {
       await prisma.navigationItem.delete({ where: { id: createdItem.body.data.id as string } });
     }
   });
+
+  it('carries the menu version: of two changes from one version one lands, the other is 409 (F4, A-170)', async () => {
+    const patch = (path: string, body: Record<string, unknown>) =>
+      request(app)
+        .patch(`${ADMIN_API}${path}`)
+        .set('Cookie', superAdmin.header)
+        .set('X-CSRF-Token', superAdmin.csrf)
+        .send(body);
+    const menu = () => prisma.navigationMenu.findUniqueOrThrow({ where: { key: 'MAIN' } });
+    const created = await post(superAdmin, '/navigation/MAIN/items', {
+      label: 'Version probe',
+      type: 'URL',
+      url: '/sofas',
+      position: 940,
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const itemId = created.body.data.id as string;
+
+    try {
+      const { id: menuId, version: start } = await menu();
+      // The create moved the version and answered it; the menu answers it too.
+      expect(created.body.data.menuVersion).toBe(start);
+      expect((await get(superAdmin, '/navigation/MAIN')).body.data.version).toBe(start);
+
+      const edits = await Promise.all(
+        ['First edit', 'Second edit'].map((label) =>
+          patch(`/navigation/items/${itemId}`, { label, version: start }),
+        ),
+      );
+      expect(edits.map((edit) => edit.status).sort()).toEqual([200, 409]);
+      const landed = edits.find((edit) => edit.status === 200)!;
+      expect(edits.find((edit) => edit.status === 409)!.body.error).toMatchObject({
+        code: 'STALE_RESOURCE',
+        message: expect.stringContaining('navigation menu'),
+        details: { entity: 'NavigationMenu', id: menuId, yourVersion: start },
+      });
+      expect(landed.body.data.menuVersion).toBe(start + 1);
+      expect((await prisma.navigationItem.findUniqueOrThrow({ where: { id: itemId } })).label).toBe(
+        landed.body.data.label,
+      );
+
+      // A reorder from a list that changed since is refused rather than undoing the change.
+      const reorders = await Promise.all(
+        [941, 942].map((position) =>
+          post(superAdmin, '/navigation/MAIN/reorder', {
+            order: [{ id: itemId, position }],
+            version: start + 1,
+          }),
+        ),
+      );
+      expect(reorders.map((reorder) => reorder.status).sort()).toEqual([200, 409]);
+      expect(reorders.find((reorder) => reorder.status === 409)!.body.error.code).toBe(
+        'STALE_RESOURCE',
+      );
+      expect((await menu()).version).toBe(start + 2);
+
+      // Without a version a change is applied as before, and still moves the version.
+      const plain = await patch(`/navigation/items/${itemId}`, { label: 'Plain edit' });
+      expect(plain.status, JSON.stringify(plain.body)).toBe(200);
+      expect(plain.body.data.menuVersion).toBe(start + 3);
+    } finally {
+      await prisma.navigationItem.delete({ where: { id: itemId } });
+    }
+  });
 });
 
 /* ---------------------------------------------------------- site settings */

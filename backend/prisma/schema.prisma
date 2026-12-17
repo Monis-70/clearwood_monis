@@ -1107,6 +1107,9 @@ model NavigationMenu {
   key       String   @unique @db.VarChar(191)
   name      String   @db.VarChar(255)
   isActive  Boolean  @default(true)
+  /// F4 (A-170) - the menu's optimistic lock: every write to the menu or one of its items moves it;
+  /// an item change or a reorder that sends it is refused (409 STALE_RESOURCE) once it is not current.
+  version   Int      @default(0)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

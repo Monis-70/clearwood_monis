@@ -315,7 +315,9 @@ X-CSRF-Token: {{csrf}}
 # ADMIN — navigation
 ################################################################################
 
-### Read the MAIN menu.
+### Read the MAIN menu. F4 (A-170): it carries `version`, which every write to the menu or one of
+### its items moves (an item's create and update answer it as `menuVersion`).
+# @name mainMenu
 GET {{admin}}/navigation/MAIN
 
 ### A PAGE item must point at a PUBLISHED page.
@@ -339,12 +341,19 @@ X-CSRF-Token: {{csrf}}
 
 { "label": "XSS", "type": "URL", "url": "javascript:alert(1)" }
 
-### Reorder the menu. Take the ids from GET {{admin}}/navigation/MAIN.
+### Reorder the menu. Take the ids from GET {{admin}}/navigation/MAIN. F4 (A-170): send the
+### menu's `version`; a reorder from a list another change made stale (an item added, moved or
+### edited since) answers 409 STALE_RESOURCE, details { entity: "NavigationMenu", id, yourVersion,
+### currentVersion }, and moves nothing. PATCH {{admin}}/navigation/items/{id} takes the same
+### `version`. Optional until the admin's final pass (Phase 8).
 POST {{admin}}/navigation/MAIN/reorder
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}
 
-{ "order": [{ "id": "ITEM_ID_1", "position": 0 }, { "id": "ITEM_ID_2", "position": 1 }] }
+{
+  "order": [{ "id": "ITEM_ID_1", "position": 0 }, { "id": "ITEM_ID_2", "position": 1 }],
+  "version": {{mainMenu.response.body.data.version}}
+}
 
 ### The public menu reflects it on the very next call.
 GET {{api}}/navigation/MAIN

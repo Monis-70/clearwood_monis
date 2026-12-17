@@ -6,6 +6,7 @@ import {
   type ContentSettingsInput,
   type NavigationItemCreateInput,
   type NavigationItemUpdateInput,
+  type NavigationReorderInput,
   type StoreCreateInput,
   type StoreUpdateInput,
   type TestimonialCreateInput,
@@ -370,12 +371,12 @@ export const navigationAdminService = {
     }
   },
 
-  async depthOf(parentId: string | null): Promise<number> {
+  async depthOf(parentId: string | null, client?: OutboxTx): Promise<number> {
     let depth = 0;
     let cursor = parentId;
 
     while (cursor) {
-      const parent = await navigationAdminRepository.findItem(cursor);
+      const parent = await navigationAdminRepository.findItem(cursor, client);
       if (!parent) break;
 
       depth += 1;
@@ -387,33 +388,47 @@ export const navigationAdminService = {
     return depth;
   },
 
+  /**
+   * F4 (A-170) - every write to a menu claims the menu's row first, in its transaction (moving its
+   * version, `navigationAdminRepository.claimMenu`), so writes to one menu run one at a time and
+   * each checks the menu as the last one left it. The item answers carry the menu's new version
+   * as `menuVersion`.
+   */
   async createItem(key: string, input: NavigationItemCreateInput) {
     const menu = await navigationAdminRepository.findMenu(key);
     if (!menu) throw AppError.notFound('Navigation menu not found', { key });
-
-    const depth = await this.depthOf(input.parentId ?? null);
-    if (depth >= MAX_NAV_DEPTH) {
-      throw AppError.validation(`Navigation may nest ${MAX_NAV_DEPTH} levels deep`, {
-        depth: depth + 1,
-        max: MAX_NAV_DEPTH,
-        field: 'parentId',
-      });
-    }
 
     const target = await this.resolveTarget(input);
     // pageSlug is consumed by resolveTarget (it becomes `url`); it is not a column.
     const { pageSlug: _pageSlug, ...rest } = input;
 
-    const item = await navigationAdminRepository.createItem({
-      ...rest,
-      menuId: menu.id,
-      parentId: input.parentId ?? null,
-      badgeText: input.badgeText ?? null,
-      badgeColor: input.badgeColor ?? null,
-      iconMediaId: input.iconMediaId ?? null,
-      menuColumn: input.menuColumn ?? null,
-      ...target,
-    } as never);
+    const item = await runInTransaction(async (tx) => {
+      const menuVersion = await navigationAdminRepository.claimMenu(menu.id, undefined, tx);
+
+      const depth = await this.depthOf(input.parentId ?? null, tx);
+      if (depth >= MAX_NAV_DEPTH) {
+        throw AppError.validation(`Navigation may nest ${MAX_NAV_DEPTH} levels deep`, {
+          depth: depth + 1,
+          max: MAX_NAV_DEPTH,
+          field: 'parentId',
+        });
+      }
+
+      const created = await navigationAdminRepository.createItem(
+        {
+          ...rest,
+          menuId: menu.id,
+          parentId: input.parentId ?? null,
+          badgeText: input.badgeText ?? null,
+          badgeColor: input.badgeColor ?? null,
+          iconMediaId: input.iconMediaId ?? null,
+          menuColumn: input.menuColumn ?? null,
+          ...target,
+        } as never,
+        tx,
+      );
+      return { ...created, menuVersion };
+    });
 
     await catalogCacheService.invalidateNavigation();
     return item;
@@ -432,30 +447,40 @@ export const navigationAdminService = {
       input.pageSlug !== undefined;
 
     const target = touchesTarget ? await this.resolveTarget(input, existing.type) : {};
-    const { pageSlug: _pageSlug, parentId, ...rest } = input;
+    const { pageSlug: _pageSlug, parentId, version, ...rest } = input;
 
-    if (parentId !== undefined && parentId !== existing.parentId) {
-      const depth = await this.depthOf(parentId ?? null);
-      if (depth >= MAX_NAV_DEPTH) {
-        throw AppError.validation(`Navigation may nest ${MAX_NAV_DEPTH} levels deep`, {
-          depth: depth + 1,
-          max: MAX_NAV_DEPTH,
-          field: 'parentId',
-        });
-      }
-      if (parentId === id) {
-        throw new AppError(409, 'NAVIGATION_CYCLE', 'An item cannot be its own parent', {
-          id,
-          field: 'parentId',
-        });
-      }
-    }
+    const item = await runInTransaction(async (tx) => {
+      // F4 - a change that names the menu's version is refused when another came first.
+      const menuVersion = await navigationAdminRepository.claimMenu(existing.menuId, version, tx);
 
-    const item = await navigationAdminRepository.updateItem(id, {
-      ...rest,
-      ...(parentId !== undefined ? { parentId: parentId ?? null } : {}),
-      ...target,
-    } as never);
+      if (parentId !== undefined && parentId !== existing.parentId) {
+        const depth = await this.depthOf(parentId ?? null, tx);
+        if (depth >= MAX_NAV_DEPTH) {
+          throw AppError.validation(`Navigation may nest ${MAX_NAV_DEPTH} levels deep`, {
+            depth: depth + 1,
+            max: MAX_NAV_DEPTH,
+            field: 'parentId',
+          });
+        }
+        if (parentId === id) {
+          throw new AppError(409, 'NAVIGATION_CYCLE', 'An item cannot be its own parent', {
+            id,
+            field: 'parentId',
+          });
+        }
+      }
+
+      const updated = await navigationAdminRepository.updateItem(
+        id,
+        {
+          ...rest,
+          ...(parentId !== undefined ? { parentId: parentId ?? null } : {}),
+          ...target,
+        } as never,
+        tx,
+      );
+      return { ...updated, menuVersion };
+    });
 
     await catalogCacheService.invalidateNavigation();
     return item;
@@ -465,23 +490,31 @@ export const navigationAdminService = {
     const existing = await navigationAdminRepository.findItem(id);
     if (!existing) throw AppError.notFound('Navigation item not found', { id });
 
-    // Cascade would take the children silently; saying so is better than surprising an editor.
-    const children = await navigationAdminRepository.childCount(id);
-    if (children > 0) {
-      throw new AppError(409, 'NAVIGATION_HAS_CHILDREN', 'Move or delete the sub-items first', {
-        children,
-      });
-    }
+    await runInTransaction(async (tx) => {
+      await navigationAdminRepository.claimMenu(existing.menuId, undefined, tx);
 
-    await navigationAdminRepository.deleteItem(id);
+      // Cascade would take the children silently; saying so is better than surprising an editor.
+      const children = await navigationAdminRepository.childCount(id, tx);
+      if (children > 0) {
+        throw new AppError(409, 'NAVIGATION_HAS_CHILDREN', 'Move or delete the sub-items first', {
+          children,
+        });
+      }
+
+      await navigationAdminRepository.deleteItem(id, tx);
+    });
     await catalogCacheService.invalidateNavigation();
   },
 
-  async reorder(key: string, input: CmsReorderInput): Promise<void> {
+  async reorder(key: string, input: NavigationReorderInput): Promise<void> {
     const menu = await navigationAdminRepository.findMenu(key);
     if (!menu) throw AppError.notFound('Navigation menu not found', { key });
 
-    await navigationAdminRepository.reorder(menu.id, input.order);
+    await runInTransaction(async (tx) => {
+      // F4 - a reorder sent from a stale list is refused rather than undoing another's change.
+      await navigationAdminRepository.claimMenu(menu.id, input.version, tx);
+      await navigationAdminRepository.reorder(menu.id, input.order, tx);
+    });
     await catalogCacheService.invalidateNavigation();
   },
 };

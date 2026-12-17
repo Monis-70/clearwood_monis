@@ -5,6 +5,7 @@ import type {
   ContentSettingsInput,
   NavigationItemCreateInput,
   NavigationItemUpdateInput,
+  NavigationReorderInput,
   StoreCreateInput,
   StoreUpdateInput,
   TestimonialCreateInput,
@@ -213,7 +214,7 @@ export const adminNavigationController = {
 
   async reorder(req: Request, res: Response): Promise<void> {
     const { key } = req.params as { key: string };
-    await navigationAdminService.reorder(key, req.body as CmsReorderInput);
+    await navigationAdminService.reorder(key, req.body as NavigationReorderInput);
 
     await auditService.recordFromRequest(req, {
       action: 'UPDATE',

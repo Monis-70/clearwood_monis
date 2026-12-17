@@ -7,6 +7,7 @@ import {
   contentSettingsSchema,
   navigationItemCreateSchema,
   navigationItemUpdateSchema,
+  navigationReorderSchema,
   storeCreateSchema,
   storeUpdateSchema,
   testimonialCreateSchema,
@@ -167,6 +168,11 @@ for (const entry of [
     method: 'patch' as const,
     path: '/navigation/items/{id}',
     summary: 'Admin: update a navigation item',
+    description:
+      'F4 (A-170): send the menu `version` you read (GET /admin/navigation/{key}); a change to the ' +
+      'menu or any of its items made since answers 409 STALE_RESOURCE and writes nothing. Every ' +
+      'item write moves the menu version; the answer carries it as `menuVersion`. Optional until ' +
+      'the admin final pass (Phase 8).',
     body: navigationItemUpdateSchema,
   },
   {
@@ -180,6 +186,7 @@ for (const entry of [
     path: `${ADMIN_PREFIX}${entry.path}`,
     tags: ['Admin CMS'],
     summary: entry.summary,
+    ...('description' in entry && entry.description ? { description: entry.description } : {}),
     security: [{ adminBearer: [] }],
     request: {
       params: idParamSchema,
@@ -212,6 +219,9 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/navigation/{key}`,
   tags: ['Admin CMS'],
   summary: 'Admin: one navigation menu with its items',
+  description:
+    'F4 (A-170): the menu carries its `version`, which every write to it or its items moves; send ' +
+    'it with an item change or a reorder.',
   security: [{ adminBearer: [] }],
   request: { params: menuKeyParamSchema },
   responses: { ...commonErrorResponses, 200: jsonContent(successBodySchema(anyObject), 'Menu') },
@@ -224,7 +234,8 @@ registry.registerPath({
   summary: 'Admin: add a navigation item',
   description:
     'The target is verified: CATEGORY needs a live category, COLLECTION a live collection, PAGE a ' +
-    'published page, URL a relative or https link. Depth is capped at 3.',
+    'published page, URL a relative or https link. Depth is capped at 3. F4 (A-170): moves the ' +
+    "menu's version; the answer carries it as `menuVersion`.",
   security: [{ adminBearer: [] }],
   request: { params: menuKeyParamSchema, body: jsonContent(navigationItemCreateSchema, 'Item') },
   responses: { ...commonErrorResponses, 201: jsonContent(successBodySchema(anyObject), 'Created') },
@@ -235,8 +246,11 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/navigation/{key}/reorder`,
   tags: ['Admin CMS'],
   summary: 'Admin: reorder a navigation menu',
+  description:
+    'F4 (A-170): send the menu `version` you read; a reorder from a list that changed since ' +
+    'answers 409 STALE_RESOURCE and moves nothing. Optional until the admin final pass (Phase 8).',
   security: [{ adminBearer: [] }],
-  request: { params: menuKeyParamSchema, body: jsonContent(cmsReorderSchema, 'Order') },
+  request: { params: menuKeyParamSchema, body: jsonContent(navigationReorderSchema, 'Order') },
   responses: { ...commonErrorResponses, 200: nullDataResponse },
 });
 
@@ -420,7 +434,7 @@ adminContentRouter.post(
   '/navigation/:key/reorder',
   ...adminGuard,
   requirePermission('cms.navigation.update'),
-  validate({ params: menuKeyParamSchema, body: cmsReorderSchema }),
+  validate({ params: menuKeyParamSchema, body: navigationReorderSchema }),
   asyncHandler(adminNavigationController.reorder),
 );
 

@@ -14,7 +14,7 @@ import {
 } from '../enums';
 import { istInstantSchema, istWindowEndSchema } from '../time';
 import { booleanQuerySchema, fitsTextColumn, idSchema, listQuerySchema } from './common';
-import { leadFormKeySchema } from './catalogAdmin';
+import { leadFormKeySchema, versionSchema } from './catalogAdmin';
 
 /* ------------------------------------------------------------------ pages */
 
@@ -494,8 +494,24 @@ export const navigationItemCreateSchema = z
   .strict();
 export type NavigationItemCreateInput = z.infer<typeof navigationItemCreateSchema>;
 
-export const navigationItemUpdateSchema = navigationItemCreateSchema.partial().strict();
+export const navigationItemUpdateSchema = navigationItemCreateSchema
+  .partial()
+  .extend({
+    /**
+     * F4 (A-170) - the item's menu's `version` as last read (GET /admin/navigation/{key}): a change
+     * to the menu or any of its items made since answers 409 STALE_RESOURCE, and nothing is
+     * written. Optional until the admin's final pass (Phase 8); every write moves it either way.
+     */
+    version: versionSchema.optional(),
+  })
+  .strict();
 export type NavigationItemUpdateInput = z.infer<typeof navigationItemUpdateSchema>;
+
+/** F4 (A-170) - a menu's items reordered, with the menu's `version` as above. */
+export const navigationReorderSchema = cmsReorderSchema.extend({
+  version: versionSchema.optional(),
+});
+export type NavigationReorderInput = z.infer<typeof navigationReorderSchema>;
 
 /* ----------------------------------------------------------- site settings */
 
