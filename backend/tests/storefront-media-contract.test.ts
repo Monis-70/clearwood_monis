@@ -378,6 +378,28 @@ describe('BC-2 cards carry the first generic HOVER image', () => {
       }
     }
   });
+
+  it('skips a generic HOVER whose file is not READY, as it skips a deleted one (A-055 class)', async () => {
+    const product = products[0]!;
+    // G1: the card shows the HOVER while its file is READY.
+    expect((await cardsFor([product.id])).get(product.id)!.hoverImage?.mediaId).toBe(
+      product.hover.mediaId,
+    );
+
+    for (const status of ['PROCESSING', 'FAILED']) {
+      await prisma.media.update({ where: { id: product.hover.mediaId }, data: { status } });
+      try {
+        const card = (await cardsFor([product.id])).get(product.id)!;
+        expect(card.hoverImage, status).toBeNull();
+        expect(card.image?.mediaId).toBe(product.primary.mediaId);
+      } finally {
+        await prisma.media.update({
+          where: { id: product.hover.mediaId },
+          data: { status: 'READY' },
+        });
+      }
+    }
+  });
 });
 
 describe('BC-2b card images carry a SQUARE rendition', () => {
