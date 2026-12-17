@@ -49,12 +49,14 @@ function canonical(value: unknown): string {
 }
 
 export function toJobStatusDto(row: AdminJob): JobStatusDto {
+  const progress = progressColumn.parseOrNull(row.progressJson);
   return {
     id: row.id,
     kind: row.kind as JobKind,
     status: row.status as JobStatus,
     options: optionsColumn.parse(row.optionsJson, {}),
-    progress: progressColumn.parseOrNull(row.progressJson),
+    // Only how far it is: a running job's resume point is stored beside it, never answered.
+    progress: progress ? { processed: progress.processed, total: progress.total } : null,
     queuedAt: row.queuedAt.toISOString(),
     startedAt: row.startedAt?.toISOString() ?? null,
     finishedAt: row.finishedAt?.toISOString() ?? null,

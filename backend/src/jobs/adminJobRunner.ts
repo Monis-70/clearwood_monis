@@ -67,6 +67,28 @@ function stored(raw: string): unknown {
   }
 }
 
+/**
+ * What a job's progress column holds: `{ processed, total, resume? }`. `resume` is where a later
+ * attempt may carry on from (`context.progress`'s third argument), kept for the attempt that runs
+ * the job again after its worker died; only `processed` and `total` are answered
+ * (`toJobStatusDto`), and the end of a run drops it.
+ */
+function storedProgress(progressJson: string | null): {
+  progress: JobProgressDto | null;
+  resume: unknown;
+} {
+  const value = progressJson === null ? undefined : stored(progressJson);
+  if (typeof value !== 'object' || value === null) return { progress: null, resume: null };
+  const { processed, total, resume } = value as Record<string, unknown>;
+  return {
+    progress:
+      typeof processed === 'number' && (typeof total === 'number' || total === null)
+        ? { processed, total }
+        : null,
+    resume: resume ?? null,
+  };
+}
+
 async function finish(
   job: AdminJob,
   owner: string,
@@ -210,7 +232,11 @@ export const adminJobRunner = {
     const startedAt = Date.now();
     const stopAt = startedAt + definition.timeoutSeconds * 1_000;
     let renewedAt = startedAt;
-    let progress: JobProgressDto | null = null;
+    // A job run again after its worker died starts from what its last attempt stored.
+    const previous = storedProgress(job.progressJson);
+    let progress: JobProgressDto | null = previous.progress;
+    // Where a later attempt may carry on from: stored with the progress, dropped at the end.
+    let resume: unknown = undefined;
     let progressDirty = false;
     let progressWrittenAt = 0;
 
@@ -222,7 +248,9 @@ export const adminJobRunner = {
 
       const held = await adminJobRepository.touch(job.id, owner, {
         ...(leaseDue ? { leaseExpiresAt: new Date(now + leaseMs) } : {}),
-        ...(progressDue ? { progressJson: json(progress) } : {}),
+        ...(progressDue
+          ? { progressJson: json(resume === undefined ? progress : { ...progress, resume }) }
+          : {}),
       });
       if (!held) throw new JobLeaseLostError(`${job.kind} ${job.id}`);
       if (leaseDue) renewedAt = now;
@@ -235,6 +263,7 @@ export const adminJobRunner = {
     const context: AdminJobContext = {
       jobId: job.id,
       attempt: job.attempts,
+      resumeFrom: previous.resume,
       keepAlive: async () => {
         if (Date.now() > stopAt) {
           throw new JobTimeoutError(`${job.kind} ${job.id}`, definition.timeoutSeconds);
@@ -242,8 +271,9 @@ export const adminJobRunner = {
         await touch(false);
       },
       assertLease: () => touch(true),
-      progress: async (processed, total) => {
+      progress: async (processed, total, resumePoint) => {
         progress = { processed, total };
+        if (resumePoint !== undefined) resume = resumePoint;
         progressDirty = true;
         await touch(false);
       },

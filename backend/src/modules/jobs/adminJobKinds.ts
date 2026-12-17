@@ -41,14 +41,23 @@ export interface AdminJobContext {
   /** 1 on the first run; more when a dead worker's job is run again. */
   readonly attempt: number;
   /**
+   * The resume point the job's previous attempt last stored with its progress (its worker died),
+   * or null: a kind that can carry on from it does, instead of starting over.
+   */
+  readonly resumeFrom: unknown;
+  /**
    * Between batches: renews the job's lease when due; throws JobLeaseLostError (the job was taken
    * from this runner) or JobTimeoutError (past the kind's time) - the run must let both through.
    */
   keepAlive(): Promise<void>;
   /** Before a final write: proves the lease is still held now (throws JobLeaseLostError if not). */
   assertLease(): Promise<void>;
-  /** How far the run is; stored at most once a second, and at the end. */
-  progress(processed: number, total: number | null): Promise<void>;
+  /**
+   * How far the run is; stored at most once a second, and at the end. `resume`: where a later
+   * attempt may carry on from, stored with it and never answered (only `processed` and `total`
+   * are the job's progress).
+   */
+  progress(processed: number, total: number | null, resume?: unknown): Promise<void>;
 }
 
 export interface AdminJobOutcome {

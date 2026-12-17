@@ -11,7 +11,7 @@ import { prisma } from '../src/config/prisma';
 import { ADMIN_JOB_MAX_ATTEMPTS, adminJobRunner } from '../src/jobs/adminJobRunner';
 import { JOB_CODES } from '../src/jobs/codes';
 import { adminJobsJob, scheduledJobs } from '../src/jobs/definitions';
-import { runJob } from '../src/jobs/jobRunner';
+import { JobLeaseLostError, runJob } from '../src/jobs/jobRunner';
 import { passwordService } from '../src/modules/auth/password.service';
 import { adminJobService } from '../src/modules/jobs/adminJob.service';
 import { adminJobKind } from '../src/modules/jobs/adminJobKinds';
@@ -458,6 +458,79 @@ describe('the job form (A-132, D12)', () => {
       dedupeHash: null,
       leaseOwner: null,
     });
+  });
+
+  it("gives the attempt that runs a dead worker's job again the resume point its last attempt stored, and never answers it (A-054)", async () => {
+    const definition = adminJobKind(KIND)!;
+    const realRun = definition.run;
+    const seen: unknown[] = [];
+    definition.run = async (context) => {
+      seen.push(context.resumeFrom);
+      if (seen.length === 1) {
+        await context.progress(1, 3, { afterId: 'the-first-collection' });
+        // The worker dies here, its lease left to run out.
+        throw new JobLeaseLostError(`${KIND} test`);
+      }
+      return { result: { carriedOnFrom: context.resumeFrom } };
+    };
+
+    let jobId: string | null = null;
+    try {
+      const { job } = await adminJobService.enqueue({
+        kind: KIND,
+        options: {},
+        requestedById: null,
+      });
+      jobId = job.id;
+      const first = await adminJobRunner.tick('worker-that-dies');
+      expect(first.ran).toEqual({ id: job.id, kind: KIND, outcome: 'LEASE_LOST' });
+
+      // Stored beside the progress; the job answers how far it got, and nothing else.
+      const stored = await prisma.adminJob.findUniqueOrThrow({ where: { id: job.id } });
+      expect(JSON.parse(stored.progressJson ?? 'null')).toEqual({
+        processed: 1,
+        total: 3,
+        resume: { afterId: 'the-first-collection' },
+      });
+      const waiting = (await as(catalogManager).get(`/jobs/${job.id}`)).body.data;
+      expect(waiting.progress).toEqual({ processed: 1, total: 3 });
+
+      await prisma.adminJob.update({
+        where: { id: job.id },
+        data: { leaseExpiresAt: new Date(Date.now() - 1_000) },
+      });
+      const second = await adminJobRunner.tick('worker-alive');
+      expect(second).toMatchObject({
+        requeued: 1,
+        ran: { id: job.id, kind: KIND, outcome: 'SUCCEEDED' },
+      });
+      expect(seen).toEqual([null, { afterId: 'the-first-collection' }]);
+
+      // The run's end drops the resume point; its progress stays.
+      const done = await prisma.adminJob.findUniqueOrThrow({ where: { id: job.id } });
+      expect(JSON.parse(done.progressJson ?? 'null')).toEqual({ processed: 1, total: 3 });
+      expect((await as(catalogManager).get(`/jobs/${job.id}`)).body.data).toMatchObject({
+        status: 'SUCCEEDED',
+        progress: { processed: 1, total: 3 },
+        result: { carriedOnFrom: { afterId: 'the-first-collection' } },
+      });
+    } finally {
+      definition.run = realRun;
+      // Never leave the kind's one running slot taken for the tests after this one.
+      if (jobId) {
+        await prisma.adminJob.updateMany({
+          where: { id: jobId, status: { in: ['QUEUED', 'RUNNING'] } },
+          data: {
+            status: 'FAILED',
+            finishedAt: new Date(),
+            runningKind: null,
+            dedupeHash: null,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+          },
+        });
+      }
+    }
   });
 
   it("finishes past one collection's failure, and fails the job with a stable code that names it", async () => {
