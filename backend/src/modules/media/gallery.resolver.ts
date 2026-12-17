@@ -1,4 +1,10 @@
-import type { DeviceTarget, ImageFormat, MediaRole, RenditionLabel } from '@shared/enums';
+import type {
+  DeviceTarget,
+  ImageFormat,
+  MediaKind,
+  MediaRole,
+  RenditionLabel,
+} from '@shared/enums';
 import type { GalleryQuery } from '@shared/schemas/media';
 import type { GalleryItemDto, GallerySourceDto, ProductGalleryDto } from '@shared/types/media';
 
@@ -67,6 +73,7 @@ function toItem(row: ProductMediaWithMedia, query: GalleryQuery): GalleryItemDto
     mediaId: row.mediaId,
     productMediaId: row.id,
     role: row.role as MediaRole,
+    kind: row.media.kind as MediaKind,
     position: row.position,
     alt: row.altText ?? row.media.altText,
     width: row.media.width,

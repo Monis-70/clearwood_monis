@@ -4,6 +4,7 @@ import type {
   ImportEntity,
   ImportStatus,
   InventoryReason,
+  MediaKind,
   ProductBadgeCode,
   ProductRelationType,
   PublicationState,
@@ -247,6 +248,8 @@ export interface AdminProductDetailDto extends AdminProductSummaryDto {
     id: string;
     mediaId: string;
     role: string;
+    /** BC-74 - the file's kind (IMAGE, VIDEO, DOCUMENT), on every row. */
+    kind?: MediaKind;
     position: number;
     deviceTarget: string;
     attributeValueId: string | null;

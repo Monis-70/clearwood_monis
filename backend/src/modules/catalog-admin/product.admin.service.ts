@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 
-import type { PublicationState } from '@shared/enums';
+import type { MediaKind, PublicationState } from '@shared/enums';
 import type {
   MerchandisingInput,
   ProductAttributeValuesInput,
@@ -347,6 +347,7 @@ export function toDetailDto(product: ProductForAdmin): AdminProductDetailDto {
       id: row.id,
       mediaId: row.mediaId,
       role: row.role,
+      kind: row.media.kind as MediaKind,
       position: row.position,
       deviceTarget: row.deviceTarget,
       attributeValueId: row.attributeValueId,

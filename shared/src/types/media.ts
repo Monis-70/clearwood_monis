@@ -188,6 +188,8 @@ export interface GalleryItemDto {
   mediaId: string;
   productMediaId: string;
   role: MediaRole;
+  /** BC-74 - the file's kind, on every item: what the slot shows (an image, a video, a document). */
+  kind?: MediaKind;
   position: number;
   alt: string | null;
   width: number | null;

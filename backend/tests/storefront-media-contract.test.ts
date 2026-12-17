@@ -17,6 +17,7 @@ import { mediaService } from '../src/modules/media/media.service';
 import { publicImageService, swatchImageOf } from '../src/modules/media/publicImage.service';
 import { requestScope } from '../src/utils/requestScope';
 
+import { expectOk, superAdminClient } from './helpers/adminClient';
 import { uploadGalleryImages } from './helpers/galleryImages';
 import { goLive } from './helpers/livePage';
 import { countQueries } from './helpers/queryCounter';
@@ -1110,6 +1111,67 @@ describe('D9 (BC-46) full-bleed slots carry FULL_BLEED and MOBILE_LARGE', () => 
       expect(sources.get('FULL_BLEED:WEBP')).toBe('2560x1280');
       expect(sources.get('MOBILE_LARGE:WEBP')).toBe('1080x540');
       expect(sources.has('FULL_BLEED:JPEG')).toBe(false);
+    }
+  });
+});
+
+/* ------------------------------------------------- BC-74: the kind of each gallery file */
+
+describe("BC-74 gallery items and the admin's media rows name the file's kind", () => {
+  it('answers kind on every public gallery item and every admin product media row', async () => {
+    const product = await prisma.product.findFirstOrThrow({
+      where: {
+        status: 'ACTIVE',
+        visibility: 'PUBLIC',
+        deletedAt: null,
+        media: { some: { role: 'PRIMARY' } },
+      },
+      orderBy: { slug: 'desc' },
+      select: { id: true, slug: true },
+    });
+    const sheet = await prisma.media.create({
+      data: {
+        disk: 'local',
+        path: `uploads/bc74/${product.id}-sheet.pdf`,
+        kind: 'DOCUMENT',
+        mimeType: 'application/pdf',
+        originalName: 'dimensions.pdf',
+        sizeBytes: 4096,
+        status: 'READY',
+      },
+    });
+    await prisma.productMedia.create({
+      data: { productId: product.id, mediaId: sheet.id, role: 'DIMENSION_SHEET', position: 99 },
+    });
+    try {
+      const kindOf = new Map(
+        (
+          await prisma.media.findMany({
+            where: { productMedia: { some: { productId: product.id } } },
+            select: { id: true, kind: true },
+          })
+        ).map((row) => [row.id, row.kind]),
+      );
+
+      const gallery = await request(app).get(`${API}/catalog/products/${product.slug}/gallery`);
+      expect(gallery.status, JSON.stringify(gallery.body)).toBe(200);
+      const items = gallery.body.data.items as { mediaId: string; kind?: string }[];
+      // G1: an image and the document, so each kind is told apart, not just present.
+      expect(items.find((item) => item.mediaId === sheet.id)?.kind).toBe('DOCUMENT');
+      expect(items.some((item) => item.kind === 'IMAGE')).toBe(true);
+      for (const item of items) expect(item.kind, item.mediaId).toBe(kindOf.get(item.mediaId));
+
+      const staff = await superAdminClient(`bc74.${product.id}@clearwood.local`);
+      const rows = (expectOk(await staff.get(`/catalog/products/${product.id}`)).media ?? []) as {
+        mediaId: string;
+        kind?: string;
+      }[];
+      expect(rows.find((row) => row.mediaId === sheet.id)?.kind).toBe('DOCUMENT');
+      expect(rows.length).toBeGreaterThan(1);
+      for (const row of rows) expect(row.kind, row.mediaId).toBe(kindOf.get(row.mediaId));
+    } finally {
+      await prisma.productMedia.deleteMany({ where: { mediaId: sheet.id } });
+      await prisma.media.delete({ where: { id: sheet.id } });
     }
   });
 });
