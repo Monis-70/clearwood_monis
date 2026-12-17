@@ -1000,46 +1000,52 @@ export const productAdminService = {
     }
 
     // A-099's class: READ COMMITTED (LINKS_WRITE), so deleting the product's relations locks those
-    // rows alone, not the gaps beside them a neighbouring product's new relation falls into.
-    await runInTransaction(async (tx) => {
-      // F4 (A-170) - a save that names the product's version claims it first: another change made
-      // since answers 409 STALE_RESOURCE and nothing is written; the version moves by one.
-      if (input.version !== undefined) {
-        await updateVersioned(tx.product, 'Product', productId, input.version, {});
-      }
-      await tx.productRelation.deleteMany({ where: { productId } });
-      if (input.relations.length > 0) {
-        await tx.productRelation.createMany({
-          data: input.relations.map((relation) => ({
-            productId,
-            relatedProductId: relation.relatedProductId,
-            type: relation.type,
-            position: relation.position,
-          })),
-        });
-      }
+    // rows alone, not the gaps beside them a neighbouring product's new relation falls into; and
+    // the relations' guard first, so two saves (two products made SIMILAR to each other, or two
+    // neighbours each keeping a relation) queue instead of locking into each other's rows.
+    await writeGuardRepository.withGuard(
+      'productRelations',
+      async (tx) => {
+        // F4 (A-170) - a save that names the product's version claims it first: another change made
+        // since answers 409 STALE_RESOURCE and nothing is written; the version moves by one.
+        if (input.version !== undefined) {
+          await updateVersioned(tx.product, 'Product', productId, input.version, {});
+        }
+        await tx.productRelation.deleteMany({ where: { productId } });
+        if (input.relations.length > 0) {
+          await tx.productRelation.createMany({
+            data: input.relations.map((relation) => ({
+              productId,
+              relatedProductId: relation.relatedProductId,
+              type: relation.type,
+              position: relation.position,
+            })),
+          });
+        }
 
-      // SIMILAR reads naturally in both directions, so it is mirrored automatically.
-      for (const relation of input.relations.filter((row) => row.type === 'SIMILAR')) {
-        await tx.productRelation.upsert({
-          where: {
-            productId_relatedProductId_type: {
+        // SIMILAR reads naturally in both directions, so it is mirrored automatically.
+        for (const relation of input.relations.filter((row) => row.type === 'SIMILAR')) {
+          await tx.productRelation.upsert({
+            where: {
+              productId_relatedProductId_type: {
+                productId: relation.relatedProductId,
+                relatedProductId: productId,
+                type: 'SIMILAR',
+              },
+            },
+            update: {},
+            create: {
               productId: relation.relatedProductId,
               relatedProductId: productId,
               type: 'SIMILAR',
+              position: relation.position,
             },
-          },
-          update: {},
-          create: {
-            productId: relation.relatedProductId,
-            relatedProductId: productId,
-            type: 'SIMILAR',
-            position: relation.position,
-          },
-        });
-      }
-      await catalogOutbox.product(tx, productId, 'relations');
-    }, LINKS_WRITE);
+          });
+        }
+        await catalogOutbox.product(tx, productId, 'relations');
+      },
+      LINKS_WRITE,
+    );
 
     await catalogCacheService.invalidateProduct();
     return this.get(productId);

@@ -24,12 +24,17 @@ import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '.
  * with next-key locks on it AND on the next product's first entry, even under READ COMMITTED; the
  * next product's own rewrite then inserts into the gap before that entry: two link writes on
  * neighbouring products deadlocked (409 WRITE_CONFLICT). One at a time, they queue instead.
+ *
+ * A-099's class - a product's relations, the same way (a kept relation is deleted and inserted
+ * again), and more: a SIMILAR relation is mirrored onto the other product's own relations, so two
+ * saves that make A and B similar to each other each wait for a row the other has written.
  */
 export const WRITE_GUARDS = {
   category: 'tree-guard:category',
   helpCategory: 'tree-guard:help-category',
   mediaFolder: 'tree-guard:media-folder',
   categoryLinks: 'links-guard:product-category',
+  productRelations: 'links-guard:product-relation',
 } as const;
 
 export type WriteGuard = keyof typeof WRITE_GUARDS;

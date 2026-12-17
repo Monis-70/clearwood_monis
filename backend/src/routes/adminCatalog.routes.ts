@@ -576,7 +576,8 @@ registry.registerPath({
   description:
     'F4 (A-170): send the product `version` you read; a change made since (to the product or its ' +
     'relations) answers 409 STALE_RESOURCE and writes nothing, and a save that sends it moves the ' +
-    'version by one. Optional until the admin final pass (Phase 8).',
+    'version by one. Optional until the admin final pass (Phase 8). Saves queue behind one ' +
+    'another (A-099): two at once, even of products made SIMILAR to each other, never deadlock.',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: productRelationsSchema } } },

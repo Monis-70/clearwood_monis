@@ -669,24 +669,24 @@ describe('product relationships', () => {
     for (let index = 0; index < 6; index += 1) {
       hosts.push(await product(`rel-lock-host-${index}`, home.id));
     }
+    const related = (ids: string[]) =>
+      ids.map((relatedProductId) => ({ relatedProductId, type: 'RELATED' }));
     for (const owner of hosts) {
-      expect((await put(owner.id, [{ relatedProductId: middle.id, type: 'RELATED' }])).status).toBe(
-        200,
-      );
+      expect((await put(owner.id, related([middle.id, last.id]))).status).toBe(200);
     }
 
-    // Each save adds a relation before and after the one it drops: under REPEATABLE READ both
-    // landed in gaps a neighbouring product's delete had locked.
-    const rounds = [[first.id, last.id], [middle.id], [last.id, first.id]];
+    // Each save swaps the relation before last and keeps last, the host's last key: under
+    // REPEATABLE READ the deletes' gap locks deadlocked; under READ COMMITTED alone the kept key,
+    // deleted and inserted again, has its unique-key check lock into the next host's first entry
+    // while that host inserts before it.
+    const rounds = [
+      [first.id, last.id],
+      [middle.id, last.id],
+      [first.id, last.id],
+      [middle.id, last.id],
+    ];
     for (const targets of rounds) {
-      const answers = await Promise.all(
-        hosts.map((owner) =>
-          put(
-            owner.id,
-            targets.map((relatedProductId) => ({ relatedProductId, type: 'RELATED' })),
-          ),
-        ),
-      );
+      const answers = await Promise.all(hosts.map((owner) => put(owner.id, related(targets))));
       const refused = answers.filter((answer) => answer.status !== 200);
       expect(
         refused.map((answer) => answer.body.error),
@@ -696,11 +696,42 @@ describe('product relationships', () => {
     for (const owner of hosts) {
       expect(
         await prisma.productRelation.count({
-          where: { productId: owner.id, relatedProductId: { in: [first.id, last.id] } },
+          where: { productId: owner.id, relatedProductId: { in: [middle.id, last.id] } },
         }),
       ).toBe(2);
     }
   }, 60_000);
+
+  it('saves two products made SIMILAR to each other at once: both answer 200 (A-099 class)', async () => {
+    const home = await category('rel-mutual-home');
+    const a = await product('rel-mutual-a', home.id);
+    const b = await product('rel-mutual-b', home.id);
+
+    // Each save rewrites its own relations and mirrors SIMILAR onto the other's: at once, each
+    // waited for the row the other had just written.
+    for (let round = 0; round < 4; round += 1) {
+      const answers = await Promise.all([
+        put(a.id, [{ relatedProductId: b.id, type: 'SIMILAR' }]),
+        put(b.id, [{ relatedProductId: a.id, type: 'SIMILAR' }]),
+      ]);
+      expect(
+        answers.map((answer) => answer.body.error ?? null),
+        `round ${round}`,
+      ).toEqual([null, null]);
+    }
+
+    const rows = await prisma.productRelation.findMany({
+      where: { productId: { in: [a.id, b.id] } },
+      select: { productId: true, relatedProductId: true, type: true },
+    });
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        { productId: a.id, relatedProductId: b.id, type: 'SIMILAR' },
+        { productId: b.id, relatedProductId: a.id, type: 'SIMILAR' },
+      ]),
+    );
+  });
 });
 
 /* ------------------------------------------------ categories and contract work */
