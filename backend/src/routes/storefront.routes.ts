@@ -28,6 +28,11 @@ import {
   storefrontController,
 } from '../controllers/storefront.controller';
 import {
+  searchDocumentInspectionComponent,
+  searchIndexJobComponent,
+  synonymComponent,
+} from '../docs/contentComponents';
+import {
   commonErrorResponses,
   errorBodySchema,
   jsonContent,
@@ -442,9 +447,60 @@ registry.registerPath({
   security: [{ adminCookie: [] }],
   request: { query: listQuerySchema },
   responses: {
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Synonyms'),
+    200: jsonContent(successBodySchema(z.array(synonymComponent)), 'Synonyms'),
     ...unauthorised,
     ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: `${ADMIN_PREFIX}/search/synonyms`,
+  tags: ['Search'],
+  summary: 'Admin: add a search synonym',
+  description:
+    'The term and its synonyms are stored lower-case, and search uses them from the next query. ' +
+    'A term that already has synonyms is 409 with `details.field` `term`.',
+  security: [{ adminCookie: [] }],
+  request: { body: jsonContent(synonymCreateSchema, 'Synonym') },
+  responses: {
+    201: jsonContent(successBodySchema(synonymComponent), 'Created'),
+    ...unauthorised,
+    ...forbidden,
+    409: jsonContent(errorBodySchema, 'The term already has synonyms'),
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: `${ADMIN_PREFIX}/search/synonyms/{term}`,
+  tags: ['Search'],
+  summary: 'Admin: change a search synonym',
+  security: [{ adminCookie: [] }],
+  request: { params: synonymTermParamSchema, body: jsonContent(synonymUpdateSchema, 'Change') },
+  responses: {
+    200: jsonContent(successBodySchema(synonymComponent), 'Synonym'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFoundResponse,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: `${ADMIN_PREFIX}/search/synonyms/{term}`,
+  tags: ['Search'],
+  summary: 'Admin: remove a search synonym',
+  security: [{ adminCookie: [] }],
+  request: { params: synonymTermParamSchema },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ deleted: z.literal(true) })), 'Removed'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFoundResponse,
     ...commonErrorResponses,
   },
 });
@@ -470,7 +526,24 @@ registry.registerPath({
   security: [{ adminCookie: [] }],
   request: { query: reindexQuerySchema },
   responses: {
-    202: jsonContent(successBodySchema(anyObject), 'Reindex job'),
+    202: jsonContent(successBodySchema(searchIndexJobComponent), 'Reindex job'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/search/jobs`,
+  tags: ['Search'],
+  summary: 'Admin: the ten newest reindex jobs',
+  description:
+    'Newest first, rows from before the job form included (A-132): each with the job form fields ' +
+    '`kind`, `queuedAt`, `progress`, `result` and `error`.',
+  security: [{ adminCookie: [] }],
+  responses: {
+    200: jsonContent(successBodySchema(z.array(searchIndexJobComponent)), 'Jobs'),
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,
@@ -485,7 +558,7 @@ registry.registerPath({
   security: [{ adminCookie: [] }],
   request: { params: idParamSchema },
   responses: {
-    200: jsonContent(successBodySchema(anyObject), 'Job'),
+    200: jsonContent(successBodySchema(searchIndexJobComponent), 'Job'),
     ...unauthorised,
     ...forbidden,
     ...notFoundResponse,
@@ -569,7 +642,10 @@ registry.registerPath({
   security: [{ adminCookie: [] }],
   request: { params: idParamSchema },
   responses: {
-    200: jsonContent(successBodySchema(anyObject), 'Stored and freshly rebuilt documents'),
+    200: jsonContent(
+      successBodySchema(searchDocumentInspectionComponent),
+      'Stored and freshly rebuilt documents',
+    ),
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,

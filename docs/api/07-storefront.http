@@ -245,6 +245,14 @@ X-CSRF-Token: {{csrf}}
 ### The very next search already uses it
 GET {{api}}/search?q=takht&limit=5
 
+### Change one: its synonyms, two-way, active or note. BC-39: every synonym answer is the shared
+### `SynonymDto`; a term with none is 404.
+PATCH {{api}}/admin/search/synonyms/takht
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "synonyms": ["diwan", "daybed"], "note": "Seasonal" }
+
 ###
 DELETE {{api}}/admin/search/synonyms/takht
 X-CSRF-Token: {{csrf}}
