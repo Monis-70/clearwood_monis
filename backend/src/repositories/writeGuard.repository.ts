@@ -18,11 +18,18 @@ import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '.
  * one guard covers run one at a time and each reads what the last one committed. Being first is
  * what keeps it from deadlocking: a write waiting for the guard holds no lock of its own yet, and
  * the writes that never take it (a node's own fields, its products, a reorder) never wait for it.
+ *
+ * A-099 (S3) - a product's category links. Rewriting them inserts a key the same transaction has
+ * just deleted (the primary mark always), and InnoDB checks such a key against the unique index
+ * with next-key locks on it AND on the next product's first entry, even under READ COMMITTED; the
+ * next product's own rewrite then inserts into the gap before that entry: two link writes on
+ * neighbouring products deadlocked (409 WRITE_CONFLICT). One at a time, they queue instead.
  */
 export const WRITE_GUARDS = {
   category: 'tree-guard:category',
   helpCategory: 'tree-guard:help-category',
   mediaFolder: 'tree-guard:media-folder',
+  categoryLinks: 'links-guard:product-category',
 } as const;
 
 export type WriteGuard = keyof typeof WRITE_GUARDS;

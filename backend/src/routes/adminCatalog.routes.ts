@@ -522,9 +522,9 @@ registry.registerPath({
   summary: 'Replace a product\'s categories: exactly one primary, the "All X" buckets added',
   description:
     'A-099: the links, the completeness they move and the announcement are one transaction under ' +
-    "the product's lock, READ COMMITTED, so writes on different products never deadlock and a " +
-    'failure changes nothing. A category the product already had keeps its place in that ' +
-    "category's curated order; a new one appends it.",
+    "the links' guard and the product's lock, READ COMMITTED: writes on different products queue " +
+    'instead of deadlocking, and a failure changes nothing. A category the product already had ' +
+    "keeps its place in that category's curated order; a new one appends it.",
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: productCategoriesSchema } } },

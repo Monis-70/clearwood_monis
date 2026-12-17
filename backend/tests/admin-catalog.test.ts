@@ -900,13 +900,14 @@ describe('a product write of several steps is one transaction (A-099)', () => {
     }
 
     // Each write adds a link before and after the one it drops: under REPEATABLE READ both landed
-    // in gaps a neighbouring product's delete had locked.
-    const rounds = [
+    // in gaps a neighbouring product's delete had locked. Each also moves the primary mark, whose
+    // unique-key check locks into the next product's first entry even under READ COMMITTED.
+    const bodies = [
       { primaryCategoryId: first.id, categoryIds: [last.id] },
       { primaryCategoryId: middle.id, categoryIds: [] },
       { primaryCategoryId: last.id, categoryIds: [first.id] },
     ];
-    for (const body of rounds) {
+    for (const body of [...bodies, ...bodies]) {
       const answers = await Promise.all(
         products.map((product) =>
           as(catalogManager)

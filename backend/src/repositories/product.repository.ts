@@ -407,9 +407,14 @@ export const productRepository = {
     options?: RunInTransactionOptions,
   ): Promise<T> {
     return runInTransaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM Product WHERE id = ${productId} FOR UPDATE`;
+      await this.lock(productId, tx);
       return work(tx);
     }, options);
+  },
+
+  /** The product's row lock, held to the end of `tx`: what `withProductLock` takes first. */
+  async lock(productId: string, tx: Prisma.TransactionClient): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM Product WHERE id = ${productId} FOR UPDATE`;
   },
 
   /** The slug is released (kept in `deletedSlug`) so a new product may use it. */

@@ -33,6 +33,7 @@ import {
   type ProductForAdmin,
 } from '../../repositories/product.repository';
 import { updateVersioned } from '../../repositories/versioned';
+import { writeGuardRepository } from '../../repositories/writeGuard.repository';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
@@ -614,16 +615,34 @@ export async function writeCategoryLinks(
 }
 
 /**
- * A-099 (S3) - how a write of a product's category links runs: in a fixed lock order (the
- * product's row first, then only its own links; the categories are share-locked by the foreign
- * keys), and READ COMMITTED, so deleting the old links locks those rows alone. Under REPEATABLE
- * READ the delete also locked the gaps beside them in the (productId, categoryId) index, which a
- * neighbouring product's new link falls into: two such writes on different products deadlocked
- * (409 WRITE_CONFLICT).
+ * A-099 (S3) - how a write of a product's links runs: READ COMMITTED, so deleting the old links
+ * locks those rows alone. Under REPEATABLE READ the delete also locked the gaps beside them in the
+ * (productId, categoryId) index, which a neighbouring product's new link falls into: two such
+ * writes on different products deadlocked (409 WRITE_CONFLICT).
  */
 const LINKS_WRITE: RunInTransactionOptions = {
   isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
 };
+
+/**
+ * A-099 (S3) - a rewrite of a product's category links, in a fixed lock order: the links' guard
+ * first (`writeGuard.repository.ts`: the unique-key checks of two rewrites on neighbouring
+ * products lock into each other's entries even under READ COMMITTED), then the product's row,
+ * then only its own links (the categories are share-locked by the foreign keys).
+ */
+function withCategoryLinksLock<T>(
+  productId: string,
+  work: (tx: OutboxTx) => Promise<T>,
+): Promise<T> {
+  return writeGuardRepository.withGuard(
+    'categoryLinks',
+    async (tx) => {
+      await productRepository.lock(productId, tx);
+      return work(tx);
+    },
+    LINKS_WRITE,
+  );
+}
 
 /** A-099 - 404 unless the product exists (in the trash too: its links may still be edited). */
 async function assertProductExists(productId: string): Promise<void> {
@@ -772,7 +791,8 @@ export const productAdminService = {
 
   /**
    * Exactly one primary category; "All X" buckets are added automatically. A-099: the links, the
-   * completeness they move and the announcement commit together, under the product's lock.
+   * completeness they move and the announcement commit together, under the links' guard and the
+   * product's lock.
    */
   async setCategories(
     productId: string,
@@ -781,14 +801,10 @@ export const productAdminService = {
     await assertProductExists(productId);
     const links = await resolveCategoryLinks(input);
 
-    await productRepository.withProductLock(
-      productId,
-      async (tx) => {
-        await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
-        await completeAndAnnounce(tx, productId, 'categories');
-      },
-      LINKS_WRITE,
-    );
+    await withCategoryLinksLock(productId, async (tx) => {
+      await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
+      await completeAndAnnounce(tx, productId, 'categories');
+    });
     await catalogCacheService.invalidateProduct();
 
     return this.get(productId);
@@ -807,14 +823,10 @@ export const productAdminService = {
     await assertProductExists(productId);
     const links = await resolveCategoryLinks(input);
 
-    await productRepository.withProductLock(
-      productId,
-      async (tx) => {
-        await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
-        if (announce) await catalogOutbox.product(tx, productId, announce);
-      },
-      LINKS_WRITE,
-    );
+    await withCategoryLinksLock(productId, async (tx) => {
+      await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
+      if (announce) await catalogOutbox.product(tx, productId, announce);
+    });
   },
 
   /** The product's current links, primary first - what an additive bulk change starts from. */
