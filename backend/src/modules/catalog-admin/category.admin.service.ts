@@ -20,8 +20,8 @@ import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { categoryRepository } from '../../repositories/category.repository';
 import type { PageResult } from '../../repositories/helpers';
-import { treeGuardRepository } from '../../repositories/treeGuard.repository';
 import { updateVersioned } from '../../repositories/versioned';
+import { writeGuardRepository } from '../../repositories/writeGuard.repository';
 import { categoryPathService } from '../../services/categoryPath.service';
 import { AppError } from '../../utils/AppError';
 import { ensureUniqueSlug, slugify } from '../../utils/slug';
@@ -222,7 +222,7 @@ export const categoryAdminService = {
       return row;
     };
     const created = input.parentId
-      ? await treeGuardRepository.withGuard('category', write)
+      ? await writeGuardRepository.withGuard('category', write)
       : await runInTransaction(write);
 
     await syncMediaUsage(created);
@@ -278,7 +278,7 @@ export const categoryAdminService = {
       }
       await catalogOutbox.category(tx, { type: 'Category', id }, 'detail', [id]);
     };
-    if (slugChanged) await treeGuardRepository.withGuard('category', write);
+    if (slugChanged) await writeGuardRepository.withGuard('category', write);
     else await runInTransaction(write);
 
     const updated = await loadOrThrow(id, true);
@@ -302,7 +302,7 @@ export const categoryAdminService = {
     }
     if (input.parentId) await loadOrThrow(input.parentId);
 
-    await treeGuardRepository.withGuard('category', async (tx) => {
+    await writeGuardRepository.withGuard('category', async (tx) => {
       const existing = await categoryRepository.findById(id, tx);
       if (!existing) throw AppError.notFound('Category not found', { id });
       const parent = input.parentId ? await categoryRepository.findById(input.parentId, tx) : null;
@@ -477,7 +477,7 @@ export const categoryAdminService = {
     // A-278: under the tree's guard, reading the node, its children and its subtree inside it, so
     // a move into the branch or of the node's parent beside the delete cannot leave a stale path or
     // a live node under a deleted one.
-    const ids = await treeGuardRepository.withGuard('category', async (tx) => {
+    const ids = await writeGuardRepository.withGuard('category', async (tx) => {
       const node = await categoryRepository.findById(id, tx);
       if (!node) throw AppError.notFound('Category not found', { id });
       const children =

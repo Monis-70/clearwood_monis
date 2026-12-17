@@ -6,7 +6,7 @@ import type { MediaFolderDto } from '@shared/types/media';
 
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { mediaFolderRepository } from '../../repositories/mediaFolder.repository';
-import { treeGuardRepository } from '../../repositories/treeGuard.repository';
+import { writeGuardRepository } from '../../repositories/writeGuard.repository';
 import { AppError, isAppError } from '../../utils/AppError';
 import {
   assertDepthWithinCap,
@@ -165,7 +165,7 @@ export const mediaFolderService = {
       );
     };
     const row = input.parentId
-      ? await treeGuardRepository.withGuard('mediaFolder', (tx) => write(tx))
+      ? await writeGuardRepository.withGuard('mediaFolder', (tx) => write(tx))
       : await write();
 
     return toDto(row, 0);
@@ -217,7 +217,7 @@ export const mediaFolderService = {
       );
       if (parentId !== undefined) await this.recomputeSubtree(id, tx);
     };
-    if (parentId !== undefined) await treeGuardRepository.withGuard('mediaFolder', write);
+    if (parentId !== undefined) await writeGuardRepository.withGuard('mediaFolder', write);
     else await runInTransaction(write);
 
     return this.get(id);

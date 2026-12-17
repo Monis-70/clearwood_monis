@@ -20,8 +20,8 @@ import { TEXT_MAX_BYTES } from '../../db/columnSizes';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '../../events/outbox';
 import { faqRepository, helpRepository } from '../../repositories/faq.repository';
-import { treeGuardRepository } from '../../repositories/treeGuard.repository';
 import { updateVersioned } from '../../repositories/versioned';
+import { writeGuardRepository } from '../../repositories/writeGuard.repository';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import {
@@ -56,7 +56,7 @@ function writeHelp<T>(
     return result;
   };
   return guarded
-    ? treeGuardRepository.withGuard('helpCategory', run, options)
+    ? writeGuardRepository.withGuard('helpCategory', run, options)
     : runInTransaction(run, options);
 }
 
