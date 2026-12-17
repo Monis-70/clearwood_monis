@@ -172,7 +172,8 @@ for (const entry of [
       'F4 (A-170): send the menu `version` you read (GET /admin/navigation/{key}); a change to the ' +
       'menu or any of its items made since answers 409 STALE_RESOURCE and writes nothing. Every ' +
       'item write moves the menu version; the answer carries it as `menuVersion`. Optional until ' +
-      'the admin final pass (Phase 8).',
+      'the admin final pass (Phase 8). A `parentId` that is not an item of the same menu is 422 ' +
+      'on parentId; the item itself or one inside it, 409 NAVIGATION_CYCLE.',
     body: navigationItemUpdateSchema,
   },
   {
@@ -235,7 +236,8 @@ registry.registerPath({
   description:
     'The target is verified: CATEGORY needs a live category, COLLECTION a live collection, PAGE a ' +
     'published page, URL a relative or https link. Depth is capped at 3. F4 (A-170): moves the ' +
-    "menu's version; the answer carries it as `menuVersion`.",
+    "menu's version; the answer carries it as `menuVersion`. A `parentId` that is not an item of " +
+    'this menu is 422 on parentId.',
   security: [{ adminBearer: [] }],
   request: { params: menuKeyParamSchema, body: jsonContent(navigationItemCreateSchema, 'Item') },
   responses: { ...commonErrorResponses, 201: jsonContent(successBodySchema(anyObject), 'Created') },

@@ -316,7 +316,9 @@ X-CSRF-Token: {{csrf}}
 ################################################################################
 
 ### Read the MAIN menu. F4 (A-170): it carries `version`, which every write to the menu or one of
-### its items moves (an item's create and update answer it as `menuVersion`).
+### its items moves (an item's create and update answer it as `menuVersion`). An item's `parentId`
+### is an item of the same menu (another menu's, or none: 422 on parentId), and never the item
+### itself or one inside it (409 NAVIGATION_CYCLE).
 # @name mainMenu
 GET {{admin}}/navigation/MAIN
 

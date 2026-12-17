@@ -329,6 +329,70 @@ describe('navigation administration', () => {
       await prisma.navigationItem.delete({ where: { id: itemId } });
     }
   });
+
+  it("keeps a menu a tree of its own items: no parent inside the item, none from another menu (A-278's class)", async () => {
+    const patch = (path: string, body: Record<string, unknown>) =>
+      request(app)
+        .patch(`${ADMIN_API}${path}`)
+        .set('Cookie', superAdmin.header)
+        .set('X-CSRF-Token', superAdmin.csrf)
+        .send(body);
+    const elsewhere = await prisma.navigationItem.findFirstOrThrow({
+      where: { menu: { key: { not: 'MAIN' } } },
+    });
+    const top = await post(superAdmin, '/navigation/MAIN/items', {
+      label: 'Tree top',
+      type: 'URL',
+      url: '/sofas',
+      position: 950,
+    });
+    expect(top.status, JSON.stringify(top.body)).toBe(201);
+    const below = await post(superAdmin, '/navigation/MAIN/items', {
+      label: 'Tree below',
+      type: 'URL',
+      url: '/sofas',
+      parentId: top.body.data.id,
+      position: 951,
+    });
+    expect(below.status, JSON.stringify(below.body)).toBe(201);
+    const ids = [below.body.data.id as string, top.body.data.id as string];
+
+    try {
+      const cycle = await patch(`/navigation/items/${top.body.data.id}`, {
+        parentId: below.body.data.id,
+      });
+      expect(cycle.status, JSON.stringify(cycle.body)).toBe(409);
+      expect(cycle.body.error).toMatchObject({
+        code: 'NAVIGATION_CYCLE',
+        details: { field: 'parentId' },
+      });
+      expect(
+        (await prisma.navigationItem.findUniqueOrThrow({ where: { id: top.body.data.id } }))
+          .parentId,
+      ).toBeNull();
+
+      const foreignMove = await patch(`/navigation/items/${below.body.data.id}`, {
+        parentId: elsewhere.id,
+      });
+      const foreignCreate = await post(superAdmin, '/navigation/MAIN/items', {
+        label: 'Tree stranger',
+        type: 'URL',
+        url: '/sofas',
+        parentId: elsewhere.id,
+      });
+      for (const refused of [foreignMove, foreignCreate]) {
+        expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+        expect(refused.body.error.details).toEqual({ parentId: elsewhere.id, field: 'parentId' });
+      }
+      expect(
+        (await prisma.navigationItem.findUniqueOrThrow({ where: { id: below.body.data.id } }))
+          .parentId,
+      ).toBe(top.body.data.id);
+      expect(await prisma.navigationItem.count({ where: { label: 'Tree stranger' } })).toBe(0);
+    } finally {
+      await prisma.navigationItem.deleteMany({ where: { id: { in: ids } } });
+    }
+  });
 });
 
 /* ---------------------------------------------------------- site settings */

@@ -37,6 +37,14 @@ const hours = jsonColumn<unknown[]>(undefined, 'StoreLocation.openingHoursJson')
 
 const MAX_NAV_DEPTH = 3;
 
+/** A-278's class: an item's parent is an item of the same menu (another menu's would hide it). */
+function parentNotInMenu(parentId: string): AppError {
+  return AppError.validation('That parent is not an item of this menu', {
+    parentId,
+    field: 'parentId',
+  });
+}
+
 /**
  * A-129 - testimonials and stores render on pages, so each write announces the page content
  * (`content.changed`) in its own transaction; the page caches drop after the commit.
@@ -405,6 +413,10 @@ export const navigationAdminService = {
     const item = await runInTransaction(async (tx) => {
       const menuVersion = await navigationAdminRepository.claimMenu(menu.id, undefined, tx);
 
+      if (input.parentId) {
+        const parent = await navigationAdminRepository.findItem(input.parentId, tx);
+        if (parent?.menuId !== menu.id) throw parentNotInMenu(input.parentId);
+      }
       const depth = await this.depthOf(input.parentId ?? null, tx);
       if (depth >= MAX_NAV_DEPTH) {
         throw AppError.validation(`Navigation may nest ${MAX_NAV_DEPTH} levels deep`, {
@@ -467,6 +479,24 @@ export const navigationAdminService = {
             id,
             field: 'parentId',
           });
+        }
+        if (parentId) {
+          const parent = await navigationAdminRepository.findItem(parentId, tx);
+          if (parent?.menuId !== existing.menuId) throw parentNotInMenu(parentId);
+          // The parent may not sit inside the item: the two would hide each other. The walk is
+          // bounded, as the depth cap bounds every branch.
+          let cursor = parent.parentId;
+          for (let hops = 0; cursor && hops <= MAX_NAV_DEPTH + 1; hops += 1) {
+            if (cursor === id) {
+              throw new AppError(
+                409,
+                'NAVIGATION_CYCLE',
+                'The chosen parent is inside this item: move it out first',
+                { id, parentId, field: 'parentId' },
+              );
+            }
+            cursor = (await navigationAdminRepository.findItem(cursor, tx))?.parentId ?? null;
+          }
         }
       }
 
