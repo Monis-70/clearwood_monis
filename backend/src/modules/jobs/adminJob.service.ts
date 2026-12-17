@@ -10,7 +10,7 @@ import type { JobErrorDto, JobProgressDto, JobStatusDto } from '@shared/types/jo
 import { adminJobRepository } from '../../repositories/adminJob.repository';
 import type { PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
-import { isUniqueViolation } from '../../utils/prismaErrors';
+import { isUniqueViolation, isWriteConflict } from '../../utils/prismaErrors';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { auditService } from '../auth/audit.service';
 
@@ -130,8 +130,9 @@ export const adminJobService = {
     const optionsJson = canonical(options);
     const dedupeHash = createHash('sha256').update(`${request.kind}\n${optionsJson}`).digest('hex');
 
-    // A twin can win the insert, then finish, between our two reads; a third try settles it.
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    // A twin can win the insert, then finish, between our two reads; a third try settles it, and a
+    // fourth the deadlock below (its retry can still meet the twin's uncommitted row).
+    for (let attempt = 0; attempt < 4; attempt += 1) {
       const active = await adminJobRepository.findActive(dedupeHash);
       if (active) return { job: active, queued: false };
 
@@ -144,8 +145,11 @@ export const adminJobService = {
         );
         return { job, queued: true };
       } catch (error) {
-        // The same work was queued a moment ago by another request: answer that job.
-        if (!isUniqueViolation(error, 'dedupeHash')) throw error;
+        // The same work was queued a moment ago by another request: answer that job. Two requests
+        // that both waited on a third's insert of this hash deadlock when it rolls back or its row
+        // was just removed (each holds the shared lock the other's insert needs): the victim wrote
+        // nothing, so it is the same race (S3).
+        if (!isUniqueViolation(error, 'dedupeHash') && !isWriteConflict(error)) throw error;
       }
     }
 

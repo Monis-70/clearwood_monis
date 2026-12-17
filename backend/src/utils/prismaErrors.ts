@@ -9,3 +9,8 @@ export function isUniqueViolation(error: unknown, indexFragment: string): boolea
   const names = Array.isArray(target) ? target.join(',') : String(target ?? '');
   return names.includes(indexFragment);
 }
+
+/** True when MySQL chose `error`'s transaction as a deadlock's victim: it was rolled back whole. */
+export function isWriteConflict(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034';
+}

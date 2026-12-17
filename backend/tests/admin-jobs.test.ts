@@ -20,6 +20,8 @@ import { adminJobRepository } from '../src/repositories/adminJob.repository';
 import { maintenanceTaskRepository } from '../src/repositories/maintenanceTask.repository';
 import { AppError } from '../src/utils/AppError';
 
+import { lockWaits } from './helpers/heldRace';
+
 /**
  * A-132 (lead decision D12) - the job form. Long admin work is queued (`POST /admin/jobs`, 202 at
  * once) and run by the `admin-jobs` job in the worker - never inside the request - one job of a
@@ -297,6 +299,54 @@ describe('the job form (A-132, D12)', () => {
     expect(again.status).toBe(202);
     expect(again.body.data.id).not.toBe(first.body.data.id);
     expect(again.body.data.status).toBe('QUEUED');
+  });
+
+  it('answers both of two identical requests that meet a queueing which rolls back, with one job (S3)', async () => {
+    // The hash the service gives this work: queue it once, then let it run, as a finished job.
+    const earlier = await adminJobService.enqueue({
+      kind: KIND,
+      options: {},
+      requestedById: catalogManager.id,
+    });
+    await drain();
+    const before = await prisma.adminJob.count();
+
+    // Another request is queueing the same work and has not committed (then rolls back): both
+    // requests wait on its unique key, and when it goes, each holds the shared lock the other's
+    // insert needs - MySQL's duplicate-key deadlock. Nothing of the loser was written.
+    class RolledBack extends Error {}
+    let racing: Promise<request.Response>[] = [];
+    await prisma
+      .$transaction(
+        async (tx) => {
+          await tx.adminJob.create({
+            data: {
+              kind: KIND,
+              optionsJson: earlier.job.optionsJson,
+              dedupeHash: earlier.job.dedupeHash,
+              status: 'QUEUED',
+            },
+          });
+          racing = [
+            as(catalogManager).post({ kind: KIND }),
+            as(catalogManager).post({ kind: KIND, options: {} }),
+          ].map((pending) => pending.then((answer) => answer));
+          for (const stop = Date.now() + 10_000; (await lockWaits()) < racing.length;) {
+            if (Date.now() > stop) throw new Error('the racing requests never waited');
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          throw new RolledBack();
+        },
+        { timeout: 20_000 },
+      )
+      .catch((error: unknown) => {
+        if (!(error instanceof RolledBack)) throw error;
+      });
+
+    const [one, two] = await Promise.all(racing);
+    expect([one.status, two.status], JSON.stringify([one.body, two.body])).toEqual([202, 202]);
+    expect(two.body.data.id).toBe(one.body.data.id);
+    expect(await prisma.adminJob.count()).toBe(before + 1);
   });
 
   it('runs one job of a kind at a time, however many runners race for it', async () => {
