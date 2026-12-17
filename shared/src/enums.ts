@@ -908,6 +908,18 @@ export type MediaRole = (typeof MEDIA_ROLES)[number];
 export const MediaRole = enumFrom(MEDIA_ROLES);
 export const isMediaRole = guard(MEDIA_ROLES);
 
+/**
+ * BC-73 - the roles each kind of file can fill in a product's gallery (A-024's sibling). A document
+ * is a dimension sheet; a video plays in the VIDEO or 360-degree slot; an image fills every slot
+ * that shows a picture. The API refuses any other pair with 422 MEDIA_KIND_NOT_ALLOWED, whose
+ * `details.allowedRoles` is the kind's list here.
+ */
+export const MEDIA_ROLES_BY_KIND: Readonly<Record<MediaKind, readonly MediaRole[]>> = {
+  IMAGE: ['PRIMARY', 'HOVER', 'GALLERY', 'LIFESTYLE', 'DIMENSION_SHEET', 'THREE_SIXTY'],
+  VIDEO: ['VIDEO', 'THREE_SIXTY'],
+  DOCUMENT: ['DIMENSION_SHEET'],
+};
+
 export const DEVICE_TARGETS = ['ALL', 'MOBILE', 'DESKTOP'] as const;
 export type DeviceTarget = (typeof DEVICE_TARGETS)[number];
 export const DeviceTarget = enumFrom(DEVICE_TARGETS);

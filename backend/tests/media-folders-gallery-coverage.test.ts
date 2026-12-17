@@ -4,6 +4,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { MAX_MEDIA_DEPTH } from '@shared/constants';
+import { MEDIA_KINDS, MEDIA_ROLES, MEDIA_ROLES_BY_KIND, type MediaKind } from '@shared/enums';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
@@ -1034,5 +1035,33 @@ describe("a product's gallery", () => {
     expect(
       (await prisma.productMedia.findUniqueOrThrow({ where: { id: item!.id } })).position,
     ).toBe(299);
+  });
+
+  it('lets each kind of file fill exactly the roles shared names for it (BC-73)', async () => {
+    const files: Record<MediaKind, { kind: MediaKind; mimeType: string }> = {
+      IMAGE: { kind: 'IMAGE', mimeType: 'image/png' },
+      VIDEO: { kind: 'VIDEO', mimeType: 'video/mp4' },
+      DOCUMENT: { kind: 'DOCUMENT', mimeType: 'application/pdf' },
+    };
+
+    for (const kind of MEDIA_KINDS) {
+      const allowed = MEDIA_ROLES_BY_KIND[kind];
+      // G1: a kind with no role would only ever be refused, and prove nothing about the map.
+      expect(allowed.length, kind).toBeGreaterThan(0);
+      const [row] = await attached([{ mediaId: (await asset(files[kind])).id, role: allowed[0] }]);
+
+      for (const role of MEDIA_ROLES) {
+        const answer = await write('patch', `/products/${productId}/media/${row!.id}`, { role });
+        if (allowed.includes(role)) {
+          expect(answer.status, `${kind} as ${role}: ${JSON.stringify(answer.body)}`).toBe(200);
+          continue;
+        }
+        expect(answer.status, `${kind} as ${role}`).toBe(422);
+        expect(answer.body.error).toMatchObject({
+          code: 'MEDIA_KIND_NOT_ALLOWED',
+          details: { kind, role, allowedRoles: [...allowed], field: 'role' },
+        });
+      }
+    }
   });
 });

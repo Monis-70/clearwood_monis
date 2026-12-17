@@ -1,4 +1,4 @@
-import type { DeviceTarget, MediaKind, MediaRole } from '@shared/enums';
+import { MEDIA_ROLES_BY_KIND, isMediaKind, type DeviceTarget, type MediaRole } from '@shared/enums';
 import type {
   ProductMediaAttachInput,
   ProductMediaReorderInput,
@@ -86,23 +86,18 @@ async function assertVariantBelongs(
 }
 
 /**
- * A-024's sibling: the roles each kind of file can fill. A document is a dimension sheet; a video
- * plays in the VIDEO or 360° slot; an image fills every slot that shows a picture. Anything else
- * renders broken on the storefront (a PDF as the primary image of every card).
+ * `field` is where the role was sent: `role`, or `items.N.role` when attaching (UX-58). The roles a
+ * kind can fill are the shared map (BC-73), so the admin offers exactly what this accepts: anything
+ * else renders broken on the storefront (a PDF as the primary image of every card).
  */
-const ROLES_BY_KIND: Record<MediaKind, readonly MediaRole[]> = {
-  IMAGE: ['PRIMARY', 'HOVER', 'GALLERY', 'LIFESTYLE', 'DIMENSION_SHEET', 'THREE_SIXTY'],
-  VIDEO: ['VIDEO', 'THREE_SIXTY'],
-  DOCUMENT: ['DIMENSION_SHEET'],
-};
-
-/** `field` is where the role was sent: `role`, or `items.N.role` when attaching (UX-58). */
 function assertKindFitsRole(
   media: { id: string; kind: string },
   role: MediaRole,
   field = 'role',
 ): void {
-  const allowed = ROLES_BY_KIND[media.kind as MediaKind] ?? [];
+  const allowed: readonly MediaRole[] = isMediaKind(media.kind)
+    ? MEDIA_ROLES_BY_KIND[media.kind]
+    : [];
   if (allowed.includes(role)) return;
   throw new AppError(
     422,
