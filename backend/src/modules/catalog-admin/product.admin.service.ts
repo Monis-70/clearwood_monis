@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 
 import type { MediaKind, PublicationState } from '@shared/enums';
 import type {
@@ -24,7 +24,7 @@ import type {
 import { prisma } from '../../config/prisma';
 import { storage } from '../../container';
 import { catalogOutbox } from '../../events/catalogOutbox';
-import { runInTransaction, type OutboxTx } from '../../events/outbox';
+import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '../../events/outbox';
 import type { PageResult } from '../../repositories/helpers';
 import {
   productRepository,
@@ -621,6 +621,18 @@ export async function writeCategoryLinks(
   }
 }
 
+/**
+ * A-099 (S3) - how a write of a product's category links runs: in a fixed lock order (the
+ * product's row first, then only its own links; the categories are share-locked by the foreign
+ * keys), and READ COMMITTED, so deleting the old links locks those rows alone. Under REPEATABLE
+ * READ the delete also locked the gaps beside them in the (productId, categoryId) index, which a
+ * neighbouring product's new link falls into: two such writes on different products deadlocked
+ * (409 WRITE_CONFLICT).
+ */
+const LINKS_WRITE: RunInTransactionOptions = {
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+};
+
 /** A-099 - 404 unless the product exists (in the trash too: its links may still be edited). */
 async function assertProductExists(productId: string): Promise<void> {
   const product = await prisma.product.findFirst({
@@ -726,7 +738,7 @@ export const productAdminService = {
       if (primaryCategoryId) await writeCategoryLinks(tx, row.id, links, primaryCategoryId);
       await completeAndAnnounce(tx, row.id, 'create');
       return row;
-    });
+    }, LINKS_WRITE);
     await catalogCacheService.invalidateProduct();
 
     return this.get(created.id);
@@ -777,10 +789,14 @@ export const productAdminService = {
     await assertProductExists(productId);
     const links = await resolveCategoryLinks(input);
 
-    await productRepository.withProductLock(productId, async (tx) => {
-      await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
-      await completeAndAnnounce(tx, productId, 'categories');
-    });
+    await productRepository.withProductLock(
+      productId,
+      async (tx) => {
+        await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
+        await completeAndAnnounce(tx, productId, 'categories');
+      },
+      LINKS_WRITE,
+    );
     await catalogCacheService.invalidateProduct();
 
     return this.get(productId);
@@ -799,10 +815,14 @@ export const productAdminService = {
     await assertProductExists(productId);
     const links = await resolveCategoryLinks(input);
 
-    await productRepository.withProductLock(productId, async (tx) => {
-      await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
-      if (announce) await catalogOutbox.product(tx, productId, announce);
-    });
+    await productRepository.withProductLock(
+      productId,
+      async (tx) => {
+        await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
+        if (announce) await catalogOutbox.product(tx, productId, announce);
+      },
+      LINKS_WRITE,
+    );
   },
 
   /** The product's current links, primary first - what an additive bulk change starts from. */

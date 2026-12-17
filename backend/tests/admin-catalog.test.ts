@@ -763,6 +763,49 @@ describe('a product write of several steps is one transaction (A-099)', () => {
     expect(failed.status, JSON.stringify(failed.body)).toBe(500);
     expect(await linksOf(product.id)).toEqual(before);
   });
+
+  it('files six products at once with no deadlock: every write answers 200 (A-099)', async () => {
+    // Created in this order, so their links sort first, middle, last in the index.
+    const first = await createCategory('Deadlock First');
+    const middle = await createCategory('Deadlock Middle');
+    const last = await createCategory('Deadlock Last');
+    expect([first.id, middle.id, last.id]).toEqual([first.id, middle.id, last.id].sort());
+    const products: { id: string }[] = [];
+    for (let index = 0; index < 6; index += 1) {
+      products.push(
+        await createProduct({ name: `Deadlock Bench ${index}`, primaryCategoryId: middle.id }),
+      );
+    }
+
+    // Each write adds a link before and after the one it drops: under REPEATABLE READ both landed
+    // in gaps a neighbouring product's delete had locked.
+    const rounds = [
+      { primaryCategoryId: first.id, categoryIds: [last.id] },
+      { primaryCategoryId: middle.id, categoryIds: [] },
+      { primaryCategoryId: last.id, categoryIds: [first.id] },
+    ];
+    for (const body of rounds) {
+      const answers = await Promise.all(
+        products.map((product) =>
+          as(catalogManager)
+            .put(`/api/v1/admin/catalog/products/${product.id}/categories`)
+            .send(body),
+        ),
+      );
+      const refused = answers.filter((answer) => answer.status !== 200);
+      expect(
+        refused.map((answer) => answer.body.error),
+        JSON.stringify(body),
+      ).toEqual([]);
+    }
+
+    for (const product of products) {
+      expect(await linksOf(product.id)).toEqual([
+        expect.objectContaining({ categoryId: first.id, isPrimary: false }),
+        expect.objectContaining({ categoryId: last.id, isPrimary: true }),
+      ]);
+    }
+  }, 60_000);
 });
 
 describe('duplicate', () => {
