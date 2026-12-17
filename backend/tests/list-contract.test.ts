@@ -7,10 +7,11 @@ import { prisma } from '../src/config/prisma';
 import { superAdminClient, type AdminClient } from './helpers/adminClient';
 
 /**
- * H2 (A-106) - every GET list orders through its own allowlist of sort keys (an unknown key is 422
- * VALIDATION_ERROR with `details { field: 'sort', allowed }`, whichever layer holds the allowlist)
- * and honours `order`; the storefront's listing family names its direction in `sort` (PRICE_ASC,
- * PRICE_DESC) and takes no `order`.
+ * H2 (A-106, A-115) - every GET list orders through its own allowlist of sort keys (an unknown key
+ * is 422 VALIDATION_ERROR with `details { field: 'sort', allowed }`, whichever layer holds the
+ * allowlist), honours `order`, pages (`page`, `limit` at most 100) and answers `meta { page, limit,
+ * total, totalPages, hasNext }` by the one rule of `buildPaginationMeta`; the storefront's listing
+ * family names its direction in `sort` (PRICE_ASC, PRICE_DESC) and takes no `order`.
  */
 
 const API = '/api/v1';
@@ -37,8 +38,11 @@ const firstId = async (find: () => Promise<{ id: string } | null>, what: string)
 /** Every paged list, with who may read it and its path parameters. */
 const PAGED: Record<string, PagedList> = {
   '/catalog/attributes': { who: 'public' },
+  '/catalog/collections': { who: 'public' },
+  '/content/faqs': { who: 'public' },
   '/me/orders': { who: 'customer' },
   '/auth/sessions': { who: 'customer' },
+  '/admin/auth/sessions': { who: 'admin' },
   '/admin/users': { who: 'admin' },
   '/admin/users/{id}/sign-in-throttles': {
     who: 'admin',
@@ -60,6 +64,18 @@ const PAGED: Record<string, PagedList> = {
   '/admin/catalog/brands': { who: 'admin' },
   '/admin/catalog/tax-classes': { who: 'admin' },
   '/admin/catalog/products': { who: 'admin' },
+  '/admin/catalog/products/{id}/variants': {
+    who: 'admin',
+    params: async () => ({
+      id: await firstId(
+        () =>
+          prisma.product.findFirst({
+            where: { deletedAt: null, variants: { some: { deletedAt: null } } },
+          }),
+        'product with variants',
+      ),
+    }),
+  },
   '/admin/catalog/inventory/low-stock': { who: 'admin' },
   '/admin/catalog/variants/{id}/inventory': {
     who: 'admin',
@@ -83,10 +99,28 @@ const PAGED: Record<string, PagedList> = {
   '/admin/catalog/price-adjustments': { who: 'admin' },
   '/admin/catalog/import/jobs': { who: 'admin' },
   '/admin/pricing/customer-groups': { who: 'admin' },
+  '/admin/pricing/customer-groups/{id}/members': {
+    who: 'admin',
+    params: async () => ({
+      id: await firstId(
+        () => prisma.customerGroup.findFirst({ where: { code: 'TRADE' } }),
+        'TRADE customer group',
+      ),
+    }),
+  },
   '/admin/pricing/price-lists': { who: 'admin' },
   '/admin/pricing/tier-prices': { who: 'admin' },
   '/admin/pricing/coupons': { who: 'admin' },
+  '/admin/pricing/coupons/{id}/redemptions': {
+    who: 'admin',
+    params: async () => ({
+      id: await firstId(() => prisma.coupon.findFirst({ where: { deletedAt: null } }), 'coupon'),
+    }),
+  },
   '/admin/pricing/discount-rules': { who: 'admin' },
+  '/admin/pricing/shipping-zones': { who: 'admin' },
+  '/admin/pricing/shipping-rates': { who: 'admin' },
+  '/admin/pricing/shipping-pincodes': { who: 'admin' },
   '/admin/pricing/shipping-pincode-ranges': { who: 'admin' },
   '/admin/search/synonyms': { who: 'admin' },
   '/admin/carts': { who: 'admin' },
@@ -157,15 +191,21 @@ beforeAll(async () => {
     .send({ email: 'list-contract@clearwood.test', password: 'Sheesham-Teak-2031' });
   adminBearer = `Bearer ${login.body.data.tokens.accessToken as string}`;
 
-  const registered = await request(app)
-    .post(`${API}/auth/register`)
-    .send({
-      name: 'List Reader',
-      email: 'list-reader@clearwood.test',
-      password: 'Sheesham-Teak-2031',
-    });
+  const registered = await request(app).post(`${API}/auth/register`).send({
+    name: 'List Reader',
+    email: 'list-reader@clearwood.test',
+    password: 'Sheesham-Teak-2031',
+  });
   expect(registered.status, JSON.stringify(registered.body)).toBe(201);
   customerBearer = `Bearer ${registered.body.data.tokens.accessToken as string}`;
+
+  // A group with members to page through: the seed adds none.
+  const group = await prisma.customerGroup.findFirstOrThrow({ where: { code: 'TRADE' } });
+  const customers = await prisma.customer.findMany({ take: 3, orderBy: { createdAt: 'asc' } });
+  const added = await admin.post(`/pricing/customer-groups/${group.id}/members`, {
+    customerIds: customers.map((customer) => customer.id),
+  });
+  expect(added.status, JSON.stringify(added.body)).toBeLessThan(300);
 }, 60_000);
 
 describe.each(Object.entries(PAGED))('GET %s', (route, list) => {
@@ -271,5 +311,129 @@ describe.each(Object.entries(LISTINGS))('the listing GET %s', (route, listing) =
     const descending = await byPrice('PRICE_DESC');
     expect(ascending.length).toBeGreaterThan(1);
     expect(ascending).not.toEqual(descending);
+  });
+});
+
+describe('the lists that stopped at a silent cap (A-115)', () => {
+  it('pages all 501 members of a group: meta.total 501, hasNext', async () => {
+    const group = await prisma.customerGroup.findFirstOrThrow({ where: { code: 'VIP' } });
+    const tag = `m501-${Date.now()}`;
+    await prisma.customer.createMany({
+      data: Array.from({ length: 501 }, (_, index) => ({
+        name: `Member ${index}`,
+        email: `${tag}-${index}@clearwood.test`,
+      })),
+    });
+    const ids = (
+      await prisma.customer.findMany({
+        where: { email: { startsWith: tag } },
+        select: { id: true },
+      })
+    ).map((row) => row.id);
+    expect(ids).toHaveLength(501);
+    for (const batch of [ids.slice(0, 500), ids.slice(500)]) {
+      const added = await admin.post(`/pricing/customer-groups/${group.id}/members`, {
+        customerIds: batch,
+      });
+      expect(added.status, JSON.stringify(added.body)).toBeLessThan(300);
+    }
+
+    const first = await admin.get(`/pricing/customer-groups/${group.id}/members?limit=100`);
+    expect(first.status).toBe(200);
+    expect(first.body.meta).toEqual({
+      page: 1,
+      limit: 100,
+      total: 501,
+      totalPages: 6,
+      hasNext: true,
+    });
+    const last = await admin.get(`/pricing/customer-groups/${group.id}/members?limit=100&page=6`);
+    expect(last.body.data).toHaveLength(1);
+    expect(last.body.meta.hasNext).toBe(false);
+    // BC-50 still names every member on every page.
+    expect(last.body.data[0].name).toMatch(/^Member \d+$/);
+  });
+
+  it('reaches the 1,001st delivery pincode of a zone', async () => {
+    const zone = await prisma.shippingZone.create({
+      data: { code: `H2_${Date.now()}`, name: 'Paging zone', priority: 900, isActive: false },
+    });
+    await prisma.shippingPincode.createMany({
+      data: Array.from({ length: 1_001 }, (_, index) => ({
+        zoneId: zone.id,
+        pincode: String(900_000 + index),
+      })),
+    });
+
+    const page = await admin.get(`/pricing/shipping-pincodes?zoneId=${zone.id}&limit=100&page=11`);
+    expect(page.status, JSON.stringify(page.body)).toBe(200);
+    expect(page.body.meta).toMatchObject({ total: 1_001, totalPages: 11, hasNext: false });
+    expect(page.body.data.map((row: { pincode: string }) => row.pincode)).toEqual(['901000']);
+
+    // R2: the zone is validated, never read raw from the query string.
+    expect((await admin.get('/pricing/shipping-pincodes?zoneId=not%20an%20id')).status).toBe(422);
+    expect((await admin.get('/pricing/shipping-rates?zoneId=not%20an%20id')).status).toBe(422);
+  });
+
+  it("pages a coupon's 201 redemptions, naming each one's customer and order", async () => {
+    const coupon = await prisma.coupon.findFirstOrThrow({ where: { deletedAt: null } });
+    const order = await prisma.order.findFirstOrThrow({ where: { customerId: { not: null } } });
+    const customer = await prisma.customer.findUniqueOrThrow({ where: { id: order.customerId! } });
+    await prisma.couponRedemption.createMany({
+      data: Array.from({ length: 201 }, (_, index) => ({
+        couponId: coupon.id,
+        customerId: index === 0 ? customer.id : null,
+        orderId: index === 0 ? order.id : null,
+        amountPaise: 100,
+        status: 'RELEASED',
+        reservedAt: new Date(Date.UTC(2000, 0, 1, 0, 0, index)),
+      })),
+    });
+
+    const third = await admin.get(
+      `/pricing/coupons/${coupon.id}/redemptions?limit=100&page=3&sort=reservedAt&order=desc`,
+    );
+    expect(third.status, JSON.stringify(third.body)).toBe(200);
+    const total = third.body.meta.total as number;
+    expect(total).toBeGreaterThanOrEqual(201);
+    expect(third.body.data).toHaveLength(total - 200);
+    const named = (
+      await admin.get(`/pricing/coupons/${coupon.id}/redemptions?sort=reservedAt&order=asc&limit=1`)
+    ).body.data[0];
+    expect(named).toMatchObject({
+      customerId: customer.id,
+      customerName: customer.name,
+      customerEmail: customer.email,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+    });
+    expect(order.orderNumber.length).toBeGreaterThan(0);
+  });
+
+  it("pages the admin's own sessions, the latest renewed first, saying how many there are", async () => {
+    for (let index = 0; index < 3; index += 1) {
+      const login = await request(app)
+        .post(`${API}/admin/auth/login`)
+        .send({ email: 'list-contract@clearwood.test', password: 'Sheesham-Teak-2031' });
+      expect(login.status).toBe(200);
+    }
+
+    const page = await call('/admin/auth/sessions?limit=2', 'admin');
+    expect(page.status).toBe(200);
+    expect(page.body.data).toHaveLength(2);
+    expect(page.body.meta.total).toBeGreaterThanOrEqual(5);
+    expect(page.body.meta.hasNext).toBe(true);
+    const [newer, older] = page.body.data as { createdAt: string; lastUsedAt: string | null }[];
+    const at = (row: { createdAt: string; lastUsedAt: string | null }) =>
+      Date.parse(row.lastUsedAt ?? row.createdAt);
+    expect(at(newer!)).toBeGreaterThanOrEqual(at(older!));
+  });
+});
+
+describe('an empty list (A-115)', () => {
+  it('answers totalPages 0 on the storefront listing, as on every other list', async () => {
+    const page = await call('/catalog/products?q=zzqqxxnomatch&includeFacets=false', 'public');
+    expect(page.status).toBe(200);
+    expect(page.body.meta).toMatchObject({ total: 0, totalPages: 0, hasNext: false });
   });
 });

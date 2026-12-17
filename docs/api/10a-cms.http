@@ -67,6 +67,11 @@ GET {{api}}/content/faqs?visibility=SHIPPING
 ### Full-text FAQ search.
 GET {{api}}/content/faqs?q=monsoon
 
+### FAQs are paged (R5, A-115): `page` reaches past the first `limit` (50 by default, at most
+### 100); `meta` says how many there are. In the admin's order unless `sort` (position,
+### createdAt, updatedAt) says otherwise.
+GET {{api}}/content/faqs?visibility=GLOBAL&page=2&limit=10
+
 ### FAQ categories.
 GET {{api}}/content/faq-categories
 

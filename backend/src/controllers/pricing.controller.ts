@@ -19,10 +19,12 @@ import type {
   ProductPriceQuery,
   QuoteRequestInput,
   ShippingPincodeCreateInput,
+  ShippingPincodeListQuery,
   ShippingPincodeRangeCreateInput,
   ShippingPincodeRangeListQuery,
   ShippingPincodeRangeUpdateInput,
   ShippingRateCreateInput,
+  ShippingRateListQuery,
   ShippingRateUpdateInput,
   ShippingZoneCreateInput,
   ShippingZoneUpdateInput,
@@ -207,7 +209,8 @@ export const adminCustomerGroupController = {
 
   async members(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    ok(res, await customerGroupService.members(id));
+    const page = await customerGroupService.members(id, req.query as unknown as ListQuery);
+    paginated(res, page.items, page);
   },
 
   async addMembers(req: Request, res: Response): Promise<void> {
@@ -390,7 +393,8 @@ export const adminCouponController = {
 
   async redemptions(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    ok(res, await couponRedemptionService.list(id));
+    const page = await couponRedemptionService.list(id, req.query as unknown as ListQuery);
+    paginated(res, page.items, page);
   },
 
   async bulkGenerate(req: Request, res: Response): Promise<void> {
@@ -475,8 +479,9 @@ export const adminDiscountRuleController = {
 /* --------------------------------------------------------------- shipping */
 
 export const adminShippingController = {
-  async zones(_req: Request, res: Response): Promise<void> {
-    ok(res, await shippingAdminService.zones());
+  async zones(req: Request, res: Response): Promise<void> {
+    const page = await shippingAdminService.zones(req.query as unknown as ListQuery);
+    paginated(res, page.items, page);
   },
 
   async createZone(req: Request, res: Response): Promise<void> {
@@ -507,8 +512,8 @@ export const adminShippingController = {
   },
 
   async rates(req: Request, res: Response): Promise<void> {
-    const { zoneId } = req.query as { zoneId?: string };
-    ok(res, await shippingAdminService.rates(zoneId));
+    const page = await shippingAdminService.rates(req.query as unknown as ShippingRateListQuery);
+    paginated(res, page.items, page);
   },
 
   async createRate(req: Request, res: Response): Promise<void> {
@@ -539,8 +544,10 @@ export const adminShippingController = {
   },
 
   async pincodes(req: Request, res: Response): Promise<void> {
-    const { zoneId } = req.query as { zoneId?: string };
-    ok(res, await shippingAdminService.pincodes(zoneId));
+    const page = await shippingAdminService.pincodes(
+      req.query as unknown as ShippingPincodeListQuery,
+    );
+    paginated(res, page.items, page);
   },
 
   async createPincode(req: Request, res: Response): Promise<void> {

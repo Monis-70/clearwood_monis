@@ -2,10 +2,14 @@ import type { Brand, Category, Collection, Prisma } from '@prisma/client';
 
 import { CARD_RENDITION_LABELS } from '@shared/constants';
 import { BROWSE_VISIBILITIES, REACHABLE_VISIBILITIES, SEARCH_VISIBILITIES } from '@shared/enums';
+import type { CollectionListQuery } from '@shared/schemas/storefront';
 
 import { prisma } from '../config/prisma';
 
-import { notDeleted } from './helpers';
+import { notDeleted, orderBy, pageResult, skipTake, type PageResult } from './helpers';
+
+/** H2 (A-106, A-115): what the public collection list sorts by; otherwise the admin's order. */
+const PUBLIC_COLLECTION_SORTS = ['name', 'position', 'createdAt'] as const;
 
 /**
  * R1 — every storefront read reaches Prisma through here. The services above build filters and
@@ -573,12 +577,30 @@ export const storefrontRepository = {
     });
   },
 
-  findActiveCollections(): Promise<(Collection & { _count: { products: number } })[]> {
-    return prisma.collection.findMany({
-      where: liveCollectionWhere(),
-      orderBy: [{ position: 'asc' }, { name: 'asc' }, { id: 'asc' }],
-      include: { _count: { select: { products: { where: { product: browsableWhere() } } } } },
-    });
+  /**
+   * A-115: a page of the live collections, each with how many products a shopper can see in it;
+   * one with none is left out unless `includeEmpty`. In the admin's order unless `sort` names one.
+   */
+  async listActiveCollections(
+    query: CollectionListQuery,
+  ): Promise<PageResult<Collection & { _count: { products: number } }>> {
+    const where: Prisma.CollectionWhereInput = {
+      ...liveCollectionWhere(),
+      ...(query.includeEmpty ? {} : { products: { some: { product: browsableWhere() } } }),
+    };
+    const [items, total] = await Promise.all([
+      prisma.collection.findMany({
+        where,
+        orderBy: orderBy(query.sort, query.order, PUBLIC_COLLECTION_SORTS, [
+          { position: 'asc' },
+          { name: 'asc' },
+        ]),
+        include: { _count: { select: { products: { where: { product: browsableWhere() } } } } },
+        ...skipTake(query),
+      }),
+      prisma.collection.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   /**

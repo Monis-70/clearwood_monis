@@ -19,7 +19,13 @@ import {
 } from '../time';
 
 import { versionSchema } from './catalogAdmin';
-import { booleanQuerySchema, idSchema, listQuerySchema, paiseSchema } from './common';
+import {
+  booleanQuerySchema,
+  idSchema,
+  largePageListQuerySchema,
+  listQuerySchema,
+  paiseSchema,
+} from './common';
 
 /**
  * Pricing contracts (Prompt 6). The engine, the API and the admin simulator all validate through
@@ -566,6 +572,18 @@ export const shippingPincodeRangeListQuerySchema = listQuerySchema.extend({
     .optional(),
 });
 
+/**
+ * A-115 - the admin's delivery lists, paged (R5); `zoneId` narrows rates and pincodes to one zone.
+ * Each answered every row (pincodes the first 1,000) before it paged; the default page is the
+ * largest, so a caller that sends no `limit` keeps that answer while it fits in 100.
+ */
+export const shippingRateListQuerySchema = largePageListQuerySchema.extend({
+  zoneId: idSchema.optional(),
+});
+export const shippingPincodeListQuerySchema = largePageListQuerySchema.extend({
+  zoneId: idSchema.optional(),
+});
+
 /* --------------------------------------------------------- pricing settings */
 
 export const pricingSettingsSchema = z.object({
@@ -620,6 +638,8 @@ export type ShippingPincodeCreateInput = z.infer<typeof shippingPincodeCreateSch
 export type ShippingPincodeRangeCreateInput = z.infer<typeof shippingPincodeRangeCreateSchema>;
 export type ShippingPincodeRangeUpdateInput = z.infer<typeof shippingPincodeRangeUpdateSchema>;
 export type ShippingPincodeRangeListQuery = z.infer<typeof shippingPincodeRangeListQuerySchema>;
+export type ShippingRateListQuery = z.infer<typeof shippingRateListQuerySchema>;
+export type ShippingPincodeListQuery = z.infer<typeof shippingPincodeListQuerySchema>;
 
 export type PricingSettingsInput = z.infer<typeof pricingSettingsSchema>;
 export type PricingSettingsUpdateInput = z.infer<typeof pricingSettingsUpdateSchema>;

@@ -72,8 +72,14 @@ Authorization: Bearer {{adminToken}}
 ###
 @roleId = {{roles.response.body.data.0.id}}
 
-### 7. Active sessions for this admin
-GET {{api}}/admin/auth/sessions
+### 7. Active sessions for this admin, paged (R5, A-115): the latest renewed first unless
+### `sort=createdAt`; `meta.total` says how many there are. The default `limit` is 100.
+GET {{api}}/admin/auth/sessions?page=1&limit=20
+Authorization: Bearer {{adminToken}}
+
+### 7a. An unknown sort names the keys it takes: 422 VALIDATION_ERROR,
+### details { field: "sort", allowed: ["lastUsedAt", "createdAt"] } (A-106).
+GET {{api}}/admin/auth/sessions?sort=device
 Authorization: Bearer {{adminToken}}
 
 ### 8. Audit trail (system.audit.read)

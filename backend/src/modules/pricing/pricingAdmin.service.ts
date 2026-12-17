@@ -7,6 +7,7 @@ import type {
   Prisma,
   PriceList,
   PriceListItem,
+  ShippingPincode,
   ShippingRate,
   ShippingZone,
   TierPrice,
@@ -27,10 +28,12 @@ import type {
   PriceListUpdateInput,
   PricingSettingsUpdateInput,
   ShippingPincodeCreateInput,
+  ShippingPincodeListQuery,
   ShippingPincodeRangeCreateInput,
   ShippingPincodeRangeListQuery,
   ShippingPincodeRangeUpdateInput,
   ShippingRateCreateInput,
+  ShippingRateListQuery,
   ShippingRateUpdateInput,
   ShippingZoneCreateInput,
   ShippingZoneUpdateInput,
@@ -104,6 +107,11 @@ const COUPON_SORTS = [
   'createdAt',
   'updatedAt',
 ] as const;
+/** H2 (A-115): the lists that paged only now; otherwise each keeps the order it had. */
+const MEMBER_SORTS = ['assignedAt'] as const;
+const ZONE_SORTS = ['code', 'name', 'priority', 'createdAt', 'updatedAt'] as const;
+const RATE_SORTS = ['name', 'method', 'priority', 'basePaise', 'createdAt', 'updatedAt'] as const;
+const PINCODE_SORTS = ['pincode', 'city', 'state', 'createdAt', 'updatedAt'] as const;
 
 /**
  * Groups, price lists and tiers feed a catalog unit price, so each such write announces one
@@ -256,22 +264,26 @@ export const customerGroupService = {
   },
 
   /**
-   * The newest 500 members, each with who it is (BC-50): the names come in one query for them
-   * all, never one per member.
+   * A-115: a group's members, paged (R5), the newest first unless `sort` says otherwise, each with
+   * who it is (BC-50): the names come in one query for the page, never one per member.
    */
-  async members(groupId: string): Promise<CustomerGroupMemberDto[]> {
-    const rows = await prisma.customerGroupMember.findMany({
-      where: { groupId },
-      orderBy: { assignedAt: 'desc' },
-      take: 500,
-    });
+  async members(groupId: string, query: ListQuery): Promise<PageResult<CustomerGroupMemberDto>> {
+    const where = { groupId };
+    const [rows, total] = await Promise.all([
+      prisma.customerGroupMember.findMany({
+        where,
+        orderBy: orderBy(query.sort, query.order, MEMBER_SORTS, [{ assignedAt: 'desc' }]),
+        ...skipTake(query),
+      }),
+      prisma.customerGroupMember.count({ where }),
+    ]);
     const contacts = new Map(
       (await adminCustomerRepository.findContacts(rows.map((row) => row.customerId))).map(
         (customer) => [customer.id, customer],
       ),
     );
 
-    return rows.map((row) => {
+    const items = rows.map((row) => {
       const customer = contacts.get(row.customerId);
       return {
         id: row.id,
@@ -284,6 +296,7 @@ export const customerGroupService = {
         status: (customer?.status as CustomerStatus | undefined) ?? null,
       };
     });
+    return pageResult(items, total, query);
   },
 };
 
@@ -871,8 +884,23 @@ function assertRateBand(
 }
 
 export const shippingAdminService = {
-  zones(): Promise<ShippingZone[]> {
-    return prisma.shippingZone.findMany({ where: notDeleted, orderBy: { priority: 'asc' } });
+  /**
+   * A-115: the zones, paged (R5), by priority unless `sort` says otherwise; two of one priority
+   * keep one order by their code, then their id (display only: serviceability does not read it).
+   */
+  async zones(query: ListQuery): Promise<PageResult<ShippingZone>> {
+    const [items, total] = await Promise.all([
+      prisma.shippingZone.findMany({
+        where: notDeleted,
+        orderBy: orderBy(query.sort, query.order, ZONE_SORTS, [
+          { priority: 'asc' },
+          { code: 'asc' },
+        ]),
+        ...skipTake(query),
+      }),
+      prisma.shippingZone.count({ where: notDeleted }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   async createZone(input: ShippingZoneCreateInput): Promise<ShippingZone> {
@@ -910,11 +938,23 @@ export const shippingAdminService = {
     await touchedCheckout();
   },
 
-  rates(zoneId?: string): Promise<ShippingRate[]> {
-    return prisma.shippingRate.findMany({
-      where: { ...notDeleted, ...(zoneId ? { zoneId } : {}) },
-      orderBy: [{ zoneId: 'asc' }, { priority: 'asc' }],
-    });
+  /** A-115: the rates, one zone's with `zoneId`, paged (R5), by zone then priority by default. */
+  async rates(query: ShippingRateListQuery): Promise<PageResult<ShippingRate>> {
+    const where = { ...notDeleted, ...(query.zoneId ? { zoneId: query.zoneId } : {}) };
+    const [items, total] = await Promise.all([
+      prisma.shippingRate.findMany({
+        where,
+        orderBy: orderBy<(typeof RATE_SORTS)[number] | 'zoneId'>(
+          query.sort,
+          query.order,
+          RATE_SORTS,
+          [{ zoneId: 'asc' }, { priority: 'asc' }],
+        ),
+        ...skipTake(query),
+      }),
+      prisma.shippingRate.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   async createRate(input: ShippingRateCreateInput): Promise<ShippingRate> {
@@ -957,12 +997,21 @@ export const shippingAdminService = {
     await touchedCheckout();
   },
 
-  pincodes(zoneId?: string) {
-    return prisma.shippingPincode.findMany({
-      where: zoneId ? { zoneId } : {},
-      orderBy: { pincode: 'asc' },
-      take: 1_000,
-    });
+  /**
+   * A-115: the pincodes, one zone's with `zoneId`, paged (R5) by pincode unless `sort` says
+   * otherwise - every one reachable, where the first 1,000 were before.
+   */
+  async pincodes(query: ShippingPincodeListQuery): Promise<PageResult<ShippingPincode>> {
+    const where = query.zoneId ? { zoneId: query.zoneId } : {};
+    const [items, total] = await Promise.all([
+      prisma.shippingPincode.findMany({
+        where,
+        orderBy: orderBy(query.sort, query.order, PINCODE_SORTS, [{ pincode: 'asc' }]),
+        ...skipTake(query),
+      }),
+      prisma.shippingPincode.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   async createPincode(input: ShippingPincodeCreateInput) {

@@ -40,6 +40,7 @@ import {
   booleanQuerySchema,
   fitsTextColumn,
   idSchema,
+  largePageListQuerySchema,
   listQuerySchema,
   paiseSchema,
   slugSchema,
@@ -498,7 +499,11 @@ export const variantUpdateSchema = variantCreateSchema
   .partial()
   .extend({ version: versionSchema });
 
-export const variantListQuerySchema = listQuerySchema.extend({
+/**
+ * A-115: a product's variants, paged (R5). The default page is the largest, so a caller that sends
+ * no `limit` keeps every variant while a product has at most 100.
+ */
+export const variantListQuerySchema = largePageListQuerySchema.extend({
   includeInactive: booleanQuerySchema.default(true),
 });
 

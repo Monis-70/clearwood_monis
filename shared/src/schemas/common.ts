@@ -28,6 +28,14 @@ export type SortQuery = z.infer<typeof sortQuerySchema>;
 export const listQuerySchema = paginationQuerySchema.merge(sortQuerySchema);
 export type ListQuery = z.infer<typeof listQuerySchema>;
 
+/**
+ * R5 for a list that answered every row before it paged (A-115): the default page is the largest
+ * one, so a caller that sends no `limit` keeps the answer it had wherever the list fits in it.
+ */
+export const largePageListQuerySchema = listQuerySchema.extend({
+  limit: z.coerce.number().int().min(1).max(PAGINATION.MAX_LIMIT).default(PAGINATION.MAX_LIMIT),
+});
+
 /** cuid / cuid2 / ulid all fit this shape; kept permissive but injection-safe. */
 export const idSchema = z
   .string()

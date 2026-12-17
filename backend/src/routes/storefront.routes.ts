@@ -33,9 +33,11 @@ import {
   synonymComponent,
 } from '../docs/contentComponents';
 import {
+  PAGED_LIST,
   commonErrorResponses,
   errorBodySchema,
   jsonContent,
+  pagedBodySchema,
   registry,
   successBodySchema,
   z,
@@ -196,7 +198,10 @@ registry.registerPath({
   description:
     'Filters, sorts and facets in one call. Filtering and sorting always run against the DEFAULT ' +
     "customer group's indexed price; the price each card shows is resolved for the caller's own " +
-    'group. `pricingBasis` says which was used. Supports offset and opaque-cursor pagination.',
+    'group. `pricingBasis` says which was used. Supports offset and opaque-cursor pagination. ' +
+    "A listing's `sort` names its direction (`PRICE_ASC`, `PRICE_DESC`, `NAME_ASC` ...), so it " +
+    'takes no `order`; any other `sort` is 422 VALIDATION_ERROR with ' +
+    '`details { field: "sort", allowed }`. `meta` is R5\'s, `totalPages` 0 for an empty listing.',
   request: { query: storefrontListQuerySchema },
   responses: {
     200: jsonContent(successBodySchema(productListSchema), 'Products, facets and pagination meta'),
@@ -287,10 +292,14 @@ registry.registerPath({
   summary: 'Active collections',
   description:
     'Each collection: `image` (MEDIUM, LARGE), `banner` and `mobileBanner` (DESKTOP, MOBILE, ' +
-    'LARGE) as PublicImages or null, next to the unchanged media ids.',
+    'LARGE) as PublicImages or null, next to the unchanged media ids. In the order the admin ' +
+    'gave them unless `sort` (`name`, `position`, `createdAt`) says otherwise; one with no ' +
+    'product to show is left out unless `includeEmpty=true`. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100, so a caller that sends none keeps the whole list while it fits.',
   request: { query: collectionListQuerySchema },
   responses: {
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Collections'),
+    200: jsonContent(pagedBodySchema(anyObject), 'Collections (paged)'),
     ...commonErrorResponses,
   },
 });

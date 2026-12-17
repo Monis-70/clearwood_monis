@@ -73,6 +73,8 @@ import {
   errorBodySchema,
   IST_DATE_FILTERS,
   jsonContent,
+  PAGED_LIST,
+  pagedBodySchema,
   registry,
   successBodySchema,
   z,
@@ -643,6 +645,27 @@ registry.registerPath({
 });
 
 const variantParams = idParamSchema.extend({ variantId: idParamSchema.shape.id });
+
+registry.registerPath({
+  method: 'get',
+  path: path('/catalog/products/{id}/variants'),
+  tags: ['Admin catalog'],
+  summary: "A product's variants, paged",
+  description:
+    'Requires `catalog.variant.read`. By position, then SKU, unless `sort` says otherwise (`sku`, ' +
+    '`name`, `position`, `pricePaise`, `stockQty`, `createdAt`, `updatedAt`); `includeInactive` ' +
+    '(default true) keeps the switched-off ones. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100, so a caller that sends none keeps every variant while there ' +
+    'are at most 100 (A-115).',
+  request: { params: idParamSchema, query: variantListQuerySchema },
+  responses: {
+    200: jsonContent(pagedBodySchema(z.record(z.any())), 'Variants (paged)'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
 
 registry.registerPath({
   method: 'patch',

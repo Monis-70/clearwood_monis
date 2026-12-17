@@ -263,8 +263,10 @@ Content-Type: application/json
 DELETE {{api}}/admin/pricing/coupons/{{autoCoupon.response.body.data.id}}
 X-CSRF-Token: {{csrf}}
 
-### 15. Redemption list for that coupon
-GET {{api}}/admin/pricing/coupons/{{couponId}}/redemptions
+### 15. Redemption list for that coupon, paged (R5, A-115): the latest reserved first unless
+### `sort` (reservedAt, confirmedAt, releasedAt, amountPaise, status) says otherwise; each row
+### names its customer (customerName, customerEmail) and order (orderNumber) beside the ids.
+GET {{api}}/admin/pricing/coupons/{{couponId}}/redemptions?page=1&limit=50
 
 ### 16. Deactivate it (optimistic locking — version must match)
 PATCH {{api}}/admin/pricing/coupons/{{couponId}}
@@ -323,6 +325,17 @@ X-CSRF-Token: {{csrf}}
 ### Pincode ranges: where a pincode has no row of its own, the narrowest range that holds it
 ### decides its zone, the newest of equal widths. Paste a zone id from
 ### GET {{api}}/admin/pricing/shipping-zones.
+
+### 18a. The zones, rates and pincodes, each paged (R5, A-115; the default `limit` is 100):
+### zones by priority then code, rates by zone then priority, pincodes by pincode, unless
+### `sort` says otherwise. `zoneId` narrows rates and pincodes to one zone, and is validated.
+GET {{api}}/admin/pricing/shipping-zones?page=1&limit=20
+
+###
+GET {{api}}/admin/pricing/shipping-rates?zoneId={{zoneId}}&sort=priority&order=asc
+
+###
+GET {{api}}/admin/pricing/shipping-pincodes?zoneId={{zoneId}}&page=2&limit=100
 
 @zoneId = paste-a-zone-id
 
@@ -394,10 +407,11 @@ X-CSRF-Token: {{csrf}}
 # @name groups
 GET {{api}}/admin/pricing/customer-groups?limit=20
 
-### 27. A group's members, the newest 500 first, each with the name, email, phone and status the
+### 27. A group's members, paged (R5, A-115: the newest first, 100 a page by default, where it
+### answered the newest 500 and no more), each with the name, email, phone and status the
 ### customer list shows (BC-50, UX-15). A closed account has none of the three; an id no account
 ### has answers all four as null.
-GET {{api}}/admin/pricing/customer-groups/{{groups.response.body.data.0.id}}/members
+GET {{api}}/admin/pricing/customer-groups/{{groups.response.body.data.0.id}}/members?page=1&limit=100
 
 ### 28. The Part F sweep (A-273's class): customers in no group are priced as the default group
 ### (RETAIL in the seed), so `isDefault: false` or `isActive: false` on it is 409 GROUP_IS_DEFAULT

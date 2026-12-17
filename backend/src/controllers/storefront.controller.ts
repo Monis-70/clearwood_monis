@@ -19,6 +19,7 @@ import type {
   SynonymUpdateInput,
   ViewBeaconInput,
 } from '@shared/schemas/storefront';
+import { buildPaginationMeta, type PaginationInput, type PaginationMeta } from '@shared/types/api';
 
 import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
 import { popularityRecomputeJob } from '../jobs/popularity.job';
@@ -54,19 +55,21 @@ function withETag(req: Request, res: Response, body: unknown, maxAgeSeconds: num
 const LISTING_MAX_AGE = 60;
 const PDP_MAX_AGE = 120;
 
+/**
+ * R5's `meta` for a listing, by the one rule every list answers with (A-115): an empty listing has
+ * `totalPages` 0, as an empty admin list has.
+ */
+function listingMeta(pagination: PaginationInput): PaginationMeta {
+  return buildPaginationMeta(pagination);
+}
+
 export const storefrontController = {
   async listProducts(req: Request, res: Response): Promise<void> {
     const query = req.query as unknown as StorefrontListQuery;
     const result = await storefrontFacade.listProducts(query, identityOf(req));
 
     if (withETag(req, res, result.data, LISTING_MAX_AGE)) return;
-    ok(res, result.data, {
-      page: result.pagination.page,
-      limit: result.pagination.limit,
-      total: result.pagination.total,
-      totalPages: Math.max(1, Math.ceil(result.pagination.total / result.pagination.limit)),
-      hasNext: result.pagination.page * result.pagination.limit < result.pagination.total,
-    });
+    ok(res, result.data, listingMeta(result.pagination));
   },
 
   async productDetail(req: Request, res: Response): Promise<void> {
@@ -132,7 +135,8 @@ export const storefrontController = {
 
   async collections(req: Request, res: Response): Promise<void> {
     const query = req.query as unknown as CollectionListQuery;
-    ok(res, await storefrontFacade.collections(query));
+    const page = await storefrontFacade.collections(query);
+    paginated(res, page.items, page);
   },
 
   async collectionBySlug(req: Request, res: Response): Promise<void> {
@@ -144,18 +148,7 @@ export const storefrontController = {
     ok(
       res,
       { collection: result.collection, products: result.products.data },
-      {
-        page: result.products.pagination.page,
-        limit: result.products.pagination.limit,
-        total: result.products.pagination.total,
-        totalPages: Math.max(
-          1,
-          Math.ceil(result.products.pagination.total / result.products.pagination.limit),
-        ),
-        hasNext:
-          result.products.pagination.page * result.products.pagination.limit <
-          result.products.pagination.total,
-      },
+      listingMeta(result.products.pagination),
     );
   },
 
@@ -185,13 +178,7 @@ export const storefrontController = {
       };
 
       const result = await storefrontFacade.listProducts(query, identityOf(req));
-      ok(res, result.data.items, {
-        page: result.pagination.page,
-        limit: result.pagination.limit,
-        total: result.pagination.total,
-        totalPages: Math.max(1, Math.ceil(result.pagination.total / result.pagination.limit)),
-        hasNext: result.pagination.page * result.pagination.limit < result.pagination.total,
-      });
+      ok(res, result.data.items, listingMeta(result.pagination));
     };
   },
 

@@ -20,7 +20,7 @@ import { collectionRulesSchema } from './catalogAdmin';
 import {
   booleanQuerySchema,
   idSchema,
-  listQuerySchema,
+  largePageListQuerySchema,
   paginationQuerySchema,
   slugSchema,
 } from './common';
@@ -222,7 +222,11 @@ export const resolvePathSchema = z.object({
 });
 export type ResolvePathInput = z.infer<typeof resolvePathSchema>;
 
-export const collectionListQuerySchema = listQuerySchema.extend({
+/**
+ * A-115: the live collections, paged (R5). The default page is the largest, so a caller that sends
+ * no `limit` keeps the whole list it had before the list paged, while it fits.
+ */
+export const collectionListQuerySchema = largePageListQuerySchema.extend({
   includeEmpty: booleanQuerySchema.default(false),
 });
 export type CollectionListQuery = z.infer<typeof collectionListQuerySchema>;

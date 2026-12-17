@@ -26,13 +26,14 @@ import {
 } from '../modules/cms/cmsDto';
 import { faqService, helpService } from '../modules/cms/faq.service';
 import { actorFromRequest } from '../modules/cms/pageAudit';
-import { created, noContent, ok } from '../utils/response';
+import { created, noContent, ok, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
 
 export const publicFaqController = {
   async list(req: Request, res: Response): Promise<void> {
-    ok(res, await faqService.publicList(req.query as unknown as FaqPublicQuery));
+    const page = await faqService.publicList(req.query as unknown as FaqPublicQuery);
+    paginated(res, page.items, page);
   },
 
   async categories(_req: Request, res: Response): Promise<void> {

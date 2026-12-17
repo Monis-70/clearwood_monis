@@ -50,4 +50,33 @@ export const IST_DATE_FILTERS =
   '`YYYY-MM-DD` end keeps that whole day, the end being exclusive (a half-open range). An ISO ' +
   '8601 instant is used as given; a date-time without a zone is read as IST.';
 
+/** R5 (A-115) - the `meta` every list answers, documented once. */
+export const paginationMetaSchema = registry.register(
+  'PaginationMeta',
+  z
+    .object({
+      page: z.number().int(),
+      limit: z.number().int(),
+      total: z.number().int(),
+      totalPages: z.number().int().openapi({ description: '`ceil(total / limit)`: 0 when empty' }),
+      hasNext: z.boolean(),
+    })
+    .openapi({ description: 'R5: what every list answers beside its rows.' }),
+);
+
+/** A list's success body: its rows and R5's `meta` (A-115). */
+export function pagedBodySchema<T extends z.ZodTypeAny>(item: T) {
+  return z.object({
+    success: z.literal(true),
+    data: z.array(item),
+    meta: paginationMetaSchema,
+  });
+}
+
+/** R5 and A-106 - how every list pages and sorts; added to the description of each list. */
+export const PAGED_LIST =
+  'Paged (R5): `page`, `limit` (1-100) and `meta { page, limit, total, totalPages, hasNext }`. ' +
+  '`sort` names one of the keys the list sorts by, in the direction of `order`; any other is ' +
+  '422 VALIDATION_ERROR with `details { field: "sort", allowed }` naming them.';
+
 export { z };

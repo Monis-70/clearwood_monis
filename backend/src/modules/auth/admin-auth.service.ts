@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import type { Request, Response } from 'express';
 
 import type { AdminUserStatus, AuthRealm, PrincipalType } from '@shared/enums';
+import type { AdminSessionListQuery } from '@shared/schemas/auth';
 import type { AdminMeDto, AdminUserDto, SessionDto } from '@shared/types/auth';
 
 import { isProduction } from '../../config/env';
@@ -562,31 +563,41 @@ export const adminAuthService = {
    * A-178, BC-27: the admin's sessions read the way the customer's do - one per family, the oldest
    * token on record its sign-in, the newest its latest renewal ("last used"; null until it renews),
    * newest renewal first. A session signed in before devices were recorded is named from its
-   * User-Agent (UX-77).
+   * User-Agent (UX-77). A-115 (AG-6): paged as the customer's list is, with how many there are.
    */
   async listSessions(
     adminUserId: string,
     currentSessionId: string,
-    includeExpired: boolean,
-  ): Promise<SessionDto[]> {
+    query: AdminSessionListQuery,
+  ): Promise<{ items: SessionDto[]; total: number }> {
     const sessions = await refreshTokenRepository.listSessions(
       PRINCIPAL,
       adminUserId,
-      includeExpired,
+      query.includeExpired,
     );
 
-    return sessions.map(({ signIn, latest }) => ({
-      id: latest.familyId,
-      familyId: latest.familyId,
-      deviceLabel:
-        latest.deviceLabel ?? signIn.deviceLabel ?? deviceLabelFrom(latest.userAgent) ?? null,
-      ip: latest.ip,
-      userAgent: latest.userAgent,
-      createdAt: signIn.createdAt.toISOString(),
-      expiresAt: latest.expiresAt.toISOString(),
-      lastUsedAt: latest.id === signIn.id ? null : latest.createdAt.toISOString(),
-      isCurrent: latest.familyId === currentSessionId,
-    }));
+    const at = (session: (typeof sessions)[number]) =>
+      (query.sort === 'createdAt' ? session.signIn : session.latest).createdAt.getTime();
+    const direction = query.order === 'asc' ? 1 : -1;
+    const page = [...sessions]
+      .sort((a, b) => direction * (at(a) - at(b)))
+      .slice((query.page - 1) * query.limit, query.page * query.limit);
+
+    return {
+      total: sessions.length,
+      items: page.map(({ signIn, latest }) => ({
+        id: latest.familyId,
+        familyId: latest.familyId,
+        deviceLabel:
+          latest.deviceLabel ?? signIn.deviceLabel ?? deviceLabelFrom(latest.userAgent) ?? null,
+        ip: latest.ip,
+        userAgent: latest.userAgent,
+        createdAt: signIn.createdAt.toISOString(),
+        expiresAt: latest.expiresAt.toISOString(),
+        lastUsedAt: latest.id === signIn.id ? null : latest.createdAt.toISOString(),
+        isCurrent: latest.familyId === currentSessionId,
+      })),
+    };
   },
 
   async revokeSession(req: Request, familyId: string): Promise<void> {

@@ -11,7 +11,7 @@ import type { AdminVariantDto } from '@shared/types/catalogAdmin';
 import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction } from '../../events/outbox';
-import { orderBy } from '../../repositories/helpers';
+import { orderBy, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { productRepository } from '../../repositories/product.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
@@ -291,20 +291,26 @@ function asCombinationConflict(error: unknown): unknown {
 export const variantAdminService = {
   toVariantDto,
 
-  async list(productId: string, query: VariantListQuery): Promise<AdminVariantDto[]> {
-    const variants = await prisma.productVariant.findMany({
-      where: {
-        productId,
-        deletedAt: null,
-        ...(query.includeInactive ? {} : { isActive: true }),
-      },
-      include: { attributeValues: true },
-      orderBy: orderBy(query.sort, query.order, VARIANT_SORTS, [
-        { position: 'asc' },
-        { sku: 'asc' },
-      ]),
-    });
-    return variants.map(toVariantDto);
+  /** A-115: a product's variants, paged (R5); `sort` as VARIANT_SORTS says (A-106). */
+  async list(productId: string, query: VariantListQuery): Promise<PageResult<AdminVariantDto>> {
+    const where: Prisma.ProductVariantWhereInput = {
+      productId,
+      deletedAt: null,
+      ...(query.includeInactive ? {} : { isActive: true }),
+    };
+    const [variants, total] = await Promise.all([
+      prisma.productVariant.findMany({
+        where,
+        include: { attributeValues: true },
+        orderBy: orderBy(query.sort, query.order, VARIANT_SORTS, [
+          { position: 'asc' },
+          { sku: 'asc' },
+        ]),
+        ...skipTake(query),
+      }),
+      prisma.productVariant.count({ where }),
+    ]);
+    return pageResult(variants.map(toVariantDto), total, query);
   },
 
   async create(productId: string, input: VariantCreateInput): Promise<AdminVariantDto> {

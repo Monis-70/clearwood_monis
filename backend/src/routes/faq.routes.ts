@@ -41,6 +41,8 @@ import {
   commonErrorResponses,
   jsonContent,
   nullDataResponse,
+  PAGED_LIST,
+  pagedBodySchema,
   registry,
   successBodySchema,
   z,
@@ -73,14 +75,17 @@ registry.registerPath({
   method: 'get',
   path: `${API_PREFIX}/content/faqs`,
   tags: ['Content'],
-  summary: 'FAQs, optionally narrowed to a product or category',
+  summary: 'FAQs, optionally narrowed to a product or category, paged',
   description:
     'An untargeted FAQ applies everywhere in its visibility; a targeted one applies only where ' +
-    'listed. Empty targets mean everywhere, never nowhere.',
+    'listed. Empty targets mean everywhere, never nowhere. In the order the admin gave them ' +
+    'unless `sort` (`position`, `createdAt`, `updatedAt`) says otherwise. ' +
+    PAGED_LIST +
+    ' The default `limit` is 50, as before; `page` reaches the FAQs past the first page (A-115).',
   request: { query: faqPublicQuerySchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(faqSchema)), 'FAQs'),
+    200: jsonContent(pagedBodySchema(faqSchema), 'FAQs (paged)'),
   },
 });
 

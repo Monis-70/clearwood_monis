@@ -706,7 +706,8 @@ export const adminProductController = {
 export const adminVariantController = {
   async list(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    ok(res, await variantAdminService.list(id, req.query as unknown as VariantListQuery));
+    const page = await variantAdminService.list(id, req.query as unknown as VariantListQuery);
+    paginated(res, page.items, page);
   },
 
   async create(req: Request, res: Response): Promise<void> {

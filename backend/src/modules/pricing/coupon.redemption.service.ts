@@ -1,13 +1,34 @@
 import { Prisma, type CouponRedemption } from '@prisma/client';
 
+import type { ListQuery } from '@shared/schemas/common';
+
 import { prisma } from '../../config/prisma';
+import { adminCustomerRepository } from '../../repositories/adminCustomer.repository';
 import {
   buyerHistoryRepository,
   type BuyerContact,
 } from '../../repositories/buyerHistory.repository';
+import { orderBy, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import { orderRepository } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
 
 import { perBuyerLimit } from './buyer';
+
+/** H2 (A-115): what a coupon's redemption list sorts by; otherwise the latest reserved first. */
+const REDEMPTION_SORTS = [
+  'reservedAt',
+  'confirmedAt',
+  'releasedAt',
+  'amountPaise',
+  'status',
+] as const;
+
+/** One redemption as the admin reads it: the row, and who and which order it was (BC-50). */
+export type CouponRedemptionDto = CouponRedemption & {
+  customerName: string | null;
+  customerEmail: string | null;
+  orderNumber: string | null;
+};
 
 /**
  * Two-phase coupon redemption.
@@ -228,12 +249,40 @@ export const couponRedemptionService = {
     return prisma.couponRedemption.findUniqueOrThrow({ where: { id: redemptionId } });
   },
 
-  list(couponId: string) {
-    return prisma.couponRedemption.findMany({
-      where: { couponId },
-      orderBy: { reservedAt: 'desc' },
-      take: 200,
+  /**
+   * A-115: a coupon's redemptions, paged (R5), the latest reserved first unless `sort` says
+   * otherwise; each names its customer and order beside their ids (BC-50's shape, A-151), read in
+   * one query each for the page. A closed account names no one; a guest's has no customer.
+   */
+  async list(couponId: string, query: ListQuery): Promise<PageResult<CouponRedemptionDto>> {
+    const where = { couponId };
+    const [rows, total] = await Promise.all([
+      prisma.couponRedemption.findMany({
+        where,
+        orderBy: orderBy(query.sort, query.order, REDEMPTION_SORTS, [{ reservedAt: 'desc' }]),
+        ...skipTake(query),
+      }),
+      prisma.couponRedemption.count({ where }),
+    ]);
+    const idsOf = (pick: (row: CouponRedemption) => string | null): string[] => [
+      ...new Set(rows.map(pick).filter((id): id is string => id !== null)),
+    ];
+    const [contacts, orderNumbers] = await Promise.all([
+      adminCustomerRepository.findContacts(idsOf((row) => row.customerId)),
+      orderRepository.numbersFor(idsOf((row) => row.orderId)),
+    ]);
+    const customers = new Map(contacts.map((customer) => [customer.id, customer]));
+
+    const items = rows.map((row) => {
+      const customer = row.customerId ? customers.get(row.customerId) : undefined;
+      return {
+        ...row,
+        customerName: customer?.name ?? null,
+        customerEmail: customer?.email ?? null,
+        orderNumber: row.orderId ? (orderNumbers.get(row.orderId) ?? null) : null,
+      };
     });
+    return pageResult(items, total, query);
   },
 
   async countFor(

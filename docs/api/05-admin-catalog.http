@@ -159,8 +159,9 @@ Idempotency-Key: demo-matrix-0001
   "pricingMode": "INHERIT"
 }
 
-### 16. Variants of the product
-GET {{api}}/admin/catalog/products/{{productId}}/variants
+### 16. Variants of the product, paged (R5, A-115; the default `limit` is 100), by position then
+### SKU unless `sort` (sku, name, position, pricePaise, stockQty, createdAt, updatedAt) says so.
+GET {{api}}/admin/catalog/products/{{productId}}/variants?sort=sku&order=asc
 
 ### 16a. (Prompt 3) A second variant with the same options is refused, in any pair order:
 ### 409 VARIANT_COMBINATION_EXISTS, details.variantId names the holder and details.field

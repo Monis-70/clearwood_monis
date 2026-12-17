@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import type {
   AdminLoginInput,
   AdminPasswordSetInput,
+  AdminSessionListQuery,
   AdminUserCreateInput,
   AdminUserListQuery,
   AdminUserUpdateInput,
@@ -14,7 +15,6 @@ import type {
   ResetPasswordInput,
   RoleCreateInput,
   RoleUpdateInput,
-  SessionListQuery,
   SignInThrottleListQuery,
 } from '@shared/schemas/auth';
 import type { IdParam } from '@shared/schemas/common';
@@ -84,15 +84,13 @@ export const adminAuthController = {
   },
 
   async listSessions(req: Request, res: Response): Promise<void> {
-    const { includeExpired } = req.query as unknown as SessionListQuery;
-    ok(
-      res,
-      await adminAuthService.listSessions(
-        req.auth!.principalId,
-        req.auth!.sessionId,
-        includeExpired,
-      ),
+    const query = req.query as unknown as AdminSessionListQuery;
+    const { items, total } = await adminAuthService.listSessions(
+      req.auth!.principalId,
+      req.auth!.sessionId,
+      query,
     );
+    paginated(res, items, { page: query.page, limit: query.limit, total });
   },
 
   async revokeSession(req: Request, res: Response): Promise<void> {

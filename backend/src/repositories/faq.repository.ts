@@ -2,6 +2,8 @@ import type { Prisma } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
 
+import { orderBy, skipTake } from './helpers';
+
 /** R1 — FAQs and the help centre reach Prisma only through this file. */
 
 const live = { deletedAt: null, isActive: true };
@@ -32,6 +34,8 @@ const shownArticle = {
   status: 'PUBLISHED',
   category: { is: shownCategory },
 } satisfies Prisma.HelpArticleWhereInput;
+/** H2 (A-115): what the public FAQ list sorts by; otherwise the admin's order. */
+export const PUBLIC_FAQ_SORTS = ['position', 'createdAt', 'updatedAt'] as const;
 
 export const faqRepository = {
   listCategories(includeInactive = false) {
@@ -112,15 +116,27 @@ export const faqRepository = {
     return prisma.faq.findMany({ where: live, orderBy: { position: 'asc' } });
   },
 
-  search(term: string, limit: number) {
-    return prisma.faq.findMany({
-      where: {
-        ...live,
-        OR: [{ question: { contains: term } }, { answer: { contains: term } }],
-      },
-      orderBy: { position: 'asc' },
-      take: limit,
-    });
+  /**
+   * A-115: a page of the live FAQs a question matches (R5), as `searchPage` orders them: by
+   * position unless `sort` says otherwise, each ordering ending with the id.
+   */
+  async searchPage(
+    term: string,
+    query: { page: number; limit: number; sort?: string; order: 'asc' | 'desc' },
+  ) {
+    const where = {
+      ...live,
+      OR: [{ question: { contains: term } }, { answer: { contains: term } }],
+    };
+    const [items, total] = await Promise.all([
+      prisma.faq.findMany({
+        where,
+        orderBy: orderBy(query.sort, query.order, PUBLIC_FAQ_SORTS, [{ position: 'asc' }]),
+        ...skipTake(query),
+      }),
+      prisma.faq.count({ where }),
+    ]);
+    return { items, total };
   },
 
   create(data: Prisma.FaqUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {

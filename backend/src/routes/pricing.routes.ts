@@ -21,10 +21,12 @@ import {
   productPriceQuerySchema,
   quoteRequestSchema,
   shippingPincodeCreateSchema,
+  shippingPincodeListQuerySchema,
   shippingPincodeRangeCreateSchema,
   shippingPincodeRangeListQuerySchema,
   shippingPincodeRangeUpdateSchema,
   shippingRateCreateSchema,
+  shippingRateListQuerySchema,
   shippingRateUpdateSchema,
   shippingZoneCreateSchema,
   shippingZoneUpdateSchema,
@@ -34,7 +36,12 @@ import {
   tierPriceUpdateSchema,
   validateCouponSchema,
 } from '@shared/schemas/pricing';
-import { idParamSchema, listQuerySchema, slugParamSchema } from '@shared/schemas/common';
+import {
+  idParamSchema,
+  largePageListQuerySchema,
+  listQuerySchema,
+  slugParamSchema,
+} from '@shared/schemas/common';
 
 import {
   adminCouponController,
@@ -50,6 +57,8 @@ import {
   commonErrorResponses,
   errorBodySchema,
   jsonContent,
+  PAGED_LIST,
+  pagedBodySchema,
   registry,
   successBodySchema,
   z,
@@ -440,19 +449,110 @@ registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/pricing/customer-groups/{id}/members`,
   tags: ['Pricing'],
-  summary: "Admin: a customer group's members",
+  summary: "Admin: a customer group's members, paged",
   description:
-    'The newest 500 members first. BC-50 (UX-15): each carries the name, email, phone and status ' +
-    'the customer list (`GET /admin/customers`) shows, read in one query for them all; a closed ' +
-    'account (BC-29) has no name or contact, and an id no account has answers all four as null. ' +
-    'Needs `order.customer.read`.',
-  request: { params: idParamSchema },
+    'The newest first unless `sort=assignedAt` with `order` says otherwise. BC-50 (UX-15): each ' +
+    'carries the name, email, phone and status the customer list (`GET /admin/customers`) shows, ' +
+    'read in one query for the page; a closed account (BC-29) has no name or contact, and an id ' +
+    'no account has answers all four as null. Needs `order.customer.read`. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100; before A-115 this answered the newest 500 and no more.',
+  request: { params: idParamSchema, query: largePageListQuerySchema },
   responses: {
-    200: jsonContent(successBodySchema(z.array(customerGroupMemberSchema)), 'Members'),
+    200: jsonContent(pagedBodySchema(customerGroupMemberSchema), 'Members (paged)'),
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,
   },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/coupons/{id}/redemptions`,
+  tags: ['Pricing'],
+  summary: "Admin: a coupon's redemptions, paged",
+  description:
+    'The latest reserved first unless `sort` (`reservedAt`, `confirmedAt`, `releasedAt`, ' +
+    '`amountPaise`, `status`) says otherwise. Each row names its customer (`customerName`, ' +
+    '`customerEmail`: null for a guest or a closed account) and its order (`orderNumber`) beside ' +
+    'their ids (BC-50, A-151). Needs `pricing.coupon.read`. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100; before A-115 this answered the latest 200 and no more.',
+  request: { params: idParamSchema, query: largePageListQuerySchema },
+  responses: {
+    200: jsonContent(
+      pagedBodySchema(
+        z.object({
+          id: z.string(),
+          couponId: z.string(),
+          customerId: z.string().nullable(),
+          orderId: z.string().nullable(),
+          amountPaise: z.number().int(),
+          status: z.enum(['RESERVED', 'CONFIRMED', 'RELEASED']),
+          reservedAt: z.string(),
+          confirmedAt: z.string().nullable(),
+          releasedAt: z.string().nullable(),
+          customerName: z.string().nullable(),
+          customerEmail: z.string().nullable(),
+          orderNumber: z.string().nullable(),
+        }),
+      ),
+      'Redemptions (paged)',
+    ),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+const deliveryListResponses = (item: z.ZodTypeAny, what: string) => ({
+  200: jsonContent(pagedBodySchema(item), `${what} (paged)`),
+  ...unauthorised,
+  ...forbidden,
+  ...commonErrorResponses,
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/shipping-zones`,
+  tags: ['Pricing'],
+  summary: 'Admin: the delivery zones, paged',
+  description:
+    'By priority, then code, unless `sort` (`code`, `name`, `priority`, `createdAt`, ' +
+    '`updatedAt`) says otherwise. Needs `pricing.tax.read`. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100 (A-115).',
+  request: { query: largePageListQuerySchema },
+  responses: deliveryListResponses(z.record(z.any()), 'Zones'),
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/shipping-rates`,
+  tags: ['Pricing'],
+  summary: 'Admin: the delivery rates, paged',
+  description:
+    "`zoneId` narrows them to one zone's. By zone, then priority, unless `sort` (`name`, " +
+    '`method`, `priority`, `basePaise`, `createdAt`, `updatedAt`) says otherwise. Needs ' +
+    '`pricing.tax.read`. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100 (A-115).',
+  request: { query: shippingRateListQuerySchema },
+  responses: deliveryListResponses(z.record(z.any()), 'Rates'),
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/pricing/shipping-pincodes`,
+  tags: ['Pricing'],
+  summary: 'Admin: the delivery pincodes, paged',
+  description:
+    "`zoneId` narrows them to one zone's. By pincode unless `sort` (`pincode`, `city`, `state`, " +
+    '`createdAt`, `updatedAt`) says otherwise. Needs `pricing.tax.read`. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100; before A-115 this answered the first 1,000 and no more.',
+  request: { query: shippingPincodeListQuerySchema },
+  responses: deliveryListResponses(z.record(z.any()), 'Pincodes'),
 });
 
 /* --------------------------------------------------------- public routes */
@@ -556,7 +656,7 @@ adminPricingRouter.get(
   '/pricing/customer-groups/:id/members',
   authenticate('ADMIN'),
   requirePermission('order.customer.read'),
-  validate({ params: idParamSchema }),
+  validate({ params: idParamSchema, query: largePageListQuerySchema }),
   asyncHandler(adminCustomerGroupController.members),
 );
 
@@ -699,7 +799,7 @@ adminPricingRouter.get(
   '/pricing/coupons/:id/redemptions',
   authenticate('ADMIN'),
   requirePermission('pricing.coupon.read'),
-  validate({ params: idParamSchema }),
+  validate({ params: idParamSchema, query: largePageListQuerySchema }),
   asyncHandler(adminCouponController.redemptions),
 );
 
@@ -765,6 +865,7 @@ adminPricingRouter.get(
   '/pricing/shipping-zones',
   authenticate('ADMIN'),
   requirePermission('pricing.tax.read'),
+  validate({ query: largePageListQuerySchema }),
   asyncHandler(adminShippingController.zones),
 );
 
@@ -806,6 +907,7 @@ adminPricingRouter.get(
   '/pricing/shipping-rates',
   authenticate('ADMIN'),
   requirePermission('pricing.tax.read'),
+  validate({ query: shippingRateListQuerySchema }),
   asyncHandler(adminShippingController.rates),
 );
 
@@ -837,6 +939,7 @@ adminPricingRouter.get(
   '/pricing/shipping-pincodes',
   authenticate('ADMIN'),
   requirePermission('pricing.tax.read'),
+  validate({ query: shippingPincodeListQuerySchema }),
   asyncHandler(adminShippingController.pincodes),
 );
 

@@ -69,6 +69,8 @@ GET {{api}}/catalog/categories/sofas/landing
 
 ### 11. Collections — CollectionProduct is populated by the rule evaluator, not by hand.
 ### (BC-3) Each collection carries `image`, `banner` and `mobileBanner` beside the media ids.
+### Paged (R5, A-115): 100 a page by default, in the admin's order unless `sort` (name, position,
+### createdAt) says otherwise; `meta` says how many there are.
 GET {{api}}/catalog/collections
 
 ###

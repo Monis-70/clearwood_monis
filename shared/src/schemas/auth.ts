@@ -14,7 +14,7 @@ import {
 } from '../enums';
 import { istRangeEndSchema, istRangeStartSchema } from '../time';
 
-import { booleanQuerySchema, idSchema, listQuerySchema } from './common';
+import { booleanQuerySchema, idSchema, largePageListQuerySchema, listQuerySchema } from './common';
 
 /**
  * Single source of truth for auth validation: the backend validates with these, OpenAPI is
@@ -405,6 +405,17 @@ export const customerSessionListQuerySchema = listQuerySchema.extend({
   includeExpired: booleanQuerySchema.default(false),
 });
 export type CustomerSessionListQuery = z.infer<typeof customerSessionListQuerySchema>;
+
+/**
+ * A-115 (AG-6): the signed-in admin's own sessions, paginated (R5) as the customer's are: the
+ * latest renewed first unless `sort=createdAt`. The default page is the largest, so a caller that
+ * sends no `limit` keeps the whole list while there are at most 100.
+ */
+export const adminSessionListQuerySchema = largePageListQuerySchema.extend({
+  sort: z.enum(['lastUsedAt', 'createdAt']).optional(),
+  includeExpired: booleanQuerySchema.default(false),
+});
+export type AdminSessionListQuery = z.infer<typeof adminSessionListQuerySchema>;
 
 /**
  * A-020 (ADM-45): an account's sign-in throttles, one per browser or network, paginated (R5).

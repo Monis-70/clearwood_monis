@@ -21,6 +21,7 @@ import type {
 
 import { env } from '../../config/env';
 import { cache, search } from '../../container';
+import type { PageResult } from '../../repositories/helpers';
 import { searchEntityRepository } from '../../repositories/searchAnalytics.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { categoryService } from '../../services/category.service';
@@ -354,12 +355,18 @@ export const storefrontFacade = {
     return landing;
   },
 
-  async collections(query: CollectionListQuery): Promise<CollectionDto[]> {
-    const rows = await storefrontRepository.findActiveCollections();
-    const shown = rows.filter((row) => query.includeEmpty || row._count.products > 0);
-    const images = await publicImageService.load(collectionImageRequests(shown));
+  /**
+   * A-115: the live collections, paged (R5) in the admin's order unless `sort` says otherwise; one
+   * with no product a shopper can see is left out unless `includeEmpty`.
+   */
+  async collections(query: CollectionListQuery): Promise<PageResult<CollectionDto>> {
+    const page = await storefrontRepository.listActiveCollections(query);
+    const images = await publicImageService.load(collectionImageRequests(page.items));
 
-    return shown.map((row) => toCollectionDto(row, row._count.products, images));
+    return {
+      ...page,
+      items: page.items.map((row) => toCollectionDto(row, row._count.products, images)),
+    };
   },
 
   async collectionBySlug(

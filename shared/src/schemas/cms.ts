@@ -54,7 +54,13 @@ import type {
   TestimonialDto,
 } from '../types/cms';
 import { publicImageDtoSchema } from './catalog';
-import { booleanQuerySchema, fitsTextColumn, idSchema, listQuerySchema } from './common';
+import {
+  booleanQuerySchema,
+  fitsTextColumn,
+  idSchema,
+  listQuerySchema,
+  sortQuerySchema,
+} from './common';
 import { leadFormKeySchema, versionSchema } from './catalogAdmin';
 
 /* ------------------------------------------------------------------ pages */
@@ -347,13 +353,20 @@ export const faqUpdateSchema = faqCreateSchema
   .strict();
 export type FaqUpdateInput = z.infer<typeof faqUpdateSchema>;
 
+/**
+ * A-115: the public FAQs, paged (R5): `page` and `limit` (default 50) reach every FAQ, where only
+ * the first 100 could be read before. In their position order unless `sort` says otherwise.
+ */
 export const faqPublicQuerySchema = z
   .object({
     visibility: z.enum(FAQ_VISIBILITIES).optional(),
     productSlug: z.string().trim().max(140).optional(),
     categorySlug: z.string().trim().max(140).optional(),
     q: z.string().trim().max(120).optional(),
+    page: z.coerce.number().int().min(1).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(50),
+    sort: sortQuerySchema.shape.sort,
+    order: sortQuerySchema.shape.order,
   })
   .strict();
 export type FaqPublicQuery = z.infer<typeof faqPublicQuerySchema>;

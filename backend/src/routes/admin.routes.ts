@@ -4,6 +4,7 @@ import { API_PREFIX } from '@shared/constants';
 import {
   adminLoginSchema,
   adminPasswordSetSchema,
+  adminSessionListQuerySchema,
   adminUserCreateSchema,
   adminUserListQuerySchema,
   adminUserUpdateSchema,
@@ -15,7 +16,6 @@ import {
   resetPasswordSchema,
   roleCreateSchema,
   roleUpdateSchema,
-  sessionListQuerySchema,
   signInThrottleListQuerySchema,
 } from '@shared/schemas/auth';
 import { idParamSchema } from '@shared/schemas/common';
@@ -29,6 +29,8 @@ import {
   errorBodySchema,
   IST_DATE_FILTERS,
   jsonContent,
+  PAGED_LIST,
+  pagedBodySchema,
   registry,
   successBodySchema,
   z,
@@ -361,10 +363,15 @@ registry.registerPath({
   method: 'get',
   path: path('/auth/sessions'),
   tags: ['Admin auth'],
-  summary: 'Active sessions for the signed-in admin',
-  request: { query: sessionListQuerySchema },
+  summary: 'Active sessions for the signed-in admin, paged',
+  description:
+    'The latest renewed first unless `sort=createdAt` (the sign-in); `includeExpired` keeps the ' +
+    'lapsed ones. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100 and `meta.total` says how many sessions there are (A-115, AG-6).',
+  request: { query: adminSessionListQuerySchema },
   responses: {
-    200: jsonContent(successBodySchema(z.array(adminSessionSchema)), 'Sessions'),
+    200: jsonContent(pagedBodySchema(adminSessionSchema), 'Sessions (paged)'),
     ...unauthorised,
     ...commonErrorResponses,
   },
@@ -567,7 +574,7 @@ adminRouter.post(
 adminRouter.get(
   '/auth/sessions',
   selfService,
-  validate({ query: sessionListQuerySchema }),
+  validate({ query: adminSessionListQuerySchema }),
   asyncHandler(adminAuthController.listSessions),
 );
 

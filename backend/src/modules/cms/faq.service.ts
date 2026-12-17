@@ -25,7 +25,13 @@ import { prisma } from '../../config/prisma';
 import { TEXT_MAX_BYTES } from '../../db/columnSizes';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '../../events/outbox';
-import { faqRepository, helpRepository, MAX_HELP_DEPTH } from '../../repositories/faq.repository';
+import {
+  faqRepository,
+  helpRepository,
+  MAX_HELP_DEPTH,
+  PUBLIC_FAQ_SORTS,
+} from '../../repositories/faq.repository';
+import { sortKey } from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
 import { writeGuardRepository } from '../../repositories/writeGuard.repository';
 import { AppError } from '../../utils/AppError';
@@ -50,6 +56,16 @@ import { sanitizeRichHtml, toPlainText } from './htmlSanitizer';
 import { auditStatusEdit, SYSTEM_ACTOR, type Actor } from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'FAQ/help targets');
+
+type LiveFaq = Awaited<ReturnType<typeof faqRepository.listAllLive>>[number];
+
+/** A-115: the targeted FAQs are narrowed in memory, so `sort` orders them there, then by id. */
+function sortFaqs(rows: LiveFaq[], query: FaqPublicQuery): LiveFaq[] {
+  const key = sortKey(query.sort ?? 'position', PUBLIC_FAQ_SORTS);
+  const direction = query.order === 'asc' ? 1 : -1;
+  const value = (row: LiveFaq): number => (key === 'position' ? row.position : row[key].getTime());
+  return [...rows].sort((a, b) => direction * (value(a) - value(b)) || a.id.localeCompare(b.id));
+}
 
 /**
  * A-129 - a help write announces the help content (`content.changed`) in its own transaction, so
@@ -297,9 +313,19 @@ export const faqService = {
    * visibility, and one with targets applies only where listed. The alternative — empty means
    * nowhere — would silently hide every FAQ an admin forgot to target.
    */
+  /**
+   * A-115: a page of the FAQs a shopper may read (R5), in the admin's order unless `sort` says
+   * otherwise. The targeting below narrows every live FAQ in memory, so it pages there too.
+   */
   async publicList(query: FaqPublicQuery) {
     if (query.q) {
-      return (await faqRepository.search(query.q, query.limit)).map((faq) => this.toDto(faq));
+      const found = await faqRepository.searchPage(query.q, query);
+      return {
+        items: found.items.map((faq) => this.toDto(faq)),
+        total: found.total,
+        page: query.page,
+        limit: query.limit,
+      };
     }
 
     const [all, product, category] = await Promise.all([
@@ -341,7 +367,14 @@ export const faqService = {
       return false;
     });
 
-    return matched.slice(0, query.limit).map((faq) => this.toDto(faq));
+    const ordered = query.sort ? sortFaqs(matched, query) : matched;
+    const start = (query.page - 1) * query.limit;
+    return {
+      items: ordered.slice(start, start + query.limit).map((faq) => this.toDto(faq)),
+      total: matched.length,
+      page: query.page,
+      limit: query.limit,
+    };
   },
 
   toDto(faq: Faq): FaqDto {
