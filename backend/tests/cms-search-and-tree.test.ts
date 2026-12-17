@@ -616,8 +616,8 @@ describe('the help tree under concurrent moves (A-278)', () => {
   }
 
   it('refuses the second of two opposite moves: A under B beside B under A leaves no cycle', async () => {
-    const a = await category('b1-opposite-a');
-    const b = await category('b1-opposite-b');
+    const a = await category('a278-opposite-a');
+    const b = await category('a278-opposite-b');
     const held = hold();
     const announce = catalogOutbox.content.bind(catalogOutbox);
     vi.spyOn(catalogOutbox, 'content').mockImplementation(async (tx, aggregate, reason) => {
@@ -642,9 +642,9 @@ describe('the help tree under concurrent moves (A-278)', () => {
   });
 
   it("writes a sub-category renamed beside its parent's move under both the new place and the new slug", async () => {
-    const parent = await category('b1-race-parent');
-    const child = await category('b1-race-child', parent.id);
-    const target = await category('b1-race-target');
+    const parent = await category('a278-moving-parent');
+    const child = await category('a278-renamed-child', parent.id);
+    const target = await category('a278-target');
     const held = hold();
     let holding = true;
     type UpdateCategory = typeof helpRepository.updateCategory;
@@ -669,16 +669,16 @@ describe('the help tree under concurrent moves (A-278)', () => {
     await held.reached;
     const renaming = settled(
       helpService.updateCategory(child.id, {
-        slug: 'b1-race-child-renamed',
+        slug: 'a278-renamed-child-v2',
         version: child.version,
       }),
     );
     await raceAgainst(held, [renaming]);
 
     expect(await moving).toMatchObject({ value: { parentId: target.id } });
-    expect(await renaming).toMatchObject({ value: { slug: 'b1-race-child-renamed' } });
+    expect(await renaming).toMatchObject({ value: { slug: 'a278-renamed-child-v2' } });
     expect(await row(child.id)).toMatchObject({
-      path: 'b1-race-target/b1-race-parent/b1-race-child-renamed',
+      path: 'a278-target/a278-moving-parent/a278-renamed-child-v2',
       depth: 2,
     });
     await expectConsistent([target.id, parent.id, child.id]);
