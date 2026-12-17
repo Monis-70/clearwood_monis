@@ -528,7 +528,16 @@ export const cartService = {
     }
 
     if (!variantId) {
-      variantId = product.variants.find((variant) => variant.isDefault)?.id ?? null;
+      // A-100 - the default a shopper can buy: the marked default while it is on sale, else the
+      // first variant on sale by position (an import or an older row may leave the mark on one
+      // switched off). A product whose variants are all switched off still answers 404 below.
+      const onSale = product.variants.filter((variant) => variant.isActive);
+      variantId =
+        (
+          onSale.find((variant) => variant.isDefault) ??
+          onSale[0] ??
+          product.variants.find((variant) => variant.isDefault)
+        )?.id ?? null;
     }
 
     const variant = variantId

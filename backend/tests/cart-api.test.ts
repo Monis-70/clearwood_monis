@@ -2326,3 +2326,115 @@ describe('a customization is bounded, for guests and customers alike (A-025)', (
     expect((await guest.get('/cart')).body.data.lines).toHaveLength(3);
   });
 });
+
+/* ------------------------------------------------- a default a shopper can buy (A-100) */
+
+describe('a product keeps a default variant a shopper can buy (A-100)', () => {
+  const variant = (id: string) => prisma.productVariant.findUniqueOrThrow({ where: { id } });
+
+  /** What an add without a variant lands on: the line's variant, or the refusal. */
+  async function addedVariant(productId: string): Promise<string | null> {
+    const added = await new Guest().post('/cart/items', { productId });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    const line = (added.body.data.lines as { productId: string; variantId: string | null }[]).find(
+      (entry) => entry.productId === productId,
+    );
+    return line?.variantId ?? null;
+  }
+
+  it('hands the default to the next variant when the default is deleted, and the cart lands on it', async () => {
+    const product = await disposableProduct('a100-delete');
+    // G1: the cart lands on the default first.
+    expect(await addedVariant(product.id)).toBe(product.variantA);
+
+    const removed = await as(catalogManager).delete(
+      `${API}/admin/catalog/products/${product.id}/variants/${product.variantA}`,
+    );
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+
+    expect(await variant(product.variantB)).toMatchObject({ isDefault: true, defaultMark: true });
+    expect(await addedVariant(product.id)).toBe(product.variantB);
+  });
+
+  it('hands the default over when the default is switched off or unticked', async () => {
+    for (const change of [{ isActive: false }, { isDefault: false }]) {
+      const product = await disposableProduct('a100-off');
+      const updated = await as(catalogManager)
+        .patch(`${API}/admin/catalog/products/${product.id}/variants/${product.variantA}`)
+        .send({ ...change, version: (await variant(product.variantA)).version });
+      expect(updated.status, JSON.stringify(updated.body)).toBe(200);
+      expect(updated.body.data).toMatchObject({ isDefault: false });
+
+      expect(await variant(product.variantB), JSON.stringify(change)).toMatchObject({
+        isDefault: true,
+      });
+      expect(await addedVariant(product.id), JSON.stringify(change)).toBe(product.variantB);
+    }
+  });
+
+  it('keeps the only variant on sale as the default: DEFAULT_VARIANT_REQUIRED, nothing written', async () => {
+    const product = await disposableProduct('a100-last');
+    const off = await as(catalogManager)
+      .patch(`${API}/admin/catalog/products/${product.id}/variants/${product.variantB}`)
+      .send({ isActive: false, version: (await variant(product.variantB)).version });
+    expect(off.status, JSON.stringify(off.body)).toBe(200);
+    const before = await variant(product.variantA);
+
+    const url = `${API}/admin/catalog/products/${product.id}/variants/${product.variantA}`;
+    const refusals = [
+      [await as(catalogManager).delete(url), undefined],
+      [
+        await as(catalogManager).patch(url).send({ isActive: false, version: before.version }),
+        'isActive',
+      ],
+      [
+        await as(catalogManager).patch(url).send({ isDefault: false, version: before.version }),
+        'isDefault',
+      ],
+    ] as const;
+    for (const [refused, field] of refusals) {
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.error).toMatchObject({
+        code: 'DEFAULT_VARIANT_REQUIRED',
+        details: { productId: product.id, variantId: product.variantA, sku: before.sku },
+      });
+      expect(refused.body.error.details.field).toBe(field);
+    }
+
+    expect(await variant(product.variantA)).toMatchObject({
+      isDefault: true,
+      isActive: true,
+      deletedAt: null,
+      version: before.version,
+    });
+  });
+
+  it('refuses a switched-off variant as the default: DEFAULT_VARIANT_INACTIVE', async () => {
+    const product = await disposableProduct('a100-inactive');
+    await as(catalogManager)
+      .patch(`${API}/admin/catalog/products/${product.id}/variants/${product.variantB}`)
+      .send({ isActive: false, version: (await variant(product.variantB)).version })
+      .expect(200);
+
+    const refused = await as(catalogManager).post(
+      `${API}/admin/catalog/products/${product.id}/variants/${product.variantB}/set-default`,
+    );
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error).toMatchObject({
+      code: 'DEFAULT_VARIANT_INACTIVE',
+      details: { variantId: product.variantB, field: 'isDefault' },
+    });
+    expect(await variant(product.variantA)).toMatchObject({ isDefault: true });
+    expect(await variant(product.variantB)).toMatchObject({ isDefault: false });
+  });
+
+  it('lands on the first variant on sale when an older row left the default switched off', async () => {
+    const product = await disposableProduct('a100-legacy');
+    // As an import or a row from before this rule could leave it.
+    await prisma.productVariant.update({
+      where: { id: product.variantA },
+      data: { isActive: false },
+    });
+    expect(await addedVariant(product.id)).toBe(product.variantB);
+  });
+});

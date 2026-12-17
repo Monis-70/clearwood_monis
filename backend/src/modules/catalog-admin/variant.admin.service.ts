@@ -85,6 +85,50 @@ async function clearDefault(
 }
 
 /**
+ * A-100 - a product with variants keeps a default a shopper can buy. When `leaving` stops being
+ * the default (deleted, switched off or unticked), the first other live, active variant by position
+ * takes it, in the caller's transaction (under the product's lock). With none left, a default that
+ * was usable is not given up: 409 DEFAULT_VARIANT_REQUIRED and nothing is written; one that was
+ * already switched off simply goes.
+ */
+async function handOverDefault(
+  tx: Prisma.TransactionClient,
+  productId: string,
+  leaving: { id: string; sku: string; isActive: boolean },
+  field?: 'isActive' | 'isDefault',
+): Promise<void> {
+  const next = await tx.productVariant.findFirst({
+    where: { productId, deletedAt: null, isActive: true, id: { not: leaving.id } },
+    orderBy: [{ position: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+    select: { id: true },
+  });
+  if (!next) {
+    if (!leaving.isActive) return;
+    throw new AppError(
+      409,
+      'DEFAULT_VARIANT_REQUIRED',
+      'This is the only variant a shopper can buy: switch on or add another before you remove it or take away its default',
+      { productId, variantId: leaving.id, sku: leaving.sku, ...(field ? { field } : {}) },
+    );
+  }
+  await clearDefault(tx, productId, next.id);
+  await tx.productVariant.update({
+    where: { id: next.id },
+    data: { isDefault: true, defaultMark: true },
+  });
+}
+
+/** A-100 - a switched-off variant cannot be the default: a shopper could never buy it. */
+function inactiveDefault(variant: { id: string; sku: string }): AppError {
+  return new AppError(
+    409,
+    'DEFAULT_VARIANT_INACTIVE',
+    'Switch this variant on before you make it the default',
+    { variantId: variant.id, sku: variant.sku, field: 'isDefault' },
+  );
+}
+
+/**
  * The options a variant may carry: one value per attribute; attributes that are active and
  * variant-defining for this product (globally, or through its primary category's mapping); active
  * values that belong to them; and the same attributes as every sibling variant with options, so
@@ -355,6 +399,9 @@ export const variantAdminService = {
       });
     }
 
+    const activeAfter = rest.isActive ?? existing.isActive;
+    if (isDefault && !activeAfter) throw inactiveDefault(existing);
+
     await productRepository
       .withProductLock(productId, async (tx) => {
         if (pairs) {
@@ -362,6 +409,22 @@ export const variantAdminService = {
           await assertCombinationFree(tx, productId, combinationKeyOf(pairs), variantId);
         }
         if (isDefault) await clearDefault(tx, productId, variantId);
+
+        // A-100 - the default switched off or unticked: the next variant on sale takes it over.
+        const current = await tx.productVariant.findUniqueOrThrow({
+          where: { id: variantId },
+          select: { id: true, sku: true, isActive: true, isDefault: true },
+        });
+        if (current.isDefault && (isDefault === false || !activeAfter)) {
+          await handOverDefault(
+            tx,
+            productId,
+            current,
+            isDefault === false ? 'isDefault' : 'isActive',
+          );
+          data.isDefault = false;
+          data.defaultMark = null;
+        }
 
         // Inside the transaction, so a stale version also rolls back the default change above.
         await updateVersioned(tx.productVariant, 'Variant', variantId, version, data);
@@ -388,9 +451,10 @@ export const variantAdminService = {
     await productRepository.withProductLock(productId, async (tx) => {
       const variant = await tx.productVariant.findFirst({
         where: { id: variantId, productId, deletedAt: null },
-        select: { id: true },
+        select: { id: true, sku: true, isActive: true },
       });
       if (!variant) throw AppError.notFound('Variant not found', { productId, variantId });
+      if (!variant.isActive) throw inactiveDefault(variant);
 
       await clearDefault(tx, productId, variantId);
       await tx.productVariant.update({
@@ -422,7 +486,7 @@ export const variantAdminService = {
     await productRepository.withProductLock(productId, async (tx) => {
       const variant = await tx.productVariant.findFirst({
         where: { id: variantId, productId, deletedAt: null },
-        select: { id: true, reservedQty: true },
+        select: { id: true, sku: true, reservedQty: true, isDefault: true, isActive: true },
       });
       if (!variant) throw AppError.notFound('Variant not found', { productId, variantId });
 
@@ -432,6 +496,8 @@ export const variantAdminService = {
           reservedQty: variant.reservedQty,
         });
       }
+      // A-100 - the next variant on sale becomes the default, or the default is not deleted.
+      if (variant.isDefault) await handOverDefault(tx, productId, variant);
 
       // A deleted variant gives up its default mark and its options, so both can be reused.
       await tx.productVariant.update({

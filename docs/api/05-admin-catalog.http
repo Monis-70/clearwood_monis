@@ -175,7 +175,14 @@ X-CSRF-Token: {{csrf}}
   "attributeValues": [{ "attributeId": "{{colourAttributeId}}", "attributeValueId": "VALUE_ID_1" }]
 }
 
-### 16b. Exactly one default per product: this demotes the previous default atomically
+### 16b. Exactly one default per product: this demotes the previous default atomically. A-100: a
+### product with variants keeps a default a shopper can buy. Deleting, switching off (PATCH
+### isActive false) or unticking (isDefault false) the default hands it to the first other variant
+### on sale by position, in the same transaction; with none left it is refused, 409
+### DEFAULT_VARIANT_REQUIRED, details { productId, variantId, sku, field? }, and nothing changes. A
+### switched-off variant cannot be made the default (here or by PATCH isDefault true): 409
+### DEFAULT_VARIANT_INACTIVE, details { variantId, sku, field: "isDefault" }. An add to cart without
+### a variant lands on the default while it is on sale, else on the first variant on sale.
 POST {{api}}/admin/catalog/products/{{productId}}/variants/{{variantId}}/set-default
 X-CSRF-Token: {{csrf}}
 
