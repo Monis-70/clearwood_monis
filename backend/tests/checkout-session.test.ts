@@ -21,6 +21,7 @@ import { reconciliationService } from '../src/modules/orders/reconciliation.serv
 import { DEFAULT_CANCELLATION_WINDOW_HOURS } from '../src/modules/payments/paymentSettings.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { discountRuleRedemptionService } from '../src/modules/pricing/discountRuleRedemption.service';
+import { cartRepository } from '../src/repositories/cart.repository';
 import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
 import { splitAllocationRepository } from '../src/repositories/payment.repository';
 import { settingService } from '../src/services/setting.service';
@@ -1674,21 +1675,15 @@ describe('coupon redemptions', () => {
     const orderId = placed.body.data.orderId as string;
 
     // The database refuses both writes twice: at the confirmation, and in the worker's first run.
+    // The cart's write is refused at its repository: a spy on the extended client's own delegate
+    // would leave `prisma.cart.updateMany` undefined for every later test once it is restored.
     const lockWait = () => new Error('Lock wait timeout exceeded; try restarting transaction');
     vi.spyOn(couponRedemptionService, 'confirm')
       .mockRejectedValueOnce(lockWait())
       .mockRejectedValueOnce(lockWait());
-    const updateCarts = prisma.cart.updateMany.bind(prisma.cart);
-    let refusals = 2;
-    vi.spyOn(prisma.cart, 'updateMany').mockImplementation(((
-      args: Parameters<typeof updateCarts>[0],
-    ) => {
-      if (args.data.status === 'CONVERTED' && refusals > 0) {
-        refusals -= 1;
-        return Promise.reject(lockWait());
-      }
-      return updateCarts(args);
-    }) as never);
+    vi.spyOn(cartRepository, 'markConverted')
+      .mockRejectedValueOnce(lockWait())
+      .mockRejectedValueOnce(lockWait());
 
     const paid = await ready.shopper.post(
       '/checkout/verify',
