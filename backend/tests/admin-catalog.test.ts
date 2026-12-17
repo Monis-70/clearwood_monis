@@ -787,6 +787,33 @@ describe('publishing', () => {
     expect(row).toMatchObject({ status: 'ARCHIVED', publishedAt: null, lastPublishedAt: null });
   });
 
+  it('refuses to unpublish a product in the trash, single or in bulk, and leaves it there (A-289)', async () => {
+    const product = await publishableProduct('Trashed Stool');
+    await as(catalogManager).delete(`/api/v1/admin/catalog/products/${product.id}`).expect(200);
+
+    const single = await as(superAdmin).post(
+      `/api/v1/admin/catalog/products/${product.id}/unpublish`,
+    );
+    expect(single.status, JSON.stringify(single.body)).toBe(409);
+    expect(single.body.error).toMatchObject({
+      code: 'PRODUCT_DELETED',
+      message: 'Restore this product before unpublishing it',
+      details: { id: product.id },
+    });
+
+    const bulk = await as(superAdmin)
+      .post('/api/v1/admin/catalog/bulk')
+      .send({ action: 'UNPUBLISH', ids: [product.id] });
+    expect(bulk.status, JSON.stringify(bulk.body)).toBe(200);
+    expect(bulk.body.data.results).toEqual([
+      expect.objectContaining({ id: product.id, ok: false, code: 'PRODUCT_DELETED' }),
+    ]);
+
+    const row = await prisma.product.findUniqueOrThrow({ where: { id: product.id } });
+    expect(row.deletedAt).not.toBeNull();
+    expect(row.status).toBe('ARCHIVED');
+  });
+
   it('never makes a product live as it goes to the trash: the trash waits for the publish (A-098)', async () => {
     const product = await publishableProduct('Trash Race Bench');
     const held = holdPublishAfterItsGate(product.id);

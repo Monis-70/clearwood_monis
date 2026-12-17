@@ -1110,10 +1110,19 @@ export const productAdminService = {
     });
   },
 
+  /**
+   * A-289 (A-098's sibling): under the product's row lock, so a trash meanwhile is seen. A product
+   * in the trash is refused (409 PRODUCT_DELETED): it stays ARCHIVED until it is restored.
+   */
   async unpublish(id: string): Promise<AdminProductDetailDto> {
-    const product = await loadOrThrow(id);
-    const scheduled = product.publishedAt !== null && product.publishedAt.getTime() > Date.now();
-    await runInTransaction(async (tx) => {
+    await productRepository.withProductLock(id, async (tx) => {
+      const product = await loadOrThrow(id, tx);
+      if (product.deletedAt) {
+        throw new AppError(409, 'PRODUCT_DELETED', 'Restore this product before unpublishing it', {
+          id,
+        });
+      }
+      const scheduled = product.publishedAt !== null && product.publishedAt.getTime() > Date.now();
       await tx.product.update({
         where: { id },
         // DRAFT alone hides it; a past date stays so a republish keeps it (BC-23). A future date
