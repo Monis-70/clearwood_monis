@@ -888,6 +888,21 @@ see the revision it points at.
   - To remove the schema too: `DELETE FROM OutboxEvent WHERE topic = 'page.schedule.due' AND status = 'PENDING'`, then drop the three indexes and the ten columns.
   - The `cms-snapshot-live` MaintenanceTask row is inert under the previous release. Revisions written meanwhile stay.
 
+## 4ao. `20261218034300_navigation_menu_version` (production program Phases 4–5, Part F; AUDIT A-170)
+
+Written as `20261217203100_navigation_menu_version`; renamed at landing so that it applies after
+`20261218025200_cms_page_publication` (R4).
+
+Additive: `NavigationMenu.version INT NOT NULL DEFAULT 0`, the navigation menu's optimistic lock.
+Every write to the menu or one of its items moves it; an item change or a reorder that sends the
+version it read is refused with 409 `STALE_RESOURCE` when another came first (the field stays
+optional until the admin's final pass, Phase 8).
+
+- **Online safety.** `ALGORITHM=INSTANT` (a column with a default, added last); existing rows start
+  at 0; the previous release neither reads nor writes it.
+- **After deploying.** Nothing.
+- **Rollback.** `ALTER TABLE NavigationMenu DROP COLUMN version` once no release reads or writes it.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
