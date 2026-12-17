@@ -18,12 +18,50 @@ export const faqRepository = {
     return prisma.faqCategory.findFirst({ where: { id, deletedAt: null } });
   },
 
+  /**
+   * S3 (A-279) - locks a live FAQ category's row to the end of `tx`, as `helpRepository`'s
+   * `lockCategory` does a help category's: `update` to delete it, `share` to put a FAQ in it. The
+   * two wait for each other, so no FAQ lands in a category that is being deleted, and a delete sees
+   * every FAQ that landed before it. False: missing or deleted.
+   */
+  async lockCategory(
+    id: string,
+    mode: 'update' | 'share',
+    tx: Prisma.TransactionClient,
+  ): Promise<boolean> {
+    const rows =
+      mode === 'update'
+        ? await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM FaqCategory WHERE id = ${id} AND deletedAt IS NULL FOR UPDATE`
+        : await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM FaqCategory WHERE id = ${id} AND deletedAt IS NULL FOR SHARE`;
+    return rows.length > 0;
+  },
+
   createCategory(data: Prisma.FaqCategoryUncheckedCreateInput) {
     return prisma.faqCategory.create({ data });
   },
 
-  softDeleteCategory(id: string) {
-    return prisma.faqCategory.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDeleteCategory(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.faqCategory.update({ where: { id }, data: { deletedAt: new Date() } });
+  },
+
+  /** How many live FAQs a category holds (hidden ones too), and the first as staff list them. */
+  async faqsIn(
+    categoryId: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<{ count: number; first: { id: string; question: string } | null }> {
+    const where = { faqCategoryId: categoryId, deletedAt: null };
+    const count = await client.faq.count({ where });
+    const first =
+      count > 0
+        ? await client.faq.findFirst({
+            where,
+            orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+            select: { id: true, question: true },
+          })
+        : null;
+    return { count, first };
   },
 
   findById(id: string) {
@@ -58,8 +96,13 @@ export const faqRepository = {
     });
   },
 
-  create(data: Prisma.FaqUncheckedCreateInput) {
-    return prisma.faq.create({ data });
+  create(data: Prisma.FaqUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {
+    return client.faq.create({ data });
+  },
+
+  /** Into another category (or none): only after the caller has share-locked it (`lockCategory`). */
+  moveToCategory(id: string, faqCategoryId: string | null, client: Prisma.TransactionClient) {
+    return client.faq.update({ where: { id }, data: { faqCategoryId } });
   },
 
   softDelete(id: string) {

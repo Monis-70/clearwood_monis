@@ -381,6 +381,21 @@ GET {{admin}}/cms/faqs
 ### and FAQ category (its id). Any other value answers 422 VALIDATION_ERROR naming the key.
 GET {{admin}}/cms/faqs?visibility=SHIPPING&categoryId=REPLACE_WITH_FAQ_CATEGORY_ID
 
+### (A-279) A FAQ category that still holds FAQs (hidden ones too) is not deleted: 409
+### FAQ_CATEGORY_HAS_FAQS names the first in the way, details { faqs, conflictsWith: { id, name } }
+### (`name` is its question). Move or delete them first.
+DELETE {{admin}}/cms/faq-categories/REPLACE_WITH_FAQ_CATEGORY_ID
+X-CSRF-Token: {{csrf}}
+
+### (A-279) A FAQ created in, or moved to, a deleted FAQ category (or an id no category has)
+### answers 404 NOT_FOUND, details { id, field: "faqCategoryId" }, and saves nothing. A help
+### article's create into a deleted help category answers the same, on "helpCategoryId".
+POST {{admin}}/cms/faqs
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "faqCategoryId": "cnosuchfaqcategory0000000", "question": "Lost?", "answer": "Nowhere." }
+
 ### Help articles, drafts included. BC-39: `AdminHelpArticleDto`, `relatedArticleIds` parsed beside
 ### the deprecated `relatedArticleIdsJson`.
 GET {{admin}}/cms/help/articles

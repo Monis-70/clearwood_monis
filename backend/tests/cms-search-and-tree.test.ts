@@ -837,7 +837,7 @@ describe('a help category deleted while something is put in it (S3)', () => {
         status: 404,
         code: 'NOT_FOUND',
         message: 'Help category not found',
-        details: { id: doomed.id },
+        details: { id: doomed.id, field: 'helpCategoryId' },
       },
     });
     expect(await orphansUnder(doomed.id)).toBe(0);

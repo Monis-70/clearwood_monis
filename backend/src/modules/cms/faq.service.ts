@@ -119,6 +119,11 @@ function helpPathAdapter(tx: OutboxTx): SubtreeAdapter {
 /** `html: false` — markdown is admin input, so raw HTML in it goes through the sanitiser anyway. */
 const markdown = new MarkdownIt({ html: true, linkify: true, breaks: false });
 
+/** A-279: the FAQ category a write names is deleted or was never made, refused on its field. */
+function faqCategoryNotFound(id: string): AppError {
+  return AppError.notFound('FAQ category not found', { id, field: 'faqCategoryId' });
+}
+
 export const faqService = {
   /* --------------------------------------------------------- categories */
 
@@ -148,11 +153,33 @@ export const faqService = {
     return faqRepository.findCategory(id);
   },
 
+  /**
+   * S3 (A-279), as a help category's delete: the category's row is locked first, and only then are
+   * its FAQs counted, in the same transaction as the delete. A FAQ put in it meanwhile either landed
+   * first and is named in the 409, or waits for the delete and is refused (404). No FAQ lands in a
+   * deleted category.
+   */
   async removeCategory(id: string): Promise<void> {
-    const existing = await faqRepository.findCategory(id);
-    if (!existing) throw AppError.notFound('FAQ category not found', { id });
+    await runInTransaction(async (tx) => {
+      if (!(await faqRepository.lockCategory(id, 'update', tx))) {
+        throw AppError.notFound('FAQ category not found', { id });
+      }
 
-    await faqRepository.softDeleteCategory(id);
+      const faqs = await faqRepository.faqsIn(id, tx);
+      if (faqs.first) {
+        const { first } = faqs;
+        throw new AppError(
+          409,
+          'FAQ_CATEGORY_HAS_FAQS',
+          faqs.count === 1
+            ? `Move or delete the FAQ “${first.question}” first`
+            : `Move or delete its ${faqs.count} FAQs first, starting with “${first.question}”`,
+          { faqs: faqs.count, conflictsWith: { id: first.id, name: first.question } },
+        );
+      }
+
+      await faqRepository.softDeleteCategory(id, tx);
+    }, LOCKING);
     await cmsCacheService.invalidateFaqs();
   },
 
@@ -168,36 +195,70 @@ export const faqService = {
     return faqRepository.list(filter);
   },
 
+  /**
+   * S3 (A-279) - the category is share-locked to the commit: a delete of it waits for this FAQ and
+   * then finds it in its way; a category deleted first, or never made, is refused (404).
+   */
   async create(input: FaqCreateInput) {
-    const { targetProductIds, targetCategoryIds, ...rest } = input;
+    const { targetProductIds, targetCategoryIds, faqCategoryId, ...rest } = input;
 
-    const faq = await faqRepository.create({
-      ...rest,
-      faqCategoryId: rest.faqCategoryId ?? null,
-      // An answer is rendered as text, not markup: a FAQ is not a place to embed an iframe.
-      answer: toPlainText(rest.answer, 8_000) || rest.answer,
-      targetProductIdsJson: idList.serialize(targetProductIds ?? null),
-      targetCategoryIdsJson: idList.serialize(targetCategoryIds ?? null),
-    });
+    const faq = await runInTransaction(async (tx) => {
+      if (
+        typeof faqCategoryId === 'string' &&
+        !(await faqRepository.lockCategory(faqCategoryId, 'share', tx))
+      ) {
+        throw faqCategoryNotFound(faqCategoryId);
+      }
+
+      return faqRepository.create(
+        {
+          ...rest,
+          faqCategoryId: faqCategoryId ?? null,
+          // An answer is rendered as text, not markup: a FAQ is not a place to embed an iframe.
+          answer: toPlainText(rest.answer, 8_000) || rest.answer,
+          targetProductIdsJson: idList.serialize(targetProductIds ?? null),
+          targetCategoryIdsJson: idList.serialize(targetCategoryIds ?? null),
+        },
+        tx,
+      );
+    }, LOCKING);
 
     await cmsCacheService.invalidateFaqs();
     return faq;
   },
 
+  /**
+   * One transaction, as a help article's edit: the version predicate first, then a new category is
+   * share-locked before the FAQ moves into it (S3, A-279): one being deleted is waited for and then
+   * refused, like one deleted or never made (404 on faqCategoryId); nothing of the edit is saved.
+   */
   async update(id: string, input: FaqUpdateInput) {
-    await this.get(id);
-    const { version, targetProductIds, targetCategoryIds, ...rest } = input;
+    const existing = await this.get(id);
+    const { version, targetProductIds, targetCategoryIds, faqCategoryId, ...rest } = input;
+    const moving = faqCategoryId !== undefined && faqCategoryId !== existing.faqCategoryId;
 
-    await updateVersioned(prisma.faq, 'Faq', id, version, {
-      ...rest,
-      ...(rest.answer ? { answer: toPlainText(rest.answer, 8_000) || rest.answer } : {}),
-      ...(targetProductIds !== undefined
-        ? { targetProductIdsJson: idList.serialize(targetProductIds ?? null) }
-        : {}),
-      ...(targetCategoryIds !== undefined
-        ? { targetCategoryIdsJson: idList.serialize(targetCategoryIds ?? null) }
-        : {}),
-    });
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.faq, 'Faq', id, version, {
+        ...rest,
+        ...(rest.answer ? { answer: toPlainText(rest.answer, 8_000) || rest.answer } : {}),
+        ...(targetProductIds !== undefined
+          ? { targetProductIdsJson: idList.serialize(targetProductIds ?? null) }
+          : {}),
+        ...(targetCategoryIds !== undefined
+          ? { targetCategoryIdsJson: idList.serialize(targetCategoryIds ?? null) }
+          : {}),
+      });
+
+      if (moving) {
+        if (
+          typeof faqCategoryId === 'string' &&
+          !(await faqRepository.lockCategory(faqCategoryId, 'share', tx))
+        ) {
+          throw faqCategoryNotFound(faqCategoryId);
+        }
+        await faqRepository.moveToCategory(id, faqCategoryId ?? null, tx);
+      }
+    }, LOCKING);
 
     await cmsCacheService.invalidateFaqs();
     return this.get(id);
@@ -472,10 +533,14 @@ export const helpService = {
   },
 
   async createArticle(input: HelpArticleCreateInput) {
+    // A-279: refused on the field that names it, as the article's move is.
+    const categoryGone = () =>
+      AppError.notFound('Help category not found', {
+        id: input.helpCategoryId,
+        field: 'helpCategoryId',
+      });
     const category = await helpRepository.findCategory(input.helpCategoryId);
-    if (!category) {
-      throw AppError.notFound('Help category not found', { id: input.helpCategoryId });
-    }
+    if (!category) throw categoryGone();
 
     const clash = await helpRepository.slugExists(input.slug, null);
     if (clash) {
@@ -492,7 +557,7 @@ export const helpService = {
       // S3 - share-locked to the commit: a delete of the category waits for this article and then
       // finds it in its way; a category deleted since the check above is refused here.
       if (!(await helpRepository.lockCategory(input.helpCategoryId, 'share', tx))) {
-        throw AppError.notFound('Help category not found', { id: input.helpCategoryId });
+        throw categoryGone();
       }
 
       const created = await helpRepository.createArticle(

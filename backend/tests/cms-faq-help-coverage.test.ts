@@ -1,11 +1,16 @@
 import { randomBytes } from 'node:crypto';
 
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { faqService } from '../src/modules/cms/faq.service';
+import { faqRepository } from '../src/repositories/faq.repository';
+import { AppError } from '../src/utils/AppError';
+
+import { hold, raceAgainst } from './helpers/heldRace';
 
 /**
  * Prompt 10A - FAQs and the help centre as staff edit them and shoppers read them, over HTTP:
@@ -149,6 +154,236 @@ describe('FAQ categories', () => {
         'NOT_FOUND',
       ),
     ).toEqual({ id: created.id });
+  });
+
+  const ask = async (question: string, body: Record<string, unknown> = {}) =>
+    data(
+      await admin.post('/cms/faqs', { question: `${question} ${TAG}`, answer: 'Yes.', ...body }),
+      201,
+    );
+
+  it('refuses to delete a category that holds FAQs, naming the first, and deletes it once they are gone (A-279)', async () => {
+    const group = data(
+      await admin.post('/cms/faq-categories', { name: 'Finishes', slug: `cov-finishes-${TAG}` }),
+      201,
+    );
+    const matte = await ask('Is the matte finish washable?', { faqCategoryId: group.id });
+    const listed = async () => ids(data(await admin.get('/cms/faq-categories')));
+
+    // Refused, naming the FAQ in the way (S5).
+    const blocked = await admin.delete(`/cms/faq-categories/${group.id}`);
+    expect(refused(blocked, 409, 'FAQ_CATEGORY_HAS_FAQS')).toEqual({
+      faqs: 1,
+      conflictsWith: { id: matte.id, name: matte.question },
+    });
+    expect(blocked.body.error.message).toBe(`Move or delete the FAQ “${matte.question}” first`);
+
+    // A hidden FAQ is still in it (staff see it); with two, the first as staff order them is
+    // named and the rest are counted.
+    const gloss = await ask('Is the gloss finish washable?', {
+      faqCategoryId: group.id,
+      position: 5,
+      isActive: false,
+    });
+    const both = await admin.delete(`/cms/faq-categories/${group.id}`);
+    expect(refused(both, 409, 'FAQ_CATEGORY_HAS_FAQS')).toEqual({
+      faqs: 2,
+      conflictsWith: { id: matte.id, name: matte.question },
+    });
+    expect(both.body.error.message).toBe(
+      `Move or delete its 2 FAQs first, starting with “${matte.question}”`,
+    );
+    expect(await listed()).toContain(group.id);
+
+    // One moved out of it, the other deleted: then the category goes.
+    expect(
+      data(
+        await admin.patch(`/cms/faqs/${matte.id}`, { faqCategoryId: null, version: matte.version }),
+      ),
+    ).toMatchObject({ faqCategoryId: null, version: matte.version + 1 });
+    expect(data(await admin.delete(`/cms/faqs/${gloss.id}`))).toBeNull();
+    expect(data(await admin.delete(`/cms/faq-categories/${group.id}`))).toBeNull();
+    expect(await listed()).not.toContain(group.id);
+  });
+
+  it('refuses a FAQ created in or moved to a deleted category, or one never made, on faqCategoryId (A-279)', async () => {
+    const gone = data(
+      await admin.post('/cms/faq-categories', { name: 'Gone', slug: `cov-gone-faqs-${TAG}` }),
+      201,
+    );
+    expect(data(await admin.delete(`/cms/faq-categories/${gone.id}`))).toBeNull();
+    const staying = await ask('Where does this one live?');
+    expect(staying.faqCategoryId).toBeNull();
+
+    for (const target of [gone.id, 'cnosuchfaqcategory0000000']) {
+      const question = `Lost in ${target}? ${TAG}`;
+      const created = await admin.post('/cms/faqs', {
+        faqCategoryId: target,
+        question,
+        answer: 'Nowhere.',
+      });
+      expect(refused(created, 404, 'NOT_FOUND')).toEqual({ id: target, field: 'faqCategoryId' });
+      expect(created.body.error.message).toBe('FAQ category not found');
+      expect(await prisma.faq.count({ where: { question } })).toBe(0);
+
+      const moved = await admin.patch(`/cms/faqs/${staying.id}`, {
+        faqCategoryId: target,
+        question: `Retitled by a refused move? ${TAG}`,
+        version: staying.version,
+      });
+      expect(refused(moved, 404, 'NOT_FOUND')).toEqual({ id: target, field: 'faqCategoryId' });
+      // Nothing of the edit was saved.
+      expect(await prisma.faq.findUniqueOrThrow({ where: { id: staying.id } })).toMatchObject({
+        faqCategoryId: null,
+        question: staying.question,
+        version: staying.version,
+      });
+    }
+    expect(await prisma.faq.count({ where: { faqCategoryId: gone.id, deletedAt: null } })).toBe(0);
+
+    // A live category takes it, with the rest of the edit.
+    const shelf = data(
+      await admin.post('/cms/faq-categories', { name: 'Shelf', slug: `cov-shelf-faqs-${TAG}` }),
+      201,
+    );
+    expect(
+      data(
+        await admin.patch(`/cms/faqs/${staying.id}`, {
+          faqCategoryId: shelf.id,
+          question: `Moved to its shelf? ${TAG}`,
+          version: staying.version,
+        }),
+      ),
+    ).toMatchObject({
+      faqCategoryId: shelf.id,
+      question: `Moved to its shelf? ${TAG}`,
+      version: staying.version + 1,
+    });
+  });
+});
+
+describe('a FAQ category deleted while a FAQ is put in it (A-279, S3)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  interface Refusal {
+    status: number;
+    code: string;
+    message: string;
+    details: unknown;
+  }
+  type Settled<T> = { value: T } | { refused: Refusal };
+
+  /** What a service call ended with: its value, or its refusal as the API answers it. */
+  async function settled<T>(pending: Promise<T>): Promise<Settled<T>> {
+    try {
+      return { value: await pending };
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      const { statusCode: status, code, message, details } = error;
+      return { refused: { status, code, message, details } };
+    }
+  }
+
+  const group = (slug: string) =>
+    faqService.createCategory({ name: slug, slug: `${slug}-${TAG}`, position: 0, isActive: true });
+
+  const faq = (question: string, faqCategoryId: string | null = null) =>
+    faqService.create({
+      faqCategoryId,
+      question,
+      answer: 'Twice a year.',
+      visibility: 'GLOBAL',
+      position: 0,
+      isActive: true,
+    });
+
+  /** Live FAQs left in a FAQ category that is deleted. */
+  async function orphansIn(id: string): Promise<number> {
+    const deleted = await prisma.faqCategory.count({ where: { id, deletedAt: { not: null } } });
+    if (deleted === 0) return 0;
+    return prisma.faq.count({ where: { faqCategoryId: id, deletedAt: null } });
+  }
+
+  it('refuses a FAQ created in or moved to a category being deleted, after it is gone', async () => {
+    const doomed = await group('cov-race-doomed');
+    const moving = await faq(`Moving in late? ${TAG}`);
+
+    // The delete has found the category empty, and is held before it deletes it.
+    const held = hold();
+    type SoftDelete = typeof faqRepository.softDeleteCategory;
+    const softDelete: SoftDelete = faqRepository.softDeleteCategory.bind(faqRepository);
+    vi.spyOn(faqRepository, 'softDeleteCategory').mockImplementation((async (
+      ...args: Parameters<SoftDelete>
+    ) => {
+      if (args[0] === doomed.id) {
+        held.reach();
+        await held.released;
+      }
+      return softDelete(...args);
+    }) as unknown as SoftDelete);
+
+    const deleting = settled(faqService.removeCategory(doomed.id));
+    await held.reached;
+    const creating = settled(faq(`Put in late? ${TAG}`, doomed.id));
+    const movingIn = settled(
+      faqService.update(moving.id, { faqCategoryId: doomed.id, version: moving.version }),
+    );
+    await raceAgainst(held, [creating, movingIn]);
+
+    expect(await deleting).toEqual({ value: undefined });
+    const gone = {
+      refused: {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: 'FAQ category not found',
+        details: { id: doomed.id, field: 'faqCategoryId' },
+      },
+    };
+    expect(await creating).toEqual(gone);
+    expect(await movingIn).toEqual(gone);
+    expect(await orphansIn(doomed.id)).toBe(0);
+    expect(await prisma.faq.findUniqueOrThrow({ where: { id: moving.id } })).toMatchObject({
+      faqCategoryId: null,
+      version: moving.version,
+    });
+  });
+
+  it('refuses to delete a category a FAQ is being put in, and names it', async () => {
+    const shelf = await group('cov-race-shelf');
+    const question = `Oiled before delivery? ${TAG}`;
+
+    // The FAQ's category was found, and its write is held.
+    const held = hold();
+    type Create = typeof faqRepository.create;
+    const create: Create = faqRepository.create.bind(faqRepository);
+    vi.spyOn(faqRepository, 'create').mockImplementation((async (...args: Parameters<Create>) => {
+      if (args[0].faqCategoryId === shelf.id) {
+        held.reach();
+        await held.released;
+      }
+      return create(...args);
+    }) as unknown as Create);
+
+    const creating = settled(faq(question, shelf.id));
+    await held.reached;
+    const deleting = settled(faqService.removeCategory(shelf.id));
+    await raceAgainst(held, [deleting]);
+
+    const created = await creating;
+    if (!('value' in created)) throw new Error(`refused: ${JSON.stringify(created.refused)}`);
+    expect(created.value.faqCategoryId).toBe(shelf.id);
+    expect(await deleting).toEqual({
+      refused: {
+        status: 409,
+        code: 'FAQ_CATEGORY_HAS_FAQS',
+        message: `Move or delete the FAQ “${question}” first`,
+        details: { faqs: 1, conflictsWith: { id: created.value.id, name: question } },
+      },
+    });
+    expect(await prisma.faqCategory.count({ where: { id: shelf.id, deletedAt: null } })).toBe(1);
+    expect(await orphansIn(shelf.id)).toBe(0);
   });
 });
 
@@ -528,21 +763,25 @@ describe('help articles', () => {
       201,
     );
 
-  it('refuses an article in a category that does not exist', async () => {
-    const missing = 'cnosuchhelpcategory000000';
-    expect(
-      refused(
-        await admin.post('/cms/help/articles', {
-          helpCategoryId: missing,
-          slug: `cov-lost-${TAG}`,
-          title: 'Lost',
-          bodyMarkdown: 'Nowhere to go.',
-        }),
-        404,
-        'NOT_FOUND',
-      ),
-    ).toEqual({ id: missing });
-    expect(await prisma.helpArticle.count({ where: { slug: `cov-lost-${TAG}` } })).toBe(0);
+  it('refuses an article in a category that is deleted or does not exist, on helpCategoryId (A-279)', async () => {
+    const gone = data(
+      await admin.post('/cms/help/categories', { name: 'Gone', slug: `cov-gone-shelf-${TAG}` }),
+      201,
+    );
+    expect(data(await admin.delete(`/cms/help/categories/${gone.id}`))).toBeNull();
+
+    for (const target of [gone.id, 'cnosuchhelpcategory000000']) {
+      const slug = `cov-lost-${target.slice(-6)}-${TAG}`;
+      const lost = await admin.post('/cms/help/articles', {
+        helpCategoryId: target,
+        slug,
+        title: 'Lost',
+        bodyMarkdown: 'Nowhere to go.',
+      });
+      expect(refused(lost, 404, 'NOT_FOUND')).toEqual({ id: target, field: 'helpCategoryId' });
+      expect(lost.body.error.message).toBe('Help category not found');
+      expect(await prisma.helpArticle.count({ where: { slug } })).toBe(0);
+    }
   });
 
   it('edits an article: re-renders its body, links related articles, keeps its first publish date', async () => {
