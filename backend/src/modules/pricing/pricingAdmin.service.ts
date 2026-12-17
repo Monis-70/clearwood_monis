@@ -147,7 +147,20 @@ export const customerGroupService = {
   },
 
   async update(id: string, input: CustomerGroupUpdateInput): Promise<CustomerGroup> {
-    await this.get(id);
+    const current = await this.get(id);
+    // The Part F sweep (class 3, A-273's) - a customer in no group is priced as the default group:
+    // switched off in place, or off altogether, it would leave them none, as its delete would
+    // (refused below). Making another group the default moves the flag instead.
+    const off =
+      input.isDefault === false ? 'isDefault' : input.isActive === false ? 'isActive' : null;
+    if (current.isDefault && off) {
+      throw new AppError(
+        409,
+        'GROUP_IS_DEFAULT',
+        'Customers in no group are priced as this group. Make another group the default first.',
+        { id, code: current.code, name: current.name, field: off },
+      );
+    }
     const { version, ...rest } = input;
 
     const data: Record<string, unknown> = {};

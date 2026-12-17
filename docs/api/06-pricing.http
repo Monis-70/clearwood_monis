@@ -398,3 +398,14 @@ GET {{api}}/admin/pricing/customer-groups?limit=20
 ### customer list shows (BC-50, UX-15). A closed account has none of the three; an id no account
 ### has answers all four as null.
 GET {{api}}/admin/pricing/customer-groups/{{groups.response.body.data.0.id}}/members
+
+### 28. The Part F sweep (A-273's class): customers in no group are priced as the default group
+### (RETAIL in the seed), so `isDefault: false` or `isActive: false` on it is 409 GROUP_IS_DEFAULT
+### with `details` `{ id, code, name, field }` - as its delete is. Make another group the default
+### (`isDefault: true` on it), which takes the flag from this one. Paste the default group's id and
+### version from 26.
+PATCH {{api}}/admin/pricing/customer-groups/REPLACE_WITH_THE_DEFAULT_GROUP_ID
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "isActive": false, "version": 0 }

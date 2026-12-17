@@ -1132,6 +1132,39 @@ describe('admin pricing CRUD and RBAC', () => {
       }
     }
   });
+
+  it('refuses to switch the default customer group off in place, or off altogether (A-273 class)', async () => {
+    const fallback = await prisma.customerGroup.findFirstOrThrow({
+      where: { isDefault: true, deletedAt: null },
+    });
+    const url = `/api/v1/admin/pricing/customer-groups/${fallback.id}`;
+    const current = () => prisma.customerGroup.findUniqueOrThrow({ where: { id: fallback.id } });
+
+    try {
+      for (const field of ['isDefault', 'isActive'] as const) {
+        const refused = await as(superAdmin)
+          .patch(url)
+          .send({ [field]: false, version: fallback.version });
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.error).toMatchObject({
+          code: 'GROUP_IS_DEFAULT',
+          details: { id: fallback.id, code: fallback.code, field },
+        });
+      }
+      expect(await current()).toMatchObject({
+        isDefault: true,
+        isActive: true,
+        version: fallback.version,
+      });
+    } finally {
+      const now = await current();
+      if (!now.isDefault || !now.isActive) {
+        await as(superAdmin)
+          .patch(url)
+          .send({ isDefault: true, isActive: true, version: now.version });
+      }
+    }
+  });
 });
 
 describe('generated coupon codes (A-182)', () => {
