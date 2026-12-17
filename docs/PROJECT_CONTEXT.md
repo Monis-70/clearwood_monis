@@ -2084,6 +2084,13 @@ Sanitising happens at **write** time and the result is stored; the raw input is 
 that would put it on the hot path of every render, and would mean the stored bytes are not the
 bytes we vouched for.
 
+**Help categories since Phases 4–5 (A-277).** Each write is one READ COMMITTED transaction: an edit
+checks its version first, then writes the fields, the parent and every path below on a move or a
+new slug, then announces, and a refusal saves nothing. A delete locks the category (FOR UPDATE)
+before counting what is in it, and a create or a move share-locks the category it writes into
+(FOR SHARE), so nothing lands in a category being deleted: it is named in the delete's 409
+(`details.conflictsWith`) or refused with 404.
+
 ## 27. Pricing loads in O(1) queries (Prompt B1)
 
 `pricingContext.loader` used to do three lookups PER LINE inside its build loop: two `Category`
@@ -2409,6 +2416,14 @@ before invoice volume grows.
 
 One deadlock has been found (A-079, Phases 4–5): the first number of a new GST series was inserted inside the issuing transaction, and when that issue rolled back while two others waited for the row, one waiter died with MySQL 1213. The series row is now created, committed on its own, before the issuing transaction opens (`5b57c54`; `concurrency-numbering.test.ts`). No other deadlock or lock-wait timeout has been observed.
 
+Two notes from Phases 4–5. A test that must see a transaction waiting on a row lock reads
+`performance_schema.data_lock_waits`, which is live; `information_schema.INNODB_TRX` is a cache
+refreshed only after 100 ms without a reader, so a polling loop never sees a new wait. And
+`ENTITY_NAMES` in `backend/src/repositories/versioned.ts` names each versioned record in words for
+its 404 and 409 ("This help category was changed by someone else"); the `entity` of
+`updateVersioned` and `refuseVersionMiss` is typed by it, so a new versioned record needs its name
+there.
+
 ## 35. Timestamps are never interpreted (Prompt 17A)
 
 MySQL `DATETIME` carries no zone, so anything converting one to a JS `Date` has to decide which
@@ -2545,6 +2560,8 @@ mean the business rule refused:
 | `discountRuleRedemptionRepository.claimUse` (A-272)                                                     | live, inside its window, `usageLimit IS NULL OR usedCount < usageLimit`; `usedCount + 1`, in the placement's transaction                                                                                                                                                                                  | 409 `PRICE_CHANGED` with the price without that rule; nothing placed                                                                                                                                                 | yes - another order took the last use, or the rule ended                           |
 | `discountRuleRedemptionRepository.releaseOne` (A-272)                                                   | the use still RESERVED; only then `usedCount - 1`                                                                                                                                                                                                                                                         | nothing handed back: a release ran already                                                                                                                                                                           | yes                                                                                |
 | `pricingAdminService.updateTier` through `updateVersioned` (A-275)                                      | `version` = the one sent (optional until Phase 8)                                                                                                                                                                                                                                                         | 409 `STALE_RESOURCE`                                                                                                                                                                                                 | yes - the caller asserted the version                                              |
+| `helpService.removeCategory` (A-277, S3)                                                                | none: `SELECT … FOR UPDATE` on the HelpCategory row, then the counts, in one transaction                                                                                                                                                                                                                  | 409 `HELP_CATEGORY_HAS_CHILDREN` / `HELP_CATEGORY_HAS_ARTICLES` with `details.conflictsWith`                                                                                                                         | yes                                                                                |
+| A help sub-category's or article's create or move (A-277, S3)                                           | `SELECT … FOR SHARE` on the live category written into                                                                                                                                                                                                                                                    | 404 `NOT_FOUND` (deleted, never made, or being deleted)                                                                                                                                                              | yes                                                                                |
 
 `tests/predicated-writes.test.ts` enforces the shape mechanically: no `updateMany` may pin a
 mutable column to a value the caller read earlier, outside the two sequence allocators which retry
