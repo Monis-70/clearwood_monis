@@ -2071,6 +2071,66 @@ describe('pricing rows name their product (UX-71, BC-62)', () => {
   });
 });
 
+describe("price-list items saved at the same moment (S3, b732497's class)", () => {
+  it('lands the items of two price lists saved at once, neither refused 409 WRITE_CONFLICT', async () => {
+    const stamp = Date.now().toString(36).toUpperCase();
+    const ids: string[] = [];
+    for (const n of [1, 2]) {
+      const list = await as(superAdmin)
+        .post('/api/v1/admin/pricing/price-lists')
+        .send({ code: `RACE${n}_${stamp}`, name: `Race ${n}`, isActive: false });
+      expect(list.status, JSON.stringify(list.body)).toBe(201);
+      ids.push(list.body.data.id as string);
+    }
+    const [first, second] = [...ids].sort() as [string, string];
+
+    try {
+      // Two new lists, nothing between them in the items' index: a transaction of the test's own
+      // holds the gap both saves write into, so each reaches its first item and waits there; it
+      // lets go once both wait, or 3 s after the first does (performance_schema is live), and the
+      // two saves meet - two staff saving two lists at the worst moment.
+      let seen = 0;
+      let both: Promise<request.Response[]> | undefined;
+      await prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM PriceListItem WHERE priceListId = ${`${second}z`} FOR UPDATE`;
+          both = Promise.all(
+            [first, second].map((id) =>
+              as(superAdmin)
+                .put(`/api/v1/admin/pricing/price-lists/${id}/items`)
+                .send({ items: [{ productId: demoProductId, minQty: 1, pricePaise: 4_000_000 }] })
+                .then((answer) => answer),
+            ),
+          );
+          let firstAt = -1;
+          for (let poll = 0; poll < 150 && seen < 2; poll += 1) {
+            if (firstAt >= 0 && poll - firstAt >= 30) break;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            const [row] = await tx.$queryRaw<{ n: bigint }[]>`
+              SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w
+              JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+              WHERE l.OBJECT_SCHEMA = DATABASE() AND l.OBJECT_NAME = 'PriceListItem'`;
+            const waiting = Number(row?.n ?? 0);
+            if (waiting > 0 && firstAt < 0) firstAt = poll;
+            seen = Math.max(seen, waiting);
+          }
+        },
+        { timeout: 30_000 },
+      );
+      const answers = await both!;
+
+      expect(seen).toBeGreaterThanOrEqual(1);
+      expect(
+        answers.map((answer) => answer.status),
+        JSON.stringify(answers.map((answer) => answer.body)),
+      ).toEqual([200, 200]);
+      expect(await prisma.priceListItem.count({ where: { priceListId: { in: ids } } })).toBe(2);
+    } finally {
+      for (const id of ids) await as(superAdmin).delete(`/api/v1/admin/pricing/price-lists/${id}`);
+    }
+  });
+});
+
 describe('public settings after a settings write (A-146)', () => {
   const THRESHOLD = 'pricing.free_shipping_threshold_paise';
   const publicSettings = async (group?: string) => {

@@ -337,25 +337,35 @@ export const priceListService = {
     );
   },
 
-  /** Replaces the whole item set in one transaction — a partial upload never half-applies. */
+  /**
+   * Replaces the whole item set in one transaction — a partial upload never half-applies. The Part
+   * F sweep (class 5, b732497's): under the list's row lock and READ COMMITTED, so the delete takes
+   * no gap locks. Under REPEATABLE READ two saves of neighbouring lists at once each locked the gap
+   * the other inserted into, deadlocked, and one answered 409 WRITE_CONFLICT; two saves of one list
+   * now queue on its row, and the later one's items are the list's.
+   */
   async setItems(priceListId: string, input: PriceListItemsInput): Promise<number> {
     await this.get(priceListId);
 
-    await runInTransaction(async (tx) => {
-      await tx.priceListItem.deleteMany({ where: { priceListId } });
-      for (const item of input.items) {
-        await tx.priceListItem.create({
-          data: {
-            priceListId,
-            productId: item.productId ?? null,
-            variantId: item.variantId ?? null,
-            minQty: item.minQty,
-            pricePaise: item.pricePaise,
-          },
-        });
-      }
-      await repriceAll(tx, { type: 'PriceList', id: priceListId });
-    });
+    await runInTransaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM PriceList WHERE id = ${priceListId} FOR UPDATE`;
+        await tx.priceListItem.deleteMany({ where: { priceListId } });
+        for (const item of input.items) {
+          await tx.priceListItem.create({
+            data: {
+              priceListId,
+              productId: item.productId ?? null,
+              variantId: item.variantId ?? null,
+              minQty: item.minQty,
+              pricePaise: item.pricePaise,
+            },
+          });
+        }
+        await repriceAll(tx, { type: 'PriceList', id: priceListId });
+      },
+      { isolationLevel: 'ReadCommitted' },
+    );
 
     await touched();
     return input.items.length;
