@@ -4,8 +4,9 @@ import { MAX_MEDIA_DEPTH, SYSTEM_MEDIA_FOLDERS } from '@shared/constants';
 import type { MediaFolderCreateInput, MediaFolderUpdateInput } from '@shared/schemas/media';
 import type { MediaFolderDto } from '@shared/types/media';
 
-import { runInTransaction } from '../../events/outbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { mediaFolderRepository } from '../../repositories/mediaFolder.repository';
+import { treeGuardRepository } from '../../repositories/treeGuard.repository';
 import { AppError, isAppError } from '../../utils/AppError';
 import {
   assertDepthWithinCap,
@@ -130,28 +131,42 @@ export const mediaFolderService = {
     return toDto(current);
   },
 
+  /**
+   * A-278: a folder made under a parent takes the folder tree's guard and reads the parent inside
+   * it, so a move of the parent beside it cannot leave the new folder on the parent's old path.
+   */
   async create(input: MediaFolderCreateInput): Promise<MediaFolderDto> {
-    const parent = input.parentId ? await mediaFolderRepository.findById(input.parentId) : null;
-    if (input.parentId && !parent) {
-      throw AppError.notFound('Parent folder not found', {
-        parentId: input.parentId,
-        field: 'parentId',
-      });
+    const missingParent = () =>
+      AppError.notFound('Parent folder not found', { parentId: input.parentId, field: 'parentId' });
+    if (input.parentId && !(await mediaFolderRepository.findById(input.parentId))) {
+      throw missingParent();
     }
 
     const slug = await ensureUniqueSlug(mediaFolderRepository, input.slug ?? slugify(input.name));
-    const path = buildPath(parent?.path ?? null, slug);
-    const depth = depthFor(parent?.depth ?? null);
-    assertDepthWithinCap(depth, slug, OPTIONS);
 
-    const row = await mediaFolderRepository.create({
-      name: input.name,
-      slug,
-      parentId: parent?.id ?? null,
-      path,
-      depth,
-      position: input.position ?? 100,
-    });
+    const write = async (client?: Prisma.TransactionClient) => {
+      const parent = input.parentId
+        ? await mediaFolderRepository.findById(input.parentId, client)
+        : null;
+      if (input.parentId && !parent) throw missingParent();
+      const depth = depthFor(parent?.depth ?? null);
+      assertDepthWithinCap(depth, slug, OPTIONS);
+
+      return mediaFolderRepository.create(
+        {
+          name: input.name,
+          slug,
+          parentId: parent?.id ?? null,
+          path: buildPath(parent?.path ?? null, slug),
+          depth,
+          position: input.position ?? 100,
+        },
+        client,
+      );
+    };
+    const row = input.parentId
+      ? await treeGuardRepository.withGuard('mediaFolder', (tx) => write(tx))
+      : await write();
 
     return toDto(row, 0);
   },
@@ -159,12 +174,14 @@ export const mediaFolderService = {
   /**
    * One transaction, under a lock on the folder and on the parent it moves under: every check reads
    * what the lock holds still, and a refusal (404 parent, 409 cycle, 422 depth) leaves the folder
-   * and its subtree as they were.
+   * and its subtree as they were. A-278: a move takes the folder tree's guard before those locks,
+   * so two moves at once read the tree one after the other (a rename or a new position alone does
+   * not: a folder's path is made of slugs, which neither changes).
    */
   async update(id: string, input: MediaFolderUpdateInput): Promise<MediaFolderDto> {
     const parentId = input.parentId === undefined ? undefined : (input.parentId ?? null);
 
-    await runInTransaction(async (tx) => {
+    const write = async (tx: OutboxTx) => {
       await mediaFolderRepository.lock(parentId ? [id, parentId] : [id], tx);
       const row = await mediaFolderRepository.findById(id, tx);
       if (!row) throw AppError.notFound('Media folder not found', { id });
@@ -199,7 +216,9 @@ export const mediaFolderService = {
         tx,
       );
       if (parentId !== undefined) await this.recomputeSubtree(id, tx);
-    });
+    };
+    if (parentId !== undefined) await treeGuardRepository.withGuard('mediaFolder', write);
+    else await runInTransaction(write);
 
     return this.get(id);
   },

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { MAX_MEDIA_DEPTH } from '@shared/constants';
 import { MEDIA_KINDS, MEDIA_ROLES, MEDIA_ROLES_BY_KIND, type MediaKind } from '@shared/enums';
@@ -11,6 +11,9 @@ import { prisma } from '../src/config/prisma';
 import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
 import { mediaFolderService } from '../src/modules/media/mediaFolder.service';
+import { mediaFolderRepository } from '../src/repositories/mediaFolder.repository';
+
+import { hold, raceAgainst } from './helpers/heldRace';
 
 /**
  * The media folder tree (create, nest, move with its subtree, delete only when empty, the folders
@@ -527,6 +530,92 @@ describe('the media folder tree', () => {
 
     expect((await write('delete', `/media-folders/${child.id}`)).status).toBe(404);
     expect((await write('delete', `/media-folders/${parent.id}`)).status).toBe(200);
+  });
+
+  /*
+   * A-278 (S3) - moves of the folder tree beside other writes to it. The move is held part-way (a
+   * spy on its write of the moved folder's own path) while the other write runs, and let go once
+   * the other ended or waits for a lock (`raceAgainst`).
+   */
+  describe('under concurrent moves (A-278)', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    const row = (id: string) => prisma.mediaFolder.findUniqueOrThrow({ where: { id } });
+
+    /** Holds the move of folder `id` as it writes its own new path. */
+    function holdMoveOf(id: string) {
+      const held = hold();
+      const save = mediaFolderRepository.updatePathAndDepth.bind(mediaFolderRepository);
+      vi.spyOn(mediaFolderRepository, 'updatePathAndDepth').mockImplementation(
+        async (folderId, ...rest) => {
+          if (folderId === id) {
+            held.reach();
+            await held.released;
+          }
+          return save(folderId, ...rest);
+        },
+      );
+      return held;
+    }
+
+    /** Every folder's path is its parent's path and its own slug, and none is its own ancestor. */
+    async function expectConsistent(ids: string[]): Promise<void> {
+      for (const id of ids) {
+        const folderRow = await row(id);
+        const parent = folderRow.parentId ? await row(folderRow.parentId) : null;
+        expect(folderRow.path, folderRow.slug).toBe(
+          parent ? `${parent.path}/${folderRow.slug}` : folderRow.slug,
+        );
+        const seen = new Set([folderRow.id]);
+        for (let up = folderRow.parentId; up; up = (await row(up)).parentId) {
+          expect(seen.has(up), `${folderRow.slug} is its own ancestor`).toBe(false);
+          seen.add(up);
+        }
+      }
+    }
+
+    it('refuses the second of two opposite moves: A under B beside B under A leaves no cycle', async () => {
+      const a = await folder('Race Opposite A');
+      const b = await folder('Race Opposite B');
+      const held = holdMoveOf(a.id);
+
+      const first = write('patch', `/media-folders/${a.id}`, { parentId: b.id }).then((r) => r);
+      await held.reached;
+      const second = write('patch', `/media-folders/${b.id}`, { parentId: a.id }).then((r) => r);
+      await raceAgainst(held, [second]);
+      const [moved, refused] = await Promise.all([first, second]);
+
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.error.code).toBe('MEDIA_FOLDER_CYCLE');
+      expect((await row(b.id)).parentId).toBeNull();
+      await expectConsistent([a.id, b.id]);
+    });
+
+    it("builds a folder made under a moving folder on that folder's new path", async () => {
+      const parent = await folder('Race Moving Folder');
+      const target = await folder('Race Folder Target');
+      const held = holdMoveOf(parent.id);
+
+      const moving = write('patch', `/media-folders/${parent.id}`, { parentId: target.id }).then(
+        (r) => r,
+      );
+      await held.reached;
+      const creating = write('post', '/media-folders', {
+        name: `Race Late Folder ${tag}`,
+        parentId: parent.id,
+      }).then((r) => r);
+      await raceAgainst(held, [creating]);
+      const [moved, created] = await Promise.all([moving, creating]);
+
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const late = created.body.data as FolderNode;
+      expect(late.path).toBe(`${target.slug}/${parent.slug}/${late.slug}`);
+      await expectConsistent([target.id, parent.id, late.id]);
+    });
   });
 });
 

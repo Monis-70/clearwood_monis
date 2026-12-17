@@ -94,7 +94,11 @@ X-CSRF-Token: {{csrf}}
 
 { "focalPoint": { "x": 400, "y": -5 } }
 
-### 10. The media folder tree (system folders cannot be renamed or deleted)
+### 10. The media folder tree (system folders cannot be renamed or deleted). A-278: a move
+### (PATCH /admin/media-folders/{id} with parentId) and a folder made under a parent (POST
+### /admin/media-folders with parentId) take the folder tree's guard first, so they run one at a
+### time and read the tree as the last one left it: of two opposite moves the second is 409
+### MEDIA_FOLDER_CYCLE, and a folder made under a moving one is built on its new path.
 GET {{api}}/admin/media-folders
 
 ### 11. Pick a product to attach the asset to

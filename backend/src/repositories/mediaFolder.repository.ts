@@ -55,8 +55,11 @@ export const mediaFolderRepository = {
     }
   },
 
-  create(data: Prisma.MediaFolderUncheckedCreateInput): Promise<MediaFolder> {
-    return prisma.mediaFolder.create({ data });
+  create(
+    data: Prisma.MediaFolderUncheckedCreateInput,
+    client: Client = prisma,
+  ): Promise<MediaFolder> {
+    return client.mediaFolder.create({ data });
   },
 
   update(
