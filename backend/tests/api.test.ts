@@ -15,7 +15,7 @@ const app = createApp();
  * The exact debt count (A-155). Documenting a route lowers it in the same change; adding a route
  * to the debt is a review failure. Prompt 15/16 owns taking it to zero.
  */
-const DEBT_CEILING = 113;
+const DEBT_CEILING = 105;
 
 /** The only routes outside the admin API that may stay undocumented: neither is an API call. */
 const UNDOCUMENTED_INFRA_ROUTES = ['GET /media-signed/*', 'GET /openapi.json'];
@@ -104,6 +104,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/catalog/categories/tree',
       '/api/v1/admin/catalog/categories/{id}',
       '/api/v1/admin/catalog/categories/{id}/attributes/resolved',
+      '/api/v1/admin/catalog/categories/{id}/move',
       '/api/v1/admin/catalog/categories/{id}/products',
       '/api/v1/admin/catalog/categories/{id}/products/reorder',
       '/api/v1/admin/catalog/collections/{id}/products',
@@ -115,6 +116,8 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/catalog/price-adjustments',
       '/api/v1/admin/catalog/price-adjustments/{id}',
       '/api/v1/admin/catalog/products',
+      '/api/v1/admin/catalog/products/{id}/categories',
+      '/api/v1/admin/catalog/products/{id}/duplicate',
       '/api/v1/admin/catalog/products/{id}/publish',
       '/api/v1/admin/catalog/products/{id}/relations',
       '/api/v1/admin/catalog/products/{id}/search-document',
@@ -182,6 +185,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/jobs/{id}',
       '/api/v1/admin/media',
       '/api/v1/admin/media-folders',
+      '/api/v1/admin/media-folders/{id}',
       '/api/v1/admin/media/config',
       '/api/v1/admin/media/upload',
       '/api/v1/admin/media/{id}',
@@ -239,6 +243,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/pricing/tier-prices',
       '/api/v1/admin/pricing/tier-prices/{id}',
       '/api/v1/admin/products/{productId}/media',
+      '/api/v1/admin/products/{productId}/media/reorder',
       '/api/v1/admin/refunds/{id}/approve',
       '/api/v1/admin/refunds/{id}/credit-note',
       '/api/v1/admin/refunds/{id}/execute',

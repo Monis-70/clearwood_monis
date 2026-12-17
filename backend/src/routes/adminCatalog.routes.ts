@@ -250,6 +250,34 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: 'post',
+  path: path('/catalog/categories/{id}/move'),
+  tags: ['Admin catalog'],
+  summary: 'Move a category under another (or to the root), with its whole subtree',
+  description:
+    "A-278: under the category tree's guard, so moves, slug changes and new nodes run one at a " +
+    'time and each checks the tree as the last one left it. A parent that is the category itself ' +
+    'or one of its descendants is 409 CATEGORY_CYCLE (of two opposite moves at once, the second); ' +
+    'past the depth cap, 422 on `parentId`; a stale `version`, 409 STALE_RESOURCE.',
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: categoryMoveSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(adminCategorySchema), 'Moved'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+    409: jsonContent(
+      errorBodySchema,
+      'CATEGORY_CYCLE, CONFLICT (its own parent) or STALE_RESOURCE',
+    ),
+    422: jsonContent(errorBodySchema, 'Past the depth cap, on parentId'),
+  },
+});
+
+registry.registerPath({
   method: 'delete',
   path: path('/catalog/categories/{id}'),
   tags: ['Admin catalog'],
@@ -460,7 +488,81 @@ registry.registerPath({
     ...forbidden,
     ...notFound,
     ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'PRODUCT_DELETED: the product is in the trash (A-098)'),
     422: jsonContent(errorBodySchema, 'PRODUCT_NOT_PUBLISHABLE with an itemised blocker list'),
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/catalog/products'),
+  tags: ['Admin catalog'],
+  summary: 'Create a product (DRAFT)',
+  description:
+    'A-099: the product, its category links (`primaryCategoryId`, `categoryIds`), its ' +
+    'completeness and its announcement are one transaction: a failure leaves no product, so a ' +
+    'retry makes exactly one. An `Idempotency-Key` makes a retry safe. A SKU in use is 409 ' +
+    'CONFLICT on `sku`; a slug a redirect holds for another product is 409 ' +
+    'SLUG_REDIRECT_CONFLICT on `slug`.',
+  request: { body: { content: { 'application/json': { schema: productCreateSchema } } } },
+  responses: {
+    201: jsonContent(successBodySchema(z.record(z.any())), 'The product'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'CONFLICT (sku) or SLUG_REDIRECT_CONFLICT (slug)'),
+    422: jsonContent(errorBodySchema, 'An unknown or service category, or an invalid field'),
+  },
+});
+
+registry.registerPath({
+  method: 'put',
+  path: path('/catalog/products/{id}/categories'),
+  tags: ['Admin catalog'],
+  summary: 'Replace a product\'s categories: exactly one primary, the "All X" buckets added',
+  description:
+    'A-099: the links, the completeness they move and the announcement are one transaction under ' +
+    "the product's lock, READ COMMITTED, so writes on different products never deadlock and a " +
+    'failure changes nothing. A category the product already had keeps its place in that ' +
+    "category's curated order; a new one appends it.",
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: productCategoriesSchema } } },
+  },
+  responses: {
+    200: jsonContent(successBodySchema(z.record(z.any())), 'The product with its categories'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+    422: jsonContent(
+      errorBodySchema,
+      'An unknown category or CATEGORY_NOT_PURCHASABLE (a service category), on its request key',
+    ),
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: path('/catalog/products/{id}/duplicate'),
+  tags: ['Admin catalog'],
+  summary: 'Copy a product as a new DRAFT: configuration, never stock, sales or publish history',
+  description:
+    'A-099: the whole copy, its completeness and its announcement are one transaction, so a ' +
+    'failure leaves no half-copied draft and a retry makes exactly one copy. A `slug` (or the one ' +
+    'made from `name`) that a redirect still holds for another product is 409 ' +
+    'SLUG_REDIRECT_CONFLICT on `slug`, as a create answers it.',
+  request: {
+    params: idParamSchema,
+    body: { content: { 'application/json': { schema: productDuplicateSchema } } },
+  },
+  responses: {
+    201: jsonContent(successBodySchema(z.record(z.any())), 'The copy'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'SLUG_REDIRECT_CONFLICT (slug)'),
   },
 });
 
@@ -554,9 +656,31 @@ registry.registerPath({
     ...commonErrorResponses,
     409: jsonContent(
       errorBodySchema,
-      'STALE_RESOURCE, VARIANT_COMBINATION_EXISTS or WRITE_CONFLICT (retry)',
+      'STALE_RESOURCE, VARIANT_COMBINATION_EXISTS, WRITE_CONFLICT (retry); A-100: ' +
+        'DEFAULT_VARIANT_REQUIRED (switching off or unticking the only variant on sale), ' +
+        'DEFAULT_VARIANT_INACTIVE (isDefault on a switched-off variant)',
     ),
     422: jsonContent(errorBodySchema, 'A value that does not belong to its attribute'),
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: path('/catalog/products/{id}/variants/{variantId}'),
+  tags: ['Admin catalog'],
+  summary: 'Delete a variant (soft)',
+  description:
+    'A-100: deleting the default hands it to the first other variant on sale by position, in ' +
+    'the same transaction; with none left the delete is refused (409 DEFAULT_VARIANT_REQUIRED, ' +
+    'details { productId, variantId, sku }). A variant with reserved stock is 409 VARIANT_RESERVED.',
+  request: { params: variantParams },
+  responses: {
+    200: jsonContent(successBodySchema(z.object({ deleted: z.boolean() })), 'Deleted'),
+    ...unauthorised,
+    ...forbidden,
+    ...notFound,
+    ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'DEFAULT_VARIANT_REQUIRED, VARIANT_RESERVED'),
   },
 });
 
@@ -572,7 +696,10 @@ registry.registerPath({
     ...forbidden,
     ...notFound,
     ...commonErrorResponses,
-    409: jsonContent(errorBodySchema, 'WRITE_CONFLICT (retry)'),
+    409: jsonContent(
+      errorBodySchema,
+      'DEFAULT_VARIANT_INACTIVE (A-100: switch the variant on first) or WRITE_CONFLICT (retry)',
+    ),
   },
 });
 

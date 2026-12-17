@@ -131,6 +131,10 @@ const galleryItemSchema = registry.register(
     lqip: z.string().nullable(),
     url: z.string(),
     deviceTarget: z.string(),
+    kind: z
+      .enum(['IMAGE', 'VIDEO', 'DOCUMENT'])
+      .optional()
+      .describe("BC-74: the file's kind, on every item"),
     attributeValueId: z.string().nullable(),
     variantId: z.string().nullable(),
     sources: z.array(
@@ -352,6 +356,67 @@ registry.registerPath({
   summary: 'The media folder tree',
   responses: {
     200: jsonContent(successBodySchema(z.array(mediaFolderSchema)), 'Folders'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: adminPath('/media-folders'),
+  tags: ['Media'],
+  summary: 'Create a media folder',
+  description:
+    "A-278: a folder made under a parent takes the folder tree's guard and reads the parent " +
+    "inside it, so a move of the parent beside it never leaves it on the parent's old path. A " +
+    'parent that is missing or deleted is 404 on `parentId`; past the depth cap, 422.',
+  request: { body: jsonContent(mediaFolderCreateSchema, 'Folder') },
+  responses: {
+    201: jsonContent(successBodySchema(mediaFolderSchema), 'Created'),
+    ...notFound,
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: adminPath('/media-folders/{id}'),
+  tags: ['Media'],
+  summary: 'Rename, reposition or move a media folder',
+  description:
+    "A move (`parentId`) takes the folder tree's guard (A-278), then locks the folder and its new " +
+    'parent, and moves the whole subtree: a parent missing or deleted is 404 on `parentId`, one ' +
+    'inside its own subtree 409 MEDIA_FOLDER_CYCLE (of two opposite moves at once, the second), ' +
+    'past the depth cap 422. A system folder cannot be renamed or moved (403).',
+  request: { params: idParamSchema, body: jsonContent(mediaFolderUpdateSchema, 'Change') },
+  responses: {
+    200: jsonContent(successBodySchema(mediaFolderSchema), 'The folder'),
+    409: jsonContent(errorBodySchema, 'MEDIA_FOLDER_CYCLE'),
+    ...notFound,
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: adminPath('/products/{productId}/media/reorder'),
+  tags: ['Media'],
+  summary: "Set gallery items' positions",
+  description:
+    'Every item is checked before the first moves, under the product lock. A-261: at most 200 ' +
+    'items (PRODUCT_MEDIA_REORDER_MAX in shared); a longer list is 422 on `items` and moves nothing.',
+  request: {
+    params: productMediaParamsSchema,
+    body: jsonContent(productMediaReorderSchema, 'Positions'),
+  },
+  responses: {
+    200: jsonContent(successBodySchema(z.array(z.record(z.any()))), 'The gallery'),
+    ...notFound,
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,
