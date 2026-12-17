@@ -20,6 +20,7 @@ import { TEXT_MAX_BYTES } from '../../db/columnSizes';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '../../events/outbox';
 import { faqRepository, helpRepository } from '../../repositories/faq.repository';
+import { treeGuardRepository } from '../../repositories/treeGuard.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
@@ -39,18 +40,24 @@ const idList = jsonColumn<string[]>(undefined, 'FAQ/help targets');
 
 /**
  * A-129 - a help write announces the help content (`content.changed`) in its own transaction, so
- * the articles' search documents follow it; the help caches drop after the commit.
+ * the articles' search documents follow it; the help caches drop after the commit. `guarded`
+ * (A-278): a write that sets paths in the help tree (a move, a new slug) takes the tree's guard
+ * first, so such writes run one at a time and each reads the tree as the last one left it.
  */
 function writeHelp<T>(
   aggregate: { type: 'HelpCategory' | 'HelpArticle'; id: string },
   write: (tx: OutboxTx) => Promise<T>,
   options?: RunInTransactionOptions,
+  guarded = false,
 ): Promise<T> {
-  return runInTransaction(async (tx) => {
+  const run = async (tx: OutboxTx) => {
     const result = await write(tx);
     await catalogOutbox.content(tx, aggregate, 'help-write');
     return result;
-  }, options);
+  };
+  return guarded
+    ? treeGuardRepository.withGuard('helpCategory', run, options)
+    : runInTransaction(run, options);
 }
 
 /**
@@ -343,7 +350,8 @@ export const helpService = {
    * new slug, rewrites them all), then the announcement - an article's document shows its
    * category's name. Whatever refuses the edit - a stale version (409), a parent missing or
    * deleted (404), a cycle (409), the depth cap (422) - rolls all of it back: nothing is saved,
-   * moved or announced.
+   * moved or announced. A move or a new slug takes the help tree's guard first (A-278), so two at
+   * once cannot write a branch's paths from what the other has not committed.
    */
   async updateCategory(id: string, input: HelpCategoryUpdateInput) {
     const existing = await helpRepository.findCategory(id);
@@ -373,6 +381,7 @@ export const helpService = {
         }
       },
       LOCKING,
+      moving || renaming,
     );
 
     await cmsCacheService.invalidateHelp();

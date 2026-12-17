@@ -4,12 +4,14 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { catalogOutbox } from '../src/events/catalogOutbox';
 import { helpService } from '../src/modules/cms/faq.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
 import { helpRepository } from '../src/repositories/faq.repository';
 import { updateVersioned } from '../src/repositories/versioned';
 import { AppError } from '../src/utils/AppError';
 
+import { hold, raceAgainst } from './helpers/heldRace';
 import { goLive } from './helpers/livePage';
 
 /**
@@ -571,6 +573,115 @@ describe('help categories can be re-parented', () => {
     expect(middle.body.data.path).toBe('b1-renamed-root/b1-renamed-child');
     expect((await row(leaf.id)).path).toBe('b1-renamed-root/b1-renamed-child/b1-rename-leaf');
     expect((await row(late.id)).path).toBe('b1-renamed-root/b1-rename-late');
+  });
+});
+
+/* ------------------------------------- the help tree under concurrent moves */
+
+/**
+ * A-278 (S3) - moves and renames of the help tree at the same time, through the service (what the
+ * routes call). One side is held part-way while the other runs, and let go once the other ended or
+ * waits for a lock (`raceAgainst`), so the race is decided by the code, never by a timer.
+ */
+describe('the help tree under concurrent moves (A-278)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const category = (slug: string, parentId?: string) =>
+    helpService.createCategory({ name: slug, slug, parentId, position: 0, isActive: true });
+  const row = (id: string) => prisma.helpCategory.findUniqueOrThrow({ where: { id } });
+
+  async function settled<T>(pending: Promise<T>): Promise<{ value: T } | { code: string }> {
+    try {
+      return { value: await pending };
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      return { code: error.code };
+    }
+  }
+
+  /** Every node's path is its parent's path and its own slug, and no node is its own ancestor. */
+  async function expectConsistent(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      const node = await row(id);
+      const parent = node.parentId ? await row(node.parentId) : null;
+      expect(node.path, node.slug).toBe(parent ? `${parent.path}/${node.slug}` : node.slug);
+      const seen = new Set([node.id]);
+      for (let up = node.parentId; up; up = (await row(up)).parentId) {
+        expect(seen.has(up), `${node.slug} is its own ancestor`).toBe(false);
+        seen.add(up);
+      }
+    }
+  }
+
+  it('refuses the second of two opposite moves: A under B beside B under A leaves no cycle', async () => {
+    const a = await category('b1-opposite-a');
+    const b = await category('b1-opposite-b');
+    const held = hold();
+    const announce = catalogOutbox.content.bind(catalogOutbox);
+    vi.spyOn(catalogOutbox, 'content').mockImplementation(async (tx, aggregate, reason) => {
+      if (aggregate.id === a.id) {
+        held.reach();
+        await held.released;
+      }
+      return announce(tx, aggregate, reason);
+    });
+
+    const first = settled(helpService.updateCategory(a.id, { parentId: b.id, version: a.version }));
+    await held.reached;
+    const second = settled(
+      helpService.updateCategory(b.id, { parentId: a.id, version: b.version }),
+    );
+    await raceAgainst(held, [second]);
+
+    expect(await first).toMatchObject({ value: { parentId: b.id } });
+    expect(await second).toEqual({ code: 'HELP_CATEGORY_CYCLE' });
+    expect((await row(b.id)).parentId).toBeNull();
+    await expectConsistent([a.id, b.id]);
+  });
+
+  it("writes a sub-category renamed beside its parent's move under both the new place and the new slug", async () => {
+    const parent = await category('b1-race-parent');
+    const child = await category('b1-race-child', parent.id);
+    const target = await category('b1-race-target');
+    const held = hold();
+    let holding = true;
+    type UpdateCategory = typeof helpRepository.updateCategory;
+    const write: UpdateCategory = helpRepository.updateCategory.bind(helpRepository);
+    // The move holds once it has read the sub-category, before it writes its new path. Typed by
+    // Prisma's client, so stood in for as idempotency.test.ts does.
+    vi.spyOn(helpRepository, 'updateCategory').mockImplementation((async (
+      ...args: Parameters<UpdateCategory>
+    ) => {
+      const [id, data] = args;
+      if (id === child.id && 'path' in data && holding) {
+        holding = false;
+        held.reach();
+        await held.released;
+      }
+      return write(...args);
+    }) as unknown as UpdateCategory);
+
+    const moving = settled(
+      helpService.updateCategory(parent.id, { parentId: target.id, version: parent.version }),
+    );
+    await held.reached;
+    const renaming = settled(
+      helpService.updateCategory(child.id, {
+        slug: 'b1-race-child-renamed',
+        version: child.version,
+      }),
+    );
+    await raceAgainst(held, [renaming]);
+
+    expect(await moving).toMatchObject({ value: { parentId: target.id } });
+    expect(await renaming).toMatchObject({ value: { slug: 'b1-race-child-renamed' } });
+    expect(await row(child.id)).toMatchObject({
+      path: 'b1-race-target/b1-race-parent/b1-race-child-renamed',
+      depth: 2,
+    });
+    await expectConsistent([target.id, parent.id, child.id]);
   });
 });
 
