@@ -855,6 +855,39 @@ came first (the field stays optional until the admin's final pass, Phase 8).
 - **After deploying.** Nothing.
 - **Rollback.** `ALTER TABLE TierPrice DROP COLUMN version` once no release reads or writes it.
 
+## 4an. `20261218025200_cms_page_publication` (production program Phases 4–5, Part G; AUDIT A-052, A-074, A-101, lead decision D3)
+
+Written as `20261208163000_cms_page_publication`; renamed at landing so that it applies after
+`20261217184500_tier_price_version` (R4). Additive: a page's rows become its draft, and customers
+see the revision it points at.
+
+- **`Page`** gets eight columns: `publishedRevisionId` and `scheduledRevisionId`, VARCHAR(64) NULL,
+  with no foreign key (one back to `PageRevision` would make deletes between the two tables cycle);
+  `liveSlug` VARCHAR(191) NULL, unique; `liveTitle` VARCHAR(255); `liveType` VARCHAR(64), indexed;
+  `liveNoIndex` BOOLEAN; `liveAt` DATETIME(3); `scheduledSlug` VARCHAR(191), indexed.
+- **`PageBlock.version`** INT NOT NULL DEFAULT 0, the block's optimistic lock (A-074).
+- **`PageRevision.contentHash`** CHAR(64) `utf8mb4_bin` NULL, the sha256 of the revision's
+  canonical snapshot.
+- **Online safety:** MySQL 8 adds every column in place (`ALGORITHM=INSTANT`) and builds the three indexes online (`LOCK=NONE`). The unique index is built over NULLs only. The previous release reads none of the new columns.
+- **Collation:** `contentHash` is `utf8mb4_bin` and is listed in `src/db/caseSensitiveColumns.ts`.
+- **No data step.** A page with no revision pointer yet is served from its rows, exactly as the previous release served it and by its rule, through the one live read every public read uses. Each such page is logged once at warn.
+  - It gets its live revision, unchanged, from whichever comes first:
+    - the worker's `cms-snapshot-live` job (first run within two minutes of the worker's start, then hourly, 100 pages a run);
+    - the page's first write in this release, which settles it before applying the edit, so the edit waits for a publish;
+    - `npm run cms:snapshot-live --workspace backend`, which settles every page at once.
+- **After deploying:** nothing is required: pages are served from their rows until the worker's `cms-snapshot-live` job (or `npm run cms:snapshot-live`) gives each its live revision.
+- **The previous release on the new schema, during the deploy window.** It reads and writes the rows, and its edits to a live page show at once under it.
+  - The job, the command or the page's first write takes up whatever it published, scheduled or unpublished in that window:
+    - a `published` revision with no content hash, newer than `liveAt`;
+    - a SCHEDULED page with no scheduled revision;
+    - a DRAFT page still carrying pointers.
+  - Until then, a page it republished after its revision was taken still shows that earlier revision. Keep CMS editing quiet during the deploy.
+- **Rollback:**
+  - Reload the previous release; it runs on the new schema.
+  - Before that, publish or discard every page with unpublished changes: the previous release shows the rows, so any draft would go live.
+  - To remove the schema too: `DELETE FROM OutboxEvent WHERE topic = 'page.schedule.due' AND status = 'PENDING'`, then drop the three indexes and the ten columns.
+  - The `cms-snapshot-live` MaintenanceTask row is inert under the previous release. Revisions written meanwhile stay.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by
