@@ -987,6 +987,8 @@ export const productAdminService = {
       });
     }
 
+    // A-099's class: READ COMMITTED (LINKS_WRITE), so deleting the product's relations locks those
+    // rows alone, not the gaps beside them a neighbouring product's new relation falls into.
     await runInTransaction(async (tx) => {
       // F4 (A-170) - a save that names the product's version claims it first: another change made
       // since answers 409 STALE_RESOURCE and nothing is written; the version moves by one.
@@ -1025,7 +1027,7 @@ export const productAdminService = {
         });
       }
       await catalogOutbox.product(tx, productId, 'relations');
-    });
+    }, LINKS_WRITE);
 
     await catalogCacheService.invalidateProduct();
     return this.get(productId);

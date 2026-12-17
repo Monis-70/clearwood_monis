@@ -657,6 +657,50 @@ describe('product relationships', () => {
     expect(plain.status, JSON.stringify(plain.body)).toBe(200);
     expect(plain.body.data.version).toBe(before.version + 1);
   });
+
+  it("saves six products' relations at once with no deadlock: every save answers 200 (A-099's class)", async () => {
+    const home = await category('rel-lock-home');
+    // Made in this order, so their relations sort first, middle, last for each product.
+    const first = await product('rel-lock-first', home.id);
+    const middle = await product('rel-lock-middle', home.id);
+    const last = await product('rel-lock-last', home.id);
+    expect([first.id, middle.id, last.id]).toEqual([first.id, middle.id, last.id].sort());
+    const hosts: Made[] = [];
+    for (let index = 0; index < 6; index += 1) {
+      hosts.push(await product(`rel-lock-host-${index}`, home.id));
+    }
+    for (const owner of hosts) {
+      expect((await put(owner.id, [{ relatedProductId: middle.id, type: 'RELATED' }])).status).toBe(
+        200,
+      );
+    }
+
+    // Each save adds a relation before and after the one it drops: under REPEATABLE READ both
+    // landed in gaps a neighbouring product's delete had locked.
+    const rounds = [[first.id, last.id], [middle.id], [last.id, first.id]];
+    for (const targets of rounds) {
+      const answers = await Promise.all(
+        hosts.map((owner) =>
+          put(
+            owner.id,
+            targets.map((relatedProductId) => ({ relatedProductId, type: 'RELATED' })),
+          ),
+        ),
+      );
+      const refused = answers.filter((answer) => answer.status !== 200);
+      expect(
+        refused.map((answer) => answer.body.error),
+        JSON.stringify(targets),
+      ).toEqual([]);
+    }
+    for (const owner of hosts) {
+      expect(
+        await prisma.productRelation.count({
+          where: { productId: owner.id, relatedProductId: { in: [first.id, last.id] } },
+        }),
+      ).toBe(2);
+    }
+  }, 60_000);
 });
 
 /* ------------------------------------------------ categories and contract work */
