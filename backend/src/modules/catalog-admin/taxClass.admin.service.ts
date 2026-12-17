@@ -53,6 +53,18 @@ export const taxClassAdminService = {
   async update(id: string, input: TaxClassUpdateInput): Promise<TaxClass> {
     const current = await this.get(id);
 
+    // The Part F sweep (class 3, A-273's) - a product with no class of its own is taxed at the
+    // default one: switched off in place, those products would be taxed at whichever active class
+    // the database returned first. Making another class the default moves the flag instead.
+    if (input.isDefault === false && current.isDefault) {
+      throw new AppError(
+        409,
+        'TAX_CLASS_DEFAULT',
+        'Products without a tax class of their own are taxed at this one. Make another tax class the default instead.',
+        { id, code: current.code, name: current.name, field: 'isDefault' },
+      );
+    }
+
     // F3 - the pricing settings name the delivery class by its code: a new code would leave them
     // naming a class that no longer exists. Its name, rate and the rest may still change.
     if (

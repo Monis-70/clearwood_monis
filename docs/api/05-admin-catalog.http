@@ -345,6 +345,16 @@ GET {{api}}/admin/catalog/tax-classes
 DELETE {{api}}/admin/catalog/tax-classes/REPLACE_WITH_THE_DELIVERY_TAX_CLASS_ID
 X-CSRF-Token: {{csrf}}
 
+### 35b. The Part F sweep (A-273's class): the default class (GST_18 in the seed) taxes every product
+### with no class of its own, so `isDefault: false` on it is 409 TAX_CLASS_DEFAULT with `details`
+### `{ id, code, name, field: "isDefault" }`. Make another class the default instead
+### (`isDefault: true` on it), which takes the flag from this one.
+PATCH {{api}}/admin/catalog/tax-classes/REPLACE_WITH_THE_DEFAULT_TAX_CLASS_ID
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "isDefault": false }
+
 ### 36. Delete the demo category with each strategy on throwaway nodes
 DELETE {{api}}/admin/catalog/categories/{{categoryId}}?strategy=REASSIGN_CHILDREN
 X-CSRF-Token: {{csrf}}

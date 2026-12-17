@@ -1104,6 +1104,34 @@ describe('admin pricing CRUD and RBAC', () => {
       await as(superAdmin).delete(url);
     }
   });
+
+  it('refuses to switch the default tax class off in place, and takes any other change (A-273 class)', async () => {
+    const fallback = await prisma.taxClass.findFirstOrThrow({
+      where: { isDefault: true, deletedAt: null },
+    });
+    const url = `/api/v1/admin/catalog/tax-classes/${fallback.id}`;
+
+    try {
+      const refused = await as(superAdmin).patch(url).send({ isDefault: false });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.error).toMatchObject({
+        code: 'TAX_CLASS_DEFAULT',
+        details: { id: fallback.id, code: fallback.code, field: 'isDefault' },
+      });
+      expect(
+        (await prisma.taxClass.findUniqueOrThrow({ where: { id: fallback.id } })).isDefault,
+      ).toBe(true);
+
+      const renamed = await as(superAdmin).patch(url).send({ name: fallback.name });
+      expect(renamed.status, JSON.stringify(renamed.body)).toBe(200);
+      expect(renamed.body.data).toMatchObject({ id: fallback.id, isDefault: true });
+    } finally {
+      // Never leave the file's later quotes without the default they were written against.
+      if (!(await prisma.taxClass.findUniqueOrThrow({ where: { id: fallback.id } })).isDefault) {
+        await as(superAdmin).patch(url).send({ isDefault: true });
+      }
+    }
+  });
 });
 
 describe('generated coupon codes (A-182)', () => {

@@ -1753,7 +1753,11 @@ registry.registerPath({
   path: path('/catalog/tax-classes/{id}'),
   tags: ['Admin catalog'],
   summary: 'Change a tax class',
-  description: `A new \`code\` for the class delivery is taxed at is refused: ${deliveryTaxClass} Its name, rate and the rest may change.`,
+  description:
+    `A new \`code\` for the class delivery is taxed at is refused: ${deliveryTaxClass} ` +
+    '`isDefault: false` on the default class is 409 TAX_CLASS_DEFAULT, `details` `{ id, code, ' +
+    'name, field: "isDefault" }` (the Part F sweep): make another class the default instead, which ' +
+    'moves the flag. Its name, rate and the rest may change.',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: taxClassUpdateSchema } } },
@@ -1763,7 +1767,7 @@ registry.registerPath({
     ...unauthorised,
     ...forbidden,
     ...notFound,
-    409: jsonContent(errorBodySchema, 'TAX_CLASS_IN_USE'),
+    409: jsonContent(errorBodySchema, 'TAX_CLASS_IN_USE or TAX_CLASS_DEFAULT'),
     ...commonErrorResponses,
   },
 });
