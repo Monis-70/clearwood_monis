@@ -293,6 +293,19 @@ X-CSRF-Token: {{csrf}}
   "version": {{newCoupon.response.body.data.version}}
 }
 
+### 16c. The Part F sweep (A-275's class): the coupon a change leaves keeps its value, as on create
+### - a PERCENT coupon needs `valueBp` and a FIXED one `valuePaise` - else 422 VALIDATION_ERROR with
+### `details.field` naming it (valueBp here); a template of POST /admin/pricing/coupons/bulk-generate
+### is judged the same way and nothing is generated.
+PATCH {{api}}/admin/pricing/coupons/{{couponId}}
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{
+  "valueBp": null,
+  "version": {{newCoupon.response.body.data.version}}
+}
+
 ### 17. Re-run the public quote — the cache must already be invalidated
 POST {{api}}/pricing/quote
 Content-Type: application/json

@@ -1150,6 +1150,8 @@ registry.registerPath({
   summary: 'Change a coupon (optimistic locking via `version`)',
   description:
     windowRefusal +
+    ' The coupon a change leaves keeps its value, as on create: a PERCENT coupon needs `valueBp` ' +
+    'and a FIXED one `valuePaise` (422 VALIDATION_ERROR naming it in `details.field`).' +
     ' F1: `isAutoApply` coupons apply on their own to a quote with no code entered, the one ' +
     'that charges least of those the buyer may use.',
   request: {
@@ -1171,7 +1173,10 @@ registry.registerPath({
   path: `${ADMIN_PREFIX}/pricing/coupons/bulk-generate`,
   tags: ['Pricing'],
   summary: 'Generate single-use style coupon codes from a template',
-  description: `Rate-limited; optional \`Idempotency-Key\`. The template's window: ${windowRefusal}`,
+  description:
+    `Rate-limited; optional \`Idempotency-Key\`. The template's window: ${windowRefusal}` +
+    " The template's value, as on create: a PERCENT template needs `valueBp` and a FIXED one " +
+    '`valuePaise` (422 VALIDATION_ERROR naming it in `details.field`; nothing generated).',
   request: { body: { content: { 'application/json': { schema: couponBulkGenerateSchema } } } },
   responses: {
     201: jsonContent(successBodySchema(z.object({ codes: z.array(z.string()) })), 'Generated'),

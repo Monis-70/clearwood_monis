@@ -1413,7 +1413,7 @@ describe('a pricing record that could never apply is refused (A-167 sibling)', (
 
   function expectRefused(
     response: request.Response,
-    field: 'endsAt' | 'maxQty' | 'pricePaise' | 'valuePaise',
+    field: 'endsAt' | 'maxQty' | 'pricePaise' | 'valuePaise' | 'valueBp' | 'minValue' | 'maxValue',
   ): void {
     expect(response.status, JSON.stringify(response.body)).toBe(422);
     expect(response.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: { field } });
@@ -1665,6 +1665,58 @@ describe('a pricing record that could never apply is refused (A-167 sibling)', (
     } finally {
       await as(superAdmin).delete(url);
     }
+  });
+
+  it('refuses a coupon change or a generated batch that leaves a coupon without its value (A-275 class)', async () => {
+    const coupons = `/api/v1/admin/pricing/coupons`;
+    const percent = await as(superAdmin)
+      .post(coupons)
+      .send({ code: unique('VALUE'), name: 'Value probe', type: 'PERCENT', valueBp: 500 });
+    expect(percent.status, JSON.stringify(percent.body)).toBe(201);
+    const fixed = await as(superAdmin)
+      .post(coupons)
+      .send({ code: unique('VALUE'), name: 'Value probe', type: 'FIXED', valuePaise: 50_000 });
+    expect(fixed.status, JSON.stringify(fixed.body)).toBe(201);
+
+    try {
+      expectRefused(
+        await as(superAdmin)
+          .patch(`${coupons}/${percent.body.data.id}`)
+          .send({ valueBp: null, version: percent.body.data.version }),
+        'valueBp',
+      );
+      expectRefused(
+        await as(superAdmin)
+          .patch(`${coupons}/${fixed.body.data.id}`)
+          .send({ valuePaise: null, version: fixed.body.data.version }),
+        'valuePaise',
+      );
+      expect(
+        await prisma.coupon.findUniqueOrThrow({ where: { id: percent.body.data.id } }),
+      ).toMatchObject({ valueBp: 500, version: percent.body.data.version });
+      expect(
+        await prisma.coupon.findUniqueOrThrow({ where: { id: fixed.body.data.id } }),
+      ).toMatchObject({ valuePaise: 50_000, version: fixed.body.data.version });
+
+      // A change that gives it another value stands.
+      const changed = await as(superAdmin)
+        .patch(`${coupons}/${percent.body.data.id}`)
+        .send({ valueBp: 750, version: percent.body.data.version });
+      expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+      expect(changed.body.data.valueBp).toBe(750);
+    } finally {
+      await as(superAdmin).delete(`${coupons}/${percent.body.data.id}`);
+      await as(superAdmin).delete(`${coupons}/${fixed.body.data.id}`);
+    }
+
+    const prefix = unique('V').replace(/_/g, '').slice(0, 12);
+    expectRefused(
+      await as(superAdmin)
+        .post(`${coupons}/bulk-generate`)
+        .send({ prefix, count: 2, template: { name: 'Value probe', type: 'PERCENT' } }),
+      'valueBp',
+    );
+    expect(await prisma.coupon.count({ where: { code: { startsWith: prefix } } })).toBe(0);
   });
 });
 

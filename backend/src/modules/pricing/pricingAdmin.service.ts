@@ -483,6 +483,30 @@ function drawFor(codes: string[], slot: number, prefix: string): string {
   }
 }
 
+/**
+ * The create's value rule (`couponCreateSchema`), judged on the coupon a write leaves (A-275's
+ * class): a PERCENT coupon without `valueBp`, or a FIXED one without `valuePaise`, saves, shows as
+ * active and takes nothing off. On a change, `stored` is the row, so a value the change leaves out
+ * is the stored one. 422 with `details.field`.
+ */
+function assertCouponValue(
+  type: string,
+  input: { valueBp?: number | null; valuePaise?: number | null },
+  stored: { valueBp: number | null; valuePaise: number | null } = {
+    valueBp: null,
+    valuePaise: null,
+  },
+): void {
+  const valueBp = input.valueBp === undefined ? stored.valueBp : input.valueBp;
+  const valuePaise = input.valuePaise === undefined ? stored.valuePaise : input.valuePaise;
+  if (type === 'PERCENT' && valueBp === null) {
+    throw AppError.validation('PERCENT needs valueBp', { field: 'valueBp' });
+  }
+  if (type === 'FIXED' && valuePaise === null) {
+    throw AppError.validation('FIXED needs valuePaise', { field: 'valuePaise' });
+  }
+}
+
 export const couponAdminService = {
   async list(query: CouponListQuery): Promise<PageResult<Coupon>> {
     const now = new Date();
@@ -553,7 +577,9 @@ export const couponAdminService = {
   },
 
   async update(id: string, input: CouponUpdateInput): Promise<Coupon> {
-    assertWindow(input, await this.get(id));
+    const stored = await this.get(id);
+    assertWindow(input, stored);
+    assertCouponValue(stored.type, input, stored);
     const { version, appliesTo, ...rest } = input;
 
     const data: Record<string, unknown> = {};
@@ -585,8 +611,10 @@ export const couponAdminService = {
    * the other's later codes all sort above it, so two batches queue instead of deadlocking.
    */
   async bulkGenerate(input: CouponBulkGenerateInput): Promise<string[]> {
-    // The template is the create shape without its refinement: its window is judged here.
+    // The template is the create shape without its refinement: its window and value are judged
+    // here.
     assertWindow(input.template);
+    assertCouponValue(input.template.type, input.template);
     const codes: string[] = [];
     while (codes.length < input.count) codes.push(drawFor(codes, codes.length, input.prefix));
     codes.sort();
