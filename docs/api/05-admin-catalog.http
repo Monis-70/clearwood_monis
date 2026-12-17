@@ -202,7 +202,11 @@ GET {{api}}/admin/catalog/variants/{{variantId}}/inventory?limit=20
 ### 20. Low stock report
 GET {{api}}/admin/catalog/inventory/low-stock?threshold=3
 
-### 21. Try to publish — 422 with every blocker itemised
+### 21. Try to publish — 422 with every blocker itemised. A-098: the gate and the write that makes
+### the product live run in one transaction under the product's row lock, so an edit that would
+### break the gate either lands first (and is listed here) or waits until the product is live. A
+### product in the trash is 409 PRODUCT_DELETED, details { id } ("Restore this product before
+### publishing it"), and nothing is written; bulk PUBLISH and ACTIVATE answer the same code per id.
 POST {{api}}/admin/catalog/products/{{productId}}/publish
 X-CSRF-Token: {{csrf}}
 

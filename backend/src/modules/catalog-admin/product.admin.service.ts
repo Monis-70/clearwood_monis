@@ -362,10 +362,163 @@ export function toDetailDto(product: ProductForAdmin): AdminProductDetailDto {
   };
 }
 
-async function loadOrThrow(id: string): Promise<ProductForAdmin> {
-  const product = await productRepository.findForAdmin(id);
+async function loadOrThrow(
+  id: string,
+  client: Prisma.TransactionClient = prisma,
+): Promise<ProductForAdmin> {
+  const product = await productRepository.findForAdmin(id, true, client);
   if (!product) throw AppError.notFound('Product not found', { id });
   return product;
+}
+
+/**
+ * A-098 (S3) - the publish gate and the write that makes a product live, in one transaction under
+ * the product's row lock: an edit that would break the gate (a price, a category, a variant, the
+ * trash) either commits first and is seen by the gate, or waits until the product is live. A
+ * product in the trash is refused (409 PRODUCT_DELETED) and nothing is written; one with blockers
+ * keeps them on its row and is refused (422 PRODUCT_NOT_PUBLISHABLE, the blockers listed).
+ * `goLive` writes the product live, in the same transaction.
+ */
+async function publishUnderLock(
+  id: string,
+  action: 'publishing' | 'activating',
+  goLive: (tx: OutboxTx, product: ProductForAdmin) => Promise<void>,
+): Promise<void> {
+  const blockers = await productRepository.withProductLock(id, async (tx) => {
+    const product = await loadOrThrow(id, tx);
+    if (product.deletedAt) {
+      throw new AppError(409, 'PRODUCT_DELETED', `Restore this product before ${action} it`, {
+        id,
+      });
+    }
+
+    const found = await gateOf(product, tx);
+    if (found.length > 0) {
+      await tx.product.update({
+        where: { id },
+        data: { publishBlockersJson: blockersColumn.serialize(found) },
+      });
+      return found;
+    }
+    await goLive(tx, product);
+    return [];
+  });
+
+  if (blockers.length > 0) {
+    throw new AppError(422, 'PRODUCT_NOT_PUBLISHABLE', 'This product cannot be published yet', {
+      productId: id,
+      blockers,
+    });
+  }
+}
+
+/**
+ * Everything that must be true before a product may go live, read with `client` (the publish's own
+ * transaction, under the product's lock). All blockers are collected in one pass so the editor can
+ * fix them together rather than one 422 at a time.
+ */
+async function gateOf(
+  product: ProductForAdmin,
+  client: Prisma.TransactionClient = prisma,
+): Promise<PublishBlockerDto[]> {
+  const blockers: PublishBlockerDto[] = [];
+
+  const add = (code: string, message: string, field?: string, details?: Record<string, unknown>) =>
+    blockers.push({
+      code,
+      message,
+      ...(field ? { field } : {}),
+      ...(details ? { details } : {}),
+    });
+
+  if (await productRepository.skuExists(product.sku, product.id)) {
+    add('DUPLICATE_SKU', `SKU "${product.sku}" is already used by another product`, 'sku');
+  }
+  if (await productRepository.slugExists(product.slug, product.id)) {
+    add('DUPLICATE_SLUG', `Slug "${product.slug}" is already used by another product`, 'slug');
+  }
+
+  if (product.basePricePaise <= 0) {
+    const anyVariantPriced = product.variants.some(
+      (variant) => variant.isActive && (variant.pricePaise ?? 0) > 0,
+    );
+    if (!anyVariantPriced) {
+      add('INVALID_PRICE', 'The effective base price must be greater than zero', 'basePricePaise');
+    }
+  }
+
+  const primary = product.categories.find((row) => row.isPrimary);
+  if (!primary) {
+    add('NO_PRIMARY_CATEGORY', 'Choose a primary category', 'categories');
+  } else {
+    const category = await client.category.findUnique({ where: { id: primary.categoryId } });
+    if (!category || category.deletedAt || !category.isActive) {
+      add(
+        'PRIMARY_CATEGORY_UNAVAILABLE',
+        'The primary category is inactive or deleted',
+        'categories',
+        { categoryId: primary.categoryId },
+      );
+    }
+  }
+
+  if (!product.taxClassId) {
+    add('NO_TAX_CLASS', 'Assign a tax class', 'taxClassId');
+  } else if (product.taxClass && (!product.taxClass.isActive || product.taxClass.deletedAt)) {
+    add('TAX_CLASS_INACTIVE', 'The assigned tax class is inactive', 'taxClassId', {
+      taxClassId: product.taxClassId,
+    });
+  }
+
+  if (product.brandId && product.brand && (!product.brand.isActive || product.brand.deletedAt)) {
+    add('BRAND_INACTIVE', 'The assigned brand is inactive', 'brandId', {
+      brandId: product.brandId,
+    });
+  }
+
+  if (product.productType !== 'SIMPLE') {
+    const active = product.variants.filter((variant) => variant.isActive);
+    if (active.length === 0) {
+      add(
+        'NO_ACTIVE_VARIANT',
+        product.variants.length === 0
+          ? 'Add at least one variant'
+          : 'Every variant is inactive — activate at least one',
+        'variants',
+        { variantCount: product.variants.length },
+      );
+    }
+  }
+
+  // Media must exist AND have finished processing, or the storefront would render a broken image.
+  if (!product.media.some((row) => row.role === 'PRIMARY')) {
+    add('NO_PRIMARY_MEDIA', 'Set a primary image', 'media');
+  }
+  const brokenMedia = product.media.filter(
+    (row) => !row.media || row.media.deletedAt !== null || row.media.status !== 'READY',
+  );
+  if (brokenMedia.length > 0) {
+    add('MEDIA_NOT_READY', 'Some images are missing or still processing', 'media', {
+      mediaIds: brokenMedia.map((row) => row.mediaId),
+    });
+  }
+
+  // Specs must belong to attributes the primary category actually resolves.
+  if (primary && product.attributeValues.length > 0) {
+    const resolved = await categoryAttributeService.resolveForCategory(primary.categoryId);
+    const allowed = new Set(resolved.map((row) => row.id));
+    const foreign = product.attributeValues.filter((row) => !allowed.has(row.attributeId));
+    if (foreign.length > 0) {
+      add(
+        'INVALID_CATEGORY_ATTRIBUTES',
+        'Some specifications do not belong to the primary category',
+        'attributeValues',
+        { attributeIds: [...new Set(foreign.map((row) => row.attributeId))] },
+      );
+    }
+  }
+
+  return blockers;
 }
 
 /**
@@ -839,150 +992,24 @@ export const productAdminService = {
     return this.get(productId);
   },
 
-  /**
-   * Everything that must be true before a product may go live. All blockers are collected in one
-   * pass so the editor can fix them together rather than one 422 at a time.
-   */
+  /** The blockers that would refuse a publish now (`GET .../publish-blockers`). */
   async publishBlockers(productId: string): Promise<PublishBlockerDto[]> {
-    const product = await loadOrThrow(productId);
-    const blockers: PublishBlockerDto[] = [];
-
-    const add = (
-      code: string,
-      message: string,
-      field?: string,
-      details?: Record<string, unknown>,
-    ) =>
-      blockers.push({
-        code,
-        message,
-        ...(field ? { field } : {}),
-        ...(details ? { details } : {}),
-      });
-
-    if (await productRepository.skuExists(product.sku, product.id)) {
-      add('DUPLICATE_SKU', `SKU "${product.sku}" is already used by another product`, 'sku');
-    }
-    if (await productRepository.slugExists(product.slug, product.id)) {
-      add('DUPLICATE_SLUG', `Slug "${product.slug}" is already used by another product`, 'slug');
-    }
-
-    if (product.basePricePaise <= 0) {
-      const anyVariantPriced = product.variants.some(
-        (variant) => variant.isActive && (variant.pricePaise ?? 0) > 0,
-      );
-      if (!anyVariantPriced) {
-        add(
-          'INVALID_PRICE',
-          'The effective base price must be greater than zero',
-          'basePricePaise',
-        );
-      }
-    }
-
-    const primary = product.categories.find((row) => row.isPrimary);
-    if (!primary) {
-      add('NO_PRIMARY_CATEGORY', 'Choose a primary category', 'categories');
-    } else {
-      const category = await prisma.category.findUnique({ where: { id: primary.categoryId } });
-      if (!category || category.deletedAt || !category.isActive) {
-        add(
-          'PRIMARY_CATEGORY_UNAVAILABLE',
-          'The primary category is inactive or deleted',
-          'categories',
-          { categoryId: primary.categoryId },
-        );
-      }
-    }
-
-    if (!product.taxClassId) {
-      add('NO_TAX_CLASS', 'Assign a tax class', 'taxClassId');
-    } else if (product.taxClass && (!product.taxClass.isActive || product.taxClass.deletedAt)) {
-      add('TAX_CLASS_INACTIVE', 'The assigned tax class is inactive', 'taxClassId', {
-        taxClassId: product.taxClassId,
-      });
-    }
-
-    if (product.brandId && product.brand && (!product.brand.isActive || product.brand.deletedAt)) {
-      add('BRAND_INACTIVE', 'The assigned brand is inactive', 'brandId', {
-        brandId: product.brandId,
-      });
-    }
-
-    if (product.productType !== 'SIMPLE') {
-      const active = product.variants.filter((variant) => variant.isActive);
-      if (active.length === 0) {
-        add(
-          'NO_ACTIVE_VARIANT',
-          product.variants.length === 0
-            ? 'Add at least one variant'
-            : 'Every variant is inactive — activate at least one',
-          'variants',
-          { variantCount: product.variants.length },
-        );
-      }
-    }
-
-    // Media must exist AND have finished processing, or the storefront would render a broken image.
-    if (!product.media.some((row) => row.role === 'PRIMARY')) {
-      add('NO_PRIMARY_MEDIA', 'Set a primary image', 'media');
-    }
-    const brokenMedia = product.media.filter(
-      (row) => !row.media || row.media.deletedAt !== null || row.media.status !== 'READY',
-    );
-    if (brokenMedia.length > 0) {
-      add('MEDIA_NOT_READY', 'Some images are missing or still processing', 'media', {
-        mediaIds: brokenMedia.map((row) => row.mediaId),
-      });
-    }
-
-    // Specs must belong to attributes the primary category actually resolves.
-    if (primary && product.attributeValues.length > 0) {
-      const resolved = await categoryAttributeService.resolveForCategory(primary.categoryId);
-      const allowed = new Set(resolved.map((row) => row.id));
-      const foreign = product.attributeValues.filter((row) => !allowed.has(row.attributeId));
-      if (foreign.length > 0) {
-        add(
-          'INVALID_CATEGORY_ATTRIBUTES',
-          'Some specifications do not belong to the primary category',
-          'attributeValues',
-          { attributeIds: [...new Set(foreign.map((row) => row.attributeId))] },
-        );
-      }
-    }
-
-    return blockers;
+    return gateOf(await loadOrThrow(productId));
   },
 
   async publish(id: string, input: ProductPublishInput = {}): Promise<AdminProductDetailDto> {
-    const blockers = await this.publishBlockers(id);
-
-    await prisma.product.update({
-      where: { id },
-      data: { publishBlockersJson: blockersColumn.serialize(blockers) },
-    });
-
-    if (blockers.length > 0) {
-      throw new AppError(422, 'PRODUCT_NOT_PUBLISHABLE', 'This product cannot be published yet', {
-        productId: id,
-        blockers,
-      });
-    }
-
-    // A future publishAt schedules it: ACTIVE now, visible from then (the one visibility rule).
-    // A product published before keeps its date, so republishing never makes it a new arrival (BC-23).
-    const now = new Date();
-    const { publishedAt: previous } = await prisma.product.findUniqueOrThrow({
-      where: { id },
-      select: { publishedAt: true },
-    });
-    const goLive =
-      input.publishAt && input.publishAt.getTime() > now.getTime()
-        ? input.publishAt
-        : previous && previous.getTime() <= now.getTime()
-          ? previous
-          : now;
-    await runInTransaction(async (tx) => {
+    await publishUnderLock(id, 'publishing', async (tx, product) => {
+      // A future publishAt schedules it: ACTIVE now, visible from then (the one visibility rule).
+      // A product published before keeps its date, so republishing never makes it a new arrival
+      // (BC-23).
+      const now = new Date();
+      const previous = product.publishedAt;
+      const goLive =
+        input.publishAt && input.publishAt.getTime() > now.getTime()
+          ? input.publishAt
+          : previous && previous.getTime() <= now.getTime()
+            ? previous
+            : now;
       await tx.product.update({
         where: { id },
         data: {
@@ -1002,37 +1029,14 @@ export const productAdminService = {
   },
 
   /**
-   * Bulk ACTIVATE: the publish gate applies exactly as it does to a single publish - a draft that
-   * was never published would otherwise go live with no image or no price. A product that was
-   * published before keeps its publishedAt (a scheduled one stays scheduled). `announce`: the
-   * batch's reason, written with the activation.
+   * Bulk ACTIVATE: the publish gate applies exactly as it does to a single publish, under the same
+   * lock - a draft that was never published would otherwise go live with no image or no price. A
+   * product that was published before keeps its publishedAt (a scheduled one stays scheduled).
+   * `announce`: the batch's reason, written with the activation.
    */
   async activate(id: string, announce?: string): Promise<void> {
-    const product = await prisma.product.findUnique({
-      where: { id },
-      select: { deletedAt: true, publishedAt: true },
-    });
-    if (!product) throw AppError.notFound('Product not found', { id });
-    if (product.deletedAt) {
-      throw new AppError(409, 'PRODUCT_DELETED', 'Restore this product before activating it', {
-        id,
-      });
-    }
-
-    const blockers = await this.publishBlockers(id);
-    if (blockers.length > 0) {
-      await prisma.product.update({
-        where: { id },
-        data: { publishBlockersJson: blockersColumn.serialize(blockers) },
-      });
-      throw new AppError(422, 'PRODUCT_NOT_PUBLISHABLE', 'This product cannot be published yet', {
-        productId: id,
-        blockers,
-      });
-    }
-
-    const now = new Date();
-    await runInTransaction(async (tx) => {
+    await publishUnderLock(id, 'activating', async (tx, product) => {
+      const now = new Date();
       await tx.product.update({
         where: { id },
         data: {

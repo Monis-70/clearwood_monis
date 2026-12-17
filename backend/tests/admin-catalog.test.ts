@@ -1,11 +1,13 @@
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { passwordService } from '../src/modules/auth/password.service';
+import { productRepository } from '../src/repositories/product.repository';
 
+import { hold, raceAgainst } from './helpers/heldRace';
 import { setStockForVariant } from './helpers/stock';
 
 /**
@@ -566,6 +568,134 @@ describe('publishing', () => {
     expect(first.body.data.completeness.score).toBe(second.body.data.completeness.score);
     expect(first.body.data.completeness.score).toBeGreaterThanOrEqual(0);
     expect(first.body.data.completeness.score).toBeLessThanOrEqual(100);
+  });
+
+  /** A draft nothing blocks: a price, a tax class, a primary category and a READY primary image. */
+  async function publishableProduct(name: string) {
+    const [taxClass, category, media] = await Promise.all([
+      prisma.taxClass.findFirstOrThrow({ where: { isActive: true, deletedAt: null } }),
+      prisma.category.findFirstOrThrow({
+        where: { isActive: true, deletedAt: null, kind: { not: 'SERVICE' } },
+      }),
+      prisma.media.findFirstOrThrow({ where: { status: 'READY', deletedAt: null, kind: 'IMAGE' } }),
+    ]);
+    const product = await createProduct({
+      name,
+      basePricePaise: 1_299_900,
+      taxClassId: taxClass.id,
+      primaryCategoryId: category.id,
+    });
+    await prisma.productMedia.create({
+      data: {
+        productId: product.id,
+        mediaId: media.id,
+        role: 'PRIMARY',
+        primaryMark: true,
+        position: 0,
+      },
+    });
+    // G1: nothing blocks it, so a refusal below is the race's doing.
+    expect(
+      (
+        await as(catalogManager).get(
+          `/api/v1/admin/catalog/products/${product.id}/publish-blockers`,
+        )
+      ).body.data,
+    ).toEqual([]);
+    return product;
+  }
+
+  /** Holds a publish of `productId` after its gate has read the product, before it writes. */
+  function holdPublishAfterItsGate(productId: string) {
+    const held = hold();
+    const slugExists = productRepository.slugExists.bind(productRepository);
+    vi.spyOn(productRepository, 'slugExists').mockImplementation(async (slug, excludeId) => {
+      const taken = await slugExists(slug, excludeId);
+      if (excludeId === productId) {
+        held.reach();
+        await held.released;
+      }
+      return taken;
+    });
+    return held;
+  }
+
+  it('refuses to publish a product in the trash, single or in bulk, and leaves it there (A-098)', async () => {
+    const product = await publishableProduct('Trashed Bench');
+    await as(catalogManager).delete(`/api/v1/admin/catalog/products/${product.id}`).expect(200);
+
+    const single = await as(superAdmin).post(
+      `/api/v1/admin/catalog/products/${product.id}/publish`,
+    );
+    expect(single.status, JSON.stringify(single.body)).toBe(409);
+    expect(single.body.error).toMatchObject({
+      code: 'PRODUCT_DELETED',
+      message: 'Restore this product before publishing it',
+      details: { id: product.id },
+    });
+
+    const bulk = await as(superAdmin)
+      .post('/api/v1/admin/catalog/bulk')
+      .send({ action: 'PUBLISH', ids: [product.id] });
+    expect(bulk.status, JSON.stringify(bulk.body)).toBe(200);
+    expect(bulk.body.data.results).toEqual([
+      expect.objectContaining({ id: product.id, ok: false, code: 'PRODUCT_DELETED' }),
+    ]);
+
+    const row = await prisma.product.findUniqueOrThrow({ where: { id: product.id } });
+    expect(row.deletedAt).not.toBeNull();
+    expect(row).toMatchObject({ status: 'ARCHIVED', publishedAt: null, lastPublishedAt: null });
+  });
+
+  it('never makes a product live as it goes to the trash: the trash waits for the publish (A-098)', async () => {
+    const product = await publishableProduct('Trash Race Bench');
+    const held = holdPublishAfterItsGate(product.id);
+    try {
+      const publishing = as(superAdmin)
+        .post(`/api/v1/admin/catalog/products/${product.id}/publish`)
+        .then((response) => response);
+      await held.reached;
+      const trashing = as(catalogManager)
+        .delete(`/api/v1/admin/catalog/products/${product.id}`)
+        .then((response) => response);
+      await raceAgainst(held, [trashing]);
+      const [published, trashed] = await Promise.all([publishing, trashing]);
+
+      expect(published.status, JSON.stringify(published.body)).toBe(200);
+      expect(trashed.status, JSON.stringify(trashed.body)).toBe(200);
+      const row = await prisma.product.findUniqueOrThrow({ where: { id: product.id } });
+      expect(row.deletedAt).not.toBeNull();
+      // Live, then trashed: never ACTIVE in the trash.
+      expect(row.status).toBe('ARCHIVED');
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('never publishes on a gate an edit has since broken: the edit waits, and finds the product changed (A-098)', async () => {
+    const product = await publishableProduct('Edit Race Bench');
+    const held = holdPublishAfterItsGate(product.id);
+    try {
+      const publishing = as(superAdmin)
+        .post(`/api/v1/admin/catalog/products/${product.id}/publish`)
+        .then((response) => response);
+      await held.reached;
+      // A price of nothing is a blocker (INVALID_PRICE): it must not slip in behind the gate.
+      const editing = as(catalogManager)
+        .patch(`/api/v1/admin/catalog/products/${product.id}`)
+        .send({ basePricePaise: 0, version: product.version })
+        .then((response) => response);
+      await raceAgainst(held, [editing]);
+      const [published, edited] = await Promise.all([publishing, editing]);
+
+      expect(published.status, JSON.stringify(published.body)).toBe(200);
+      expect(edited.status, JSON.stringify(edited.body)).toBe(409);
+      expect(edited.body.error.code).toBe('STALE_RESOURCE');
+      const row = await prisma.product.findUniqueOrThrow({ where: { id: product.id } });
+      expect(row).toMatchObject({ status: 'ACTIVE', basePricePaise: 1_299_900 });
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
 
