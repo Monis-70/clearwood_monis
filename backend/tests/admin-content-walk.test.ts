@@ -190,7 +190,7 @@ describe('a schedule typed in India time (A-082 class)', () => {
     const due = new Date(Math.floor((Date.now() - 120_000) / 60_000) * 60_000);
     const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     process.env.TZ = 'UTC';
-    let scheduled: { scheduledAt: string; expiresAt: string; status: string };
+    let scheduled: { status: string; state: string; liveFrom: string | null; expiresAt: string };
     let live: request.Response;
     try {
       // G1: this process reads a zone-less time as UTC, as the VPS does.
@@ -206,9 +206,11 @@ describe('a schedule typed in India time (A-082 class)', () => {
       process.env.TZ = before;
     }
 
+    // D3: a time already passed goes live at once, from that time - read as India time.
     expect(scheduled).toMatchObject({
-      status: 'SCHEDULED',
-      scheduledAt: due.toISOString(),
+      status: 'PUBLISHED',
+      state: 'LIVE',
+      liveFrom: due.toISOString(),
       // A date-only expiry keeps that whole IST day: the page goes at 00:00 IST on 1 May.
       expiresAt: '2099-04-30T18:30:00.000Z',
     });
