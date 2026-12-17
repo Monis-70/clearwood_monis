@@ -6,6 +6,7 @@ import { prisma } from '../src/config/prisma';
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
 import { catalogOutbox } from '../src/events/catalogOutbox';
 import { passwordService } from '../src/modules/auth/password.service';
+import { categoryRepository } from '../src/repositories/category.repository';
 import { productRepository } from '../src/repositories/product.repository';
 
 import { hold, raceAgainst } from './helpers/heldRace';
@@ -333,6 +334,126 @@ describe('category tree management', () => {
     for (const id of [root.id, child.id, grandchild.id]) {
       expect((await prisma.category.findUniqueOrThrow({ where: { id } })).deletedAt).not.toBeNull();
     }
+  });
+});
+
+/**
+ * A-278 (S3) - moves, renames and new nodes of the category tree at the same time. One write is
+ * held part-way (a spy on a call it makes after its checks) while the other runs; it is let go
+ * once the other has ended or waits for a lock (`raceAgainst`).
+ */
+describe('the category tree under concurrent moves (A-278)', () => {
+  const node = (id: string) => prisma.category.findUniqueOrThrow({ where: { id } });
+  const move = (id: string, parentId: string | null, version: number) =>
+    as(catalogManager)
+      .post(`/api/v1/admin/catalog/categories/${id}/move`)
+      .send({ parentId, version })
+      .then((response) => response);
+
+  /** Holds the move of `id` at its announcement, its last statement before it commits. */
+  function holdMoveOf(id: string) {
+    const held = hold();
+    const announce = catalogOutbox.category.bind(catalogOutbox);
+    vi.spyOn(catalogOutbox, 'category').mockImplementation(async (tx, aggregate, ...rest) => {
+      if (aggregate.id === id && rest[0] === 'tree') {
+        held.reach();
+        await held.released;
+      }
+      return announce(tx, aggregate, ...rest);
+    });
+    return held;
+  }
+
+  /** Every node's path is its parent's path and its own slug, and no node is its own ancestor. */
+  async function expectConsistent(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      const row = await node(id);
+      const parent = row.parentId ? await node(row.parentId) : null;
+      expect(row.path, row.slug).toBe(parent ? `${parent.path}/${row.slug}` : row.slug);
+      expect(row.depth, row.slug).toBe(parent ? parent.depth + 1 : 0);
+      const seen = new Set([row.id]);
+      for (let up = row.parentId; up; up = (await node(up)).parentId) {
+        expect(seen.has(up), `${row.slug} is its own ancestor`).toBe(false);
+        seen.add(up);
+      }
+    }
+  }
+
+  it('refuses the second of two opposite moves: A under B beside B under A leaves no cycle', async () => {
+    const a = await createCategory('Race Opposite A');
+    const b = await createCategory('Race Opposite B');
+    const held = holdMoveOf(a.id);
+
+    const first = move(a.id, b.id, a.version);
+    await held.reached;
+    const second = move(b.id, a.id, b.version);
+    await raceAgainst(held, [second]);
+    const answers = await Promise.all([first, second]);
+
+    expect(answers[0].status, JSON.stringify(answers[0].body)).toBe(200);
+    expect(answers[1].status, JSON.stringify(answers[1].body)).toBe(409);
+    expect(answers[1].body.error.code).toBe('CATEGORY_CYCLE');
+    expect((await node(a.id)).parentId).toBe(b.id);
+    expect((await node(b.id)).parentId).toBeNull();
+    await expectConsistent([a.id, b.id]);
+  });
+
+  it("writes a child renamed beside its parent's move under both the new place and the new slug", async () => {
+    const parent = await createCategory('Race Moving Parent');
+    const child = await createCategory('Race Renamed Child', parent.id);
+    const target = await createCategory('Race Target');
+    const held = hold();
+    let holding = true;
+    const save = categoryRepository.updatePathAndDepth.bind(categoryRepository);
+    // The move holds once it has read the child, before it writes the child's new path.
+    vi.spyOn(categoryRepository, 'updatePathAndDepth').mockImplementation(async (id, ...rest) => {
+      if (id === child.id && holding) {
+        holding = false;
+        held.reach();
+        await held.released;
+      }
+      return save(id, ...rest);
+    });
+
+    const moving = move(parent.id, target.id, parent.version);
+    await held.reached;
+    const renaming = as(catalogManager)
+      .patch(`/api/v1/admin/catalog/categories/${child.id}`)
+      .send({ slug: `${child.slug}-renamed`, version: child.version })
+      .then((response) => response);
+    await raceAgainst(held, [renaming]);
+    const [moved, renamed] = await Promise.all([moving, renaming]);
+
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect(renamed.status, JSON.stringify(renamed.body)).toBe(200);
+    expect(await node(child.id)).toMatchObject({
+      slug: `${child.slug}-renamed`,
+      path: `${target.slug}/${parent.slug}/${child.slug}-renamed`,
+    });
+    await expectConsistent([target.id, parent.id, child.id]);
+  });
+
+  it("builds a node made under a moving parent on the parent's new path", async () => {
+    const parent = await createCategory('Race Parent Of New');
+    const target = await createCategory('Race New Target');
+    const held = holdMoveOf(parent.id);
+
+    const moving = move(parent.id, target.id, parent.version);
+    await held.reached;
+    const creating = as(catalogManager)
+      .post('/api/v1/admin/catalog/categories')
+      .send({ name: 'Race Late Child', parentId: parent.id })
+      .then((response) => response);
+    await raceAgainst(held, [creating]);
+    const [moved, created] = await Promise.all([moving, creating]);
+
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    createdCategoryIds.push(created.body.data.id);
+    expect((await node(created.body.data.id)).path).toBe(
+      `${target.slug}/${parent.slug}/${created.body.data.slug}`,
+    );
+    await expectConsistent([target.id, parent.id, created.body.data.id]);
   });
 });
 

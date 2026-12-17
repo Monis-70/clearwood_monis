@@ -17,9 +17,10 @@ import type {
 
 import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
-import { runInTransaction } from '../../events/outbox';
+import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { categoryRepository } from '../../repositories/category.repository';
 import type { PageResult } from '../../repositories/helpers';
+import { treeGuardRepository } from '../../repositories/treeGuard.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { categoryPathService } from '../../services/categoryPath.service';
 import { AppError } from '../../utils/AppError';
@@ -170,20 +171,27 @@ export const categoryAdminService = {
   },
 
   async create(input: CategoryCreateInput): Promise<AdminCategoryDto> {
-    const parent = input.parentId ? await loadOrThrow(input.parentId) : null;
+    if (input.parentId) await loadOrThrow(input.parentId);
 
     const base = input.slug ? slugify(input.slug) : slugify(input.name);
     const slug = await ensureUniqueSlug(categoryRepository, base);
     await slugRedirectService.assertSlugFree('CATEGORY', slug, null);
 
-    const path = categoryPathService.buildPath(parent?.path ?? null, slug);
-    const depth = categoryPathService.depthFor(parent?.depth ?? null);
-    categoryPathService.assertDepthWithinCap(depth, slug);
+    const position =
+      input.position ?? (await categoryRepository.nextPosition(input.parentId ?? null));
 
-    const position = input.position ?? (await categoryRepository.nextPosition(parent?.id ?? null));
     // A-129: the node and what it announces commit together. A brand-new node has no products, so
-    // no product document mentions it yet.
-    const created = await runInTransaction(async (tx) => {
+    // no product document mentions it yet. A-278: a node under a parent takes the tree's guard and
+    // reads its parent's path inside it, so a move of the parent cannot leave it a stale path.
+    const write = async (tx: OutboxTx) => {
+      const parent = input.parentId ? await categoryRepository.findById(input.parentId, tx) : null;
+      if (input.parentId && !parent) {
+        throw AppError.notFound('Category not found', { id: input.parentId });
+      }
+      const path = categoryPathService.buildPath(parent?.path ?? null, slug);
+      const depth = categoryPathService.depthFor(parent?.depth ?? null);
+      categoryPathService.assertDepthWithinCap(depth, slug);
+
       const row = await categoryRepository.create(
         {
           name: input.name,
@@ -212,7 +220,10 @@ export const categoryAdminService = {
       );
       await catalogOutbox.category(tx, { type: 'Category', id: row.id }, 'tree', []);
       return row;
-    });
+    };
+    const created = input.parentId
+      ? await treeGuardRepository.withGuard('category', write)
+      : await runInTransaction(write);
 
     await syncMediaUsage(created);
     await catalogCacheService.invalidateCategoryTree();
@@ -254,23 +265,21 @@ export const categoryAdminService = {
     }
 
     const slugChanged = slug !== existing.slug;
-    if (slugChanged) {
-      data.slug = slug;
-      data.path = categoryPathService.buildPath(
-        existing.path.split('/').slice(0, -1).join('/') || null,
-        slug,
-      );
-    }
+    if (slugChanged) data.slug = slug;
 
     // The node, its redirect, its subtree's paths and the announcement commit together (A-129).
-    await runInTransaction(async (tx) => {
+    // A-278: a new slug rewrites the paths below it, under the tree's guard, from the tree as the
+    // last move or rename left it (the node's own path included).
+    const write = async (tx: OutboxTx) => {
       await updateVersioned(tx.category, 'Category', id, version, data);
       if (slugChanged) {
         await slugRedirectService.recordSlugChange('CATEGORY', id, existing.slug, slug, tx);
         await categoryPathService.recomputeSubtree(id, tx);
       }
       await catalogOutbox.category(tx, { type: 'Category', id }, 'detail', [id]);
-    });
+    };
+    if (slugChanged) await treeGuardRepository.withGuard('category', write);
+    else await runInTransaction(write);
 
     const updated = await loadOrThrow(id, true);
     await syncMediaUsage(updated, existing);
@@ -279,36 +288,46 @@ export const categoryAdminService = {
     return toAdminDto(updated);
   },
 
-  /** Re-parents a node and recomputes the whole subtree's path/depth in one transaction. */
+  /**
+   * Re-parents a node and recomputes the whole subtree's path/depth in one transaction. A-278: under
+   * the tree's guard, and every check (the parent, a cycle, the depth of the deepest descendant)
+   * reads the tree inside it, so two moves at once cannot both pass on what the other has not
+   * committed (A under B beside B under A): the second sees the first and is refused.
+   */
   async move(id: string, input: CategoryMoveInput): Promise<AdminCategoryDto> {
-    const existing = await loadOrThrow(id);
+    await loadOrThrow(id);
 
     if (input.parentId === id) {
       throw AppError.conflict('A category cannot be its own parent', { id, field: 'parentId' });
     }
+    if (input.parentId) await loadOrThrow(input.parentId);
 
-    const parent = input.parentId ? await loadOrThrow(input.parentId) : null;
-    await categoryPathService.assertNoCycle(id, input.parentId);
+    await treeGuardRepository.withGuard('category', async (tx) => {
+      const existing = await categoryRepository.findById(id, tx);
+      if (!existing) throw AppError.notFound('Category not found', { id });
+      const parent = input.parentId ? await categoryRepository.findById(input.parentId, tx) : null;
+      if (input.parentId && !parent) {
+        throw AppError.notFound('Category not found', { id: input.parentId });
+      }
+      await categoryPathService.assertNoCycle(id, input.parentId, tx);
 
-    const newPath = categoryPathService.buildPath(parent?.path ?? null, existing.slug);
-    const newDepth = categoryPathService.depthFor(parent?.depth ?? null);
-    categoryPathService.assertDepthWithinCap(newDepth, existing.slug);
+      const newPath = categoryPathService.buildPath(parent?.path ?? null, existing.slug);
+      const newDepth = categoryPathService.depthFor(parent?.depth ?? null);
+      categoryPathService.assertDepthWithinCap(newDepth, existing.slug);
 
-    const deepest = await prisma.category.findFirst({
-      where: { path: { startsWith: `${existing.path}/` }, deletedAt: null },
-      orderBy: { depth: 'desc' },
-      select: { depth: true, slug: true },
-    });
+      const deepest = await tx.category.findFirst({
+        where: { path: { startsWith: `${existing.path}/` }, deletedAt: null },
+        orderBy: { depth: 'desc' },
+        select: { depth: true, slug: true },
+      });
+      if (deepest) {
+        const shift = newDepth - existing.depth;
+        categoryPathService.assertDepthWithinCap(deepest.depth + shift, deepest.slug);
+      }
 
-    if (deepest) {
-      const shift = newDepth - existing.depth;
-      categoryPathService.assertDepthWithinCap(deepest.depth + shift, deepest.slug);
-    }
+      const position =
+        input.position ?? (await categoryRepository.nextPosition(input.parentId ?? null, tx));
 
-    const position =
-      input.position ?? (await categoryRepository.nextPosition(input.parentId ?? null));
-
-    await runInTransaction(async (tx) => {
       await updateVersioned(tx.category, 'Category', id, input.version, {
         parentId: input.parentId,
         position,
@@ -442,7 +461,7 @@ export const categoryAdminService = {
    * CASCADE_SOFT       the whole subtree is soft-deleted in one transaction
    */
   async remove(id: string, strategy: DeleteStrategy): Promise<{ deleted: number }> {
-    const category = await loadOrThrow(id);
+    await loadOrThrow(id);
     const impact = await this.deleteImpact(id, strategy);
 
     if (impact.blocked) {
@@ -454,27 +473,30 @@ export const categoryAdminService = {
       );
     }
 
-    let ids = [id];
-    const children =
-      strategy === 'REASSIGN_CHILDREN' ? await categoryRepository.findChildren(id, true) : [];
-
-    if (strategy === 'CASCADE_SOFT') {
-      const descendants = await categoryRepository.findDescendants(category.path);
-      ids = [id, ...descendants.map((row) => row.id)];
-    }
-
     // The re-parenting, the deletes, the paths and the announcement commit together (A-129).
-    await runInTransaction(async (tx) => {
+    // A-278: under the tree's guard, reading the node, its children and its subtree inside it, so
+    // a move into the branch or of the node's parent beside the delete cannot leave a stale path or
+    // a live node under a deleted one.
+    const ids = await treeGuardRepository.withGuard('category', async (tx) => {
+      const node = await categoryRepository.findById(id, tx);
+      if (!node) throw AppError.notFound('Category not found', { id });
+      const children =
+        strategy === 'REASSIGN_CHILDREN' ? await categoryRepository.findChildren(id, true, tx) : [];
+      const removed =
+        strategy === 'CASCADE_SOFT'
+          ? [id, ...(await categoryRepository.findDescendants(node.path, tx)).map((row) => row.id)]
+          : [id];
+
       if (strategy === 'REASSIGN_CHILDREN') {
-        await categoryRepository.reparentChildren(id, category.parentId, tx);
+        await categoryRepository.reparentChildren(id, node.parentId, tx);
       }
 
-      await categoryRepository.softDelete(ids, tx);
+      await categoryRepository.softDelete(removed, tx);
 
       if (strategy === 'REASSIGN_CHILDREN') {
         // Children of a removed ROOT become roots themselves: each subtree's path starts over.
-        if (category.parentId) {
-          await categoryPathService.recomputeSubtree(category.parentId, tx);
+        if (node.parentId) {
+          await categoryPathService.recomputeSubtree(node.parentId, tx);
         } else {
           for (const child of children) await categoryPathService.recomputeSubtree(child.id, tx);
         }
@@ -485,9 +507,10 @@ export const categoryAdminService = {
         tx,
         { type: 'Category', id },
         'tree',
-        [...ids, ...children.map((child) => child.id)],
+        [...removed, ...children.map((child) => child.id)],
         { moved: children.length > 0 },
       );
+      return removed;
     });
 
     await catalogCacheService.invalidateCategoryTree();

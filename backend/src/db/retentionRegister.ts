@@ -166,7 +166,7 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
     model: 'MaintenanceTask',
     class: 'CONFIGURATION',
     retention:
-      'one row per scheduled job, seeded; kept while the job exists; a lease that expired REAPER_STALE_MINUTES (30) ago is cleared',
+      'one row per scheduled job, seeded, and one guard row per materialised-path tree (A-278), made on its first write; kept while the job or tree exists; a lease that expired REAPER_STALE_MINUTES (30) ago is cleared',
     enforcedBy: `${KEPT}; the ${REAPER_JOB} job clears a lease its holder left behind`,
     jobs: [REAPER_JOB],
   },

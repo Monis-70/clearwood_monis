@@ -96,8 +96,8 @@ export const categoryRepository = {
   },
 
   /** Every descendant of a node, found through the materialised path. */
-  findDescendants(path: string): Promise<Category[]> {
-    return prisma.category.findMany({
+  findDescendants(path: string, client: Prisma.TransactionClient = prisma): Promise<Category[]> {
+    return client.category.findMany({
       where: { path: { startsWith: `${path}/` }, ...notDeleted },
       orderBy: [{ depth: 'asc' }, { position: 'asc' }],
     });
@@ -305,8 +305,11 @@ export const categoryRepository = {
     });
   },
 
-  async nextPosition(parentId: string | null): Promise<number> {
-    const last = await prisma.category.findFirst({
+  async nextPosition(
+    parentId: string | null,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<number> {
+    const last = await client.category.findFirst({
       where: { parentId, ...notDeleted },
       orderBy: { position: 'desc' },
       select: { position: true },

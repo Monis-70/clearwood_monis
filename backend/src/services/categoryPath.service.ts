@@ -47,9 +47,16 @@ export const categoryPathService = {
     assertDepthWithinCap(depth, slug, OPTIONS);
   },
 
-  /** A category may not become a descendant of itself. */
-  assertNoCycle(categoryId: string, parentId: string | null): Promise<void> {
-    return assertNoCycle(categoryId, parentId, loadNode, OPTIONS);
+  /**
+   * A category may not become a descendant of itself. `client`: the move's own transaction, so the
+   * ancestors are read as the tree's guard holds them (A-278).
+   */
+  assertNoCycle(
+    categoryId: string,
+    parentId: string | null,
+    client?: Prisma.TransactionClient,
+  ): Promise<void> {
+    return assertNoCycle(categoryId, parentId, client ? loader(client) : loadNode, OPTIONS);
   },
 
   /**
