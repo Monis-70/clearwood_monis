@@ -550,6 +550,80 @@ describe('parallel publishes and edits keep the live revision whole (S1, S3)', (
       }
     }
   });
+
+  it('gives the last place under the block cap to one of five adds sent at once (A-241)', async () => {
+    sequence += 1;
+    const page = expectOk(
+      await as.post('/cms/pages', { slug: `d3-${TAG}-${sequence}`, title: `Capped ${TAG}` }),
+      201,
+    ) as AdminPage;
+    const spacer = BLOCK_REGISTRY.SPACER.defaultConfig as Record<string, unknown>;
+    // One place left: a SPACER has no per-type cap, so only the page's cap can refuse.
+    await prisma.pageBlock.createMany({
+      data: Array.from({ length: env.CMS_MAX_BLOCKS_PER_PAGE - 1 }, (_, position) => ({
+        pageId: page.id,
+        type: 'SPACER',
+        position,
+        configJson: JSON.stringify(spacer),
+      })),
+    });
+    await outbox.settled();
+
+    /**
+     * Transactions waiting for a lock on a Page row in this file's database, read live
+     * (PROJECT_CONTEXT §34). Counted once each: a queue of waiters reports a row per lock ahead.
+     */
+    const pageLockWaits = async (): Promise<number> => {
+      const [row] = await prisma.$queryRaw<{ n: bigint }[]>`
+        SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS n
+        FROM performance_schema.data_lock_waits w
+        JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+        WHERE l.OBJECT_SCHEMA = DATABASE() AND l.OBJECT_NAME = 'Page'`;
+      return Number(row?.n ?? 0);
+    };
+
+    // A transaction of the test's own holds the page row, so the five adds all reach the lock
+    // every block write takes first (`pageService.writeBlocks`) and wait there together, none of
+    // them having counted yet; it lets go once MySQL shows all five waiting. Each then counts
+    // after the one before it has written - the cap is counted under that lock, or it is not.
+    const RACERS = 5;
+    let waiting = 0;
+    let answers: Promise<request.Response[]> | undefined;
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM Page WHERE id = ${page.id} FOR UPDATE`;
+        answers = Promise.all(
+          Array.from({ length: RACERS }, () =>
+            as
+              .post(`/cms/pages/${page.id}/blocks`, { type: 'SPACER', config: spacer })
+              .then((answer) => answer),
+          ),
+        );
+        for (const stop = Date.now() + 10_000; waiting < RACERS && Date.now() < stop;) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          waiting = await pageLockWaits();
+        }
+      },
+      { timeout: 20_000 },
+    );
+    const responses = await answers!;
+
+    expect(waiting).toBe(RACERS);
+    expect(
+      responses.map((response) => response.status).sort(),
+      JSON.stringify(responses.map((response) => response.body.error ?? null)),
+    ).toEqual([201, 422, 422, 422, 422]);
+    for (const refused of responses.filter((response) => response.status === 422)) {
+      expect(refused.body.error).toMatchObject({
+        code: 'VALIDATION_ERROR',
+        message: `A page may hold at most ${env.CMS_MAX_BLOCKS_PER_PAGE} blocks`,
+        details: { max: env.CMS_MAX_BLOCKS_PER_PAGE },
+      });
+    }
+    expect(await prisma.pageBlock.count({ where: { pageId: page.id } })).toBe(
+      env.CMS_MAX_BLOCKS_PER_PAGE,
+    );
+  });
 });
 
 /* ----------------------------------------------------- the post-deploy snapshot */
