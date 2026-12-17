@@ -237,6 +237,7 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
   statutory('AuditLog', '8 years (it records changes to money and statutory records)'),
   statutory('InventoryLedger'),
   statutory('CouponRedemption'),
+  statutory('DiscountRuleRedemption'),
   statutory('OrderSequence', 'one row per numbering series, kept (order numbers have no gaps)'),
   statutory('Order'),
   statutory('OrderItem'),
