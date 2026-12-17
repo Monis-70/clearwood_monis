@@ -4,6 +4,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { catalogEvents } from '../src/events/catalogEvents';
 import { catalogOutbox } from '../src/events/catalogOutbox';
 import { helpService } from '../src/modules/cms/faq.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
@@ -627,6 +628,7 @@ describe('the help tree under concurrent moves (A-278)', () => {
       }
       return announce(tx, aggregate, reason);
     });
+    await catalogEvents.settled();
 
     const first = settled(helpService.updateCategory(a.id, { parentId: b.id, version: a.version }));
     await held.reached;
@@ -662,6 +664,7 @@ describe('the help tree under concurrent moves (A-278)', () => {
       }
       return write(...args);
     }) as unknown as UpdateCategory);
+    await catalogEvents.settled();
 
     const moving = settled(
       helpService.updateCategory(parent.id, { parentId: target.id, version: parent.version }),

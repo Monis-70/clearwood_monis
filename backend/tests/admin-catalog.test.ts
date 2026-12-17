@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
+import { catalogEvents } from '../src/events/catalogEvents';
 import { catalogOutbox } from '../src/events/catalogOutbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import { categoryRepository } from '../src/repositories/category.repository';
@@ -383,6 +384,7 @@ describe('the category tree under concurrent moves (A-278)', () => {
     const a = await createCategory('Race Opposite A');
     const b = await createCategory('Race Opposite B');
     const held = holdMoveOf(a.id);
+    await catalogEvents.settled();
 
     const first = move(a.id, b.id, a.version);
     await held.reached;
@@ -414,6 +416,7 @@ describe('the category tree under concurrent moves (A-278)', () => {
       }
       return save(id, ...rest);
     });
+    await catalogEvents.settled();
 
     const moving = move(parent.id, target.id, parent.version);
     await held.reached;
@@ -437,6 +440,7 @@ describe('the category tree under concurrent moves (A-278)', () => {
     const parent = await createCategory('Race Parent Of New');
     const target = await createCategory('Race New Target');
     const held = holdMoveOf(parent.id);
+    await catalogEvents.settled();
 
     const moving = move(parent.id, target.id, parent.version);
     await held.reached;
@@ -786,6 +790,7 @@ describe('publishing', () => {
   it('never makes a product live as it goes to the trash: the trash waits for the publish (A-098)', async () => {
     const product = await publishableProduct('Trash Race Bench');
     const held = holdPublishAfterItsGate(product.id);
+    await catalogEvents.settled();
     try {
       const publishing = as(superAdmin)
         .post(`/api/v1/admin/catalog/products/${product.id}/publish`)
@@ -811,6 +816,7 @@ describe('publishing', () => {
   it('never publishes on a gate an edit has since broken: the edit waits, and finds the product changed (A-098)', async () => {
     const product = await publishableProduct('Edit Race Bench');
     const held = holdPublishAfterItsGate(product.id);
+    await catalogEvents.settled();
     try {
       const publishing = as(superAdmin)
         .post(`/api/v1/admin/catalog/products/${product.id}/publish`)

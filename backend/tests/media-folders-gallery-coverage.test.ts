@@ -580,6 +580,7 @@ describe('the media folder tree', () => {
       const a = await folder('Race Opposite A');
       const b = await folder('Race Opposite B');
       const held = holdMoveOf(a.id);
+      await catalogEvents.settled();
 
       const first = write('patch', `/media-folders/${a.id}`, { parentId: b.id }).then((r) => r);
       await held.reached;
@@ -598,6 +599,7 @@ describe('the media folder tree', () => {
       const parent = await folder('Race Moving Folder');
       const target = await folder('Race Folder Target');
       const held = holdMoveOf(parent.id);
+      await catalogEvents.settled();
 
       const moving = write('patch', `/media-folders/${parent.id}`, { parentId: target.id }).then(
         (r) => r,

@@ -37,7 +37,9 @@ export async function lockWaits(): Promise<number> {
 
 /**
  * Lets the held write go once every racing call has ended or waits for a lock - and always, even
- * when that is not seen in time, so a held transaction never outlives the test.
+ * when that is not seen in time, so a held transaction never outlives the test. Any lock wait
+ * counts: settle the deliveries of earlier writes (`catalogEvents.settled()`) before the held
+ * write starts, or one of them waiting on it lets it go before the racing call has run.
  */
 export async function raceAgainst(held: Pick<Held, 'release'>, racing: Promise<unknown>[]) {
   let ended = 0;
