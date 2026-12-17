@@ -988,6 +988,11 @@ export const productAdminService = {
     }
 
     await runInTransaction(async (tx) => {
+      // F4 (A-170) - a save that names the product's version claims it first: another change made
+      // since answers 409 STALE_RESOURCE and nothing is written; the version moves by one.
+      if (input.version !== undefined) {
+        await updateVersioned(tx.product, 'Product', productId, input.version, {});
+      }
       await tx.productRelation.deleteMany({ where: { productId } });
       if (input.relations.length > 0) {
         await tx.productRelation.createMany({

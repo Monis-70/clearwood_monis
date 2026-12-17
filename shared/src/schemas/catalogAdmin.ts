@@ -447,6 +447,12 @@ export const productRelationsSchema = z.object({
       }),
     )
     .max(100),
+  /**
+   * F4 (A-170) - the product's `version` as last read: a change made since (to its relations or to
+   * the product itself) answers 409 STALE_RESOURCE, and a save that sends it moves the version.
+   * Optional until the admin's final pass (Phase 8): a save without it is applied as before.
+   */
+  version: versionSchema.optional(),
 });
 
 export const productDuplicateSchema = z.object({

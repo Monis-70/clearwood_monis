@@ -453,6 +453,10 @@ registry.registerPath({
   summary:
     "Replace a product's curated relations (RELATED, SIMILAR, ALTERNATIVE, REPLACEMENT, " +
     'COMPLEMENTARY, FREQUENTLY_BOUGHT, ...), ordered by `position`; SIMILAR is mirrored',
+  description:
+    'F4 (A-170): send the product `version` you read; a change made since (to the product or its ' +
+    'relations) answers 409 STALE_RESOURCE and writes nothing, and a save that sends it moves the ' +
+    'version by one. Optional until the admin final pass (Phase 8).',
   request: {
     params: idParamSchema,
     body: { content: { 'application/json': { schema: productRelationsSchema } } },
@@ -463,6 +467,7 @@ registry.registerPath({
     ...forbidden,
     ...notFound,
     ...commonErrorResponses,
+    409: jsonContent(errorBodySchema, 'STALE_RESOURCE'),
     422: jsonContent(
       errorBodySchema,
       'A self-relation, the same product twice under one type, or an unknown/deleted product',

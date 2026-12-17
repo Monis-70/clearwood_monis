@@ -622,6 +622,41 @@ describe('product relationships', () => {
     expect(after.relationGroups.map((group) => group.type)).toEqual(['ALTERNATIVE']);
     expect(JSON.stringify(after)).not.toContain(b.slug);
   });
+
+  it('takes the product version: of two saves from one version one lands, the other is 409 (F4, A-170)', async () => {
+    const before = await prisma.product.findUniqueOrThrow({ where: { id: c.id } });
+    const save = (relatedProductId: string) =>
+      api()
+        .put(`/admin/catalog/products/${c.id}/relations`)
+        .send({ relations: [{ relatedProductId, type: 'RELATED' }], version: before.version });
+
+    const answers = await Promise.all([save(host.id), save(hidden.id)]);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+    const refused = answers.find((answer) => answer.status === 409)!;
+    expect(refused.body.error).toMatchObject({
+      code: 'STALE_RESOURCE',
+      details: {
+        entity: 'Product',
+        id: c.id,
+        yourVersion: before.version,
+        currentVersion: before.version + 1,
+      },
+    });
+    const landed = answers.find((answer) => answer.status === 200)!;
+    expect(landed.body.data.version).toBe(before.version + 1);
+    // The refused save wrote nothing: the relations are the landed one's alone.
+    expect(
+      await prisma.productRelation.findMany({
+        where: { productId: c.id },
+        select: { relatedProductId: true },
+      }),
+    ).toEqual([{ relatedProductId: landed.body.data.relations[0].relatedProductId }]);
+
+    // A save without a version is applied as before, and leaves the version where it is.
+    const plain = await put(c.id, [{ relatedProductId: host.id, type: 'COMPLEMENTARY' }]);
+    expect(plain.status, JSON.stringify(plain.body)).toBe(200);
+    expect(plain.body.data.version).toBe(before.version + 1);
+  });
 });
 
 /* ------------------------------------------------ categories and contract work */
