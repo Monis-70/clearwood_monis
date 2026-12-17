@@ -1,9 +1,10 @@
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { expectNoInfrastructureFailures, runConcurrently } from './helpers/concurrency';
+import { catalogOutbox } from '../src/events/catalogOutbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import { productRepository } from '../src/repositories/product.repository';
 
@@ -696,6 +697,71 @@ describe('publishing', () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe('a product write of several steps is one transaction (A-099)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Fails a write at its last step, the announcement written in its own transaction. */
+  function failAnnouncing(reason: string): void {
+    const announce = catalogOutbox.product.bind(catalogOutbox);
+    vi.spyOn(catalogOutbox, 'product').mockImplementation(async (tx, productId, why) => {
+      if (why === reason) throw new Error(`injected failure: ${reason}`);
+      return announce(tx, productId, why);
+    });
+  }
+
+  const linksOf = (productId: string) =>
+    prisma.productCategory.findMany({
+      where: { productId },
+      select: { categoryId: true, isPrimary: true, position: true },
+      orderBy: { categoryId: 'asc' },
+    });
+
+  it('leaves no product behind when a create fails at its last step, and a retry makes one', async () => {
+    const body = {
+      sku: `TXN-CREATE-${Date.now()}`,
+      name: 'Half Made Bench',
+      primaryCategoryId: sofasId,
+    };
+
+    failAnnouncing('create');
+    const failed = await as(catalogManager).post('/api/v1/admin/catalog/products').send(body);
+    expect(failed.status, JSON.stringify(failed.body)).toBe(500);
+    expect(await prisma.product.count({ where: { sku: body.sku } })).toBe(0);
+    expect(await prisma.productCategory.count({ where: { product: { sku: body.sku } } })).toBe(0);
+
+    vi.restoreAllMocks();
+    const retried = await as(catalogManager).post('/api/v1/admin/catalog/products').send(body);
+    expect(retried.status, JSON.stringify(retried.body)).toBe(201);
+    createdProductIds.push(retried.body.data.id);
+    expect(await prisma.product.count({ where: { sku: body.sku } })).toBe(1);
+    expect(retried.body.data.primaryCategoryId).toBe(sofasId);
+  });
+
+  it('leaves the links as they were when a categories write fails at its last step', async () => {
+    const product = await createProduct({ name: 'Half Moved Bench', primaryCategoryId: sofasId });
+    const before = await linksOf(product.id);
+    const elsewhere = await prisma.category.findFirstOrThrow({
+      where: {
+        isActive: true,
+        deletedAt: null,
+        kind: 'STANDARD',
+        id: { notIn: before.map((link) => link.categoryId) },
+      },
+    });
+    // G1: the product had links for the write to change.
+    expect(before.some((link) => link.categoryId === sofasId && link.isPrimary)).toBe(true);
+
+    failAnnouncing('categories');
+    const failed = await as(catalogManager)
+      .put(`/api/v1/admin/catalog/products/${product.id}/categories`)
+      .send({ primaryCategoryId: elsewhere.id });
+    expect(failed.status, JSON.stringify(failed.body)).toBe(500);
+    expect(await linksOf(product.id)).toEqual(before);
   });
 });
 

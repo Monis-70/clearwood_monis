@@ -4,7 +4,7 @@ import type { AdminProductListQuery } from '@shared/schemas/catalogAdmin';
 import type { ListQuery } from '@shared/schemas/common';
 
 import { prisma } from '../config/prisma';
-import { runInTransaction, type OutboxTx } from '../events/outbox';
+import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '../events/outbox';
 
 import { notDeleted, orderBy, pageResult, skipTake, type PageResult } from './helpers';
 import { browsableWhere, reachableWhere } from './storefront.repository';
@@ -387,21 +387,29 @@ export const productRepository = {
     return pageResult(items, total, query);
   },
 
-  create(data: Prisma.ProductUncheckedCreateInput): Promise<{ id: string }> {
-    return prisma.product.create({ data, select: { id: true } });
+  create(
+    data: Prisma.ProductUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<{ id: string }> {
+    return client.product.create({ data, select: { id: true } });
   },
 
   /**
    * Runs `work` in a transaction holding the product row lock, so writes that keep a per-product
    * invariant (default variant, primary image, primary category, option combinations) queue up
    * behind each other instead of racing. The unique indexes stay the final guarantee. The
-   * transaction is an outbox one (A-129): what the write announces commits with it.
+   * transaction is an outbox one (A-129): what the write announces commits with it. `options`:
+   * the transaction's own (a write of the product's category links runs READ COMMITTED, A-099).
    */
-  withProductLock<T>(productId: string, work: (tx: OutboxTx) => Promise<T>): Promise<T> {
+  withProductLock<T>(
+    productId: string,
+    work: (tx: OutboxTx) => Promise<T>,
+    options?: RunInTransactionOptions,
+  ): Promise<T> {
     return runInTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM Product WHERE id = ${productId} FOR UPDATE`;
       return work(tx);
-    });
+    }, options);
   },
 
   /** The slug is released (kept in `deletedSlug`) so a new product may use it. */

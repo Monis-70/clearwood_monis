@@ -621,6 +621,46 @@ export async function writeCategoryLinks(
   }
 }
 
+/** A-099 - 404 unless the product exists (in the trash too: its links may still be edited). */
+async function assertProductExists(productId: string): Promise<void> {
+  const product = await prisma.product.findFirst({
+    where: { id: productId },
+    select: { id: true },
+  });
+  if (!product) throw AppError.notFound('Product not found', { id: productId });
+}
+
+/**
+ * The links a categories write asks for: the chosen categories with the "All X" buckets above them,
+ * each live and purchasable, else 422 naming the request key that chose the first one in the way.
+ * Read before the write's transaction, which then only writes.
+ */
+async function resolveCategoryLinks(input: ProductCategoriesInput): Promise<string[]> {
+  const requested = await expandCategorySelection([input.primaryCategoryId, ...input.categoryIds]);
+
+  const found = await prisma.category.findMany({
+    where: { id: { in: requested }, deletedAt: null },
+    select: { id: true, kind: true },
+  });
+  const valid = new Set(found.map((row) => row.id));
+  // The request key that chose a category; an "All X" bucket added here answers for the list.
+  const fieldFor = (categoryId: string): string => {
+    if (categoryId === input.primaryCategoryId) return 'primaryCategoryId';
+    const index = input.categoryIds.indexOf(categoryId);
+    return index < 0 ? 'categoryIds' : `categoryIds.${index}`;
+  };
+
+  const missing = requested.filter((categoryId) => !valid.has(categoryId));
+  if (missing.length > 0) {
+    throw AppError.validation('Unknown category', {
+      categoryIds: missing,
+      field: fieldFor(missing[0]!),
+    });
+  }
+  assertPurchasableCategories(found, fieldFor);
+  return requested;
+}
+
 export const productAdminService = {
   computeCompleteness,
   expandCategorySelection,
@@ -644,45 +684,49 @@ export const productAdminService = {
     await slugRedirectService.assertSlugFree('PRODUCT', slug, null);
 
     const { categoryIds, primaryCategoryId, ...fields } = input;
+    const links = primaryCategoryId
+      ? await resolveCategoryLinks({ primaryCategoryId, categoryIds: categoryIds ?? [] })
+      : [];
 
-    const created = await productRepository.create({
-      ...fields,
-      slug,
-      status: 'DRAFT',
-      subtitle: fields.subtitle ?? null,
-      shortDescription: fields.shortDescription ?? null,
-      description: fields.description ?? null,
-      brandId: fields.brandId ?? null,
-      taxClassId: fields.taxClassId ?? null,
-      compareAtPricePaise: fields.compareAtPricePaise ?? null,
-      costPricePaise: fields.costPricePaise ?? null,
-      leadTimeDays: fields.leadTimeDays ?? null,
-      manufacturingNote: fields.manufacturingNote ?? null,
-      featuredUntil: fields.featuredUntil ?? null,
-      badgeText: fields.badgeText ?? null,
-      badgeColor: fields.badgeColor ?? null,
-      warrantyMonths: fields.warrantyMonths ?? null,
-      careInstructions: fields.careInstructions ?? null,
-      weightGrams: fields.weightGrams ?? null,
-      lengthMm: fields.lengthMm ?? null,
-      widthMm: fields.widthMm ?? null,
-      heightMm: fields.heightMm ?? null,
-      seatHeightMm: fields.seatHeightMm ?? null,
-      maxOrderQty: fields.maxOrderQty ?? null,
-      seoTitle: fields.seoTitle ?? null,
-      seoDescription: fields.seoDescription ?? null,
-      seoKeywords: fields.seoKeywords ?? null,
-      searchKeywords: fields.searchKeywords ?? null,
+    // A-099: the product, its category links, its completeness and its announcement are one
+    // transaction, so a failure anywhere leaves no product behind and a retry makes exactly one.
+    const created = await runInTransaction(async (tx) => {
+      const row = await productRepository.create(
+        {
+          ...fields,
+          slug,
+          status: 'DRAFT',
+          subtitle: fields.subtitle ?? null,
+          shortDescription: fields.shortDescription ?? null,
+          description: fields.description ?? null,
+          brandId: fields.brandId ?? null,
+          taxClassId: fields.taxClassId ?? null,
+          compareAtPricePaise: fields.compareAtPricePaise ?? null,
+          costPricePaise: fields.costPricePaise ?? null,
+          leadTimeDays: fields.leadTimeDays ?? null,
+          manufacturingNote: fields.manufacturingNote ?? null,
+          featuredUntil: fields.featuredUntil ?? null,
+          badgeText: fields.badgeText ?? null,
+          badgeColor: fields.badgeColor ?? null,
+          warrantyMonths: fields.warrantyMonths ?? null,
+          careInstructions: fields.careInstructions ?? null,
+          weightGrams: fields.weightGrams ?? null,
+          lengthMm: fields.lengthMm ?? null,
+          widthMm: fields.widthMm ?? null,
+          heightMm: fields.heightMm ?? null,
+          seatHeightMm: fields.seatHeightMm ?? null,
+          maxOrderQty: fields.maxOrderQty ?? null,
+          seoTitle: fields.seoTitle ?? null,
+          seoDescription: fields.seoDescription ?? null,
+          seoKeywords: fields.seoKeywords ?? null,
+          searchKeywords: fields.searchKeywords ?? null,
+        },
+        tx,
+      );
+      if (primaryCategoryId) await writeCategoryLinks(tx, row.id, links, primaryCategoryId);
+      await completeAndAnnounce(tx, row.id, 'create');
+      return row;
     });
-
-    if (primaryCategoryId) {
-      await this.applyCategories(created.id, {
-        primaryCategoryId,
-        categoryIds: categoryIds ?? [],
-      });
-    }
-
-    await finishWrite(created.id, 'create');
     await catalogCacheService.invalidateProduct();
 
     return this.get(created.id);
@@ -722,14 +766,21 @@ export const productAdminService = {
     return this.get(id);
   },
 
-  /** Exactly one primary category; "All X" buckets are added automatically. */
+  /**
+   * Exactly one primary category; "All X" buckets are added automatically. A-099: the links, the
+   * completeness they move and the announcement commit together, under the product's lock.
+   */
   async setCategories(
     productId: string,
     input: ProductCategoriesInput,
   ): Promise<AdminProductDetailDto> {
-    await this.applyCategories(productId, input);
+    await assertProductExists(productId);
+    const links = await resolveCategoryLinks(input);
 
-    await finishWrite(productId, 'categories');
+    await productRepository.withProductLock(productId, async (tx) => {
+      await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
+      await completeAndAnnounce(tx, productId, 'categories');
+    });
     await catalogCacheService.invalidateProduct();
 
     return this.get(productId);
@@ -745,40 +796,11 @@ export const productAdminService = {
     input: ProductCategoriesInput,
     announce?: string,
   ): Promise<void> {
-    const product = await prisma.product.findFirst({
-      where: { id: productId },
-      select: { id: true },
-    });
-    if (!product) throw AppError.notFound('Product not found', { id: productId });
-
-    const requested = await expandCategorySelection([
-      input.primaryCategoryId,
-      ...input.categoryIds,
-    ]);
-
-    const found = await prisma.category.findMany({
-      where: { id: { in: requested }, deletedAt: null },
-      select: { id: true, kind: true },
-    });
-    const valid = new Set(found.map((row) => row.id));
-    // The request key that chose a category; an "All X" bucket added here answers for the list.
-    const fieldFor = (categoryId: string): string => {
-      if (categoryId === input.primaryCategoryId) return 'primaryCategoryId';
-      const index = input.categoryIds.indexOf(categoryId);
-      return index < 0 ? 'categoryIds' : `categoryIds.${index}`;
-    };
-
-    const missing = requested.filter((categoryId) => !valid.has(categoryId));
-    if (missing.length > 0) {
-      throw AppError.validation('Unknown category', {
-        categoryIds: missing,
-        field: fieldFor(missing[0]!),
-      });
-    }
-    assertPurchasableCategories(found, fieldFor);
+    await assertProductExists(productId);
+    const links = await resolveCategoryLinks(input);
 
     await productRepository.withProductLock(productId, async (tx) => {
-      await writeCategoryLinks(tx, productId, requested, input.primaryCategoryId);
+      await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
       if (announce) await catalogOutbox.product(tx, productId, announce);
     });
   },
