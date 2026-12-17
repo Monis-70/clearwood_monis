@@ -18,6 +18,8 @@ export const DISCOUNT_RULE_USED_UP = 'DISCOUNT_RULE_USED_UP';
  *            placements never deadlock on each other's rules and never both spend a last use.
  *   confirm  when the order is confirmed: the use is kept; no counter moves.
  *   release  on every path that releases the coupon: each RESERVED use goes back exactly once.
+ *            A release that failed after its order closed is tried again by reconciliation's
+ *            orphan step (A-276), as the coupon's slot is (L5).
  *
  * A rule that has no use left is not offered by the next quote (`activeDiscountRules`).
  */

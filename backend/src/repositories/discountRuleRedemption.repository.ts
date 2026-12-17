@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
 
@@ -71,6 +71,21 @@ export const discountRuleRedemptionRepository = {
       select: { id: true, ruleId: true },
       orderBy: { ruleId: 'asc' },
     });
+  },
+
+  /**
+   * A-276 - orders closed in one of `statuses` that still hold a RESERVED use: their release failed
+   * after the close. The oldest use first, a bounded batch; what reconciliation gives back.
+   */
+  async ordersHoldingUsesIn(statuses: readonly string[], limit = 100): Promise<string[]> {
+    const rows = await prisma.$queryRaw<{ orderId: string }[]>`
+      SELECT r.orderId AS orderId
+      FROM DiscountRuleRedemption r JOIN \`Order\` o ON o.id = r.orderId
+      WHERE r.status = 'RESERVED' AND o.status IN (${Prisma.join([...statuses])})
+      GROUP BY r.orderId
+      ORDER BY MIN(r.createdAt) ASC, r.orderId ASC
+      LIMIT ${limit}`;
+    return rows.map((row) => row.orderId);
   },
 
   /** RESERVED to RELEASED once; only the write that made that change hands the use back. */

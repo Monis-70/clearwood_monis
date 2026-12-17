@@ -5,6 +5,7 @@ import { env, splitEnabled } from '../../config/env';
 import { payment as paymentDriver } from '../../container';
 import type { OrderCapturePolicy, ProviderPayment } from '../../drivers/payment/payment.driver';
 import { JobLeaseLostError, JobTimeoutError } from '../../jobs/jobRunner';
+import { discountRuleRedemptionRepository } from '../../repositories/discountRuleRedemption.repository';
 import {
   CANCELLATION_REFUND_SUFFIX,
   orderRepository,
@@ -28,6 +29,7 @@ import { paymentAdminService } from '../payments/paymentAdmin.service';
 import { refundStatusFromProvider } from '../payments/paymentStates';
 import { splitService } from '../payments/split/split.service';
 import { couponRedemptionService } from '../pricing/coupon.redemption.service';
+import { discountRuleRedemptionService } from '../pricing/discountRuleRedemption.service';
 
 import { checkoutService, type ConfirmationOutcome } from './checkout.service';
 import { runFollowUpNow } from './orderFollowUp.service';
@@ -283,6 +285,23 @@ export const reconciliationService = {
             logger.error(
               { err: error, redemptionId: hold.id, orderId: hold.orderId },
               'a coupon slot a closed order holds could not be given back; tried again next run',
+            ),
+          );
+      }
+
+      // A-276 - and so do the uses of discount rules a closed order still holds (F2): each goes
+      // back once, through the RESERVED → RELEASED write, so a limited rule never loses a use.
+      for (const orderId of await discountRuleRedemptionRepository.ordersHoldingUsesIn(
+        RELEASING_STATUSES,
+        limit,
+      )) {
+        await keepAlive();
+        await discountRuleRedemptionService
+          .release(orderId)
+          .catch((error: unknown) =>
+            logger.error(
+              { err: error, orderId },
+              'the discount rule uses a closed order holds could not be given back; tried again next run',
             ),
           );
       }

@@ -1206,7 +1206,8 @@ export const checkoutService = {
   /**
    * The order's coupon slot and the uses of its discount rules (F2) settle together, on every path
    * that confirms or lets go of the order: kept on confirmation, handed back exactly once on
-   * release. One that fails is logged; the other still settles.
+   * release. One that fails is logged; the other still settles. What a closed order still holds
+   * after a failed release, reconciliation's orphan step gives back (L5, A-276).
    */
   async settleDiscounts(order: OrderWithDetail, action: 'CONFIRM' | 'RELEASE'): Promise<void> {
     await (

@@ -20,6 +20,7 @@ import { orderFollowUpService } from '../src/modules/orders/orderFollowUp.servic
 import { reconciliationService } from '../src/modules/orders/reconciliation.service';
 import { DEFAULT_CANCELLATION_WINDOW_HOURS } from '../src/modules/payments/paymentSettings.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
+import { discountRuleRedemptionService } from '../src/modules/pricing/discountRuleRedemption.service';
 import { checkoutSessionRepository, orderRepository } from '../src/repositories/order.repository';
 import { splitAllocationRepository } from '../src/repositories/payment.repository';
 import { settingService } from '../src/services/setting.service';
@@ -2060,6 +2061,59 @@ describe('the uses of an automatic discount rule (F2)', () => {
       expect(await usesOf(rule.id)).toStrictEqual([
         [paid.body.data.orderId, 'CONFIRMED'],
         [unpaid.body.data.orderId, 'RELEASED'],
+      ]);
+    } finally {
+      await retire(rule.id);
+    }
+  });
+
+  it("gives a closed order's rule use back at the next reconciliation when its release failed (A-276, S2)", async () => {
+    const rule = await ruleFor('ORPHANRULE', 1, 10_000);
+    const quote = () =>
+      request(app)
+        .post(`${API}/pricing/quote`)
+        .send({ items: [{ slug: 'atithi-visitor-chair', qty: 1 }] });
+    try {
+      const ready = await readySession('atithi-visitor-chair');
+      expect(ready.session.breakdown.appliedRuleIds).toContain(rule.id);
+      const placed = await place(ready.shopper, ready.session.id, 'RAZORPAY');
+      expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+      const orderId = placed.body.data.orderId as string;
+      expect(await usedCountOf(rule.id)).toBe(1);
+
+      // The shopper gives up, and the database refuses the release of the rule's use.
+      vi.spyOn(discountRuleRedemptionService, 'release').mockRejectedValueOnce(
+        new Error('Lock wait timeout exceeded; try restarting transaction'),
+      );
+      const abandoned = await ready.shopper.post(`/checkout/${ready.session.id}/abandon`, {});
+      expect(abandoned.status, JSON.stringify(abandoned.body)).toBe(200);
+      expect((await prisma.order.findUniqueOrThrow({ where: { id: orderId } })).status).toBe(
+        'PAYMENT_FAILED',
+      );
+      expect(await usesOf(rule.id)).toStrictEqual([[orderId, 'RESERVED']]);
+      // The closed order still holds the rule's one use, so no quote offers it.
+      const held = await quote();
+      expect(held.status, JSON.stringify(held.body)).toBe(200);
+      expect(held.body.data.appliedRuleIds).not.toContain(rule.id);
+
+      await reconciliationService.run();
+
+      expect(await usesOf(rule.id)).toStrictEqual([[orderId, 'RELEASED']]);
+      expect(await usedCountOf(rule.id)).toBe(0);
+      const offered = await quote();
+      expect(offered.status, JSON.stringify(offered.body)).toBe(200);
+      expect(offered.body.data.appliedRuleIds).toContain(rule.id);
+
+      // The rule applies again: the next order takes the use it got back, and only once.
+      const next = await readySession('atithi-visitor-chair');
+      expect(next.session.breakdown.appliedRuleIds).toContain(rule.id);
+      const placedNext = await place(next.shopper, next.session.id, 'RAZORPAY');
+      expect(placedNext.status, JSON.stringify(placedNext.body)).toBe(201);
+      await reconciliationService.run();
+      expect(await usedCountOf(rule.id)).toBe(1);
+      expect(await usesOf(rule.id)).toStrictEqual([
+        [orderId, 'RELEASED'],
+        [placedNext.body.data.orderId, 'RESERVED'],
       ]);
     } finally {
       await retire(rule.id);
