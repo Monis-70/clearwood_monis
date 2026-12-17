@@ -118,13 +118,20 @@ async function handOverDefault(
   });
 }
 
-/** A-100 - a switched-off variant cannot be the default: a shopper could never buy it. */
-function inactiveDefault(variant: { id: string; sku: string }): AppError {
+/**
+ * A-100 - a switched-off variant cannot be the default: a shopper could never buy it. `id` is
+ * absent for a variant being created.
+ */
+function inactiveDefault(variant: { id?: string; sku: string }): AppError {
   return new AppError(
     409,
     'DEFAULT_VARIANT_INACTIVE',
     'Switch this variant on before you make it the default',
-    { variantId: variant.id, sku: variant.sku, field: 'isDefault' },
+    {
+      ...(variant.id ? { variantId: variant.id } : {}),
+      sku: variant.sku,
+      field: 'isDefault',
+    },
   );
 }
 
@@ -293,6 +300,8 @@ export const variantAdminService = {
     if (!product) throw AppError.notFound('Product not found', { productId });
 
     const sku = await nextFreeVariantSku(input.sku ?? `${product.sku}-V`);
+    // A-100 - made the default switched off, it would take the mark from one a shopper can buy.
+    if (input.isDefault && !input.isActive) throw inactiveDefault({ sku });
     const pairs: OptionPair[] = input.attributeValues.map((row) => ({
       attributeId: row.attributeId,
       attributeValueId: row.attributeValueId,

@@ -633,7 +633,11 @@ registry.registerPath({
     ...forbidden,
     ...notFound,
     ...commonErrorResponses,
-    409: jsonContent(errorBodySchema, 'VARIANT_COMBINATION_EXISTS or WRITE_CONFLICT (retry)'),
+    409: jsonContent(
+      errorBodySchema,
+      'VARIANT_COMBINATION_EXISTS, WRITE_CONFLICT (retry), or DEFAULT_VARIANT_INACTIVE (A-100: ' +
+        'isDefault with isActive false; details { sku, field: "isDefault" })',
+    ),
     422: jsonContent(errorBodySchema, 'A value that does not belong to its attribute'),
   },
 });

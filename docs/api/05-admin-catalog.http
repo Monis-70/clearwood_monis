@@ -180,9 +180,10 @@ X-CSRF-Token: {{csrf}}
 ### isActive false) or unticking (isDefault false) the default hands it to the first other variant
 ### on sale by position, in the same transaction; with none left it is refused, 409
 ### DEFAULT_VARIANT_REQUIRED, details { productId, variantId, sku, field? }, and nothing changes. A
-### switched-off variant cannot be made the default (here or by PATCH isDefault true): 409
-### DEFAULT_VARIANT_INACTIVE, details { variantId, sku, field: "isDefault" }. An add to cart without
-### a variant lands on the default while it is on sale, else on the first variant on sale.
+### switched-off variant cannot be made the default (here, by PATCH isDefault true, or created with
+### isDefault true and isActive false): 409 DEFAULT_VARIANT_INACTIVE, details { variantId, sku,
+### field: "isDefault" } (no variantId for a create). An add to cart without a variant lands on the
+### default while it is on sale, else on the first variant on sale.
 POST {{api}}/admin/catalog/products/{{productId}}/variants/{{variantId}}/set-default
 X-CSRF-Token: {{csrf}}
 

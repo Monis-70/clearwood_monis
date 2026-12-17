@@ -2428,6 +2428,23 @@ describe('a product keeps a default variant a shopper can buy (A-100)', () => {
     expect(await variant(product.variantB)).toMatchObject({ isDefault: false });
   });
 
+  it('refuses a new variant made the default switched off, and keeps the default on sale', async () => {
+    const product = await disposableProduct('a100-new-off');
+    const sku = `CART-A100-NEW-${Math.random().toString(36).slice(2, 8)}`.toUpperCase();
+
+    const refused = await as(catalogManager)
+      .post(`${API}/admin/catalog/products/${product.id}/variants`)
+      .send({ sku, isDefault: true, isActive: false });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error).toMatchObject({
+      code: 'DEFAULT_VARIANT_INACTIVE',
+      details: { sku, field: 'isDefault' },
+    });
+    expect(await prisma.productVariant.count({ where: { sku } })).toBe(0);
+    expect(await variant(product.variantA)).toMatchObject({ isDefault: true, defaultMark: true });
+    expect(await addedVariant(product.id)).toBe(product.variantA);
+  });
+
   it('lands on the first variant on sale when an older row left the default switched off', async () => {
     const product = await disposableProduct('a100-legacy');
     // As an import or a row from before this rule could leave it.
