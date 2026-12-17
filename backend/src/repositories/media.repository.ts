@@ -8,6 +8,14 @@ import { notDeleted, orderBy, pageResult, skipTake, type PageResult } from './he
 
 const SORTABLE = ['originalName', 'sizeBytes', 'usageCount', 'createdAt', 'updatedAt'] as const;
 
+/**
+ * An asset's renditions are written under its Media row's lock (each writer takes it first) and
+ * READ COMMITTED: under REPEATABLE READ, clearing the renditions of an asset that has none locked
+ * the gap new ones go into, so two uploads of different images at once deadlocked on each other's
+ * gap and one answered 409 WRITE_CONFLICT (S3, A-055 class).
+ */
+const RENDITION_WRITE = { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted };
+
 /** One media row per requested rendition (or one with null variant columns when it has none). */
 export interface PublicImageRow {
   id: string;
@@ -240,7 +248,7 @@ export const mediaRepository = {
         });
       }
       return replaced.map((variant) => variant.path);
-    });
+    }, RENDITION_WRITE);
   },
 
   /** An upload attempt failed: FAILED with the reason, only while the attempt holds the row. */
@@ -311,7 +319,7 @@ export const mediaRepository = {
         select: { path: true },
       });
       return new Set(recorded.map((variant) => variant.path));
-    });
+    }, RENDITION_WRITE);
   },
 
   async list(query: MediaListQuery): Promise<PageResult<MediaWithVariants>> {

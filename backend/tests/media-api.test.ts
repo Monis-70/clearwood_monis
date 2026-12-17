@@ -544,6 +544,49 @@ describe('a failed upload never poisons de-duplication (A-055)', () => {
     const rows = await rowsOf(bytes);
     expect(rows.map((row) => row.status)).toEqual(['READY']);
   });
+
+  it('lands two different images uploaded at the same moment, each with its renditions (S3, A-055 class)', async () => {
+    // A transaction of the test's own holds the gap new renditions are written into, so the
+    // uploads reach their last write and wait there; it lets go once both wait, or 3 s after the
+    // first does (read from performance_schema, which is live), and the two writes meet - the
+    // admin's two files in one drop, at the worst moment.
+    let seen = 0;
+    let both: Promise<request.Response[]> | undefined;
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM MediaVariant WHERE mediaId = 'zzzzzzzzzzzzzzzzzzzzzzzz' FOR UPDATE`;
+        both = Promise.all([
+          uploadBytes(await png(640, 480, '#1F4E5F'), 'pair-teal.png'),
+          uploadBytes(await png(640, 480, '#8A5A44'), 'pair-walnut.png'),
+        ]);
+        let firstAt = -1;
+        for (let poll = 0; poll < 150 && seen < 2; poll += 1) {
+          if (firstAt >= 0 && poll - firstAt >= 30) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          const [row] = await tx.$queryRaw<{ n: bigint }[]>`
+            SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w
+            JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+            WHERE l.OBJECT_SCHEMA = DATABASE() AND l.OBJECT_NAME = 'MediaVariant'`;
+          const waiting = Number(row?.n ?? 0);
+          if (waiting > 0 && firstAt < 0) firstAt = poll;
+          seen = Math.max(seen, waiting);
+        }
+      },
+      { timeout: 30_000 },
+    );
+    const answers = await both!;
+
+    expect(seen).toBeGreaterThanOrEqual(1);
+    expect(
+      answers.map((answer) => answer.status),
+      JSON.stringify(answers.map((answer) => answer.body)),
+    ).toEqual([201, 201]);
+    for (const answer of answers) {
+      const media = answer.body.data.uploaded[0].media as { id: string; status: string };
+      expect(media.status).toBe('READY');
+      expect(await prisma.mediaVariant.count({ where: { mediaId: media.id } })).toBeGreaterThan(0);
+    }
+  });
 });
 
 describe('metadata, usage and deletion', () => {
