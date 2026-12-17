@@ -6,9 +6,12 @@ import type { NotificationLogQuery } from '@shared/schemas/fulfilment';
 
 import { prisma } from '../config/prisma';
 
-import { pageResult, skipTake } from './helpers';
+import { orderBy, pageResult, skipTake } from './helpers';
 
 /** R1 — documents, numbering and notification logs reach Prisma only through this file. */
+
+/** H2 (A-106): what the notification log sorts by; otherwise the newest first. */
+const NOTIFICATION_LOG_SORTS = ['createdAt', 'sentAt', 'event', 'channel', 'status'] as const;
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
@@ -278,7 +281,7 @@ export const notificationRepository = {
     const [items, total] = await Promise.all([
       prisma.notificationLog.findMany({
         where,
-        orderBy: { createdAt: 'desc' },
+        orderBy: orderBy(query.sort, query.order, NOTIFICATION_LOG_SORTS, [{ createdAt: 'desc' }]),
         ...skipTake(query),
       }),
       prisma.notificationLog.count({ where }),

@@ -33,7 +33,13 @@ import { INT_MAX, INT_MIN } from '../../../db/columnSizes';
 import { catalogOutbox } from '../../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../../events/outbox';
 import { JobLeaseLostError } from '../../../jobs/jobRunner';
-import { notDeleted, pageResult, skipTake, type PageResult } from '../../../repositories/helpers';
+import {
+  notDeleted,
+  orderBy,
+  pageResult,
+  skipTake,
+  type PageResult,
+} from '../../../repositories/helpers';
 import { stuckWorkRepository } from '../../../repositories/lifecycle.repository';
 import type { RuleTarget } from '../../../repositories/priceSchedule.repository';
 import { categoryPathService } from '../../../services/categoryPath.service';
@@ -71,6 +77,9 @@ const errorsColumn = jsonColumn<ImportRowErrorDto[]>(undefined, 'ImportJob.error
 const summaryColumn = jsonColumn<Record<string, number>>(undefined, 'ImportJob.summaryJson');
 
 const checksumOf = (buffer: Buffer): string => createHash('sha256').update(buffer).digest('hex');
+
+/** H2 (A-106): what the import job list sorts by; otherwise the newest first. */
+const IMPORT_JOB_SORTS = ['createdAt', 'startedAt', 'finishedAt', 'entity', 'status'] as const;
 
 /** The only tables an import may ever touch. */
 export const IMPORT_PERMISSIONS: Record<ImportEntity, Permission[]> = {
@@ -1530,7 +1539,10 @@ export const importService = {
       prisma.importJob.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        orderBy: orderBy(query.sort, query.order, IMPORT_JOB_SORTS, [
+          { createdAt: 'desc' },
+          { id: 'desc' },
+        ]),
       }),
       prisma.importJob.count(args),
     ]);

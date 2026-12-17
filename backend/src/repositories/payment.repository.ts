@@ -20,6 +20,9 @@ import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 /** R1 — the payment ledger reaches Prisma only through this file. */
 
+/** H2 (A-106): what the webhook list sorts by; otherwise the latest received first. */
+const WEBHOOK_SORTS = ['receivedAt', 'processedAt', 'eventType', 'status', 'attempts'] as const;
+
 export const paymentRepository = {
   findById(id: string) {
     return prisma.payment.findUnique({ where: { id }, include: { transfers: true } });
@@ -1263,7 +1266,7 @@ export const webhookEventRepository = {
     const [items, total] = await Promise.all([
       prisma.webhookEvent.findMany({
         where,
-        orderBy: [{ receivedAt: 'desc' }],
+        orderBy: orderBy(query.sort, query.order, WEBHOOK_SORTS, [{ receivedAt: 'desc' }]),
         ...skipTake(query),
       }),
       prisma.webhookEvent.count({ where }),

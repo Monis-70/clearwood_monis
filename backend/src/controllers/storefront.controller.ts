@@ -167,7 +167,10 @@ export const storefrontController = {
     ok(res, facets);
   },
 
-  /** The four curated strips every storefront home page needs. */
+  /**
+   * The four curated strips every storefront home page needs. Each has its own order unless the
+   * caller names one (H2, A-106: a `sort` that is validated is never ignored).
+   */
   curated(preset: 'new-arrivals' | 'best-sellers' | 'deals' | 'featured') {
     return async (req: Request, res: Response): Promise<void> => {
       const base = req.query as unknown as StorefrontListQuery;
@@ -175,10 +178,10 @@ export const storefrontController = {
       const query: StorefrontListQuery = {
         ...base,
         includeFacets: false,
-        ...(preset === 'new-arrivals' ? { isNewArrival: true, sort: 'NEWEST' as const } : {}),
-        ...(preset === 'best-sellers' ? { sort: 'BEST_SELLING' as const } : {}),
-        ...(preset === 'deals' ? { onSale: true, sort: 'POPULARITY' as const } : {}),
-        ...(preset === 'featured' ? { isFeatured: true, sort: 'CURATED' as const } : {}),
+        ...(preset === 'new-arrivals' ? { isNewArrival: true, sort: base.sort ?? 'NEWEST' } : {}),
+        ...(preset === 'best-sellers' ? { sort: base.sort ?? 'BEST_SELLING' } : {}),
+        ...(preset === 'deals' ? { onSale: true, sort: base.sort ?? 'POPULARITY' } : {}),
+        ...(preset === 'featured' ? { isFeatured: true, sort: base.sort ?? 'CURATED' } : {}),
       };
 
       const result = await storefrontFacade.listProducts(query, identityOf(req));

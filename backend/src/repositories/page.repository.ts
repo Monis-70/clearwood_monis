@@ -2,9 +2,20 @@ import { Prisma } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
 
-import { pageResult, skipTake, type PageResult } from './helpers';
+import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 /** R1 — pages, blocks and revisions reach Prisma only through this file. */
+
+/** H2 (A-106): what the admin's page list sorts by; otherwise the latest changed first. */
+const PAGE_SORTS = [
+  'title',
+  'slug',
+  'type',
+  'status',
+  'publishedAt',
+  'createdAt',
+  'updatedAt',
+] as const;
 
 type Client = Prisma.TransactionClient | typeof prisma;
 
@@ -300,7 +311,7 @@ export const pageRepository = {
       prisma.page.findMany({
         where,
         include: withBlocks,
-        orderBy: { updatedAt: 'desc' },
+        orderBy: orderBy(query.sort, query.order, PAGE_SORTS, [{ updatedAt: 'desc' }]),
         ...skipTake(query),
       }),
       prisma.page.count({ where }),

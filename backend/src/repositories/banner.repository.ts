@@ -5,9 +5,20 @@ import { istDateString } from '@shared/time';
 import { prisma } from '../config/prisma';
 import { clock } from '../utils/clock';
 
-import { pageResult, skipTake, type PageResult } from './helpers';
+import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 /** R1 — banners, the announcement bar and the view rollup reach Prisma only through this file. */
+
+/** H2 (A-106): what the admin's banner list sorts by; otherwise by placement in display order. */
+const BANNER_SORTS = [
+  'name',
+  'placement',
+  'position',
+  'startsAt',
+  'endsAt',
+  'createdAt',
+  'updatedAt',
+] as const;
 
 /** Equal `position`s used to resolve arbitrarily; the newest now wins, as an admin expects. */
 const DISPLAY_ORDER: Partial<Record<'position' | 'createdAt' | 'id', Prisma.SortOrder>>[] = [
@@ -40,7 +51,10 @@ export const bannerRepository = {
     const [items, total] = await Promise.all([
       prisma.banner.findMany({
         where,
-        orderBy: [{ placement: 'asc' }, ...DISPLAY_ORDER],
+        orderBy: orderBy<(typeof BANNER_SORTS)[number]>(query.sort, query.order, BANNER_SORTS, [
+          { placement: 'asc' },
+          ...DISPLAY_ORDER,
+        ]),
         ...skipTake(query),
       }),
       prisma.banner.count({ where }),

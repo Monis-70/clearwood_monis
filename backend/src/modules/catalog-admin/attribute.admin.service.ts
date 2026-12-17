@@ -15,13 +15,22 @@ import type {
 import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction } from '../../events/outbox';
-import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import {
+  notDeleted,
+  orderBy,
+  pageResult,
+  skipTake,
+  type PageResult,
+} from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
 import { AppError } from '../../utils/AppError';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { catalogCacheService } from './catalogCache.service';
+
+/** H2 (A-106): what the admin's attribute list sorts by; otherwise the storefront's order. */
+const ATTRIBUTE_SORTS = ['code', 'name', 'position', 'createdAt', 'updatedAt'] as const;
 
 /**
  * Attribute dictionary administration.
@@ -134,7 +143,10 @@ export const attributeAdminService = {
         ...args,
         ...skipTake(query),
         include: { values: { where: notDeleted, orderBy: { position: 'asc' } } },
-        orderBy: [{ position: 'asc' }, { name: 'asc' }, { id: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, ATTRIBUTE_SORTS, [
+          { position: 'asc' },
+          { name: 'asc' },
+        ]),
       }),
       prisma.attribute.count(args),
     ]);

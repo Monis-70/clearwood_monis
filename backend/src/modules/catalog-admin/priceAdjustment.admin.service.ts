@@ -11,7 +11,13 @@ import type { PriceAdjustmentConflictDto } from '@shared/types/catalogAdmin';
 import { prisma } from '../../config/prisma';
 import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
-import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import {
+  notDeleted,
+  orderBy,
+  pageResult,
+  skipTake,
+  type PageResult,
+} from '../../repositories/helpers';
 import {
   priceScheduleRepository,
   type RuleTarget,
@@ -22,6 +28,17 @@ import { AppError } from '../../utils/AppError';
 import { assertQtyBand, assertWindow } from '../../utils/ranges';
 
 import { catalogCacheService } from './catalogCache.service';
+
+/** H2 (A-106): what the price rule list sorts by; otherwise the order the engine applies them. */
+const PRICE_ADJUSTMENT_SORTS = [
+  'name',
+  'priority',
+  'scope',
+  'startsAt',
+  'endsAt',
+  'createdAt',
+  'updatedAt',
+] as const;
 
 /**
  * Price rules are stored and validated here; nothing is ever calculated.
@@ -104,7 +121,10 @@ export const priceAdjustmentAdminService = {
       prisma.priceAdjustment.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ priority: 'asc' }, { createdAt: 'desc' }, { id: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, PRICE_ADJUSTMENT_SORTS, [
+          { priority: 'asc' },
+          { createdAt: 'desc' },
+        ]),
       }),
       prisma.priceAdjustment.count(args),
     ]);

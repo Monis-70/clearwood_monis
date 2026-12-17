@@ -16,7 +16,13 @@ import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { collectionRepository } from '../../repositories/collection.repository';
-import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import {
+  notDeleted,
+  orderBy,
+  pageResult,
+  skipTake,
+  type PageResult,
+} from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
@@ -27,6 +33,9 @@ import { collectionRulesService } from '../storefront/collectionRules.service';
 import { catalogCacheService } from './catalogCache.service';
 import { publicationOf } from './product.admin.service';
 import { slugRedirectService } from './slugRedirect.service';
+
+/** H2 (A-106): what the admin's collection list sorts by; otherwise the storefront's order. */
+const COLLECTION_SORTS = ['name', 'slug', 'type', 'position', 'createdAt', 'updatedAt'] as const;
 
 /**
  * Collections. MANUAL ones list products explicitly; AUTOMATIC ones store a validated rule tree.
@@ -108,7 +117,10 @@ export const collectionAdminService = {
       prisma.collection.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ position: 'asc' }, { name: 'asc' }, { id: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, COLLECTION_SORTS, [
+          { position: 'asc' },
+          { name: 'asc' },
+        ]),
       }),
       prisma.collection.count(args),
     ]);

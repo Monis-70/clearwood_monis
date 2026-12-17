@@ -6,9 +6,34 @@ import {
   attributeRepository,
   type AttributeWithValues,
 } from '../repositories/attribute.repository';
-import type { PageResult } from '../repositories/helpers';
+import { sortKey, type PageResult } from '../repositories/helpers';
 
 import { categoryAttributeService, toAttributeValueDto } from './categoryAttribute.service';
+
+/**
+ * H2 (A-106): a category's inherited set is resolved in memory, so it is sorted there, by one of
+ * these; without `sort` it keeps the category's own order.
+ */
+const RESOLVED_SORTS = ['code', 'name', 'position'] as const;
+
+function sortResolved<T extends { id: string; code: string; name: string; position: number }>(
+  rows: T[],
+  query: AttributeListQuery,
+): T[] {
+  if (!query.sort) return rows;
+  const key = sortKey(query.sort, RESOLVED_SORTS);
+  const direction = query.order === 'asc' ? 1 : -1;
+
+  return [...rows].sort((a, b) => {
+    const left = a[key];
+    const right = b[key];
+    const compared =
+      typeof left === 'number' && typeof right === 'number'
+        ? left - right
+        : String(left).localeCompare(String(right));
+    return direction * compared || a.id.localeCompare(b.id);
+  });
+}
 
 export function toAttributeDto(attribute: AttributeWithValues): AttributeDto {
   return {
@@ -40,9 +65,12 @@ export const attributeService = {
   async list(query: AttributeListQuery): Promise<PageResult<AttributeDto>> {
     if (query.categorySlug) {
       const resolved = await categoryAttributeService.resolveForCategorySlug(query.categorySlug);
-      const filtered = query.filterableOnly
-        ? resolved.filter((attribute) => attribute.isFilterableForCategory)
-        : resolved;
+      const filtered = sortResolved(
+        query.filterableOnly
+          ? resolved.filter((attribute) => attribute.isFilterableForCategory)
+          : resolved,
+        query,
+      );
 
       const start = (query.page - 1) * query.limit;
       return {

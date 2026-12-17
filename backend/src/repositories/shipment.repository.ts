@@ -22,6 +22,8 @@ const withDetail = {
 export type ShipmentWithDetail = Prisma.ShipmentGetPayload<{ include: typeof withDetail }>;
 
 const SHIPMENT_SORTABLE = ['createdAt', 'shippedAt', 'deliveredAt', 'shipmentNumber'] as const;
+/** H2 (A-106): what the NDR list sorts by; otherwise the latest raised first. */
+const NDR_SORTABLE = ['raisedAt', 'status', 'attemptCount', 'actedAt'] as const;
 
 export const shipmentRepository = {
   findById(id: string, tx: Prisma.TransactionClient = prisma): Promise<ShipmentWithDetail | null> {
@@ -487,7 +489,11 @@ export const ndrRepository = {
       prisma.ndrRecord.findMany({
         where,
         include: withNdrParcel,
-        orderBy: { raisedAt: 'desc' },
+        // A-115: two problems raised in one millisecond keep one order, page after page.
+        orderBy: orderBy(query.sort, query.order, NDR_SORTABLE, [
+          { raisedAt: 'desc' },
+          { id: 'desc' },
+        ]),
         ...skipTake(query),
       }),
       prisma.ndrRecord.count({ where }),

@@ -17,6 +17,22 @@ type Location = keyof ValidationSchemas;
 export const VALIDATES = 'clearwoodValidates';
 
 /**
+ * H2 (A-106) - an unknown `sort` answers what every list answers for one, whichever layer holds the
+ * list's allowlist: a schema enum here, `orderBy()` in its repository (`repositories/helpers.ts`).
+ * 422 VALIDATION_ERROR naming the field and the keys it may be, `details { field, allowed }`.
+ */
+function unknownSort(issues: (ZodIssue & { location: Location })[]): AppError | null {
+  const [issue] = issues;
+  if (issues.length !== 1 || !issue || issue.location !== 'query') return null;
+  if (issue.code !== 'invalid_enum_value' || issue.path.join('.') !== 'sort') return null;
+
+  return AppError.validation(`Cannot sort by "${String(issue.received)}"`, {
+    allowed: issue.options,
+    field: 'sort',
+  });
+}
+
+/**
  * R2 — the factory every route uses. Parsed (and coerced/defaulted) values replace the raw input,
  * so controllers only ever see validated data. Anything invalid becomes a 422 listing every issue.
  */
@@ -44,10 +60,11 @@ export function validate(schemas: ValidationSchemas): RequestHandler {
 
     if (issues.length > 0) {
       next(
-        AppError.validation(
-          'Request validation failed',
-          issues.map((issue) => validationIssue(issue, issue.location)),
-        ),
+        unknownSort(issues) ??
+          AppError.validation(
+            'Request validation failed',
+            issues.map((issue) => validationIssue(issue, issue.location)),
+          ),
       );
       return;
     }

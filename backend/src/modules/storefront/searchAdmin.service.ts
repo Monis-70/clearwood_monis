@@ -97,13 +97,8 @@ function refreshDriverSynonyms(): void {
 
 export const searchAdminService = {
   async listSynonyms(query: ListQuery): Promise<{ items: SynonymDto[]; total: number }> {
-    const rows = await searchSynonymRepository.findAll();
-    const start = (query.page - 1) * query.limit;
-
-    return {
-      items: rows.slice(start, start + query.limit).map(toDto),
-      total: rows.length,
-    };
+    const page = await searchSynonymRepository.list(query);
+    return { items: page.items.map(toDto), total: page.total };
   },
 
   async createSynonym(input: SynonymCreateInput): Promise<SynonymDto> {

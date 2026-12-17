@@ -9,13 +9,22 @@ import type {
 import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction } from '../../events/outbox';
-import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import {
+  notDeleted,
+  orderBy,
+  pageResult,
+  skipTake,
+  type PageResult,
+} from '../../repositories/helpers';
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { ensureUniqueSlug, slugify } from '../../utils/slug';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { catalogCacheService } from './catalogCache.service';
+
+/** H2 (A-106): what the brand list sorts by; otherwise the storefront's order. */
+const BRAND_SORTS = ['name', 'slug', 'position', 'createdAt', 'updatedAt'] as const;
 
 const slugOwner = {
   async slugExists(slug: string, excludeId?: string): Promise<boolean> {
@@ -43,7 +52,10 @@ export const brandAdminService = {
       prisma.brand.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ position: 'asc' }, { name: 'asc' }, { id: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, BRAND_SORTS, [
+          { position: 'asc' },
+          { name: 'asc' },
+        ]),
       }),
       prisma.brand.count(args),
     ]);

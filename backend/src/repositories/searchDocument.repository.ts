@@ -1,10 +1,16 @@
 import type { Prisma, SearchSynonym } from '@prisma/client';
 
 import type { SearchEntityType } from '@shared/enums';
+import type { ListQuery } from '@shared/schemas/common';
 
 import { prisma } from '../config/prisma';
 import type { SearchDocumentInput } from '../drivers/search/search.driver';
 import { isUniqueViolation } from '../utils/prismaErrors';
+
+import { skipTake, sortKey } from './helpers';
+
+/** H2 (A-106): what the admin's synonym list sorts by. */
+const SYNONYM_SORTS = ['term', 'isActive', 'createdAt', 'updatedAt'] as const;
 
 /**
  * R1 — the SQL search driver reads and writes its index through here, so Prisma stays confined to
@@ -223,6 +229,21 @@ export const searchSynonymRepository = {
 
   findAll(): Promise<SearchSynonym[]> {
     return prisma.searchSynonym.findMany({ orderBy: { term: 'asc' } });
+  },
+
+  /**
+   * H2 (A-106): the admin's page of synonyms, by `sort` and `order` (else by term). The term is
+   * the key, so it ends every ordering.
+   */
+  async list(query: ListQuery): Promise<{ items: SearchSynonym[]; total: number }> {
+    const ordering: Prisma.SearchSynonymOrderByWithRelationInput[] = query.sort
+      ? [{ [sortKey(query.sort, SYNONYM_SORTS)]: query.order }, { term: 'asc' }]
+      : [{ term: 'asc' }];
+    const [items, total] = await Promise.all([
+      prisma.searchSynonym.findMany({ orderBy: ordering, ...skipTake(query) }),
+      prisma.searchSynonym.count(),
+    ]);
+    return { items, total };
   },
 
   findByTerm(term: string): Promise<SearchSynonym | null> {

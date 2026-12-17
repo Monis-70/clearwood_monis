@@ -53,7 +53,13 @@ import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { adminCustomerRepository } from '../../repositories/adminCustomer.repository';
 import { discountRuleRepository } from '../../repositories/discountRule.repository';
-import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import {
+  notDeleted,
+  orderBy,
+  pageResult,
+  skipTake,
+  type PageResult,
+} from '../../repositories/helpers';
 import {
   shippingPincodeRangeRepository,
   type PincodeRangeWithZone,
@@ -76,6 +82,28 @@ import { taxService } from './tax.service';
  */
 
 const appliesToColumn = jsonColumn<Record<string, unknown>>(undefined, 'Coupon.appliesToJson');
+
+/** H2 (A-106): what each pricing list sorts by; otherwise its order as the engine reads it. */
+const GROUP_SORTS = ['code', 'name', 'priority', 'createdAt', 'updatedAt'] as const;
+const PRICE_LIST_SORTS = [
+  'code',
+  'name',
+  'priority',
+  'startsAt',
+  'endsAt',
+  'createdAt',
+  'updatedAt',
+] as const;
+const TIER_SORTS = ['minQty', 'pricePaise', 'discountBp', 'createdAt', 'updatedAt'] as const;
+const COUPON_SORTS = [
+  'code',
+  'name',
+  'usedCount',
+  'startsAt',
+  'endsAt',
+  'createdAt',
+  'updatedAt',
+] as const;
 
 /**
  * Groups, price lists and tiers feed a catalog unit price, so each such write announces one
@@ -107,7 +135,10 @@ export const customerGroupService = {
       prisma.customerGroup.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ priority: 'desc' }, { code: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, GROUP_SORTS, [
+          { priority: 'desc' },
+          { code: 'asc' },
+        ]),
       }),
       prisma.customerGroup.count(args),
     ]);
@@ -275,7 +306,10 @@ export const priceListService = {
       prisma.priceList.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ priority: 'desc' }, { code: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, PRICE_LIST_SORTS, [
+          { priority: 'desc' },
+          { code: 'asc' },
+        ]),
       }),
       prisma.priceList.count(args),
     ]);
@@ -403,7 +437,7 @@ export const tierPriceService = {
       prisma.tierPrice.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ minQty: 'asc' }, { id: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, TIER_SORTS, [{ minQty: 'asc' }]),
       }),
       prisma.tierPrice.count(args),
     ]);
@@ -557,7 +591,10 @@ export const couponAdminService = {
       prisma.coupon.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        orderBy: orderBy(query.sort, query.order, COUPON_SORTS, [
+          { createdAt: 'desc' },
+          { id: 'desc' },
+        ]),
       }),
       prisma.coupon.count(args),
     ]);

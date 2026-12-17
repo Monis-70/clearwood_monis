@@ -27,6 +27,23 @@ export function skipTake(query: Pick<ListQuery, 'page' | 'limit'>): { skip: numb
  * R10 — `sort` arrives from the query string, so it is matched against a per-repository allowlist
  * before it is ever handed to Prisma.
  *
+ * H2 (A-106): the one check behind every list's `sort`, whichever layer holds the allowlist (a
+ * schema enum answers the same through `validate()`): a key outside it is 422 VALIDATION_ERROR
+ * naming the field and the keys it may be, `details { field: 'sort', allowed }`.
+ */
+export function sortKey<TField extends string>(sort: string, allowed: readonly TField[]): TField {
+  if (!(allowed as readonly string[]).includes(sort)) {
+    throw AppError.validation(`Cannot sort by "${sort}"`, {
+      allowed,
+      field: 'sort',
+    });
+  }
+  return sort as TField;
+}
+
+/**
+ * The ordering of a list: `sort` in the direction `order` says, else the list's own default.
+ *
  * Every ordering ends with `id`, so rows that tie on the sort field keep one order and a page
  * boundary can neither repeat nor skip a row.
  */
@@ -34,18 +51,11 @@ export function orderBy<TField extends string>(
   sort: string | undefined,
   order: SortOrder,
   allowed: readonly TField[],
-  fallback: Partial<Record<TField, SortOrder>>[],
+  fallback: Partial<Record<TField | 'id', SortOrder>>[],
 ): Record<string, SortOrder>[] {
   if (!sort) return withIdTiebreak(fallback as Record<string, SortOrder>[]);
 
-  if (!(allowed as readonly string[]).includes(sort)) {
-    throw AppError.validation(`Cannot sort by "${sort}"`, {
-      allowed,
-      field: 'sort',
-    });
-  }
-
-  return withIdTiebreak([{ [sort]: order }]);
+  return withIdTiebreak([{ [sortKey(sort, allowed)]: order }]);
 }
 
 function withIdTiebreak(ordering: Record<string, SortOrder>[]): Record<string, SortOrder>[] {

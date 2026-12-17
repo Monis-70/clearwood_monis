@@ -11,11 +11,16 @@ import type {
 import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
-import { pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import { orderBy, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { orderRepository } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
 
 import { isVariantAvailable } from './availability';
+
+/** H2 (A-106): what a variant's stock history sorts by; otherwise the newest move first. */
+const LEDGER_SORTS = ['createdAt', 'delta', 'balanceAfter', 'reason'] as const;
+/** ...and the low-stock list; otherwise the lowest stock first. */
+const LOW_STOCK_SORTS = ['stockQty', 'reservedQty', 'lowStockThreshold', 'sku', 'name'] as const;
 
 /**
  * Stock movement. `ProductVariant.stockQty` may ONLY change here.
@@ -778,7 +783,10 @@ export const inventoryService = {
       prisma.inventoryLedger.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        orderBy: orderBy(query.sort, query.order, LEDGER_SORTS, [
+          { createdAt: 'desc' },
+          { id: 'desc' },
+        ]),
       }),
       prisma.inventoryLedger.count(args),
     ]);
@@ -814,7 +822,7 @@ export const inventoryService = {
       prisma.productVariant.findMany({
         where,
         include: { product: { select: { id: true, name: true } } },
-        orderBy: [{ stockQty: 'asc' }, { id: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, LOW_STOCK_SORTS, [{ stockQty: 'asc' }]),
         ...skipTake(query),
       }),
       prisma.productVariant.count({ where }),

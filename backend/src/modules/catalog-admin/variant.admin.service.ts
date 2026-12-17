@@ -11,6 +11,7 @@ import type { AdminVariantDto } from '@shared/types/catalogAdmin';
 import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction } from '../../events/outbox';
+import { orderBy } from '../../repositories/helpers';
 import { productRepository } from '../../repositories/product.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
@@ -24,6 +25,17 @@ import { nextFreeVariantSku } from './product.admin.service';
 import { combinationKeyOf, type OptionPair } from './variantOptions';
 
 /** Variant CRUD. Stock is never written here — it goes through InventoryService. */
+
+/** H2 (A-106): what a product's variant list sorts by; otherwise its position, then the SKU. */
+const VARIANT_SORTS = [
+  'sku',
+  'name',
+  'position',
+  'pricePaise',
+  'stockQty',
+  'createdAt',
+  'updatedAt',
+] as const;
 
 type VariantRow = ProductVariant & {
   attributeValues: { attributeId: string; attributeValueId: string }[];
@@ -287,7 +299,10 @@ export const variantAdminService = {
         ...(query.includeInactive ? {} : { isActive: true }),
       },
       include: { attributeValues: true },
-      orderBy: [{ position: 'asc' }, { sku: 'asc' }],
+      orderBy: orderBy(query.sort, query.order, VARIANT_SORTS, [
+        { position: 'asc' },
+        { sku: 'asc' },
+      ]),
     });
     return variants.map(toVariantDto);
   },

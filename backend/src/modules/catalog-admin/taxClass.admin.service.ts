@@ -4,11 +4,20 @@ import type { TaxClassCreateInput, TaxClassUpdateInput } from '@shared/schemas/c
 import type { ListQuery } from '@shared/schemas/common';
 
 import { prisma } from '../../config/prisma';
-import { notDeleted, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
+import {
+  notDeleted,
+  orderBy,
+  pageResult,
+  skipTake,
+  type PageResult,
+} from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
 import { pricingContextLoader } from '../pricing/pricingContext.loader';
 
 import { catalogCacheService } from './catalogCache.service';
+
+/** H2 (A-106): what the tax class list sorts by; otherwise the lowest rate first. */
+const TAX_CLASS_SORTS = ['code', 'name', 'rateBp', 'createdAt', 'updatedAt'] as const;
 
 /** GST classes. `rateBp` is basis points (18% = 1800) — never a float (D5). */
 export const taxClassAdminService = {
@@ -18,7 +27,7 @@ export const taxClassAdminService = {
       prisma.taxClass.findMany({
         ...args,
         ...skipTake(query),
-        orderBy: [{ rateBp: 'asc' }, { id: 'asc' }],
+        orderBy: orderBy(query.sort, query.order, TAX_CLASS_SORTS, [{ rateBp: 'asc' }]),
       }),
       prisma.taxClass.count(args),
     ]);

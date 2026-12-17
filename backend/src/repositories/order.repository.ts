@@ -53,6 +53,7 @@ export interface OpenCodCounts {
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
+/** What an order list sorts by, the admin's and the shopper's own (H2, A-106). */
 const ADMIN_SORTABLE = ['createdAt', 'placedAt', 'grandTotalPaise', 'orderNumber'] as const;
 
 export const orderRepository = {
@@ -383,7 +384,7 @@ export const orderRepository = {
       prisma.order.findMany({
         where,
         include: withDetail,
-        orderBy: [{ createdAt: 'desc' }],
+        orderBy: orderBy(query.sort, query.order, ADMIN_SORTABLE, [{ createdAt: 'desc' }]),
         ...skipTake(query),
       }),
       prisma.order.count({ where }),
