@@ -1206,21 +1206,32 @@ export const checkoutService = {
   /**
    * The order's coupon slot and the uses of its discount rules (F2) settle together, on every path
    * that confirms or lets go of the order: kept on confirmation, handed back exactly once on
-   * release. One that fails is logged; the other still settles. What a closed order still holds
-   * after a failed release, reconciliation's orphan step gives back (L5, A-276).
+   * release. One that fails does not stop the other. A confirmation either missed fails the step,
+   * so the order's follow-up runs it again after its back-off (A-029; the Part F sweep for the
+   * rule uses); what a closed order still holds after a failed release, reconciliation's orphan
+   * step gives back (L5, A-276).
    */
   async settleDiscounts(order: OrderWithDetail, action: 'CONFIRM' | 'RELEASE'): Promise<void> {
+    const unsettled: unknown[] = [];
     await (
       action === 'CONFIRM'
         ? discountRuleRedemptionService.confirm(order.id)
         : discountRuleRedemptionService.release(order.id)
-    ).catch((error: unknown) =>
+    ).catch((error: unknown) => {
       logger.error(
         { err: error, orderId: order.id, action },
         'discount rule uses could not settle',
-      ),
-    );
+      );
+      unsettled.push(error);
+    });
 
+    await this.settleCoupon(order, action);
+
+    if (action === 'CONFIRM' && unsettled.length > 0) throw unsettled[0];
+  },
+
+  /** The order's coupon slot: spent on confirmation (a failure throws), handed back on release. */
+  async settleCoupon(order: OrderWithDetail, action: 'CONFIRM' | 'RELEASE'): Promise<void> {
     if (!order.couponCode) return;
 
     const redemption = await prisma.couponRedemption.findFirst({

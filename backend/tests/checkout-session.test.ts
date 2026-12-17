@@ -2114,6 +2114,53 @@ describe('the uses of an automatic discount rule (F2)', () => {
       await retire(rule.id);
     }
   });
+
+  it("spends a rule's use in a later follow-up when its confirmation fails first (A-276 class, S2)", async () => {
+    const rule = await ruleFor('SPENDRULE', 5, 10_000);
+    try {
+      const ready = await readySession('sukhad-foam-mattress');
+      expect(ready.session.breakdown.appliedRuleIds).toContain(rule.id);
+      const placed = await place(ready.shopper, ready.session.id, 'RAZORPAY');
+      expect(placed.status, JSON.stringify(placed.body)).toBe(201);
+      const orderId = placed.body.data.orderId as string;
+
+      // The database refuses the write twice: at the confirmation, and in the worker's first run.
+      // Only this order's: the worker runs the other orders' follow-ups due by then as well.
+      const lockWait = () => new Error('Lock wait timeout exceeded; try restarting transaction');
+      const confirmUses = discountRuleRedemptionService.confirm.bind(discountRuleRedemptionService);
+      let refusals = 2;
+      vi.spyOn(discountRuleRedemptionService, 'confirm').mockImplementation(async (id: string) => {
+        if (id === orderId && refusals > 0) {
+          refusals -= 1;
+          throw lockWait();
+        }
+        return confirmUses(id);
+      });
+
+      const paid = await ready.shopper.post(
+        '/checkout/verify',
+        mock.simulateCheckout(placed.body.data.providerOrderId as string),
+      );
+      expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+      expect(paid.body.data.outcome).toBe('CONFIRMED');
+      await processFollowUps();
+
+      // Not done: due again after its back-off, with the reason kept for the attention queue.
+      const failed = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+      expect(failed.followUpAt).not.toBeNull();
+      expect(failed.followUpError).toContain('Lock wait timeout');
+      expect(await usesOf(rule.id)).toStrictEqual([[orderId, 'RESERVED']]);
+
+      // The worker's run after the back-off spends the use.
+      expect(await orderFollowUpService.runFor(orderId, new Date(Date.now() + 60 * 60_000))).toBe(
+        'DONE',
+      );
+      expect(await usesOf(rule.id)).toStrictEqual([[orderId, 'CONFIRMED']]);
+      expect(await usedCountOf(rule.id)).toBe(1);
+    } finally {
+      await retire(rule.id);
+    }
+  });
 });
 
 describe('an automatic coupon at checkout (F1)', () => {
