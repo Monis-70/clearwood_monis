@@ -823,6 +823,38 @@ Enquiry_anonymisedAt_updatedAt_idx ON Enquiry`; `DROP INDEX SearchQueryLog_custo
 SearchQueryLog`; `ALTER TABLE Enquiry DROP COLUMN anonymisedAt`. Anonymised enquiries stay
   anonymised (`[removed]`).
 
+## 4al. `20261217184400_discount_rule_redemptions` (production program Phases 4–5, Part F; AUDIT A-272)
+
+Additive: a new table `DiscountRuleRedemption`, one row per automatic discount rule an order's price
+used (`ruleId`, `orderId`, `status` RESERVED, CONFIRMED or RELEASED, `confirmedAt`, `releasedAt`),
+unique on (`ruleId`, `orderId`), indexed on (`orderId`, `status`), with a foreign key to
+`DiscountRule` (ON DELETE CASCADE). Placement claims a use by a predicated increment of
+`DiscountRule.usedCount` below `usageLimit` and records it here; confirmation keeps it; a release
+hands it back once.
+
+- **Online safety.** A new, empty table; the previous release neither reads nor writes it.
+  `DiscountRule.usedCount` already exists and nothing wrote it before, so every rule starts this
+  release with no uses counted.
+- **After deploying.** Nothing by hand for the migration. Part F's other changes:
+  `npm run job --workspace backend -- popularity-recompute --force` fills the popularity scores at
+  once (otherwise the daily job does within a day, A-187); the categories' `listingCount` fills on
+  the next listing-reconcile pass, or at once with `npm run listing:reconcile --workspace backend`
+  (UX-54); `POST /api/v1/admin/jobs` `{"kind":"media.renditions.backfill"}` as a dry run, then with
+  `"dryRun": false`, gives older images the new renditions (D9).
+- **Rollback.** `DROP TABLE DiscountRuleRedemption` once no release writes it. `usedCount` then
+  stops moving, as before; the uses counted meanwhile stay counted.
+
+## 4am. `20261217184500_tier_price_version` (production program Phases 4–5, Part F; AUDIT A-275)
+
+Additive: `TierPrice.version INT NOT NULL DEFAULT 0`, the tier price's optimistic lock. Every change
+moves it; a change that sends the version it read is refused with 409 `STALE_RESOURCE` when another
+came first (the field stays optional until the admin's final pass, Phase 8).
+
+- **Online safety.** `ALGORITHM=INSTANT` (a column with a default, added last); existing rows start
+  at 0; the previous release neither reads nor writes it.
+- **After deploying.** Nothing.
+- **Rollback.** `ALTER TABLE TierPrice DROP COLUMN version` once no release reads or writes it.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

@@ -802,20 +802,20 @@ hash always yields the same number.
 
 The order is fixed. Do not reorder it, and do not add a step without amending this section.
 
-| #   | Step           | What happens                                                                                      |
-| --- | -------------- | ------------------------------------------------------------------------------------------------- |
-| 1   | Base price     | Variant price if present, otherwise the product's base price.                                     |
-| 2   | Price list     | The winning `PriceList` for the customer group/channel replaces the base with its item price.     |
-| 3   | Quantity tier  | The winning `TierPrice` replaces (`pricePaise`) or reduces (`discountBp`) the current unit price. |
-| 4   | Adjustments    | Matched `PriceAdjustment` rows apply in scope order against their declared basis.                 |
-| 5   | Customization  | `customizationAdjustments` supplied by the caller (Prompt 11 fills this).                         |
-| 6   | Customer group | The group's `discountBp`, if it has one (applied from engine version 2, Prompt 5; §45).           |
-| 7   | Line subtotal  | `unitPrice x qty`. Every component is scaled by qty here.                                         |
-| 8   | Discount rules | Active `DiscountRule` rows, evaluated against the whitelisted condition facts.                    |
-| 9   | Coupon         | One explicit coupon, or auto-apply coupons; allocated across eligible lines.                      |
-| 10  | Shipping       | Zone resolved from the pincode, then the cheapest qualifying rate; free above the threshold.      |
-| 11  | Tax            | GST per line from the tax class, split by place of supply; shipping taxed if configured.          |
-| 12  | Rounding       | Optional round-to-rupee on the grand total, recorded as its own `ROUNDING` component.             |
+| #   | Step           | What happens                                                                                                                                                                                                                                       |
+| --- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Base price     | Variant price if present, otherwise the product's base price.                                                                                                                                                                                      |
+| 2   | Price list     | The winning `PriceList` for the customer group/channel replaces the base with its item price.                                                                                                                                                      |
+| 3   | Quantity tier  | The winning `TierPrice` replaces (`pricePaise`) or reduces (`discountBp`) the current unit price.                                                                                                                                                  |
+| 4   | Adjustments    | Matched `PriceAdjustment` rows apply in scope order against their declared basis.                                                                                                                                                                  |
+| 5   | Customization  | `customizationAdjustments` supplied by the caller (Prompt 11 fills this).                                                                                                                                                                          |
+| 6   | Customer group | The group's `discountBp`, if it has one (applied from engine version 2, Prompt 5; §45).                                                                                                                                                            |
+| 7   | Line subtotal  | `unitPrice x qty`. Every component is scaled by qty here.                                                                                                                                                                                          |
+| 8   | Discount rules | Active `DiscountRule` rows against the whitelisted condition facts: LINE rules per line, then CART rules on the cart the line rules left (A-167, D6), taken from the eligible lines and allocated; a rule with no use left is not offered (A-272). |
+| 9   | Coupon         | One entered coupon; with none entered, the live automatic coupon this buyer may use that charges least (A-271); a non-stackable coupon stays out once a rule discounted; allocated across eligible lines.                                          |
+| 10  | Shipping       | Zone resolved from the pincode, then the cheapest qualifying rate; free above the threshold, with a free-delivery coupon or under a CART rule's FREE_SHIPPING (the COD fee stays).                                                                 |
+| 11  | Tax            | GST per line from the tax class, split by place of supply; shipping taxed if configured.                                                                                                                                                           |
+| 12  | Rounding       | Optional round-to-rupee on the grand total, recorded as its own `ROUNDING` component.                                                                                                                                                              |
 
 ### Tier and price-list precedence
 
@@ -869,6 +869,13 @@ Two-phase, so a coupon can never be over-redeemed by concurrent checkouts:
 2. **CONFIRM** — idempotent, called after payment succeeds. Confirming a released reservation
    returns `409 REDEMPTION_RELEASED`.
 3. **RELEASE** — idempotent, called on failure or abandonment; decrements `usedCount` back, once.
+
+A discount rule's uses follow the same two phases (A-272): `usageLimit` counts orders. Placement
+claims one use per rule its price used (`discountRuleRedemptionRepository.claimUse`, one predicated
+increment in the placement's transaction, after the variants and the coupon); when another order
+took the last use at the same moment nothing is placed (409 `PRICE_CHANGED`, with the price without
+that rule). Confirmation keeps the use; a release hands it back once (`DiscountRuleRedemption`
+RESERVED → RELEASED). An automatic coupon (A-271) is reserved at placement like a typed one.
 
 Prompt 9 drives this from the order flow. Validation failures before reservation are reported as
 one of the eleven `COUPON_REJECTION_CODES`, never as a thrown error.
@@ -2535,6 +2542,9 @@ mean the business rule refused:
 | `adminCustomerRepository.setStatus` (A-212 class)                                                       | `version` = the one read, `status <> 'CLOSED' AND deletedAt IS NULL`                                                                                                                                                                                                                                      | read again: 409 CUSTOMER_CLOSED, else 404 / 409 STALE_RESOURCE (`refuseVersionMiss`)                                                                                                                                 | yes                                                                                |
 | `adminUserRepository.rehashPassword` (BC-76 class)                                                      | `passwordHash` = the hash the sign-in proved                                                                                                                                                                                                                                                              | nothing to do: a change landed                                                                                                                                                                                       | yes                                                                                |
 | `customerRepository.closeAccount` (S1)                                                                  | none - `SELECT … FOR UPDATE` on the Customer row first                                                                                                                                                                                                                                                    | already closed: 200, nothing written; blocked: 403 ACCOUNT_DISABLED                                                                                                                                                  | yes                                                                                |
+| `discountRuleRedemptionRepository.claimUse` (A-272)                                                     | live, inside its window, `usageLimit IS NULL OR usedCount < usageLimit`; `usedCount + 1`, in the placement's transaction                                                                                                                                                                                  | 409 `PRICE_CHANGED` with the price without that rule; nothing placed                                                                                                                                                 | yes - another order took the last use, or the rule ended                           |
+| `discountRuleRedemptionRepository.releaseOne` (A-272)                                                   | the use still RESERVED; only then `usedCount - 1`                                                                                                                                                                                                                                                         | nothing handed back: a release ran already                                                                                                                                                                           | yes                                                                                |
+| `pricingAdminService.updateTier` through `updateVersioned` (A-275)                                      | `version` = the one sent (optional until Phase 8)                                                                                                                                                                                                                                                         | 409 `STALE_RESOURCE`                                                                                                                                                                                                 | yes - the caller asserted the version                                              |
 
 `tests/predicated-writes.test.ts` enforces the shape mechanically: no `updateMany` may pin a
 mutable column to a value the caller read earlier, outside the two sequence allocators which retry
