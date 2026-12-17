@@ -11,6 +11,7 @@ import type {
   CategoryAttributeUpsertInput,
   ReorderInput,
 } from '@shared/schemas/catalogAdmin';
+import type { ListQuery } from '@shared/schemas/common';
 
 import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
@@ -31,6 +32,8 @@ import { catalogCacheService } from './catalogCache.service';
 
 /** H2 (A-106): what the admin's attribute list sorts by; otherwise the storefront's order. */
 const ATTRIBUTE_SORTS = ['code', 'name', 'position', 'createdAt', 'updatedAt'] as const;
+/** H2 (A-115): what the attribute group list sorts by; otherwise by position, then name. */
+const ATTRIBUTE_GROUP_SORTS = ['code', 'name', 'position', 'createdAt', 'updatedAt'] as const;
 
 /**
  * Attribute dictionary administration.
@@ -70,8 +73,19 @@ function totalUsage(counts: Record<string, number>): number {
 export const attributeAdminService = {
   /* ------------------------------------------------------------- groups */
 
-  listGroups(): Promise<AttributeGroup[]> {
-    return prisma.attributeGroup.findMany({ orderBy: [{ position: 'asc' }, { name: 'asc' }] });
+  /** A-115: the attribute groups, paged (R5), by position then name unless `sort` says so. */
+  async listGroups(query: ListQuery): Promise<PageResult<AttributeGroup>> {
+    const [items, total] = await Promise.all([
+      prisma.attributeGroup.findMany({
+        orderBy: orderBy(query.sort, query.order, ATTRIBUTE_GROUP_SORTS, [
+          { position: 'asc' },
+          { name: 'asc' },
+        ]),
+        ...skipTake(query),
+      }),
+      prisma.attributeGroup.count(),
+    ]);
+    return pageResult(items, total, query);
   },
 
   async createGroup(input: AttributeGroupCreateInput): Promise<AttributeGroup> {

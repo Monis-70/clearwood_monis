@@ -9,8 +9,10 @@ import type {
   StoreCreateInput,
   StoreUpdateInput,
   TestimonialCreateInput,
+  TestimonialPublicQuery,
   TestimonialUpdateInput,
 } from '@shared/schemas/cms';
+import type { ListQuery } from '@shared/schemas/common';
 
 import { auditService } from '../modules/auth/audit.service';
 import {
@@ -29,24 +31,34 @@ import {
 import { actorFromRequest } from '../modules/cms/pageAudit';
 import { seoService, SITEMAP_SECTIONS, type SitemapSection } from '../modules/cms/seo.service';
 import { AppError } from '../utils/AppError';
-import { created, noContent, ok } from '../utils/response';
+import { created, noContent, ok, paginated } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
 
 export const publicContentController = {
   async testimonials(req: Request, res: Response): Promise<void> {
-    const featured = req.query.featured === 'true' ? true : undefined;
-    ok(res, await testimonialService.listPublic({ featured }));
+    const query = req.query as unknown as TestimonialPublicQuery;
+    // Only `featured=true` narrows the list, as before it was validated.
+    const page = await testimonialService.listPublic(
+      { featured: query.featured ? true : undefined },
+      query,
+    );
+    paginated(res, page.items, page);
   },
 
-  async stores(_req: Request, res: Response): Promise<void> {
-    ok(res, await storeService.listPublic());
+  async stores(req: Request, res: Response): Promise<void> {
+    const page = await storeService.listPublic(req.query as unknown as ListQuery);
+    paginated(res, page.items, page);
   },
 };
 
 export const adminTestimonialController = {
-  async list(_req: Request, res: Response): Promise<void> {
-    ok(res, (await testimonialService.list({ includeInactive: true })).map(toTestimonialDto));
+  async list(req: Request, res: Response): Promise<void> {
+    const page = await testimonialService.list(
+      { includeInactive: true },
+      req.query as unknown as ListQuery,
+    );
+    paginated(res, page.items.map(toTestimonialDto), page);
   },
 
   async create(req: Request, res: Response): Promise<void> {
@@ -105,8 +117,9 @@ export const adminTestimonialController = {
 };
 
 export const adminStoreController = {
-  async list(_req: Request, res: Response): Promise<void> {
-    ok(res, (await storeService.list(true)).map(toStoreDto));
+  async list(req: Request, res: Response): Promise<void> {
+    const page = await storeService.list(true, req.query as unknown as ListQuery);
+    paginated(res, page.items.map(toStoreDto), page);
   },
 
   async create(req: Request, res: Response): Promise<void> {

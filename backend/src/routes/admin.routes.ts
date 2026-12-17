@@ -18,7 +18,7 @@ import {
   roleUpdateSchema,
   signInThrottleListQuerySchema,
 } from '@shared/schemas/auth';
-import { idParamSchema } from '@shared/schemas/common';
+import { idParamSchema, largePageListQuerySchema } from '@shared/schemas/common';
 
 import {
   adminAuthController,
@@ -396,10 +396,16 @@ registry.registerPath({
   method: 'get',
   path: path('/roles'),
   tags: ['Admin management'],
-  summary: 'List roles',
-  description: 'Requires `system.role.read`.',
+  summary: 'List roles, paged',
+  description:
+    'Requires `system.role.read`. By position, then name, unless `sort` (`code`, `name`, ' +
+    '`position`, `createdAt`, `updatedAt`) says otherwise. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100, so a caller that sends none keeps every role while there are ' +
+    'at most 100 (A-115).',
+  request: { query: largePageListQuerySchema },
   responses: {
-    200: jsonContent(successBodySchema(z.array(roleSchema)), 'Roles'),
+    200: jsonContent(pagedBodySchema(roleSchema), 'Roles (paged)'),
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,
@@ -657,6 +663,7 @@ adminRouter.get(
   '/roles',
   authenticate('ADMIN'),
   requirePermission('system.role.read'),
+  validate({ query: largePageListQuerySchema }),
   asyncHandler(adminManagementController.listRoles),
 );
 

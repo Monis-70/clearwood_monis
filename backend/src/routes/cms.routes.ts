@@ -1,7 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { idParamSchema } from '@shared/schemas/common';
+import { idParamSchema, largePageListQuerySchema } from '@shared/schemas/common';
 import {
   announcementCreateSchema,
   announcementUpdateSchema,
@@ -44,6 +44,8 @@ import {
   commonErrorResponses,
   jsonContent,
   nullDataResponse,
+  PAGED_LIST,
+  pagedBodySchema,
   registry,
   successBodySchema,
   z,
@@ -405,7 +407,7 @@ for (const entry of [
   {
     method: 'get' as const,
     path: '/cms/banners',
-    summary: 'Admin: list banners',
+    summary: 'Admin: list banners, paged',
     query: bannerListQuerySchema,
     item: adminBannerComponent,
   },
@@ -419,7 +421,8 @@ for (const entry of [
   {
     method: 'get' as const,
     path: '/cms/announcements',
-    summary: 'Admin: list announcement bars',
+    summary: 'Admin: list announcement bars, paged (100 a page by default)',
+    query: largePageListQuerySchema,
     item: adminAnnouncementComponent,
   },
   {
@@ -435,6 +438,7 @@ for (const entry of [
     path: `${ADMIN_PREFIX}${entry.path}`,
     tags: ['Admin CMS'],
     summary: entry.summary,
+    ...(entry.method === 'get' ? { description: PAGED_LIST } : {}),
     security: [{ adminBearer: [] }],
     request: {
       ...('query' in entry && entry.query ? { query: entry.query } : {}),
@@ -444,7 +448,7 @@ for (const entry of [
       ...commonErrorResponses,
       ...(entry.method === 'post'
         ? { 201: jsonContent(successBodySchema(entry.item), 'Created') }
-        : { 200: jsonContent(successBodySchema(z.array(entry.item)), 'Items') }),
+        : { 200: jsonContent(pagedBodySchema(entry.item), 'Items (paged, R5)') }),
     },
   });
 }
@@ -746,6 +750,7 @@ adminCmsRouter.get(
   '/cms/announcements',
   authenticate('ADMIN'),
   requirePermission('cms.banner.read'),
+  validate({ query: largePageListQuerySchema }),
   asyncHandler(adminAnnouncementController.list),
 );
 

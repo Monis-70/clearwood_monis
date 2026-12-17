@@ -53,7 +53,7 @@ import {
   variantMatrixSchema,
   variantUpdateSchema,
 } from '@shared/schemas/catalogAdmin';
-import { idParamSchema, listQuerySchema } from '@shared/schemas/common';
+import { idParamSchema, largePageListQuerySchema, listQuerySchema } from '@shared/schemas/common';
 
 import {
   adminAttributeController,
@@ -648,6 +648,26 @@ const variantParams = idParamSchema.extend({ variantId: idParamSchema.shape.id }
 
 registry.registerPath({
   method: 'get',
+  path: path('/catalog/attribute-groups'),
+  tags: ['Admin catalog'],
+  summary: 'The attribute groups, paged',
+  description:
+    'Requires `catalog.attribute.read`. By position, then name, unless `sort` (`code`, `name`, ' +
+    '`position`, `createdAt`, `updatedAt`) says otherwise. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100, so a caller that sends none keeps every group while there are ' +
+    'at most 100 (A-115).',
+  request: { query: largePageListQuerySchema },
+  responses: {
+    200: jsonContent(pagedBodySchema(z.record(z.any())), 'Attribute groups (paged)'),
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
   path: path('/catalog/products/{id}/variants'),
   tags: ['Admin catalog'],
   summary: "A product's variants, paged",
@@ -1048,6 +1068,7 @@ adminCatalogRouter.get(
   '/catalog/attribute-groups',
   authenticate('ADMIN'),
   requirePermission('catalog.attribute.read'),
+  validate({ query: largePageListQuerySchema }),
   asyncHandler(adminAttributeController.listGroups),
 );
 

@@ -58,6 +58,7 @@ import {
   booleanQuerySchema,
   fitsTextColumn,
   idSchema,
+  largePageListQuerySchema,
   listQuerySchema,
   sortQuerySchema,
 } from './common';
@@ -371,8 +372,11 @@ export const faqPublicQuerySchema = z
   .strict();
 export type FaqPublicQuery = z.infer<typeof faqPublicQuerySchema>;
 
-/** `GET /admin/cms/faqs`: every FAQ, inactive ones too, narrowed by these (A-073). */
-export const faqListQuerySchema = z.object({
+/**
+ * `GET /admin/cms/faqs`: every FAQ, inactive ones too, narrowed by these (A-073), paged (R5,
+ * A-115; 100 a page by default, so a caller that sends no `limit` keeps the list while it fits).
+ */
+export const faqListQuerySchema = largePageListQuerySchema.extend({
   visibility: z.enum(FAQ_VISIBILITIES).optional(),
   categoryId: idSchema.optional(),
 });
@@ -425,8 +429,11 @@ export const helpArticleUpdateSchema = helpArticleCreateSchema
   .strict();
 export type HelpArticleUpdateInput = z.infer<typeof helpArticleUpdateSchema>;
 
-/** `GET /admin/cms/help/articles`: every article, drafts too, narrowed by these (A-073 class). */
-export const helpArticleListQuerySchema = z.object({
+/**
+ * `GET /admin/cms/help/articles`: every article, drafts too, narrowed by these (A-073 class),
+ * paged (R5, A-115; 100 a page by default).
+ */
+export const helpArticleListQuerySchema = largePageListQuerySchema.extend({
   categoryId: idSchema.optional(),
   status: z.enum(CONTENT_STATUSES).optional(),
 });
@@ -458,6 +465,15 @@ export const testimonialUpdateSchema = testimonialCreateSchema
   .extend({ version: z.number().int().min(0) })
   .strict();
 export type TestimonialUpdateInput = z.infer<typeof testimonialUpdateSchema>;
+
+/**
+ * A-115: the public testimonials, paged (R5); `featured=true` keeps the featured ones. The default
+ * page is the largest, so a caller that sends no `limit` keeps the list it had while it fits.
+ */
+export const testimonialPublicQuerySchema = largePageListQuerySchema.extend({
+  featured: booleanQuerySchema.optional(),
+});
+export type TestimonialPublicQuery = z.infer<typeof testimonialPublicQuerySchema>;
 
 /* -------------------------------------------------------------- stores */
 

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { idParamSchema } from '@shared/schemas/common';
+import { idParamSchema, largePageListQuerySchema } from '@shared/schemas/common';
 import {
   cmsReorderSchema,
   contentSettingsSchema,
@@ -11,6 +11,7 @@ import {
   storeCreateSchema,
   storeUpdateSchema,
   testimonialCreateSchema,
+  testimonialPublicQuerySchema,
   testimonialUpdateSchema,
 } from '@shared/schemas/cms';
 
@@ -38,6 +39,8 @@ import {
   commonErrorResponses,
   jsonContent,
   nullDataResponse,
+  PAGED_LIST,
+  pagedBodySchema,
   registry,
   successBodySchema,
   z,
@@ -60,13 +63,18 @@ registry.registerPath({
   method: 'get',
   path: `${API_PREFIX}/content/testimonials`,
   tags: ['Content'],
-  summary: 'Customer testimonials',
+  summary: 'Customer testimonials, paged',
   description:
-    'Each with `avatar`: a PublicImage (THUMB, SMALL) or null (PROJECT_CONTEXT \u00a751).',
-  request: { query: z.object({ featured: z.coerce.boolean().optional() }) },
+    'Each with `avatar`: a PublicImage (THUMB, SMALL) or null (PROJECT_CONTEXT \u00a751). ' +
+    '`featured=true` keeps the featured ones. The featured first, then by position, unless ' +
+    '`sort` (`position`, `ratingBp`, `capturedAt`, `createdAt`, `updatedAt`) says otherwise. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100, so a caller that sends none keeps the list while it fits ' +
+    '(A-115).',
+  request: { query: testimonialPublicQuerySchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(publicTestimonialComponent)), 'Testimonials'),
+    200: jsonContent(pagedBodySchema(publicTestimonialComponent), 'Testimonials (paged)'),
   },
 });
 
@@ -74,13 +82,18 @@ registry.registerPath({
   method: 'get',
   path: `${API_PREFIX}/content/stores`,
   tags: ['Content'],
-  summary: 'Showroom locations and opening hours',
+  summary: 'Showroom locations and opening hours, paged',
   description:
     'Each with `images`: PublicImages (MEDIUM, LARGE) in `mediaIdsJson` order; a deleted or ' +
-    'unprocessed photo is left out (PROJECT_CONTEXT \u00a751).',
+    'unprocessed photo is left out (PROJECT_CONTEXT \u00a751). The flagship first, then by ' +
+    'position, unless `sort` (`name`, `city`, `position`, `createdAt`, `updatedAt`) says ' +
+    'otherwise. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100 (A-115).',
+  request: { query: largePageListQuerySchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(publicStoreComponent)), 'Stores'),
+    200: jsonContent(pagedBodySchema(publicStoreComponent), 'Stores (paged)'),
   },
 });
 
@@ -88,8 +101,8 @@ for (const entry of [
   {
     method: 'get' as const,
     path: '/cms/testimonials',
-    summary: 'Admin: list testimonials',
-    list: true,
+    summary: 'Admin: list testimonials, paged (inactive ones too; 100 a page by default)',
+    paged: true,
     item: testimonialComponent,
   },
   {
@@ -103,8 +116,8 @@ for (const entry of [
   {
     method: 'get' as const,
     path: '/cms/stores',
-    summary: 'Admin: list stores',
-    list: true,
+    summary: 'Admin: list stores, paged (inactive ones too; 100 a page by default)',
+    paged: true,
     item: storeComponent,
   },
   {
@@ -158,14 +171,17 @@ for (const entry of [
     security: [{ adminBearer: [] }],
     request: {
       ...('body' in entry && entry.body ? { body: jsonContent(entry.body, 'Payload') } : {}),
+      ...('paged' in entry && entry.paged ? { query: largePageListQuerySchema } : {}),
     },
     responses: {
       ...commonErrorResponses,
       ...('created' in entry && entry.created
         ? { 201: jsonContent(successBodySchema(entry.item), 'Created') }
-        : 'list' in entry && entry.list
-          ? { 200: jsonContent(successBodySchema(z.array(entry.item)), 'Items') }
-          : { 200: jsonContent(successBodySchema(entry.item), 'Result') }),
+        : 'paged' in entry && entry.paged
+          ? { 200: jsonContent(pagedBodySchema(entry.item), 'Items (paged, R5)') }
+          : 'list' in entry && entry.list
+            ? { 200: jsonContent(successBodySchema(z.array(entry.item)), 'Items') }
+            : { 200: jsonContent(successBodySchema(entry.item), 'Result') }),
     },
   });
 }
@@ -347,14 +363,20 @@ registry.registerPath({
 
 publicContentRouter.get(
   '/content/testimonials',
+  validate({ query: testimonialPublicQuerySchema }),
   asyncHandler(publicContentController.testimonials),
 );
-publicContentRouter.get('/content/stores', asyncHandler(publicContentController.stores));
+publicContentRouter.get(
+  '/content/stores',
+  validate({ query: largePageListQuerySchema }),
+  asyncHandler(publicContentController.stores),
+);
 
 adminContentRouter.get(
   '/cms/testimonials',
   authenticate('ADMIN'),
   requirePermission('cms.page.read'),
+  validate({ query: largePageListQuerySchema }),
   asyncHandler(adminTestimonialController.list),
 );
 
@@ -394,6 +416,7 @@ adminContentRouter.get(
   '/cms/stores',
   authenticate('ADMIN'),
   requirePermission('cms.page.read'),
+  validate({ query: largePageListQuerySchema }),
   asyncHandler(adminStoreController.list),
 );
 

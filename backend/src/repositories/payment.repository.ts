@@ -1,6 +1,7 @@
-import type { Prisma } from '@prisma/client';
+import type { Prisma, SplitAccount } from '@prisma/client';
 
 import type { PaymentStatus, RefundStatus, ReversalStatus, TransferStatus } from '@shared/enums';
+import type { ListQuery } from '@shared/schemas/common';
 import type { SplitRuleListQuery, WebhookListQuery } from '@shared/schemas/order';
 
 import { prisma } from '../config/prisma';
@@ -22,6 +23,8 @@ import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 /** H2 (A-106): what the webhook list sorts by; otherwise the latest received first. */
 const WEBHOOK_SORTS = ['receivedAt', 'processedAt', 'eventType', 'status', 'attempts'] as const;
+/** H2 (A-115): what the split account list sorts by; otherwise the primary first, then by key. */
+const SPLIT_ACCOUNT_SORTS = ['key', 'name', 'createdAt', 'updatedAt'] as const;
 
 export const paymentRepository = {
   findById(id: string) {
@@ -419,6 +422,23 @@ export const splitAccountRepository = {
       where: activeOnly ? { isActive: true } : {},
       orderBy: [{ isPrimary: 'desc' }, { key: 'asc' }],
     });
+  },
+
+  /** A-115: every account, paged (R5): the primary first, then by key, unless `sort` says so. */
+  async page(query: ListQuery): Promise<PageResult<SplitAccount>> {
+    const [items, total] = await Promise.all([
+      prisma.splitAccount.findMany({
+        orderBy: orderBy<(typeof SPLIT_ACCOUNT_SORTS)[number] | 'isPrimary'>(
+          query.sort,
+          query.order,
+          SPLIT_ACCOUNT_SORTS,
+          [{ isPrimary: 'desc' }, { key: 'asc' }],
+        ),
+        ...skipTake(query),
+      }),
+      prisma.splitAccount.count(),
+    ]);
+    return pageResult(items, total, query);
   },
 
   findByKey(key: string) {

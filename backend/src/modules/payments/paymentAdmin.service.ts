@@ -12,6 +12,7 @@ import type {
   TransferStatus,
 } from '@shared/enums';
 import { formatINR } from '@shared/money';
+import type { ListQuery } from '@shared/schemas/common';
 import type {
   PaymentSettingsInput,
   SplitAccountCreateInput,
@@ -28,6 +29,7 @@ import type {
 } from '@shared/types/order';
 
 import { env } from '../../config/env';
+import type { PageResult } from '../../repositories/helpers';
 import { orderRepository, stockReservationRepository } from '../../repositories/order.repository';
 import { outboxRepository } from '../../repositories/outbox.repository';
 import {
@@ -144,8 +146,10 @@ export const paymentAdminService = {
 
   /* --------------------------------------------------------- accounts */
 
-  async listAccounts(): Promise<SplitAccountDto[]> {
-    return (await splitAccountRepository.list()).map(toAccountDto);
+  /** A-115: the split accounts, paged (R5). */
+  async listAccounts(query: ListQuery): Promise<PageResult<SplitAccountDto>> {
+    const page = await splitAccountRepository.page(query);
+    return { ...page, items: page.items.map(toAccountDto) };
   },
 
   async createAccount(input: SplitAccountCreateInput): Promise<SplitAccountDto> {

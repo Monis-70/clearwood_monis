@@ -17,7 +17,7 @@ import type {
   RoleUpdateInput,
   SignInThrottleListQuery,
 } from '@shared/schemas/auth';
-import type { IdParam } from '@shared/schemas/common';
+import type { IdParam, ListQuery } from '@shared/schemas/common';
 
 import { adminAuthService } from '../modules/auth/admin-auth.service';
 import { adminUserService } from '../modules/auth/admin-user.service';
@@ -147,8 +147,9 @@ export const adminManagementController = {
     ok(res, { cleared: await adminUserService.clearSignInThrottles(req, id) });
   },
 
-  async listRoles(_req: Request, res: Response): Promise<void> {
-    ok(res, await roleService.list());
+  async listRoles(req: Request, res: Response): Promise<void> {
+    const page = await roleService.list(req.query as unknown as ListQuery);
+    paginated(res, page.items, page);
   },
 
   async getRole(req: Request, res: Response): Promise<void> {

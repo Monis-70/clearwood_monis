@@ -72,7 +72,7 @@ GET {{api}}/content/faqs?q=monsoon
 ### createdAt, updatedAt) says otherwise.
 GET {{api}}/content/faqs?visibility=GLOBAL&page=2&limit=10
 
-### FAQ categories.
+### FAQ categories, paged (R5, A-115: 100 a page by default).
 GET {{api}}/content/faq-categories
 
 ### Help centre: the tree plus featured articles. A hidden category (isActive false) hides its
@@ -89,11 +89,13 @@ GET {{api}}/content/help/articles/what-to-check-on-arrival
 ### Testimonials and showrooms. (BC-3) Each testimonial has `avatar`; each store `images`, in
 ### `mediaIdsJson` order - the STORE_LOCATOR block's stores too. BC-39 (A-151): they are the shared
 ### `PublicTestimonialDto` and `PublicStoreDto`: `mediaIds` and a store's `openingHours` come parsed
-### beside `mediaIdsJson` and `openingHoursJson`, which stay (deprecated, removed in Phase 8).
+### beside `mediaIdsJson` and `openingHoursJson`, which stay (deprecated, removed in Phase 8). Both
+### paged (R5, A-115: 100 a page by default, `meta` says how many there are). The admin's lists of
+### announcement bars, FAQ categories, FAQs, help articles, testimonials and stores page the same way.
 GET {{api}}/content/testimonials?featured=true
 
 ###
-GET {{api}}/content/stores
+GET {{api}}/content/stores?page=1&limit=20
 
 ### Root-mounted for crawlers, outside /api and outside the rate limiter.
 GET {{host}}/sitemap.xml

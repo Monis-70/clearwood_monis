@@ -15,6 +15,7 @@ import type {
   HelpCategoryUpdateInput,
   HelpfulVoteInput,
 } from '@shared/schemas/cms';
+import type { ListQuery } from '@shared/schemas/common';
 
 import { auditService } from '../modules/auth/audit.service';
 import {
@@ -36,8 +37,9 @@ export const publicFaqController = {
     paginated(res, page.items, page);
   },
 
-  async categories(_req: Request, res: Response): Promise<void> {
-    ok(res, (await faqService.listCategories()).map(toFaqCategoryDto));
+  async categories(req: Request, res: Response): Promise<void> {
+    const page = await faqService.listCategories(false, req.query as unknown as ListQuery);
+    paginated(res, page.items.map(toFaqCategoryDto), page);
   },
 
   async vote(req: Request, res: Response): Promise<void> {
@@ -72,8 +74,9 @@ export const publicHelpController = {
 };
 
 export const adminFaqController = {
-  async listCategories(_req: Request, res: Response): Promise<void> {
-    ok(res, (await faqService.listCategories(true)).map(toFaqCategoryDto));
+  async listCategories(req: Request, res: Response): Promise<void> {
+    const page = await faqService.listCategories(true, req.query as unknown as ListQuery);
+    paginated(res, page.items.map(toFaqCategoryDto), page);
   },
 
   async createCategory(req: Request, res: Response): Promise<void> {
@@ -118,8 +121,9 @@ export const adminFaqController = {
   },
 
   async list(req: Request, res: Response): Promise<void> {
-    const query = req.query as unknown as FaqListQuery;
-    ok(res, (await faqService.list({ ...query, includeInactive: true })).map(toAdminFaqDto));
+    const { visibility, categoryId, ...query } = req.query as unknown as FaqListQuery;
+    const page = await faqService.list({ visibility, categoryId, includeInactive: true }, query);
+    paginated(res, page.items.map(toAdminFaqDto), page);
   },
 
   async create(req: Request, res: Response): Promise<void> {
@@ -218,13 +222,9 @@ export const adminHelpController = {
   },
 
   async listArticles(req: Request, res: Response): Promise<void> {
-    const query = req.query as unknown as HelpArticleListQuery;
-    ok(
-      res,
-      (await helpService.listArticles({ ...query, includeDrafts: true })).map(
-        toAdminHelpArticleDto,
-      ),
-    );
+    const { categoryId, status, ...query } = req.query as unknown as HelpArticleListQuery;
+    const page = await helpService.listArticles({ categoryId, status, includeDrafts: true }, query);
+    paginated(res, page.items.map(toAdminHelpArticleDto), page);
   },
 
   async createArticle(req: Request, res: Response): Promise<void> {

@@ -3,15 +3,20 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { buildOpenApiDocument } from '../src/docs/openapi';
+import { VALIDATES } from '../src/middleware/validate';
 
 import { superAdminClient, type AdminClient } from './helpers/adminClient';
+import { routeChains } from './helpers/routes';
 
 /**
- * H2 (A-106, A-115) - every GET list orders through its own allowlist of sort keys (an unknown key
- * is 422 VALIDATION_ERROR with `details { field: 'sort', allowed }`, whichever layer holds the
- * allowlist), honours `order`, pages (`page`, `limit` at most 100) and answers `meta { page, limit,
- * total, totalPages, hasNext }` by the one rule of `buildPaginationMeta`; the storefront's listing
- * family names its direction in `sort` (PRICE_ASC, PRICE_DESC) and takes no `order`.
+ * H2 (A-106, A-115) - R5 over the route inventory. Every GET list orders through its own allowlist
+ * of sort keys (an unknown key is 422 VALIDATION_ERROR with `details { field: 'sort', allowed }`,
+ * whichever layer holds the allowlist), honours `order`, pages (`page`, `limit` at most 100) and
+ * answers `meta { page, limit, total, totalPages, hasNext }` by the one rule of
+ * `buildPaginationMeta`. A GET that answers an unpaged array is BOUNDED, each with the reason it
+ * cannot grow; the storefront's listing family names its direction in `sort` (PRICE_ASC,
+ * PRICE_DESC) and takes no `order`.
  */
 
 const API = '/api/v1';
@@ -40,6 +45,9 @@ const PAGED: Record<string, PagedList> = {
   '/catalog/attributes': { who: 'public' },
   '/catalog/collections': { who: 'public' },
   '/content/faqs': { who: 'public' },
+  '/content/faq-categories': { who: 'public' },
+  '/content/testimonials': { who: 'public' },
+  '/content/stores': { who: 'public' },
   '/me/orders': { who: 'customer' },
   '/auth/sessions': { who: 'customer' },
   '/admin/auth/sessions': { who: 'admin' },
@@ -48,6 +56,7 @@ const PAGED: Record<string, PagedList> = {
     who: 'admin',
     params: async () => ({ id: admin.id }),
   },
+  '/admin/roles': { who: 'admin' },
   '/admin/audit-logs': { who: 'admin' },
   '/admin/media': { who: 'admin' },
   '/admin/catalog/categories': { who: 'admin' },
@@ -60,6 +69,7 @@ const PAGED: Record<string, PagedList> = {
       ),
     }),
   },
+  '/admin/catalog/attribute-groups': { who: 'admin' },
   '/admin/catalog/attributes': { who: 'admin' },
   '/admin/catalog/brands': { who: 'admin' },
   '/admin/catalog/tax-classes': { who: 'admin' },
@@ -126,6 +136,7 @@ const PAGED: Record<string, PagedList> = {
   '/admin/carts': { who: 'admin' },
   '/admin/orders': { who: 'admin' },
   '/admin/payments/split-rules': { who: 'admin' },
+  '/admin/payments/split-accounts': { who: 'admin' },
   '/admin/webhooks': { who: 'admin' },
   '/admin/shipments': { who: 'admin' },
   '/admin/ndr': { who: 'admin' },
@@ -133,6 +144,12 @@ const PAGED: Record<string, PagedList> = {
   '/admin/notifications/logs': { who: 'admin' },
   '/admin/cms/pages': { who: 'admin' },
   '/admin/cms/banners': { who: 'admin' },
+  '/admin/cms/announcements': { who: 'admin' },
+  '/admin/cms/faq-categories': { who: 'admin' },
+  '/admin/cms/faqs': { who: 'admin' },
+  '/admin/cms/help/articles': { who: 'admin' },
+  '/admin/cms/testimonials': { who: 'admin' },
+  '/admin/cms/stores': { who: 'admin' },
   '/admin/enquiries': { who: 'admin' },
   '/admin/customers': { who: 'admin' },
   ...Object.fromEntries(
@@ -160,6 +177,83 @@ const LISTINGS: Record<string, { data: (body: Record<string, unknown>) => unknow
   '/catalog/deals': { data: (body) => body.data as unknown[] },
   '/catalog/featured': { data: (body) => body.data as unknown[] },
 };
+
+/** GETs that take the listing's query whole but answer something other than a list. */
+const NOT_LISTS: Record<string, string> = {
+  '/catalog/filters': "the facets of one listing query: it takes that query's filters",
+  '/catalog/categories/{slug}/landing': "a category's landing: header, children, a strip",
+  '/catalog/collections/{slug}': 'one collection and its listing (`data.products`, R5 `meta`)',
+  '/search': 'the search answer: its products are a listing (`products.pagination`)',
+};
+
+/** Unpaged arrays, each with the reason it cannot grow without bound. */
+const BOUNDED: Record<string, string> = {
+  '/catalog/categories/tree': 'the whole category tree is one answer',
+  '/admin/catalog/categories/tree': 'the whole category tree is one answer',
+  '/admin/media-folders': 'the whole folder tree is one answer',
+  '/admin/cms/help/categories': 'the whole help-centre tree is one answer',
+  '/catalog/products/{slug}/related': 'at most `limit` cards about one product',
+  '/search/suggest': 'at most `limit` suggestions',
+  '/me/recently-viewed': 'at most `limit` products',
+  '/wishlists': 'a customer keeps at most WISHLIST_MAX_LISTS lists',
+  '/me/addresses': 'an address book holds a capped number of addresses (ADDRESS_LIMIT_REACHED)',
+  '/me/orders/{orderNumber}/timeline': "one order's events",
+  '/me/orders/{orderNumber}/shipments': "one order's parcels",
+  '/me/orders/{orderNumber}/returns': "one order's returns",
+  '/me/orders/{orderNumber}/documents': "one order's documents",
+  '/admin/orders/{orderNumber}/documents': "one order's documents",
+  '/admin/orders/{orderNumber}/serviceability': "the couriers that can carry one order's parcel",
+  '/admin/products/{productId}/media': "one product's gallery",
+  '/admin/catalog/categories/{id}/attributes/resolved': "one category's attributes",
+  '/admin/pricing/price-lists/{id}/items':
+    'the whole item set a PUT replaces, at most 2,000 (the PUT refuses more)',
+  '/content/banners': 'the live banners of the placements asked for, at most 60',
+  '/admin/cms/block-types': 'the block registry, fixed in code',
+  '/admin/cms/pages/{id}/revisions': 'the newest CMS_MAX_REVISIONS (30) of one page',
+  '/admin/notifications/templates': 'one template per notification event and channel',
+  '/admin/navigation': 'the seeded menus: no route creates one',
+  '/admin/enquiries/assignees': 'the staff who may work enquiries',
+  '/admin/search/jobs': 'the 10 latest index jobs (GET /admin/jobs pages them all)',
+};
+
+const chains = routeChains(app);
+const openapi = buildOpenApiDocument() as unknown as {
+  paths: Record<string, { get?: { responses?: Record<string, unknown> } }>;
+};
+
+/** Does the route's query take `page`? Its own validator, asked directly. */
+function takesPage(route: string): boolean {
+  const validator = (chains.get(`GET ${API}${route}`) ?? []).find((handler) => {
+    const validates = (handler as Record<string, unknown> | undefined)?.[VALIDATES];
+    return Array.isArray(validates) && validates.includes('query');
+  }) as ((req: unknown, res: unknown, next: (error?: unknown) => void) => void) | undefined;
+  if (!validator) return false;
+
+  let refusal: { details?: unknown } | undefined;
+  validator({ query: { page: '0' }, params: {}, body: {}, headers: {} }, {}, (error) => {
+    refusal = error as { details?: unknown } | undefined;
+  });
+  const details = refusal?.details;
+  return (
+    Array.isArray(details) &&
+    details.some(
+      (issue: { location?: string; path?: string }) =>
+        issue.location === 'query' && issue.path === 'page',
+    )
+  );
+}
+
+/** Does OpenAPI document the route's `data` as an array? */
+function documentsArray(route: string): boolean {
+  const ok = openapi.paths[`${API}${route}`]?.get?.responses?.['200'] as
+    | { content?: Record<string, { schema?: { properties?: { data?: { type?: string } } } }> }
+    | undefined;
+  return ok?.content?.['application/json']?.schema?.properties?.data?.type === 'array';
+}
+
+const inventory = [...chains.keys()]
+  .filter((route) => route.startsWith(`GET ${API}/`))
+  .map((route) => route.slice(`GET ${API}`.length));
 
 function call(path: string, who: Who): request.Test {
   const test = request(app).get(`${API}${path}`);
@@ -207,6 +301,39 @@ beforeAll(async () => {
   });
   expect(added.status, JSON.stringify(added.body)).toBeLessThan(300);
 }, 60_000);
+
+describe('the register of GET lists (A-115)', () => {
+  it('classifies every GET that pages or answers an array', () => {
+    const lists = inventory.filter((route) => takesPage(route) || documentsArray(route));
+    // G1: the inventory is the real one, not an empty walk.
+    expect(lists.length).toBeGreaterThan(70);
+
+    const classified = new Set([
+      ...Object.keys(PAGED),
+      ...Object.keys(LISTINGS),
+      ...Object.keys(NOT_LISTS),
+      ...Object.keys(BOUNDED),
+    ]);
+    expect(lists.filter((route) => !classified.has(route))).toEqual([]);
+  });
+
+  it('names only mounted GETs, each in one register', () => {
+    const named = [
+      ...Object.keys(PAGED),
+      ...Object.keys(LISTINGS),
+      ...Object.keys(NOT_LISTS),
+      ...Object.keys(BOUNDED),
+    ];
+    expect(named.filter((route) => !inventory.includes(route))).toEqual([]);
+    expect(new Set(named).size).toBe(named.length);
+  });
+
+  it('pages every PAGED list and no BOUNDED one', () => {
+    expect(Object.keys(PAGED).length).toBeGreaterThan(60);
+    expect(Object.keys(PAGED).filter((route) => !takesPage(route))).toEqual([]);
+    expect(Object.keys(BOUNDED).filter((route) => takesPage(route))).toEqual([]);
+  });
+});
 
 describe.each(Object.entries(PAGED))('GET %s', (route, list) => {
   it('pages per R5, with the one totalPages rule', async () => {

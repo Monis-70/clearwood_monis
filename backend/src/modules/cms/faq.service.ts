@@ -13,7 +13,7 @@ import type {
   HelpCategoryCreateInput,
   HelpCategoryUpdateInput,
 } from '@shared/schemas/cms';
-import { utf8ByteLength } from '@shared/schemas/common';
+import { utf8ByteLength, type ListQuery } from '@shared/schemas/common';
 import type {
   FaqDto,
   HelpArticleDto,
@@ -147,8 +147,9 @@ function parentCategoryGone(parentId: string): AppError {
 export const faqService = {
   /* --------------------------------------------------------- categories */
 
-  listCategories(includeInactive = false) {
-    return faqRepository.listCategories(includeInactive);
+  /** A-115: a page of the FAQ categories (R5). */
+  listCategories(includeInactive: boolean, query: ListQuery) {
+    return faqRepository.pageCategories(includeInactive, query);
   },
 
   async createCategory(input: FaqCategoryCreateInput) {
@@ -211,8 +212,12 @@ export const faqService = {
     return faq;
   },
 
-  list(filter: { visibility?: string; categoryId?: string; includeInactive?: boolean }) {
-    return faqRepository.list(filter);
+  /** A-115: a page of the admin's FAQs (R5). */
+  list(
+    filter: { visibility?: string; categoryId?: string; includeInactive?: boolean },
+    query: ListQuery,
+  ) {
+    return faqRepository.page(filter, query);
   },
 
   /**
@@ -552,8 +557,12 @@ export const helpService = {
     return article;
   },
 
-  listArticles(filter: { categoryId?: string; status?: string; includeDrafts?: boolean }) {
-    return helpRepository.listArticles(filter);
+  /** A-115: a page of the admin's help articles (R5). */
+  listArticles(
+    filter: { categoryId?: string; status?: string; includeDrafts?: boolean },
+    query: ListQuery,
+  ) {
+    return helpRepository.pageArticles(filter, query);
   },
 
   /**

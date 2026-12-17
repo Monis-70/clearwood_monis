@@ -9,6 +9,7 @@ import type {
   BannerUpdateInput,
   CmsReorderInput,
 } from '@shared/schemas/cms';
+import type { ListQuery } from '@shared/schemas/common';
 import type { BannerPlacement, ContentDevice, DeviceKind, DeviceVisibility } from '@shared/enums';
 import { formatIstDate, istParts } from '@shared/time';
 import type { AnnouncementDto, BannerDto, BannerStatsDto } from '@shared/types/cms';
@@ -288,8 +289,9 @@ export const bannerService = {
 /* ------------------------------------------------------- announcement bar */
 
 export const announcementService = {
-  list() {
-    return announcementRepository.list();
+  /** A-115: a page of the announcement bars (R5). */
+  list(query: ListQuery) {
+    return announcementRepository.page(query);
   },
 
   async get(id: string) {

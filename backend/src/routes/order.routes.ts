@@ -10,7 +10,7 @@ import {
   RETURN_STATUSES,
   SHOPPER_REFUND_STATES,
 } from '@shared/enums';
-import { idParamSchema } from '@shared/schemas/common';
+import { idParamSchema, largePageListQuerySchema } from '@shared/schemas/common';
 import {
   adminOrderCancelSchema,
   adminOrderListQuerySchema,
@@ -49,6 +49,8 @@ import {
   errorBodySchema,
   IST_DATE_FILTERS,
   jsonContent,
+  PAGED_LIST,
+  pagedBodySchema,
   registry,
   successBodySchema,
   z,
@@ -936,9 +938,16 @@ registry.registerPath({
   method: 'get',
   path: `${ADMIN_PREFIX}/payments/split-accounts`,
   tags: ['Payments'],
-  summary: 'Admin: payout accounts',
+  summary: 'Admin: payout accounts, paged',
+  description:
+    'The primary first, then by key, unless `sort` (`key`, `name`, `createdAt`, `updatedAt`) ' +
+    'says otherwise. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100, so a caller that sends none keeps every account while there ' +
+    'are at most 100 (A-115).',
+  request: { query: largePageListQuerySchema },
   responses: {
-    200: jsonContent(successBodySchema(z.array(anyObject)), 'Split accounts'),
+    200: jsonContent(pagedBodySchema(anyObject), 'Split accounts (paged)'),
     ...commonErrorResponses,
   },
 });
@@ -1395,6 +1404,7 @@ adminOrderRouter.get(
   '/payments/split-accounts',
   authenticate('ADMIN'),
   requirePermission('payment.settings.read'),
+  validate({ query: largePageListQuerySchema }),
   asyncHandler(adminPaymentController.listAccounts),
 );
 

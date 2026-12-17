@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 
+import type { ListQuery } from '@shared/schemas/common';
 import { istDateString } from '@shared/time';
 
 import { prisma } from '../config/prisma';
@@ -19,6 +20,8 @@ const BANNER_SORTS = [
   'createdAt',
   'updatedAt',
 ] as const;
+/** H2 (A-115): what the announcement list sorts by; otherwise in display order. */
+const ANNOUNCEMENT_SORTS = ['position', 'startsAt', 'endsAt', 'createdAt', 'updatedAt'] as const;
 
 /** Equal `position`s used to resolve arbitrarily; the newest now wins, as an admin expects. */
 const DISPLAY_ORDER: Partial<Record<'position' | 'createdAt' | 'id', Prisma.SortOrder>>[] = [
@@ -120,6 +123,25 @@ export const announcementRepository = {
       where: { deletedAt: null },
       orderBy: DISPLAY_ORDER,
     });
+  },
+
+  /** A-115: a page of the bars (R5), in display order unless `sort` says otherwise. */
+  async page(query: ListQuery): Promise<PageResult<Prisma.AnnouncementBarGetPayload<object>>> {
+    const where = { deletedAt: null };
+    const [items, total] = await Promise.all([
+      prisma.announcementBar.findMany({
+        where,
+        orderBy: orderBy<(typeof ANNOUNCEMENT_SORTS)[number]>(
+          query.sort,
+          query.order,
+          ANNOUNCEMENT_SORTS,
+          DISPLAY_ORDER,
+        ),
+        ...skipTake(query),
+      }),
+      prisma.announcementBar.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   live(now: Date) {

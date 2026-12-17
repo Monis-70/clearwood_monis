@@ -2,9 +2,11 @@ import type { Request } from 'express';
 
 import { permissionGroup } from '@shared/enums';
 import type { RoleCreateInput, RoleUpdateInput } from '@shared/schemas/auth';
+import type { ListQuery } from '@shared/schemas/common';
 import type { PermissionDto, RoleDto } from '@shared/types/auth';
 
 import { runInTransaction } from '../../events/outbox';
+import type { PageResult } from '../../repositories/helpers';
 import {
   roleRepository,
   type RoleWithHolders,
@@ -84,9 +86,10 @@ async function assertRoleManageable(
 }
 
 export const roleService = {
-  async list(): Promise<RoleDto[]> {
-    const roles = await roleRepository.findAll(true);
-    return roles.map((role) => toRoleDto(role));
+  /** A-115: the roles, paged (R5), each with its grant and holder counts (UX-75). */
+  async list(query: ListQuery): Promise<PageResult<RoleDto>> {
+    const page = await roleRepository.page(query);
+    return { ...page, items: page.items.map((role) => toRoleDto(role)) };
   },
 
   async get(id: string): Promise<RoleDto> {

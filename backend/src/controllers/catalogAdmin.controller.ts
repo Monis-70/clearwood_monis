@@ -251,8 +251,9 @@ export const adminCategoryController = {
 /* ------------------------------------------------------------- attributes */
 
 export const adminAttributeController = {
-  async listGroups(_req: Request, res: Response): Promise<void> {
-    ok(res, await attributeAdminService.listGroups());
+  async listGroups(req: Request, res: Response): Promise<void> {
+    const page = await attributeAdminService.listGroups(req.query as unknown as ListQuery);
+    paginated(res, page.items, page);
   },
 
   async createGroup(req: Request, res: Response): Promise<void> {

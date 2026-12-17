@@ -1,7 +1,7 @@
 import { Router } from 'express';
 
 import { API_PREFIX } from '@shared/constants';
-import { idParamSchema } from '@shared/schemas/common';
+import { idParamSchema, largePageListQuerySchema } from '@shared/schemas/common';
 import {
   categorySlugParamSchema,
   cmsReorderSchema,
@@ -93,10 +93,17 @@ registry.registerPath({
   method: 'get',
   path: `${API_PREFIX}/content/faq-categories`,
   tags: ['Content'],
-  summary: 'FAQ categories',
+  summary: 'FAQ categories, paged',
+  description:
+    'By position unless `sort` (`name`, `slug`, `position`, `createdAt`, `updatedAt`) says ' +
+    'otherwise. ' +
+    PAGED_LIST +
+    ' The default `limit` is 100, so a caller that sends none keeps the list while it fits ' +
+    '(A-115).',
+  request: { query: largePageListQuerySchema },
   responses: {
     ...commonErrorResponses,
-    200: jsonContent(successBodySchema(z.array(faqCategoryComponent)), 'Categories'),
+    200: jsonContent(pagedBodySchema(faqCategoryComponent), 'Categories (paged)'),
   },
 });
 
@@ -159,7 +166,8 @@ for (const entry of [
   {
     method: 'get' as const,
     path: '/cms/faq-categories',
-    summary: 'Admin: list FAQ categories',
+    summary: 'Admin: list FAQ categories, paged (100 a page by default)',
+    query: largePageListQuerySchema,
     item: faqCategoryComponent,
   },
   {
@@ -172,7 +180,7 @@ for (const entry of [
   {
     method: 'get' as const,
     path: '/cms/faqs',
-    summary: 'Admin: list FAQs',
+    summary: 'Admin: list FAQs, paged (100 a page by default)',
     query: faqListQuerySchema,
     item: adminFaqComponent,
   },
@@ -199,7 +207,7 @@ for (const entry of [
   {
     method: 'get' as const,
     path: '/cms/help/articles',
-    summary: 'Admin: list help articles',
+    summary: 'Admin: list help articles, paged (100 a page by default)',
     query: helpArticleListQuerySchema,
     item: adminHelpArticleComponent,
   },
@@ -216,6 +224,7 @@ for (const entry of [
     path: `${ADMIN_PREFIX}${entry.path}`,
     tags: ['Admin CMS'],
     summary: entry.summary,
+    ...('query' in entry && entry.query ? { description: PAGED_LIST } : {}),
     security: [{ adminBearer: [] }],
     request: {
       ...('query' in entry && entry.query ? { query: entry.query } : {}),
@@ -225,7 +234,9 @@ for (const entry of [
       ...commonErrorResponses,
       ...(entry.method === 'post'
         ? { 201: jsonContent(successBodySchema(entry.item), 'Created') }
-        : { 200: jsonContent(successBodySchema(z.array(entry.item)), 'Items') }),
+        : 'query' in entry && entry.query
+          ? { 200: jsonContent(pagedBodySchema(entry.item), 'Items (paged, R5)') }
+          : { 200: jsonContent(successBodySchema(z.array(entry.item)), 'Items') }),
     },
   });
 }
@@ -316,7 +327,11 @@ faqRouter.get(
   asyncHandler(publicFaqController.list),
 );
 
-faqRouter.get('/content/faq-categories', asyncHandler(publicFaqController.categories));
+faqRouter.get(
+  '/content/faq-categories',
+  validate({ query: largePageListQuerySchema }),
+  asyncHandler(publicFaqController.categories),
+);
 
 faqRouter.post(
   '/content/faqs/:id/helpful',
@@ -349,6 +364,7 @@ adminFaqRouter.get(
   '/cms/faq-categories',
   authenticate('ADMIN'),
   requirePermission('cms.faq.read'),
+  validate({ query: largePageListQuerySchema }),
   asyncHandler(adminFaqController.listCategories),
 );
 

@@ -1,8 +1,10 @@
 import type { Prisma } from '@prisma/client';
 
+import type { ListQuery } from '@shared/schemas/common';
+
 import { prisma } from '../config/prisma';
 
-import { orderBy, skipTake } from './helpers';
+import { orderBy, pageResult, skipTake } from './helpers';
 
 /** R1 — FAQs and the help centre reach Prisma only through this file. */
 
@@ -36,6 +38,19 @@ const shownArticle = {
 } satisfies Prisma.HelpArticleWhereInput;
 /** H2 (A-115): what the public FAQ list sorts by; otherwise the admin's order. */
 export const PUBLIC_FAQ_SORTS = ['position', 'createdAt', 'updatedAt'] as const;
+/** ...and the admin's lists of FAQs, FAQ categories and help articles. */
+const ADMIN_FAQ_SORTS = ['position', 'visibility', 'helpfulYes', 'createdAt', 'updatedAt'] as const;
+const FAQ_CATEGORY_SORTS = ['name', 'slug', 'position', 'createdAt', 'updatedAt'] as const;
+const HELP_ARTICLE_SORTS = [
+  'title',
+  'slug',
+  'status',
+  'position',
+  'viewCount',
+  'publishedAt',
+  'createdAt',
+  'updatedAt',
+] as const;
 
 export const faqRepository = {
   listCategories(includeInactive = false) {
@@ -43,6 +58,20 @@ export const faqRepository = {
       where: { deletedAt: null, ...(includeInactive ? {} : { isActive: true }) },
       orderBy: { position: 'asc' },
     });
+  },
+
+  /** A-115: a page of the FAQ categories (R5), by position unless `sort` says otherwise. */
+  async pageCategories(includeInactive: boolean, query: ListQuery) {
+    const where = { deletedAt: null, ...(includeInactive ? {} : { isActive: true }) };
+    const [items, total] = await Promise.all([
+      prisma.faqCategory.findMany({
+        where,
+        orderBy: orderBy(query.sort, query.order, FAQ_CATEGORY_SORTS, [{ position: 'asc' }]),
+        ...skipTake(query),
+      }),
+      prisma.faqCategory.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   findCategory(id: string) {
@@ -109,6 +138,31 @@ export const faqRepository = {
       },
       orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
     });
+  },
+
+  /** A-115: a page of the admin's FAQs (R5), by position unless `sort` says otherwise. */
+  async page(
+    filter: { visibility?: string; categoryId?: string; includeInactive?: boolean },
+    query: ListQuery,
+  ) {
+    const where: Prisma.FaqWhereInput = {
+      deletedAt: null,
+      ...(filter.includeInactive ? {} : { isActive: true }),
+      ...(filter.visibility ? { visibility: filter.visibility } : {}),
+      ...(filter.categoryId ? { faqCategoryId: filter.categoryId } : {}),
+    };
+    const [items, total] = await Promise.all([
+      prisma.faq.findMany({
+        where,
+        orderBy: orderBy(query.sort, query.order, ADMIN_FAQ_SORTS, [
+          { position: 'asc' },
+          { createdAt: 'asc' },
+        ]),
+        ...skipTake(query),
+      }),
+      prisma.faq.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   /** Everything live, for the targeting filter to narrow in memory rather than in five queries. */
@@ -271,6 +325,31 @@ export const helpRepository = {
       },
       orderBy: [{ position: 'asc' }, { title: 'asc' }],
     });
+  },
+
+  /** A-115: a page of the admin's articles (R5), by position then title unless `sort` says so. */
+  async pageArticles(
+    filter: { categoryId?: string; status?: string; includeDrafts?: boolean },
+    query: ListQuery,
+  ) {
+    const where: Prisma.HelpArticleWhereInput = {
+      deletedAt: null,
+      ...(filter.categoryId ? { helpCategoryId: filter.categoryId } : {}),
+      ...(filter.includeDrafts ? {} : { status: 'PUBLISHED' }),
+      ...(filter.status ? { status: filter.status } : {}),
+    };
+    const [items, total] = await Promise.all([
+      prisma.helpArticle.findMany({
+        where,
+        orderBy: orderBy(query.sort, query.order, HELP_ARTICLE_SORTS, [
+          { position: 'asc' },
+          { title: 'asc' },
+        ]),
+        ...skipTake(query),
+      }),
+      prisma.helpArticle.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   articlesByIds(ids: string[]) {

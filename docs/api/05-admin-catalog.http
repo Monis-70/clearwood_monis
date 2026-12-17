@@ -128,7 +128,8 @@ X-CSRF-Token: {{csrf}}
 { "primaryCategoryId": "{{categoryId}}", "categoryIds": [] }
 
 ### 14. Preview a variant matrix — nothing is written
-### Replace the ids with a variant-defining attribute and its values.
+### Replace the ids with a variant-defining attribute and its values (the attribute groups the
+### attributes sit in: GET {{api}}/admin/catalog/attribute-groups, paged R5, 100 a page by default).
 @colourAttributeId = REPLACE_WITH_ATTRIBUTE_ID
 # @name matrix
 POST {{api}}/admin/catalog/products/{{productId}}/variants/matrix/preview

@@ -14,7 +14,8 @@ import {
   type TestimonialCreateInput,
   type TestimonialUpdateInput,
 } from '@shared/schemas/cms';
-import type { ContentSettingsDto, PublicStoreDto, PublicTestimonialDto } from '@shared/types/cms';
+import type { ListQuery } from '@shared/schemas/common';
+import type { ContentSettingsDto, PublicStoreDto } from '@shared/types/cms';
 import type { PublicImageDto } from '@shared/types/storefront';
 
 import { catalogOutbox, type Aggregate } from '../../events/catalogOutbox';
@@ -63,19 +64,25 @@ function writeAnnounced<T>(aggregate: Aggregate, write: (tx: OutboxTx) => Promis
 }
 
 export const testimonialService = {
-  list(filter: { featured?: boolean; includeInactive?: boolean } = {}) {
-    return testimonialRepository.list(filter);
+  /** A-115: a page of them (R5). */
+  list(filter: { featured?: boolean; includeInactive?: boolean }, query: ListQuery) {
+    return testimonialRepository.page(filter, query);
   },
 
-  /** The public list: every testimonial with its avatar resolved (PROJECT_CONTEXT §51). */
-  async listPublic(filter: { featured?: boolean } = {}): Promise<PublicTestimonialDto[]> {
-    const rows = await testimonialRepository.list(filter);
+  /** The public list: a page of testimonials with their avatars resolved (PROJECT_CONTEXT §51). */
+  async listPublic(filter: { featured?: boolean }, query: ListQuery) {
+    const page = await testimonialRepository.page(filter, query);
     const labels = PUBLIC_IMAGE_RENDITIONS.avatar;
     const images = await publicImageService.load([
-      { ids: rows.map((row) => row.avatarMediaId), labels },
+      { ids: page.items.map((row) => row.avatarMediaId), labels },
     ]);
 
-    return rows.map((row) => toPublicTestimonialDto(row, images.get(row.avatarMediaId, labels)));
+    return {
+      ...page,
+      items: page.items.map((row) =>
+        toPublicTestimonialDto(row, images.get(row.avatarMediaId, labels)),
+      ),
+    };
   },
 
   async get(id: string) {
@@ -153,21 +160,22 @@ export const testimonialService = {
 };
 
 export const storeService = {
-  list(includeInactive = false) {
-    return storeRepository.list(includeInactive);
+  /** A-115: a page of them (R5). */
+  list(includeInactive: boolean, query: ListQuery) {
+    return storeRepository.page(includeInactive, query);
   },
 
-  /** The public list: every store with its photos resolved (PROJECT_CONTEXT §51). */
-  async listPublic(): Promise<PublicStoreDto[]> {
-    const rows = await storeRepository.list(false);
+  /** The public list: a page of stores with their photos resolved (PROJECT_CONTEXT §51). */
+  async listPublic(query: ListQuery) {
+    const page = await storeRepository.page(false, query);
     const images = await publicImageService.load([
       {
-        ids: rows.flatMap((row) => this.mediaIdsOf(row)),
+        ids: page.items.flatMap((row) => this.mediaIdsOf(row)),
         labels: PUBLIC_IMAGE_RENDITIONS.storePhoto,
       },
     ]);
 
-    return rows.map((row) => this.withImages(row, images));
+    return { ...page, items: page.items.map((row) => this.withImages(row, images)) };
   },
 
   mediaIdsOf(store: { mediaIdsJson: string | null }): string[] {

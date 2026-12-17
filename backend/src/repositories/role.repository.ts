@@ -1,6 +1,13 @@
 import type { AdminUserRole, Permission, Prisma, Role } from '@prisma/client';
 
+import type { ListQuery } from '@shared/schemas/common';
+
 import { prisma } from '../config/prisma';
+
+import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
+
+/** H2 (A-115): what the role list sorts by; otherwise by position, then name. */
+const ROLE_SORTS = ['code', 'name', 'position', 'createdAt', 'updatedAt'] as const;
 
 const withPermissions = {
   permissions: { include: { permission: true } },
@@ -41,6 +48,22 @@ export const roleRepository = {
       include: withPermissionsAndHolders,
       orderBy: [{ position: 'asc' }, { name: 'asc' }],
     });
+  },
+
+  /** A-115: every role, paged (R5), by position then name unless `sort` says otherwise. */
+  async page(query: ListQuery): Promise<PageResult<RoleWithHolders>> {
+    const [items, total] = await Promise.all([
+      prisma.role.findMany({
+        include: withPermissionsAndHolders,
+        orderBy: orderBy(query.sort, query.order, ROLE_SORTS, [
+          { position: 'asc' },
+          { name: 'asc' },
+        ]),
+        ...skipTake(query),
+      }),
+      prisma.role.count(),
+    ]);
+    return pageResult(items, total, query);
   },
 
   create(data: Prisma.RoleUncheckedCreateInput): Promise<RoleWithPermissions> {

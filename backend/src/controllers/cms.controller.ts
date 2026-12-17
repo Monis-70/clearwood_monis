@@ -21,6 +21,7 @@ import type {
   PageScheduleInput,
   PageUpdateInput,
 } from '@shared/schemas/cms';
+import type { ListQuery } from '@shared/schemas/common';
 import type {
   BlockType,
   ContentDevice,
@@ -443,8 +444,9 @@ export const adminBannerController = {
 };
 
 export const adminAnnouncementController = {
-  async list(_req: Request, res: Response): Promise<void> {
-    ok(res, (await announcementService.list()).map(toAdminAnnouncementDto));
+  async list(req: Request, res: Response): Promise<void> {
+    const page = await announcementService.list(req.query as unknown as ListQuery);
+    paginated(res, page.items.map(toAdminAnnouncementDto), page);
   },
 
   async create(req: Request, res: Response): Promise<void> {

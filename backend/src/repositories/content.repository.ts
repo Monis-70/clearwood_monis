@@ -1,11 +1,18 @@
 import type { Prisma } from '@prisma/client';
 
+import type { ListQuery } from '@shared/schemas/common';
+
 import { prisma } from '../config/prisma';
 import { AppError } from '../utils/AppError';
 
+import { orderBy, pageResult, skipTake } from './helpers';
 import { updateVersioned } from './versioned';
 
 /** R1 — testimonials, stores and admin navigation reach Prisma only through this file. */
+
+/** H2 (A-115): what the testimonial and store lists sort by; otherwise their display order. */
+const TESTIMONIAL_SORTS = ['position', 'ratingBp', 'capturedAt', 'createdAt', 'updatedAt'] as const;
+const STORE_SORTS = ['name', 'city', 'position', 'createdAt', 'updatedAt'] as const;
 
 export const testimonialRepository = {
   findById(id: string) {
@@ -21,6 +28,29 @@ export const testimonialRepository = {
       },
       orderBy: [{ isFeatured: 'desc' }, { position: 'asc' }],
     });
+  },
+
+  /** A-115: a page of them (R5), the featured first, then by position, unless `sort` says so. */
+  async page(filter: { featured?: boolean; includeInactive?: boolean }, query: ListQuery) {
+    const where: Prisma.TestimonialWhereInput = {
+      deletedAt: null,
+      ...(filter.includeInactive ? {} : { isActive: true }),
+      ...(filter.featured === undefined ? {} : { isFeatured: filter.featured }),
+    };
+    const [items, total] = await Promise.all([
+      prisma.testimonial.findMany({
+        where,
+        orderBy: orderBy<(typeof TESTIMONIAL_SORTS)[number] | 'isFeatured'>(
+          query.sort,
+          query.order,
+          TESTIMONIAL_SORTS,
+          [{ isFeatured: 'desc' }, { position: 'asc' }],
+        ),
+        ...skipTake(query),
+      }),
+      prisma.testimonial.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   create(data: Prisma.TestimonialUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {
@@ -55,6 +85,28 @@ export const storeRepository = {
       where: { deletedAt: null, ...(includeInactive ? {} : { isActive: true }) },
       orderBy: [{ isFlagship: 'desc' }, { position: 'asc' }],
     });
+  },
+
+  /** A-115: a page of them (R5), the flagship first, then by position, unless `sort` says so. */
+  async page(includeInactive: boolean, query: ListQuery) {
+    const where: Prisma.StoreLocationWhereInput = {
+      deletedAt: null,
+      ...(includeInactive ? {} : { isActive: true }),
+    };
+    const [items, total] = await Promise.all([
+      prisma.storeLocation.findMany({
+        where,
+        orderBy: orderBy<(typeof STORE_SORTS)[number] | 'isFlagship'>(
+          query.sort,
+          query.order,
+          STORE_SORTS,
+          [{ isFlagship: 'desc' }, { position: 'asc' }],
+        ),
+        ...skipTake(query),
+      }),
+      prisma.storeLocation.count({ where }),
+    ]);
+    return pageResult(items, total, query);
   },
 
   create(

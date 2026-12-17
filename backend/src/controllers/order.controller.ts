@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express';
 
-import type { IdParam } from '@shared/schemas/common';
+import type { IdParam, ListQuery } from '@shared/schemas/common';
 import type {
   AdminOrderCancelInput,
   AdminOrderListQuery,
@@ -414,8 +414,9 @@ export const adminPaymentController = {
     ok(res, { deleted: true });
   },
 
-  async listAccounts(_req: Request, res: Response): Promise<void> {
-    ok(res, await paymentAdminService.listAccounts());
+  async listAccounts(req: Request, res: Response): Promise<void> {
+    const page = await paymentAdminService.listAccounts(req.query as unknown as ListQuery);
+    paginated(res, page.items, page);
   },
 
   async createAccount(req: Request, res: Response): Promise<void> {
