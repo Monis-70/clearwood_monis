@@ -40,8 +40,8 @@ export interface BannerListQueryish {
 }
 
 export const bannerRepository = {
-  findById(id: string) {
-    return prisma.banner.findFirst({ where: { id, deletedAt: null } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.banner.findFirst({ where: { id, deletedAt: null } });
   },
 
   async list(query: BannerListQueryish): Promise<PageResult<Prisma.BannerGetPayload<object>>> {
@@ -82,20 +82,30 @@ export const bannerRepository = {
     });
   },
 
-  create(data: Prisma.BannerUncheckedCreateInput) {
-    return prisma.banner.create({ data });
+  create(data: Prisma.BannerUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {
+    return client.banner.create({ data });
   },
 
-  softDelete(id: string) {
-    return prisma.banner.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDelete(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.banner.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
-  reorder(order: { id: string; position: number }[]) {
-    return prisma.$transaction(
-      order.map((entry) =>
-        prisma.banner.updateMany({ where: { id: entry.id }, data: { position: entry.position } }),
-      ),
-    );
+  /** A-128: where these banners stand now, read in the reorder's transaction for its audit rows. */
+  positionsOf(ids: string[], client: Prisma.TransactionClient) {
+    return client.banner.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, name: true, position: true },
+    });
+  },
+
+  /** In the caller's transaction (A-128: with the reorder's audit rows). */
+  async reorder(
+    order: { id: string; position: number }[],
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    for (const entry of order) {
+      await tx.banner.updateMany({ where: { id: entry.id }, data: { position: entry.position } });
+    }
   },
 
   bumpImpression(id: string) {
@@ -114,8 +124,8 @@ export const bannerRepository = {
 };
 
 export const announcementRepository = {
-  findById(id: string) {
-    return prisma.announcementBar.findFirst({ where: { id, deletedAt: null } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.announcementBar.findFirst({ where: { id, deletedAt: null } });
   },
 
   list() {
@@ -158,12 +168,15 @@ export const announcementRepository = {
     });
   },
 
-  create(data: Prisma.AnnouncementBarUncheckedCreateInput) {
-    return prisma.announcementBar.create({ data });
+  create(
+    data: Prisma.AnnouncementBarUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.announcementBar.create({ data });
   },
 
-  softDelete(id: string) {
-    return prisma.announcementBar.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDelete(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.announcementBar.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 };
 

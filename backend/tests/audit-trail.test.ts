@@ -3878,6 +3878,124 @@ function orderFlowWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------------- CMS: banners and announcement bars */
+
+/** A banner made straight in the database, for a case to edit, reorder or delete. */
+async function cmsBanner() {
+  return prisma.banner.create({
+    data: { name: unique('Audit Banner'), placement: 'CATEGORY_TOP' },
+  });
+}
+
+async function announcementBar() {
+  return prisma.announcementBar.create({ data: { message: unique('Audit bar: free delivery') } });
+}
+
+function cmsBannerWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/cms/banners',
+      setup: async () => ({ name: unique('Audit Banner') }),
+      send: ({ name }) => as.post('/cms/banners', { name, placement: 'CATEGORY_TOP' }),
+      status: 201,
+      probe: ({ name }) => prisma.banner.count({ where: { name } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Banner',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/banners/{id}',
+      setup: async () => {
+        const banner = await cmsBanner();
+        return { id: banner.id, version: banner.version, renamed: `${banner.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/cms/banners/${id}`, { name: renamed, isActive: false, version }),
+      probe: ({ id }) =>
+        prisma.banner.findUniqueOrThrow({ where: { id }, select: { name: true, isActive: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Banner',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'isActive'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/banners/{id}',
+      setup: () => cmsBanner(),
+      send: ({ id }) => as.delete(`/cms/banners/${id}`),
+      probe: ({ id }) =>
+        prisma.banner.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: { action: 'DELETE', entity: 'Banner', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/banners/reorder',
+      setup: () => cmsBanner(),
+      send: ({ id }) => as.post('/cms/banners/reorder', { order: [{ id, position: 7 }] }),
+      probe: ({ id }) =>
+        prisma.banner.findUniqueOrThrow({ where: { id }, select: { position: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Banner',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['position'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/announcements',
+      setup: async () => ({ message: unique('Audit bar: festive sale') }),
+      send: ({ message }) => as.post('/cms/announcements', { message }),
+      status: 201,
+      probe: ({ message }) => prisma.announcementBar.count({ where: { message } }),
+      row: {
+        action: 'CREATE',
+        entity: 'AnnouncementBar',
+        id: (_ctx, data) => String(data.id),
+        label: ({ message }) => message,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/announcements/{id}',
+      setup: async () => {
+        const bar = await announcementBar();
+        return { id: bar.id, version: bar.version, reworded: `${bar.message} today` };
+      },
+      send: ({ id, version, reworded }) =>
+        as.patch(`/cms/announcements/${id}`, { message: reworded, isActive: false, version }),
+      probe: ({ id }) =>
+        prisma.announcementBar.findUniqueOrThrow({
+          where: { id },
+          select: { message: true, isActive: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'AnnouncementBar',
+        id: ({ id }) => id,
+        label: ({ reworded }) => reworded,
+        changed: ['message', 'isActive'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/announcements/{id}',
+      setup: () => announcementBar(),
+      send: ({ id }) => as.delete(`/cms/announcements/${id}`),
+      probe: ({ id }) =>
+        prisma.announcementBar.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'AnnouncementBar',
+        id: ({ id }) => id,
+        label: ({ message }) => message,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -3905,6 +4023,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...staffWrites(),
   ...selfServiceWrites(),
   ...orderFlowWrites(),
+  ...cmsBannerWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
@@ -3947,13 +4066,6 @@ const NOT_IN_THE_TABLE: Readonly<Record<string, string>> = {
  * while it is here.
  */
 const CMS_FOLLOW_UP: ReadonlySet<string> = new Set([
-  'POST /api/v1/admin/cms/announcements',
-  'DELETE /api/v1/admin/cms/announcements/{id}',
-  'PATCH /api/v1/admin/cms/announcements/{id}',
-  'POST /api/v1/admin/cms/banners',
-  'POST /api/v1/admin/cms/banners/reorder',
-  'DELETE /api/v1/admin/cms/banners/{id}',
-  'PATCH /api/v1/admin/cms/banners/{id}',
   'POST /api/v1/admin/cms/faq-categories',
   'DELETE /api/v1/admin/cms/faq-categories/{id}',
   'PATCH /api/v1/admin/cms/faq-categories/{id}',

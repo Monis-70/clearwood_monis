@@ -32,9 +32,12 @@ import { publicImageService, type PublicImages } from '../media/publicImage.serv
 
 import { cmsCacheService } from './cmsCache.service';
 import { toBannerStatsDto } from './cmsDto';
-import { auditStatusEdit, SYSTEM_ACTOR, type Actor } from './pageAudit';
+import { auditEdit, auditIn, auditReorder, SYSTEM_ACTOR, type Actor } from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'Banner targets');
+
+/** A-128: what shoppers move on a banner (its counters), never put on the editor's audit row. */
+const BANNER_COUNTERS = ['impressionCount', 'clickCount'] as const;
 
 /** The content screen's switch for the announcement bar (a public setting, seeded on). */
 const ANNOUNCEMENTS_SWITCH = 'site.announcement_enabled';
@@ -118,27 +121,42 @@ export const bannerService = {
     return banner;
   },
 
-  async create(input: BannerCreateInput) {
+  /** A-128 (S1): the banner and its audit row (CREATE, named) commit together, or neither does. */
+  async create(input: BannerCreateInput, actor: Actor = SYSTEM_ACTOR) {
     const { targetCategoryIds, targetCollectionIds, ...rest } = input;
     assertWindow(rest);
     assertStillShowing('banner', { isActive: rest.isActive, endsAt: rest.endsAt ?? null }, null);
 
-    const banner = await bannerRepository.create({
-      ...rest,
-      mediaId: rest.mediaId ?? null,
-      mobileMediaId: rest.mobileMediaId ?? null,
-      altText: rest.altText ?? null,
-      headline: rest.headline ?? null,
-      subheadline: rest.subheadline ?? null,
-      ctaLabel: rest.ctaLabel ?? null,
-      ctaUrl: rest.ctaUrl ?? null,
-      ctaStyle: rest.ctaStyle ?? null,
-      backgroundHex: rest.backgroundHex ?? null,
-      textHex: rest.textHex ?? null,
-      startsAt: rest.startsAt ?? null,
-      endsAt: rest.endsAt ?? null,
-      targetCategoryIdsJson: idList.serialize(targetCategoryIds ?? null),
-      targetCollectionIdsJson: idList.serialize(targetCollectionIds ?? null),
+    const banner = await runInTransaction(async (tx) => {
+      const created = await bannerRepository.create(
+        {
+          ...rest,
+          mediaId: rest.mediaId ?? null,
+          mobileMediaId: rest.mobileMediaId ?? null,
+          altText: rest.altText ?? null,
+          headline: rest.headline ?? null,
+          subheadline: rest.subheadline ?? null,
+          ctaLabel: rest.ctaLabel ?? null,
+          ctaUrl: rest.ctaUrl ?? null,
+          ctaStyle: rest.ctaStyle ?? null,
+          backgroundHex: rest.backgroundHex ?? null,
+          textHex: rest.textHex ?? null,
+          startsAt: rest.startsAt ?? null,
+          endsAt: rest.endsAt ?? null,
+          targetCategoryIdsJson: idList.serialize(targetCategoryIds ?? null),
+          targetCollectionIdsJson: idList.serialize(targetCollectionIds ?? null),
+        },
+        tx,
+      );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'Banner',
+        entityId: created.id,
+        entityLabel: created.name,
+        severity: 'NOTICE',
+        meta: { placement: created.placement },
+      });
+      return created;
     });
 
     await this.syncMedia(banner.id, [banner.mediaId, banner.mobileMediaId]);
@@ -150,6 +168,7 @@ export const bannerService = {
   /**
    * S1 (class 3): the version's compare-and-set, the audit row (the activation's move in it) and
    * the announcement that drops the page caches and tells the storefront, in one transaction.
+   * A-128: the row names the banner and what the edit changed, read in the transaction.
    */
   async update(id: string, input: BannerUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await this.get(id);
@@ -166,6 +185,8 @@ export const bannerService = {
     );
 
     await runInTransaction(async (tx) => {
+      // The banner as this transaction found it: its version makes it the state the edit replaces.
+      const before = (await bannerRepository.findById(id, tx)) ?? existing;
       await updateVersioned(tx.banner, 'Banner', id, version, {
         ...rest,
         ...(targetCategoryIds !== undefined
@@ -175,12 +196,15 @@ export const bannerService = {
           ? { targetCollectionIdsJson: idList.serialize(targetCollectionIds ?? null) }
           : {}),
       });
-      await auditStatusEdit(tx, actor, {
+      const after = (await bannerRepository.findById(id, tx)) ?? before;
+      await auditEdit(tx, actor, {
         entity: 'Banner',
         entityId: id,
-        name: rest.name ?? existing.name,
+        label: after.name,
         fields: Object.keys(input).filter((key) => key !== 'version'),
-        status: { key: 'isActive', before: existing.isActive, after: rest.isActive },
+        before,
+        after,
+        counters: BANNER_COUNTERS,
       });
       await catalogOutbox.content(tx, { type: 'Banner', id }, 'page-write');
     });
@@ -192,15 +216,40 @@ export const bannerService = {
     return banner;
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
-    await bannerRepository.softDelete(id);
+  /** A-128 (S1): the delete and its audit row (DELETE, named) commit together. */
+  async remove(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    const banner = await this.get(id);
+    await runInTransaction(async (tx) => {
+      await bannerRepository.softDelete(id, tx);
+      await auditIn(tx, actor, {
+        action: 'DELETE',
+        entity: 'Banner',
+        entityId: id,
+        entityLabel: banner.name,
+        severity: 'WARNING',
+        meta: { placement: banner.placement },
+      });
+    });
     await mediaUsageService.detachEntity('CMS_BANNER', id);
     await cmsCacheService.invalidateBanners();
   },
 
-  async reorder(input: CmsReorderInput): Promise<void> {
-    await bannerRepository.reorder(input.order);
+  /** A-128 (S1): the new order and one audit row per banner it moved commit together. */
+  async reorder(input: CmsReorderInput, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    await runInTransaction(async (tx) => {
+      const before = await bannerRepository.positionsOf(
+        input.order.map((entry) => entry.id),
+        tx,
+      );
+      await bannerRepository.reorder(input.order, tx);
+      await auditReorder(
+        tx,
+        actor,
+        'Banner',
+        before.map((row) => ({ id: row.id, position: row.position, label: row.name })),
+        input.order,
+      );
+    });
     await cmsCacheService.invalidateBanners();
   },
 
@@ -312,7 +361,8 @@ export const announcementService = {
     return row;
   },
 
-  async create(input: AnnouncementCreateInput) {
+  /** A-128 (S1): the bar and its audit row (CREATE, named by its message) commit together. */
+  async create(input: AnnouncementCreateInput, actor: Actor = SYSTEM_ACTOR) {
     assertWindow(input);
     assertStillShowing(
       'announcement',
@@ -320,21 +370,37 @@ export const announcementService = {
       null,
     );
 
-    const row = await announcementRepository.create({
-      ...input,
-      linkUrl: input.linkUrl ?? null,
-      linkLabel: input.linkLabel ?? null,
-      backgroundHex: input.backgroundHex ?? null,
-      textHex: input.textHex ?? null,
-      startsAt: input.startsAt ?? null,
-      endsAt: input.endsAt ?? null,
+    const row = await runInTransaction(async (tx) => {
+      const created = await announcementRepository.create(
+        {
+          ...input,
+          linkUrl: input.linkUrl ?? null,
+          linkLabel: input.linkLabel ?? null,
+          backgroundHex: input.backgroundHex ?? null,
+          textHex: input.textHex ?? null,
+          startsAt: input.startsAt ?? null,
+          endsAt: input.endsAt ?? null,
+        },
+        tx,
+      );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'AnnouncementBar',
+        entityId: created.id,
+        entityLabel: created.message,
+        severity: 'NOTICE',
+      });
+      return created;
     });
 
     await cmsCacheService.invalidateBanners();
     return row;
   },
 
-  /** S1 (class 3): as a banner's edit - compare-and-set, audit row, announcement, one transaction. */
+  /**
+   * S1 (class 3): as a banner's edit - compare-and-set, audit row, announcement, one transaction.
+   * A-128: the row names the bar and what the edit changed, read in the transaction.
+   */
   async update(id: string, input: AnnouncementUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await this.get(id);
     const { version, ...data } = input;
@@ -349,13 +415,16 @@ export const announcementService = {
     );
 
     await runInTransaction(async (tx) => {
+      const before = (await announcementRepository.findById(id, tx)) ?? existing;
       await updateVersioned(tx.announcementBar, 'Announcement', id, version, data);
-      await auditStatusEdit(tx, actor, {
+      const after = (await announcementRepository.findById(id, tx)) ?? before;
+      await auditEdit(tx, actor, {
         entity: 'AnnouncementBar',
         entityId: id,
-        name: data.message ?? existing.message,
+        label: after.message,
         fields: Object.keys(data),
-        status: { key: 'isActive', before: existing.isActive, after: data.isActive },
+        before,
+        after,
       });
       await catalogOutbox.content(tx, { type: 'AnnouncementBar', id }, 'page-write');
     });
@@ -364,9 +433,19 @@ export const announcementService = {
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
-    await announcementRepository.softDelete(id);
+  /** A-128 (S1): the delete and its audit row (DELETE, named by its message) commit together. */
+  async remove(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    const row = await this.get(id);
+    await runInTransaction(async (tx) => {
+      await announcementRepository.softDelete(id, tx);
+      await auditIn(tx, actor, {
+        action: 'DELETE',
+        entity: 'AnnouncementBar',
+        entityId: id,
+        entityLabel: row.message,
+        severity: 'WARNING',
+      });
+    });
     await cmsCacheService.invalidateBanners();
   },
 

@@ -388,16 +388,9 @@ export const adminBannerController = {
     paginated(res, page.items.map(toAdminBannerDto), page);
   },
 
+  /** A-128 (S1): the banner commits with its audit row, written by the service. */
   async create(req: Request, res: Response): Promise<void> {
-    const banner = await bannerService.create(req.body as BannerCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Banner',
-      entityId: banner.id,
-      severity: 'NOTICE',
-      meta: { placement: banner.placement },
-    });
+    const banner = await bannerService.create(req.body as BannerCreateInput, actorOf(req));
 
     created(res, toAdminBannerDto(banner));
   },
@@ -412,27 +405,14 @@ export const adminBannerController = {
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await bannerService.remove(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Banner',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await bannerService.remove(id, actorOf(req));
 
     noContent(res);
   },
 
+  /** A-128: one audit row per banner the reorder moved, in its transaction. */
   async reorder(req: Request, res: Response): Promise<void> {
-    await bannerService.reorder(req.body as CmsReorderInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Banner',
-      entityId: 'reorder',
-      severity: 'INFO',
-    });
+    await bannerService.reorder(req.body as CmsReorderInput, actorOf(req));
 
     noContent(res);
   },
@@ -449,15 +429,9 @@ export const adminAnnouncementController = {
     paginated(res, page.items.map(toAdminAnnouncementDto), page);
   },
 
+  /** A-128 (S1): the bar commits with its audit row, written by the service. */
   async create(req: Request, res: Response): Promise<void> {
-    const row = await announcementService.create(req.body as AnnouncementCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'AnnouncementBar',
-      entityId: row.id,
-      severity: 'NOTICE',
-    });
+    const row = await announcementService.create(req.body as AnnouncementCreateInput, actorOf(req));
 
     created(res, toAdminAnnouncementDto(row));
   },
@@ -476,14 +450,7 @@ export const adminAnnouncementController = {
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await announcementService.remove(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'AnnouncementBar',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await announcementService.remove(id, actorOf(req));
 
     noContent(res);
   },
