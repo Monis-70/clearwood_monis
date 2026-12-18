@@ -15,14 +15,27 @@ import { jsonColumn } from '../../utils/jsonColumn';
 import { requestContext, type RequestContext } from '../../utils/requestContext';
 
 /**
- * Append-only trail. Writes are fire-and-forget: an audit failure is logged but must never break
- * the request that triggered it.
+ * Append-only trail.
+ *
+ * A-128 (S1): an admin write's row is written BY THE WRITE'S OWN TRANSACTION (`recordActionIn`,
+ * `recordIn`), so the change and its row commit together or not at all: a row that cannot be
+ * written rolls the write back, and a write that fails leaves no row. `record` and
+ * `recordFromRequest` stay for rows that are no write's own (a sign-in attempt, a refusal, an
+ * export): fire-and-forget, an audit failure there is logged and never breaks the request.
+ *
+ * What a row may hold (A-231): no secret, token, hash, password or one-time code, and no more
+ * personal data than the admin's screens show (an email is masked, `maskRecipient`).
  */
 
 export interface AuditEntry {
   action: AuditAction;
   entity: string;
   entityId?: string | null;
+  /**
+   * UX-76 (BC-64): the record's name as it is when the row is written (a product's name, an
+   * order's number, a masked email), so the row stays readable once the record is deleted.
+   */
+  entityLabel?: string | null;
   severity?: AuditSeverity;
   meta?: Record<string, unknown> | null;
   changes?: AuditChanges | null;
@@ -53,10 +66,29 @@ export interface StatusActor {
   request?: RequestContext | null;
 }
 
+/** A write no person made (a job, a script, the seed, a test calling a service): a SYSTEM row. */
+export const SYSTEM_ACTOR: StatusActor = Object.freeze({ actorType: 'SYSTEM' });
+
+/**
+ * A-128 - the signed-in staff member a request's writes are audited as, and the request itself
+ * (its id, address and User-Agent), for the rows those writes' transactions store.
+ */
+export function staffActor(req: Request): StatusActor {
+  return {
+    actorType: req.auth?.principalType ?? null,
+    actorId: req.auth?.principalId ?? null,
+    actorName: req.auth?.displayName ?? null,
+    actorEmail: req.auth?.email ?? null,
+    request: requestContext(req),
+  };
+}
+
 /** UX-45 - one status change of one record, as its audit row tells it. */
 export interface StatusChange {
   entity: string;
   entityId: string;
+  /** UX-76: the record's name or number when the change was made (its order number ...). */
+  entityLabel?: string | null;
   from: string;
   to: string;
   actor: StatusActor;
@@ -92,6 +124,15 @@ const DEFAULT_SEVERITY: Partial<Record<AuditAction, AuditSeverity>> = {
   SIGN_IN_THROTTLE_CLEARED: 'WARNING',
 };
 
+/**
+ * Keys a row never records, whatever their value (A-231): a secret, a token, a hash, a password
+ * or a one-time code.
+ */
+const NEVER_RECORDED = /password|secret|token|hash|otp/i;
+
+/** Columns every write moves (when it was written, its optimistic-lock version): noise in a diff. */
+const BOOKKEEPING = ['createdAt', 'updatedAt', 'version'] as const;
+
 /** Shallow before/after diff — only the keys that actually changed reach `changesJson`. */
 export function diff(
   before: Record<string, unknown>,
@@ -101,7 +142,7 @@ export function diff(
   const changedAfter: Record<string, unknown> = {};
 
   for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
-    if (key.toLowerCase().includes('password') || key.toLowerCase().includes('secret')) continue;
+    if (NEVER_RECORDED.test(key)) continue;
     if (JSON.stringify(before[key]) === JSON.stringify(after[key])) continue;
 
     changedBefore[key] = before[key] ?? null;
@@ -111,6 +152,19 @@ export function diff(
   return Object.keys(changedAfter).length === 0
     ? null
     : { before: changedBefore, after: changedAfter };
+}
+
+/**
+ * A-128 - an update's `changes`: the record as the write's transaction found it and as it left
+ * it, the bookkeeping columns left out. Only the fields that changed are kept.
+ */
+export function recordChanges(before: object, after: object): AuditChanges | null {
+  const strip = (row: object): Record<string, unknown> => {
+    const copy: Record<string, unknown> = { ...(row as Record<string, unknown>) };
+    for (const key of BOOKKEEPING) delete copy[key];
+    return copy;
+  };
+  return diff(strip(before), strip(after));
 }
 
 /** The stored row for an entry: defaults, severity and the JSON columns applied. */
@@ -126,6 +180,7 @@ function toRow(entry: AuditEntry): Prisma.AuditLogUncheckedCreateInput {
     action: clip(entry.action, size.action),
     entity: clip(entry.entity, size.entity),
     entityId: clip(entry.entityId, size.entityId),
+    entityLabel: clip(entry.entityLabel, size.entityLabel),
     severity: clip(entry.severity ?? DEFAULT_SEVERITY[entry.action] ?? 'INFO', size.severity),
     requestId: clip(entry.requestId, size.requestId),
     meta: fitMeta(metaColumn.serialize(entry.meta ?? null)),
@@ -162,6 +217,7 @@ function fromRequest(req: Request, entry: AuditEntry): AuditEntry {
 
 export const auditService = {
   diff,
+  recordChanges,
 
   async record(entry: AuditEntry): Promise<void> {
     try {
@@ -240,6 +296,7 @@ export const auditService = {
       action: 'UPDATE',
       entity: change.entity,
       entityId: change.entityId,
+      ...(change.entityLabel !== undefined ? { entityLabel: change.entityLabel } : {}),
       actor: change.actor,
       ...(change.severity ? { severity: change.severity } : {}),
       changes: {
@@ -251,13 +308,18 @@ export const auditService = {
   },
 
   /**
-   * A staff or system action's audit row, written by the action's own transaction (S1), its actor
-   * named as the services name it (UX-45): a return raised (A-047), its pickup changed.
+   * A staff or system action's audit row, written by the action's own transaction (S1, A-128), its
+   * actor named as the services name it (UX-45): a return raised (A-047), a product edited. The
+   * row commits with the write or not at all. `entityId` is null only for a write about no one
+   * record (a whole setting group).
    */
   async recordActionIn(
     tx: Prisma.TransactionClient,
-    entry: Pick<AuditEntry, 'action' | 'entity' | 'severity' | 'meta' | 'changes'> & {
-      entityId: string;
+    entry: Pick<
+      AuditEntry,
+      'action' | 'entity' | 'entityLabel' | 'severity' | 'meta' | 'changes'
+    > & {
+      entityId: string | null;
       actor: StatusActor;
     },
   ): Promise<void> {
@@ -269,6 +331,7 @@ export const auditService = {
         action: entry.action,
         entity: entry.entity,
         entityId: entry.entityId,
+        entityLabel: entry.entityLabel ?? null,
         ...(entry.severity ? { severity: entry.severity } : {}),
         actorType: principal,
         actorId: actor.actorId ?? null,
@@ -286,24 +349,11 @@ export const auditService = {
   },
 
   /**
-   * Wraps a write so Prompt 5's CRUD services get an audit row for free:
-   * `withAudit(req, { action: 'UPDATE', entity: 'Category' }, before, () => repo.update(...))`.
+   * A-128 - the row `recordFromRequest` would write, written by the write's own transaction (S1),
+   * for a service that holds the request (sign-in, accounts and roles).
    */
-  async withAudit<T extends Record<string, unknown>>(
-    req: Request,
-    entry: Omit<AuditEntry, 'changes'>,
-    before: Record<string, unknown>,
-    write: () => Promise<T>,
-  ): Promise<T> {
-    const after = await write();
-
-    void this.recordFromRequest(req, {
-      ...entry,
-      entityId: entry.entityId ?? (after.id as string | undefined) ?? null,
-      changes: diff(before, after),
-    });
-
-    return after;
+  async recordIn(tx: Prisma.TransactionClient, req: Request, entry: AuditEntry): Promise<void> {
+    await auditLogRepository.create(this.rowFromRequest(req, entry), tx);
   },
 
   severityForPermission(code: string): AuditSeverity {
@@ -325,6 +375,7 @@ export const auditService = {
         action: row.action as AuditAction,
         entity: row.entity,
         entityId: row.entityId,
+        entityLabel: row.entityLabel,
         severity: row.severity as AuditSeverity,
         requestId: row.requestId,
         ip: row.ip,

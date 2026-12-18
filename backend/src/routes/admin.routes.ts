@@ -172,6 +172,14 @@ const auditLogSchema = registry.register(
     action: z.string(),
     entity: z.string(),
     entityId: z.string().nullable(),
+    entityLabel: z
+      .string()
+      .nullable()
+      .describe(
+        "UX-76 (BC-64): the record's name (a product's name, an order's number, a masked email) " +
+          'as it was when the row was written, so a deleted record still reads by name. Null on ' +
+          'rows written before it existed and on rows about no one record.',
+      ),
     severity: z.string(),
     requestId: z.string().nullable(),
     ip: z.string().nullable(),

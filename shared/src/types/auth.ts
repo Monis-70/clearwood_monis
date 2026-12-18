@@ -220,6 +220,12 @@ export interface AuditLogDto {
   action: AuditAction;
   entity: string;
   entityId: string | null;
+  /**
+   * UX-76 (BC-64): the record's name (a product's name, an order's number, a masked email) as it
+   * was when the row was written, so a deleted record's History still says what it was. Null on
+   * rows written before it existed and on rows about no one record.
+   */
+  entityLabel: string | null;
   severity: AuditSeverity;
   requestId: string | null;
   ip: string | null;

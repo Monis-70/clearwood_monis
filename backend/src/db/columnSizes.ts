@@ -20,6 +20,7 @@ export const COLUMN_SIZES = {
     action: 64,
     entity: 64,
     entityId: 64,
+    entityLabel: 191,
     severity: 64,
     requestId: 64,
     ip: 45,

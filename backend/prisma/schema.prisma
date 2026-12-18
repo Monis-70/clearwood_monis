@@ -44,6 +44,10 @@ model AuditLog {
   action      String   @db.VarChar(64)
   entity      String   @db.VarChar(64)
   entityId    String?  @db.VarChar(64)
+  /// UX-76 (BC-64): the record's name when the row was written (a product's name, an order's
+  /// number, a masked email), so the row stays readable after the record is deleted. Null on rows
+  /// written before it existed and on rows about no one record.
+  entityLabel String?  @db.VarChar(191)
   severity    String   @default("INFO") @db.VarChar(64)
   requestId   String?  @db.VarChar(64)
   meta        String?  @db.Text
