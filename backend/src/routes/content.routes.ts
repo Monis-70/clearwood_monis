@@ -153,8 +153,13 @@ for (const entry of [
       'either, so GET /settings/public no longer carries it. UX-62 (BC-59): ' +
       '`site.gstin_display` is a well-formed GSTIN (15 characters: a GST state code, a PAN, the ' +
       'entity number, `Z` and the check character, in capitals), or empty or `null` to show none; ' +
-      'anything else is 422 on `site.gstin_display`. A value stored before the rule is answered as ' +
-      'stored until it is edited. Every write invalidates the settings cache at once.',
+      'anything else is 422 on `site.gstin_display`. The Part H sweep (its class): ' +
+      '`site.contact_phone` is a phone number a shopper can dial (8 to 15 digits; spaces, dashes, ' +
+      'dots, brackets and a leading + between them) and `site.whatsapp_number` an Indian mobile ' +
+      'number with its country code (`+91` and ten digits starting 6-9), each as typed, or empty ' +
+      'or `null` for none; anything else is 422 on its key, in words a form shows. A value stored ' +
+      'before a rule is answered as stored until it is edited. Every write invalidates the ' +
+      'settings cache at once.',
     body: contentSettingsSchema,
     item: contentSettingsComponent,
   },

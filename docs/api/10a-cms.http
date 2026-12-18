@@ -510,6 +510,25 @@ X-CSRF-Token: {{csrf}}
 
 { "site.gstin_display": "29AABCC1234D1Z7" }
 
+### The Part H sweep (UX-62's class): the shop's phone numbers have rules too, each as typed, ""
+### (or null) for none. site.contact_phone is a number a shopper can dial: 8 to 15 digits with
+### spaces, dashes, dots, brackets and a leading +. site.whatsapp_number is an Indian mobile number
+### with its country code (WhatsApp's chat link needs it). This one has no country code: 422,
+### details [{ path: "site.whatsapp_number", code: "custom", message: "Add the country code: +91
+### before the ten digits" }]. A value stored before the rules stays shown until it is edited.
+PUT {{admin}}/content/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "site.whatsapp_number": "98765 43210" }
+
+### Well formed: 200.
+PUT {{admin}}/content/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "site.contact_phone": "+91 80 4123 4567", "site.whatsapp_number": "+91 98765 43210" }
+
 ### Menu items, banner buttons and announcement links may also call or email: tel:+91… (digits
 ### and hyphens) and mailto:name@example.com (no ?subject= / ?bcc=). Anything else is still 422.
 POST {{admin}}/navigation/TOP_BAR/items

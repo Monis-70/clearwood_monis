@@ -692,6 +692,70 @@ describe('content settings', () => {
       await stored(seeded.value);
     }
   });
+
+  /** The Part H sweep (UX-62's class): the shop's phone numbers have a rule as its GSTIN has. */
+  it('takes the contact phone and the WhatsApp number only well formed; one stored before the rule is shown until edited', async () => {
+    const put = (body: Record<string, unknown>) =>
+      request(app)
+        .put(`${ADMIN_API}/content/settings`)
+        .set('Cookie', superAdmin.header)
+        .set('X-CSRF-Token', superAdmin.csrf)
+        .send(body);
+    const shown = async (key: string) =>
+      (await request(app).get(`${API}/settings/public`)).body.data[key];
+    const seeded = await prisma.appSetting.findMany({
+      where: { key: { in: ['site.contact_phone', 'site.whatsapp_number'] } },
+    });
+    // G1: both rows are there to put back.
+    expect(seeded).toHaveLength(2);
+
+    try {
+      // A number stored before the rule, without its country code: shown as stored, and saving
+      // another key leaves it be.
+      await prisma.appSetting.update({
+        where: { key: 'site.whatsapp_number' },
+        data: { value: '98765 43210' },
+      });
+      await cmsCacheService.invalidateSettings();
+      expect(await shown('site.whatsapp_number')).toBe('98765 43210');
+      expect((await put({ 'site.contact_phone': '+91 80 4123 4567' })).status).toBe(200);
+      expect(await shown('site.whatsapp_number')).toBe('98765 43210');
+
+      // Saving a malformed one is refused, each on its own key, in words the form shows.
+      const refused = await put({
+        'site.whatsapp_number': '98765 43210',
+        'site.contact_phone': 'call us',
+      });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.error.details).toHaveLength(2);
+      expect(refused.body.error.details).toEqual(
+        expect.arrayContaining([
+          {
+            location: 'body',
+            path: 'site.whatsapp_number',
+            code: 'custom',
+            message: 'Add the country code: +91 before the ten digits',
+          },
+          {
+            location: 'body',
+            path: 'site.contact_phone',
+            code: 'custom',
+            message:
+              'A phone number has only digits, spaces, dashes, dots, brackets and a leading +',
+          },
+        ]),
+      );
+      expect(await shown('site.contact_phone')).toBe('+91 80 4123 4567');
+
+      expect((await put({ 'site.whatsapp_number': '+91 98765 43210' })).status).toBe(200);
+      expect(await shown('site.whatsapp_number')).toBe('+91 98765 43210');
+    } finally {
+      for (const row of seeded) {
+        await prisma.appSetting.update({ where: { key: row.key }, data: { value: row.value } });
+      }
+      await cmsCacheService.invalidateSettings();
+    }
+  });
 });
 
 /* ------------------------------------------- the retired contact keys (A-185) */
@@ -838,22 +902,22 @@ describe('list settings', () => {
   });
 
   it('refuses a list for a key that is not a list, and writes nothing from that request', async () => {
-    const phone = (await stored('site.contact_phone')).value;
+    const address = (await stored('site.address')).value;
     const lines = (await stored('site.usp_lines')).value;
 
     const response = await putSettings({
       'site.usp_lines': ['A line that must not be written'],
-      'site.contact_phone': ['+91 90000 00000'],
+      'site.address': ['Plot 14, Peenya Industrial Area'],
     });
 
     expect(response.status).toBe(422);
     expect(response.body.error.details).toEqual({
-      key: 'site.contact_phone',
+      key: 'site.address',
       valueType: 'string',
       // UX-58: the setting key is the field the request sent.
-      field: 'site.contact_phone',
+      field: 'site.address',
     });
-    expect((await stored('site.contact_phone')).value).toBe(phone);
+    expect((await stored('site.address')).value).toBe(address);
     expect((await stored('site.usp_lines')).value).toBe(lines);
   });
 });

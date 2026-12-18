@@ -59,8 +59,10 @@ import {
   fitsTextColumn,
   gstinSchema,
   idSchema,
+  indianMobileSchema,
   largePageListQuerySchema,
   listQuerySchema,
+  phoneNumberSchema,
   sortQuerySchema,
 } from './common';
 import { leadFormKeySchema, versionSchema } from './catalogAdmin';
@@ -614,6 +616,10 @@ const SETTING_VALUE_RULES: Readonly<Record<string, z.ZodTypeAny>> = {
   [TYPICAL_ETA_DAYS_SETTING]: typicalEtaDaysSchema.nullable(),
   /** UX-62 (BC-59): a well-formed GSTIN, or empty (or null) to show none. */
   'site.gstin_display': z.union([z.literal(''), gstinSchema]).nullable(),
+  /** The Part H sweep (UX-62's class): a number shoppers can dial, or empty (or null) for none. */
+  'site.contact_phone': z.union([z.literal(''), phoneNumberSchema]).nullable(),
+  /** The Part H sweep: WhatsApp's chat link needs the country code; empty (or null) for none. */
+  'site.whatsapp_number': z.union([z.literal(''), indianMobileSchema]).nullable(),
 };
 
 /**

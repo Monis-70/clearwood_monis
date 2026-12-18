@@ -132,6 +132,65 @@ export const gstinSchema = z.string().superRefine((value, ctx) => {
   if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
 });
 
+/* ---------------------------------------------------------- phone numbers */
+
+/** A number shown to customers, as typed: never padded, so what is stored is what was sent. */
+function paddingProblem(value: string): string | null {
+  return value === value.trim() ? null : 'A phone number has no spaces before or after it';
+}
+
+/** What is wrong with `value` as a phone number a shopper can dial; null when it is one. */
+function phoneNumberProblem(value: string): string | null {
+  const padded = paddingProblem(value);
+  if (padded) return padded;
+  if (!/^\+?[0-9\s().-]+$/.test(value)) {
+    return 'A phone number has only digits, spaces, dashes, dots, brackets and a leading +';
+  }
+  const digits = value.replace(/\D/g, '').length;
+  if (digits < 8 || digits > 15) return 'A phone number has 8 to 15 digits';
+  return null;
+}
+
+/**
+ * The Part H sweep (UX-62's class) - a phone number a shopper dials, as typed: 8 to 15 digits (15
+ * is ITU-T E.164's most), with spaces, dashes, dots or brackets between them and a leading +. A
+ * mobile, a landline with its STD code or a toll-free number; never words. It proves the number
+ * is well formed, never that it is answered.
+ */
+export const phoneNumberSchema = z.string().superRefine((value, ctx) => {
+  const problem = phoneNumberProblem(value);
+  if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+});
+
+/** What is wrong with `value` as an Indian mobile number with its country code; null when it is one. */
+function indianMobileProblem(value: string): string | null {
+  const padded = paddingProblem(value);
+  if (padded) return padded;
+  if (!/^\+?[0-9\s-]+$/.test(value)) {
+    return 'A mobile number has only digits, spaces, dashes and a leading +';
+  }
+  const digits = value.replace(/\D/g, '');
+  if (digits.length === 10) return 'Add the country code: +91 before the ten digits';
+  if (digits.length !== 12 || !digits.startsWith('91')) {
+    return 'An Indian mobile number is +91 and ten digits';
+  }
+  if (!/^[6-9]$/.test(digits.charAt(2))) {
+    return 'An Indian mobile number starts with 6, 7, 8 or 9 after +91';
+  }
+  return null;
+}
+
+/**
+ * The Part H sweep (UX-62's class) - an Indian mobile number with India's country code, as typed
+ * (`+91 98765 43210`, `919876543210`): a link that opens a chat or a message, such as WhatsApp's
+ * `wa.me`, needs the country code, and an Indian mobile number starts with 6, 7, 8 or 9 (the
+ * National Numbering Plan). Spaces and dashes may separate the groups.
+ */
+export const indianMobileSchema = z.string().superRefine((value, ctx) => {
+  const problem = indianMobileProblem(value);
+  if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+});
+
 /**
  * A MySQL `TEXT` column holds 65,535 BYTES, and utf8mb4 spends up to three of them on a
  * character a string counts as one (Devanagari, for one): a cap in characters lets a long Hindi
