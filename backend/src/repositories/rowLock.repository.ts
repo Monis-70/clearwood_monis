@@ -10,6 +10,7 @@ import { Prisma } from '@prisma/client';
 const LOCKABLE_TABLES = [
   'AttributeGroup',
   'Media',
+  'Role',
   'SplitAccount',
   'SplitRule',
   'TaxClass',

@@ -12,6 +12,7 @@ import {
   type RoleWithHolders,
   type RoleWithPermissions,
 } from '../../repositories/role.repository';
+import { rowLockRepository } from '../../repositories/rowLock.repository';
 import { AppError } from '../../utils/AppError';
 
 import { auditService } from './audit.service';
@@ -127,24 +128,30 @@ export const roleService = {
     const permissionIds = await resolvePermissionIds(input.permissions);
     await assertRoleManageable(req, null, input.permissions);
 
-    const role = await roleRepository.create({
-      code: input.code,
-      name: input.name,
-      description: input.description ?? null,
-      position: input.position ?? 100,
-      isSystem: false,
-    });
-
-    if (permissionIds.length > 0) {
-      await roleRepository.replacePermissions(role.id, permissionIds);
-    }
-
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Role',
-      entityId: role.id,
-      severity: 'NOTICE',
-      meta: { code: role.code, permissions: input.permissions },
+    // A-128: the role, its grants and its audit row commit together.
+    const role = await runInTransaction(async (tx) => {
+      const created = await roleRepository.create(
+        {
+          code: input.code,
+          name: input.name,
+          description: input.description ?? null,
+          position: input.position ?? 100,
+          isSystem: false,
+        },
+        tx,
+      );
+      if (permissionIds.length > 0) {
+        await roleRepository.replacePermissions(created.id, permissionIds, tx);
+      }
+      await auditService.recordIn(tx, req, {
+        action: 'CREATE',
+        entity: 'Role',
+        entityId: created.id,
+        entityLabel: created.name,
+        severity: 'NOTICE',
+        meta: { code: created.code, permissions: input.permissions },
+      });
+      return created;
     });
 
     return this.get(role.id);
@@ -160,15 +167,18 @@ export const roleService = {
 
     await assertRoleManageable(req, role, input.permissions);
 
-    const before = role.permissions.map((grant) => grant.permission.code).sort();
     const permissionIds = input.permissions
       ? await resolvePermissionIds(input.permissions)
       : undefined;
 
     // A-223 class: the edit and the end of every holder's live tokens (their permission version)
-    // are one write - a holder never keeps a grant the role no longer confers.
-    const holders = await runInTransaction(async (tx) => {
-      await roleRepository.update(
+    // are one write - a holder never keeps a grant the role no longer confers. A-128: with its
+    // audit row, the role read under its row's lock (nothing versions a role).
+    await runInTransaction(async (tx) => {
+      await rowLockRepository.lock(tx, 'Role', id);
+      const current = (await roleRepository.findById(id, tx)) ?? role;
+      const before = current.permissions.map((grant) => grant.permission.code).sort();
+      const updated = await roleRepository.update(
         id,
         {
           ...(input.name === undefined ? {} : { name: input.name }),
@@ -179,25 +189,25 @@ export const roleService = {
         tx,
       );
       if (permissionIds) await roleRepository.replacePermissions(id, permissionIds, tx);
-      return rbacService.invalidateRole(id, tx);
-    });
+      const holders = await rbacService.invalidateRole(id, tx);
 
-    void auditService.recordFromRequest(req, {
-      action: input.permissions ? 'ROLE_ASSIGNED' : 'UPDATE',
-      entity: 'Role',
-      entityId: id,
-      severity: 'NOTICE',
-      changes: input.permissions
-        ? { before: { permissions: before }, after: { permissions: [...input.permissions].sort() } }
-        : auditService.diff(
-            { name: role.name, position: role.position, isActive: role.isActive },
-            {
-              name: input.name ?? role.name,
-              position: input.position ?? role.position,
-              isActive: input.isActive ?? role.isActive,
-            },
-          ),
-      meta: { holdersInvalidated: holders },
+      await auditService.recordIn(tx, req, {
+        action: input.permissions ? 'ROLE_ASSIGNED' : 'UPDATE',
+        entity: 'Role',
+        entityId: id,
+        entityLabel: updated.name,
+        severity: 'NOTICE',
+        changes: input.permissions
+          ? {
+              before: { permissions: before },
+              after: { permissions: [...input.permissions].sort() },
+            }
+          : auditService.diff(
+              { name: current.name, position: current.position, isActive: current.isActive },
+              { name: updated.name, position: updated.position, isActive: updated.isActive },
+            ),
+        meta: { holdersInvalidated: holders },
+      });
     });
 
     return this.get(id);
@@ -217,14 +227,17 @@ export const roleService = {
       });
     }
 
-    await roleRepository.delete(id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Role',
-      entityId: id,
-      severity: 'WARNING',
-      meta: { code: role.code },
+    // A-128: the delete and its audit row (keeping the role's name, UX-76) commit together.
+    await runInTransaction(async (tx) => {
+      await roleRepository.delete(id, tx);
+      await auditService.recordIn(tx, req, {
+        action: 'DELETE',
+        entity: 'Role',
+        entityId: id,
+        entityLabel: role.name,
+        severity: 'WARNING',
+        meta: { code: role.code },
+      });
     });
   },
 };

@@ -16,6 +16,7 @@ import { cartCleanupJob } from '../src/jobs/definitions';
 import { popularityRecomputeJob } from '../src/jobs/popularity.job';
 import { paymentReconciliationJob } from '../src/jobs/reconciliation.job';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
+import { passwordService } from '../src/modules/auth/password.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
 import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
@@ -23,6 +24,7 @@ import { shipmentService } from '../src/modules/fulfilment/shipment.service';
 import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { mediaService } from '../src/modules/media/media.service';
 import { mediaFolderService } from '../src/modules/media/mediaFolder.service';
+import { maskRecipient } from '../src/modules/notifications/maskRecipient';
 import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
 import { searchAdminService } from '../src/modules/storefront/searchAdmin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
@@ -3116,6 +3118,205 @@ function cartWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------- auth: staff accounts, roles, sign-in throttles */
+
+const STAFF_PASSWORD = 'Sheesham-Dovetail-2041';
+
+function staffEmail(): string {
+  sequence += 1;
+  return `audit.staff.${TAG}.${sequence}@clearwood.local`;
+}
+
+/** A staff account with no role, made straight in the database. */
+async function staffAccount() {
+  const email = staffEmail();
+  const user = await prisma.adminUser.create({
+    data: {
+      email,
+      name: unique('Audit Staff'),
+      status: 'ACTIVE',
+      passwordHash: await passwordService.hash(STAFF_PASSWORD),
+    },
+  });
+  return { id: user.id, email, label: maskRecipient(email) };
+}
+
+/** A sign-in throttle on an account, as a run of wrong passwords from one network leaves it. */
+async function throttled(realm: 'ADMIN' | 'CUSTOMER', accountKey: string) {
+  await prisma.signInThrottle.create({
+    data: {
+      realm,
+      accountKey,
+      clientHash: 'a'.repeat(64),
+      clientLabel: '203.0.113.7',
+      failures: 3,
+      lastFailureAt: new Date(),
+    },
+  });
+}
+
+function roleCode(): string {
+  sequence += 1;
+  return `AUDIT_${TAG.toUpperCase()}_${sequence}`;
+}
+
+async function customRole() {
+  const role = await prisma.role.create({
+    data: { code: roleCode(), name: unique('Audit Role'), isSystem: false },
+  });
+  return { id: role.id, name: role.name };
+}
+
+function staffWrites(): TableEntry[] {
+  const account = (id: string) =>
+    prisma.adminUser.findUniqueOrThrow({
+      where: { id },
+      select: { name: true, deletedAt: true, passwordChangedAt: true, mustChangePassword: true },
+    });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/users',
+      setup: async () => ({ email: staffEmail() }),
+      send: ({ email }) =>
+        as.post('/users', { email, name: 'Audit Invitee', roleCodes: ['CATALOG_MANAGER'] }),
+      status: 201,
+      probe: ({ email }) => prisma.adminUser.count({ where: { email } }),
+      row: {
+        action: 'CREATE',
+        entity: 'AdminUser',
+        id: (_ctx, data) => String(data.id),
+        label: ({ email }) => maskRecipient(email),
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/users/{id}',
+      setup: () => staffAccount(),
+      send: ({ id }) => as.patch(`/users/${id}`, { name: 'Audit Staff Renamed' }),
+      probe: ({ id }) => account(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        changed: ['name'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/users/{id}',
+      setup: () => staffAccount(),
+      send: ({ id }) => as.delete(`/users/${id}`),
+      probe: ({ id }) => account(id),
+      row: {
+        action: 'DELETE',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/users/{id}/password',
+      setup: () => staffAccount(),
+      send: ({ id }) => as.post(`/users/${id}/password`, { newPassword: 'Rosewood-Inlay-2042' }),
+      probe: ({ id }) => account(id),
+      row: {
+        action: 'PASSWORD_RESET',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/users/{id}/roles',
+      setup: () => staffAccount(),
+      send: ({ id }) => as.post(`/users/${id}/roles`, { roleCodes: ['CATALOG_MANAGER'] }),
+      probe: ({ id }) => prisma.adminUserRole.count({ where: { adminUserId: id } }),
+      row: {
+        action: 'ROLE_ASSIGNED',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        changed: ['roles'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/users/{id}/sign-in-throttles',
+      setup: async () => {
+        const user = await staffAccount();
+        await throttled('ADMIN', user.id);
+        return user;
+      },
+      send: ({ id }) => as.delete(`/users/${id}/sign-in-throttles`),
+      probe: ({ id }) => prisma.signInThrottle.count({ where: { accountKey: id } }),
+      row: {
+        action: 'SIGN_IN_THROTTLE_CLEARED',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/customers/{id}/sign-in-throttles',
+      setup: async () => {
+        const email = staffEmail().replace('@clearwood.local', '@example.com');
+        const customer = await prisma.customer.create({ data: { email, name: 'Audit Shopper' } });
+        await throttled('CUSTOMER', customer.id);
+        return { id: customer.id, label: maskRecipient(email) };
+      },
+      send: ({ id }) => as.delete(`/customers/${id}/sign-in-throttles`),
+      probe: ({ id }) => prisma.signInThrottle.count({ where: { accountKey: id } }),
+      row: {
+        action: 'SIGN_IN_THROTTLE_CLEARED',
+        entity: 'Customer',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/roles',
+      setup: async () => ({ code: roleCode(), name: unique('Audit Role') }),
+      send: ({ code, name }) =>
+        as.post('/roles', { code, name, permissions: ['catalog.product.read'] }),
+      status: 201,
+      probe: ({ code }) => prisma.role.count({ where: { code } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Role',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/roles/{id}',
+      setup: async () => {
+        const role = await customRole();
+        return { ...role, renamed: `${role.name} Desk` };
+      },
+      send: ({ id, renamed }) => as.patch(`/roles/${id}`, { name: renamed }),
+      probe: ({ id }) => prisma.role.findUniqueOrThrow({ where: { id }, select: { name: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Role',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/roles/{id}',
+      setup: () => customRole(),
+      send: ({ id }) => as.delete(`/roles/${id}`),
+      probe: ({ id }) => prisma.role.count({ where: { id } }),
+      row: {
+        action: 'DELETE',
+        entity: 'Role',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -3140,6 +3341,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...notificationWrites(),
   ...enquiryWrites(),
   ...cartWrites(),
+  ...staffWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

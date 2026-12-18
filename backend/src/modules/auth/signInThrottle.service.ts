@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 
 import type { AuthRealm, PrincipalType } from '@shared/enums';
@@ -23,6 +24,7 @@ import {
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { requestContext } from '../../utils/requestContext';
+import { maskRecipient } from '../notifications/maskRecipient';
 
 import { auditService } from './audit.service';
 
@@ -162,20 +164,26 @@ async function soundIfManyClients(req: Request, attempt: SignInAttempt): Promise
 async function clearWithClients(
   realm: AuthRealm,
   accountId: string,
+  alongside?: (
+    tx: Prisma.TransactionClient,
+    cleared: { cleared: number; clients: { clients: string[]; moreClients: number } },
+  ) => Promise<void>,
 ): Promise<{ cleared: number; clients: { clients: string[]; moreClients: number } }> {
   const listed = await signInThrottleRepository.listForAccount(realm, accountId, {
     page: 1,
     limit: 100,
     order: 'desc',
   });
-  const cleared = await signInThrottleRepository.clearAccount(realm, accountId);
-  return {
-    cleared,
-    clients: {
-      clients: listed.items.map((row) => row.clientLabel),
-      moreClients: Math.max(0, listed.total - listed.items.length),
-    },
+  const clients = {
+    clients: listed.items.map((row) => row.clientLabel),
+    moreClients: Math.max(0, listed.total - listed.items.length),
   };
+  const cleared = await signInThrottleRepository.clearAccount(
+    realm,
+    accountId,
+    alongside ? (tx, count) => alongside(tx, { cleared: count, clients }) : undefined,
+  );
+  return { cleared, clients };
 }
 
 function alarmReason(name: string, clients: number): string {
@@ -287,13 +295,23 @@ export const signInThrottleService = {
    * its many-clients alarm - and the audit trail says who, and which clients.
    */
   async clearByStaff(req: Request, realm: AuthRealm, accountId: string): Promise<number> {
-    const { cleared, clients } = await clearWithClients(realm, accountId);
-    void auditService.recordFromRequest(req, {
-      action: 'SIGN_IN_THROTTLE_CLEARED',
-      entity: ENTITY[realm],
-      entityId: accountId,
-      meta: { cleared, ...clients },
-    });
+    // UX-76: the account by its masked email (or phone), as the audit log shows people.
+    const account =
+      realm === 'ADMIN'
+        ? await adminUserRepository.findById(accountId)
+        : await customerRepository.findById(accountId);
+    const named = account?.email ?? account?.phone ?? null;
+
+    // A-128: the clear and its audit row commit together.
+    const { cleared } = await clearWithClients(realm, accountId, (tx, result) =>
+      auditService.recordIn(tx, req, {
+        action: 'SIGN_IN_THROTTLE_CLEARED',
+        entity: ENTITY[realm],
+        entityId: accountId,
+        entityLabel: named ? maskRecipient(named) : null,
+        meta: { cleared: result.cleared, ...result.clients },
+      }),
+    );
     return cleared;
   },
 

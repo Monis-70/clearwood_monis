@@ -29,8 +29,11 @@ export type RoleWithHolders = Prisma.RoleGetPayload<{ include: typeof withPermis
 
 /** Roles, permissions and their joins — one aggregate, one repository (R1). */
 export const roleRepository = {
-  findById(id: string): Promise<RoleWithPermissions | null> {
-    return prisma.role.findUnique({ where: { id }, include: withPermissions });
+  findById(
+    id: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<RoleWithPermissions | null> {
+    return client.role.findUnique({ where: { id }, include: withPermissions });
   },
 
   /** The role as the admin's role screens show it, with its holder count (UX-75). */
@@ -66,8 +69,12 @@ export const roleRepository = {
     return pageResult(items, total, query);
   },
 
-  create(data: Prisma.RoleUncheckedCreateInput): Promise<RoleWithPermissions> {
-    return prisma.role.create({ data, include: withPermissions });
+  /** `client`: the write's own transaction, which also stores its audit row (A-128). */
+  create(
+    data: Prisma.RoleUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<RoleWithPermissions> {
+    return client.role.create({ data, include: withPermissions });
   },
 
   update(
@@ -78,8 +85,8 @@ export const roleRepository = {
     return tx.role.update({ where: { id }, data, include: withPermissions });
   },
 
-  delete(id: string): Promise<Role> {
-    return prisma.role.delete({ where: { id } });
+  delete(id: string, client: Prisma.TransactionClient = prisma): Promise<Role> {
+    return client.role.delete({ where: { id } });
   },
 
   /** Pass `tx` to replace them inside a write's own transaction (A-223 class). */

@@ -20,6 +20,7 @@ import type { PageResult } from '../../repositories/helpers';
 import { verificationTokenRepository } from '../../repositories/otpChallenge.repository';
 import { roleRepository, type RoleWithPermissions } from '../../repositories/role.repository';
 import { AppError } from '../../utils/AppError';
+import { maskRecipient } from '../notifications/maskRecipient';
 
 import { toAdminUserDto } from './admin-auth.service';
 import { auditService } from './audit.service';
@@ -198,6 +199,14 @@ export const adminUserService = {
         await roleRepository.assignRole(created.id, role.id, actorId, tx);
       }
       await rbacService.invalidateFor(created.id, tx);
+      // A-128: the account commits with its audit row, named by its masked email (UX-76).
+      await auditService.recordIn(tx, req, {
+        action: 'CREATE',
+        entity: 'AdminUser',
+        entityId: created.id,
+        entityLabel: maskRecipient(created.email),
+        meta: { email: created.email, roles: input.roleCodes, invited: !input.password },
+      });
 
       return created;
     });
@@ -226,20 +235,13 @@ export const adminUserService = {
       });
     }
 
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'AdminUser',
-      entityId: user.id,
-      meta: { email: user.email, roles: input.roleCodes, invited: !input.password },
-    });
-
     return this.get(user.id);
   },
 
   async update(req: Request, id: string, input: AdminUserUpdateInput): Promise<AdminUserDto> {
     const actor = await actorPrivilege(req);
 
-    const { existing, updated } = await underSuperAdminLock(async (tx) => {
+    const updated = await underSuperAdminLock(async (tx) => {
       const existing = await adminUserRepository.findById(id, tx);
       if (!existing) throw AppError.notFound('Admin user not found', { id });
 
@@ -273,17 +275,19 @@ export const adminUserService = {
         );
       }
 
-      return { existing, updated };
-    });
+      // A-128: the edit commits with its audit row.
+      await auditService.recordIn(tx, req, {
+        action: 'UPDATE',
+        entity: 'AdminUser',
+        entityId: id,
+        entityLabel: maskRecipient(updated.email),
+        changes: auditService.diff(
+          { name: existing.name, phone: existing.phone, status: existing.status },
+          { name: updated.name, phone: updated.phone, status: updated.status },
+        ),
+      });
 
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'AdminUser',
-      entityId: id,
-      changes: auditService.diff(
-        { name: existing.name, phone: existing.phone, status: existing.status },
-        { name: updated.name, phone: updated.phone, status: updated.status },
-      ),
+      return updated;
     });
 
     return toAdminUserDto(updated);
@@ -296,7 +300,7 @@ export const adminUserService = {
 
     const actor = await actorPrivilege(req);
 
-    const existing = await underSuperAdminLock(async (tx) => {
+    await underSuperAdminLock(async (tx) => {
       const existing = await adminUserRepository.findById(id, tx);
       if (!existing) throw AppError.notFound('Admin user not found', { id });
 
@@ -307,16 +311,15 @@ export const adminUserService = {
       await rbacService.invalidateFor(id, tx);
       // A-223 class: the account and its sessions end together.
       await tokenService.revokeAllForPrincipal('ADMIN_USER', id, 'ACCOUNT_DELETED', undefined, tx);
-
-      return existing;
-    });
-
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'AdminUser',
-      entityId: id,
-      severity: 'WARNING',
-      meta: { email: existing.email },
+      // A-128: and its audit row, which keeps its name once it is gone (UX-76).
+      await auditService.recordIn(tx, req, {
+        action: 'DELETE',
+        entity: 'AdminUser',
+        entityId: id,
+        entityLabel: maskRecipient(existing.email),
+        severity: 'WARNING',
+        meta: { email: existing.email },
+      });
     });
   },
 
@@ -341,7 +344,7 @@ export const adminUserService = {
     );
     const passwordHash = await passwordService.hash(newPassword);
 
-    const target = await underSuperAdminLock(async (tx) => {
+    await underSuperAdminLock(async (tx) => {
       const target = await adminUserRepository.findById(id, tx);
       if (!target) throw AppError.notFound('Admin user not found', { id });
 
@@ -373,20 +376,19 @@ export const adminUserService = {
       for (const purpose of ['PASSWORD_RESET', 'ADMIN_INVITE'] as const) {
         await verificationTokenRepository.invalidateOutstanding('ADMIN_USER', id, purpose, tx);
       }
-
-      return target;
+      // A-128: with its audit row (never the password itself, A-231).
+      await auditService.recordIn(tx, req, {
+        action: 'PASSWORD_RESET',
+        entity: 'AdminUser',
+        entityId: id,
+        entityLabel: maskRecipient(target.email),
+        severity: 'CRITICAL',
+        meta: { stage: 'SET_BY_ADMIN', email: target.email },
+      });
     });
 
     // A-020: a new password lifts every sign-in cooldown on the account.
     await signInThrottleService.forgetAccount('ADMIN', id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'PASSWORD_RESET',
-      entity: 'AdminUser',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { stage: 'SET_BY_ADMIN', email: target.email },
-    });
 
     return this.get(id);
   },
@@ -400,7 +402,7 @@ export const adminUserService = {
     const actorId = req.auth?.principalId ?? null;
     const keepsSuperAdmin = roles.some((role) => role.code === SUPER_ADMIN_ROLE);
 
-    const { before, revoked } = await underSuperAdminLock(async (tx) => {
+    await underSuperAdminLock(async (tx) => {
       const user = await adminUserRepository.findById(id, tx);
       if (!user) throw AppError.notFound('Admin user not found', { id });
 
@@ -420,17 +422,18 @@ export const adminUserService = {
       // Same transaction: the new grants and the death of every old token commit together.
       await rbacService.invalidateFor(id, tx);
 
-      return { before: user.roles.map((assignment) => assignment.role.code).sort(), revoked };
-    });
-
-    const after = [...roleCodes].sort();
-
-    void auditService.recordFromRequest(req, {
-      action: 'ROLE_ASSIGNED',
-      entity: 'AdminUser',
-      entityId: id,
-      changes: { before: { roles: before }, after: { roles: after } },
-      meta: { revoked },
+      // A-128: and the audit row of the change.
+      await auditService.recordIn(tx, req, {
+        action: 'ROLE_ASSIGNED',
+        entity: 'AdminUser',
+        entityId: id,
+        entityLabel: maskRecipient(user.email),
+        changes: {
+          before: { roles: user.roles.map((assignment) => assignment.role.code).sort() },
+          after: { roles: [...roleCodes].sort() },
+        },
+        meta: { revoked },
+      });
     });
 
     return this.get(id);

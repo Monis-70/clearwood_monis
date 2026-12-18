@@ -145,7 +145,23 @@ export const signInThrottleRepository = {
    * Every row of the account, its alarm included (a super admin, the operator). Answers how many
    * clients were cleared.
    */
-  async clearAccount(realm: string, accountKey: string): Promise<number> {
+  /**
+   * `alongside` (A-128): more of the same write, in its transaction (its audit row), handed how
+   * many clients were cleared.
+   */
+  async clearAccount(
+    realm: string,
+    accountKey: string,
+    alongside?: (tx: Prisma.TransactionClient, cleared: number) => Promise<void>,
+  ): Promise<number> {
+    if (alongside) {
+      return prisma.$transaction(async (tx) => {
+        const clients = await tx.signInThrottle.deleteMany({ where: { realm, accountKey } });
+        await tx.signInThrottle.deleteMany({ where: { realm: alarmRealm(realm), accountKey } });
+        await alongside(tx, clients.count);
+        return clients.count;
+      });
+    }
     const [clients] = await prisma.$transaction([
       prisma.signInThrottle.deleteMany({ where: { realm, accountKey } }),
       prisma.signInThrottle.deleteMany({ where: { realm: alarmRealm(realm), accountKey } }),
