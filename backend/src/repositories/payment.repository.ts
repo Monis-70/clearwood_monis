@@ -54,9 +54,12 @@ export const paymentRepository = {
     });
   },
 
-  /** The single CAPTURED payment for an order, if there is one. */
-  capturedFor(orderId: string) {
-    return prisma.payment.findFirst({
+  /**
+   * The single CAPTURED payment for an order, if there is one. `client`: the caller's transaction
+   * (A-337: a cancel raises its refund in its own).
+   */
+  capturedFor(orderId: string, client: Prisma.TransactionClient = prisma) {
+    return client.payment.findFirst({
       where: { orderId, status: 'CAPTURED' },
       include: { transfers: true },
     });

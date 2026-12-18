@@ -35,7 +35,7 @@ import { paymentAdminService } from '../src/modules/payments/paymentAdmin.servic
 import { refundService } from '../src/modules/payments/refund/refund.service';
 import { searchAdminService } from '../src/modules/storefront/searchAdmin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
-import { CANCELLATION_REFUND_SUFFIX, orderRepository } from '../src/repositories/order.repository';
+import { orderRepository } from '../src/repositories/order.repository';
 import {
   pickupLocationRepository,
   shippingProviderRepository,
@@ -4045,8 +4045,10 @@ describe('a refund a cancellation or a capture raises commits with its audit row
     });
   });
 
-  it('records no refund whose row is refused; the sweep asks for it again as SYSTEM', async () => {
+  it('cancels with its refund or not at all: while the refund row is refused, nothing commits (A-337)', async () => {
     const order = await paidOrder();
+    const before = await prisma.order.findUniqueOrThrow({ where: { id: order.orderId } });
+    expect(before.status).toBe('CONFIRMED');
 
     const refusal = refuseRowsOf('Refund');
     const refused = await as.post(`/orders/${order.orderId}/cancel`, {
@@ -4056,25 +4058,33 @@ describe('a refund a cancellation or a capture raises commits with its audit row
 
     expect(refused.status, bodyOf(refused)).toBeGreaterThanOrEqual(500);
     expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(0);
-    // The cancel itself committed with its own row (its transaction is the one before).
-    const cancelled = await prisma.order.findUniqueOrThrow({ where: { id: order.orderId } });
-    expect(cancelled.status).toBe('CANCELLED');
+    // The cancel went with its refund: the order is as it was, and the request left no row.
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.orderId } })).toMatchObject({
+      status: 'CONFIRMED',
+      version: before.version,
+      cancelledAt: null,
+    });
+    expect(
+      await prisma.auditLog.count({
+        where: { requestId: refused.headers['x-request-id'] as string },
+      }),
+    ).toBe(0);
 
-    // What the reconciliation's sweep asks for a cancelled order holding money (A-016).
-    const refund = await refundService.requestCancellationRefund(order.orderId, {
-      paymentId: (await capturedPaymentOf(order.orderId)).id,
+    // The same cancel, sent again, cancels the order with its refund and both rows.
+    const answer = await as.post(`/orders/${order.orderId}/cancel`, {
       reason: 'CUSTOMER_REQUEST',
-      note: null,
-      requestedByType: 'SYSTEM',
-      clientReference: `${order.orderNumber}${CANCELLATION_REFUND_SUFFIX}`,
     });
-    expect(refund).not.toBeNull();
+    expect(answer.status, bodyOf(answer)).toBe(200);
+    const refund = await prisma.refund.findFirstOrThrow({ where: { orderId: order.orderId } });
     const rows = await prisma.auditLog.findMany({
-      where: { entity: 'Refund', entityId: refund!.id },
+      where: { requestId: answer.headers['x-request-id'] as string },
     });
-    expect(rows).toMatchObject([
-      { action: 'CREATE', entityLabel: refund!.refundNumber, actorType: 'SYSTEM', actorId: null },
-    ]);
+    expect(rows.map((row) => [row.action, row.entity, row.entityId, row.actorId])).toEqual(
+      expect.arrayContaining([
+        ['UPDATE', 'Order', order.orderId, as.id],
+        ['CREATE', 'Refund', refund.id, as.id],
+      ]),
+    );
   });
 
   it('asks for the refund of money its order did not take with its row, or not at all (A-029)', async () => {

@@ -191,9 +191,11 @@ export const reconciliationService = {
       }
     });
 
-    // The Phase 3 sweep - a cancel commits its status, then asks for its refund: one that died in
-    // between left a cancelled order holding money with nothing to send it back. Asked for here;
-    // the request is keyed on the order and takes only what is still held, so it is made once.
+    // The Phase 3 sweep - before A-337 a cancel committed its status, then asked for its refund: one
+    // that died in between left a cancelled order holding money with nothing to send it back. A
+    // cancel now raises its refund in its own transaction; the orders an earlier release cancelled
+    // that way are asked for here. The request is keyed on the order and takes only what is still
+    // held, so it is made once.
     await step('cancellation refunds', async () => {
       const since = new Date(now.getTime() - CANCELLED_REFUND_LOOKBACK_MS);
       const { refundService } = await import('../payments/refund/refund.service');

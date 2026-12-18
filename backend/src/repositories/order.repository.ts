@@ -507,8 +507,9 @@ export const orderRepository = {
 
   /**
    * The Phase 3 sweep - cancelled orders that still hold money with no cancellation refund asked
-   * for: a cancel commits its status first and asks for the refund after, so one that died in
-   * between is found here (cancelled since `cancelledAfter`), oldest first.
+   * for (cancelled since `cancelledAfter`), oldest first. Since A-337 a cancel raises its refund in
+   * its own transaction; these are the orders an earlier release cancelled first and asked for the
+   * refund after, whose request died in between.
    */
   cancelledWithoutRefund(cancelledAfter: Date, limit: number) {
     return prisma.order.findMany({

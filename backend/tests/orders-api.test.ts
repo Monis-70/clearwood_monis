@@ -28,6 +28,7 @@ import { refundService } from '../src/modules/payments/refund/refund.service';
 import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
+import { auditLogRepository } from '../src/repositories/auditLog.repository';
 import { orderRepository } from '../src/repositories/order.repository';
 import {
   pickupLocationRepository,
@@ -2152,37 +2153,102 @@ describe('cancellation', () => {
     }
   });
 
-  it('asks for a cancelled order’s refund when the cancel died before it did', async () => {
-    // The Phase 3 sweep: the status commits first, and nothing else would ever ask for the money.
+  it('cancels a paid order with its refund or not at all: a refund that cannot be recorded leaves it as it was (A-337)', async () => {
+    const slug = 'ashoka-nesting-table-set';
+    const variantId = await variantOf(slug);
+    await setStockForProduct(slug, 5);
+
+    try {
+      const session = await customer('order.cancel.a337@example.com');
+      const order = await placeOrder({ slug, contact: newGuest() });
+      expect((await payFor(order)).status).toBe(200);
+      await prisma.order.update({
+        where: { id: order.orderId },
+        data: { customerId: session.id, isGuest: false },
+      });
+      expect(await stockOf(variantId)).toBe(4);
+      const path = `${API}/me/orders/${encodeURIComponent(order.orderNumber)}`;
+
+      // The refund's audit row cannot be written, so the refund cannot be recorded (A-128).
+      const write = auditLogRepository.create.bind(auditLogRepository);
+      const refusal = vi
+        .spyOn(auditLogRepository, 'create')
+        .mockImplementation((data, client) =>
+          data.entity === 'Refund'
+            ? Promise.reject(new Error('audit table offline'))
+            : write(data, client),
+        );
+      const refused = await as(session).post(`${path}/cancel`).send({ reason: 'CUSTOMER_REQUEST' });
+      refusal.mockRestore();
+
+      expect(refused.status, JSON.stringify(refused.body)).toBeGreaterThanOrEqual(500);
+      // Nothing of the cancel stands: the order, its unit and its rows are as they were.
+      expect(await prisma.order.findUniqueOrThrow({ where: { id: order.orderId } })).toMatchObject({
+        status: 'CONFIRMED',
+        cancelledAt: null,
+      });
+      expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(0);
+      expect(await stockOf(variantId)).toBe(4);
+      expect(await returnsOf(order.orderId)).toEqual([]);
+      expect(
+        await prisma.auditLog.count({
+          where: { requestId: refused.headers['x-request-id'] as string },
+        }),
+      ).toBe(0);
+
+      // So the shopper's "try again" works: the same cancel cancels it, with its refund.
+      const cancelled = await as(session)
+        .post(`${path}/cancel`)
+        .send({ reason: 'CUSTOMER_REQUEST' });
+      expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+      expect(cancelled.body.data.status).toBe('CANCELLED');
+      expect(
+        await prisma.refund.findMany({
+          where: { orderId: order.orderId },
+          select: { amountPaise: true, status: true },
+        }),
+      ).toEqual([{ amountPaise: order.amountPaise, status: 'REQUESTED' }]);
+      expect(await stockOf(variantId)).toBe(5);
+    } finally {
+      await setStockForProduct(slug, 500);
+    }
+  });
+
+  it('asks for the refund of a paid order an earlier release cancelled without one (the Phase 3 sweep)', async () => {
+    // Before A-337 a cancel committed its status first and asked for its refund after: one that
+    // died in between left the order cancelled and holding its money. That order, as it was left:
     const order = await placeOrder({ slug: 'konark-storage-bench', contact: newGuest() });
     expect((await payFor(order)).status).toBe(200);
-
-    const died = vi
-      .spyOn(orderService, 'requestRefundFor')
-      .mockRejectedValueOnce(new Error('the process died here'));
-    await expect(
-      orderService.cancelForCustomer(null, order.orderNumber, { reason: 'CUSTOMER_REQUEST' }),
-    ).rejects.toThrow('the process died here');
-    died.mockRestore();
-    expect((await orderRepository.findById(order.orderId))!.status).toBe('CANCELLED');
+    await orderStateMachine.transition(
+      (await orderRepository.findById(order.orderId))!,
+      'CANCELLED',
+      { data: { cancelledAt: new Date(), cancelReason: 'CUSTOMER_REQUEST' } },
+    );
     expect(await prisma.refund.count({ where: { orderId: order.orderId } })).toBe(0);
 
     const report = await reconciliationService.run({ limit: 50 });
     await reconciliationService.run({ limit: 50 });
 
-    expect(
-      await prisma.refund.findMany({
-        where: { orderId: order.orderId },
-        select: { amountPaise: true, status: true, clientReference: true },
-      }),
-    ).toEqual([
+    const refunds = await prisma.refund.findMany({
+      where: { orderId: order.orderId },
+      select: { id: true, amountPaise: true, status: true, clientReference: true },
+    });
+    expect(refunds).toEqual([
       {
+        id: expect.any(String),
         amountPaise: order.amountPaise,
         status: 'REQUESTED',
         clientReference: `${order.orderNumber}/CANCEL/REFUND`,
       },
     ]);
     expect(report.refundsRequested).toBeGreaterThanOrEqual(1);
+    // A-128: the system asked for it, and its audit row says so.
+    expect(
+      await prisma.auditLog.findMany({
+        where: { entity: 'Refund', entityId: refunds[0]!.id },
+        select: { action: true, actorType: true, actorId: true },
+      }),
+    ).toEqual([{ action: 'CREATE', actorType: 'SYSTEM', actorId: null }]);
   });
 
   it('reports cancellable exactly when both cancel endpoints accept, with the same reason (BC-9)', async () => {

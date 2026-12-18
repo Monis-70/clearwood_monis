@@ -96,6 +96,16 @@ interface Actor {
 /** Thrown inside the reversal transaction so a rejected guard rolls the increment back. */
 class TransferGuardRejection extends Error {}
 
+/** What a cancelled order's refund is asked for with (`requestCancellationRefund`). */
+interface CancellationRefundInput {
+  paymentId: string;
+  reason: string;
+  note: string | null;
+  requestedByType: Actor['actorType'];
+  requestedById?: string | null;
+  clientReference: string;
+}
+
 /**
  * A-128 - a refund (money) commits with its audit row, named for its number (UX-76): asked for by
  * staff, raised by a return's completion or a cancellation, or by a capture its order did not take.
@@ -838,103 +848,114 @@ export const refundService = {
    * rounding, built by the calculator like any other refund, so its credit note reverses the tax
    * the invoice charged. Under the order lock and keyed on the order, so it is recorded once
    * (A-016); refunds still in flight keep what they claimed. Null when nothing is left. A-128: the
-   * refund commits with its audit row, naming who cancelled (`actor`; SYSTEM for the sweep).
+   * refund commits with its audit row, naming who cancelled (`actor`; SYSTEM for the sweep). In a
+   * transaction of its own: the reconciliation's sweep asks for the refund of an order an earlier
+   * release cancelled without one (a cancel now raises it itself, `requestCancellationRefundIn`).
    */
   async requestCancellationRefund(
     orderId: string,
-    input: {
-      paymentId: string;
-      reason: string;
-      note: string | null;
-      requestedByType: Actor['actorType'];
-      requestedById?: string | null;
-      clientReference: string;
-    },
+    input: CancellationRefundInput,
     actor: StatusActor = SYSTEM_ACTOR,
   ) {
     return prisma.$transaction(
-      async (tx) => {
-        await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
-
-        const existing = await tx.refund.findUnique({
-          where: { clientReference: input.clientReference },
-        });
-        if (existing) return existing;
-
-        const order = await tx.order.findUniqueOrThrow({
-          where: { id: orderId },
-          include: { items: { orderBy: { position: 'asc' } } },
-        });
-        const context = withOpenClaims(
-          toRefundContext(order),
-          await refundRepository.openClaims(order.id, tx),
-        );
-        const heldPaise =
-          context.paidPaise - context.refundedPaise - (context.refundReservedPaise ?? 0);
-        if (heldPaise <= 0) return null;
-
-        const lines = context.lines
-          .filter((line) => remainingQty(line) > 0)
-          .map((line) => ({ orderItemId: line.orderItemId, qty: remainingQty(line) }));
-
-        let computation: RefundComputation | null = null;
-        try {
-          computation = calculateRefund(context, lines, { includeShipping: true });
-        } catch (error) {
-          if (!(error instanceof RefundCalculationError)) throw error;
-        }
-
-        if (!computation || computation.totalPaise !== heldPaise) {
-          // M4 - the lines no longer account for the money the order holds (a refund recorded
-          // before C4 took an amount without lines, or the payment differs from the total). A
-          // cancelled order keeps no money (A-016), so it goes back as an amount; the log names
-          // the order, and that refund has no parts for a credit note to print.
-          logger.error(
-            { orderId, heldPaise, computedPaise: computation?.totalPaise ?? null },
-            'cancellation refund recorded as an amount: the order lines do not account for its money',
-          );
-          return this.recordAmountRefundIn(
-            tx,
-            orderId,
-            {
-              paymentId: input.paymentId,
-              amountPaise: heldPaise,
-              reason: input.reason,
-              note: input.note,
-              requestedByType: input.requestedByType,
-              requestedById: input.requestedById ?? null,
-              clientReference: input.clientReference,
-            },
-            actor,
-          );
-        }
-
-        const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
-        const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
-        // Nothing of a cancelled order ships; its units are recorded as never shipped all the same.
-        const withdrawn = await withdrawalFor(tx, order, computation.lines, false);
-
-        const created = await tx.refund.create({
-          data: {
-            orderId,
-            paymentId: input.paymentId,
-            refundNumber,
-            ...frozenParts(computation, withdrawn),
-            status: 'REQUESTED',
-            reason: input.reason,
-            reasonNote: input.note,
-            requestedByType: input.requestedByType,
-            requestedById: input.requestedById ?? null,
-            // The cancellation put the units back on sale itself (A-039).
-            restockRequested: false,
-            clientReference: input.clientReference,
-          },
-        });
-        await refundRaisedIn(tx, created, order.orderNumber, actor);
-        return created;
-      },
+      (tx) => this.requestCancellationRefundIn(tx, orderId, input, actor),
+      // Reads after the lock must see what the previous holder committed.
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
+  },
+
+  /**
+   * `requestCancellationRefund` inside the caller's transaction (A-337): an order's cancel raises
+   * its refund in the transaction that cancels it, so the cancel, its refund and both audit rows
+   * commit together or not at all. It writes rows only; the money moves when the refund is
+   * executed (Razorpay), never here. Takes the order lock itself, which the cancel's
+   * compare-and-set already holds, so every read after it sees what the order's earlier lock
+   * holders committed.
+   */
+  async requestCancellationRefundIn(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    input: CancellationRefundInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ) {
+    await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
+
+    const existing = await tx.refund.findUnique({
+      where: { clientReference: input.clientReference },
+    });
+    if (existing) return existing;
+
+    const order = await tx.order.findUniqueOrThrow({
+      where: { id: orderId },
+      include: { items: { orderBy: { position: 'asc' } } },
+    });
+    const context = withOpenClaims(
+      toRefundContext(order),
+      await refundRepository.openClaims(order.id, tx),
+    );
+    const heldPaise =
+      context.paidPaise - context.refundedPaise - (context.refundReservedPaise ?? 0);
+    if (heldPaise <= 0) return null;
+
+    const lines = context.lines
+      .filter((line) => remainingQty(line) > 0)
+      .map((line) => ({ orderItemId: line.orderItemId, qty: remainingQty(line) }));
+
+    let computation: RefundComputation | null = null;
+    try {
+      computation = calculateRefund(context, lines, { includeShipping: true });
+    } catch (error) {
+      if (!(error instanceof RefundCalculationError)) throw error;
+    }
+
+    if (!computation || computation.totalPaise !== heldPaise) {
+      // M4 - the lines no longer account for the money the order holds (a refund recorded
+      // before C4 took an amount without lines, or the payment differs from the total). A
+      // cancelled order keeps no money (A-016), so it goes back as an amount; the log names
+      // the order, and that refund has no parts for a credit note to print.
+      logger.error(
+        { orderId, heldPaise, computedPaise: computation?.totalPaise ?? null },
+        'cancellation refund recorded as an amount: the order lines do not account for its money',
+      );
+      return this.recordAmountRefundIn(
+        tx,
+        orderId,
+        {
+          paymentId: input.paymentId,
+          amountPaise: heldPaise,
+          reason: input.reason,
+          note: input.note,
+          requestedByType: input.requestedByType,
+          requestedById: input.requestedById ?? null,
+          clientReference: input.clientReference,
+        },
+        actor,
+      );
+    }
+
+    const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
+    const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
+    // Nothing of a cancelled order ships; its units are recorded as never shipped all the same.
+    const withdrawn = await withdrawalFor(tx, order, computation.lines, false);
+
+    const created = await tx.refund.create({
+      data: {
+        orderId,
+        paymentId: input.paymentId,
+        refundNumber,
+        ...frozenParts(computation, withdrawn),
+        status: 'REQUESTED',
+        reason: input.reason,
+        reasonNote: input.note,
+        requestedByType: input.requestedByType,
+        requestedById: input.requestedById ?? null,
+        // The cancellation put the units back on sale itself (A-039).
+        restockRequested: false,
+        clientReference: input.clientReference,
+      },
+    });
+    await refundRaisedIn(tx, created, order.orderNumber, actor);
+    return created;
   },
 
   /**

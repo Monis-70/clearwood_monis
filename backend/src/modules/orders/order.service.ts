@@ -690,6 +690,9 @@ export const orderService = {
    *
    * 9A stops at the Refund ROW: the money is recorded as owed and the holds are released, but the
    * provider refund is executed in 9B. Creating the row now means nothing is lost in between.
+   * A-337 - the row is raised in the cancel's own transaction: the cancel, its refund and both
+   * audit rows commit together or not at all, so an answer that says the cancel failed means
+   * nothing changed, and the same cancel may simply be sent again.
    *
    * A-200 - the cancellation is always on the customer's timeline. Its reason and note are the
    * customer's own when they cancel; staff's stay the team's unless `input.isCustomerVisible`.
@@ -784,12 +787,12 @@ export const orderService = {
           payload: { event: 'ORDER_CANCELLED', orderId: order.id, shipmentId: null, context: {} },
           dedupeKey: `notify:ORDER_CANCELLED:${order.id}`,
         });
+        // A-337 - and the money it holds is asked back here, after its parcels and units went.
+        await this.requestRefundIn(tx, order, input, actor);
       },
     });
 
     await checkoutService.releaseHolds(cancelled, 'CANCELLED');
-
-    if (cancelled.paidPaise > 0) await this.requestRefundFor(cancelled, input, actor);
 
     return this.toDto(
       cancelled,
@@ -800,21 +803,24 @@ export const orderService = {
   },
 
   /**
-   * Creates the REQUESTED refund row for what is still refundable. Execution belongs to 9B. Under
-   * the order lock, with a reference derived from the order, so it is recorded once (A-016).
-   * A-036 - built by the refund calculator from the lines, the shipping and the rounding still
-   * refundable, so its credit note reverses the tax the invoice charged. A-128: it commits with
-   * its audit row, naming who cancelled (`actor`).
+   * Creates the REQUESTED refund row for what is still refundable, in the cancel's transaction
+   * (A-337). Execution belongs to 9B. Under the order lock, with a reference derived from the
+   * order, so it is recorded once (A-016). A-036 - built by the refund calculator from the lines,
+   * the shipping and the rounding still refundable, so its credit note reverses the tax the
+   * invoice charged. A-128: it commits with its audit row, naming who cancelled (`actor`). An
+   * order with no captured payment, or none of its money left, raises none.
    */
-  async requestRefundFor(
-    order: OrderWithDetail,
+  async requestRefundIn(
+    tx: OutboxTx,
+    order: Pick<OrderWithDetail, 'id' | 'orderNumber' | 'customerId'>,
     input: OrderCancelInput,
     actor: StatusActor,
   ): Promise<void> {
-    const captured = await paymentRepository.capturedFor(order.id);
+    const captured = await paymentRepository.capturedFor(order.id, tx);
     if (!captured) return;
 
-    await refundService.requestCancellationRefund(
+    await refundService.requestCancellationRefundIn(
+      tx,
       order.id,
       {
         paymentId: captured.id,
