@@ -10,7 +10,7 @@ import { istDateString } from '@shared/time';
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
-import { payment as paymentDriver } from '../src/container';
+import { cache, payment as paymentDriver } from '../src/container';
 import { ProviderCallError, type MockPaymentDriver } from '../src/drivers/payment';
 import type { MockShippingDriver } from '../src/drivers/shipping';
 import { runInTransaction } from '../src/events/outbox';
@@ -23,6 +23,7 @@ import { tokenService } from '../src/modules/auth/token.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
 import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
+import { cmsCacheService } from '../src/modules/cms/cmsCache.service';
 import { providerGateway } from '../src/modules/fulfilment/providerGateway.service';
 import { returnService } from '../src/modules/fulfilment/return.service';
 import { shipmentService } from '../src/modules/fulfilment/shipment.service';
@@ -4242,6 +4243,43 @@ function cmsNavigationWrites(): TableEntry[] {
   ];
 }
 
+/* --------------------------------------------- CMS: content settings and the sitemap rebuild */
+
+function cmsSettingWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'PUT /api/v1/admin/content/settings',
+      setup: async () => ({ hours: unique('Mon to Sat, 10:00 to 19:30') }),
+      send: ({ hours }) => as.put('/content/settings', { 'site.business_hours': hours }),
+      probe: () => storedSetting('site.business_hours'),
+      row: {
+        action: 'UPDATE',
+        entity: 'AppSetting',
+        id: () => 'content',
+        label: () => 'Content settings',
+        changed: ['site.business_hours'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/seo/sitemap/rebuild',
+      // The rebuild writes nothing to the database: it drops the cached sitemaps and pages.
+      setup: async () => {
+        const key = cmsCacheService.sitemapCountKey(`audit-${TAG}`);
+        await cache.set(key, 7, 600);
+        return { key };
+      },
+      send: () => as.post('/seo/sitemap/rebuild'),
+      probe: ({ key }) => cache.get<number>(key),
+      row: {
+        action: 'UPDATE',
+        entity: 'Sitemap',
+        id: () => 'rebuild',
+        label: () => 'Sitemap',
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -4272,6 +4310,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...cmsBannerWrites(),
   ...cmsContentWrites(),
   ...cmsNavigationWrites(),
+  ...cmsSettingWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
@@ -4342,8 +4381,6 @@ const CMS_FOLLOW_UP: ReadonlySet<string> = new Set([
   'POST /api/v1/admin/cms/pages/{id}/revisions/{version}/restore',
   'POST /api/v1/admin/cms/pages/{id}/schedule',
   'POST /api/v1/admin/cms/pages/{id}/unpublish',
-  'PUT /api/v1/admin/content/settings',
-  'POST /api/v1/admin/seo/sitemap/rebuild',
 ]);
 
 describe('the table covers every admin write the route inventory lists (A-128, G1)', () => {

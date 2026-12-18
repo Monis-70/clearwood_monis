@@ -30,6 +30,7 @@ import { updateVersioned } from '../../repositories/versioned';
 import { settingService, type SettingRow } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
+import { SYSTEM_ACTOR as SYSTEM_STATUS_ACTOR, type StatusActor } from '../auth/audit.service';
 import { publicImageService, type PublicImages } from '../media/publicImage.service';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 import { mediaUsageService } from '../media/media-usage.service';
@@ -751,8 +752,14 @@ export const siteSettingsService = {
   /**
    * Writes only whitelisted keys. An open key/value writer over AppSetting would let the content
    * screen change the payment or pricing configuration, which is emphatically not content.
+   *
+   * A-128 (S1): the save's audit row commits with it, in the settings' transaction, with the values
+   * before and after under the keys the content screen uses (`settingService.write`'s audit).
    */
-  async set(input: ContentSettingsInput): Promise<ContentSettingsDto> {
+  async set(
+    input: ContentSettingsInput,
+    actor: StatusActor = SYSTEM_STATUS_ACTOR,
+  ): Promise<ContentSettingsDto> {
     const rejected = Object.keys(input).filter(
       (key) => !WRITABLE_SETTINGS.has(key) && !OPTIONAL_SETTINGS.has(key),
     );
@@ -814,8 +821,15 @@ export const siteSettingsService = {
     }
 
     // A-146: one transaction, with the outbox row that drops the public settings and tells the
-    // storefront; a refused or failed write changes nothing.
-    await settingService.write('content', rows, removed);
+    // storefront; a refused or failed write changes nothing. A-128: and with its audit row.
+    await settingService.write('content', rows, removed, [], {
+      actor,
+      action: 'UPDATE',
+      entity: 'AppSetting',
+      entityId: 'content',
+      entityLabel: 'Content settings',
+      severity: 'CRITICAL',
+    });
     await cmsCacheService.invalidateSettings();
 
     return this.get();

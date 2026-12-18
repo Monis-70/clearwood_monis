@@ -14,7 +14,7 @@ import type {
 } from '@shared/schemas/cms';
 import type { ListQuery } from '@shared/schemas/common';
 
-import { auditService } from '../modules/auth/audit.service';
+import { auditService, staffActor } from '../modules/auth/audit.service';
 import {
   toAdminNavigationItemDto,
   toAdminNavigationMenuDetailDto,
@@ -188,32 +188,39 @@ export const adminContentSettingsController = {
     ok(res, await siteSettingsService.get());
   },
 
+  /**
+   * A-128 (S1): the save commits with its audit row (the values before and after), written in the
+   * settings' transaction.
+   */
   async put(req: Request, res: Response): Promise<void> {
-    const settings = await siteSettingsService.set(req.body as ContentSettingsInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'AppSetting',
-      entityId: 'content',
-      severity: 'CRITICAL',
-      meta: { keys: Object.keys(req.body as object) },
-    });
+    const settings = await siteSettingsService.set(
+      req.body as ContentSettingsInput,
+      staffActor(req),
+    );
 
     ok(res, settings);
   },
 };
 
 export const adminSeoController = {
+  /**
+   * A-128: a run no transaction holds (it drops the cached sitemaps, SEO settings and pages, then
+   * counts the sitemap's entries): its row is written before it starts (no row, no run), its
+   * counts after.
+   */
   async rebuild(req: Request, res: Response): Promise<void> {
-    const result = await seoService.rebuild();
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Sitemap',
-      entityId: 'rebuild',
-      severity: 'INFO',
-      meta: result.sections,
-    });
+    const result = await auditService.attempt(
+      req,
+      {
+        action: 'UPDATE',
+        entity: 'Sitemap',
+        entityId: 'rebuild',
+        entityLabel: 'Sitemap',
+        severity: 'INFO',
+      },
+      () => seoService.rebuild(),
+      (outcome) => ({ ...outcome.sections }),
+    );
 
     ok(res, result);
   },
