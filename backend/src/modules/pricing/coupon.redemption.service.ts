@@ -11,6 +11,7 @@ import {
 import { orderBy, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { orderRepository } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
+import { rbacService, type ResolvedPermissions } from '../auth/rbac.service';
 
 import { perBuyerLimit } from './buyer';
 
@@ -252,9 +253,15 @@ export const couponRedemptionService = {
   /**
    * A-115: a coupon's redemptions, paged (R5), the latest reserved first unless `sort` says
    * otherwise; each names its customer and order beside their ids (BC-50's shape, A-151), read in
-   * one query each for the page. A closed account names no one; a guest's has no customer.
+   * one query each for the page. A closed account names no one; a guest's has no customer. The
+   * Part H sweep (class 5): the customer's name and email go only to a `viewer` who may read
+   * customers (`order.customer.read`, A-020's rule); to anyone else they are null.
    */
-  async list(couponId: string, query: ListQuery): Promise<PageResult<CouponRedemptionDto>> {
+  async list(
+    couponId: string,
+    query: ListQuery,
+    viewer: Pick<ResolvedPermissions, 'permissions' | 'isSuperAdmin'>,
+  ): Promise<PageResult<CouponRedemptionDto>> {
     const where = { couponId };
     const [rows, total] = await Promise.all([
       prisma.couponRedemption.findMany({
@@ -267,8 +274,9 @@ export const couponRedemptionService = {
     const idsOf = (pick: (row: CouponRedemption) => string | null): string[] => [
       ...new Set(rows.map(pick).filter((id): id is string => id !== null)),
     ];
+    const named = rbacService.can(viewer, 'order.customer.read');
     const [contacts, orderNumbers] = await Promise.all([
-      adminCustomerRepository.findContacts(idsOf((row) => row.customerId)),
+      named ? adminCustomerRepository.findContacts(idsOf((row) => row.customerId)) : [],
       orderRepository.numbersFor(idsOf((row) => row.orderId)),
     ]);
     const customers = new Map(contacts.map((customer) => [customer.id, customer]));

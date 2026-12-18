@@ -393,7 +393,11 @@ export const adminCouponController = {
 
   async redemptions(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const page = await couponRedemptionService.list(id, req.query as unknown as ListQuery);
+    const page = await couponRedemptionService.list(
+      id,
+      req.query as unknown as ListQuery,
+      req.auth!,
+    );
     paginated(res, page.items, page);
   },
 

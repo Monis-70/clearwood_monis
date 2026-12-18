@@ -265,7 +265,9 @@ X-CSRF-Token: {{csrf}}
 
 ### 15. Redemption list for that coupon, paged (R5, A-115): the latest reserved first unless
 ### `sort` (reservedAt, confirmedAt, releasedAt, amountPaise, status) says otherwise; each row
-### names its customer (customerName, customerEmail) and order (orderNumber) beside the ids.
+### names its customer (customerName, customerEmail) and order (orderNumber) beside the ids. The
+### customer's name and email only for staff who also hold order.customer.read (the Part H sweep,
+### class 5); anyone else reads them as null beside the customerId.
 GET {{api}}/admin/pricing/coupons/{{couponId}}/redemptions?page=1&limit=50
 
 ### 16. Deactivate it (optimistic locking — version must match)

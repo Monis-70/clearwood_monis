@@ -475,7 +475,9 @@ registry.registerPath({
     'The latest reserved first unless `sort` (`reservedAt`, `confirmedAt`, `releasedAt`, ' +
     '`amountPaise`, `status`) says otherwise. Each row names its customer (`customerName`, ' +
     '`customerEmail`: null for a guest or a closed account) and its order (`orderNumber`) beside ' +
-    'their ids (BC-50, A-151). Needs `pricing.coupon.read`. ' +
+    'their ids (BC-50, A-151). Needs `pricing.coupon.read`; the customer\u2019s name and email ' +
+    'go only to staff who also hold `order.customer.read` (the Part H sweep, class 5): to anyone ' +
+    'else they are null, `customerId` stays. ' +
     PAGED_LIST +
     ' The default `limit` is 100; before A-115 this answered the latest 200 and no more.',
   request: { params: idParamSchema, query: largePageListQuerySchema },

@@ -5,6 +5,7 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { buildOpenApiDocument } from '../src/docs/openapi';
 import { VALIDATES } from '../src/middleware/validate';
+import { passwordService } from '../src/modules/auth/password.service';
 
 import { superAdminClient, type AdminClient } from './helpers/adminClient';
 import { routeChains } from './helpers/routes';
@@ -535,6 +536,67 @@ describe('the lists that stopped at a silent cap (A-115)', () => {
       orderNumber: order.orderNumber,
     });
     expect(order.orderNumber.length).toBeGreaterThan(0);
+  });
+
+  it("names a redemption's customer only to staff who may read customers (the Part H sweep, class 5)", async () => {
+    const coupon = await prisma.coupon.findFirstOrThrow({ where: { deletedAt: null } });
+    const order = await prisma.order.findFirstOrThrow({ where: { customerId: { not: null } } });
+    const customer = await prisma.customer.findUniqueOrThrow({ where: { id: order.customerId! } });
+    expect(customer.email ?? '').toContain('@');
+    await prisma.couponRedemption.create({
+      data: {
+        couponId: coupon.id,
+        customerId: customer.id,
+        amountPaise: 100,
+        status: 'RELEASED',
+        reservedAt: new Date(Date.UTC(1999, 0, 1)),
+      },
+    });
+    const first = `/admin/pricing/coupons/${coupon.id}/redemptions?sort=reservedAt&order=asc&limit=1`;
+
+    // Staff who may read coupons but not customers: the redemption, never who made it.
+    const email = 'coupons-only@clearwood.test';
+    const couponRead = await prisma.permission.findUniqueOrThrow({
+      where: { code: 'pricing.coupon.read' },
+    });
+    const role = await prisma.role.create({
+      data: {
+        code: 'TEST_COUPONS_ONLY',
+        name: 'Coupons only',
+        isSystem: false,
+        position: 90,
+        permissions: { create: [{ permissionId: couponRead.id }] },
+      },
+    });
+    await prisma.adminUser.create({
+      data: {
+        email,
+        name: 'Coupons only',
+        status: 'ACTIVE',
+        passwordHash: await passwordService.hash('Sheesham-Teak-2031'),
+        roles: { create: { roleId: role.id } },
+      },
+    });
+    const login = await request(app)
+      .post(`${API}/admin/auth/login`)
+      .send({ email, password: 'Sheesham-Teak-2031' });
+    expect(login.status, JSON.stringify(login.body)).toBe(200);
+    const couponsOnly = `Bearer ${login.body.data.tokens.accessToken as string}`;
+
+    const hidden = await request(app).get(`${API}${first}`).set('Authorization', couponsOnly);
+    expect(hidden.status, JSON.stringify(hidden.body)).toBe(200);
+    expect(hidden.body.data[0]).toMatchObject({
+      customerId: customer.id,
+      customerName: null,
+      customerEmail: null,
+    });
+
+    // Staff who may read customers see who it was, as before.
+    expect((await call(first, 'admin')).body.data[0]).toMatchObject({
+      customerId: customer.id,
+      customerName: customer.name,
+      customerEmail: customer.email,
+    });
   });
 
   it("pages the admin's own sessions, the latest renewed first, saying how many there are", async () => {
