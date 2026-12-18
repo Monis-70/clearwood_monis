@@ -417,6 +417,8 @@ besides `noteIsCustomerVisible` (`75e0a08`): the only 3 differences in 51 steps.
 `ed1f4a2`) and `manufacturedInHouse` on the cart's and the breakdown's lines (`2e8739c`, your BC-78): 12 of
 51 steps differ, 17 keys in all, every one additive. The rest of your `e2e:real` passed (53).
 
+**At the Part F and G push (2026-12-18)** nothing new for `fidelity.spec.ts`: the same keys (`availability`, `manufacturedInHouse`). Section 3's new rows are additive (the shared CMS types and parsed fields, BC-39) or say what the content answers now leave out.
+
 **13B is done** (pushed `41332c3`, pinned to `07d3c2e`); it was re-scoped without cash on delivery
 (owner decision O1, below). 13C starts once Phases 4–5 are pushed.
 
