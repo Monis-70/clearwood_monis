@@ -1165,3 +1165,23 @@ describe("product blocks follow 'Show out-of-stock products', as the listings do
     }
   });
 });
+
+/* ------------------------------- a category circle counts what its page lists (A-349 class) */
+
+describe("a category circle counts what the category's page lists (A-349 class)", () => {
+  it('carries the listing count beside the direct count, as the category tree does', async () => {
+    const circles = (await pageRendererService.renderHome({ device: 'ALL' })).blocks.find(
+      (block) => block.type === 'CATEGORY_CIRCLES',
+    )?.data.categories as { slug: string; productCount: number; listingCount?: number }[];
+    const tree = (await request(app).get(`${API}/catalog/categories/tree`)).body.data as {
+      slug: string;
+      listingCount: number;
+    }[];
+    const circle = circles.find((entry) => entry.slug === 'sofas');
+    const node = tree.find((entry) => entry.slug === 'sofas');
+
+    // G1: Sofas' page lists its sub-categories' products; it links none itself.
+    expect(node!.listingCount).toBeGreaterThan(circle!.productCount);
+    expect(circle!.listingCount).toBe(node!.listingCount);
+  });
+});

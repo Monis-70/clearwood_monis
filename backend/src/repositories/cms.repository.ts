@@ -119,6 +119,7 @@ export const cmsHydrationRepository = {
         path: true,
         iconMediaId: true,
         productCountCache: true,
+        listingCountCache: true,
       },
     });
   },

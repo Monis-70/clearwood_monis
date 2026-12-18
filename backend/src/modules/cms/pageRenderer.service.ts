@@ -461,6 +461,8 @@ export const pageRendererService = {
                 name: row.name,
                 path: row.path,
                 productCount: row.productCountCache,
+                // A-349 class (BC-12): what the category's own page lists, sub-categories' too.
+                listingCount: row.listingCountCache ?? row.productCountCache,
                 icon: mediaDto(mediaById.get(String(row.iconMediaId))),
               })),
           };

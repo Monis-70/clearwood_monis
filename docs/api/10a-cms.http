@@ -27,6 +27,9 @@ Accept: application/json
 ### with GET {{api}}/catalog/products?categorySlug=sofas&limit=8
 ### A-350 - with the catalog setting `showOutOfStock` off, no product block shows an out-of-stock
 ### product (a collection's, a category's or one picked by hand), as the listings show none.
+### A CATEGORY_CIRCLES block's categories carry `listingCount` (what the category's own page
+### lists, its sub-categories' products too: the category tree's `listingCount`, BC-12) beside
+### `productCount` (the products linked to it directly).
 GET {{api}}/content/home?device=ALL
 Accept: application/json
 
