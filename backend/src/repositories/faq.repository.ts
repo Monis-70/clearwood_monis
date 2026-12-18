@@ -30,8 +30,11 @@ function shownCategoryWhere(levels: number): Prisma.HelpCategoryWhereInput {
 
 const shownCategory = shownCategoryWhere(MAX_HELP_DEPTH + 1);
 
-/** A help article shoppers can open: published, and in a category they can open. */
-const shownArticle = {
+/**
+ * A help article shoppers can open: published, and in a category they can open. Whatever lists
+ * articles publicly reads through it: the pages, the sitemap and the search documents (A-315).
+ */
+export const shownArticle = {
   deletedAt: null,
   status: 'PUBLISHED',
   category: { is: shownCategory },

@@ -1,5 +1,6 @@
 import { prisma } from '../config/prisma';
 
+import { shownArticle } from './faq.repository';
 import { browsableWhere, liveCollectionWhere } from './storefront.repository';
 
 /**
@@ -197,12 +198,14 @@ export type CmsMediaRow = Awaited<ReturnType<typeof cmsHydrationRepository.media
 
 /**
  * What the search indexer needs to make published content findable (Prompt B1 Task 4). Pages are
- * indexed from their live revisions (D3, `pageLive.snapshots`).
+ * indexed from their live revisions (D3, `pageLive.snapshots`); help articles are those shoppers
+ * can open (`shownArticle`, A-315), so hiding a category takes its branch's articles out of search
+ * on the `content.changed` the hide announces, and showing it puts them back.
  */
 export const cmsSearchRepository = {
   indexableHelpArticles() {
     return prisma.helpArticle.findMany({
-      where: { deletedAt: null, status: 'PUBLISHED' },
+      where: shownArticle,
       select: {
         id: true,
         slug: true,
@@ -218,7 +221,7 @@ export const cmsSearchRepository = {
   /** A-054 - the ids `indexableHelpArticles` answers, without their bodies. */
   async indexableHelpArticleIds(): Promise<string[]> {
     const rows = await prisma.helpArticle.findMany({
-      where: { deletedAt: null, status: 'PUBLISHED' },
+      where: shownArticle,
       select: { id: true },
     });
     return rows.map((row) => row.id);

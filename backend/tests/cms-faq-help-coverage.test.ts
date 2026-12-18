@@ -5,7 +5,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { cache } from '../src/container';
+import { outbox } from '../src/events/outbox';
 import { passwordService } from '../src/modules/auth/password.service';
+import { STOREFRONT_CACHE_PREFIXES } from '../src/modules/catalog-admin/catalogCache.service';
 import { faqService } from '../src/modules/cms/faq.service';
 import { faqRepository } from '../src/repositories/faq.repository';
 import { AppError } from '../src/utils/AppError';
@@ -1048,5 +1051,72 @@ describe('a hidden help category hides its whole branch from shoppers (class 1)'
     data(await admin.patch(`/cms/help/categories/${root.id}`, { isActive: true, version: 1 }));
     expect(await opens(`/content/help/articles/${inLeaf.slug}`)).toBe(200);
     expect(await treeIdsShown()).toEqual(expect.arrayContaining([root.id, leaf.id]));
+  });
+});
+
+describe('a hidden help branch leaves search as it leaves the pages (A-315)', () => {
+  it('drops every article under a hidden category from search, and finds them again once it is shown', async () => {
+    const word = `quillon${TAG}`;
+    const make = async (name: string, parentId?: string) =>
+      data(
+        await admin.post('/cms/help/categories', {
+          name,
+          slug: `cov-find-${name.toLowerCase()}-${TAG}`,
+          ...(parentId ? { parentId } : {}),
+        }),
+        201,
+      );
+    const article = async (name: string, helpCategoryId: string) =>
+      data(
+        await admin.post('/cms/help/articles', {
+          helpCategoryId,
+          slug: `cov-find-${name}-${TAG}`,
+          title: `The ${word} ${name}`,
+          bodyMarkdown: `How the ${word} is cared for.`,
+          status: 'PUBLISHED',
+        }),
+        201,
+      );
+    const root = await make('Shelf');
+    const leaf = await make('Ledge', root.id);
+    const inRoot = await article('root', root.id);
+    const inLeaf = await article('leaf', leaf.id);
+    const both = [inRoot.id as string, inLeaf.id as string].sort();
+
+    // What each write announced (`content.changed`) has been delivered before the index is read.
+    const indexed = async () => {
+      await outbox.settled();
+      const rows = await prisma.searchDocument.findMany({
+        where: { entityType: 'HELP_ARTICLE', entityId: { in: both } },
+        select: { entityId: true },
+      });
+      return rows.map((row) => row.entityId).sort();
+    };
+    // The suggestions a shopper types into, past their one-minute cache.
+    const suggested = async () => {
+      await cache.delByPrefix(STOREFRONT_CACHE_PREFIXES.suggest);
+      const hits = data(await shop.get(`/search/suggest?q=${word}`)) as {
+        type: string;
+        entityId: string | null;
+      }[];
+      return hits
+        .filter((hit) => hit.type === 'HELP_ARTICLE')
+        .map((hit) => hit.entityId)
+        .sort();
+    };
+
+    // G1: found while the branch is shown, so each check below has something to lose.
+    expect(await indexed()).toEqual(both);
+    expect(await suggested()).toEqual(both);
+
+    data(await admin.patch(`/cms/help/categories/${root.id}`, { isActive: false, version: 0 }));
+    expect((await shop.get(`/content/help/articles/${inLeaf.slug}`)).status).toBe(404);
+    expect((await shop.get(`/content/help/articles/${inRoot.slug}`)).status).toBe(404);
+    expect(await indexed()).toEqual([]);
+    expect(await suggested()).toEqual([]);
+
+    data(await admin.patch(`/cms/help/categories/${root.id}`, { isActive: true, version: 1 }));
+    expect(await indexed()).toEqual(both);
+    expect(await suggested()).toEqual(both);
   });
 });

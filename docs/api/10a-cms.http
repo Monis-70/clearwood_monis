@@ -77,7 +77,9 @@ GET {{api}}/content/faq-categories
 
 ### Help centre: the tree plus featured articles. A hidden category (isActive false) hides its
 ### whole branch: its sub-categories leave the tree (never moved to the top), and neither they nor
-### any article under them is opened, featured, related or listed in /sitemap-help.xml (404).
+### any article under them is opened, featured, related or listed in /sitemap-help.xml (404). Nor
+### are they found by search (A-315): the hide takes them out of /search/suggest, showing it again
+### puts them back.
 GET {{api}}/content/help
 
 ### One help category.
