@@ -35,6 +35,7 @@ import { mediaUsageService } from '../media/media-usage.service';
 
 import { cmsCacheService } from './cmsCache.service';
 import { toPublicStoreDto, toPublicTestimonialDto } from './cmsDto';
+import { auditStatusEdit, SYSTEM_ACTOR, type Actor } from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'media id list');
 const hours = jsonColumn<unknown[]>(undefined, 'StoreLocation.openingHoursJson');
@@ -450,7 +451,8 @@ export const navigationAdminService = {
     return item;
   },
 
-  async updateItem(id: string, input: NavigationItemUpdateInput) {
+  /** S1 (class 3): the item's edit commits with its audit row, which says when it was hidden. */
+  async updateItem(id: string, input: NavigationItemUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await navigationAdminRepository.findItem(id);
     if (!existing) throw AppError.notFound('Navigation item not found', { id });
 
@@ -468,6 +470,9 @@ export const navigationAdminService = {
     const item = await runInTransaction(async (tx) => {
       // F4 - a change that names the menu's version is refused when another came first.
       const menuVersion = await navigationAdminRepository.claimMenu(existing.menuId, version, tx);
+      // As the menu's last write left it (its claim serialises them).
+      const current = await navigationAdminRepository.findItem(id, tx);
+      if (!current) throw AppError.notFound('Navigation item not found', { id });
 
       if (parentId !== undefined && parentId !== existing.parentId) {
         const depth = await this.depthOf(parentId ?? null, tx);
@@ -513,6 +518,13 @@ export const navigationAdminService = {
         } as never,
         tx,
       );
+      await auditStatusEdit(tx, actor, {
+        entity: 'NavigationItem',
+        entityId: id,
+        name: updated.label,
+        fields: Object.keys(input).filter((key) => key !== 'version'),
+        status: { key: 'isActive', before: current.isActive, after: rest.isActive },
+      });
       return { ...updated, menuVersion };
     });
 

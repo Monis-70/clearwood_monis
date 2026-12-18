@@ -13,7 +13,8 @@ import type { BannerPlacement, ContentDevice, DeviceKind, DeviceVisibility } fro
 import { formatIstDate, istParts } from '@shared/time';
 import type { AnnouncementDto, BannerDto, BannerStatsDto } from '@shared/types/cms';
 
-import { prisma } from '../../config/prisma';
+import { catalogOutbox } from '../../events/catalogOutbox';
+import { runInTransaction } from '../../events/outbox';
 import {
   announcementRepository,
   bannerRepository,
@@ -30,6 +31,7 @@ import { publicImageService, type PublicImages } from '../media/publicImage.serv
 
 import { cmsCacheService } from './cmsCache.service';
 import { toBannerStatsDto } from './cmsDto';
+import { auditStatusEdit, SYSTEM_ACTOR, type Actor } from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'Banner targets');
 
@@ -120,7 +122,11 @@ export const bannerService = {
     return banner;
   },
 
-  async update(id: string, input: BannerUpdateInput) {
+  /**
+   * S1 (class 3): the version's compare-and-set, the audit row (the activation's move in it) and
+   * the announcement that drops the page caches and tells the storefront, in one transaction.
+   */
+  async update(id: string, input: BannerUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await this.get(id);
     const { version, targetCategoryIds, targetCollectionIds, ...rest } = input;
     // Judged on the row as the write leaves it: a field left out keeps its stored value.
@@ -134,14 +140,24 @@ export const bannerService = {
       existing,
     );
 
-    await updateVersioned(prisma.banner, 'Banner', id, version, {
-      ...rest,
-      ...(targetCategoryIds !== undefined
-        ? { targetCategoryIdsJson: idList.serialize(targetCategoryIds ?? null) }
-        : {}),
-      ...(targetCollectionIds !== undefined
-        ? { targetCollectionIdsJson: idList.serialize(targetCollectionIds ?? null) }
-        : {}),
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.banner, 'Banner', id, version, {
+        ...rest,
+        ...(targetCategoryIds !== undefined
+          ? { targetCategoryIdsJson: idList.serialize(targetCategoryIds ?? null) }
+          : {}),
+        ...(targetCollectionIds !== undefined
+          ? { targetCollectionIdsJson: idList.serialize(targetCollectionIds ?? null) }
+          : {}),
+      });
+      await auditStatusEdit(tx, actor, {
+        entity: 'Banner',
+        entityId: id,
+        name: rest.name ?? existing.name,
+        fields: Object.keys(input).filter((key) => key !== 'version'),
+        status: { key: 'isActive', before: existing.isActive, after: rest.isActive },
+      });
+      await catalogOutbox.content(tx, { type: 'Banner', id }, 'page-write');
     });
 
     const banner = await this.get(id);
@@ -304,7 +320,8 @@ export const announcementService = {
     return row;
   },
 
-  async update(id: string, input: AnnouncementUpdateInput) {
+  /** S1 (class 3): as a banner's edit - compare-and-set, audit row, announcement, one transaction. */
+  async update(id: string, input: AnnouncementUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await this.get(id);
     const { version, ...data } = input;
     assertWindow(data, existing);
@@ -317,7 +334,17 @@ export const announcementService = {
       existing,
     );
 
-    await updateVersioned(prisma.announcementBar, 'Announcement', id, version, data);
+    await runInTransaction(async (tx) => {
+      await updateVersioned(tx.announcementBar, 'Announcement', id, version, data);
+      await auditStatusEdit(tx, actor, {
+        entity: 'AnnouncementBar',
+        entityId: id,
+        name: data.message ?? existing.message,
+        fields: Object.keys(data),
+        status: { key: 'isActive', before: existing.isActive, after: data.isActive },
+      });
+      await catalogOutbox.content(tx, { type: 'AnnouncementBar', id }, 'page-write');
+    });
     await cmsCacheService.invalidateBanners();
 
     return this.get(id);

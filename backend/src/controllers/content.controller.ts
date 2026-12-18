@@ -26,6 +26,7 @@ import {
   storeService,
   testimonialService,
 } from '../modules/cms/content.service';
+import { actorFromRequest } from '../modules/cms/pageAudit';
 import { seoService, SITEMAP_SECTIONS, type SitemapSection } from '../modules/cms/seo.service';
 import { AppError } from '../utils/AppError';
 import { created, noContent, ok } from '../utils/response';
@@ -191,16 +192,14 @@ export const adminNavigationController = {
     created(res, toAdminNavigationItemDto(item));
   },
 
+  /** S1 (class 3): the edit commits with its audit row, written by the service. */
   async updateItem(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const item = await navigationAdminService.updateItem(id, req.body as NavigationItemUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'NavigationItem',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const item = await navigationAdminService.updateItem(
+      id,
+      req.body as NavigationItemUpdateInput,
+      actorFromRequest(req),
+    );
 
     ok(res, toAdminNavigationItemDto(item));
   },

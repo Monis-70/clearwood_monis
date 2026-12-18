@@ -401,16 +401,10 @@ export const adminBannerController = {
     created(res, toAdminBannerDto(banner));
   },
 
+  /** S1 (class 3): the edit commits with its audit row, written by the service. */
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const banner = await bannerService.update(id, req.body as BannerUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Banner',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const banner = await bannerService.update(id, req.body as BannerUpdateInput, actorOf(req));
 
     ok(res, toAdminBannerDto(banner));
   },
@@ -466,16 +460,14 @@ export const adminAnnouncementController = {
     created(res, toAdminAnnouncementDto(row));
   },
 
+  /** S1 (class 3): the edit commits with its audit row, written by the service. */
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const row = await announcementService.update(id, req.body as AnnouncementUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'AnnouncementBar',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const row = await announcementService.update(
+      id,
+      req.body as AnnouncementUpdateInput,
+      actorOf(req),
+    );
 
     ok(res, toAdminAnnouncementDto(row));
   },

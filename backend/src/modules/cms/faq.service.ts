@@ -47,6 +47,7 @@ import {
   toHelpCategoryNodeDto,
 } from './cmsDto';
 import { sanitizeRichHtml, toPlainText } from './htmlSanitizer';
+import { auditStatusEdit, SYSTEM_ACTOR, type Actor } from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'FAQ/help targets');
 
@@ -234,8 +235,10 @@ export const faqService = {
    * One transaction, as a help article's edit: the version predicate first, then a new category is
    * share-locked before the FAQ moves into it (S3, A-279): one being deleted is waited for and then
    * refused, like one deleted or never made (404 on faqCategoryId); nothing of the edit is saved.
+   * Its audit row (a FAQ switched on or off says so) and the announcement that drops the pages
+   * showing it commit with it (S1, class 3).
    */
-  async update(id: string, input: FaqUpdateInput) {
+  async update(id: string, input: FaqUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await this.get(id);
     const { version, targetProductIds, targetCategoryIds, faqCategoryId, ...rest } = input;
     const moving = faqCategoryId !== undefined && faqCategoryId !== existing.faqCategoryId;
@@ -261,6 +264,15 @@ export const faqService = {
         }
         await faqRepository.moveToCategory(id, faqCategoryId ?? null, tx);
       }
+
+      await auditStatusEdit(tx, actor, {
+        entity: 'Faq',
+        entityId: id,
+        name: rest.question ?? existing.question,
+        fields: Object.keys(input).filter((key) => key !== 'version'),
+        status: { key: 'isActive', before: existing.isActive, after: rest.isActive },
+      });
+      await catalogOutbox.content(tx, { type: 'Faq', id }, 'page-write');
     }, LOCKING);
 
     await cmsCacheService.invalidateFaqs();
@@ -586,7 +598,7 @@ export const helpService = {
    * share-locked before the article moves into it (S3): one being deleted is waited for and then
    * refused, like one deleted or never made (404 on helpCategoryId); nothing of the edit is saved.
    */
-  async updateArticle(id: string, input: HelpArticleUpdateInput) {
+  async updateArticle(id: string, input: HelpArticleUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await this.getArticle(id);
     const { version, relatedArticleIds, helpCategoryId, ...rest } = input;
     const moving = helpCategoryId !== undefined && helpCategoryId !== existing.helpCategoryId;
@@ -626,6 +638,15 @@ export const helpService = {
           }
           await helpRepository.moveArticle(id, helpCategoryId, tx);
         }
+
+        // S1 (class 3): a publication or withdrawal commits with its audit row, which says so.
+        await auditStatusEdit(tx, actor, {
+          entity: 'HelpArticle',
+          entityId: id,
+          name: rest.title ?? existing.title,
+          fields: Object.keys(input).filter((key) => key !== 'version'),
+          status: { key: 'status', before: existing.status, after: rest.status },
+        });
       },
       LOCKING,
     );

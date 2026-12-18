@@ -1,6 +1,6 @@
 import sharp from 'sharp';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
 
@@ -9,6 +9,7 @@ import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 import { bannerService } from '../src/modules/cms/banner.service';
 import { mediaService } from '../src/modules/media/media.service';
+import { auditLogRepository } from '../src/repositories/auditLog.repository';
 import { resetClock, setClock } from '../src/utils/clock';
 
 /**
@@ -794,4 +795,151 @@ describe('a hero slide’s portrait image for phones (D76, BC-46)', () => {
       ['BLOCK_INCOMPLETE', banner.id, 'mobileMediaId'],
     ]);
   });
+});
+
+describe('a CMS status change commits with its audit row and its announcement (S1, class 3)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  interface StatusCase {
+    entity: string;
+    /** Creates a record that is shown, over HTTP; answers its update URL and its version. */
+    make(): Promise<{ id: string; url: string; version?: number }>;
+    /** The change that takes it off the storefront. */
+    off: Record<string, unknown>;
+    /** Its status as stored. */
+    status(id: string): Promise<unknown>;
+    shown: unknown;
+    /** The page caches and the storefront follow it through the outbox (`content.changed`). */
+    announced: boolean;
+  }
+
+  const cases: StatusCase[] = [
+    {
+      entity: 'Banner',
+      async make() {
+        const row = expectOk(
+          await as.post('/cms/banners', { name: `Status ${tag}`, placement: 'CATEGORY_TOP' }),
+          201,
+        );
+        return { id: row.id, url: `/cms/banners/${row.id}`, version: row.version };
+      },
+      off: { isActive: false },
+      status: async (id) => (await prisma.banner.findUniqueOrThrow({ where: { id } })).isActive,
+      shown: true,
+      announced: true,
+    },
+    {
+      entity: 'AnnouncementBar',
+      async make() {
+        const row = expectOk(
+          await as.post('/cms/announcements', { message: `Status ${tag}` }),
+          201,
+        );
+        return { id: row.id, url: `/cms/announcements/${row.id}`, version: row.version };
+      },
+      off: { isActive: false },
+      status: async (id) =>
+        (await prisma.announcementBar.findUniqueOrThrow({ where: { id } })).isActive,
+      shown: true,
+      announced: true,
+    },
+    {
+      entity: 'Faq',
+      async make() {
+        const row = expectOk(
+          await as.post('/cms/faqs', { question: `Status ${tag}?`, answer: 'Yes.' }),
+          201,
+        );
+        return { id: row.id, url: `/cms/faqs/${row.id}`, version: row.version };
+      },
+      off: { isActive: false },
+      status: async (id) => (await prisma.faq.findUniqueOrThrow({ where: { id } })).isActive,
+      shown: true,
+      announced: true,
+    },
+    {
+      entity: 'HelpArticle',
+      async make() {
+        const shelf = expectOk(
+          await as.post('/cms/help/categories', { name: 'Status', slug: `status-${tag}` }),
+          201,
+        );
+        const row = expectOk(
+          await as.post('/cms/help/articles', {
+            helpCategoryId: shelf.id,
+            slug: `status-article-${tag}`,
+            title: 'Status',
+            bodyMarkdown: 'Shown.',
+            status: 'PUBLISHED',
+          }),
+          201,
+        );
+        return { id: row.id, url: `/cms/help/articles/${row.id}`, version: row.version };
+      },
+      off: { status: 'DRAFT' },
+      status: async (id) => (await prisma.helpArticle.findUniqueOrThrow({ where: { id } })).status,
+      shown: 'PUBLISHED',
+      announced: true,
+    },
+    {
+      entity: 'NavigationItem',
+      async make() {
+        const row = expectOk(
+          await as.post('/navigation/MAIN/items', {
+            label: `Status ${tag}`,
+            type: 'URL',
+            url: '/sofas',
+            position: 970,
+          }),
+          201,
+        );
+        return { id: row.id, url: `/navigation/items/${row.id}` };
+      },
+      off: { isActive: false },
+      status: async (id) =>
+        (await prisma.navigationItem.findUniqueOrThrow({ where: { id } })).isActive,
+      shown: true,
+      // No outbox topic drops the menus yet: their cache drop follows the commit (recorded).
+      announced: false,
+    },
+  ];
+
+  it.each(cases.map((entry) => [entry.entity, entry] as const))(
+    'takes a %s off the storefront together with its audit row, or not at all',
+    async (_entity, entry) => {
+      const { id, url, version } = await entry.make();
+      const body = { ...entry.off, ...(version === undefined ? {} : { version }) };
+      const announcements = () =>
+        prisma.outboxEvent.count({
+          where: { topic: 'content.changed', aggregateType: entry.entity, aggregateId: id },
+        });
+      const auditRows = () =>
+        prisma.auditLog.findMany({
+          where: { entity: entry.entity, entityId: id, action: 'UPDATE' },
+        });
+      const before = await announcements();
+
+      // No audit row, no change: the write is refused whole.
+      vi.spyOn(auditLogRepository, 'create').mockRejectedValue(new Error('audit table offline'));
+      const refused = await as.patch(url, body);
+      vi.restoreAllMocks();
+      expect(refused.status, JSON.stringify(refused.body)).toBeGreaterThanOrEqual(500);
+      expect(await entry.status(id)).toEqual(entry.shown);
+      expect(await announcements()).toBe(before);
+
+      // Written, it commits with its row, which says what the status moved from and to.
+      expectOk(await as.patch(url, body));
+      const [key, value] = Object.entries(entry.off)[0]!;
+      expect(await entry.status(id)).toEqual(value);
+      const rows = await auditRows();
+      expect(rows).toHaveLength(1);
+      expect(JSON.parse(rows[0]!.changesJson ?? 'null')).toMatchObject({
+        before: { [key]: entry.shown },
+        after: { [key]: value },
+      });
+      expect(await announcements()).toBe(entry.announced ? before + 1 : before);
+    },
+  );
 });

@@ -25,6 +25,7 @@ import {
   toHelpCategoryNodeDto,
 } from '../modules/cms/cmsDto';
 import { faqService, helpService } from '../modules/cms/faq.service';
+import { actorFromRequest } from '../modules/cms/pageAudit';
 import { created, noContent, ok } from '../utils/response';
 
 /** R1 — thin: resolve the caller, call a service, answer through the one envelope. */
@@ -133,16 +134,10 @@ export const adminFaqController = {
     created(res, toAdminFaqDto(faq));
   },
 
+  /** S1 (class 3): the edit commits with its audit row, written by the service. */
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const faq = await faqService.update(id, req.body as FaqUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Faq',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const faq = await faqService.update(id, req.body as FaqUpdateInput, actorFromRequest(req));
 
     ok(res, toAdminFaqDto(faq));
   },
@@ -245,16 +240,14 @@ export const adminHelpController = {
     created(res, toAdminHelpArticleDto(article));
   },
 
+  /** S1 (class 3): the edit commits with its audit row, written by the service. */
   async updateArticle(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const article = await helpService.updateArticle(id, req.body as HelpArticleUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'HelpArticle',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const article = await helpService.updateArticle(
+      id,
+      req.body as HelpArticleUpdateInput,
+      actorFromRequest(req),
+    );
 
     ok(res, toAdminHelpArticleDto(article));
   },
