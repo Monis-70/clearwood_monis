@@ -7,6 +7,7 @@ import { catalogOutbox } from '../../events/catalogOutbox';
 import { productRepository } from '../../repositories/product.repository';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
 import { AppError } from '../../utils/AppError';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 
 import { catalogCacheService } from './catalogCache.service';
 import { stockStatusFor } from './inventory.service';
@@ -205,10 +206,14 @@ export const variantMatrixService = {
     };
   },
 
-  /** Creates only the missing combinations, in one transaction. */
+  /**
+   * Creates only the missing combinations, in one transaction. A-128: each variant it creates
+   * commits with its own audit row.
+   */
   async generate(
     productId: string,
     input: VariantMatrixInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<{ created: number; preview: VariantMatrixPreviewDto }> {
     const preview = await this.preview(productId, input);
     const missing = preview.combinations.filter((combination) => !combination.exists);
@@ -246,7 +251,7 @@ export const variantMatrixService = {
         }
         taken.add(sku);
 
-        await tx.productVariant.create({
+        const variant = await tx.productVariant.create({
           data: {
             productId,
             sku,
@@ -272,6 +277,15 @@ export const variantMatrixService = {
               },
             },
           },
+          select: { id: true },
+        });
+        await auditService.recordActionIn(tx, {
+          action: 'CREATE',
+          entity: 'ProductVariant',
+          entityId: variant.id,
+          entityLabel: sku,
+          actor,
+          meta: { productId, sku, matrix: true },
         });
         count += 1;
       }

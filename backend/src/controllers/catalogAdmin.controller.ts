@@ -521,55 +521,42 @@ export const adminVariantController = {
     paginated(res, page.items, page);
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const variant = await variantAdminService.create(id, req.body as VariantCreateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'ProductVariant',
-      entityId: variant.id,
-      meta: { productId: id, sku: variant.sku },
-    });
-
+    const variant = await variantAdminService.create(
+      id,
+      req.body as VariantCreateInput,
+      staffActor(req),
+    );
     ok(res, variant, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id, variantId } = req.params as unknown as { id: string; variantId: string };
-    const variant = await variantAdminService.update(id, variantId, req.body as VariantUpdateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'ProductVariant',
-      entityId: variantId,
-    });
-
+    const variant = await variantAdminService.update(
+      id,
+      variantId,
+      req.body as VariantUpdateInput,
+      staffActor(req),
+    );
     ok(res, variant);
   },
 
   async setDefault(req: Request, res: Response): Promise<void> {
     const { id, variantId } = req.params as unknown as { id: string; variantId: string };
-    ok(res, await variantAdminService.setDefault(id, variantId));
+    ok(res, await variantAdminService.setDefault(id, variantId, staffActor(req)));
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const count = await variantAdminService.reorder(id, req.body as ReorderInput);
+    const count = await variantAdminService.reorder(id, req.body as ReorderInput, staffActor(req));
     ok(res, { reordered: count });
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id, variantId } = req.params as unknown as { id: string; variantId: string };
-    await variantAdminService.remove(id, variantId);
-
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'ProductVariant',
-      entityId: variantId,
-      severity: 'WARNING',
-    });
-
+    await variantAdminService.remove(id, variantId, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -580,16 +567,11 @@ export const adminVariantController = {
 
   async matrixGenerate(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const result = await variantMatrixService.generate(id, req.body as VariantMatrixInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'ProductVariant',
-      entityId: null,
-      severity: 'NOTICE',
-      meta: { productId: id, created: result.created, total: result.preview.total },
-    });
-
+    const result = await variantMatrixService.generate(
+      id,
+      req.body as VariantMatrixInput,
+      staffActor(req),
+    );
     ok(res, result, null, 201);
   },
 };
@@ -612,22 +594,13 @@ export const adminInventoryController = {
     const { id } = req.params as unknown as IdParam;
     const input = req.body as InventoryAdjustInput;
 
-    const result = await inventoryService.adjust(id, input, {
-      actorType: req.auth?.principalType ?? 'ADMIN',
-      actorId: actorId(req),
-    });
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'InventoryLedger',
-      entityId: result.entry.id,
-      meta: {
-        variantId: id,
-        delta: result.entry.delta,
-        balanceAfter: result.entry.balanceAfter,
-        reason: result.entry.reason,
-      },
-    });
+    // A-128: the movement commits with its audit row (the service writes it in the transaction).
+    const result = await inventoryService.adjust(
+      id,
+      input,
+      { actorType: req.auth?.principalType ?? 'ADMIN', actorId: actorId(req) },
+      staffActor(req),
+    );
 
     ok(res, result);
   },
@@ -659,22 +632,13 @@ export const adminInventoryController = {
       resolved.push({ ...item, variantId });
     }
 
-    const results = await inventoryService.bulkAdjust(resolved, input.reason, {
-      actorType: req.auth?.principalType ?? 'ADMIN',
-      actorId: actorId(req),
-    });
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'InventoryLedger',
-      entityId: null,
-      severity: 'WARNING',
-      meta: {
-        bulk: true,
-        requested: results.length,
-        succeeded: results.filter((row) => row.ok).length,
-      },
-    });
+    // A-128: each movement commits with its own audit row; one that cannot is reported failed.
+    const results = await inventoryService.bulkAdjust(
+      resolved,
+      input.reason,
+      { actorType: req.auth?.principalType ?? 'ADMIN', actorId: actorId(req) },
+      staffActor(req),
+    );
 
     ok(res, { results });
   },

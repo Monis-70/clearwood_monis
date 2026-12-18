@@ -1,10 +1,13 @@
 import type request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { variantCreateSchema } from '@shared/schemas/catalogAdmin';
+
 import { prisma } from '../src/config/prisma';
 import { runInTransaction } from '../src/events/outbox';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
+import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
@@ -75,7 +78,8 @@ interface WriteCase<C> {
   row: {
     action: string;
     entity: string;
-    id: (ctx: C, data: Answer) => string | null;
+    /** The id the row names (read from the database when the answer does not carry it). */
+    id: (ctx: C, data: Answer) => string | null | Promise<string | null>;
     /** The record's name the row keeps (UX-76). */
     label: (ctx: C, data: Answer) => string | null;
     /** An update's `changes` name these fields, before and after. */
@@ -126,7 +130,7 @@ async function runWriteCase<C>(spec: WriteCase<C>): Promise<void> {
   const data = (answer.body?.data ?? {}) as Answer;
   const requestId = answer.headers['x-request-id'] as string;
   const rows = await prisma.auditLog.findMany({ where: { requestId } });
-  const id = spec.row.id(ctx, data);
+  const id = await spec.row.id(ctx, data);
   const row = rows.find(
     (candidate) =>
       candidate.action === spec.row.action &&
@@ -987,12 +991,203 @@ function productWrites(): TableEntry[] {
   ];
 }
 
+/* ---------------------------------------------------------------- catalog: variants, stock */
+
+/** A variant of a fresh draft product, made through the service (a SYSTEM write). */
+async function variantOf(productId?: string, extra: Record<string, unknown> = {}) {
+  const product = productId ? { id: productId } : await draftProduct();
+  const sku = skuOf('AV');
+  const variant = await variantAdminService.create(
+    product.id,
+    variantCreateSchema.parse({ sku, ...extra }),
+  );
+  return { productId: product.id, variantId: variant.id, sku, version: variant.version };
+}
+
+function variantWrites(): TableEntry[] {
+  const variantRow = (variantId: string) =>
+    prisma.productVariant.findUniqueOrThrow({
+      where: { id: variantId },
+      select: {
+        name: true,
+        pricePaise: true,
+        position: true,
+        isDefault: true,
+        deletedAt: true,
+        stockQty: true,
+      },
+    });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products/{id}/variants',
+      setup: async () => ({ productId: (await draftProduct()).id, sku: skuOf('AV') }),
+      send: ({ productId, sku }) =>
+        as.post(`/catalog/products/${productId}/variants`, { sku, name: 'Audit variant' }),
+      status: 201,
+      probe: ({ sku }) => prisma.productVariant.count({ where: { sku } }),
+      row: {
+        action: 'CREATE',
+        entity: 'ProductVariant',
+        id: (_ctx, data) => String(data.id),
+        label: ({ sku }) => sku,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/catalog/products/{id}/variants/{variantId}',
+      setup: () => variantOf(),
+      send: ({ productId, variantId, version }) =>
+        as.patch(`/catalog/products/${productId}/variants/${variantId}`, {
+          name: 'Audit variant renamed',
+          pricePaise: 99_900,
+          version,
+        }),
+      probe: ({ variantId }) => variantRow(variantId),
+      row: {
+        action: 'UPDATE',
+        entity: 'ProductVariant',
+        id: ({ variantId }) => variantId,
+        label: ({ sku }) => sku,
+        changed: ['name', 'pricePaise'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products/{id}/variants/{variantId}/set-default',
+      setup: async () => {
+        const first = await variantOf(undefined, { isDefault: true });
+        return variantOf(first.productId);
+      },
+      send: ({ productId, variantId }) =>
+        as.post(`/catalog/products/${productId}/variants/${variantId}/set-default`),
+      probe: ({ variantId }) => variantRow(variantId),
+      row: {
+        action: 'UPDATE',
+        entity: 'ProductVariant',
+        id: ({ variantId }) => variantId,
+        label: ({ sku }) => sku,
+        changed: ['isDefault'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products/{id}/variants/reorder',
+      setup: () => variantOf(),
+      send: ({ productId, variantId }) =>
+        as.post(`/catalog/products/${productId}/variants/reorder`, {
+          items: [{ id: variantId, position: 5 }],
+        }),
+      probe: ({ variantId }) => variantRow(variantId),
+      row: {
+        action: 'UPDATE',
+        entity: 'ProductVariant',
+        id: ({ variantId }) => variantId,
+        label: ({ sku }) => sku,
+        changed: ['position'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/catalog/products/{id}/variants/{variantId}',
+      setup: () => variantOf(),
+      send: ({ productId, variantId }) =>
+        as.delete(`/catalog/products/${productId}/variants/${variantId}`),
+      probe: ({ variantId }) => variantRow(variantId),
+      row: {
+        action: 'DELETE',
+        entity: 'ProductVariant',
+        id: ({ variantId }) => variantId,
+        label: ({ sku }) => sku,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products/{id}/variants/matrix/generate',
+      setup: async () => {
+        const product = await draftProduct();
+        const category = await rootCategory();
+        await prisma.productCategory.create({
+          data: {
+            productId: product.id,
+            categoryId: category.id,
+            isPrimary: true,
+            primaryMark: true,
+          },
+        });
+        const attribute = await prisma.attribute.create({
+          data: {
+            code: upperCode('AM'),
+            name: unique('Audit Finish'),
+            inputType: 'SELECT',
+            isVariantDefining: true,
+          },
+        });
+        await prisma.categoryAttribute.create({
+          data: { categoryId: category.id, attributeId: attribute.id, isVariantDefining: true },
+        });
+        const value = await prisma.attributeValue.create({
+          data: { attributeId: attribute.id, code: upperCode('AF'), label: 'Walnut' },
+        });
+        return { productId: product.id, attributeId: attribute.id, valueId: value.id };
+      },
+      send: ({ productId, attributeId, valueId }) =>
+        as.post(`/catalog/products/${productId}/variants/matrix/generate`, {
+          attributeIds: [attributeId],
+          selectedValueIdsByAttribute: { [attributeId]: [valueId] },
+        }),
+      status: 201,
+      probe: ({ productId }) => prisma.productVariant.count({ where: { productId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'ProductVariant',
+        id: async ({ productId }) =>
+          (await prisma.productVariant.findFirstOrThrow({ where: { productId } })).id,
+        label: (_ctx, data) =>
+          (data.preview as { combinations: { sku: string }[] }).combinations[0]!.sku,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/variants/{id}/inventory/adjust',
+      setup: () => variantOf(),
+      send: ({ variantId }) =>
+        as.post(`/catalog/variants/${variantId}/inventory/adjust`, { delta: 5 }),
+      probe: ({ variantId }) => variantRow(variantId),
+      row: {
+        action: 'UPDATE',
+        entity: 'InventoryLedger',
+        id: (_ctx, data) => String((data.entry as { id: string }).id),
+        label: ({ sku }) => sku,
+        changed: ['stockQty'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/inventory/bulk-adjust',
+      setup: () => variantOf(),
+      send: ({ variantId }) =>
+        as.post('/catalog/inventory/bulk-adjust', { items: [{ variantId, delta: 3 }] }),
+      // Each item is tried on its own and reported: the one whose row failed moved nothing.
+      refusedStatus: 200,
+      probe: ({ variantId }) => variantRow(variantId),
+      row: {
+        action: 'UPDATE',
+        entity: 'InventoryLedger',
+        id: async ({ variantId }) =>
+          (
+            await prisma.inventoryLedger.findFirstOrThrow({
+              where: { variantId },
+              orderBy: { createdAt: 'desc' },
+            })
+          ).id,
+        label: ({ sku }) => sku,
+        changed: ['stockQty'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
   ...categoryWrites,
   ...attributeWrites,
   ...productWrites(),
+  ...variantWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

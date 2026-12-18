@@ -18,6 +18,7 @@ import { categoryAttributeService } from '../../services/categoryAttribute.servi
 import { AppError } from '../../utils/AppError';
 import { isUniqueViolation } from '../../utils/prismaErrors';
 import { mark } from '../../utils/uniqueMark';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 
 import { catalogCacheService } from './catalogCache.service';
 import { inventoryService, stockStatusFor } from './inventory.service';
@@ -313,7 +314,11 @@ export const variantAdminService = {
     return pageResult(variants.map(toVariantDto), total, query);
   },
 
-  async create(productId: string, input: VariantCreateInput): Promise<AdminVariantDto> {
+  async create(
+    productId: string,
+    input: VariantCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminVariantDto> {
     const product = await prisma.product.findFirst({
       where: { id: productId, deletedAt: null },
       select: { id: true, sku: true, isMadeToOrder: true },
@@ -366,6 +371,15 @@ export const variantAdminService = {
           },
           select: { id: true },
         });
+        // A-128: the variant commits with its audit row, named for its SKU.
+        await auditService.recordActionIn(tx, {
+          action: 'CREATE',
+          entity: 'ProductVariant',
+          entityId: variant.id,
+          entityLabel: sku,
+          actor,
+          meta: { productId, sku },
+        });
         // A-129: announced with the variant; the opening stock announces itself below.
         await catalogOutbox.product(tx, productId, 'variant-create');
         return variant;
@@ -375,10 +389,12 @@ export const variantAdminService = {
       });
 
     if (input.openingStock) {
-      await inventoryService.adjust(created.id, {
-        delta: input.openingStock,
-        reason: 'INITIAL_STOCK',
-      });
+      await inventoryService.adjust(
+        created.id,
+        { delta: input.openingStock, reason: 'INITIAL_STOCK' },
+        { actorType: 'SYSTEM', actorId: null },
+        actor === SYSTEM_ACTOR ? undefined : actor,
+      );
     }
 
     await catalogCacheService.invalidateProduct();
@@ -389,6 +405,7 @@ export const variantAdminService = {
     productId: string,
     variantId: string,
     input: VariantUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<AdminVariantDto> {
     const existing = await loadOrThrow(productId, variantId);
     const { version, attributeValues, sku, isDefault, ...rest } = input;
@@ -441,10 +458,8 @@ export const variantAdminService = {
         if (isDefault) await clearDefault(tx, productId, variantId);
 
         // A-100 - the default switched off or unticked: the next variant on sale takes it over.
-        const current = await tx.productVariant.findUniqueOrThrow({
-          where: { id: variantId },
-          select: { id: true, sku: true, isActive: true, isDefault: true },
-        });
+        // A-128: the whole row, as this transaction found it, is the audit row's "before".
+        const current = await tx.productVariant.findUniqueOrThrow({ where: { id: variantId } });
         if (current.isDefault && (isDefault === false || !activeAfter)) {
           await handOverDefault(
             tx,
@@ -467,6 +482,16 @@ export const variantAdminService = {
             });
           }
         }
+        const after = await tx.productVariant.findUniqueOrThrow({ where: { id: variantId } });
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'ProductVariant',
+          entityId: variantId,
+          entityLabel: after.sku,
+          actor,
+          changes: auditService.recordChanges(current, after),
+          meta: { productId },
+        });
         await catalogOutbox.product(tx, productId, 'variant-update');
       })
       .catch((error: unknown) => {
@@ -477,19 +502,37 @@ export const variantAdminService = {
     return toVariantDto(await loadOrThrow(productId, variantId));
   },
 
-  async setDefault(productId: string, variantId: string): Promise<AdminVariantDto> {
+  /** A-128 (Appendix E): the default (the card's price) moves with its audit row. */
+  async setDefault(
+    productId: string,
+    variantId: string,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminVariantDto> {
     await productRepository.withProductLock(productId, async (tx) => {
       const variant = await tx.productVariant.findFirst({
         where: { id: variantId, productId, deletedAt: null },
-        select: { id: true, sku: true, isActive: true },
+        select: { id: true, sku: true, isActive: true, isDefault: true },
       });
       if (!variant) throw AppError.notFound('Variant not found', { productId, variantId });
       if (!variant.isActive) throw inactiveDefault(variant);
 
+      const previous = await tx.productVariant.findFirst({
+        where: { productId, defaultMark: true, id: { not: variantId } },
+        select: { id: true },
+      });
       await clearDefault(tx, productId, variantId);
       await tx.productVariant.update({
         where: { id: variantId },
         data: { isDefault: true, defaultMark: true },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'ProductVariant',
+        entityId: variantId,
+        entityLabel: variant.sku,
+        actor,
+        changes: auditService.diff({ isDefault: variant.isDefault }, { isDefault: true }),
+        meta: { productId, previousDefaultId: previous?.id ?? null },
       });
       await catalogOutbox.product(tx, productId, 'variant-default');
     });
@@ -498,12 +541,36 @@ export const variantAdminService = {
     return toVariantDto(await loadOrThrow(productId, variantId));
   },
 
-  async reorder(productId: string, input: ReorderInput): Promise<number> {
+  /** A-128 (Appendix E): each variant it moves commits with its own audit row. */
+  async reorder(
+    productId: string,
+    input: ReorderInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<number> {
     await runInTransaction(async (tx) => {
+      const before = new Map(
+        (
+          await tx.productVariant.findMany({
+            where: { productId, id: { in: input.items.map((item) => item.id) } },
+            select: { id: true, sku: true, position: true },
+          })
+        ).map((row) => [row.id, row]),
+      );
       for (const item of input.items) {
         await tx.productVariant.updateMany({
           where: { id: item.id, productId },
           data: { position: item.position },
+        });
+        const row = before.get(item.id);
+        if (!row) continue;
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'ProductVariant',
+          entityId: item.id,
+          entityLabel: row.sku,
+          actor,
+          changes: auditService.diff({ position: row.position }, { position: item.position }),
+          meta: { productId, reordered: input.items.length },
         });
       }
       await catalogOutbox.product(tx, productId, 'variant-reorder');
@@ -512,7 +579,11 @@ export const variantAdminService = {
     return input.items.length;
   },
 
-  async remove(productId: string, variantId: string): Promise<void> {
+  async remove(
+    productId: string,
+    variantId: string,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<void> {
     await productRepository.withProductLock(productId, async (tx) => {
       const variant = await tx.productVariant.findFirst({
         where: { id: variantId, productId, deletedAt: null },
@@ -539,6 +610,15 @@ export const variantAdminService = {
           defaultMark: null,
           combinationKey: null,
         },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'ProductVariant',
+        entityId: variantId,
+        entityLabel: variant.sku,
+        severity: 'WARNING',
+        actor,
+        meta: { productId },
       });
       await catalogOutbox.product(tx, productId, 'variant-delete');
     });
