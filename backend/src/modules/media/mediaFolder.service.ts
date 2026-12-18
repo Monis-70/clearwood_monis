@@ -18,6 +18,7 @@ import {
   type PathNode,
 } from '../../utils/materializedPath';
 import { ensureUniqueSlug, slugify } from '../../utils/slug';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 
 /** Media folders use the same materialised-path algorithm as the category tree (utils/). */
 
@@ -135,7 +136,10 @@ export const mediaFolderService = {
    * A-278: a folder made under a parent takes the folder tree's guard and reads the parent inside
    * it, so a move of the parent beside it cannot leave the new folder on the parent's old path.
    */
-  async create(input: MediaFolderCreateInput): Promise<MediaFolderDto> {
+  async create(
+    input: MediaFolderCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<MediaFolderDto> {
     const missingParent = () =>
       AppError.notFound('Parent folder not found', { parentId: input.parentId, field: 'parentId' });
     if (input.parentId && !(await mediaFolderRepository.findById(input.parentId))) {
@@ -144,7 +148,7 @@ export const mediaFolderService = {
 
     const slug = await ensureUniqueSlug(mediaFolderRepository, input.slug ?? slugify(input.name));
 
-    const write = async (client?: Prisma.TransactionClient) => {
+    const write = async (client: Prisma.TransactionClient) => {
       const parent = input.parentId
         ? await mediaFolderRepository.findById(input.parentId, client)
         : null;
@@ -152,7 +156,7 @@ export const mediaFolderService = {
       const depth = depthFor(parent?.depth ?? null);
       assertDepthWithinCap(depth, slug, OPTIONS);
 
-      return mediaFolderRepository.create(
+      const created = await mediaFolderRepository.create(
         {
           name: input.name,
           slug,
@@ -163,10 +167,20 @@ export const mediaFolderService = {
         },
         client,
       );
+      // A-128: the folder commits with its audit row.
+      await auditService.recordActionIn(client, {
+        action: 'CREATE',
+        entity: 'MediaFolder',
+        entityId: created.id,
+        entityLabel: created.name,
+        actor,
+        meta: { path: created.path },
+      });
+      return created;
     };
     const row = input.parentId
       ? await writeGuardRepository.withGuard('mediaFolder', (tx) => write(tx))
-      : await write();
+      : await runInTransaction((tx) => write(tx));
 
     return toDto(row, 0);
   },
@@ -178,7 +192,11 @@ export const mediaFolderService = {
    * so two moves at once read the tree one after the other (a rename or a new position alone does
    * not: a folder's path is made of slugs, which neither changes).
    */
-  async update(id: string, input: MediaFolderUpdateInput): Promise<MediaFolderDto> {
+  async update(
+    id: string,
+    input: MediaFolderUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<MediaFolderDto> {
     const parentId = input.parentId === undefined ? undefined : (input.parentId ?? null);
 
     const write = async (tx: OutboxTx) => {
@@ -216,6 +234,23 @@ export const mediaFolderService = {
         tx,
       );
       if (parentId !== undefined) await this.recomputeSubtree(id, tx);
+      // A-128: the folder as the lock found it and as the write left it, in its audit row.
+      const after = await mediaFolderRepository.findById(id, tx);
+      const shape = (folder: typeof row) => ({
+        name: folder.name,
+        parentId: folder.parentId,
+        path: folder.path,
+        position: folder.position,
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'MediaFolder',
+        entityId: id,
+        entityLabel: after?.name ?? row.name,
+        actor,
+        changes: auditService.diff(shape(row), shape(after ?? row)),
+        meta: { path: after?.path ?? row.path },
+      });
     };
     if (parentId !== undefined) await writeGuardRepository.withGuard('mediaFolder', write);
     else await runInTransaction(write);
@@ -223,7 +258,7 @@ export const mediaFolderService = {
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const row = await mediaFolderRepository.findById(id);
     if (!row) throw AppError.notFound('Media folder not found', { id });
     if (row.isSystem)
@@ -241,7 +276,17 @@ export const mediaFolderService = {
       });
     }
 
-    await mediaFolderRepository.softDelete(id);
+    await runInTransaction(async (tx) => {
+      await mediaFolderRepository.softDelete(id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'MediaFolder',
+        entityId: id,
+        entityLabel: row.name,
+        actor,
+        meta: { path: row.path },
+      });
+    });
   },
 
   /** `client`: the move's own transaction, so the subtree is read as that write left it. */

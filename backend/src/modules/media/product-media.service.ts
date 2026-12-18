@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import { MEDIA_ROLES_BY_KIND, isMediaKind, type DeviceTarget, type MediaRole } from '@shared/enums';
 import type {
   ProductMediaAttachInput,
@@ -16,6 +18,7 @@ import {
 } from '../../repositories/productMedia.repository';
 import { AppError } from '../../utils/AppError';
 import { mark } from '../../utils/uniqueMark';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 import { productAdminService } from '../catalog-admin/product.admin.service';
 
@@ -136,10 +139,14 @@ export const productMediaService = {
     return rows.map(toDto);
   },
 
-  async attach(productId: string, input: ProductMediaAttachInput): Promise<ProductMediaItemDto[]> {
+  async attach(
+    productId: string,
+    input: ProductMediaAttachInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<ProductMediaItemDto[]> {
     const product = await prisma.product.findFirst({
       where: { id: productId, deletedAt: null },
-      select: { id: true },
+      select: { id: true, name: true },
     });
     if (!product) throw AppError.notFound('Product not found', { productId });
 
@@ -221,6 +228,15 @@ export const productMediaService = {
           ),
         );
       }
+      // A-128: the gallery change commits with the product's audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Product',
+        entityId: productId,
+        entityLabel: product.name,
+        actor,
+        meta: { gallery: 'attach', mediaIds: created.map((row) => row.mediaId) },
+      });
       return created;
     });
 
@@ -236,6 +252,7 @@ export const productMediaService = {
     productId: string,
     id: string,
     input: ProductMediaUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<ProductMediaItemDto> {
     const existing = await productMediaRepository.findById(id);
     if (!existing || existing.productId !== productId) {
@@ -252,7 +269,8 @@ export const productMediaService = {
       if (input.role === 'PRIMARY') {
         await productMediaRepository.demoteOtherPrimaries(productId, id, tx);
       }
-      return productMediaRepository.update(
+      const before = await tx.productMedia.findUniqueOrThrow({ where: { id } });
+      const updated = await productMediaRepository.update(
         id,
         {
           ...(input.role === undefined
@@ -267,6 +285,24 @@ export const productMediaService = {
         },
         tx,
       );
+      // A-128: the gallery item's change commits with the product's audit row (under its lock).
+      const shape = (item: typeof before) => ({
+        role: item.role,
+        altText: item.altText,
+        deviceTarget: item.deviceTarget,
+        attributeValueId: item.attributeValueId,
+        variantId: item.variantId,
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Product',
+        entityId: productId,
+        entityLabel: await productName(tx, productId),
+        actor,
+        changes: auditService.diff(shape(before), shape(updated)),
+        meta: { gallery: 'update', productMediaId: id },
+      });
+      return updated;
     });
 
     // Moved between the product and a variant: the usage ledger follows, or a hard delete of
@@ -283,6 +319,7 @@ export const productMediaService = {
   async reorder(
     productId: string,
     input: ProductMediaReorderInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<ProductMediaItemDto[]> {
     await productRepository.withProductLock(productId, async (tx) => {
       // Every item is checked before the first one moves: a refused list moves nothing.
@@ -298,19 +335,39 @@ export const productMediaService = {
       for (const item of input.items) {
         await productMediaRepository.setPosition(item.id, item.position, tx);
       }
+      // A-128: the new order commits with the product's audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Product',
+        entityId: productId,
+        entityLabel: await productName(tx, productId),
+        actor,
+        meta: { gallery: 'reorder', count: input.items.length },
+      });
     });
 
     await invalidateGallery(productId);
     return this.list(productId);
   },
 
-  async detach(productId: string, id: string): Promise<void> {
+  async detach(productId: string, id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const existing = await productMediaRepository.findById(id);
     if (!existing || existing.productId !== productId) {
       throw AppError.notFound('Gallery item not found', { id });
     }
 
-    await productMediaRepository.delete(id);
+    // A-128: the item goes with the product's audit row, in one transaction under its lock.
+    await productRepository.withProductLock(productId, async (tx) => {
+      await productMediaRepository.delete(id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Product',
+        entityId: productId,
+        entityLabel: await productName(tx, productId),
+        actor,
+        meta: { gallery: 'detach', productMediaId: id, mediaId: existing.mediaId },
+      });
+    });
 
     // The removed row's owner (its variant, or the product) keeps its usage row only while
     // another of its own rows still shows the asset: a row of another owner never holds it.
@@ -319,6 +376,17 @@ export const productMediaService = {
     await invalidateGallery(productId);
   },
 };
+
+/** UX-76 - the product a gallery change is about, by name, read in the change's transaction. */
+async function productName(
+  tx: Prisma.TransactionClient,
+  productId: string,
+): Promise<string | null> {
+  return (
+    (await tx.product.findUnique({ where: { id: productId }, select: { name: true } }))?.name ??
+    null
+  );
+}
 
 /** Who owns a gallery row in the usage ledger: its variant, or the product itself. */
 function galleryUsage(productId: string, mediaId: string, variantId: string | null): UsageRef {

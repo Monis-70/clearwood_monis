@@ -126,8 +126,12 @@ function where(query: Partial<MediaListQuery> = {}): Prisma.MediaWhereInput {
 }
 
 export const mediaRepository = {
-  findById(id: string, includeDeleted = false): Promise<MediaWithVariants | null> {
-    return prisma.media.findFirst({
+  findById(
+    id: string,
+    includeDeleted = false,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<MediaWithVariants | null> {
+    return client.media.findFirst({
       where: { id, ...(includeDeleted ? {} : notDeleted) },
       include: withVariants,
     });
@@ -192,8 +196,9 @@ export const mediaRepository = {
     id: string,
     staleBefore: Date,
     data: Prisma.MediaUncheckedUpdateManyInput & { path: string },
+    client: Prisma.TransactionClient = prisma,
   ): Promise<boolean> {
-    const { count } = await prisma.media.updateMany({
+    const { count } = await client.media.updateMany({
       where: {
         id,
         deletedAt: null,
@@ -235,6 +240,8 @@ export const mediaRepository = {
     expected: { path: string; status: string },
     data: Prisma.MediaUncheckedUpdateManyInput,
     variants: Omit<Prisma.MediaVariantUncheckedCreateInput, 'mediaId'>[],
+    /** A-128: the switch's audit row, written by its transaction once the switch is made. */
+    withSwitch?: (tx: Prisma.TransactionClient) => Promise<void>,
   ): Promise<string[] | null> {
     return prisma.$transaction(async (tx) => {
       const { count } = await tx.media.updateMany({
@@ -270,6 +277,7 @@ export const mediaRepository = {
       if (held.size > 0) {
         await tx.mediaVariant.deleteMany({ where: { id: { in: [...held.values()] } } });
       }
+      await withSwitch?.(tx);
       return current.map((variant) => variant.path);
     }, RENDITION_WRITE);
   },
@@ -359,24 +367,32 @@ export const mediaRepository = {
     return pageResult(items, total, query);
   },
 
-  create(data: Prisma.MediaUncheckedCreateInput): Promise<MediaWithVariants> {
-    return prisma.media.create({ data, include: withVariants });
+  /** `client`: the write's own transaction, which also stores its audit row (A-128). */
+  create(
+    data: Prisma.MediaUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<MediaWithVariants> {
+    return client.media.create({ data, include: withVariants });
   },
 
-  update(id: string, data: Prisma.MediaUncheckedUpdateInput): Promise<MediaWithVariants> {
-    return prisma.media.update({ where: { id }, data, include: withVariants });
+  update(
+    id: string,
+    data: Prisma.MediaUncheckedUpdateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<MediaWithVariants> {
+    return client.media.update({ where: { id }, data, include: withVariants });
   },
 
-  softDelete(id: string): Promise<Media> {
-    return prisma.media.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDelete(id: string, client: Prisma.TransactionClient = prisma): Promise<Media> {
+    return client.media.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
-  restore(id: string): Promise<Media> {
-    return prisma.media.update({ where: { id }, data: { deletedAt: null } });
+  restore(id: string, client: Prisma.TransactionClient = prisma): Promise<Media> {
+    return client.media.update({ where: { id }, data: { deletedAt: null } });
   },
 
-  hardDelete(id: string): Promise<Media> {
-    return prisma.media.delete({ where: { id } });
+  hardDelete(id: string, client: Prisma.TransactionClient = prisma): Promise<Media> {
+    return client.media.delete({ where: { id } });
   },
 
   setUsageCount(id: string, usageCount: number): Promise<Media> {

@@ -79,8 +79,8 @@ export const mediaFolderRepository = {
     return client.mediaFolder.update({ where: { id }, data: { path, depth } });
   },
 
-  softDelete(id: string): Promise<MediaFolder> {
-    return prisma.mediaFolder.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDelete(id: string, client: Client = prisma): Promise<MediaFolder> {
+    return client.mediaFolder.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
   async slugExists(slug: string, excludeId?: string): Promise<boolean> {

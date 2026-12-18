@@ -61,8 +61,8 @@ export const productMediaRepository = {
     return client.productMedia.update({ where: { id }, data, include: withMedia });
   },
 
-  delete(id: string): Promise<ProductMedia> {
-    return prisma.productMedia.delete({ where: { id } });
+  delete(id: string, client: Client = prisma): Promise<ProductMedia> {
+    return client.productMedia.delete({ where: { id } });
   },
 
   /** At most one PRIMARY per product: the current one becomes GALLERY before another is set. */

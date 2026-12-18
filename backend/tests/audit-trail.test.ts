@@ -1,14 +1,18 @@
+import sharp from 'sharp';
 import type request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { variantCreateSchema } from '@shared/schemas/catalogAdmin';
 
+import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { runInTransaction } from '../src/events/outbox';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
 import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
+import { mediaService } from '../src/modules/media/media.service';
+import { mediaFolderService } from '../src/modules/media/mediaFolder.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
@@ -2106,6 +2110,244 @@ function shippingWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------------------------------------------ media */
+
+/** A PNG no other case uploads (its own size and colour, so its own checksum). */
+async function pngImage(prefix = 'audit-image') {
+  sequence += 1;
+  const side = Math.max(env.MIN_PRODUCT_IMAGE_DIMENSION, 256);
+  const buffer = await sharp({
+    create: {
+      width: side + sequence,
+      height: side,
+      channels: 3,
+      background: { r: sequence % 256, g: 120, b: (sequence * 7) % 256 },
+    },
+  })
+    .png()
+    .toBuffer();
+  return { buffer, name: `${prefix}-${TAG}-${sequence}.png` };
+}
+
+/** An asset made through the service (a seed's or a script's upload writes no audit row). */
+async function uploadedMedia() {
+  const image = await pngImage();
+  const { media } = await mediaService.upload({
+    buffer: image.buffer,
+    originalName: image.name,
+    declaredMimeType: 'image/png',
+  });
+  return { id: media.id, name: image.name };
+}
+
+function mediaWrites(): TableEntry[] {
+  const mediaRow = (id: string) =>
+    prisma.media.findUnique({
+      where: { id },
+      select: { altText: true, title: true, path: true, originalName: true, deletedAt: true },
+    });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/media/upload',
+      setup: () => pngImage(),
+      send: ({ buffer, name }) => as.upload('/media/upload', { buffer, name }),
+      status: 201,
+      probe: ({ name }) => prisma.media.count({ where: { originalName: name } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Media',
+        id: (_ctx, data) => String((data.uploaded as { media: { id: string } }[])[0]!.media.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/media/{id}',
+      setup: uploadedMedia,
+      send: ({ id }) => as.patch(`/media/${id}`, { altText: 'A teak bench', title: 'Teak bench' }),
+      probe: ({ id }) => mediaRow(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Media',
+        id: ({ id }) => id,
+        label: () => 'Teak bench',
+        changed: ['altText', 'title'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/media/{id}/replace',
+      setup: async () => ({ ...(await uploadedMedia()), next: await pngImage('audit-replaced') }),
+      send: ({ id, next }) => as.upload(`/media/${id}/replace`, next),
+      probe: ({ id }) => mediaRow(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Media',
+        id: ({ id }) => id,
+        label: ({ next }) => next.name,
+        changed: ['originalName'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/media/{id}/reprocess',
+      setup: uploadedMedia,
+      send: ({ id }) => as.post(`/media/${id}/reprocess`),
+      probe: ({ id }) => mediaRow(id),
+      row: { action: 'UPDATE', entity: 'Media', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/media/{id}',
+      setup: uploadedMedia,
+      send: ({ id }) => as.delete(`/media/${id}`),
+      probe: ({ id }) => mediaRow(id),
+      row: { action: 'DELETE', entity: 'Media', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/media/{id}/restore',
+      setup: async () => {
+        const media = await uploadedMedia();
+        await prisma.media.update({ where: { id: media.id }, data: { deletedAt: new Date() } });
+        return media;
+      },
+      send: ({ id }) => as.post(`/media/${id}/restore`),
+      probe: ({ id }) => mediaRow(id),
+      row: { action: 'RESTORE', entity: 'Media', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/media/{id}/permanent',
+      setup: uploadedMedia,
+      send: ({ id }) => as.delete(`/media/${id}/permanent`),
+      probe: ({ id }) => mediaRow(id),
+      row: { action: 'DELETE', entity: 'Media', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/media/bulk-delete',
+      setup: uploadedMedia,
+      send: ({ id }) => as.post('/media/bulk-delete', { ids: [id] }),
+      probe: ({ id }) => mediaRow(id),
+      row: { action: 'DELETE', entity: 'Media', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/media-folders',
+      setup: async () => ({ name: unique('Audit Folder') }),
+      send: ({ name }) => as.post('/media-folders', { name }),
+      status: 201,
+      probe: ({ name }) => prisma.mediaFolder.count({ where: { name } }),
+      row: {
+        action: 'CREATE',
+        entity: 'MediaFolder',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/media-folders/{id}',
+      setup: async () => {
+        const folder = await mediaFolderService.create({ name: unique('Audit Folder') });
+        return { id: folder.id, renamed: `${folder.name} renamed` };
+      },
+      send: ({ id, renamed }) => as.patch(`/media-folders/${id}`, { name: renamed }),
+      probe: ({ id }) =>
+        prisma.mediaFolder.findUniqueOrThrow({ where: { id }, select: { name: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'MediaFolder',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/media-folders/{id}',
+      setup: () => mediaFolderService.create({ name: unique('Audit Folder') }),
+      send: ({ id }) => as.delete(`/media-folders/${id}`),
+      probe: ({ id }) =>
+        prisma.mediaFolder.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'MediaFolder',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+  ];
+}
+
+/** A draft product with one gallery image on it. */
+async function productWithImage() {
+  const product = await draftProduct();
+  const media = await uploadedMedia();
+  const item = await prisma.productMedia.create({
+    data: { productId: product.id, mediaId: media.id, role: 'GALLERY', position: 1 },
+  });
+  return { productId: product.id, name: product.name, itemId: item.id };
+}
+
+function galleryWrites(): TableEntry[] {
+  const item = (id: string) =>
+    prisma.productMedia.findUnique({ where: { id }, select: { altText: true, position: true } });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/products/{productId}/media',
+      setup: async () => {
+        const product = await draftProduct();
+        return { productId: product.id, name: product.name, mediaId: (await uploadedMedia()).id };
+      },
+      send: ({ productId, mediaId }) =>
+        as.post(`/products/${productId}/media`, { items: [{ mediaId, role: 'GALLERY' }] }),
+      status: 201,
+      probe: ({ productId }) => prisma.productMedia.count({ where: { productId } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ productId }) => productId,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/products/{productId}/media/{id}',
+      setup: productWithImage,
+      send: ({ productId, itemId }) =>
+        as.patch(`/products/${productId}/media/${itemId}`, { altText: 'Grain close-up' }),
+      probe: ({ itemId }) => item(itemId),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ productId }) => productId,
+        label: ({ name }) => name,
+        changed: ['altText'],
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/products/{productId}/media/reorder',
+      setup: productWithImage,
+      send: ({ productId, itemId }) =>
+        as.patch(`/products/${productId}/media/reorder`, {
+          items: [{ id: itemId, position: 6 }],
+        }),
+      probe: ({ itemId }) => item(itemId),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ productId }) => productId,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/products/{productId}/media/{id}',
+      setup: productWithImage,
+      send: ({ productId, itemId }) => as.delete(`/products/${productId}/media/${itemId}`),
+      probe: ({ itemId }) => item(itemId),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ productId }) => productId,
+        label: ({ name }) => name,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -2120,6 +2362,8 @@ const ADMIN_WRITES: TableEntry[] = [
   ...pricingGroupWrites(),
   ...pricingCouponWrites(),
   ...shippingWrites(),
+  ...mediaWrites(),
+  ...galleryWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

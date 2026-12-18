@@ -25,6 +25,7 @@ import { avifEnabled, env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { storage } from '../../container';
 import { buildStorageKey, sha256, type PutResult } from '../../drivers/storage';
+import { runInTransaction } from '../../events/outbox';
 import type { PageResult } from '../../repositories/helpers';
 import {
   mediaRepository,
@@ -32,9 +33,11 @@ import {
   type MediaWithVariants,
 } from '../../repositories/media.repository';
 import { productMediaRepository } from '../../repositories/productMedia.repository';
+import { rowLockRepository } from '../../repositories/rowLock.repository';
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 
 import { imageProcessor, supportsRenditions, type ProcessedOriginal } from './image.processor';
@@ -306,6 +309,16 @@ export interface UploadInput {
   source?: MediaSource;
   uploadedByType?: string | null;
   uploadedById?: string | null;
+  /**
+   * A-128: the staff member a staff upload is audited as - the asset's row (or the row a failed
+   * upload left, taken over) commits with its audit row. A seed's or a test's upload has none.
+   */
+  audit?: StatusActor;
+}
+
+/** UX-76 - an asset is named by its title, else the name of the file it came from. */
+function mediaLabel(media: { title: string | null; originalName: string }): string {
+  return media.title ?? media.originalName;
 }
 
 function toVariantDto(variant: MediaWithVariants['variants'][number]): MediaVariantDto {
@@ -399,6 +412,7 @@ async function switchFiles(
   input: AttemptInput,
   original: ProcessedOriginal,
   identity: Prisma.MediaUncheckedUpdateManyInput = {},
+  withSwitch?: (tx: Prisma.TransactionClient) => Promise<void>,
 ): Promise<void> {
   const written: string[] = [];
   let replaced: string[];
@@ -419,6 +433,7 @@ async function switchFiles(
         processingError: null,
       },
       variants,
+      withSwitch,
     );
     if (switched === null) throw new AttemptSuperseded();
     replaced = switched;
@@ -508,35 +523,79 @@ export const mediaService = {
     let mediaId: string;
     let previousKeys: string[] = [];
 
+    // A-128: a staff upload's row commits with the asset's (new, or taken over).
+    const audit = input.audit;
     if (existing) {
       const staleBefore = new Date(clock.now().getTime() - env.MEDIA_UPLOAD_STALE_SECONDS * 1_000);
-      const claimed = await mediaRepository.claimForUpload(existing.id, staleBefore, {
-        ...described,
-        path: ownKey,
-        processingError: null,
-        isOptimized: false,
-        ...(folder ? { folder: folder.path, folderId: folder.id } : {}),
-        ...(input.altText === undefined ? {} : { altText: input.altText }),
-        ...(input.title === undefined ? {} : { title: input.title }),
-        ...(input.tags === undefined ? {} : { tagsJson: tagsColumn.serialize(input.tags) }),
+      const claimed = await runInTransaction(async (tx) => {
+        const taken = await mediaRepository.claimForUpload(
+          existing.id,
+          staleBefore,
+          {
+            ...described,
+            path: ownKey,
+            processingError: null,
+            isOptimized: false,
+            ...(folder ? { folder: folder.path, folderId: folder.id } : {}),
+            ...(input.altText === undefined ? {} : { altText: input.altText }),
+            ...(input.title === undefined ? {} : { title: input.title }),
+            ...(input.tags === undefined ? {} : { tagsJson: tagsColumn.serialize(input.tags) }),
+          },
+          tx,
+        );
+        if (taken && audit) {
+          await auditService.recordActionIn(tx, {
+            action: 'UPDATE',
+            entity: 'Media',
+            entityId: existing.id,
+            entityLabel: input.title ?? validated.fileName,
+            actor: audit,
+            meta: {
+              originalName: validated.fileName,
+              sizeBytes: validated.sizeBytes,
+              uploadedAgain: true,
+            },
+          });
+        }
+        return taken;
       });
       if (!claimed) throw uploadInProgress(existing.id, existing.originalName);
 
       mediaId = existing.id;
       previousKeys = [existing.path, ...existing.variants.map((variant) => variant.path)];
     } else {
-      const created = await mediaRepository.create({
-        ...described,
-        disk: storage.name,
-        path: ownKey,
-        status: 'PROCESSING',
-        checksum,
-        checksumSha256: checksum,
-        altText: input.altText ?? null,
-        title: input.title ?? null,
-        tagsJson: tagsColumn.serialize(input.tags ?? []),
-        folder: folder!.path,
-        folderId: folder!.id,
+      const created = await runInTransaction(async (tx) => {
+        const row = await mediaRepository.create(
+          {
+            ...described,
+            disk: storage.name,
+            path: ownKey,
+            status: 'PROCESSING',
+            checksum,
+            checksumSha256: checksum,
+            altText: input.altText ?? null,
+            title: input.title ?? null,
+            tagsJson: tagsColumn.serialize(input.tags ?? []),
+            folder: folder!.path,
+            folderId: folder!.id,
+          },
+          tx,
+        );
+        if (audit) {
+          await auditService.recordActionIn(tx, {
+            action: 'CREATE',
+            entity: 'Media',
+            entityId: row.id,
+            entityLabel: mediaLabel(row),
+            actor: audit,
+            meta: {
+              originalName: row.originalName,
+              sizeBytes: row.sizeBytes,
+              deduplicated: false,
+            },
+          });
+        }
+        return row;
       });
       mediaId = created.id;
     }
@@ -576,24 +635,55 @@ export const mediaService = {
     return toDetailDto(media);
   },
 
-  async update(id: string, input: MediaUpdateInput): Promise<MediaAssetDto> {
+  async update(
+    id: string,
+    input: MediaUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<MediaAssetDto> {
     const existing = await mediaRepository.findById(id, true);
     if (!existing) throw AppError.notFound('Media not found', { id });
 
     const folder = input.folderId ? await mediaFolderService.get(input.folderId) : null;
 
-    const updated = await mediaRepository.update(id, {
-      ...(input.altText === undefined ? {} : { altText: input.altText ?? null }),
-      ...(input.title === undefined ? {} : { title: input.title ?? null }),
-      ...(input.tags === undefined ? {} : { tagsJson: tagsColumn.serialize(input.tags) }),
-      ...(input.focalPoint === undefined
-        ? {}
-        : {
-            focalPointX: input.focalPoint?.x ?? null,
-            focalPointY: input.focalPoint?.y ?? null,
-          }),
-      ...(folder ? { folderId: folder.id, folder: folder.path } : {}),
-      ...(input.folderId === null ? { folderId: null } : {}),
+    // A-128 (S3): nothing versions an asset, so its "before" is read under the row's lock and the
+    // edit commits with its audit row.
+    const described = (row: MediaWithVariants) => ({
+      altText: row.altText,
+      title: row.title,
+      tags: tagsColumn.parse(row.tagsJson, []),
+      folderId: row.folderId,
+      focalPointX: row.focalPointX,
+      focalPointY: row.focalPointY,
+    });
+    const updated = await runInTransaction(async (tx) => {
+      await rowLockRepository.lock(tx, 'Media', id);
+      const before = await mediaRepository.findById(id, true, tx);
+      const after = await mediaRepository.update(
+        id,
+        {
+          ...(input.altText === undefined ? {} : { altText: input.altText ?? null }),
+          ...(input.title === undefined ? {} : { title: input.title ?? null }),
+          ...(input.tags === undefined ? {} : { tagsJson: tagsColumn.serialize(input.tags) }),
+          ...(input.focalPoint === undefined
+            ? {}
+            : {
+                focalPointX: input.focalPoint?.x ?? null,
+                focalPointY: input.focalPoint?.y ?? null,
+              }),
+          ...(folder ? { folderId: folder.id, folder: folder.path } : {}),
+          ...(input.folderId === null ? { folderId: null } : {}),
+        },
+        tx,
+      );
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Media',
+        entityId: id,
+        entityLabel: mediaLabel(after),
+        actor,
+        changes: auditService.diff(described(before ?? existing), described(after)),
+      });
+      return after;
     });
 
     await invalidateUsersOf([id]);
@@ -608,6 +698,7 @@ export const mediaService = {
   async replace(
     id: string,
     file: { buffer: Buffer; originalName: string },
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<MediaAssetDto> {
     const existing = await mediaRepository.findById(id, true);
     if (!existing) throw AppError.notFound('Media not found', { id });
@@ -635,6 +726,21 @@ export const mediaService = {
         checksum,
         checksumSha256: checksum,
       },
+      // A-128: the new files are switched in with their audit row, in one transaction.
+      (tx) =>
+        auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Media',
+          entityId: id,
+          entityLabel: existing.title ?? validated.fileName,
+          severity: 'NOTICE',
+          actor,
+          changes: auditService.diff(
+            { originalName: existing.originalName },
+            { originalName: validated.fileName },
+          ),
+          meta: { replacedWith: validated.fileName },
+        }),
     );
     // Cached payloads still point at the storage keys just deleted.
     await invalidateUsersOf([id]);
@@ -649,7 +755,7 @@ export const mediaService = {
    * has nothing to rebuild from: 409 MEDIA_NOT_STORED; a stored file no decoder can read is 422
    * MEDIA_UNPROCESSABLE (S5).
    */
-  async reprocess(id: string): Promise<MediaAssetDto> {
+  async reprocess(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<MediaAssetDto> {
     const existing = await mediaRepository.findById(id, true);
     if (!existing) throw AppError.notFound('Media not found', { id });
     assertNotUploading(existing);
@@ -676,6 +782,17 @@ export const mediaService = {
         folderPath: existing.folder,
       },
       original,
+      {},
+      // A-128: the rebuilt renditions are switched in with their audit row.
+      (tx) =>
+        auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Media',
+          entityId: id,
+          entityLabel: mediaLabel(existing),
+          actor,
+          meta: { reprocessed: true },
+        }),
     );
     await invalidateUsersOf([id]);
 
@@ -683,26 +800,50 @@ export const mediaService = {
     return toMediaDto(media!);
   },
 
-  async softDelete(id: string): Promise<void> {
+  async softDelete(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const existing = await mediaRepository.findById(id, true);
     if (!existing) throw AppError.notFound('Media not found', { id });
-    await mediaRepository.softDelete(id);
+    await runInTransaction(async (tx) => {
+      await mediaRepository.softDelete(id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'Media',
+        entityId: id,
+        entityLabel: mediaLabel(existing),
+        actor,
+      });
+    });
     await invalidateUsersOf([id]);
   },
 
-  async restore(id: string): Promise<MediaAssetDto> {
+  async restore(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<MediaAssetDto> {
     const existing = await mediaRepository.findById(id, true);
     if (!existing) throw AppError.notFound('Media not found', { id });
 
-    const restored = await mediaRepository.restore(id);
+    const restored = await runInTransaction(async (tx) => {
+      const row = await mediaRepository.restore(id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'RESTORE',
+        entity: 'Media',
+        entityId: id,
+        entityLabel: mediaLabel(existing),
+        actor,
+      });
+      return row;
+    });
     await invalidateUsersOf([id]);
     return toMediaDto((await mediaRepository.findById(restored.id))!);
   },
 
-  /** Removes the row AND the bytes. Refuses while the asset is referenced unless forced. */
+  /**
+   * Removes the row AND the bytes. Refuses while the asset is referenced unless forced. A-128: the
+   * row goes with its audit row, in one transaction, BEFORE its files: a delete that cannot be
+   * recorded keeps the asset and every file it serves (the files of one that is recorded go after).
+   */
   async hardDelete(
     id: string,
     force = false,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<{ detachedUsages: number; filesDeleted: number }> {
     const existing = await mediaRepository.findById(id, true);
     if (!existing) throw AppError.notFound('Media not found', { id });
@@ -722,23 +863,48 @@ export const mediaService = {
     ]);
     const detachedUsages = usages.length > 0 ? await mediaUsageService.detachMedia(id) : 0;
     const keys = [existing.path, ...existing.variants.map((variant) => variant.path)];
+
+    await runInTransaction(async (tx) => {
+      await mediaRepository.hardDelete(id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'Media',
+        entityId: id,
+        entityLabel: mediaLabel(existing),
+        severity: 'CRITICAL',
+        actor,
+        meta: { permanent: true, force, detachedUsages },
+      });
+    });
     const filesDeleted = await storage.deleteMany(
       keys.filter((key) => !key.startsWith('pending/')),
     );
 
-    await mediaRepository.hardDelete(id);
     await catalogCacheService.invalidateMedia(productSlugs, references);
     return { detachedUsages, filesDeleted };
   },
 
-  async bulkSoftDelete(ids: string[]): Promise<number> {
-    const deletedIds: string[] = [];
-    for (const id of ids) {
-      const existing = await mediaRepository.findById(id, true);
-      if (!existing) continue;
-      await mediaRepository.softDelete(id);
-      deletedIds.push(id);
-    }
+  /** A-128: the assets go with an audit row each, in one transaction: all of them or none. */
+  async bulkSoftDelete(ids: string[], actor: StatusActor = SYSTEM_ACTOR): Promise<number> {
+    const deletedIds = await runInTransaction(async (tx) => {
+      const deleted: string[] = [];
+      for (const id of ids) {
+        const existing = await mediaRepository.findById(id, true, tx);
+        if (!existing) continue;
+        await mediaRepository.softDelete(id, tx);
+        await auditService.recordActionIn(tx, {
+          action: 'DELETE',
+          entity: 'Media',
+          entityId: id,
+          entityLabel: mediaLabel(existing),
+          severity: 'WARNING',
+          actor,
+          meta: { bulk: true, requested: ids.length },
+        });
+        deleted.push(id);
+      }
+      return deleted;
+    });
     if (deletedIds.length > 0) await invalidateUsersOf(deletedIds);
     return deletedIds.length;
   },

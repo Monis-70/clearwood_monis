@@ -16,7 +16,7 @@ import type { IdParam } from '@shared/schemas/common';
 import { storage } from '../container';
 import { S3StorageDriver } from '../drivers/storage';
 import { buildStorageKey } from '../drivers/storage';
-import { auditService } from '../modules/auth/audit.service';
+import { auditService, staffActor } from '../modules/auth/audit.service';
 import { galleryResolver } from '../modules/media/gallery.resolver';
 import { mediaFolderService } from '../modules/media/mediaFolder.service';
 import { mediaService } from '../modules/media/media.service';
@@ -24,7 +24,10 @@ import { productMediaService } from '../modules/media/product-media.service';
 import { AppError } from '../utils/AppError';
 import { ok, paginated } from '../utils/response';
 
-/** R1 — thin controllers. Every write is audited through auditService (Prompt 3). */
+/**
+ * R1 — thin controllers. A-128: every write commits with its audit row, written by the service in
+ * the write's own transaction (`staffActor` names the staff member and the request).
+ */
 export const adminMediaController = {
   config(_req: Request, res: Response): void {
     ok(res, mediaService.config());
@@ -63,20 +66,10 @@ export const adminMediaController = {
         source: 'ADMIN_UPLOAD',
         uploadedByType: req.auth?.principalType ?? null,
         uploadedById: req.auth?.principalId ?? null,
+        audit: staffActor(req),
       });
 
       results.push(result);
-
-      void auditService.recordFromRequest(req, {
-        action: 'CREATE',
-        entity: 'Media',
-        entityId: result.media.id,
-        meta: {
-          originalName: result.media.originalName,
-          sizeBytes: result.media.sizeBytes,
-          deduplicated: result.deduplicated,
-        },
-      });
     }
 
     ok(res, { uploaded: results }, { count: results.length }, 201);
@@ -101,6 +94,16 @@ export const adminMediaController = {
       mimeType: input.contentType,
     });
 
+    // A-128 (Appendix E): a credential to write to the bucket is handed out only once its row is.
+    await auditService.recordActionBefore({
+      action: 'CREATE',
+      entity: 'MediaUploadUrl',
+      entityId: null,
+      entityLabel: input.fileName,
+      severity: 'NOTICE',
+      actor: staffActor(req),
+      meta: { key, contentType: input.contentType },
+    });
     ok(res, await storage.presignedUploadUrl(key, input.contentType));
   },
 
@@ -115,30 +118,7 @@ export const adminMediaController = {
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const before = await mediaService.get(id);
-    const updated = await mediaService.update(id, req.body as MediaUpdateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Media',
-      entityId: id,
-      changes: auditService.diff(
-        {
-          altText: before.altText,
-          title: before.title,
-          tags: before.tags,
-          folderId: before.folderId,
-        },
-        {
-          altText: updated.altText,
-          title: updated.title,
-          tags: updated.tags,
-          folderId: updated.folderId,
-        },
-      ),
-    });
-
-    ok(res, updated);
+    ok(res, await mediaService.update(id, req.body as MediaUpdateInput, staffActor(req)));
   },
 
   async replace(req: Request, res: Response): Promise<void> {
@@ -146,81 +126,41 @@ export const adminMediaController = {
     const file = (req.files as Express.Multer.File[] | undefined)?.[0];
     if (!file) throw AppError.validation('No replacement file was uploaded', { field: 'files' });
 
-    const updated = await mediaService.replace(id, {
-      buffer: file.buffer,
-      originalName: file.originalname,
-    });
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Media',
-      entityId: id,
-      severity: 'NOTICE',
-      meta: { replacedWith: file.originalname },
-    });
-
+    const updated = await mediaService.replace(
+      id,
+      { buffer: file.buffer, originalName: file.originalname },
+      staffActor(req),
+    );
     ok(res, updated);
   },
 
   async reprocess(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const updated = await mediaService.reprocess(id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Media',
-      entityId: id,
-      meta: { reprocessed: true, variants: updated.variants.length },
-    });
-
-    ok(res, updated);
+    ok(res, await mediaService.reprocess(id, staffActor(req)));
   },
 
   async softDelete(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await mediaService.softDelete(id);
-
-    void auditService.recordFromRequest(req, { action: 'DELETE', entity: 'Media', entityId: id });
+    await mediaService.softDelete(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
   async restore(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const restored = await mediaService.restore(id);
-
-    void auditService.recordFromRequest(req, { action: 'RESTORE', entity: 'Media', entityId: id });
-    ok(res, restored);
+    ok(res, await mediaService.restore(id, staffActor(req)));
   },
 
   async hardDelete(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
     const { force } = req.query as unknown as { force: boolean };
 
-    const result = await mediaService.hardDelete(id, force);
-
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Media',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { permanent: true, force, ...result },
-    });
-
+    const result = await mediaService.hardDelete(id, force, staffActor(req));
     ok(res, { deleted: true, ...result });
   },
 
   async bulkDelete(req: Request, res: Response): Promise<void> {
     const { ids } = req.body as MediaBulkDeleteInput;
-    const deleted = await mediaService.bulkSoftDelete(ids);
-
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Media',
-      entityId: null,
-      severity: 'WARNING',
-      meta: { bulk: true, requested: ids.length, deleted },
-    });
-
+    const deleted = await mediaService.bulkSoftDelete(ids, staffActor(req));
     ok(res, { deleted });
   },
 
@@ -235,42 +175,26 @@ export const adminMediaController = {
   },
 
   async createFolder(req: Request, res: Response): Promise<void> {
-    const folder = await mediaFolderService.create(req.body as MediaFolderCreateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'MediaFolder',
-      entityId: folder.id,
-      meta: { path: folder.path },
-    });
-
+    const folder = await mediaFolderService.create(
+      req.body as MediaFolderCreateInput,
+      staffActor(req),
+    );
     ok(res, folder, null, 201);
   },
 
   async updateFolder(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const folder = await mediaFolderService.update(id, req.body as MediaFolderUpdateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'MediaFolder',
-      entityId: id,
-      meta: { path: folder.path },
-    });
-
+    const folder = await mediaFolderService.update(
+      id,
+      req.body as MediaFolderUpdateInput,
+      staffActor(req),
+    );
     ok(res, folder);
   },
 
   async deleteFolder(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await mediaFolderService.remove(id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'MediaFolder',
-      entityId: id,
-    });
-
+    await mediaFolderService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 };
@@ -286,15 +210,8 @@ export const productMediaController = {
     const attached = await productMediaService.attach(
       productId,
       req.body as ProductMediaAttachInput,
+      staffActor(req),
     );
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: productId,
-      meta: { gallery: 'attach', mediaIds: attached.map((item) => item.mediaId) },
-    });
-
     ok(res, attached, null, 201);
   },
 
@@ -304,15 +221,8 @@ export const productMediaController = {
       productId,
       id,
       req.body as ProductMediaUpdateInput,
+      staffActor(req),
     );
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: productId,
-      meta: { gallery: 'update', productMediaId: id },
-    });
-
     ok(res, updated);
   },
 
@@ -321,29 +231,14 @@ export const productMediaController = {
     const items = await productMediaService.reorder(
       productId,
       req.body as ProductMediaReorderInput,
+      staffActor(req),
     );
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: productId,
-      meta: { gallery: 'reorder', count: items.length },
-    });
-
     ok(res, items);
   },
 
   async detach(req: Request, res: Response): Promise<void> {
     const { productId, id } = req.params as unknown as { productId: string; id: string };
-    await productMediaService.detach(productId, id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: productId,
-      meta: { gallery: 'detach', productMediaId: id },
-    });
-
+    await productMediaService.detach(productId, id, staffActor(req));
     ok(res, { detached: true });
   },
 };

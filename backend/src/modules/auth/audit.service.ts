@@ -197,6 +197,38 @@ function fitMeta(json: string | null): string | null {
   return bytes <= TEXT_MAX_BYTES ? json : metaColumn.serialize({ truncated: true, bytes });
 }
 
+/** One action's row as `recordActionIn` writes it: the record, and who did it (UX-45, A-128). */
+export type ActionEntry = Pick<
+  AuditEntry,
+  'action' | 'entity' | 'entityLabel' | 'severity' | 'meta' | 'changes'
+> & {
+  entityId: string | null;
+  actor: StatusActor;
+};
+
+function actionRow(entry: ActionEntry): Prisma.AuditLogUncheckedCreateInput {
+  const { actor } = entry;
+  const principal = STATUS_PRINCIPALS[actor.actorType ?? ''] ?? 'SYSTEM';
+
+  return toRow({
+    action: entry.action,
+    entity: entry.entity,
+    entityId: entry.entityId,
+    entityLabel: entry.entityLabel ?? null,
+    ...(entry.severity ? { severity: entry.severity } : {}),
+    actorType: principal,
+    actorId: actor.actorId ?? null,
+    actorName: actor.actorName ?? null,
+    actorEmail: actor.actorEmail ?? null,
+    realm: principal === 'ADMIN_USER' ? 'ADMIN' : principal === 'CUSTOMER' ? 'CUSTOMER' : null,
+    requestId: actor.request?.requestId ?? null,
+    ip: actor.request?.ip ?? null,
+    userAgent: actor.request?.userAgent ?? null,
+    changes: entry.changes ?? null,
+    meta: entry.meta ?? null,
+  });
+}
+
 /** Actor, realm, ip, user agent and traceId from the request; the entry's own values win. */
 function fromRequest(req: Request, entry: AuditEntry): AuditEntry {
   const auth = req.auth;
@@ -313,39 +345,17 @@ export const auditService = {
    * row commits with the write or not at all. `entityId` is null only for a write about no one
    * record (a whole setting group).
    */
-  async recordActionIn(
-    tx: Prisma.TransactionClient,
-    entry: Pick<
-      AuditEntry,
-      'action' | 'entity' | 'entityLabel' | 'severity' | 'meta' | 'changes'
-    > & {
-      entityId: string | null;
-      actor: StatusActor;
-    },
-  ): Promise<void> {
-    const { actor } = entry;
-    const principal = STATUS_PRINCIPALS[actor.actorType ?? ''] ?? 'SYSTEM';
+  async recordActionIn(tx: Prisma.TransactionClient, entry: ActionEntry): Promise<void> {
+    await auditLogRepository.create(actionRow(entry), tx);
+  },
 
-    await auditLogRepository.create(
-      toRow({
-        action: entry.action,
-        entity: entry.entity,
-        entityId: entry.entityId,
-        entityLabel: entry.entityLabel ?? null,
-        ...(entry.severity ? { severity: entry.severity } : {}),
-        actorType: principal,
-        actorId: actor.actorId ?? null,
-        actorName: actor.actorName ?? null,
-        actorEmail: actor.actorEmail ?? null,
-        realm: principal === 'ADMIN_USER' ? 'ADMIN' : principal === 'CUSTOMER' ? 'CUSTOMER' : null,
-        requestId: actor.request?.requestId ?? null,
-        ip: actor.request?.ip ?? null,
-        userAgent: actor.request?.userAgent ?? null,
-        changes: entry.changes ?? null,
-        meta: entry.meta ?? null,
-      }),
-      tx,
-    );
+  /**
+   * A-128 - the row of a staff action that writes nothing in the database itself (a presigned
+   * upload URL handed out), written and awaited BEFORE the action: an action whose row cannot be
+   * written does not happen (the error goes on to the caller, never swallowed).
+   */
+  async recordActionBefore(entry: ActionEntry): Promise<void> {
+    await auditLogRepository.create(actionRow(entry));
   },
 
   /**
