@@ -14,7 +14,10 @@ import {
   splitAccountRepository,
   splitRuleRepository,
 } from '../src/repositories/payment.repository';
+import { settingRepository } from '../src/repositories/setting.repository';
 import { CONTENTION_CODES } from '../src/utils/conflictCodes';
+
+import { hold, raceAgainst } from './helpers/heldRace';
 
 /**
  * Keeps the contention register honest.
@@ -419,4 +422,130 @@ describe('two cart writes from the same If-Match: one lands (A-092)', () => {
     expect(refused.body.error.details.currentVersion).toBe(stored.version);
     expect(stored.version).toBeGreaterThan(cart.version);
   });
+});
+
+/* -------------------- A-338: two first saves of a settings key both land, on one row */
+
+describe('two first saves of a settings key that has no row: both land, on one row (A-338)', () => {
+  const app = createApp();
+  const TAG = randomBytes(4).toString('hex');
+  const PASSWORD = 'Rosewood-Teak-2026';
+  let session: { cookie: string; csrf: string };
+
+  beforeAll(async () => {
+    const email = `settings-race.${TAG}@clearwood.local`;
+    const role = await prisma.role.findUniqueOrThrow({ where: { code: 'SUPER_ADMIN' } });
+    await prisma.adminUser.create({
+      data: {
+        email,
+        name: 'Settings race',
+        passwordHash: await passwordService.hash(PASSWORD),
+        status: 'ACTIVE',
+        roles: { create: { roleId: role.id } },
+      },
+    });
+    const login = await request(app)
+      .post('/api/v1/admin/auth/login')
+      .send({ email, password: PASSWORD });
+    expect(login.status, JSON.stringify(login.body)).toBe(200);
+    const raw = login.headers['set-cookie'];
+    const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    session = {
+      cookie: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
+      csrf:
+        cookies
+          .find((cookie) => cookie.startsWith('cw_adm_csrf='))
+          ?.split(';')[0]
+          ?.split('=')[1] ?? '',
+    };
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const save = (url: string, body: object) =>
+    request(app)
+      .put(`/api/v1/admin${url}`)
+      .set('Cookie', session.cookie)
+      .set('X-CSRF-Token', session.csrf)
+      .send(body)
+      .then((answer) => answer);
+
+  /** Every settings screen that saves through `setting.repository.ts` (the CMS's aside), a key of it. */
+  const SCREENS = [
+    {
+      screen: 'catalog',
+      url: '/catalog/settings',
+      key: 'catalog.show_out_of_stock',
+      bodies: [{ showOutOfStock: true }, { showOutOfStock: false }],
+    },
+    {
+      screen: 'pricing',
+      url: '/pricing/settings',
+      key: 'pricing.show_savings_badge',
+      bodies: [{ showSavingsBadge: true }, { showSavingsBadge: false }],
+    },
+    {
+      screen: 'payment',
+      url: '/payments/settings',
+      key: 'payment.capture_window_minutes',
+      bodies: [{ captureWindowMinutes: 720 }, { captureWindowMinutes: 1440 }],
+    },
+    {
+      screen: 'shipping',
+      url: '/shipping/settings',
+      key: 'fulfilment.return_window_days',
+      bodies: [{ returnWindowDays: 7 }, { returnWindowDays: 14 }],
+    },
+  ];
+
+  it.each(SCREENS)(
+    '$screen: both answer 200, one row holds the key, and each save has its own audit row',
+    async ({ url, key, bodies }) => {
+      // A key never stored: the seed's row, if it has one, goes first (this file's own database).
+      await prisma.appSetting.deleteMany({ where: { key } });
+
+      // A save reads its keys under their locks (`lockValues`); for a key with no row that is a
+      // lock on the gap, which the other save takes as well. The first is held there until the
+      // second waits to insert into that gap; then the first inserts too: MySQL's deadlock.
+      const held = hold();
+      const real = settingRepository.lockValues.bind(settingRepository);
+      let reads = 0;
+      vi.spyOn(settingRepository, 'lockValues').mockImplementation(async (keys, tx) => {
+        const values = await real(keys, tx);
+        reads += 1;
+        if (reads === 1) {
+          held.reach();
+          await held.released;
+        }
+        return values;
+      });
+
+      const first = save(url, bodies[0]!);
+      const heldFirst = await Promise.race([
+        held.reached.then(() => true),
+        first.then(() => false),
+      ]);
+      expect(heldFirst, 'the first save ended before it read its key').toBe(true);
+      const second = save(url, bodies[1]!);
+      await raceAgainst(held, [second]);
+      const answers = await Promise.all([first, second]);
+
+      expect(
+        answers.map((answer) => answer.status),
+        JSON.stringify(answers.map((answer) => answer.body)),
+      ).toEqual([200, 200]);
+      expect(await prisma.appSetting.count({ where: { key } })).toBe(1);
+      // The deadlock's victim wrote nothing the first time: one row per save, from its request.
+      for (const answer of answers) {
+        const rows = await prisma.auditLog.findMany({
+          where: { requestId: answer.headers['x-request-id'] as string },
+        });
+        expect(rows.map((row) => row.action)).toEqual([
+          expect.stringMatching(/^(SETTING_CHANGED|UPDATE)$/),
+        ]);
+      }
+    },
+  );
 });

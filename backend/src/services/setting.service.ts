@@ -10,6 +10,7 @@ import {
   type StoredSetting,
 } from '../repositories/setting.repository';
 import { jsonColumn } from '../utils/jsonColumn';
+import { retryOnceOnWriteConflict } from '../utils/prismaErrors';
 
 export type PublicSettings = Record<string, JsonValue>;
 export type { SettingRow };
@@ -144,6 +145,10 @@ export const settingService = {
    * `aggregate` names the settings screen that wrote them ('pricing', 'payment', ...), as staff
    * are shown it if the delivery dies. `remove`: optional settings cleared (their rows deleted).
    * `follow`: further work the change calls for (F5), committed with it as outbox rows too.
+   *
+   * A-338 - two first saves of a key with no row each lock its gap (`lockValues`), then both
+   * insert into it: MySQL's deadlock. Its victim was rolled back whole, so it runs once more
+   * (`retryOnceOnWriteConflict`, as the job form since A-294) and updates the row the other wrote.
    */
   async write(
     aggregate: string,
@@ -153,15 +158,19 @@ export const settingService = {
     audit?: SettingsAudit,
   ): Promise<void> {
     if (rows.length === 0 && remove.length === 0) return;
-    await runInTransaction((tx) => this.writeIn(tx, aggregate, rows, remove, follow, audit));
+    await retryOnceOnWriteConflict(() =>
+      runInTransaction((tx) => this.writeIn(tx, aggregate, rows, remove, follow, audit)),
+    );
     await this.invalidate();
   },
 
   /**
    * The same write inside the caller's transaction, for a save that writes other rows with its
    * settings (A-185: the shipping settings' default courier and pickup point). The caller drops
-   * this process's cache once it has committed (`invalidate`). `audit` (A-128): the staff change's
-   * audit row, written here with the stored values before and after, read under the rows' locks.
+   * this process's cache once it has committed (`invalidate`), and runs its transaction once more
+   * when it is a deadlock's victim (A-338, `retryOnceOnWriteConflict`). `audit` (A-128): the staff
+   * change's audit row, written here with the stored values before and after, read under the
+   * rows' locks.
    */
   async writeIn(
     tx: OutboxTx,
