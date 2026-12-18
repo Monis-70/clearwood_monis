@@ -13,11 +13,15 @@ import { browsableSql, liveCollectionWhere } from './storefront.repository';
  * that if nothing it calls fetches one row at a time.
  */
 
-/** A product of a collection or category, with its place in it (A-328). */
-type MemberRow<Group extends 'collectionId' | 'categoryId'> = Record<Group, string> & {
+/**
+ * A product of a collection, with its place in it (A-328). The products of a category are its
+ * page's (A-349: `productQueryService.firstOfCategoryPages`).
+ */
+interface CollectionMemberRow {
+  collectionId: string;
   productId: string;
   position: number;
-};
+}
 
 /** What a block may ask of the testimonials it does not name (its `limit` is at most 24). */
 const MAX_TESTIMONIALS = 200;
@@ -137,7 +141,7 @@ export const cmsHydrationRepository = {
   collectionMembers(collectionIds: string[], perCollection: number, now = new Date()) {
     if (collectionIds.length === 0) return Promise.resolve([]);
 
-    return prisma.$queryRaw<MemberRow<'collectionId'>[]>`
+    return prisma.$queryRaw<CollectionMemberRow[]>`
       SELECT m.collectionId, m.productId, m.position
       FROM (
         SELECT cp.collectionId, cp.productId, cp.position,
@@ -148,23 +152,6 @@ export const cmsHydrationRepository = {
       ) m
       WHERE m.place <= ${Math.max(perCollection, 1)}
       ORDER BY m.collectionId, m.place`;
-  },
-
-  /** A-328 - the same, per category, for the product blocks that draw from a category. */
-  categoryMembers(categoryIds: string[], perCategory: number, now = new Date()) {
-    if (categoryIds.length === 0) return Promise.resolve([]);
-
-    return prisma.$queryRaw<MemberRow<'categoryId'>[]>`
-      SELECT m.categoryId, m.productId, m.position
-      FROM (
-        SELECT pc.categoryId, pc.productId, pc.position,
-          ROW_NUMBER() OVER (PARTITION BY pc.categoryId ORDER BY pc.position, pc.id) AS place
-        FROM ProductCategory pc
-        JOIN Product p ON p.id = pc.productId
-        WHERE pc.categoryId IN (${Prisma.join(categoryIds)}) AND ${browsableSql(now)}
-      ) m
-      WHERE m.place <= ${Math.max(perCategory, 1)}
-      ORDER BY m.categoryId, m.place`;
   },
 
   faqsByIds(ids: string[]) {

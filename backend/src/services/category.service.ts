@@ -48,6 +48,27 @@ export function liveCategoryIds(
   return new Set(rows.filter((row) => isLive(row.id, new Set())).map((row) => row.id));
 }
 
+/**
+ * The live categories at `path` and below: what a category's own listing is scoped to (the
+ * category and its live descendants). Shared by the count refresh (BC-12) and the CMS product
+ * blocks that draw from a category (A-349), which compute it from one read of the tree.
+ */
+export function liveSubtreeIds(
+  rows: Pick<Category, 'id' | 'path'>[],
+  live: Set<string>,
+  path: string,
+): string[] {
+  return rows
+    .filter((row) => live.has(row.id) && (row.path === path || row.path.startsWith(`${path}/`)))
+    .map((row) => row.id);
+}
+
+/** Every category's place in the tree and which of them the storefront shows (one read). */
+export interface LiveCategoryTree {
+  rows: Pick<Category, 'id' | 'parentId' | 'isActive' | 'path' | 'kind'>[];
+  live: Set<string>;
+}
+
 function toNode(row: Category, images: PublicImages): CategoryNode {
   return {
     id: row.id,
@@ -102,6 +123,12 @@ export const categoryService = {
    */
   async liveIds(): Promise<Set<string>> {
     return liveCategoryIds(await categoryRepository.findLiveness());
+  },
+
+  /** `liveIds` with the rows it was judged on, for a caller that also needs subtrees (A-349). */
+  async liveTree(): Promise<LiveCategoryTree> {
+    const rows = await categoryRepository.findLiveness();
+    return { rows, live: liveCategoryIds(rows) };
   },
 
   /** R9 — the storefront's whole category navigation comes from here, never from code. */
@@ -207,10 +234,7 @@ export const categoryService = {
 
     const totals = new Map(counts.map((row) => [row.categoryId, row.total]));
     const live = liveCategoryIds(categories);
-    const liveSubtree = (path: string): string[] =>
-      categories
-        .filter((row) => live.has(row.id) && (row.path === path || row.path.startsWith(`${path}/`)))
-        .map((row) => row.id);
+    const liveSubtree = (path: string): string[] => liveSubtreeIds(categories, live, path);
 
     const listingBase: ListingFilter = {
       now,

@@ -8,7 +8,11 @@ import type { StorefrontListQuery } from '@shared/schemas/storefront';
 
 import type { ListingFilter } from '../../repositories/listing.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
-import { categoryService } from '../../services/category.service';
+import {
+  categoryService,
+  liveSubtreeIds,
+  type LiveCategoryTree,
+} from '../../services/category.service';
 import { AppError } from '../../utils/AppError';
 
 /**
@@ -84,6 +88,33 @@ export async function resolveScope(query: StorefrontListQuery): Promise<Resolved
   }
 
   return scope;
+}
+
+/**
+ * A-349 - the scope `resolveScope` gives `?categorySlug=` (the category and its live
+ * descendants; a rule category also its parent's live subtree, or the whole catalog at the
+ * root), worked out from the tree already read rather than by a query per category. Null for a
+ * category shoppers cannot open: its page is 404.
+ */
+export function scopeFromTree(tree: LiveCategoryTree, categoryId: string): ResolvedScope | null {
+  const category = tree.rows.find((row) => row.id === categoryId);
+  if (!category || !tree.live.has(category.id)) return null;
+
+  const parentPath = category.path.split('/').slice(0, -1).join('/');
+  return {
+    categoryId: category.id,
+    categoryIds: liveSubtreeIds(tree.rows, tree.live, category.path),
+    categoryPath: category.path,
+    categoryKind: category.kind,
+    categoryRule: isRuleCategoryKind(category.kind)
+      ? {
+          kind: category.kind,
+          parentCategoryIds: parentPath ? liveSubtreeIds(tree.rows, tree.live, parentPath) : null,
+        }
+      : null,
+    collectionId: null,
+    brandIds: [],
+  };
 }
 
 export interface ListingFilterOptions {

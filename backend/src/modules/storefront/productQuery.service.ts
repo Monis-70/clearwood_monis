@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import type { ProductSort } from '@shared/enums';
-import type { StorefrontListQuery } from '@shared/schemas/storefront';
+import { storefrontListQuerySchema, type StorefrontListQuery } from '@shared/schemas/storefront';
 import type {
   AppliedFilterDto,
   PricingBasis,
@@ -20,6 +20,7 @@ import {
   storefrontRepository,
   type ProductCardRow,
 } from '../../repositories/storefront.repository';
+import type { LiveCategoryTree } from '../../services/category.service';
 import { AppError } from '../../utils/AppError';
 import { publicImageService } from '../media/publicImage.service';
 import { pricingContextLoader } from '../pricing/pricingContext.loader';
@@ -31,10 +32,11 @@ import {
   buildListingFilter,
   groupValueIdsByAttribute,
   resolveScope,
+  scopeFromTree,
   type ResolvedScope,
 } from './listing.filters';
 import { merchandisingAt, type MerchandisingContext } from './merchandising';
-import { settingsService } from './storefrontSettings.service';
+import { settingsService, type StorefrontSettings } from './storefrontSettings.service';
 
 /**
  * The listing engine.
@@ -120,6 +122,9 @@ function defaultSort(query: StorefrontListQuery, scope: ResolvedScope): ProductS
   if (scope.categoryRule?.kind === 'NEW_ARRIVALS') return 'NEWEST';
   return 'POPULARITY';
 }
+
+/** A page asked for with no shopper filter, no sort and no search (A-349: what a block shows). */
+const UNFILTERED: StorefrontListQuery = storefrontListQuerySchema.parse({});
 
 /** Everything a page and its facets need, resolved once per request before any SQL runs. */
 export interface PreparedListing {
@@ -360,6 +365,49 @@ export const productQueryService = {
 
   async list(query: StorefrontListQuery, identity: ListingIdentity): Promise<ListingPage> {
     return this.page(await this.prepare(query), identity);
+  },
+
+  /**
+   * A-349 - the first `limit` product ids each category's own page lists with no shopper filter,
+   * as `GET /catalog/products?categorySlug=` does: its scope (the live subtree, and a rule
+   * category's fact), the listing's filter (the out-of-stock policy included) and its default
+   * order, for every category in ONE statement (the CMS product blocks that draw from a
+   * category). `tree` is `categoryService.liveTree()`; a category shoppers cannot open has none.
+   */
+  async firstOfCategoryPages(
+    categoryIds: string[],
+    limit: number,
+    context: { tree: LiveCategoryTree; settings: StorefrontSettings; now: Date },
+  ): Promise<Map<string, string[]>> {
+    const { newArrivalSince } = merchandisingAt(context.settings, context.now);
+    const scopes = categoryIds.flatMap((categoryId) => {
+      const scope = scopeFromTree(context.tree, categoryId);
+      if (!scope) return [];
+      return [
+        {
+          scopeId: categoryId,
+          filter: buildListingFilter(UNFILTERED, {
+            scope,
+            valueIdsByAttribute: new Map(),
+            hideOutOfStock: !context.settings.showOutOfStock,
+            now: context.now,
+            newArrivalSince,
+          }),
+          order: {
+            sort: defaultSort(UNFILTERED, scope),
+            collectionId: scope.collectionId,
+            categoryId: scope.categoryId,
+            rankedIds: [],
+          },
+        },
+      ];
+    });
+
+    const byCategory = new Map<string, string[]>();
+    for (const row of await listingRepository.firstOfEach(scopes, limit)) {
+      byCategory.set(row.scopeId, [...(byCategory.get(row.scopeId) ?? []), row.productId]);
+    }
+    return byCategory;
   },
 
   /** The listing index's default-group range for cards shown outside a listing page. */

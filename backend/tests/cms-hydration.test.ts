@@ -8,6 +8,7 @@ import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.s
 import { siteSettingsService } from '../src/modules/cms/content.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
 import { browsableWhere } from '../src/repositories/storefront.repository';
+import { mark } from '../src/utils/uniqueMark';
 
 import { goLive } from './helpers/livePage';
 import { countQueries } from './helpers/queryCounter';
@@ -628,6 +629,14 @@ async function readsOf(slug: string, table: string): Promise<number> {
   return statements.filter((sql) => sql.includes(table)).length;
 }
 
+/** The ids `GET /catalog/products?…` lists, read past the listing cache. */
+async function listedIds(query: string): Promise<string[]> {
+  await catalogCacheService.invalidateStorefront();
+  const response = await request(app).get(`${API}/catalog/products?${query}`);
+  expect(response.status, response.text.slice(0, 300)).toBe(200);
+  return (response.body.data.items as { id: string }[]).map((item) => item.id);
+}
+
 describe('each block reads its own selection, whatever another block holds (A-328)', () => {
   it('renders a second collection block whole however many products the first collection holds, in one read', async () => {
     const products = await browsableIds();
@@ -713,8 +722,15 @@ describe('each block reads its own selection, whatever another block holds (A-32
 
     try {
       const [first, second] = await renderBlocks(both.slug);
-      expect(idsOf(first, 'products')).toEqual(many.slice(0, 8));
-      expect(idsOf(second, 'products')).toEqual(few);
+      // A-349: each block shows its category page's first products, in that page's order.
+      expect(idsOf(first, 'products')).toHaveLength(8);
+      expect(idsOf(first, 'products')).toEqual(
+        await listedIds(`categorySlug=${large!.slug}&limit=8`),
+      );
+      expect([...idsOf(second, 'products')].sort()).toEqual([...few].sort());
+      expect(idsOf(second, 'products')).toEqual(
+        await listedIds(`categorySlug=${small!.slug}&limit=8`),
+      );
 
       const single = await readsOf(one.slug, 'ProductCategory');
       expect(single).toBeGreaterThan(0);
@@ -967,6 +983,126 @@ describe('a block shows only what shoppers can open (A-315 class)', () => {
     } finally {
       await prisma.banner.delete({ where: { id: targeted.id } });
       await catalogCacheService.invalidateCmsBanners();
+    }
+  });
+});
+
+/* ------------------------------- a product block by category lists what its page lists (A-349) */
+
+const DAY = 86_400_000;
+let productsMade = 0;
+
+/** A browsable product with one variant, linked to these categories (the first is primary). */
+async function freshProduct(
+  categoryIds: string[],
+  facts: Partial<Prisma.ProductCreateInput> = {},
+): Promise<string> {
+  productsMade += 1;
+  const key = `block-${RUN}-${productsMade}`;
+  const created = await prisma.product.create({
+    data: {
+      sku: key.toUpperCase(),
+      slug: key,
+      name: `Block product ${productsMade}`,
+      status: 'ACTIVE',
+      visibility: 'PUBLIC',
+      basePricePaise: 25_000_00,
+      publishedAt: new Date(Date.now() - DAY),
+      // Made to order is in stock whatever its variant holds (A-350 makes one that is not).
+      isMadeToOrder: true,
+      ...facts,
+      categories: {
+        create: categoryIds.map((categoryId, index) => ({
+          categoryId,
+          isPrimary: index === 0,
+          primaryMark: mark(index === 0),
+        })),
+      },
+      variants: {
+        create: { sku: `${key.toUpperCase()}-0`, isDefault: true, defaultMark: mark(true) },
+      },
+    },
+    select: { id: true },
+  });
+  return created.id;
+}
+
+describe('a product block by category shows what the category page lists (A-349)', () => {
+  it("shows the first products of the category's page: its live sub-categories' too, each once", async () => {
+    const [sofas, allSofas] = await Promise.all(
+      ['sofas', 'all-sofas'].map((slug) => prisma.category.findUniqueOrThrow({ where: { slug } })),
+    );
+    const sub = (name: string, isActive: boolean) =>
+      prisma.category.create({
+        data: {
+          name: `A-349 ${name}`,
+          slug: `a349-${name}-${RUN}`,
+          path: `${sofas!.path}/a349-${name}-${RUN}`,
+          depth: sofas!.depth + 1,
+          parentId: sofas!.id,
+          position: 990,
+          isActive,
+        },
+      });
+    const shownSub = await sub('shown', true);
+    const hiddenSub = await sub('hidden', false);
+    // The most popular sofas: one in a live sub-category and in All Sofas (twice in the subtree),
+    // and one only in a hidden sub-category, which the page does not list.
+    const first = await freshProduct([shownSub.id, allSofas!.id], { soldCount: 9_000_000 });
+    const unlisted = await freshProduct([hiddenSub.id], { soldCount: 9_900_000 });
+    const page = await livePageWith([
+      { type: 'PRODUCT_GRID', config: { productIds: [], categoryId: sofas!.id, limit: 8 } },
+    ]);
+
+    try {
+      const listed = await listedIds('categorySlug=sofas&limit=8');
+      // G1: Sofas links no product itself; its page lists eight of its sub-categories', ours first.
+      expect(await prisma.productCategory.count({ where: { categoryId: sofas!.id } })).toBe(0);
+      expect(listed).toHaveLength(8);
+      expect(listed[0]).toBe(first);
+      expect(listed).not.toContain(unlisted);
+
+      expect(idsOf((await renderBlocks(page.slug))[0], 'products')).toEqual(listed);
+    } finally {
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.product.deleteMany({ where: { id: { in: [first, unlisted] } } });
+      await prisma.category.deleteMany({ where: { id: { in: [shownSub.id, hiddenSub.id] } } });
+    }
+  });
+
+  it("shows a rule category's products by its fact, in its page's order (New Arrivals newest first)", async () => {
+    const [fabric, arrivals, special] = await Promise.all(
+      ['fabric-sofas', 'new-arrivals', 'special-collection-sofas'].map((slug) =>
+        prisma.category.findUniqueOrThrow({ where: { slug } }),
+      ),
+    );
+    // G1: the two kinds whose page admits products by a fact as well as by a link.
+    expect([arrivals!.kind, special!.kind]).toEqual(['NEW_ARRIVALS', 'SPECIAL_COLLECTION']);
+    // Neither is linked to the rule category that lists it: the newest product of the catalog, and
+    // the most popular special-collection product under Sofas, Special Collection's parent.
+    const newest = await freshProduct([fabric!.id], { publishedAt: new Date(Date.now() - 60_000) });
+    const specialOne = await freshProduct([fabric!.id], {
+      isSpecialCollection: true,
+      soldCount: 9_000_000,
+      publishedAt: new Date(Date.UTC(2026, 0, 1)),
+    });
+    const page = await livePageWith([
+      { type: 'PRODUCT_CAROUSEL', config: { productIds: [], categoryId: arrivals!.id, limit: 8 } },
+      { type: 'PRODUCT_GRID', config: { productIds: [], categoryId: special!.id, limit: 8 } },
+    ]);
+
+    try {
+      const arrivalsListed = await listedIds('categorySlug=new-arrivals&limit=8');
+      const specialListed = await listedIds('categorySlug=special-collection-sofas&limit=8');
+      expect(arrivalsListed[0]).toBe(newest);
+      expect(specialListed[0]).toBe(specialOne);
+
+      const [byArrivals, bySpecial] = await renderBlocks(page.slug);
+      expect(idsOf(byArrivals, 'products')).toEqual(arrivalsListed);
+      expect(idsOf(bySpecial, 'products')).toEqual(specialListed);
+    } finally {
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.product.deleteMany({ where: { id: { in: [newest, specialOne] } } });
     }
   });
 });

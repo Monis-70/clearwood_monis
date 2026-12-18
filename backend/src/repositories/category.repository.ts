@@ -57,11 +57,14 @@ export const categoryRepository = {
     return prisma.category.findMany({ where: { slug: { in: slugs }, ...notDeleted } });
   },
 
-  /** Just enough of every live-or-not row to work out which categories the storefront shows. */
-  findLiveness(): Promise<Pick<Category, 'id' | 'parentId' | 'isActive'>[]> {
+  /**
+   * Just enough of every live-or-not row to work out which categories the storefront shows, and
+   * (A-349) what each one's own listing is scoped to: its path and its kind.
+   */
+  findLiveness(): Promise<Pick<Category, 'id' | 'parentId' | 'isActive' | 'path' | 'kind'>[]> {
     return prisma.category.findMany({
       where: notDeleted,
-      select: { id: true, parentId: true, isActive: true },
+      select: { id: true, parentId: true, isActive: true, path: true, kind: true },
     });
   },
 

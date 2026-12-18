@@ -21,8 +21,9 @@ import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { publicImageService } from '../media/publicImage.service';
 import { toProductCard } from '../storefront/card.mapper';
-import { loadMerchandising } from '../storefront/merchandising';
+import { merchandisingAt } from '../storefront/merchandising';
 import { productQueryService } from '../storefront/productQuery.service';
+import { settingsService } from '../storefront/storefrontSettings.service';
 
 import { bannerService } from './banner.service';
 import { cmsCacheService } from './cmsCache.service';
@@ -165,6 +166,10 @@ export const pageRendererService = {
   async hydrate(page: RenderablePage, options: RenderOptions = {}): Promise<RenderedPage> {
     const now = clock.now();
     const device = options.device ?? 'DESKTOP';
+    // The catalog's storefront settings, cached (R8): the cards' badges and new-arrival window,
+    // and what a product block drawing from a category lists (A-349), as the listings read them.
+    const settings = await settingsService.read();
+    const merchandising = merchandisingAt(settings, now);
 
     /* Phase 0 — decide which blocks are in play at all. */
     const live = page.blocks.filter((block) => {
@@ -284,13 +289,30 @@ export const pageRendererService = {
      * Phase 2 — membership lookups (product ids before cards), and the rows blocks show directly,
      * whose own media ids (icons, banners, avatars, logos, store photos) must reach the one media
      * query below.
+     *
+     * A category under a deactivated parent is not live even though its own row is active; and a
+     * product block drawing from a category shows the first products that category's own page
+     * lists (A-349: its live subtree, a rule category's fact, the page's order), worked out from
+     * the same one read of the tree, in one statement for every such category.
      */
+    const categoryReads = async () => {
+      if (want.categories.size === 0 && want.memberCategories.size === 0) {
+        return { liveCategories: new Set<string>(), byCategory: new Map<string, string[]>() };
+      }
+      const tree = await categoryService.liveTree();
+      const byCategory = await productQueryService.firstOfCategoryPages(
+        [...want.memberCategories],
+        want.perCategory,
+        { tree, settings, now },
+      );
+      return { liveCategories: tree.live, byCategory };
+    };
+
     const [
       collectionMembers,
-      categoryMembers,
+      { liveCategories, byCategory },
       categoryRows,
       collections,
-      liveCategories,
       firstTestimonials,
       namedTestimonials,
       stores,
@@ -298,13 +320,9 @@ export const pageRendererService = {
       banners,
     ] = await Promise.all([
       cmsHydrationRepository.collectionMembers([...want.collections], want.perCollection, now),
-      cmsHydrationRepository.categoryMembers([...want.memberCategories], want.perCategory, now),
+      categoryReads(),
       cmsHydrationRepository.categoriesByIds([...want.categories]),
       cmsHydrationRepository.collectionsByIds([...want.collections], now),
-      // A category under a deactivated parent is not live even though its own row is active.
-      want.categories.size > 0 || want.memberCategories.size > 0
-        ? categoryService.liveIds()
-        : Promise.resolve(new Set<string>()),
       cmsHydrationRepository.testimonials(want.testimonialLimit),
       cmsHydrationRepository.testimonialsByIds([...want.testimonialIds]),
       want.needsStores ? cmsHydrationRepository.stores() : Promise.resolve([]),
@@ -329,8 +347,8 @@ export const pageRendererService = {
     /*
      * A-315 class: a block shows the products of a collection or a category only while shoppers
      * can open it, by the predicates of its own page (which answers 404 otherwise): a collection
-     * deleted, switched off or outside its window, a category hidden or under a hidden parent,
-     * shows none.
+     * deleted, switched off or outside its window shows none (and a category hidden or under a
+     * hidden parent lists none above).
      */
     const liveCollections = new Set(collections.map((row) => row.id));
 
@@ -340,14 +358,6 @@ export const pageRendererService = {
       const list = byCollection.get(row.collectionId) ?? [];
       if (list.length < want.perCollection) list.push(row.productId);
       byCollection.set(row.collectionId, list);
-    }
-
-    const byCategory = new Map<string, string[]>();
-    for (const row of categoryMembers) {
-      if (!liveCategories.has(row.categoryId)) continue;
-      const list = byCategory.get(row.categoryId) ?? [];
-      if (list.length < want.perCategory) list.push(row.productId);
-      byCategory.set(row.categoryId, list);
     }
 
     for (const ids of [...byCollection.values(), ...byCategory.values()]) {
@@ -369,10 +379,9 @@ export const pageRendererService = {
 
     const categories = categoryRows.filter((row) => liveCategories.has(row.id));
 
-    const [displayPrices, pricingBasis, merchandising, swatchImages] = await Promise.all([
+    const [displayPrices, pricingBasis, swatchImages] = await Promise.all([
       productQueryService.resolveDisplayPrices(cards as ProductCardRow[], identity),
       productQueryService.pricingBasis(identity.customerId),
-      loadMerchandising(now),
       publicImageService.swatchesForCards(cards as ProductCardRow[]),
     ]);
 

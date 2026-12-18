@@ -289,6 +289,32 @@ export const listingRepository = {
   },
 
   /**
+   * A-349 - the first `limit` product ids of each scope's listing, as `page` would answer its
+   * first page (the same `where` and order, `id` last), for every scope in ONE statement: each
+   * scope is numbered by its own filter and order, and the rows come back by scope, in order.
+   */
+  async firstOfEach(
+    scopes: { scopeId: string; filter: ListingFilter; order: ListingOrder }[],
+    limit: number,
+  ): Promise<{ scopeId: string; productId: string }[]> {
+    if (scopes.length === 0) return [];
+
+    const branches = scopes.map(({ scopeId, filter, order }) => {
+      const { joins, keys } = orderBy(order);
+      return sql`SELECT ${scopeId} AS scopeId, p.id AS productId,
+          ROW_NUMBER() OVER (ORDER BY ${keys}, p.id ASC) AS place
+        FROM ${FROM} ${joins}
+        WHERE ${where(filter)}`;
+    });
+
+    return prisma.$queryRaw<{ scopeId: string; productId: string }[]>`
+      SELECT u.scopeId AS scopeId, u.productId AS productId
+      FROM (${Prisma.join(branches, ' UNION ALL ')}) u
+      WHERE u.place <= ${Math.max(limit, 1)}
+      ORDER BY u.scopeId, u.place`;
+  },
+
+  /**
    * BC-12 - what each scope's listing would total, for many scopes in ONE statement: the distinct
    * products linked to any of a scope's categories that pass `base` (the listing's own predicates;
    * `base` carries no category scope of its own). A scope with no categories, or none of whose

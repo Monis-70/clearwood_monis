@@ -20,6 +20,11 @@ Accept: application/json
 ### it names, however large another block's collection or visibility is. Still one read per kind.
 ### A block shows nothing of a collection or category whose own page does not open (deleted,
 ### switched off, outside its window, or a category under a hidden parent): A-315's class.
+### A-349 - a block drawing from a category shows the first products that category's own page
+### lists (GET /catalog/products?categorySlug=…): its live sub-categories' products too, each once,
+### and a New Arrivals, Special Collection or Make your own category's by its fact, in the page's
+### default order (most popular first; newest first for New Arrivals). Compare a block by `sofas`
+### with GET {{api}}/catalog/products?categorySlug=sofas&limit=8
 GET {{api}}/content/home?device=ALL
 Accept: application/json
 
