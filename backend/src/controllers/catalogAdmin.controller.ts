@@ -204,13 +204,12 @@ export const adminAttributeController = {
     paginated(res, page.items, page);
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async createGroup(req: Request, res: Response): Promise<void> {
-    const group = await attributeAdminService.createGroup(req.body as AttributeGroupCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'AttributeGroup',
-      entityId: group.id,
-    });
+    const group = await attributeAdminService.createGroup(
+      req.body as AttributeGroupCreateInput,
+      staffActor(req),
+    );
     ok(res, group, null, 201);
   },
 
@@ -219,24 +218,14 @@ export const adminAttributeController = {
     const group = await attributeAdminService.updateGroup(
       id,
       req.body as AttributeGroupUpdateInput,
+      staffActor(req),
     );
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'AttributeGroup',
-      entityId: id,
-    });
     ok(res, group);
   },
 
   async removeGroup(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await attributeAdminService.removeGroup(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'AttributeGroup',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await attributeAdminService.removeGroup(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -250,41 +239,31 @@ export const adminAttributeController = {
   },
 
   async create(req: Request, res: Response): Promise<void> {
-    const attribute = await attributeAdminService.create(req.body as AttributeCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Attribute',
-      entityId: attribute.id,
-      meta: { code: attribute.code },
-    });
+    const attribute = await attributeAdminService.create(
+      req.body as AttributeCreateInput,
+      staffActor(req),
+    );
     ok(res, attribute, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const attribute = await attributeAdminService.update(id, req.body as AttributeUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Attribute',
-      entityId: id,
-    });
+    const attribute = await attributeAdminService.update(
+      id,
+      req.body as AttributeUpdateInput,
+      staffActor(req),
+    );
     ok(res, attribute);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await attributeAdminService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Attribute',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await attributeAdminService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
-    const count = await attributeAdminService.reorder(req.body as ReorderInput);
+    const count = await attributeAdminService.reorder(req.body as ReorderInput, staffActor(req));
     ok(res, { reordered: count });
   },
 
@@ -293,13 +272,8 @@ export const adminAttributeController = {
     const value = await attributeAdminService.createValue(
       id,
       req.body as AttributeValueCreateInput,
+      staffActor(req),
     );
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'AttributeValue',
-      entityId: value.id,
-      meta: { attributeId: id, code: value.code },
-    });
     ok(res, value, null, 201);
   },
 
@@ -308,24 +282,14 @@ export const adminAttributeController = {
     const value = await attributeAdminService.updateValue(
       valueId,
       req.body as AttributeValueUpdateInput,
+      staffActor(req),
     );
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'AttributeValue',
-      entityId: valueId,
-    });
     ok(res, value);
   },
 
   async removeValue(req: Request, res: Response): Promise<void> {
     const { valueId } = req.params as unknown as { valueId: string };
-    await attributeAdminService.removeValue(valueId);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'AttributeValue',
-      entityId: valueId,
-      severity: 'WARNING',
-    });
+    await attributeAdminService.removeValue(valueId, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -344,25 +308,14 @@ export const adminAttributeController = {
     const link = await attributeAdminService.upsertCategoryAttribute(
       id,
       req.body as CategoryAttributeUpsertInput,
+      staffActor(req),
     );
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'CategoryAttribute',
-      entityId: link.id,
-      meta: { categoryId: id, attributeId: link.attributeId },
-    });
     ok(res, link, null, 201);
   },
 
   async detachFromCategory(req: Request, res: Response): Promise<void> {
     const { id, attributeId } = req.params as unknown as { id: string; attributeId: string };
-    await attributeAdminService.removeCategoryAttribute(id, attributeId);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'CategoryAttribute',
-      entityId: null,
-      meta: { categoryId: id, attributeId },
-    });
+    await attributeAdminService.removeCategoryAttribute(id, attributeId, staffActor(req));
     ok(res, { detached: true });
   },
 };

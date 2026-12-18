@@ -511,7 +511,249 @@ const categoryWrites: TableEntry[] = [
   }),
 ];
 
-const ADMIN_WRITES: TableEntry[] = [...brandWrites, ...taxClassWrites, ...categoryWrites];
+/* ---------------------------------------------------------------------- catalog: attributes */
+
+/** An UPPER_SNAKE_CASE code no other case uses. */
+function upperCode(prefix: string): string {
+  sequence += 1;
+  return `${prefix}_${TAG.toUpperCase()}_${sequence}`;
+}
+
+async function attributeRow() {
+  const name = unique('Audit Attribute');
+  return prisma.attribute.create({
+    data: { code: upperCode('AA'), name, inputType: 'SELECT' },
+  });
+}
+
+const attributeWrites: TableEntry[] = [
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/attribute-groups',
+    setup: async () => ({ name: unique('Audit Group'), code: upperCode('AG') }),
+    send: ({ name, code }) => as.post('/catalog/attribute-groups', { name, code }),
+    status: 201,
+    probe: ({ code }) => prisma.attributeGroup.count({ where: { code } }),
+    row: {
+      action: 'CREATE',
+      entity: 'AttributeGroup',
+      id: (_ctx, data) => String(data.id),
+      label: ({ name }) => name,
+    },
+  }),
+  writeCase({
+    route: 'PATCH /api/v1/admin/catalog/attribute-groups/{id}',
+    setup: async () => {
+      const name = unique('Audit Group');
+      const group = await prisma.attributeGroup.create({ data: { name, code: upperCode('AG') } });
+      return { id: group.id, renamed: `${name} renamed` };
+    },
+    send: ({ id, renamed }) => as.patch(`/catalog/attribute-groups/${id}`, { name: renamed }),
+    probe: ({ id }) =>
+      prisma.attributeGroup.findUniqueOrThrow({ where: { id }, select: { name: true } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'AttributeGroup',
+      id: ({ id }) => id,
+      label: ({ renamed }) => renamed,
+      changed: ['name'],
+    },
+  }),
+  writeCase({
+    route: 'DELETE /api/v1/admin/catalog/attribute-groups/{id}',
+    setup: async () => {
+      const name = unique('Audit Group');
+      const group = await prisma.attributeGroup.create({ data: { name, code: upperCode('AG') } });
+      return { id: group.id, name };
+    },
+    send: ({ id }) => as.delete(`/catalog/attribute-groups/${id}`),
+    probe: ({ id }) => prisma.attributeGroup.count({ where: { id } }),
+    row: {
+      action: 'DELETE',
+      entity: 'AttributeGroup',
+      id: ({ id }) => id,
+      label: ({ name }) => name,
+    },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/attributes',
+    setup: async () => ({ name: unique('Audit Attribute'), code: upperCode('AA') }),
+    send: ({ name, code }) => as.post('/catalog/attributes', { name, code, inputType: 'SELECT' }),
+    status: 201,
+    probe: ({ code }) => prisma.attribute.count({ where: { code } }),
+    row: {
+      action: 'CREATE',
+      entity: 'Attribute',
+      id: (_ctx, data) => String(data.id),
+      label: ({ name }) => name,
+    },
+  }),
+  writeCase({
+    route: 'PATCH /api/v1/admin/catalog/attributes/{id}',
+    setup: async () => {
+      const attribute = await attributeRow();
+      return {
+        id: attribute.id,
+        version: attribute.version,
+        renamed: `${attribute.name} renamed`,
+      };
+    },
+    send: ({ id, version, renamed }) =>
+      as.patch(`/catalog/attributes/${id}`, { name: renamed, isComparable: true, version }),
+    probe: ({ id }) =>
+      prisma.attribute.findUniqueOrThrow({
+        where: { id },
+        select: { name: true, isComparable: true },
+      }),
+    row: {
+      action: 'UPDATE',
+      entity: 'Attribute',
+      id: ({ id }) => id,
+      label: ({ renamed }) => renamed,
+      changed: ['name', 'isComparable'],
+    },
+  }),
+  writeCase({
+    route: 'DELETE /api/v1/admin/catalog/attributes/{id}',
+    setup: async () => {
+      const attribute = await attributeRow();
+      return { id: attribute.id, name: attribute.name };
+    },
+    send: ({ id }) => as.delete(`/catalog/attributes/${id}`),
+    probe: ({ id }) =>
+      prisma.attribute.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+    row: { action: 'DELETE', entity: 'Attribute', id: ({ id }) => id, label: ({ name }) => name },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/attributes/reorder',
+    setup: async () => {
+      const attribute = await attributeRow();
+      return { id: attribute.id, name: attribute.name };
+    },
+    send: ({ id }) => as.post('/catalog/attributes/reorder', { items: [{ id, position: 9 }] }),
+    probe: ({ id }) =>
+      prisma.attribute.findUniqueOrThrow({ where: { id }, select: { position: true } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'Attribute',
+      id: ({ id }) => id,
+      label: ({ name }) => name,
+      changed: ['position'],
+    },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/attributes/{id}/values',
+    setup: async () => {
+      const attribute = await attributeRow();
+      return { id: attribute.id, code: upperCode('AV'), label: unique('Audit Value') };
+    },
+    send: ({ id, code, label }) => as.post(`/catalog/attributes/${id}/values`, { code, label }),
+    status: 201,
+    probe: ({ id, code }) => prisma.attributeValue.count({ where: { attributeId: id, code } }),
+    row: {
+      action: 'CREATE',
+      entity: 'AttributeValue',
+      id: (_ctx, data) => String(data.id),
+      label: ({ label }) => label,
+    },
+  }),
+  writeCase({
+    route: 'PATCH /api/v1/admin/catalog/attribute-values/{valueId}',
+    setup: async () => {
+      const attribute = await attributeRow();
+      const label = unique('Audit Value');
+      const value = await prisma.attributeValue.create({
+        data: { attributeId: attribute.id, code: upperCode('AV'), label },
+      });
+      return { id: value.id, version: value.version, relabelled: `${label} renamed` };
+    },
+    send: ({ id, version, relabelled }) =>
+      as.patch(`/catalog/attribute-values/${id}`, { label: relabelled, version }),
+    probe: ({ id }) =>
+      prisma.attributeValue.findUniqueOrThrow({ where: { id }, select: { label: true } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'AttributeValue',
+      id: ({ id }) => id,
+      label: ({ relabelled }) => relabelled,
+      changed: ['label'],
+    },
+  }),
+  writeCase({
+    route: 'DELETE /api/v1/admin/catalog/attribute-values/{valueId}',
+    setup: async () => {
+      const attribute = await attributeRow();
+      const label = unique('Audit Value');
+      const value = await prisma.attributeValue.create({
+        data: { attributeId: attribute.id, code: upperCode('AV'), label },
+      });
+      return { id: value.id, label };
+    },
+    send: ({ id }) => as.delete(`/catalog/attribute-values/${id}`),
+    probe: ({ id }) =>
+      prisma.attributeValue.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+    row: {
+      action: 'DELETE',
+      entity: 'AttributeValue',
+      id: ({ id }) => id,
+      label: ({ label }) => label,
+    },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/categories/{id}/attributes',
+    setup: async () => {
+      const category = await rootCategory();
+      const attribute = await attributeRow();
+      return {
+        categoryId: category.id,
+        attributeId: attribute.id,
+        label: `${attribute.name} in ${category.name}`,
+      };
+    },
+    send: ({ categoryId, attributeId }) =>
+      as.post(`/catalog/categories/${categoryId}/attributes`, { attributeId, isRequired: true }),
+    status: 201,
+    probe: ({ categoryId, attributeId }) =>
+      prisma.categoryAttribute.count({ where: { categoryId, attributeId } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'CategoryAttribute',
+      id: (_ctx, data) => String(data.id),
+      label: ({ label }) => label,
+    },
+  }),
+  writeCase({
+    route: 'DELETE /api/v1/admin/catalog/categories/{id}/attributes/{attributeId}',
+    setup: async () => {
+      const category = await rootCategory();
+      const attribute = await attributeRow();
+      const link = await prisma.categoryAttribute.create({
+        data: { categoryId: category.id, attributeId: attribute.id },
+      });
+      return {
+        categoryId: category.id,
+        attributeId: attribute.id,
+        linkId: link.id,
+        label: `${attribute.name} in ${category.name}`,
+      };
+    },
+    send: ({ categoryId, attributeId }) =>
+      as.delete(`/catalog/categories/${categoryId}/attributes/${attributeId}`),
+    probe: ({ linkId }) => prisma.categoryAttribute.count({ where: { id: linkId } }),
+    row: {
+      action: 'DELETE',
+      entity: 'CategoryAttribute',
+      id: ({ linkId }) => linkId,
+      label: ({ label }) => label,
+    },
+  }),
+];
+
+const ADMIN_WRITES: TableEntry[] = [
+  ...brandWrites,
+  ...taxClassWrites,
+  ...categoryWrites,
+  ...attributeWrites,
+];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
   it.each(ADMIN_WRITES.map((entry) => [entry.route, entry] as const))(

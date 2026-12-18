@@ -23,9 +23,11 @@ import {
   skipTake,
   type PageResult,
 } from '../../repositories/helpers';
+import { rowLockRepository } from '../../repositories/rowLock.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { categoryAttributeService } from '../../services/categoryAttribute.service';
 import { AppError } from '../../utils/AppError';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -88,7 +90,10 @@ export const attributeAdminService = {
     return pageResult(items, total, query);
   },
 
-  async createGroup(input: AttributeGroupCreateInput): Promise<AttributeGroup> {
+  async createGroup(
+    input: AttributeGroupCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AttributeGroup> {
     const clash = await prisma.attributeGroup.count({ where: { code: input.code } });
     if (clash > 0) {
       throw AppError.conflict('That group code is already in use', {
@@ -97,9 +102,17 @@ export const attributeAdminService = {
       });
     }
 
-    // A-129: every attribute write commits with what it announces (`catalogOutbox.attributes`).
+    // A-129: every attribute write commits with what it announces (`catalogOutbox.attributes`);
+    // A-128: and with its audit row.
     const group = await runInTransaction(async (tx) => {
       const created = await tx.attributeGroup.create({ data: input });
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'AttributeGroup',
+        entityId: created.id,
+        entityLabel: created.name,
+        actor,
+      });
       await catalogOutbox.attributes(tx, { type: 'AttributeGroup', id: created.id }, 'structure');
       return created;
     });
@@ -107,11 +120,26 @@ export const attributeAdminService = {
     return group;
   },
 
-  async updateGroup(id: string, input: AttributeGroupUpdateInput): Promise<AttributeGroup> {
+  async updateGroup(
+    id: string,
+    input: AttributeGroupUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AttributeGroup> {
     const existing = await prisma.attributeGroup.findUnique({ where: { id } });
     if (!existing) throw AppError.notFound('Attribute group not found', { id });
     const group = await runInTransaction(async (tx) => {
+      // A-128 (S3): a group has no version, so its "before" is read under the row's lock.
+      await rowLockRepository.lock(tx, 'AttributeGroup', id);
+      const before = await tx.attributeGroup.findUniqueOrThrow({ where: { id } });
       const updated = await tx.attributeGroup.update({ where: { id }, data: input });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'AttributeGroup',
+        entityId: id,
+        entityLabel: updated.name,
+        actor,
+        changes: auditService.recordChanges(before, updated),
+      });
       await catalogOutbox.attributes(tx, { type: 'AttributeGroup', id }, 'structure');
       return updated;
     });
@@ -119,7 +147,7 @@ export const attributeAdminService = {
     return group;
   },
 
-  async removeGroup(id: string): Promise<void> {
+  async removeGroup(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const attached = await prisma.attribute.count({ where: { groupId: id, ...notDeleted } });
     if (attached > 0) {
       throw new AppError(409, 'ATTRIBUTE_GROUP_IN_USE', 'This group still has attributes', {
@@ -128,7 +156,16 @@ export const attributeAdminService = {
       });
     }
     await runInTransaction(async (tx) => {
-      await tx.attributeGroup.delete({ where: { id } });
+      const removed = await tx.attributeGroup.delete({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'AttributeGroup',
+        entityId: id,
+        entityLabel: removed.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: removed.code },
+      });
       await catalogOutbox.attributes(tx, { type: 'AttributeGroup', id }, 'structure');
     });
     await catalogCacheService.invalidateAttributes();
@@ -177,7 +214,10 @@ export const attributeAdminService = {
     return attribute;
   },
 
-  async create(input: AttributeCreateInput): Promise<AttributeWithValues> {
+  async create(
+    input: AttributeCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AttributeWithValues> {
     const clash = await prisma.attribute.count({ where: { code: input.code } });
     if (clash > 0) {
       throw AppError.conflict('That attribute code is already in use', {
@@ -194,7 +234,15 @@ export const attributeAdminService = {
           unit: input.unit ?? null,
           helpText: input.helpText ?? null,
         },
-        select: { id: true },
+        select: { id: true, name: true, code: true },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'Attribute',
+        entityId: row.id,
+        entityLabel: row.name,
+        actor,
+        meta: { code: row.code },
       });
       await catalogOutbox.attributes(tx, { type: 'Attribute', id: row.id }, 'structure');
       return row;
@@ -204,7 +252,11 @@ export const attributeAdminService = {
     return this.get(created.id);
   },
 
-  async update(id: string, input: AttributeUpdateInput): Promise<AttributeWithValues> {
+  async update(
+    id: string,
+    input: AttributeUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AttributeWithValues> {
     const existing = await this.get(id);
     const { version, ...rest } = input;
 
@@ -239,7 +291,18 @@ export const attributeAdminService = {
     }
 
     await runInTransaction(async (tx) => {
+      // A-128: the attribute as this transaction found it (its version makes it the one replaced).
+      const before = await tx.attribute.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.attribute, 'Attribute', id, version, data);
+      const after = await tx.attribute.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Attribute',
+        entityId: id,
+        entityLabel: after.name,
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
       await catalogOutbox.attributes(tx, { type: 'Attribute', id }, id);
     });
     await catalogCacheService.invalidateAttributes();
@@ -247,8 +310,8 @@ export const attributeAdminService = {
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    const attribute = await this.get(id);
     const usage = await attributeUsage(id);
 
     if (totalUsage(usage) > 0) {
@@ -263,15 +326,43 @@ export const attributeAdminService = {
         where: { id },
         data: { deletedAt: new Date(), isActive: false },
       });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'Attribute',
+        entityId: id,
+        entityLabel: attribute.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: attribute.code },
+      });
       await catalogOutbox.attributes(tx, { type: 'Attribute', id }, id);
     });
     await catalogCacheService.invalidateAttributes();
   },
 
-  async reorder(input: ReorderInput): Promise<number> {
+  /** A-128: each attribute it moves commits with its own audit row (its position, before and after). */
+  async reorder(input: ReorderInput, actor: StatusActor = SYSTEM_ACTOR): Promise<number> {
     await runInTransaction(async (tx) => {
+      const before = new Map(
+        (
+          await tx.attribute.findMany({ where: { id: { in: input.items.map((item) => item.id) } } })
+        ).map((row) => [row.id, row]),
+      );
       for (const item of input.items) {
         await tx.attribute.update({ where: { id: item.id }, data: { position: item.position } });
+        const row = before.get(item.id);
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Attribute',
+          entityId: item.id,
+          entityLabel: row?.name ?? null,
+          actor,
+          changes: auditService.diff(
+            { position: row?.position ?? null },
+            { position: item.position },
+          ),
+          meta: { reordered: input.items.length },
+        });
       }
       await catalogOutbox.attributes(tx, { type: 'Attribute', id: 'reorder' }, 'structure');
     });
@@ -284,6 +375,7 @@ export const attributeAdminService = {
   async createValue(
     attributeId: string,
     input: AttributeValueCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<AttributeValue> {
     await this.get(attributeId);
 
@@ -311,6 +403,14 @@ export const attributeAdminService = {
           isActive: input.isActive,
         },
       });
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'AttributeValue',
+        entityId: created.id,
+        entityLabel: created.label,
+        actor,
+        meta: { attributeId, code: created.code },
+      });
       await catalogOutbox.attributes(tx, { type: 'AttributeValue', id: created.id }, 'structure');
       return created;
     });
@@ -328,7 +428,11 @@ export const attributeAdminService = {
     return value;
   },
 
-  async updateValue(id: string, input: AttributeValueUpdateInput): Promise<AttributeValue> {
+  async updateValue(
+    id: string,
+    input: AttributeValueUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AttributeValue> {
     const existing = await prisma.attributeValue.findFirst({ where: { id, ...notDeleted } });
     if (!existing) throw AppError.notFound('Attribute value not found', { id });
 
@@ -338,11 +442,22 @@ export const attributeAdminService = {
       if (value !== undefined) data[key] = value;
     }
 
-    await runInTransaction(async (tx) => {
+    const updated = await runInTransaction(async (tx) => {
+      // A-128: the value as this transaction found it (its version makes it the one replaced).
+      const before = await tx.attributeValue.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.attributeValue, 'AttributeValue', id, version, data);
+      const after = await tx.attributeValue.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'AttributeValue',
+        entityId: id,
+        entityLabel: after.label,
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
       await catalogOutbox.attributes(tx, { type: 'AttributeValue', id }, existing.attributeId);
+      return after;
     });
-    const updated = await prisma.attributeValue.findUniqueOrThrow({ where: { id } });
 
     if (updated.swatchMediaId !== existing.swatchMediaId) {
       if (existing.swatchMediaId) {
@@ -367,7 +482,7 @@ export const attributeAdminService = {
     return updated;
   },
 
-  async removeValue(id: string): Promise<void> {
+  async removeValue(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const existing = await prisma.attributeValue.findFirst({ where: { id, ...notDeleted } });
     if (!existing) throw AppError.notFound('Attribute value not found', { id });
 
@@ -383,6 +498,15 @@ export const attributeAdminService = {
       await tx.attributeValue.update({
         where: { id },
         data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'AttributeValue',
+        entityId: id,
+        entityLabel: existing.label,
+        severity: 'WARNING',
+        actor,
+        meta: { attributeId: existing.attributeId, code: existing.code },
       });
       await catalogOutbox.attributes(tx, { type: 'AttributeValue', id }, 'structure');
     });
@@ -419,7 +543,11 @@ export const attributeAdminService = {
   },
 
   /** Attaches an attribute to a category, or overrides its flags for that category. */
-  async upsertCategoryAttribute(categoryId: string, input: CategoryAttributeUpsertInput) {
+  async upsertCategoryAttribute(
+    categoryId: string,
+    input: CategoryAttributeUpsertInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ) {
     const [category, attribute] = await Promise.all([
       prisma.category.findFirst({ where: { id: categoryId, ...notDeleted } }),
       prisma.attribute.findFirst({ where: { id: input.attributeId, ...notDeleted } }),
@@ -428,6 +556,9 @@ export const attributeAdminService = {
     if (!attribute) throw AppError.notFound('Attribute not found', { id: input.attributeId });
 
     const link = await runInTransaction(async (tx) => {
+      const before = await tx.categoryAttribute.findUnique({
+        where: { categoryId_attributeId: { categoryId, attributeId: input.attributeId } },
+      });
       const written = await tx.categoryAttribute.upsert({
         where: { categoryId_attributeId: { categoryId, attributeId: input.attributeId } },
         update: {
@@ -447,6 +578,16 @@ export const attributeAdminService = {
           position: input.position ?? attribute.position,
         },
       });
+      // A-128: the link commits with its audit row, named for the attribute and its category.
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'CategoryAttribute',
+        entityId: written.id,
+        entityLabel: `${attribute.name} in ${category.name}`,
+        actor,
+        changes: before ? auditService.recordChanges(before, written) : null,
+        meta: { categoryId, attributeId: input.attributeId, attached: before === null },
+      });
       await catalogOutbox.attributes(tx, { type: 'Category', id: categoryId }, 'structure');
       return written;
     });
@@ -455,7 +596,11 @@ export const attributeAdminService = {
     return link;
   },
 
-  async removeCategoryAttribute(categoryId: string, attributeId: string): Promise<void> {
+  async removeCategoryAttribute(
+    categoryId: string,
+    attributeId: string,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<void> {
     const variantsUsing = await prisma.variantAttributeValue.count({
       where: { attributeId, variant: { product: { categories: { some: { categoryId } } } } },
     });
@@ -470,7 +615,25 @@ export const attributeAdminService = {
     }
 
     await runInTransaction(async (tx) => {
+      const link = await tx.categoryAttribute.findUnique({
+        where: { categoryId_attributeId: { categoryId, attributeId } },
+        include: {
+          attribute: { select: { name: true } },
+          category: { select: { name: true } },
+        },
+      });
       await tx.categoryAttribute.deleteMany({ where: { categoryId, attributeId } });
+      if (link) {
+        await auditService.recordActionIn(tx, {
+          action: 'DELETE',
+          entity: 'CategoryAttribute',
+          entityId: link.id,
+          entityLabel: `${link.attribute.name} in ${link.category.name}`,
+          severity: 'WARNING',
+          actor,
+          meta: { categoryId, attributeId },
+        });
+      }
       await catalogOutbox.attributes(tx, { type: 'Category', id: categoryId }, 'structure');
     });
     await catalogCacheService.invalidateAttributes();
