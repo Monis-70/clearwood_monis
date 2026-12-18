@@ -565,7 +565,11 @@ registry.registerPath({
     'were). A confirmed order\u2019s sold units go back on ' +
     'sale with the status, once, with one CANCELLATION ledger row each (A-039). A paid order also ' +
     'gets a Refund row in REQUESTED for what is still refundable; executing that refund is Prompt ' +
-    '9B. A-036: that refund is built by the refund calculator from the units, the delivery charge ' +
+    '9B. A-337: that refund is raised in the cancel\u2019s own transaction, so the cancel, its ' +
+    'refund and their audit rows commit together or not at all: a 5xx changed nothing, and the ' +
+    'same cancel may be sent again. The holds are given back after the commit; one that cannot ' +
+    'be at once is left to reconciliation, and the cancel is still answered. ' +
+    'A-036: that refund is built by the refund calculator from the units, the delivery charge ' +
     'and the rounding still refundable (refunds in flight keep what they claimed), so its credit ' +
     'note reverses the tax the invoice charged. The status moves before any hold is released: if ' +
     'a payment was captured for an unpaid order a moment earlier, the cancel answers 409 ' +

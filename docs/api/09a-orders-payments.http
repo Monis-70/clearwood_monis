@@ -561,6 +561,9 @@ GET {{api}}/me/orders/{{orderNumber}}/timeline
 ### after this cancel never revives the order; it is recorded and refunded in full at once.
 ### A-039: a confirmed order's sold units go back on sale with the status, once: the hold becomes
 ### RETURNED and the variant's inventory history gains one CANCELLATION row for this order.
+### A-337: the refund is raised in the cancel's own transaction, with its CREATE Refund audit row:
+### a 5xx here changed nothing (the order is still open), and the same cancel may be sent again.
+### Holds released after the commit that cannot be at once are left to reconciliation (step 40).
 POST {{api}}/me/orders/{{orderNumber}}/cancel
 Content-Type: application/json
 
