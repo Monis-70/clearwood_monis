@@ -1,4 +1,4 @@
-import type { AppSetting, Prisma } from '@prisma/client';
+import { Prisma, type AppSetting } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
 
@@ -53,6 +53,21 @@ export const settingRepository = {
   async removeMany(keys: readonly string[], tx: Prisma.TransactionClient): Promise<void> {
     if (keys.length === 0) return;
     await tx.appSetting.deleteMany({ where: { key: { in: [...keys] } } });
+  },
+
+  /**
+   * A-128 (S3) - the stored values of these keys, read under their rows' locks in the caller's
+   * transaction, so the audit row of the write that follows records exactly what it replaced. A key
+   * with no row is absent.
+   */
+  async lockValues(
+    keys: readonly string[],
+    tx: Prisma.TransactionClient,
+  ): Promise<Map<string, string>> {
+    if (keys.length === 0) return new Map();
+    const rows = await tx.$queryRaw<{ key: string; value: string }[]>`
+      SELECT \`key\`, \`value\` FROM AppSetting WHERE \`key\` IN (${Prisma.join([...keys])}) FOR UPDATE`;
+    return new Map(rows.map((row) => [row.key, row.value]));
   },
 
   count(): Promise<number> {

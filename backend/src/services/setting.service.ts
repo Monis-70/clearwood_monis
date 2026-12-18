@@ -1,14 +1,32 @@
 import type { AppSetting } from '@prisma/client';
 
+import type { AuditAction, AuditSeverity } from '@shared/enums';
 import type { JsonValue } from '@shared/types/api';
 
 import { cache } from '../container';
 import { outbox, runInTransaction, type OutboxEventInput, type OutboxTx } from '../events/outbox';
+import { auditService, type StatusActor } from '../modules/auth/audit.service';
 import { settingRepository, type SettingRow } from '../repositories/setting.repository';
 import { jsonColumn } from '../utils/jsonColumn';
 
 export type PublicSettings = Record<string, JsonValue>;
 export type { SettingRow };
+
+/**
+ * A-128 - the audit row a staff settings save commits with: who, which settings screen (as the
+ * row's entity and id, and its name), and the stored values before and after.
+ */
+export interface SettingsAudit {
+  actor: StatusActor;
+  entity: string;
+  entityId: string;
+  entityLabel: string;
+  /** SETTING_CHANGED unless said. */
+  action?: AuditAction;
+  /** NOTICE unless said. */
+  severity?: AuditSeverity;
+  meta?: Record<string, unknown>;
+}
 
 const CACHE_PREFIX = 'settings:';
 const TTL_SECONDS = 60;
@@ -126,16 +144,18 @@ export const settingService = {
     rows: readonly SettingRow[],
     remove: readonly string[] = [],
     follow: readonly OutboxEventInput[] = [],
+    audit?: SettingsAudit,
   ): Promise<void> {
     if (rows.length === 0 && remove.length === 0) return;
-    await runInTransaction((tx) => this.writeIn(tx, aggregate, rows, remove, follow));
+    await runInTransaction((tx) => this.writeIn(tx, aggregate, rows, remove, follow, audit));
     await this.invalidate();
   },
 
   /**
    * The same write inside the caller's transaction, for a save that writes other rows with its
    * settings (A-185: the shipping settings' default courier and pickup point). The caller drops
-   * this process's cache once it has committed (`invalidate`).
+   * this process's cache once it has committed (`invalidate`). `audit` (A-128): the staff change's
+   * audit row, written here with the stored values before and after, read under the rows' locks.
    */
   async writeIn(
     tx: OutboxTx,
@@ -143,12 +163,31 @@ export const settingService = {
     rows: readonly SettingRow[],
     remove: readonly string[] = [],
     follow: readonly OutboxEventInput[] = [],
+    audit?: SettingsAudit,
   ): Promise<void> {
     if (rows.length === 0 && remove.length === 0) return;
     const keys = [...new Set([...rows.map((row) => row.key), ...remove])];
 
+    const before = audit ? await settingRepository.lockValues(keys, tx) : null;
     await settingRepository.upsertMany(rows, tx);
     await settingRepository.removeMany(remove, tx);
+    if (audit && before) {
+      const after = new Map<string, string | null>(rows.map((row) => [row.key, row.value]));
+      for (const key of remove) after.set(key, null);
+      await auditService.recordActionIn(tx, {
+        action: audit.action ?? 'SETTING_CHANGED',
+        entity: audit.entity,
+        entityId: audit.entityId,
+        entityLabel: audit.entityLabel,
+        severity: audit.severity ?? 'NOTICE',
+        actor: audit.actor,
+        changes: auditService.diff(
+          Object.fromEntries(keys.map((key) => [key, before.get(key) ?? null])),
+          Object.fromEntries(keys.map((key) => [key, after.get(key) ?? null])),
+        ),
+        meta: { keys, ...audit.meta },
+      });
+    }
     await outbox.enqueue(
       tx,
       {

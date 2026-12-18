@@ -87,17 +87,11 @@ export const adminCatalogSettingsController = {
   },
 
   async update(req: Request, res: Response): Promise<void> {
-    const before = await catalogSettingsService.get();
-    const updated = await catalogSettingsService.update(req.body as CatalogSettingsUpdateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'SETTING_CHANGED',
-      entity: 'AppSetting',
-      entityId: 'catalog',
-      severity: 'NOTICE',
-      changes: auditService.diff({ ...before }, { ...updated }),
-    });
-
+    // A-128: the change commits with its audit row (the service writes it in the transaction).
+    const updated = await catalogSettingsService.update(
+      req.body as CatalogSettingsUpdateInput,
+      staffActor(req),
+    );
     ok(res, updated);
   },
 };

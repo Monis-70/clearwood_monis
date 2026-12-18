@@ -1451,6 +1451,31 @@ function importWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------------------------------ catalog: settings */
+
+/** The stored value of a setting, straight from the database. */
+async function storedSetting(key: string): Promise<string | null> {
+  return (await prisma.appSetting.findUnique({ where: { key } }))?.value ?? null;
+}
+
+const catalogSettingWrites: TableEntry[] = [
+  writeCase({
+    route: 'PUT /api/v1/admin/catalog/settings',
+    setup: async () => ({
+      showOutOfStock: (await storedSetting('catalog.show_out_of_stock')) !== 'true',
+    }),
+    send: ({ showOutOfStock }) => as.put('/catalog/settings', { showOutOfStock }),
+    probe: () => storedSetting('catalog.show_out_of_stock'),
+    row: {
+      action: 'SETTING_CHANGED',
+      entity: 'AppSetting',
+      id: () => 'catalog',
+      label: () => 'Catalog settings',
+      changed: ['catalog.show_out_of_stock'],
+    },
+  }),
+];
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -1461,6 +1486,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...collectionWrites(),
   ...priceAdjustmentWrites(),
   ...importWrites(),
+  ...catalogSettingWrites,
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

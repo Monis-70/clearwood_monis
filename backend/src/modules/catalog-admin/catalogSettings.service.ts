@@ -3,6 +3,7 @@ import type { AdminCatalogSettingsDto } from '@shared/types/catalogAdmin';
 
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
+import { SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { settingsService } from '../storefront/storefrontSettings.service';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -37,7 +38,11 @@ async function current(): Promise<AdminCatalogSettingsDto> {
 export const catalogSettingsService = {
   get: current,
 
-  async update(input: CatalogSettingsUpdateInput): Promise<AdminCatalogSettingsDto> {
+  /** A-128: the change commits with its audit row (the stored values before and after). */
+  async update(
+    input: CatalogSettingsUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminCatalogSettingsDto> {
     const before = await current();
 
     const next = {
@@ -97,6 +102,12 @@ export const catalogSettingsService = {
             },
           ]
         : [],
+      {
+        actor,
+        entity: 'AppSetting',
+        entityId: 'catalog',
+        entityLabel: 'Catalog settings',
+      },
     );
     await catalogCacheService.invalidateStorefrontSettings();
     // Badges and the new-arrival window are judged on every card, CMS blocks included.
