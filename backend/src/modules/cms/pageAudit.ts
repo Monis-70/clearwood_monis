@@ -80,6 +80,7 @@ export async function auditReorder(
   entity: string,
   before: readonly { id: string; position: number; label: string }[],
   order: readonly { id: string; position: number }[],
+  meta: Record<string, unknown> = {},
 ): Promise<void> {
   const found = new Map(before.map((row) => [row.id, row]));
   for (const entry of order) {
@@ -92,7 +93,7 @@ export async function auditReorder(
       entityLabel: row.label,
       severity: 'INFO',
       changes: { before: { position: row.position }, after: { position: entry.position } },
-      meta: { reordered: order.length },
+      meta: { ...meta, reordered: order.length },
     });
   }
 }

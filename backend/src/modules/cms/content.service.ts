@@ -36,14 +36,7 @@ import { mediaUsageService } from '../media/media-usage.service';
 
 import { cmsCacheService } from './cmsCache.service';
 import { toPublicStoreDto, toPublicTestimonialDto } from './cmsDto';
-import {
-  auditEdit,
-  auditIn,
-  auditReorder,
-  auditStatusEdit,
-  SYSTEM_ACTOR,
-  type Actor,
-} from './pageAudit';
+import { auditEdit, auditIn, auditReorder, SYSTEM_ACTOR, type Actor } from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'media id list');
 const hours = jsonColumn<unknown[]>(undefined, 'StoreLocation.openingHoursJson');
@@ -502,9 +495,9 @@ export const navigationAdminService = {
    * F4 (A-170) - every write to a menu claims the menu's row first, in its transaction (moving its
    * version, `navigationAdminRepository.claimMenu`), so writes to one menu run one at a time and
    * each checks the menu as the last one left it. The item answers carry the menu's new version
-   * as `menuVersion`.
+   * as `menuVersion`. A-128 (S1): each write's audit row commits in the same transaction.
    */
-  async createItem(key: string, input: NavigationItemCreateInput) {
+  async createItem(key: string, input: NavigationItemCreateInput, actor: Actor = SYSTEM_ACTOR) {
     const menu = await navigationAdminRepository.findMenu(key);
     if (!menu) throw AppError.notFound('Navigation menu not found', { key });
 
@@ -541,6 +534,14 @@ export const navigationAdminService = {
         } as never,
         tx,
       );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'NavigationItem',
+        entityId: created.id,
+        entityLabel: created.label,
+        severity: 'NOTICE',
+        meta: { menu: key, label: created.label },
+      });
       return { ...created, menuVersion };
     });
 
@@ -548,7 +549,10 @@ export const navigationAdminService = {
     return item;
   },
 
-  /** S1 (class 3): the item's edit commits with its audit row, which says when it was hidden. */
+  /**
+   * S1 (class 3): the item's edit commits with its audit row, which says when it was hidden.
+   * A-128: the row names the item and what the edit changed, read behind the menu's claim.
+   */
   async updateItem(id: string, input: NavigationItemUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await navigationAdminRepository.findItem(id);
     if (!existing) throw AppError.notFound('Navigation item not found', { id });
@@ -615,12 +619,13 @@ export const navigationAdminService = {
         } as never,
         tx,
       );
-      await auditStatusEdit(tx, actor, {
+      await auditEdit(tx, actor, {
         entity: 'NavigationItem',
         entityId: id,
-        name: updated.label,
+        label: updated.label,
         fields: Object.keys(input).filter((key) => key !== 'version'),
-        status: { key: 'isActive', before: current.isActive, after: rest.isActive },
+        before: current,
+        after: updated,
       });
       return { ...updated, menuVersion };
     });
@@ -629,7 +634,8 @@ export const navigationAdminService = {
     return item;
   },
 
-  async removeItem(id: string): Promise<void> {
+  /** A-128 (S1): the delete and its audit row (DELETE, named) commit behind the menu's claim. */
+  async removeItem(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
     const existing = await navigationAdminRepository.findItem(id);
     if (!existing) throw AppError.notFound('Navigation item not found', { id });
 
@@ -647,19 +653,47 @@ export const navigationAdminService = {
         });
       }
 
+      // As the menu's last write left it (its claim serialises them): the name its row keeps.
+      const current = await navigationAdminRepository.findItem(id, tx);
+      if (!current) throw AppError.notFound('Navigation item not found', { id });
       await navigationAdminRepository.deleteItem(id, tx);
+      await auditIn(tx, actor, {
+        action: 'DELETE',
+        entity: 'NavigationItem',
+        entityId: id,
+        entityLabel: current.label,
+        severity: 'WARNING',
+      });
     });
     await catalogCacheService.invalidateNavigation();
   },
 
-  async reorder(key: string, input: NavigationReorderInput): Promise<void> {
+  /** A-128: one audit row per item the reorder moved, behind the menu's claim. */
+  async reorder(
+    key: string,
+    input: NavigationReorderInput,
+    actor: Actor = SYSTEM_ACTOR,
+  ): Promise<void> {
     const menu = await navigationAdminRepository.findMenu(key);
     if (!menu) throw AppError.notFound('Navigation menu not found', { key });
 
     await runInTransaction(async (tx) => {
       // F4 - a reorder sent from a stale list is refused rather than undoing another's change.
       await navigationAdminRepository.claimMenu(menu.id, input.version, tx);
+      const before = await navigationAdminRepository.positionsOf(
+        menu.id,
+        input.order.map((entry) => entry.id),
+        tx,
+      );
       await navigationAdminRepository.reorder(menu.id, input.order, tx);
+      await auditReorder(
+        tx,
+        actor,
+        'NavigationItem',
+        before.map((row) => ({ id: row.id, position: row.position, label: row.label })),
+        input.order,
+        { menu: key },
+      );
     });
     await catalogCacheService.invalidateNavigation();
   },

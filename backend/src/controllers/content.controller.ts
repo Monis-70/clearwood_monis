@@ -140,20 +140,14 @@ export const adminNavigationController = {
     ok(res, toAdminNavigationMenuDetailDto(await navigationAdminService.menu(key)));
   },
 
+  /** A-128 (S1): each item write commits with its audit row, written by the service. */
   async createItem(req: Request, res: Response): Promise<void> {
     const { key } = req.params as { key: string };
     const item = await navigationAdminService.createItem(
       key,
       req.body as NavigationItemCreateInput,
+      actorFromRequest(req),
     );
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'NavigationItem',
-      entityId: item.id,
-      severity: 'NOTICE',
-      meta: { menu: key, label: item.label },
-    });
 
     created(res, toAdminNavigationItemDto(item));
   },
@@ -172,29 +166,18 @@ export const adminNavigationController = {
 
   async removeItem(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await navigationAdminService.removeItem(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'NavigationItem',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await navigationAdminService.removeItem(id, actorFromRequest(req));
 
     noContent(res);
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
     const { key } = req.params as { key: string };
-    await navigationAdminService.reorder(key, req.body as NavigationReorderInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'NavigationItem',
-      entityId: key,
-      severity: 'INFO',
-      meta: { action: 'reorder' },
-    });
+    await navigationAdminService.reorder(
+      key,
+      req.body as NavigationReorderInput,
+      actorFromRequest(req),
+    );
 
     noContent(res);
   },

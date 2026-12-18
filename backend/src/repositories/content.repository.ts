@@ -222,6 +222,14 @@ export const navigationAdminRepository = {
     }
   },
 
+  /** A-128: where these items of the menu stand now, read in the reorder's transaction. */
+  positionsOf(menuId: string, ids: string[], client: Prisma.TransactionClient) {
+    return client.navigationItem.findMany({
+      where: { id: { in: ids }, menuId },
+      select: { id: true, label: true, position: true },
+    });
+  },
+
   /**
    * F4 (A-170) - the first statement of every write to a menu or one of its items: it moves the
    * menu's version, and takes the menu's row lock to the commit, so writes to one menu run one at a

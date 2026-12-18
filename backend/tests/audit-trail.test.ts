@@ -4160,6 +4160,88 @@ function cmsContentWrites(): TableEntry[] {
   ];
 }
 
+/* ---------------------------------------------------------------------- CMS: navigation */
+
+/** An item of the seeded main menu, made straight in the database. */
+async function navigationItem() {
+  const menu = await prisma.navigationMenu.findUniqueOrThrow({ where: { key: 'MAIN' } });
+  return prisma.navigationItem.create({
+    data: {
+      menuId: menu.id,
+      label: unique('Audit Link'),
+      type: 'URL',
+      url: '/sofas',
+      position: 960,
+    },
+  });
+}
+
+function cmsNavigationWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/navigation/{key}/items',
+      setup: async () => ({ label: unique('Audit Link') }),
+      send: ({ label }) =>
+        as.post('/navigation/MAIN/items', { label, type: 'URL', url: '/sofas', position: 960 }),
+      status: 201,
+      probe: ({ label }) => prisma.navigationItem.count({ where: { label } }),
+      row: {
+        action: 'CREATE',
+        entity: 'NavigationItem',
+        id: (_ctx, data) => String(data.id),
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/navigation/items/{id}',
+      setup: async () => {
+        const item = await navigationItem();
+        return { id: item.id, renamed: `${item.label} renamed` };
+      },
+      send: ({ id, renamed }) =>
+        as.patch(`/navigation/items/${id}`, { label: renamed, isActive: false }),
+      probe: ({ id }) =>
+        prisma.navigationItem.findUniqueOrThrow({
+          where: { id },
+          select: { label: true, isActive: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'NavigationItem',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['label', 'isActive'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/navigation/items/{id}',
+      setup: () => navigationItem(),
+      send: ({ id }) => as.delete(`/navigation/items/${id}`),
+      probe: ({ id }) => prisma.navigationItem.count({ where: { id } }),
+      row: {
+        action: 'DELETE',
+        entity: 'NavigationItem',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/navigation/{key}/reorder',
+      setup: () => navigationItem(),
+      send: ({ id }) => as.post('/navigation/MAIN/reorder', { order: [{ id, position: 7 }] }),
+      probe: ({ id }) =>
+        prisma.navigationItem.findUniqueOrThrow({ where: { id }, select: { position: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'NavigationItem',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        changed: ['position'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -4189,6 +4271,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...orderFlowWrites(),
   ...cmsBannerWrites(),
   ...cmsContentWrites(),
+  ...cmsNavigationWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
@@ -4260,10 +4343,6 @@ const CMS_FOLLOW_UP: ReadonlySet<string> = new Set([
   'POST /api/v1/admin/cms/pages/{id}/schedule',
   'POST /api/v1/admin/cms/pages/{id}/unpublish',
   'PUT /api/v1/admin/content/settings',
-  'DELETE /api/v1/admin/navigation/items/{id}',
-  'PATCH /api/v1/admin/navigation/items/{id}',
-  'POST /api/v1/admin/navigation/{key}/items',
-  'POST /api/v1/admin/navigation/{key}/reorder',
   'POST /api/v1/admin/seo/sitemap/rebuild',
 ]);
 
