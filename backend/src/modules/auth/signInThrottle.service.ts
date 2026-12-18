@@ -27,6 +27,7 @@ import { requestContext } from '../../utils/requestContext';
 import { maskRecipient } from '../notifications/maskRecipient';
 
 import { auditService } from './audit.service';
+import { auditedIdentifier } from './signInIdentifier';
 
 /**
  * AUDIT A-020, lead decision D5 - sign-in throttling that can never lock the real owner out.
@@ -251,13 +252,15 @@ export const signInThrottleService = {
       },
       'sign-in throttled',
     );
+    // A-342 (A-231): as LOGIN_FAILED does - an address typed is kept masked (a phone number is
+    // not kept here), and nothing of what is neither an address nor a number.
+    const typed = auditedIdentifier(attempt.identifier);
     void auditService.record({
       action: 'SIGN_IN_THROTTLED',
       entity: ENTITY[attempt.realm],
       entityId: attempt.accountId,
       actorType: PRINCIPAL[attempt.realm],
-      // As LOGIN_FAILED does: the address that was typed (a phone number is not kept here).
-      actorEmail: attempt.identifier.includes('@') ? attempt.identifier : null,
+      actorEmail: typed.actorEmail,
       realm: attempt.realm,
       requestId: context.requestId,
       ip: context.ip,
@@ -268,6 +271,7 @@ export const signInThrottleService = {
         cooldownSeconds: seconds,
         until: cooldown.until.toISOString(),
         knownAccount: attempt.accountId !== null,
+        ...typed.meta,
       },
     });
   },

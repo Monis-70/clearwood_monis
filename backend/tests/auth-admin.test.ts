@@ -3,12 +3,14 @@ import request from 'supertest';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { DEV_ADMIN_PASSWORD, env } from '../src/config/env';
+import { logger } from '../src/config/logger';
 import { prisma } from '../src/config/prisma';
 import { createApp } from '../src/app';
 import { mailer } from '../src/container';
 import { cookieService } from '../src/modules/auth/cookie.service';
 import { passwordService } from '../src/modules/auth/password.service';
 import { realmConfig } from '../src/modules/auth/realm.config';
+import { maskRecipient } from '../src/modules/notifications/maskRecipient';
 import { adminUserRepository } from '../src/repositories/adminUser.repository';
 import { verificationTokenRepository } from '../src/repositories/otpChallenge.repository';
 import { refreshTokenRepository } from '../src/repositories/refreshToken.repository';
@@ -210,21 +212,30 @@ describe('POST /api/v1/admin/auth/login', () => {
     expect(wrong.body.error.message).toBe('Email or password is incorrect');
   });
 
-  it('records a LoginAttempt row and an audit entry for every failure', async () => {
+  it('records a LoginAttempt row and an audit entry for every failure, its address masked (A-342)', async () => {
     const identifier = 'audit-probe@clearwood.local';
-    await request(app)
+    const masked = maskRecipient(identifier);
+    expect(masked).not.toBe(identifier);
+    const response = await request(app)
       .post('/api/v1/admin/auth/login')
       .send({ email: identifier, password: 'nope-nope-nope' });
+    const requestId = response.headers['x-request-id'] as string;
 
     expect(
       await prisma.loginAttempt.count({ where: { realm: 'ADMIN', identifier, success: false } }),
     ).toBeGreaterThanOrEqual(1);
 
     const audited = await eventually(
-      () => prisma.auditLog.count({ where: { action: 'LOGIN_FAILED', actorEmail: identifier } }),
+      () => prisma.auditLog.count({ where: { action: 'LOGIN_FAILED', requestId } }),
       (value) => value >= 1,
     );
-    expect(audited).toBeGreaterThanOrEqual(1);
+    expect(audited).toBe(1);
+    // A-342 (A-231): the address typed is kept masked, as the audit log shows people; never whole.
+    const row = await prisma.auditLog.findFirstOrThrow({
+      where: { action: 'LOGIN_FAILED', requestId },
+    });
+    expect(row.actorEmail).toBe(masked);
+    expect(JSON.stringify(row)).not.toContain(identifier);
   });
 });
 
@@ -275,6 +286,24 @@ describe('forgot-password does not leak account existence', () => {
     expect(known.status).toBe(200);
     expect(unknown.status).toBe(200);
     expect(known.body.data).toStrictEqual(unknown.body.data);
+  });
+
+  it('logs an unknown address it was asked for masked, never whole (A-342)', async () => {
+    const email = 'ghost.reset@clearwood.local';
+    const debug = vi.spyOn(logger, 'debug');
+
+    const response = await request(app).post('/api/v1/admin/auth/forgot-password').send({ email });
+    const calls = [...debug.mock.calls];
+    debug.mockRestore();
+
+    expect(response.status).toBe(200);
+    const logged = calls.filter(
+      (call) => call[1] === 'password reset requested for an unknown admin account',
+    );
+    expect(logged).toEqual([
+      [{ email: maskRecipient(email) }, 'password reset requested for an unknown admin account'],
+    ]);
+    expect(JSON.stringify(calls)).not.toContain(email);
   });
 });
 

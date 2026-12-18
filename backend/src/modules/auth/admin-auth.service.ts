@@ -26,6 +26,7 @@ import { auditService } from './audit.service';
 import { cookieService } from './cookie.service';
 import { passwordService } from './password.service';
 import { rbacService } from './rbac.service';
+import { auditedIdentifier, maskedIdentifier } from './signInIdentifier';
 import { signInThrottleService, type SignInAttempt } from './signInThrottle.service';
 import { tokenService } from './token.service';
 
@@ -147,17 +148,19 @@ export const adminAuthService = {
         ip: context.ip,
         userAgent: context.userAgent,
       });
+      // A-342 (A-231): the address typed is kept masked, and nothing of what is not an address.
+      const typed = auditedIdentifier(input.email);
       void auditService.record({
         action: 'LOGIN_FAILED',
         entity: 'AdminUser',
         entityId: user?.id ?? null,
         actorType: PRINCIPAL,
-        actorEmail: input.email,
+        actorEmail: typed.actorEmail,
         realm: REALM,
         requestId: context.requestId,
         ip: context.ip,
         userAgent: context.userAgent,
-        meta: { reason },
+        meta: { reason, ...typed.meta },
       });
       await signInThrottleService.failed(req, attempt);
       // Identical message for every failure — never reveal whether the account exists.
@@ -456,7 +459,11 @@ export const adminAuthService = {
     const context = requestContext(req);
 
     if (!user || user.status === 'DISABLED') {
-      logger.debug({ email }, 'password reset requested for an unknown admin account');
+      // A-342: an address nobody has is logged masked, as the audit log shows people.
+      logger.debug(
+        { email: maskedIdentifier(email) },
+        'password reset requested for an unknown admin account',
+      );
       return;
     }
 

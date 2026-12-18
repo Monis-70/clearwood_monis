@@ -16,6 +16,8 @@ import { prisma } from '../src/config/prisma';
 import { mailer, otpSender } from '../src/container';
 import { otpService } from '../src/modules/auth/otp.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { ALERT_LEVEL } from '../src/modules/auth/signInThrottle.service';
+import { maskRecipient } from '../src/modules/notifications/maskRecipient';
 import { signInThrottleRepository } from '../src/repositories/signInThrottle.repository';
 import { resetClock, setClock } from '../src/utils/clock';
 
@@ -235,8 +237,15 @@ describe('sign-in is throttled per account and client (A-020, D5)', () => {
       where: { action: 'SIGN_IN_THROTTLED', entityId: id },
       orderBy: { createdAt: 'desc' },
     });
-    expect(latest).toMatchObject({ entity: 'AdminUser', severity: 'WARNING', actorEmail: email });
+    expect(latest).toMatchObject({
+      entity: 'AdminUser',
+      severity: 'WARNING',
+      // A-342 (A-231): the address typed, masked; never whole.
+      actorEmail: maskRecipient(email),
+    });
+    expect(maskRecipient(email)).not.toBe(email);
     expect(JSON.parse(latest.meta!)).toMatchObject({ client: from, knownAccount: true });
+    expect(JSON.parse(latest.meta!)).not.toHaveProperty('identifier');
   });
 
   it('forgets the count and the level after 24 hours without a failure', async () => {
@@ -427,6 +436,38 @@ describe('the customer realm (A-020)', () => {
       .set('X-Forwarded-For', client())
       .send({ destination: phone, code, purpose: 'LOGIN' });
     expect(elsewhere.status, JSON.stringify(elsewhere.body)).toBe(200);
+  });
+
+  it('keeps nothing of what was typed when it is no address or number: a password typed as one (A-342)', async () => {
+    // A password typed into the sign-in field: an "@" in it, and no email address or number.
+    const typed = 'Rosewood@Teak 2026!';
+    const from = client();
+    let now = T0;
+
+    // A cooldown from level 3 is audited (D5): three rounds of five wrong tries.
+    for (let round = 1; round <= ALERT_LEVEL; round += 1) {
+      setClock(now);
+      for (let attempt = 1; attempt <= env.LOGIN_MAX_ATTEMPTS; attempt += 1) {
+        expect((await customerSignIn(typed, WRONG, from)).status).toBe(401);
+      }
+      now = cooldownOf(await customerSignIn(typed, WRONG, from)).until;
+    }
+
+    const throttled = () =>
+      prisma.auditLog.count({
+        where: { action: 'SIGN_IN_THROTTLED', meta: { contains: `"client":"${from}"` } },
+      });
+    expect(await eventually(throttled, 1)).toBe(1);
+    const row = await prisma.auditLog.findFirstOrThrow({
+      where: { action: 'SIGN_IN_THROTTLED', meta: { contains: `"client":"${from}"` } },
+    });
+    expect(row).toMatchObject({ entity: 'Customer', entityId: null, actorEmail: null });
+    expect(JSON.parse(row.meta!)).toMatchObject({
+      identifier: 'malformed',
+      knownAccount: false,
+      level: ALERT_LEVEL,
+    });
+    expect(JSON.stringify(row).toLowerCase()).not.toContain('rosewood');
   });
 });
 

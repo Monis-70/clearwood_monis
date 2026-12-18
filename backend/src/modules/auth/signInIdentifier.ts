@@ -1,5 +1,7 @@
 import { emailSchema, phoneSchema } from '@shared/schemas/auth';
 
+import { maskRecipient } from '../notifications/maskRecipient';
+
 /**
  * A-020 (V1) - what a customer typed to sign in, normalised ONCE: the account lookup, the sign-in
  * throttle's claim, the one-time code and the sign-in journal all use this one value, so no
@@ -29,4 +31,32 @@ export function signInIdentifier(raw: string): SignInIdentifier {
   }
   const phone = phoneSchema.safeParse(trimmed);
   return phone.success ? { value: phone.data, kind: 'PHONE' } : { value: trimmed, kind: null };
+}
+
+/**
+ * A-342 (A-231, the lead's call) - what an audit row or a log line keeps of an identifier a person
+ * typed (to sign in, reset a password, prove a code): the email address or phone number masked
+ * (`maskRecipient`, as the audit log shows people), and only when it is a well-formed one.
+ * Anything else - a password typed into the email field - is kept as nothing: `masked` is null.
+ */
+export function maskedIdentifier(raw: string): string | null {
+  const { value, kind } = signInIdentifier(raw);
+  return kind ? maskRecipient(value) : null;
+}
+
+/**
+ * A-342 - the columns a sign-in attempt's own audit row (LOGIN_FAILED, SIGN_IN_THROTTLED) keeps
+ * of what was typed: an address, masked, as `actorEmail` (a phone number is not kept there); and
+ * for anything that is neither an address nor a number, nothing but `meta.identifier:
+ * "malformed"`.
+ */
+export function auditedIdentifier(raw: string): {
+  actorEmail: string | null;
+  meta: { identifier?: 'malformed' };
+} {
+  const { kind } = signInIdentifier(raw);
+  return {
+    actorEmail: kind === 'EMAIL' ? maskedIdentifier(raw) : null,
+    meta: kind === null ? { identifier: 'malformed' } : {},
+  };
 }

@@ -13,6 +13,7 @@ import { clip, COLUMN_SIZES, IP_MAX, REFERRER_MAX, USER_AGENT_MAX } from '../src
 import { requestId as assignRequestId } from '../src/middleware/requestId';
 import { auditService } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { maskRecipient } from '../src/modules/notifications/maskRecipient';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
 import { requestContext, validIp } from '../src/utils/requestContext';
 
@@ -290,10 +291,17 @@ describe('a User-Agent longer than its column (A-023)', () => {
     expect(attempt.userAgent).toBe(CLIPPED_UA);
     const audited = await vi.waitFor(
       () =>
-        prisma.auditLog.findFirstOrThrow({ where: { action: 'LOGIN_FAILED', actorEmail: email } }),
+        prisma.auditLog.findFirstOrThrow({
+          where: {
+            action: 'LOGIN_FAILED',
+            requestId: response.headers['x-request-id'] as string,
+          },
+        }),
       WAIT,
     );
     expect(audited.userAgent).toBe(CLIPPED_UA);
+    // A-342: the address typed is kept masked.
+    expect(audited.actorEmail).toBe(maskRecipient(email));
   });
 
   it('writes the audit row of a brand edit under that request id', async () => {
