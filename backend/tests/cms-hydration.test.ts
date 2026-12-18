@@ -290,6 +290,44 @@ describe('home page hydration', () => {
     }
   });
 
+  it('leaves a hidden brand out of a brand strip, as the brand list does (class 1)', async () => {
+    const home = await prisma.page.findUniqueOrThrow({ where: { slug: 'home' } });
+    const [shown, hidden] = await Promise.all(
+      [true, false].map((isActive) =>
+        prisma.brand.create({
+          data: {
+            name: `Strip ${isActive ? 'shown' : 'hidden'}`,
+            slug: `strip-${isActive ? 'shown' : 'hidden'}-${Date.now()}`,
+            isActive,
+          },
+        }),
+      ),
+    );
+    const strip = await prisma.pageBlock.create({
+      data: {
+        pageId: home.id,
+        type: 'BRAND_STRIP',
+        position: 905,
+        isActive: true,
+        configJson: JSON.stringify({ brandIds: [shown!.id, hidden!.id] }),
+      },
+    });
+
+    try {
+      await goLive('home');
+      const block = (await pageRendererService.renderHome({ device: 'ALL' })).blocks.find(
+        (entry) => entry.id === strip.id,
+      );
+      const brands = (block?.data.brands ?? []) as { id: string }[];
+
+      expect(brands.map((brand) => brand.id)).toEqual([shown!.id]);
+    } finally {
+      await prisma.pageBlock.delete({ where: { id: strip.id } });
+      await prisma.brand.deleteMany({ where: { id: { in: [shown!.id, hidden!.id] } } });
+      await goLive('home');
+    }
+  });
+
   /** A page written by a newer deployment must not break the storefront after a rollback. */
   it('filters an unknown block type instead of throwing', async () => {
     const home = await prisma.page.findUniqueOrThrow({ where: { slug: 'home' } });

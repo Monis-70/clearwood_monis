@@ -182,11 +182,12 @@ export const cmsHydrationRepository = {
     });
   },
 
+  /** Brands shoppers can see: a hidden one is left out of a strip, as it is of the brand list. */
   brandsByIds(ids: string[]) {
     if (ids.length === 0) return Promise.resolve([]);
 
     return prisma.brand.findMany({
-      where: { id: { in: ids }, deletedAt: null },
+      where: { id: { in: ids }, deletedAt: null, isActive: true },
       select: { id: true, slug: true, name: true, logoMediaId: true },
     });
   },
