@@ -956,3 +956,97 @@ describe('help articles', () => {
     ).toEqual([draft]);
   });
 });
+
+describe('a hidden help category hides its whole branch from shoppers (class 1)', () => {
+  it('takes its sub-categories and every article under it off the tree, the pages, the related lists and the sitemap', async () => {
+    const make = async (name: string, parentId?: string) =>
+      data(
+        await admin.post('/cms/help/categories', {
+          name,
+          slug: `cov-hide-${name.toLowerCase()}-${TAG}`,
+          ...(parentId ? { parentId } : {}),
+        }),
+        201,
+      );
+    const article = async (slug: string, helpCategoryId: string, body: object = {}) =>
+      data(
+        await admin.post('/cms/help/articles', {
+          helpCategoryId,
+          slug: `${slug}-${TAG}`,
+          // First in the overview's featured list (position 0, a title sorting before the seed's).
+          title: `!${slug}`,
+          bodyMarkdown: `About ${slug}.`,
+          status: 'PUBLISHED',
+          position: 0,
+          ...body,
+        }),
+        201,
+      );
+    const root = await make('Branch');
+    const leaf = await make('Leaf', root.id);
+    const inLeaf = await article('cov-hide-in-leaf', leaf.id);
+    const inRoot = await article('cov-hide-in-root', root.id);
+    const elsewhere = await make('Elsewhere');
+    const pointing = await article('cov-hide-pointing', elsewhere.id, {
+      relatedArticleIds: [inLeaf.id, inRoot.id],
+    });
+
+    const treeIdsShown = async () =>
+      treeIds(data(await shop.get('/content/help')).categories as TreeNode[]);
+    const rootIdsShown = async () =>
+      ids(data(await shop.get('/content/help')).categories as { id: string }[]);
+    const featured = async () =>
+      ids(data(await shop.get('/content/help')).featured as { id: string }[]);
+    const related = async () =>
+      ids(data(await shop.get(`/content/help/articles/${pointing.slug}`)).related);
+    const sitemap = async () => (await request(app).get('/sitemap-help.xml')).text;
+    const opens = async (path: string) => (await shop.get(path)).status;
+
+    // Shown while the branch is shown (G1: each check below has something to lose).
+    expect(await treeIdsShown()).toEqual(expect.arrayContaining([root.id, leaf.id]));
+    expect(await featured()).toEqual(expect.arrayContaining([inLeaf.id, inRoot.id]));
+    expect(await related()).toEqual(expect.arrayContaining([inLeaf.id, inRoot.id]));
+    expect(await sitemap()).toContain(`/help/articles/${inLeaf.slug}<`);
+    for (const path of [
+      `/content/help/${root.slug}`,
+      `/content/help/${leaf.slug}`,
+      `/content/help/articles/${inLeaf.slug}`,
+      `/content/help/articles/${inRoot.slug}`,
+    ]) {
+      expect(await opens(path), path).toBe(200);
+    }
+
+    data(await admin.patch(`/cms/help/categories/${root.id}`, { isActive: false, version: 0 }));
+
+    // The sub-category does not surface at the top of the tree, nor anywhere in it.
+    expect(await rootIdsShown()).not.toContain(leaf.id);
+    const shownNow = await treeIdsShown();
+    expect(shownNow).toContain(elsewhere.id);
+    expect(shownNow).not.toContain(root.id);
+    expect(shownNow).not.toContain(leaf.id);
+    for (const path of [
+      `/content/help/${root.slug}`,
+      `/content/help/${leaf.slug}`,
+      `/content/help/articles/${inLeaf.slug}`,
+      `/content/help/articles/${inRoot.slug}`,
+    ]) {
+      expect(await opens(path), path).toBe(404);
+    }
+    const listed = await featured();
+    expect(listed).not.toContain(inLeaf.id);
+    expect(listed).not.toContain(inRoot.id);
+    expect(await related()).toEqual([]);
+    const xml = await sitemap();
+    expect(xml).toContain(`/help/articles/${pointing.slug}<`);
+    expect(xml).not.toContain(`/help/articles/${inLeaf.slug}<`);
+    expect(xml).not.toContain(`/help/articles/${inRoot.slug}<`);
+
+    // Staff still see and edit all of it; shown again, it is back.
+    expect(treeIds(data(await admin.get('/cms/help/categories')) as TreeNode[])).toEqual(
+      expect.arrayContaining([root.id, leaf.id]),
+    );
+    data(await admin.patch(`/cms/help/categories/${root.id}`, { isActive: true, version: 1 }));
+    expect(await opens(`/content/help/articles/${inLeaf.slug}`)).toBe(200);
+    expect(await treeIdsShown()).toEqual(expect.arrayContaining([root.id, leaf.id]));
+  });
+});

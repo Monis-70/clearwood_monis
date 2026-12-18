@@ -25,7 +25,7 @@ import { prisma } from '../../config/prisma';
 import { TEXT_MAX_BYTES } from '../../db/columnSizes';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx, type RunInTransactionOptions } from '../../events/outbox';
-import { faqRepository, helpRepository } from '../../repositories/faq.repository';
+import { faqRepository, helpRepository, MAX_HELP_DEPTH } from '../../repositories/faq.repository';
 import { updateVersioned } from '../../repositories/versioned';
 import { writeGuardRepository } from '../../repositories/writeGuard.repository';
 import { AppError } from '../../utils/AppError';
@@ -80,8 +80,6 @@ function writeHelp<T>(
 const LOCKING: RunInTransactionOptions = {
   isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
 };
-
-const MAX_HELP_DEPTH = 2;
 
 /** The help tree uses the same materialised-path machinery as the category tree (Prompt 2). */
 const HELP_PATH_OPTIONS = {

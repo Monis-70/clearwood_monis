@@ -6,6 +6,33 @@ import { prisma } from '../config/prisma';
 
 const live = { deletedAt: null, isActive: true };
 
+/** How deep the help tree nests below a top-level category: three levels in all. */
+export const MAX_HELP_DEPTH = 2;
+
+/**
+ * A help category shoppers can open (class 1, the Part G sweep): live and shown, and so is every
+ * category above it - hiding a category hides its whole branch, as a hidden menu item takes its
+ * sub-items with it. `levels`: how many levels of the tree there are to check, this one included.
+ */
+function shownCategoryWhere(levels: number): Prisma.HelpCategoryWhereInput {
+  return {
+    deletedAt: null,
+    isActive: true,
+    ...(levels > 1
+      ? { OR: [{ parentId: null }, { parent: { is: shownCategoryWhere(levels - 1) } }] }
+      : { parentId: null }),
+  };
+}
+
+const shownCategory = shownCategoryWhere(MAX_HELP_DEPTH + 1);
+
+/** A help article shoppers can open: published, and in a category they can open. */
+const shownArticle = {
+  deletedAt: null,
+  status: 'PUBLISHED',
+  category: { is: shownCategory },
+} satisfies Prisma.HelpArticleWhereInput;
+
 export const faqRepository = {
   listCategories(includeInactive = false) {
     return prisma.faqCategory.findMany({
@@ -126,9 +153,10 @@ export const faqRepository = {
 };
 
 export const helpRepository = {
+  /** Every live category for staff; for shoppers (the default), those they can open. */
   listCategories(includeInactive = false) {
     return prisma.helpCategory.findMany({
-      where: { deletedAt: null, ...(includeInactive ? {} : { isActive: true }) },
+      where: includeInactive ? { deletedAt: null } : shownCategory,
       orderBy: [{ depth: 'asc' }, { position: 'asc' }],
     });
   },
@@ -156,8 +184,9 @@ export const helpRepository = {
     return rows.length > 0;
   },
 
+  /** The category shoppers open at this slug: one in a hidden branch is not there. */
   findCategoryBySlug(slug: string) {
-    return prisma.helpCategory.findFirst({ where: { slug, deletedAt: null } });
+    return prisma.helpCategory.findFirst({ where: { slug, ...shownCategory } });
   },
 
   createCategory(
@@ -208,16 +237,20 @@ export const helpRepository = {
     return prisma.helpArticle.findFirst({ where: { id, deletedAt: null } });
   },
 
+  /** The article shoppers open at this slug (any status: the caller refuses an unpublished one). */
   findArticleBySlug(slug: string) {
-    return prisma.helpArticle.findFirst({ where: { slug, deletedAt: null } });
+    return prisma.helpArticle.findFirst({
+      where: { slug, deletedAt: null, category: { is: shownCategory } },
+    });
   },
 
+  /** Every article for staff (`includeDrafts`); for shoppers, those they can open. */
   listArticles(filter: { categoryId?: string; status?: string; includeDrafts?: boolean }) {
     return prisma.helpArticle.findMany({
       where: {
         deletedAt: null,
         ...(filter.categoryId ? { helpCategoryId: filter.categoryId } : {}),
-        ...(filter.includeDrafts ? {} : { status: 'PUBLISHED' }),
+        ...(filter.includeDrafts ? {} : shownArticle),
         ...(filter.status ? { status: filter.status } : {}),
       },
       orderBy: [{ position: 'asc' }, { title: 'asc' }],
@@ -228,7 +261,7 @@ export const helpRepository = {
     if (ids.length === 0) return Promise.resolve([]);
 
     return prisma.helpArticle.findMany({
-      where: { id: { in: ids }, deletedAt: null, status: 'PUBLISHED' },
+      where: { id: { in: ids }, ...shownArticle },
       select: { id: true, slug: true, title: true, excerpt: true },
     });
   },
@@ -270,10 +303,10 @@ export const helpRepository = {
     });
   },
 
-  /** Published articles for the sitemap, paginated. */
+  /** Articles shoppers can open, for the sitemap, paginated. */
   listPublished(skip: number, take: number) {
     return prisma.helpArticle.findMany({
-      where: { status: 'PUBLISHED', deletedAt: null },
+      where: shownArticle,
       select: { slug: true, updatedAt: true },
       orderBy: { slug: 'asc' },
       skip,
@@ -282,7 +315,7 @@ export const helpRepository = {
   },
 
   countPublished(): Promise<number> {
-    return prisma.helpArticle.count({ where: { status: 'PUBLISHED', deletedAt: null } });
+    return prisma.helpArticle.count({ where: shownArticle });
   },
 
   /** In the caller's transaction (A-129: with what the write announces). */
