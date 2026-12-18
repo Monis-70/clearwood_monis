@@ -799,20 +799,14 @@ export const adminImportExportController = {
 
     const dryRun = req.body?.dryRun !== 'false' && req.body?.dryRun !== false;
 
+    // A-128: the job commits with its audit row before any row is run (the service writes it).
     const job = await importService.createJob(
       entity,
       { buffer: file.buffer, originalName: file.originalname },
       dryRun,
       actorId(req),
+      staffActor(req),
     );
-
-    void auditService.recordFromRequest(req, {
-      action: dryRun ? 'UPDATE' : 'IMPORT',
-      entity: 'ImportJob',
-      entityId: job.id,
-      severity: dryRun ? 'INFO' : 'WARNING',
-      meta: { entity, dryRun, rows: job.totalRows, errors: job.errorRows },
-    });
 
     ok(res, job, null, 201);
   },
@@ -834,15 +828,8 @@ export const adminImportExportController = {
       throw AppError.validation('Re-attach the same CSV file to commit it', { field: 'files' });
     }
 
-    const job = await importService.commit(id, file.buffer);
-
-    void auditService.recordFromRequest(req, {
-      action: 'IMPORT',
-      entity: 'ImportJob',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { entity: job.entity, success: job.successRows, errors: job.errorRows },
-    });
+    // A-128: the commit starts with its audit row, in one transaction (the service writes it).
+    const job = await importService.commit(id, file.buffer, { actor: staffActor(req) });
 
     ok(res, job);
   },

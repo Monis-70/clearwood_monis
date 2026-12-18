@@ -22,6 +22,12 @@ export interface AdminClient {
   patch(url: string, body: object): request.Test;
   put(url: string, body: object): request.Test;
   delete(url: string): request.Test;
+  /** A multipart POST: `file` as the `files` part, `fields` beside it. */
+  upload(
+    url: string,
+    file: { buffer: Buffer; name: string },
+    fields?: Record<string, string>,
+  ): request.Test;
 }
 
 export async function superAdminClient(email: string): Promise<AdminClient> {
@@ -52,6 +58,11 @@ export async function superAdminClient(email: string): Promise<AdminClient> {
     put: (url, body) =>
       request(app).put(`${API}/admin${url}`).set('Authorization', bearer).send(body),
     delete: (url) => request(app).delete(`${API}/admin${url}`).set('Authorization', bearer),
+    upload: (url, file, fields = {}) => {
+      let test = request(app).post(`${API}/admin${url}`).set('Authorization', bearer);
+      for (const [key, value] of Object.entries(fields)) test = test.field(key, value);
+      return test.attach('files', file.buffer, file.name);
+    },
   };
 }
 

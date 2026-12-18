@@ -47,6 +47,7 @@ import { AppError } from '../../../utils/AppError';
 import { jsonColumn } from '../../../utils/jsonColumn';
 import { slugify } from '../../../utils/slug';
 import { mark } from '../../../utils/uniqueMark';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../../auth/audit.service';
 import { inventoryService, stockStatusFor } from '../inventory.service';
 import { catalogCacheService } from '../catalogCache.service';
 import { announcePriceRules } from '../priceAdjustment.admin.service';
@@ -145,6 +146,8 @@ export interface ImportRunHooks {
   assertLease?: () => Promise<void>;
   /** A run taken over from a worker that died: the job it left IMPORTING may be committed. */
   resume?: boolean;
+  /** A-128: who the commit's audit row names (a staff request); a job's own run is SYSTEM. */
+  actor?: StatusActor;
 }
 
 interface ParsedRow {
@@ -1312,26 +1315,42 @@ export const importService = {
   assertAnyImportAllowed,
   toDto,
 
-  /** Parses and validates a file, writing nothing when `dryRun` is true. */
+  /**
+   * Parses and validates a file, writing nothing when `dryRun` is true. A-128: the job commits
+   * with its audit row (who sent which file, to validate or to write), before any row is run.
+   */
   async createJob(
     entity: ImportEntity,
     file: { buffer: Buffer; originalName: string },
     dryRun: boolean,
     createdById: string | null,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<ImportJobDto> {
     const rows = parseCsv(file.buffer, entity);
 
-    const job = await prisma.importJob.create({
-      data: {
-        entity,
-        status: 'VALIDATING',
-        fileName: file.originalName,
-        fileChecksum: checksumOf(file.buffer),
-        dryRun,
-        totalRows: rows.length,
-        createdById,
-        startedAt: new Date(),
-      },
+    const job = await runInTransaction(async (tx) => {
+      const created = await tx.importJob.create({
+        data: {
+          entity,
+          status: 'VALIDATING',
+          fileName: file.originalName,
+          fileChecksum: checksumOf(file.buffer),
+          dryRun,
+          totalRows: rows.length,
+          createdById,
+          startedAt: new Date(),
+        },
+      });
+      await auditService.recordActionIn(tx, {
+        action: dryRun ? 'UPDATE' : 'IMPORT',
+        entity: 'ImportJob',
+        entityId: created.id,
+        entityLabel: created.fileName,
+        severity: dryRun ? 'INFO' : 'WARNING',
+        actor,
+        meta: { entity, dryRun, rows: rows.length },
+      });
+      return created;
     });
 
     const validated = await this.run(job.id, rows, entity, dryRun);
@@ -1434,9 +1453,21 @@ export const importService = {
     const entity = job.entity as ImportEntity;
     const rows = parseCsv(buffer, entity);
 
-    await prisma.importJob.update({
-      where: { id: jobId },
-      data: { status: 'IMPORTING', dryRun: false, startedAt: new Date() },
+    // A-128: the commit starts with its audit row, in one transaction: no row, nothing written.
+    await runInTransaction(async (tx) => {
+      await tx.importJob.update({
+        where: { id: jobId },
+        data: { status: 'IMPORTING', dryRun: false, startedAt: new Date() },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'IMPORT',
+        entity: 'ImportJob',
+        entityId: jobId,
+        entityLabel: job.fileName,
+        severity: 'CRITICAL',
+        actor: hooks.actor ?? SYSTEM_ACTOR,
+        meta: { entity, rows: rows.length },
+      });
     });
 
     const committed = await this.run(jobId, rows, entity, false, hooks);

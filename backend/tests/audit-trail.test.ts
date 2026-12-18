@@ -6,6 +6,7 @@ import { variantCreateSchema } from '@shared/schemas/catalogAdmin';
 import { prisma } from '../src/config/prisma';
 import { runInTransaction } from '../src/events/outbox';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
+import { importService } from '../src/modules/catalog-admin/import-export/import.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
 import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
@@ -1388,6 +1389,68 @@ function priceAdjustmentWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------------------------------ catalog: imports */
+
+const CATEGORY_CSV_HEADER =
+  'slug,name,parentSlug,kind,position,isActive,showInMenu,shortDescription,seoTitle,seoDescription';
+
+/** A one-category CSV whose category no other case makes, and the file's own name. */
+function categoryCsv() {
+  sequence += 1;
+  const slug = `audit-import-${TAG}-${sequence}`;
+  return {
+    slug,
+    fileName: `${slug}.csv`,
+    buffer: Buffer.from(
+      [CATEGORY_CSV_HEADER, `${slug},Audit Import,,STANDARD,0,true,true,,,`].join('\n'),
+    ),
+  };
+}
+
+function importWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/import/{entity}',
+      setup: async () => categoryCsv(),
+      send: ({ buffer, fileName }) =>
+        as.upload('/catalog/import/CATEGORY', { buffer, name: fileName }, { dryRun: 'true' }),
+      status: 201,
+      probe: ({ fileName }) => prisma.importJob.count({ where: { fileName } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'ImportJob',
+        id: (_ctx, data) => String(data.id),
+        label: ({ fileName }) => fileName,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/import/jobs/{id}/commit',
+      setup: async () => {
+        const file = categoryCsv();
+        const job = await importService.createJob(
+          'CATEGORY',
+          { buffer: file.buffer, originalName: file.fileName },
+          true,
+          null,
+        );
+        return { ...file, jobId: job.id };
+      },
+      send: ({ jobId, buffer, fileName }) =>
+        as.upload(`/catalog/import/jobs/${jobId}/commit`, { buffer, name: fileName }),
+      probe: async ({ slug, jobId }) => ({
+        categories: await prisma.category.count({ where: { slug } }),
+        job: (await prisma.importJob.findUniqueOrThrow({ where: { id: jobId } })).status,
+      }),
+      row: {
+        action: 'IMPORT',
+        entity: 'ImportJob',
+        id: ({ jobId }) => jobId,
+        label: ({ fileName }) => fileName,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -1397,6 +1460,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...variantWrites(),
   ...collectionWrites(),
   ...priceAdjustmentWrites(),
+  ...importWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
