@@ -14,6 +14,7 @@ import type {
 import { logger } from '../../config/logger';
 import { search } from '../../container';
 import { SqlSearchDriver } from '../../drivers/search';
+import { runInTransaction } from '../../events/outbox';
 import { JobLeaseLostError } from '../../jobs/jobRunner';
 import { adminJobRepository } from '../../repositories/adminJob.repository';
 import { searchIndexJobRepository } from '../../repositories/searchAnalytics.repository';
@@ -24,6 +25,7 @@ import {
 import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 import { adminJobService, toJobStatusDto, type JobAudit } from '../jobs/adminJob.service';
 import type { AdminJobContext, AdminJobOutcome } from '../jobs/adminJobKinds';
@@ -101,18 +103,37 @@ export const searchAdminService = {
     return { items: page.items.map(toDto), total: page.total };
   },
 
-  async createSynonym(input: SynonymCreateInput): Promise<SynonymDto> {
+  /** A-128 (Appendix E): each synonym write commits with its audit row, named for its term. */
+  async createSynonym(
+    input: SynonymCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<SynonymDto> {
     const term = input.term.trim().toLowerCase();
 
     if (await searchSynonymRepository.findByTerm(term)) {
       throw AppError.conflict(`A synonym for "${term}" already exists`, { term, field: 'term' });
     }
 
-    const row = await searchSynonymRepository.upsert(term, {
-      synonymsJson: JSON.stringify(input.synonyms.map((value) => value.trim().toLowerCase())),
-      isTwoWay: input.isTwoWay,
-      isActive: input.isActive,
-      note: input.note ?? null,
+    const row = await runInTransaction(async (tx) => {
+      const created = await searchSynonymRepository.upsert(
+        term,
+        {
+          synonymsJson: JSON.stringify(input.synonyms.map((value) => value.trim().toLowerCase())),
+          isTwoWay: input.isTwoWay,
+          isActive: input.isActive,
+          note: input.note ?? null,
+        },
+        tx,
+      );
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'SearchSynonym',
+        entityId: term,
+        entityLabel: term,
+        actor,
+        meta: { synonyms: synonymList.parse(created.synonymsJson, []) },
+      });
+      return created;
     });
 
     refreshDriverSynonyms();
@@ -120,32 +141,68 @@ export const searchAdminService = {
     return toDto(row);
   },
 
-  async updateSynonym(term: string, input: SynonymUpdateInput): Promise<SynonymDto> {
+  async updateSynonym(
+    term: string,
+    input: SynonymUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<SynonymDto> {
+    const key = term.trim().toLowerCase();
+
+    const row = await runInTransaction(async (tx) => {
+      // A-128: the synonym as this transaction found it, under its row's lock.
+      const existing = await searchSynonymRepository.findForUpdate(key, tx);
+      if (!existing) throw AppError.notFound(`No synonym for "${key}"`, { term: key });
+
+      const updated = await searchSynonymRepository.upsert(
+        key,
+        {
+          synonymsJson: input.synonyms
+            ? JSON.stringify(input.synonyms.map((value) => value.trim().toLowerCase()))
+            : existing.synonymsJson,
+          isTwoWay: input.isTwoWay ?? existing.isTwoWay,
+          isActive: input.isActive ?? existing.isActive,
+          note: input.note === undefined ? existing.note : (input.note ?? null),
+        },
+        tx,
+      );
+      const shown = (synonym: typeof existing) => ({
+        synonyms: synonymList.parse(synonym.synonymsJson, []),
+        isTwoWay: synonym.isTwoWay,
+        isActive: synonym.isActive,
+        note: synonym.note,
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'SearchSynonym',
+        entityId: key,
+        entityLabel: key,
+        actor,
+        changes: auditService.recordChanges(shown(existing), shown(updated)),
+      });
+      return updated;
+    });
+
+    refreshDriverSynonyms();
+    await catalogCacheService.invalidateStorefront();
+    return toDto(row);
+  },
+
+  async deleteSynonym(term: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const key = term.trim().toLowerCase();
     const existing = await searchSynonymRepository.findByTerm(key);
     if (!existing) throw AppError.notFound(`No synonym for "${key}"`, { term: key });
 
-    const row = await searchSynonymRepository.upsert(key, {
-      synonymsJson: input.synonyms
-        ? JSON.stringify(input.synonyms.map((value) => value.trim().toLowerCase()))
-        : existing.synonymsJson,
-      isTwoWay: input.isTwoWay ?? existing.isTwoWay,
-      isActive: input.isActive ?? existing.isActive,
-      note: input.note === undefined ? existing.note : (input.note ?? null),
+    await runInTransaction(async (tx) => {
+      await searchSynonymRepository.remove(key, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'SearchSynonym',
+        entityId: key,
+        entityLabel: key,
+        actor,
+        meta: { synonyms: synonymList.parse(existing.synonymsJson, []) },
+      });
     });
-
-    refreshDriverSynonyms();
-    await catalogCacheService.invalidateStorefront();
-    return toDto(row);
-  },
-
-  async deleteSynonym(term: string): Promise<void> {
-    const key = term.trim().toLowerCase();
-    if (!(await searchSynonymRepository.findByTerm(key))) {
-      throw AppError.notFound(`No synonym for "${key}"`, { term: key });
-    }
-
-    await searchSynonymRepository.remove(key);
     refreshDriverSynonyms();
     await catalogCacheService.invalidateStorefront();
   },

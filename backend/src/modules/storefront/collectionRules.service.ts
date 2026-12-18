@@ -11,6 +11,7 @@ import { runInTransaction } from '../../events/outbox';
 import { browsableWhere, storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
+import { auditService, type StatusActor } from '../auth/audit.service';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 
 import { loadMerchandising } from './merchandising';
@@ -259,11 +260,12 @@ export const collectionRulesService = {
    *
    * Manual position overrides survive: a product that is still matched keeps the position it had.
    * MANUAL collections are never touched. `quiet` (the reconciler's periodic pass): caches and
-   * listeners only hear about it when the membership actually changed.
+   * listeners only hear about it when the membership actually changed. `actor` (A-128): a staff
+   * evaluation's audit row commits with the membership it writes.
    */
   async evaluate(
     collectionId: string,
-    options: { quiet?: boolean } = {},
+    options: { quiet?: boolean; actor?: StatusActor } = {},
   ): Promise<CollectionEvaluationDto> {
     const collection = await storefrontRepository.findCollectionById(collectionId);
     if (!collection) throw AppError.notFound('Collection not found', { collectionId });
@@ -303,6 +305,21 @@ export const collectionRulesService = {
       if (announces(synced)) {
         await catalogOutbox.collection(tx, { type: 'Collection', id: collectionId }, 'evaluated');
       }
+      if (options.actor) {
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Collection',
+          entityId: collectionId,
+          entityLabel: collection.name,
+          actor: options.actor,
+          meta: {
+            evaluated: evaluatedAt.toISOString(),
+            matched: matchedIds.length,
+            added: synced.added,
+            removed: synced.removed,
+          },
+        });
+      }
       return synced;
     });
 
@@ -329,6 +346,8 @@ export const collectionRulesService = {
       keepAlive?: () => Promise<void>;
       progress?: (processed: number, total: number) => Promise<void>;
       failed?: (collectionId: string, error: unknown) => void;
+      /** A-128: a staff run - each collection's evaluation commits with its own audit row. */
+      actor?: StatusActor;
     } = {},
   ): Promise<CollectionEvaluationDto[]> {
     const collections = await storefrontRepository.findAutomaticCollectionIds();
@@ -336,7 +355,7 @@ export const collectionRulesService = {
     const results: CollectionEvaluationDto[] = [];
     for (const [index, collection] of collections.entries()) {
       try {
-        results.push(await this.evaluate(collection.id));
+        results.push(await this.evaluate(collection.id, hooks.actor ? { actor: hooks.actor } : {}));
       } catch (error) {
         logger.warn({ err: error, collectionId: collection.id }, 'collection evaluation failed');
         hooks.failed?.(collection.id, error);

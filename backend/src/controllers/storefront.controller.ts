@@ -23,7 +23,7 @@ import { buildPaginationMeta, type PaginationInput, type PaginationMeta } from '
 
 import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
 import { popularityRecomputeJob } from '../jobs/popularity.job';
-import { staffActor } from '../modules/auth/audit.service';
+import { auditService, staffActor } from '../modules/auth/audit.service';
 import { collectionRulesService } from '../modules/storefront/collectionRules.service';
 import { optionAvailabilityService } from '../modules/storefront/optionAvailability.service';
 import { pdpService } from '../modules/storefront/pdp.service';
@@ -243,18 +243,27 @@ export const adminSearchController = {
     paginated(res, page.items, { page: query.page, limit: query.limit, total: page.total });
   },
 
+  /** A-128 (Appendix E): each synonym write commits with its audit row (in the service). */
   async createSynonym(req: Request, res: Response): Promise<void> {
-    ok(res, await searchAdminService.createSynonym(req.body as SynonymCreateInput), null, 201);
+    ok(
+      res,
+      await searchAdminService.createSynonym(req.body as SynonymCreateInput, staffActor(req)),
+      null,
+      201,
+    );
   },
 
   async updateSynonym(req: Request, res: Response): Promise<void> {
     const { term } = req.params as { term: string };
-    ok(res, await searchAdminService.updateSynonym(term, req.body as SynonymUpdateInput));
+    ok(
+      res,
+      await searchAdminService.updateSynonym(term, req.body as SynonymUpdateInput, staffActor(req)),
+    );
   },
 
   async deleteSynonym(req: Request, res: Response): Promise<void> {
     const { term } = req.params as { term: string };
-    await searchAdminService.deleteSynonym(term);
+    await searchAdminService.deleteSynonym(term, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -305,25 +314,41 @@ export const adminSearchController = {
    * click beside a running recompute is 409 POPULARITY_RECOMPUTE_RUNNING, never a second run.
    */
   async popularity(req: Request, res: Response): Promise<void> {
-    const run = await runJob(popularityRecomputeJob, {
-      owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
-      force: true,
-    });
-    if (!run.ran || !run.result) {
-      throw new AppError(
-        409,
-        'POPULARITY_RECOMPUTE_RUNNING',
-        'Popularity scores are being recomputed right now. Try again in a few minutes.',
-      );
-    }
-    ok(res, run.result);
+    // A-128 (Appendix E): a run no transaction can hold - its row before it starts, its report after.
+    const report = await auditService.attempt(
+      req,
+      {
+        action: 'UPDATE',
+        entity: 'Product',
+        entityId: null,
+        entityLabel: 'Popularity scores',
+        meta: { run: 'popularity.recompute' },
+      },
+      async () => {
+        const run = await runJob(popularityRecomputeJob, {
+          owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
+          force: true,
+        });
+        if (!run.ran || !run.result) {
+          throw new AppError(
+            409,
+            'POPULARITY_RECOMPUTE_RUNNING',
+            'Popularity scores are being recomputed right now. Try again in a few minutes.',
+          );
+        }
+        return run.result;
+      },
+      (result) => ({ ...result }),
+    );
+    ok(res, report);
   },
 };
 
 export const adminCollectionRulesController = {
+  /** A-128 (Appendix E): the membership commits with its audit row (in the service). */
   async evaluate(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    ok(res, await collectionRulesService.evaluate(id));
+    ok(res, await collectionRulesService.evaluate(id, { actor: staffActor(req) }));
   },
 
   async preview(req: Request, res: Response): Promise<void> {
@@ -334,9 +359,10 @@ export const adminCollectionRulesController = {
   /**
    * @deprecated A-132 (lead decision D12): use `POST /api/v1/admin/jobs` with kind
    * `collections.evaluate-all`. This synchronous route keeps its status codes and shape until the
-   * admin's final pass (Phase 8).
+   * admin's final pass (Phase 8). A-128 (Appendix E): each collection's membership commits with
+   * its own audit row; one whose row cannot be written is left as it was, as a failure is.
    */
-  async evaluateAll(_req: Request, res: Response): Promise<void> {
-    ok(res, await collectionRulesService.evaluateAll());
+  async evaluateAll(req: Request, res: Response): Promise<void> {
+    ok(res, await collectionRulesService.evaluateAll({ actor: staffActor(req) }));
   },
 };

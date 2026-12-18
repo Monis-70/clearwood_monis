@@ -4,12 +4,14 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { variantCreateSchema } from '@shared/schemas/catalogAdmin';
 import { splitRuleCreateSchema } from '@shared/schemas/order';
+import { synonymCreateSchema } from '@shared/schemas/storefront';
 
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import { ProviderCallError, type MockPaymentDriver } from '../src/drivers/payment';
 import { runInTransaction } from '../src/events/outbox';
+import { popularityRecomputeJob } from '../src/jobs/popularity.job';
 import { paymentReconciliationJob } from '../src/jobs/reconciliation.job';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
@@ -20,6 +22,7 @@ import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { mediaService } from '../src/modules/media/media.service';
 import { mediaFolderService } from '../src/modules/media/mediaFolder.service';
 import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
+import { searchAdminService } from '../src/modules/storefront/searchAdmin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
 import {
   pickupLocationRepository,
@@ -2900,6 +2903,137 @@ function jobWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------- search: synonyms, popularity, collection evaluations */
+
+function synonymTerm(): string {
+  sequence += 1;
+  return `audit sofa ${TAG} ${sequence}`;
+}
+
+async function synonym() {
+  const term = synonymTerm();
+  await searchAdminService.createSynonym(
+    synonymCreateSchema.parse({ term, synonyms: ['settee', 'couch'] }),
+  );
+  return { term };
+}
+
+/** An AUTOMATIC collection of everything up to ₹20,000, made through the API. */
+async function automaticCollection() {
+  const name = unique('Audit Rule Collection');
+  const created = expectOk(
+    await as.post('/catalog/collections', {
+      name,
+      type: 'AUTOMATIC',
+      rules: {
+        match: 'ALL',
+        groups: [
+          {
+            match: 'ALL',
+            rules: [{ field: 'basePricePaise', operator: 'LESS_OR_EQUAL', value: 2_000_000 }],
+          },
+        ],
+      },
+    }),
+    201,
+  ) as { id: string };
+  return { id: created.id, name };
+}
+
+function searchWrites(): TableEntry[] {
+  const evaluatedAt = (id: string) =>
+    prisma.collection.findUniqueOrThrow({ where: { id }, select: { lastEvaluatedAt: true } });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/search/synonyms',
+      setup: async () => ({ term: synonymTerm() }),
+      send: ({ term }) => as.post('/search/synonyms', { term, synonyms: ['settee'] }),
+      status: 201,
+      probe: ({ term }) => prisma.searchSynonym.count({ where: { term } }),
+      row: {
+        action: 'CREATE',
+        entity: 'SearchSynonym',
+        id: ({ term }) => term,
+        label: ({ term }) => term,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/search/synonyms/{term}',
+      setup: () => synonym(),
+      send: ({ term }) =>
+        as.patch(`/search/synonyms/${encodeURIComponent(term)}`, {
+          synonyms: ['settee', 'couch', 'divan'],
+          isTwoWay: false,
+        }),
+      probe: ({ term }) => prisma.searchSynonym.findUniqueOrThrow({ where: { term } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'SearchSynonym',
+        id: ({ term }) => term,
+        label: ({ term }) => term,
+        changed: ['synonyms', 'isTwoWay'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/search/synonyms/{term}',
+      setup: () => synonym(),
+      send: ({ term }) => as.delete(`/search/synonyms/${encodeURIComponent(term)}`),
+      probe: ({ term }) => prisma.searchSynonym.count({ where: { term } }),
+      row: {
+        action: 'DELETE',
+        entity: 'SearchSynonym',
+        id: ({ term }) => term,
+        label: ({ term }) => term,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/search/popularity/recompute',
+      setup: async () => ({}),
+      send: () => as.post('/search/popularity/recompute'),
+      probe: async () =>
+        (
+          await prisma.maintenanceTask.findUnique({
+            where: { name: popularityRecomputeJob.code },
+          })
+        )?.runCount ?? 0,
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: () => null,
+        label: () => 'Popularity scores',
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/collections/{id}/evaluate',
+      setup: () => automaticCollection(),
+      send: ({ id }) => as.post(`/collections/${id}/evaluate`),
+      probe: ({ id }) => evaluatedAt(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Collection',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/collections/evaluate-all',
+      setup: () => automaticCollection(),
+      send: () => as.post('/collections/evaluate-all'),
+      // Each collection is evaluated on its own: one whose row cannot be written is reported
+      // failed and left as it was.
+      refusedStatus: 200,
+      probe: ({ id }) => evaluatedAt(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Collection',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -2920,6 +3054,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...attemptWrites(),
   ...fulfilmentWrites(),
   ...jobWrites(),
+  ...searchWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

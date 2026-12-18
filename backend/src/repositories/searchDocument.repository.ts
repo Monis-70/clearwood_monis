@@ -250,18 +250,29 @@ export const searchSynonymRepository = {
     return prisma.searchSynonym.findUnique({ where: { term } });
   },
 
+  /**
+   * A-128 (S3) - the synonym, read under its row's lock in the caller's transaction: the audit row
+   * of the write that follows records exactly what it replaced.
+   */
+  async findForUpdate(term: string, tx: Prisma.TransactionClient): Promise<SearchSynonym | null> {
+    await tx.$queryRaw`SELECT term FROM SearchSynonym WHERE term = ${term} FOR UPDATE`;
+    return tx.searchSynonym.findUnique({ where: { term } });
+  },
+
+  /** `client`: the write's own transaction, which also stores its audit row (A-128). */
   upsert(
     term: string,
     data: Omit<Prisma.SearchSynonymCreateInput, 'term'>,
+    client: Prisma.TransactionClient = prisma,
   ): Promise<SearchSynonym> {
-    return prisma.searchSynonym.upsert({
+    return client.searchSynonym.upsert({
       where: { term },
       create: { term, ...data },
       update: data,
     });
   },
 
-  async remove(term: string): Promise<void> {
-    await prisma.searchSynonym.delete({ where: { term } });
+  async remove(term: string, client: Prisma.TransactionClient = prisma): Promise<void> {
+    await client.searchSynonym.delete({ where: { term } });
   },
 };
