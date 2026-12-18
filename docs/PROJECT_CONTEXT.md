@@ -4482,6 +4482,8 @@ one of them.
 
 The listing family (`/catalog/products` and the four curated rails) keeps its direction-in-`sort` values (`NEWEST`, `PRICE_ASC` and so on) with no `order`.
 
+A list that stops at a cap says so (A-318): its read goes through `cappedRows` (`repositories/helpers.ts`), a `count()` with the read's own `where` beside it, and the answer carries `{ total, truncated }` (the attention queue's `counts`); a total that counts what was read is never answered as the number that exists. The register also walks the GETs OpenAPI does not document (`docs/openapi-debt.json`): each is classified, or listed in `UNDOCUMENTED_RECORDS` as answering one record.
+
 ### A-150, A-175 - CSV downloads and the record exports (H3, D7)
 
 Every CSV download goes through `sendCsv()`
@@ -4502,6 +4504,8 @@ text. Permission guards carry what they require (`GUARD_META`), and
 `tests/permission-register.test.ts` proves every seeded code guards a mounted route or is listed as
 reserved with a reason.
 
+The catalog export never cuts at `EXPORT_MAX_ROWS` (A-319): it counts with the export's own `where` (`catalogExportRepository`) and refuses more before the first byte with D7's 422 `EXPORT_TOO_LARGE { cap, matched }`; a `limit` within the cap is the cut asked for, and a refusal records no export. Each entity also needs the code that reads it (`EXPORT_PERMISSIONS`, mirroring `IMPORT_PERMISSIONS`), and personal data in a list guarded by another domain's code (the coupon redemptions) is answered only to staff holding `order.customer.read`.
+
 ### UX-62 - the GSTIN rule (BC-59)
 
 One GSTIN rule, `gstinSchema` in `shared/src/schemas/common.ts`, for every GSTIN the API takes. A
@@ -4510,3 +4514,5 @@ not 25, retired in 2020), a PAN, the entity number (1–9 or A–Z), `Z`, and th
 character. Each failure answers in its own words, on the field's path. It proves a GSTIN is well
 formed, never that it is registered. A value stored before the rule is shown as stored until it is
 edited.
+
+The shop's phone numbers have shared rules beside it: `phoneNumberSchema` (a number a shopper dials: 8 to 15 digits, with spaces, dashes, dots, brackets and a leading +) for `site.contact_phone`, and `indianMobileSchema` (+91 and ten digits starting 6-9; a chat link needs the country code) for `site.whatsapp_number`; both as typed, each failure in its own words.
