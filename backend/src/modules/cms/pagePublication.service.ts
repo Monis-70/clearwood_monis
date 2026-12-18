@@ -25,13 +25,13 @@ import {
 import { AppError } from '../../utils/AppError';
 import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
-import type { AuditEntry } from '../auth/audit.service';
+import { auditService, type AuditEntry } from '../auth/audit.service';
 import { slugRedirectService } from '../catalog-admin/slugRedirect.service';
 
 import { blockValidator, type ValidatedBlock } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
-import { pageService } from './page.service';
-import { auditRowFor, SYSTEM_ACTOR, type Actor } from './pageAudit';
+import { PAGE_LEFT_OUT, pageService } from './page.service';
+import { auditRowFor, editChanges, SYSTEM_ACTOR, type Actor } from './pageAudit';
 import { liveFromRows } from './pageLive';
 import {
   blockRowsOf,
@@ -561,6 +561,7 @@ export const pagePublicationService = {
         action: 'UPDATE',
         entity: 'Page',
         entityId: id,
+        entityLabel: snapshot.title,
         severity: 'CRITICAL',
         meta: {
           slug: snapshot.slug,
@@ -572,6 +573,10 @@ export const pagePublicationService = {
             ? { previousSlug: page.liveSlug }
             : {}),
         },
+        changes: auditService.diff(
+          { status: page.status, liveSlug: page.liveSlug, expiresAt: page.expiresAt },
+          { status: to, liveSlug: snapshot.slug, expiresAt },
+        ),
       });
       await announce(tx, id, expiresAt, now);
     });
@@ -643,6 +648,7 @@ export const pagePublicationService = {
         action: 'UPDATE',
         entity: 'Page',
         entityId: id,
+        entityLabel: snapshot.title,
         severity: 'CRITICAL',
         meta: {
           slug: snapshot.slug,
@@ -651,6 +657,10 @@ export const pagePublicationService = {
           scheduledAt: input.scheduledAt.toISOString(),
           expiresAt: expiresAt?.toISOString() ?? null,
         },
+        changes: auditService.diff(
+          { status: page.status, scheduledAt: page.scheduledAt, expiresAt: page.expiresAt },
+          { status: to, scheduledAt: due ? null : input.scheduledAt, expiresAt },
+        ),
       });
       await announce(tx, id, expiresAt, now);
     });
@@ -676,8 +686,13 @@ export const pagePublicationService = {
         action: 'UPDATE',
         entity: 'Page',
         entityId: id,
+        entityLabel: page.liveTitle ?? page.title,
         severity: 'CRITICAL',
         meta: { slug: page.liveSlug ?? page.slug, status: to },
+        changes: auditService.diff(
+          { status: page.status, liveSlug: page.liveSlug },
+          { status: to, liveSlug: null },
+        ),
       });
       await announce(tx, id, null, now);
     });
@@ -717,7 +732,7 @@ export const pagePublicationService = {
       if (contentHash(toSnapshot(page)) === (revision.contentHash ?? contentHash(snapshot))) return;
 
       const { revision: kept } = await freeze(page, actor, 'draft before discarding changes', tx);
-      await pageRepository.update(
+      const after = await pageRepository.update(
         id,
         { ...draftFieldsOf(snapshot), version: { increment: 1 }, lastEditedById: actor.actorId },
         tx,
@@ -729,6 +744,7 @@ export const pagePublicationService = {
         action: 'UPDATE',
         entity: 'Page',
         entityId: id,
+        entityLabel: snapshot.title,
         severity: 'NOTICE',
         meta: {
           change: 'CHANGES_DISCARDED',
@@ -737,6 +753,8 @@ export const pagePublicationService = {
           revision: revision.version,
           keptAsRevision: kept.version,
         },
+        // A-128: the draft's own fields it put back (its blocks are the revisions' to compare).
+        changes: editChanges(page, after, PAGE_LEFT_OUT),
       });
       discarded = true;
     });
@@ -834,7 +852,7 @@ export const pagePublicationService = {
         `draft before restoring v${version}`,
         tx,
       );
-      await pageRepository.update(
+      const after = await pageRepository.update(
         pageId,
         { ...draftFieldsOf(restored), version: { increment: 1 }, lastEditedById: actor.actorId },
         tx,
@@ -846,6 +864,7 @@ export const pagePublicationService = {
         action: 'UPDATE',
         entity: 'Page',
         entityId: pageId,
+        entityLabel: restored.title,
         severity: 'NOTICE',
         meta: {
           change: 'REVISION_RESTORED',
@@ -854,6 +873,8 @@ export const pagePublicationService = {
           slug: restored.slug,
           title: restored.title,
         },
+        // A-128: the draft's own fields it brought back (its blocks are the revisions' to compare).
+        changes: editChanges(page, after, PAGE_LEFT_OUT),
       });
     });
 
@@ -949,8 +970,13 @@ export const pagePublicationService = {
       action: 'UPDATE',
       entity: 'Page',
       entityId: page.id,
+      entityLabel: snapshot.title,
       severity: 'NOTICE',
       meta: { slug: snapshot.slug, status: to, revision: revision.version, scheduled: true },
+      changes: auditService.diff(
+        { status: page.status, liveSlug: page.liveSlug },
+        { status: to, liveSlug: snapshot.slug },
+      ),
     });
     await announce(tx, page.id, page.expiresAt, now);
     logger.info({ pageId: page.id, revision: revision.version }, 'cms: scheduled page went live');

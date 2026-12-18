@@ -450,8 +450,8 @@ export const pageRepository = {
 };
 
 export const pageBlockRepository = {
-  findById(id: string) {
-    return prisma.pageBlock.findUnique({ where: { id } });
+  findById(id: string, client: Client = prisma) {
+    return client.pageBlock.findUnique({ where: { id } });
   },
 
   create(data: Prisma.PageBlockUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {

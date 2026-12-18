@@ -22,18 +22,24 @@ import {
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
-import type { AuditEntry } from '../auth/audit.service';
+import type { AuditChanges, AuditEntry } from '../auth/audit.service';
 import { slugRedirectService } from '../catalog-admin/slugRedirect.service';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { blockValidator } from './blockValidator';
 import { cmsCacheService } from './cmsCache.service';
-import { auditRowFor, SYSTEM_ACTOR, type Actor } from './pageAudit';
+import { auditRowFor, editChanges, SYSTEM_ACTOR, type Actor } from './pageAudit';
 import { parseSnapshot } from './pageSnapshot';
 
 export type { Actor } from './pageAudit';
 
 const blockConfig = jsonColumn<Record<string, unknown>>(undefined, 'PageBlock.configJson');
+
+/**
+ * A-128: a page's columns its edit's row leaves out: its blocks (a block write has rows of its
+ * own), the views shoppers move, and who edited it last (the row's actor says so).
+ */
+export const PAGE_LEFT_OUT = ['blocks', 'viewCount', 'lastEditedById'] as const;
 
 /** The media ids a list of blocks shows (draft rows or a frozen revision's blocks). */
 function mediaIdsOfBlocks(blocks: { type: string; configJson: string }[]): string[] {
@@ -121,6 +127,7 @@ export const pageService = {
         action: 'CREATE',
         entity: 'Page',
         entityId: created.id,
+        entityLabel: created.title,
         severity: 'NOTICE',
         meta: { slug: created.slug },
       });
@@ -145,20 +152,25 @@ export const pageService = {
     // D3: a rename is in the draft; its redirect is written when the new slug goes live.
     await writePage(id, async (tx) => {
       await settleForWrite(id, tx);
+      // A-128: the page as this transaction found it (its version makes it the state replaced).
+      const before = (await pageRepository.findById(id, tx)) ?? existing;
       await updateVersioned(tx.page, 'Page', id, version, {
         ...data,
         lastEditedById: actor.actorId,
       });
+      const after = (await pageRepository.findById(id, tx)) ?? before;
       await auditPage(tx, actor, {
         action: 'UPDATE',
         entity: 'Page',
         entityId: id,
+        entityLabel: after.title,
         severity: 'NOTICE',
         meta: {
           slug: data.slug ?? existing.slug,
           title: data.title ?? existing.title,
           fields: Object.keys(data),
         },
+        changes: editChanges(before, after, PAGE_LEFT_OUT),
       });
     });
 
@@ -187,6 +199,7 @@ export const pageService = {
         action: 'DELETE',
         entity: 'Page',
         entityId: id,
+        entityLabel: page.title,
         severity: 'WARNING',
         meta: { slug: page.slug, title: page.title },
       });
@@ -240,6 +253,10 @@ export const pageService = {
     });
   },
 
+  /**
+   * A block write's audit row (entity Page, named by the page's title, UX-76), naming the block;
+   * `changes`: what an edit or a move changed of the block (A-128).
+   */
   async blockAudit(
     tx: OutboxTx,
     actor: Actor,
@@ -248,12 +265,14 @@ export const pageService = {
     change: 'BLOCK_ADDED' | 'BLOCK_EDITED' | 'BLOCK_MOVED' | 'BLOCK_REMOVED',
     block: { id: string; type: string },
     detail: Record<string, unknown> = {},
+    changes: AuditChanges | null = null,
   ): Promise<void> {
     await auditLogRepository.create(
       auditRowFor(actor, {
         action: 'UPDATE',
         entity: 'Page',
         entityId: pageId,
+        entityLabel: page.title,
         severity: 'NOTICE',
         meta: {
           change,
@@ -263,6 +282,7 @@ export const pageService = {
           title: page.title,
           ...detail,
         },
+        changes,
       }),
       tx,
     );
@@ -359,12 +379,24 @@ export const pageService = {
         ]);
       }
       // A-074: with the version it was read at, an edit is a compare-and-set on that version.
+      // A-128: the block as this transaction found it, behind the page's lock, for what changed.
+      const before = await pageBlockRepository.findById(blockId, tx);
       if (input.version === undefined) {
         await pageBlockRepository.update(blockId, { ...data, version: { increment: 1 } }, tx);
       } else {
         await updateVersioned(tx.pageBlock, 'PageBlock', blockId, input.version, data);
       }
-      await this.blockAudit(tx, actor, page, pageId, change, { id: blockId, type }, { fields });
+      const after = await pageBlockRepository.findById(blockId, tx);
+      await this.blockAudit(
+        tx,
+        actor,
+        page,
+        pageId,
+        change,
+        { id: blockId, type },
+        { fields },
+        before && after ? editChanges(before, after) : null,
+      );
     });
 
     return this.afterBlockChange(pageId);
@@ -400,10 +432,16 @@ export const pageService = {
       for (const entry of input.order) {
         const block = before.get(entry.id);
         if (!block || block.position === entry.position) continue;
-        await this.blockAudit(tx, actor, page, pageId, 'BLOCK_MOVED', block, {
-          from: block.position,
-          to: entry.position,
-        });
+        await this.blockAudit(
+          tx,
+          actor,
+          page,
+          pageId,
+          'BLOCK_MOVED',
+          block,
+          { from: block.position, to: entry.position },
+          { before: { position: block.position }, after: { position: entry.position } },
+        );
       }
     });
 
@@ -511,6 +549,7 @@ export const pageService = {
         action: 'CREATE',
         entity: 'Page',
         entityId: created.id,
+        entityLabel: created.title,
         severity: 'NOTICE',
         meta: { slug: created.slug, duplicatedFrom: id },
       });

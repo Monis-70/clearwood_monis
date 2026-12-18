@@ -2,6 +2,7 @@ import sharp from 'sharp';
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
 import { variantCreateSchema } from '@shared/schemas/catalogAdmin';
 import { splitRuleCreateSchema } from '@shared/schemas/order';
 import { synonymCreateSchema } from '@shared/schemas/storefront';
@@ -4554,6 +4555,237 @@ function cmsHelpWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------- CMS: pages, their blocks and publication */
+
+interface AdminPageAnswer {
+  id: string;
+  slug: string;
+  title: string;
+  version: number;
+  blocks: { id: string; position: number }[];
+}
+
+/** A draft page with one paragraph, made over HTTP (its own rows are its own requests'). */
+async function draftPage(): Promise<AdminPageAnswer & { blockId: string }> {
+  const title = unique('Audit Page');
+  const page = expectOk(
+    await as.post('/cms/pages', { slug: slugOf(title), title }),
+    201,
+  ) as AdminPageAnswer;
+  const withBlock = expectOk(
+    await as.post(`/cms/pages/${page.id}/blocks`, {
+      type: 'RICH_TEXT',
+      config: {
+        ...(BLOCK_REGISTRY.RICH_TEXT.defaultConfig as Record<string, unknown>),
+        html: '<p>Made by hand in Jodhpur.</p>',
+      },
+    }),
+    201,
+  ) as AdminPageAnswer;
+  return { ...withBlock, blockId: withBlock.blocks[0]!.id };
+}
+
+/** A published page whose draft then moved on: its title is `retitled` until a discard. */
+async function changedLivePage() {
+  const page = await draftPage();
+  const live = expectOk(await as.post(`/cms/pages/${page.id}/publish`)) as AdminPageAnswer;
+  const retitled = `${live.title} (draft)`;
+  expectOk(await as.patch(`/cms/pages/${page.id}`, { title: retitled, version: live.version }));
+  return { id: page.id, title: live.title, retitled };
+}
+
+const pageState = (id: string) =>
+  prisma.page.findUniqueOrThrow({
+    where: { id },
+    select: { title: true, status: true, scheduledAt: true, deletedAt: true },
+  });
+
+function cmsPageWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages',
+      setup: async () => {
+        const title = unique('Audit Page');
+        return { title, slug: slugOf(title) };
+      },
+      send: ({ title, slug }) => as.post('/cms/pages', { slug, title }),
+      status: 201,
+      probe: ({ slug }) => prisma.page.count({ where: { slug } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Page',
+        id: (_ctx, data) => String(data.id),
+        label: ({ title }) => title,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/pages/{id}',
+      setup: async () => {
+        const page = await draftPage();
+        return { ...page, retitled: `${page.title} renamed` };
+      },
+      send: ({ id, version, retitled }) =>
+        as.patch(`/cms/pages/${id}`, { title: retitled, seoTitle: 'Handmade sofas', version }),
+      probe: ({ id }) =>
+        prisma.page.findUniqueOrThrow({ where: { id }, select: { title: true, seoTitle: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Page',
+        id: ({ id }) => id,
+        label: ({ retitled }) => retitled,
+        changed: ['title', 'seoTitle'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/pages/{id}',
+      setup: () => draftPage(),
+      send: ({ id }) => as.delete(`/cms/pages/${id}`),
+      probe: ({ id }) => pageState(id),
+      row: { action: 'DELETE', entity: 'Page', id: ({ id }) => id, label: ({ title }) => title },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages/{id}/duplicate',
+      setup: async () => {
+        const page = await draftPage();
+        const copyTitle = unique('Audit Page copy');
+        return { id: page.id, copyTitle, copySlug: slugOf(copyTitle) };
+      },
+      send: ({ id, copyTitle, copySlug }) =>
+        as.post(`/cms/pages/${id}/duplicate`, { slug: copySlug, title: copyTitle }),
+      status: 201,
+      probe: ({ copySlug }) => prisma.page.count({ where: { slug: copySlug } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Page',
+        id: (_ctx, data) => String(data.id),
+        label: ({ copyTitle }) => copyTitle,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages/{id}/blocks',
+      setup: () => draftPage(),
+      send: ({ id }) =>
+        as.post(`/cms/pages/${id}/blocks`, {
+          type: 'SPACER',
+          config: BLOCK_REGISTRY.SPACER.defaultConfig,
+        }),
+      status: 201,
+      probe: ({ id }) => prisma.pageBlock.count({ where: { pageId: id } }),
+      row: { action: 'UPDATE', entity: 'Page', id: ({ id }) => id, label: ({ title }) => title },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/pages/{id}/blocks/{blockId}',
+      setup: () => draftPage(),
+      send: ({ id, blockId }) =>
+        as.patch(`/cms/pages/${id}/blocks/${blockId}`, { isActive: false }),
+      probe: ({ blockId }) =>
+        prisma.pageBlock.findUniqueOrThrow({ where: { id: blockId }, select: { isActive: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Page',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+        changed: ['isActive'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/pages/{id}/blocks/{blockId}',
+      setup: () => draftPage(),
+      send: ({ id, blockId }) => as.delete(`/cms/pages/${id}/blocks/${blockId}`),
+      probe: ({ blockId }) => prisma.pageBlock.count({ where: { id: blockId } }),
+      row: { action: 'UPDATE', entity: 'Page', id: ({ id }) => id, label: ({ title }) => title },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages/{id}/blocks/reorder',
+      setup: () => draftPage(),
+      send: ({ id, blockId }) =>
+        as.post(`/cms/pages/${id}/blocks/reorder`, { order: [{ id: blockId, position: 5 }] }),
+      probe: ({ blockId }) =>
+        prisma.pageBlock.findUniqueOrThrow({ where: { id: blockId }, select: { position: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Page',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+        changed: ['position'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages/{id}/publish',
+      setup: () => draftPage(),
+      send: ({ id }) => as.post(`/cms/pages/${id}/publish`),
+      probe: ({ id }) => pageState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Page',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages/{id}/schedule',
+      setup: () => draftPage(),
+      send: ({ id }) =>
+        as.post(`/cms/pages/${id}/schedule`, {
+          scheduledAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+        }),
+      probe: ({ id }) => pageState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Page',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+        changed: ['status', 'scheduledAt'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages/{id}/unpublish',
+      setup: async () => {
+        const page = await draftPage();
+        expectOk(await as.post(`/cms/pages/${page.id}/publish`));
+        return page;
+      },
+      send: ({ id }) => as.post(`/cms/pages/${id}/unpublish`),
+      probe: ({ id }) => pageState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Page',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages/{id}/discard',
+      setup: () => changedLivePage(),
+      send: ({ id }) => as.post(`/cms/pages/${id}/discard`),
+      probe: ({ id }) => pageState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Page',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+        changed: ['title'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/pages/{id}/revisions/{version}/restore',
+      // The publish froze the draft as revision 1; the draft moved on since.
+      setup: () => changedLivePage(),
+      send: ({ id }) => as.post(`/cms/pages/${id}/revisions/1/restore`),
+      probe: ({ id }) => pageState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Page',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+        changed: ['title'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -4587,6 +4819,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...cmsSettingWrites(),
   ...cmsFaqWrites(),
   ...cmsHelpWrites(),
+  ...cmsPageWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
@@ -4613,6 +4846,7 @@ const NOT_IN_THE_TABLE: Readonly<Record<string, string>> = {
   'POST /api/v1/admin/payments/split-simulate': READ_ONLY,
   'POST /api/v1/admin/pricing/discount-rules/evaluate': READ_ONLY,
   'POST /api/v1/admin/pricing/simulate': READ_ONLY,
+  'POST /api/v1/admin/cms/pages/{id}/preview': READ_ONLY,
   'POST /api/v1/admin/auth/login': SIGN_IN,
   'POST /api/v1/admin/auth/refresh': SIGN_IN,
   'POST /api/v1/admin/media/presign':
@@ -4622,28 +4856,6 @@ const NOT_IN_THE_TABLE: Readonly<Record<string, string>> = {
     'not needed: owner decision O1 (no cash on delivery) - its row stays as it is, written ' +
     'after the collection',
 };
-
-/**
- * The CMS routes the CMS follow-up (h1cms) has not converted yet, one by one: each leaves this list
- * when it moves into its write's transaction with its row and gets its case. None may have a case
- * while it is here.
- */
-const CMS_FOLLOW_UP: ReadonlySet<string> = new Set([
-  'POST /api/v1/admin/cms/pages',
-  'DELETE /api/v1/admin/cms/pages/{id}',
-  'PATCH /api/v1/admin/cms/pages/{id}',
-  'POST /api/v1/admin/cms/pages/{id}/blocks',
-  'POST /api/v1/admin/cms/pages/{id}/blocks/reorder',
-  'DELETE /api/v1/admin/cms/pages/{id}/blocks/{blockId}',
-  'PATCH /api/v1/admin/cms/pages/{id}/blocks/{blockId}',
-  'POST /api/v1/admin/cms/pages/{id}/discard',
-  'POST /api/v1/admin/cms/pages/{id}/duplicate',
-  'POST /api/v1/admin/cms/pages/{id}/preview',
-  'POST /api/v1/admin/cms/pages/{id}/publish',
-  'POST /api/v1/admin/cms/pages/{id}/revisions/{version}/restore',
-  'POST /api/v1/admin/cms/pages/{id}/schedule',
-  'POST /api/v1/admin/cms/pages/{id}/unpublish',
-]);
 
 describe('the table covers every admin write the route inventory lists (A-128, G1)', () => {
   const writes = mountedRoutes(app).filter((route) =>
@@ -4656,9 +4868,7 @@ describe('the table covers every admin write the route inventory lists (A-128, G
     expect(writes.length).toBeGreaterThan(200);
     expect(cased.size).toBeGreaterThan(150);
 
-    const uncovered = writes.filter(
-      (route) => !cased.has(route) && !NOT_IN_THE_TABLE[route] && !CMS_FOLLOW_UP.has(route),
-    );
+    const uncovered = writes.filter((route) => !cased.has(route) && !NOT_IN_THE_TABLE[route]);
     expect(uncovered, 'admin writes with no case and no reason').toEqual([]);
   });
 
@@ -4666,12 +4876,7 @@ describe('the table covers every admin write the route inventory lists (A-128, G
     expect([...cased].filter((route) => !writes.includes(route))).toEqual([]);
     expect(ADMIN_WRITES).toHaveLength(cased.size);
     expect(
-      Object.keys(NOT_IN_THE_TABLE).filter(
-        (route) => !writes.includes(route) || cased.has(route) || CMS_FOLLOW_UP.has(route),
-      ),
-    ).toEqual([]);
-    expect(
-      [...CMS_FOLLOW_UP].filter((route) => !writes.includes(route) || cased.has(route)),
+      Object.keys(NOT_IN_THE_TABLE).filter((route) => !writes.includes(route) || cased.has(route)),
     ).toEqual([]);
   });
 });
