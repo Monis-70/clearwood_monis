@@ -290,6 +290,7 @@ export const pageRendererService = {
       categoryMembers,
       categoryRows,
       collections,
+      liveCategories,
       firstTestimonials,
       namedTestimonials,
       stores,
@@ -299,7 +300,11 @@ export const pageRendererService = {
       cmsHydrationRepository.collectionMembers([...want.collections], want.perCollection, now),
       cmsHydrationRepository.categoryMembers([...want.memberCategories], want.perCategory, now),
       cmsHydrationRepository.categoriesByIds([...want.categories]),
-      cmsHydrationRepository.collectionsByIds([...want.collections]),
+      cmsHydrationRepository.collectionsByIds([...want.collections], now),
+      // A category under a deactivated parent is not live even though its own row is active.
+      want.categories.size > 0 || want.memberCategories.size > 0
+        ? categoryService.liveIds()
+        : Promise.resolve(new Set<string>()),
       cmsHydrationRepository.testimonials(want.testimonialLimit),
       cmsHydrationRepository.testimonialsByIds([...want.testimonialIds]),
       want.needsStores ? cmsHydrationRepository.stores() : Promise.resolve([]),
@@ -321,8 +326,17 @@ export const pageRendererService = {
       if (id) want.media.add(id);
     }
 
+    /*
+     * A-315 class: a block shows the products of a collection or a category only while shoppers
+     * can open it, by the predicates of its own page (which answers 404 otherwise): a collection
+     * deleted, switched off or outside its window, a category hidden or under a hidden parent,
+     * shows none.
+     */
+    const liveCollections = new Set(collections.map((row) => row.id));
+
     const byCollection = new Map<string, string[]>();
     for (const row of collectionMembers) {
+      if (!liveCollections.has(row.collectionId)) continue;
       const list = byCollection.get(row.collectionId) ?? [];
       if (list.length < want.perCollection) list.push(row.productId);
       byCollection.set(row.collectionId, list);
@@ -330,6 +344,7 @@ export const pageRendererService = {
 
     const byCategory = new Map<string, string[]>();
     for (const row of categoryMembers) {
+      if (!liveCategories.has(row.categoryId)) continue;
       const list = byCategory.get(row.categoryId) ?? [];
       if (list.length < want.perCategory) list.push(row.productId);
       byCategory.set(row.categoryId, list);
@@ -352,9 +367,7 @@ export const pageRendererService = {
     /* Phase 4 — one batched quote for every product on the page (P6 is the only price path). */
     const identity = { customerId: options.customerId ?? null };
 
-    // A category under a deactivated parent is not live even though its own row is active.
-    const liveCategories = categoryRows.length > 0 ? await categoryService.liveIds() : null;
-    const categories = categoryRows.filter((row) => liveCategories?.has(row.id));
+    const categories = categoryRows.filter((row) => liveCategories.has(row.id));
 
     const [displayPrices, pricingBasis, merchandising, swatchImages] = await Promise.all([
       productQueryService.resolveDisplayPrices(cards as ProductCardRow[], identity),

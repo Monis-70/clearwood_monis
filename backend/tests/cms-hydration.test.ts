@@ -851,3 +851,80 @@ describe('each block reads its own selection, whatever another block holds (A-32
     }
   });
 });
+
+/* ------------------------------------------ a block shows what shoppers can open (A-315 class) */
+
+describe('a block shows only what shoppers can open (A-315 class)', () => {
+  it('shows no products of a collection or category whose own page does not open', async () => {
+    const products = (await browsableIds()).slice(0, 3);
+    const collection = await prisma.collection.create({
+      data: { slug: `a315-collection-${RUN}`, name: 'A-315 collection' },
+    });
+    const parent = await prisma.category.create({
+      data: { name: 'A-315 parent', slug: `a315-parent-${RUN}`, path: `a315-parent-${RUN}` },
+    });
+    const category = await prisma.category.create({
+      data: {
+        name: 'A-315 child',
+        slug: `a315-child-${RUN}`,
+        path: `a315-parent-${RUN}/a315-child-${RUN}`,
+        depth: 1,
+        parentId: parent.id,
+      },
+    });
+    await prisma.collectionProduct.createMany({
+      data: products.map((productId, position) => ({
+        collectionId: collection.id,
+        productId,
+        position,
+      })),
+    });
+    await prisma.productCategory.createMany({
+      data: products.map((productId, position) => ({
+        categoryId: category.id,
+        productId,
+        position,
+      })),
+    });
+    const page = await livePageWith([
+      { type: 'FEATURED_COLLECTION', config: { collectionId: collection.id, limit: 8 } },
+      { type: 'PRODUCT_GRID', config: { productIds: [], collectionId: collection.id, limit: 8 } },
+      { type: 'PRODUCT_GRID', config: { productIds: [], categoryId: category.id, limit: 8 } },
+    ]);
+    const shown = async () =>
+      (await renderBlocks(page.slug)).map((block) => idsOf(block, 'products'));
+
+    try {
+      // G1: while both are open, each block shows the three.
+      expect(await shown()).toEqual([products, products, products]);
+
+      // A collection past its window, switched off, or deleted (as its delete leaves it).
+      for (const closed of [
+        { endsAt: new Date(Date.now() - 60_000) },
+        { isActive: false },
+        { isActive: false, deletedAt: new Date() },
+      ]) {
+        await prisma.collection.update({ where: { id: collection.id }, data: closed });
+        expect(await shown(), JSON.stringify(closed)).toEqual([[], [], products]);
+        await prisma.collection.update({
+          where: { id: collection.id },
+          data: { endsAt: null, isActive: true, deletedAt: null },
+        });
+      }
+
+      // A category switched off, or under a parent switched off.
+      for (const hidden of [category.id, parent.id]) {
+        await prisma.category.update({ where: { id: hidden }, data: { isActive: false } });
+        expect(await shown(), hidden).toEqual([products, products, []]);
+        await prisma.category.update({ where: { id: hidden }, data: { isActive: true } });
+      }
+    } finally {
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.collectionProduct.deleteMany({ where: { collectionId: collection.id } });
+      await prisma.collection.delete({ where: { id: collection.id } });
+      await prisma.productCategory.deleteMany({ where: { categoryId: category.id } });
+      await prisma.category.delete({ where: { id: category.id } });
+      await prisma.category.delete({ where: { id: parent.id } });
+    }
+  });
+});

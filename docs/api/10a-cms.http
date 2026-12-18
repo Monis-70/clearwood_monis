@@ -18,6 +18,8 @@ Accept: application/json
 ### A-328 - each product block shows the first products of its own collection or category, each
 ### FAQ accordion the first FAQs of its own visibility, and a testimonials block the testimonials
 ### it names, however large another block's collection or visibility is. Still one read per kind.
+### A block shows nothing of a collection or category whose own page does not open (deleted,
+### switched off, outside its window, or a category under a hidden parent): A-315's class.
 GET {{api}}/content/home?device=ALL
 Accept: application/json
 

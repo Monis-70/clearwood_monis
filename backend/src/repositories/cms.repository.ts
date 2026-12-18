@@ -118,11 +118,12 @@ export const cmsHydrationRepository = {
     });
   },
 
-  collectionsByIds(ids: string[]) {
+  /** Collections shoppers can open now: active, not deleted, inside their window. */
+  collectionsByIds(ids: string[], now = new Date()) {
     if (ids.length === 0) return Promise.resolve([]);
 
     return prisma.collection.findMany({
-      where: { id: { in: ids }, ...liveCollectionWhere() },
+      where: { id: { in: ids }, ...liveCollectionWhere(now) },
       select: { id: true, slug: true, name: true, description: true, bannerMediaId: true },
     });
   },
