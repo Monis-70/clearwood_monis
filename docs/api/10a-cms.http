@@ -492,6 +492,24 @@ X-CSRF-Token: {{csrf}}
 
 { "checkout.assisted_enquiry_form": null, "shipping.typical_eta_days": null }
 
+### UX-62 (BC-59): the footer's GSTIN is a well-formed GSTIN or empty. This one's last (check)
+### character is wrong: 422, details [{ path: "site.gstin_display", code: "custom", message: "The
+### last character of this GSTIN does not match the rest: check it for a typo" }]. Lower case,
+### a state code GST does not use (25 included), a malformed PAN, entity number or 14th character
+### are refused the same way, each in its own words. A value stored before the rule stays shown.
+PUT {{admin}}/content/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "site.gstin_display": "29AABCC1234D1ZP" }
+
+### Well formed (or "" to show none): 200.
+PUT {{admin}}/content/settings
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "site.gstin_display": "29AABCC1234D1Z7" }
+
 ### Menu items, banner buttons and announcement links may also call or email: tel:+91… (digits
 ### and hyphens) and mailto:name@example.com (no ?subject= / ?bcc=). Anything else is still 422.
 POST {{admin}}/navigation/TOP_BAR/items

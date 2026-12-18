@@ -1,10 +1,13 @@
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { gstinSchema } from '@shared/schemas/common';
+
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { cmsCacheService } from '../src/modules/cms/cmsCache.service';
 import { navigationAdminService } from '../src/modules/cms/content.service';
 import { seoService } from '../src/modules/cms/seo.service';
 import { navigationAdminRepository } from '../src/repositories/content.repository';
@@ -629,6 +632,65 @@ describe('content settings', () => {
 
     expect(response.status).toBe(422);
     expect(JSON.stringify(response.body)).toContain('not editable');
+  });
+
+  /** UX-62 (BC-59): the footer's GSTIN is held to the one GSTIN rule (`gstinSchema`). */
+  it('seeds GSTINs that pass the GSTIN rule (UX-62)', async () => {
+    const seeded = await prisma.appSetting.findMany({
+      where: { key: { in: ['seller.gstin', 'site.gstin_display'] } },
+    });
+    // G1: both rows are there to check.
+    expect(seeded).toHaveLength(2);
+    for (const row of seeded) {
+      expect(gstinSchema.safeParse(row.value).success, `${row.key} = ${row.value}`).toBe(true);
+    }
+  });
+
+  it('takes the footer GSTIN only well formed; one stored before the rule is shown until edited', async () => {
+    const put = (value: unknown) =>
+      request(app)
+        .put(`${ADMIN_API}/content/settings`)
+        .set('Cookie', superAdmin.header)
+        .set('X-CSRF-Token', superAdmin.csrf)
+        .send({ 'site.gstin_display': value });
+    const shown = async () =>
+      (await request(app).get(`${API}/settings/public`)).body.data['site.gstin_display'];
+    const stored = async (value: string) => {
+      await prisma.appSetting.update({ where: { key: 'site.gstin_display' }, data: { value } });
+      await cmsCacheService.invalidateSettings();
+    };
+    const seeded = await prisma.appSetting.findUniqueOrThrow({
+      where: { key: 'site.gstin_display' },
+    });
+
+    try {
+      // The seed's old placeholder: its check character is wrong. Reads never rewrite or refuse it.
+      await stored('29AABCC1234D1ZP');
+      expect(await shown()).toBe('29AABCC1234D1ZP');
+
+      // Saving it again is refused, on its own key, in words the form shows.
+      const refused = await put('29AABCC1234D1ZP');
+      expect(refused.status).toBe(422);
+      expect(refused.body.error.details).toEqual([
+        {
+          location: 'body',
+          path: 'site.gstin_display',
+          code: 'custom',
+          message: 'The last character of this GSTIN does not match the rest: check it for a typo',
+        },
+      ]);
+      expect((await put('29aabcc1234d1z7')).body.error.details[0].message).toBe(
+        'A GSTIN has only digits and capital letters',
+      );
+      expect(await shown()).toBe('29AABCC1234D1ZP');
+
+      expect((await put('29AABCC1234D1Z7')).status).toBe(200);
+      expect(await shown()).toBe('29AABCC1234D1Z7');
+      expect((await put('')).status).toBe(200);
+      expect(await shown()).toBe('');
+    } finally {
+      await stored(seeded.value);
+    }
   });
 });
 

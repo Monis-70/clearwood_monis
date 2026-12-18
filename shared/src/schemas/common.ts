@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { PAGINATION } from '../constants';
+import { INDIAN_STATES, PAGINATION } from '../constants';
 import { SORT_ORDERS } from '../enums';
 
 /**
@@ -67,6 +67,70 @@ export const paiseSchema = z.number().int().min(0);
 
 /** Rates and percentages are integer basis points: 18% = 1800, 100% = 10000. */
 export const basisPointsSchema = z.number().int().min(0).max(1_000_000);
+
+/* ------------------------------------------------------------------ GSTIN */
+
+/**
+ * UX-62 (BC-59) - the GST state codes a GSTIN may start with: every state's and union territory's
+ * (`INDIAN_STATES`), 28 (Andhra Pradesh before its division, still on GSTN's list) and 97 (Other
+ * Territory). 25 (Daman and Diu) is not: it was retired when Daman and Diu merged into 26 in
+ * January 2020, and its GSTINs moved to 26.
+ */
+const GSTIN_STATE_CODES: readonly string[] = [
+  ...new Set([...INDIAN_STATES.map((state) => state.gstCode), '28', '97']),
+].sort();
+
+const BASE_36 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
+/**
+ * The check character a GSTIN ends with, from the 14 before it: Luhn mod 36. Each character's
+ * value (0-9, then A-Z as 10-35) is weighted 1, 2, 1, 2 ... from the left, each product folded to
+ * `floor(p / 36) + p % 36` and summed; the check character is the one worth
+ * `(36 - sum % 36) % 36`. The GST registration report names the 15th character a check digit
+ * (Report of the Joint Committee on Business Processes for GST on Registration, Department of
+ * Revenue: https://dor.gov.in/files/inline-documents/Report_on_GST_Registration_0.pdf); GSTN
+ * publishes no formula, and this one, which every GSTIN validator uses, matches issued GSTINs such
+ * as 27AAACR5055K1Z7 (worked through at https://gstinapi.com/blog/gstin-checksum-algorithm).
+ */
+function gstinCheckCharacter(first14: string): string {
+  let sum = 0;
+  for (let index = 0; index < 14; index += 1) {
+    const product = BASE_36.indexOf(first14.charAt(index)) * (index % 2 === 0 ? 1 : 2);
+    sum += Math.floor(product / 36) + (product % 36);
+  }
+  return BASE_36.charAt((36 - (sum % 36)) % 36);
+}
+
+/** What is wrong with `value` as a GSTIN, in the words a form shows; null when it is well formed. */
+function gstinProblem(value: string): string | null {
+  if (value.length !== 15) return 'A GSTIN is 15 characters';
+  if (!/^[0-9A-Z]+$/.test(value)) return 'A GSTIN has only digits and capital letters';
+  if (!GSTIN_STATE_CODES.includes(value.slice(0, 2))) {
+    return `A GSTIN starts with a GST state code; "${value.slice(0, 2)}" is not one`;
+  }
+  if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(value.slice(2, 12))) {
+    return 'Characters 3 to 12 of a GSTIN are a PAN: five letters, four digits and a letter';
+  }
+  if (!/^[1-9A-Z]$/.test(value.charAt(12))) {
+    return 'The 13th character of a GSTIN is a digit from 1 to 9 or a letter';
+  }
+  if (value.charAt(13) !== 'Z') return 'The 14th character of a GSTIN is Z';
+  if (gstinCheckCharacter(value.slice(0, 14)) !== value.charAt(14)) {
+    return 'The last character of this GSTIN does not match the rest: check it for a typo';
+  }
+  return null;
+}
+
+/**
+ * UX-62 (BC-59) - the one GSTIN rule, for every GSTIN the API takes: 15 characters, a GST state
+ * code, a PAN, the entity number (1-9 or A-Z), `Z` and the check character. As typed, so a
+ * lower-case or padded value is refused rather than stored differently from what was sent. It
+ * proves the number is well formed, never that it is registered or active.
+ */
+export const gstinSchema = z.string().superRefine((value, ctx) => {
+  const problem = gstinProblem(value);
+  if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+});
 
 /**
  * A MySQL `TEXT` column holds 65,535 BYTES, and utf8mb4 spends up to three of them on a

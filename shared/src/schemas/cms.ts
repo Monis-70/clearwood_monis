@@ -57,6 +57,7 @@ import { publicImageDtoSchema } from './catalog';
 import {
   booleanQuerySchema,
   fitsTextColumn,
+  gstinSchema,
   idSchema,
   largePageListQuerySchema,
   listQuerySchema,
@@ -611,6 +612,8 @@ export type TypicalEtaDays = z.infer<typeof typicalEtaDaysSchema>;
 const SETTING_VALUE_RULES: Readonly<Record<string, z.ZodTypeAny>> = {
   [ASSISTED_ENQUIRY_FORM_SETTING]: leadFormKeySchema.nullable(),
   [TYPICAL_ETA_DAYS_SETTING]: typicalEtaDaysSchema.nullable(),
+  /** UX-62 (BC-59): a well-formed GSTIN, or empty (or null) to show none. */
+  'site.gstin_display': z.union([z.literal(''), gstinSchema]).nullable(),
 };
 
 /**

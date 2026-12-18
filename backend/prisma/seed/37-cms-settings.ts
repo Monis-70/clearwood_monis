@@ -53,7 +53,8 @@ const SETTINGS: Setting[] = [
   },
   {
     key: 'site.gstin_display',
-    value: '29AABCC1234D1ZP',
+    // UX-62: a placeholder that passes the GSTIN rule (its check character included).
+    value: '29AABCC1234D1Z7',
     valueType: 'string',
     group: 'content',
     isPublic: true,

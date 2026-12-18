@@ -150,8 +150,11 @@ for (const entry of [
       '(BC-35, BC-38): `checkout.assisted_enquiry_form` (a lead form key, lowercase words joined ' +
       'by dashes; while set, enquiries under that key are accepted) and ' +
       '`shipping.typical_eta_days` (`{min, max}` whole days, 1-365, min <= max). `null` removes ' +
-      'either, so GET /settings/public no longer carries it. Every write invalidates the settings ' +
-      'cache at once.',
+      'either, so GET /settings/public no longer carries it. UX-62 (BC-59): ' +
+      '`site.gstin_display` is a well-formed GSTIN (15 characters: a GST state code, a PAN, the ' +
+      'entity number, `Z` and the check character, in capitals), or empty or `null` to show none; ' +
+      'anything else is 422 on `site.gstin_display`. A value stored before the rule is answered as ' +
+      'stored until it is edited. Every write invalidates the settings cache at once.',
     body: contentSettingsSchema,
     item: contentSettingsComponent,
   },
