@@ -324,6 +324,97 @@ describe('banners and the announcement bar', () => {
     expect(edited.message).toBe('Edited announcement');
     expectOk(await as.delete(`/cms/announcements/${created.id}`));
   });
+
+  it('refuses a window that ends before it starts, or switching one on whose end has passed (A-101 class)', async () => {
+    const HOUR = 3_600_000;
+    const at = (offset: number) => new Date(Date.now() + offset).toISOString();
+    const kinds = [
+      {
+        path: '/cms/banners',
+        body: { name: `Walk window ${tag}`, placement: 'CATEGORY_TOP' },
+        word: 'banner',
+        ids: bannerIds,
+      },
+      {
+        path: '/cms/announcements',
+        body: { message: `Walk window ${tag}` },
+        word: 'announcement',
+        ids: announcementIds,
+      },
+    ];
+
+    for (const { path, body, word, ids } of kinds) {
+      const backwards = await as.post(path, { ...body, startsAt: at(48 * HOUR), endsAt: at(HOUR) });
+      expect(backwards.status, word).toBe(422);
+      expect(backwards.body.error).toMatchObject({
+        code: 'VALIDATION_ERROR',
+        details: { field: 'endsAt' },
+      });
+
+      // Switched on with an end already passed, it would show nothing.
+      const ended = await as.post(path, { ...body, endsAt: at(-HOUR) });
+      expect(ended.status, word).toBe(422);
+      expect(ended.body.error).toMatchObject({
+        code: 'PUBLISH_WINDOW_ENDED',
+        message: expect.stringMatching(
+          new RegExp(
+            `^This ${word}'s end, .+ IST, has passed: clear the end or choose a later one$`,
+          ),
+        ),
+        details: { field: 'endsAt' },
+      });
+
+      // Kept switched off it saves; switching it on is refused until its end moves.
+      const kept = expectOk(
+        await as.post(path, { ...body, endsAt: at(-HOUR), isActive: false }),
+        201,
+      );
+      ids.push(kept.id);
+      const on = await as.patch(`${path}/${kept.id}`, { isActive: true, version: kept.version });
+      expect(on.status, word).toBe(422);
+      expect(on.body.error.code).toBe('PUBLISH_WINDOW_ENDED');
+      const live = expectOk(
+        await as.patch(`${path}/${kept.id}`, {
+          isActive: true,
+          endsAt: at(24 * HOUR),
+          version: kept.version,
+        }),
+      );
+      expect(live.isActive).toBe(true);
+
+      // Its start moved past its stored end: refused on endsAt.
+      const late = await as.patch(`${path}/${kept.id}`, {
+        startsAt: at(48 * HOUR),
+        version: live.version,
+      });
+      expect(late.status, word).toBe(422);
+      expect(late.body.error).toMatchObject({
+        code: 'VALIDATION_ERROR',
+        details: { field: 'endsAt' },
+      });
+
+      // Once its window has ended by itself, an edit sending its switch and its end back as they
+      // are (the admin's form sends every field) still saves.
+      setClock(new Date(Date.now() + 48 * HOUR));
+      try {
+        const resent = await as.patch(`${path}/${kept.id}`, {
+          ...body,
+          isActive: true,
+          endsAt: live.endsAt,
+          version: live.version,
+        });
+        expect(resent.status, `${word}: ${JSON.stringify(resent.body)}`).toBe(200);
+      } finally {
+        resetClock();
+      }
+    }
+
+    // Only the one kept switched off was stored, of each.
+    expect(await prisma.banner.count({ where: { name: `Walk window ${tag}` } })).toBe(1);
+    expect(await prisma.announcementBar.count({ where: { message: `Walk window ${tag}` } })).toBe(
+      1,
+    );
+  });
 });
 
 describe('testimonials, stores and the navigation editor', () => {

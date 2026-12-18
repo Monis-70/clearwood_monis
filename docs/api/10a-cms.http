@@ -379,6 +379,17 @@ GET {{api}}/navigation/MAIN
 ### `targetCollectionIds` parsed beside their deprecated `…Json` texts.
 GET {{admin}}/cms/banners
 
+### (A-101 class) A banner or announcement whose window ends at or before it starts is 422
+### VALIDATION_ERROR on endsAt; one switched on (or given a new end) whose end has already passed
+### would show nothing and is 422 PUBLISH_WINDOW_ENDED, details { field: "endsAt", endedAt }:
+### clear the end or choose a later one. Switched off, it saves; one that ended by itself still
+### saves an edit that sends its switch and its end back unchanged.
+POST {{admin}}/cms/banners
+Content-Type: application/json
+X-CSRF-Token: {{csrf}}
+
+{ "name": "Old sale", "placement": "CATEGORY_TOP", "endsAt": "2020-01-31" }
+
 ### Impressions and clicks for one.
 GET {{admin}}/cms/banners/REPLACE_WITH_BANNER_ID/stats
 

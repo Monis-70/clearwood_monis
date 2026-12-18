@@ -10,6 +10,7 @@ import type {
   CmsReorderInput,
 } from '@shared/schemas/cms';
 import type { BannerPlacement, ContentDevice, DeviceKind, DeviceVisibility } from '@shared/enums';
+import { formatIstDate, istParts } from '@shared/time';
 import type { AnnouncementDto, BannerDto, BannerStatsDto } from '@shared/types/cms';
 
 import { prisma } from '../../config/prisma';
@@ -21,7 +22,9 @@ import {
 import { updateVersioned } from '../../repositories/versioned';
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
+import { clock } from '../../utils/clock';
 import { jsonColumn } from '../../utils/jsonColumn';
+import { assertWindow } from '../../utils/ranges';
 import { mediaUsageService } from '../media/media-usage.service';
 import { publicImageService, type PublicImages } from '../media/publicImage.service';
 
@@ -32,6 +35,38 @@ const idList = jsonColumn<string[]>(undefined, 'Banner targets');
 
 /** The content screen's switch for the announcement bar (a public setting, seeded on). */
 const ANNOUNCEMENTS_SWITCH = 'site.announcement_enabled';
+
+/** An instant as a person in India reads it, `08/12/2026 18:30 IST` (S4: shared/src/time.ts). */
+function istDateTime(instant: Date): string {
+  const { hour, minute } = istParts(instant);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${formatIstDate(instant)} ${pad(hour)}:${pad(minute)} IST`;
+}
+
+/**
+ * Class 2 (A-101's class): a banner or bar switched on with an end that has already passed shows
+ * nothing, so a write that switches one on, or sets such an end, is refused as a page's publish
+ * is (422 PUBLISH_WINDOW_ENDED on endsAt). One whose window ended by itself still saves an edit
+ * that leaves its switch and its end as they are.
+ */
+function assertStillShowing(
+  word: 'banner' | 'announcement',
+  next: { isActive: boolean; endsAt: Date | null },
+  stored: { isActive: boolean; endsAt: Date | null } | null,
+): void {
+  const { endsAt } = next;
+  if (!next.isActive || !endsAt || endsAt > clock.now()) return;
+  const switchedOn = !stored?.isActive;
+  const endMoved = stored?.endsAt?.getTime() !== endsAt.getTime();
+  if (!switchedOn && !endMoved) return;
+
+  throw new AppError(
+    422,
+    'PUBLISH_WINDOW_ENDED',
+    `This ${word}'s end, ${istDateTime(endsAt)}, has passed: clear the end or choose a later one`,
+    { field: 'endsAt', endedAt: endsAt.toISOString() },
+  );
+}
 
 function matchesDevice(visibility: string, device: ContentDevice): boolean {
   if (visibility === 'ALL' || device === 'ALL') return true;
@@ -58,6 +93,8 @@ export const bannerService = {
 
   async create(input: BannerCreateInput) {
     const { targetCategoryIds, targetCollectionIds, ...rest } = input;
+    assertWindow(rest);
+    assertStillShowing('banner', { isActive: rest.isActive, endsAt: rest.endsAt ?? null }, null);
 
     const banner = await bannerRepository.create({
       ...rest,
@@ -84,8 +121,18 @@ export const bannerService = {
   },
 
   async update(id: string, input: BannerUpdateInput) {
-    await this.get(id);
+    const existing = await this.get(id);
     const { version, targetCategoryIds, targetCollectionIds, ...rest } = input;
+    // Judged on the row as the write leaves it: a field left out keeps its stored value.
+    assertWindow(rest, existing);
+    assertStillShowing(
+      'banner',
+      {
+        isActive: rest.isActive ?? existing.isActive,
+        endsAt: rest.endsAt === undefined ? existing.endsAt : rest.endsAt,
+      },
+      existing,
+    );
 
     await updateVersioned(prisma.banner, 'Banner', id, version, {
       ...rest,
@@ -236,6 +283,13 @@ export const announcementService = {
   },
 
   async create(input: AnnouncementCreateInput) {
+    assertWindow(input);
+    assertStillShowing(
+      'announcement',
+      { isActive: input.isActive, endsAt: input.endsAt ?? null },
+      null,
+    );
+
     const row = await announcementRepository.create({
       ...input,
       linkUrl: input.linkUrl ?? null,
@@ -251,8 +305,17 @@ export const announcementService = {
   },
 
   async update(id: string, input: AnnouncementUpdateInput) {
-    await this.get(id);
+    const existing = await this.get(id);
     const { version, ...data } = input;
+    assertWindow(data, existing);
+    assertStillShowing(
+      'announcement',
+      {
+        isActive: data.isActive ?? existing.isActive,
+        endsAt: data.endsAt === undefined ? existing.endsAt : data.endsAt,
+      },
+      existing,
+    );
 
     await updateVersioned(prisma.announcementBar, 'Announcement', id, version, data);
     await cmsCacheService.invalidateBanners();
