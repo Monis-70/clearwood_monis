@@ -176,7 +176,8 @@ registry.registerPath({
   summary: 'The announcement bar showing right now, or null',
   description:
     'For `device` (DESKTOP or MOBILE; BC-8); without it the device is read from the User-Agent ' +
-    'and the answer says `Vary: User-Agent`. Other query parameters are ignored.',
+    'and the answer says `Vary: User-Agent`. Other query parameters are ignored. Null while ' +
+    'announcements are switched off on the content screen (`site.announcement_enabled`).',
   request: { query: contentAnnouncementQuerySchema },
   responses: {
     ...commonErrorResponses,

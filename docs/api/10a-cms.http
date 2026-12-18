@@ -51,7 +51,8 @@ GET {{api}}/content/pages/not-a-real-page
 GET {{api}}/content/banners?placement=HOME_HERO&device=DESKTOP
 
 ### The announcement bar showing right now, or null. Without `device` it is chosen by the
-### User-Agent (and says `Vary: User-Agent`).
+### User-Agent (and says `Vary: User-Agent`). Null while `site.announcement_enabled` is off on the
+### content screen, whatever bars are active.
 GET {{api}}/content/announcement
 
 ### BC-8 - the bar for one device, whatever the User-Agent; no `Vary`. `device=ALL` is 422 here.

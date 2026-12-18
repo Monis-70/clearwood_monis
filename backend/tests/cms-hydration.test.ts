@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
+import { siteSettingsService } from '../src/modules/cms/content.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
 
 import { goLive } from './helpers/livePage';
@@ -348,6 +349,20 @@ describe('the public content routes', () => {
     expect(response.status).toBe(200);
     expect(response.body.data).not.toBeNull();
     expect(String(response.body.data.message).length).toBeGreaterThan(10);
+  });
+
+  it('serves no bar while staff have switched announcements off (class 1, S9)', async () => {
+    const bar = async () => (await request(app).get(`${API}/content/announcement`)).body.data;
+    expect(await bar()).not.toBeNull();
+
+    // The content screen's switch, which the storefront has had to apply by itself.
+    await siteSettingsService.set({ 'site.announcement_enabled': false });
+    try {
+      expect(await bar()).toBeNull();
+    } finally {
+      await siteSettingsService.set({ 'site.announcement_enabled': true });
+    }
+    expect(await bar()).not.toBeNull();
   });
 });
 

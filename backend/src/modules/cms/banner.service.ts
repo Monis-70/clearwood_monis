@@ -19,6 +19,7 @@ import {
   contentViewRepository,
 } from '../../repositories/banner.repository';
 import { updateVersioned } from '../../repositories/versioned';
+import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { mediaUsageService } from '../media/media-usage.service';
@@ -28,6 +29,9 @@ import { cmsCacheService } from './cmsCache.service';
 import { toBannerStatsDto } from './cmsDto';
 
 const idList = jsonColumn<string[]>(undefined, 'Banner targets');
+
+/** The content screen's switch for the announcement bar (a public setting, seeded on). */
+const ANNOUNCEMENTS_SWITCH = 'site.announcement_enabled';
 
 function matchesDevice(visibility: string, device: ContentDevice): boolean {
   if (visibility === 'ALL' || device === 'ALL') return true;
@@ -262,8 +266,14 @@ export const announcementService = {
     await cmsCacheService.invalidateBanners();
   },
 
-  /** The one bar showing right now, or null. Position breaks ties. */
+  /**
+   * The one bar showing right now, or null. Position breaks ties. None at all while staff have
+   * switched announcements off on the content screen (class 1, S9: the storefront had to apply
+   * `site.announcement_enabled` by itself; the API now answers what it shows).
+   */
   async current(device: DeviceKind = 'DESKTOP', now = new Date()): Promise<AnnouncementDto | null> {
+    if ((await settingService.getValue(ANNOUNCEMENTS_SWITCH)) !== true) return null;
+
     const rows = await announcementRepository.live(now);
     const match = rows.find((row) => matchesDevice(row.deviceVisibility, device));
 
