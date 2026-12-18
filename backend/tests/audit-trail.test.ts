@@ -1181,6 +1181,133 @@ function variantWrites(): TableEntry[] {
   ];
 }
 
+/* --------------------------------------------------------------------- catalog: collections */
+
+async function manualCollection() {
+  const name = unique('Audit Collection');
+  return prisma.collection.create({ data: { name, slug: slugOf(name), type: 'MANUAL' } });
+}
+
+function collectionWrites(): TableEntry[] {
+  const collectionRow = (id: string) =>
+    prisma.collection.findUniqueOrThrow({
+      where: { id },
+      select: { name: true, deletedAt: true, version: true },
+    });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/collections',
+      setup: async () => ({ name: unique('Audit Collection') }),
+      send: ({ name }) => as.post('/catalog/collections', { name }),
+      status: 201,
+      probe: ({ name }) => prisma.collection.count({ where: { name } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Collection',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/catalog/collections/{id}',
+      setup: async () => {
+        const collection = await manualCollection();
+        return {
+          id: collection.id,
+          version: collection.version,
+          renamed: `${collection.name} renamed`,
+        };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/catalog/collections/${id}`, { name: renamed, version }),
+      probe: ({ id }) => collectionRow(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Collection',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/catalog/collections/{id}',
+      setup: manualCollection,
+      send: ({ id }) => as.delete(`/catalog/collections/${id}`),
+      probe: ({ id }) => collectionRow(id),
+      row: {
+        action: 'DELETE',
+        entity: 'Collection',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/collections/{id}/restore',
+      setup: async () => {
+        const collection = await manualCollection();
+        await prisma.collection.update({
+          where: { id: collection.id },
+          data: { deletedAt: new Date(), isActive: false },
+        });
+        return collection;
+      },
+      send: ({ id }) => as.post(`/catalog/collections/${id}/restore`),
+      probe: ({ id }) => collectionRow(id),
+      row: {
+        action: 'RESTORE',
+        entity: 'Collection',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PUT /api/v1/admin/catalog/collections/{id}/products',
+      setup: async () => {
+        const collection = await manualCollection();
+        const product = await draftProduct();
+        return { id: collection.id, name: collection.name, productId: product.id };
+      },
+      send: ({ id, productId }) =>
+        as.put(`/catalog/collections/${id}/products`, { productIds: [productId] }),
+      probe: ({ id }) => prisma.collectionProduct.count({ where: { collectionId: id } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Collection',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['productIds'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/collections/{id}/products/reorder',
+      setup: async () => {
+        const collection = await manualCollection();
+        const product = await draftProduct();
+        await prisma.collectionProduct.create({
+          data: { collectionId: collection.id, productId: product.id, position: 0 },
+        });
+        return { id: collection.id, name: collection.name, productId: product.id };
+      },
+      send: ({ id, productId }) =>
+        as.post(`/catalog/collections/${id}/products/reorder`, {
+          items: [{ id: productId, position: 3 }],
+        }),
+      probe: ({ id, productId }) =>
+        prisma.collectionProduct.findFirstOrThrow({
+          where: { collectionId: id, productId },
+          select: { position: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Collection',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -1188,6 +1315,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...attributeWrites,
   ...productWrites(),
   ...variantWrites(),
+  ...collectionWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

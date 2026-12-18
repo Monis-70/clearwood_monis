@@ -663,50 +663,34 @@ export const adminCollectionController = {
     ok(res, await collectionAdminService.get((req.params as unknown as IdParam).id));
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const collection = await collectionAdminService.create(req.body as CollectionCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Collection',
-      entityId: collection.id,
-    });
+    const collection = await collectionAdminService.create(
+      req.body as CollectionCreateInput,
+      staffActor(req),
+    );
     ok(res, collection, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const before = await collectionAdminService.get(id);
-    const collection = await collectionAdminService.update(id, req.body as CollectionUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Collection',
-      entityId: id,
-      changes: auditService.diff({ ...before }, { ...collection }),
-    });
+    const collection = await collectionAdminService.update(
+      id,
+      req.body as CollectionUpdateInput,
+      staffActor(req),
+    );
     ok(res, collection);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await collectionAdminService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Collection',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await collectionAdminService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
   async restore(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const collection = await collectionAdminService.restore(id);
-    void auditService.recordFromRequest(req, {
-      action: 'RESTORE',
-      entity: 'Collection',
-      entityId: id,
-    });
-    ok(res, collection);
+    ok(res, await collectionAdminService.restore(id, staffActor(req)));
   },
 
   async setProducts(req: Request, res: Response): Promise<void> {
@@ -714,13 +698,8 @@ export const adminCollectionController = {
     const result = await collectionAdminService.setProducts(
       id,
       req.body as CollectionProductsInput,
+      staffActor(req),
     );
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Collection',
-      entityId: id,
-      meta: { products: result.products },
-    });
     // BC-48 - with the collection's version after the change, for the next save.
     ok(res, result);
   },
@@ -736,13 +715,8 @@ export const adminCollectionController = {
     const result = await collectionAdminService.reorderProducts(
       id,
       req.body as CollectionReorderInput,
+      staffActor(req),
     );
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Collection',
-      entityId: id,
-      meta: { reordered: result.reordered },
-    });
     ok(res, result);
   },
 };

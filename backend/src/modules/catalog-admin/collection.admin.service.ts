@@ -27,6 +27,7 @@ import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { ensureUniqueSlug, slugify } from '../../utils/slug';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { mediaUsageService } from '../media/media-usage.service';
 import { collectionRulesService } from '../storefront/collectionRules.service';
 
@@ -133,7 +134,10 @@ export const collectionAdminService = {
     return collection;
   },
 
-  async create(input: CollectionCreateInput): Promise<Collection> {
+  async create(
+    input: CollectionCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<Collection> {
     if (input.type === 'AUTOMATIC' && !input.rules) {
       throw AppError.validation('An automatic collection needs rules', { field: 'rules' });
     }
@@ -161,6 +165,15 @@ export const collectionAdminService = {
           seoDescription: input.seoDescription ?? null,
         },
       });
+      // A-128: and with its audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'Collection',
+        entityId: created.id,
+        entityLabel: created.name,
+        actor,
+        meta: { slug: created.slug, type: created.type },
+      });
       await catalogOutbox.collection(tx, { type: 'Collection', id: created.id });
       return created;
     });
@@ -171,7 +184,11 @@ export const collectionAdminService = {
     return this.get(collection.id);
   },
 
-  async update(id: string, input: CollectionUpdateInput): Promise<Collection> {
+  async update(
+    id: string,
+    input: CollectionUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<Collection> {
     const existing = await this.get(id);
     const { version, slug: requestedSlug, rules, ...rest } = input;
 
@@ -199,11 +216,23 @@ export const collectionAdminService = {
       data.slug = slug;
     }
 
+    // A-128: the edit commits with its audit row, the collection as this transaction found it (the
+    // version makes it the state replaced).
     await runInTransaction(async (tx) => {
+      const before = await tx.collection.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.collection, 'Collection', id, version, data);
       if (slug !== existing.slug) {
         await slugRedirectService.recordSlugChange('COLLECTION', id, existing.slug, slug, tx);
       }
+      const after = await tx.collection.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Collection',
+        entityId: id,
+        entityLabel: after.name,
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
       await catalogOutbox.collection(tx, { type: 'Collection', id });
     });
 
@@ -214,12 +243,20 @@ export const collectionAdminService = {
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    const collection = await this.get(id);
     await runInTransaction(async (tx) => {
       await tx.collection.update({
         where: { id },
         data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'Collection',
+        entityId: id,
+        entityLabel: collection.name,
+        severity: 'WARNING',
+        actor,
       });
       await catalogOutbox.collection(tx, { type: 'Collection', id });
     });
@@ -229,7 +266,7 @@ export const collectionAdminService = {
   },
 
   /** Undoes a soft delete; the slug was never released, so it is still this collection's. */
-  async restore(id: string): Promise<Collection> {
+  async restore(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<Collection> {
     const collection = await prisma.collection.findUnique({ where: { id } });
     if (!collection) throw AppError.notFound('Collection not found', { id });
     if (!collection.deletedAt) return collection;
@@ -238,6 +275,13 @@ export const collectionAdminService = {
       const row = await tx.collection.update({
         where: { id },
         data: { deletedAt: null, isActive: true, version: { increment: 1 } },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'RESTORE',
+        entity: 'Collection',
+        entityId: id,
+        entityLabel: row.name,
+        actor,
       });
       await catalogOutbox.collection(tx, { type: 'Collection', id });
       return row;
@@ -257,6 +301,7 @@ export const collectionAdminService = {
   async setProducts(
     id: string,
     input: CollectionProductsInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<{ products: number; version: number }> {
     const collection = await this.get(id);
     if (collection.type !== 'MANUAL') {
@@ -320,6 +365,26 @@ export const collectionAdminService = {
           })),
         });
       }
+      // A-128: who joined and who left, in the membership's audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Collection',
+        entityId: id,
+        entityLabel: collection.name,
+        actor,
+        changes:
+          joining.length + leaving.length > 0
+            ? {
+                before: { productIds: existing.map((row) => row.productId).sort() },
+                after: { productIds: [...input.productIds].sort() },
+              }
+            : null,
+        meta: {
+          products: input.productIds.length,
+          joined: joining,
+          left: leaving.map((row) => row.productId),
+        },
+      });
       await catalogOutbox.collection(tx, { type: 'Collection', id });
       return after;
     });
@@ -350,8 +415,9 @@ export const collectionAdminService = {
   async reorderProducts(
     id: string,
     input: CollectionReorderInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<{ reordered: number; version: number }> {
-    await this.get(id);
+    const collection = await this.get(id);
     const version = await runInTransaction(async (tx) => {
       const after = await claimMembership(tx, id, input.version);
       for (const item of input.items) {
@@ -360,6 +426,14 @@ export const collectionAdminService = {
           data: { position: item.position },
         });
       }
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Collection',
+        entityId: id,
+        entityLabel: collection.name,
+        actor,
+        meta: { reordered: input.items.length, productIds: input.items.map((item) => item.id) },
+      });
       await catalogOutbox.collection(tx, { type: 'Collection', id });
       return after;
     });
