@@ -503,9 +503,37 @@ account to `ADMIN_SEED_PASSWORD`, forces a change at the next sign-in and revoke
 
 ### Audit
 
-`AuditLog` is the single trail (extended, never forked). Writes are fire-and-forget so an audit
-failure can never break a request. `auditService.withAudit()` + `diff()` are what Prompt 5's CRUD
-services wrap their writes in; password and secret fields are stripped from every diff.
+`AuditLog` is the single trail (extended, never forked).
+
+- **An admin write commits with its row (A-128, S1).** The write's own transaction writes it,
+  through `auditLogRepository.create(row, tx)`: `auditService.recordActionIn(tx, entry)` (its
+  actor from `staffActor(req)`, or `SYSTEM_ACTOR` for a job or a script), or
+  `recordIn(tx, req, entry)` in a service that holds the request. A row that cannot be written
+  rolls the write back, and a write that fails leaves no row. An admin write never writes its row
+  after its commit (`recordFromRequest`); `tests/audit-trail.test.ts` fails a route that does, and
+  any admin route with neither a case nor a reason. The CMS routes are the exception until H1's
+  follow-up lands (`CMS_FOLLOW_UP` in that test).
+- **An update carries `changes`.** `auditService.recordChanges(before, after)` diffs the record as
+  the transaction read it and as it left it, keeping only the changed fields and leaving out
+  `createdAt`, `updatedAt` and `version`. The "before" is read under the row's lock
+  (`rowLockRepository.lock(tx, table, id)`) or by a versioned compare-and-set. A settings row
+  names the fields as the settings screen does, with typed values (`SettingsAudit.fields`).
+- **A run no transaction can hold** (a provider call, a job run inside a request, a courier poll)
+  uses `auditService.attempt(req, entry, work, metaOf)`. It writes and awaits a `STARTED` row
+  before the work (no row, no run), then the outcome row: `FAILED` with the error's status and
+  code, or the result. The three record exports (D7) run
+  through it too: no record, no export. A presigned URL's row is written before the URL is handed
+  out (`recordActionBefore`).
+- **A request's own rows** stay fire-and-forget (`record`, `recordFromRequest`): sign-in,
+  LOGIN_FAILED, token reuse, throttles, PERMISSION_DENIED, the catalog export's and the reports'
+  EXPORT rows (A-346), a job already queued. A lost
+  one is logged as `audit write failed` with its request id (A-023) and never breaks the request.
+- **The record's name (UX-76).** `entityLabel` (VARCHAR(191)) is the record's name or human label
+  when the row is written: a name, a SKU, an order, refund, return, parcel or document number, a
+  coupon code, or an email masked by `maskRecipient`. A deleted record still reads by name.
+- **What a row may hold (A-231).** No secret, token, hash, password or one-time code (`diff`
+  drops keys matching `/password|secret|token|hash|otp/i`), and no more personal data than the
+  admin's screens show.
 
 ---
 

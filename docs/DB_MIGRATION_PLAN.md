@@ -903,6 +903,24 @@ optional until the admin's final pass, Phase 8).
 - **After deploying.** Nothing.
 - **Rollback.** `ALTER TABLE NavigationMenu DROP COLUMN version` once no release reads or writes it.
 
+## 4ap. `20261218162200_audit_entity_label` (production program Phases 4–5, Part H's H1; AUDIT A-128, UX-76 = BC-64)
+
+Written as `20261218055700_audit_entity_label` and renamed at landing (`bfab3a2`, R4), so that it
+applies after `20261218034300_navigation_menu_version`.
+
+Additive: `AuditLog.entityLabel VARCHAR(191) NULL`. It holds the name of the record a row is about
+as it was when the row was written (a product's name, an order's number, a masked email), so a
+deleted record's rows stay readable. It is clipped to its column (`db/columnSizes.ts`: 191), not
+indexed (the log is filtered by entity and id, never by name) and not case-sensitive (default
+collation).
+
+- **Online safety.** `ALGORITHM=INSTANT`: a nullable column with no default, added last. The
+  previous release neither reads nor writes it, and rows written before it read null.
+- **After deploying.** Nothing. There is no backfill: older rows stay null, and the admin shows
+  their id as before.
+- **Rollback.** `ALTER TABLE AuditLog DROP COLUMN entityLabel` once no release reads or writes it.
+  The names written meanwhile are lost; the rows keep their ids.
+
 ## 5. Testing note
 
 The Vitest suite always runs against its own SQLite file (`backend/prisma/test.db`, rebuilt by

@@ -511,10 +511,16 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
 - **Secrets** live in `backend/.env` only (`chmod 600`), are never logged, and production refuses
   to boot on a placeholder (`npm run check:production`, PROJECT_CONTEXT §41); the optional
   `INTERNAL_SSR_TOKEN` is checked the same way when set.
-- **Audit.** Every admin write records an `AuditLog` row with actor, IP and request id; 22 do not
-  yet (A-128, P7). Customer account closure and blocking are audited (Phase 2). An admin money
-  action that calls Razorpay (refund execution, transfer and reversal retries) records its row
-  whatever the outcome, a failure with its status and code (A-188, Phase 3).
+- **Audit.** Every admin write commits with its `AuditLog` row in its own transaction (A-128, S1).
+  The row names the staff member, the request (id, IP, User-Agent), the record and its name
+  (`entityLabel`, UX-76) and, for an update, the fields it changed. A row that cannot be written
+  rolls the write back. A run no transaction can hold writes its STARTED row before it starts and
+  its outcome after, a failure with its status and code (A-188, A-128): a Razorpay money action,
+  the reconciliation, a popularity recompute, a cart clean-up, a courier poll, or one of the three
+  record exports (D7). A request's own
+  rows (sign-in, refusals, the catalog export and reports: A-346) are fire-and-forget and logged when lost (A-023). The CMS
+  modules' rows are still written after their writes (A-128's CMS follow-up). Customer account
+  closure and blocking are audited (Phase 2).
 - **Private documents** (invoices, credit notes) are written to a private root and served only
   through authenticated, owner-checked routes (A-009, Phase 1).
 - **Development-only surfaces** (`/api/v1/dev/outbox`) mount only when `NODE_ENV` is not
