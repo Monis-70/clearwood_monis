@@ -2092,8 +2092,8 @@ cms:snapshot-live` gives it one (DB_MIGRATION_PLAN §4an).
 
 ### Hydration query budget
 
-`GET /content/home` hydrates the seeded **13-block** home page (28 distinct products) in a
-**measured 41 SQL statements**, guarded by a ceiling of **50**.
+`GET /content/home` hydrates the seeded home page in a **measured 35 SQL statements**
+(`QUERY_BUDGETS.HOME`, ceiling 46, `query-budgets.test.ts`). At Prompt B1 the page had 13 blocks and measured 41 (ceiling 50).
 
 It was **125** until Prompt B1 batched the pricing context loader (section 27). Roughly 17 of the
 41 are the pricing engine — now a flat cost — and hydration's own overhead is the remaining ~24,
@@ -2105,6 +2105,15 @@ moment somebody fetches per block. The renderer works in phases — collect what
 batch-fetch it, then map — and issues no queries at all after the mapping starts.
 
 If the budget is ever exceeded the fix is batching, not a larger number.
+
+**Each group's first N, one statement per kind (A-328).** Product blocks read the first `limit`
+browsable products of each collection and each category they draw from, and FAQ accordions the
+first FAQs of each visibility, with `ROW_NUMBER() OVER (PARTITION BY … ORDER BY position, id)` in
+one tagged `$queryRaw` per kind (`browsableSql` is `browsableWhere`'s SQL twin, kept beside it).
+Never one read shared by several groups and cut per group in memory: one large collection emptied
+another block. A testimonials block reads the testimonials it names by id; the others the first
+ones of the featured-first order. CATEGORY_CIRCLES read their categories' rows, not their
+products. `cms-hydration.test.ts` asserts one members statement for one block or two.
 
 ### Caching and the keys
 
@@ -2144,6 +2153,13 @@ before counting what is in it, and a create or a move share-locks the category i
 ### FAQ categories, hidden branches and windows (the Part G sweep, Phases 4–5)
 
 **FAQ categories (A-279)** follow the help tree: a delete locks the category (`FOR UPDATE`) before counting its FAQs (409 `FAQ_CATEGORY_HAS_FAQS`, `details.conflictsWith`), and a FAQ's create or move share-locks the category it goes into (404 on `faqCategoryId`). **Hidden means the branch:** a help category shoppers can open is shown, and so is every category above it, and an article is public only in such a category (`shownCategory`, `shownArticle`). The announcement bar is answered only while `site.announcement_enabled` is on; a COUNTDOWN_DEAL past its `endsAt` leaves the render; banners and bars refuse a window ending before it starts and a switch-on with an end already passed (422 `PUBLISH_WINDOW_ENDED`); a block's type change is held to the per-type caps; a menu's PAGE link to a URL a page holds or held is shown only while it opens a live page.
+
+**A block shows only what shoppers can open (A-315's class).** A product block shows a
+collection's products only while the collection is live (`liveCollectionWhere`) and a category's
+only while it and every parent are live (`categoryService.liveIds`); the HERO_SLIDER takes the
+banners `GET /content/banners` answers for its placement without a target. Help articles are
+search documents only while shoppers can open them (`shownArticle`), and the SEO preview's
+`noIndex` follows the sitemap's predicates.
 
 ### Answers are shared DTOs (A-151, BC-39, Phases 4–5)
 
