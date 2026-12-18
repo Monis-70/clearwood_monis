@@ -927,4 +927,46 @@ describe('a block shows only what shoppers can open (A-315 class)', () => {
       await prisma.category.delete({ where: { id: parent.id } });
     }
   });
+
+  it('leaves a banner targeted elsewhere out of the hero slider, as the placement list does', async () => {
+    const category = await prisma.category.findFirstOrThrow({
+      where: { deletedAt: null, isActive: true },
+    });
+    const targeted = await prisma.banner.create({
+      data: {
+        name: `A-315 targeted ${RUN}`,
+        placement: 'HOME_HERO',
+        isActive: true,
+        targetCategoryIdsJson: JSON.stringify([category.id]),
+      },
+    });
+    await catalogCacheService.invalidateCmsBanners();
+    const listed = async (query = '') =>
+      (
+        (
+          await request(app).get(
+            `${API}/content/banners?placement=HOME_HERO&device=DESKTOP${query}`,
+          )
+        ).body.data as { id: string }[]
+      ).map((banner) => banner.id);
+
+    try {
+      // The placement's list shows it on its category only.
+      expect(await listed(`&categoryId=${category.id}`)).toContain(targeted.id);
+      const everywhere = await listed();
+      expect(everywhere.length).toBeGreaterThan(0);
+      expect(everywhere).not.toContain(targeted.id);
+
+      const hero = (await pageRendererService.renderHome({ device: 'DESKTOP' })).blocks.find(
+        (block) => block.type === 'HERO_SLIDER',
+      );
+      const shown = idsOf(hero as Rendered | undefined, 'banners');
+      expect(shown.length).toBeGreaterThan(0);
+      expect(shown).not.toContain(targeted.id);
+      expect([...shown].sort()).toEqual([...everywhere].sort());
+    } finally {
+      await prisma.banner.delete({ where: { id: targeted.id } });
+      await catalogCacheService.invalidateCmsBanners();
+    }
+  });
 });

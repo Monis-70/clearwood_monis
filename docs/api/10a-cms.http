@@ -55,7 +55,9 @@ GET {{api}}/content/pages/not-a-real-page
 
 ### Banners for the hero placement. (PROJECT_CONTEXT §51, BC-3) Each banner carries `media` and
 ### `mobileMedia` (DESKTOP, MOBILE, LARGE, XLARGE) beside `mediaId` / `mobileMediaId`; so do the
-### HERO_SLIDER block's `data.banners` in /content/home.
+### HERO_SLIDER block's `data.banners` in /content/home. A banner targeted at categories or
+### collections is listed only with one of them (`categoryId=`, `collectionId=`); the HERO_SLIDER
+### block, on no category's page, leaves it out as this list does without one (A-315 class).
 GET {{api}}/content/banners?placement=HOME_HERO&device=DESKTOP
 
 ### The announcement bar showing right now, or null. Without `device` it is chosen by the

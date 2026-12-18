@@ -76,6 +76,30 @@ function matchesDevice(visibility: string, device: ContentDevice): boolean {
   return visibility === (device === 'MOBILE' ? 'MOBILE_ONLY' : 'DESKTOP_ONLY');
 }
 
+/** Where a banner is shown in its placement: on its targets only, or everywhere without any. */
+interface BannerTarget {
+  categoryId?: string;
+  collectionId?: string;
+}
+
+function matchesTarget(
+  banner: { targetCategoryIdsJson: string | null; targetCollectionIdsJson: string | null },
+  target: BannerTarget,
+): boolean {
+  const categories = idList.parseOrNull(banner.targetCategoryIdsJson);
+  const collections = idList.parseOrNull(banner.targetCollectionIdsJson);
+
+  // An empty target list means "everywhere in this placement", not "nowhere".
+  if (categories?.length && (!target.categoryId || !categories.includes(target.categoryId))) {
+    return false;
+  }
+  if (collections?.length && (!target.collectionId || !collections.includes(target.collectionId))) {
+    return false;
+  }
+
+  return true;
+}
+
 /**
  * Banners, their placements and the counters behind them.
  *
@@ -193,29 +217,13 @@ export const bannerService = {
     placement: string,
     device: DeviceKind = 'DESKTOP',
     now = new Date(),
-    target: { categoryId?: string; collectionId?: string } = {},
+    target: BannerTarget = {},
   ) {
     const rows = await bannerRepository.liveForPlacements([placement], now);
 
     const live = rows
       .filter((banner) => matchesDevice(banner.deviceVisibility, device))
-      .filter((banner) => {
-        const categories = idList.parseOrNull(banner.targetCategoryIdsJson);
-        const collections = idList.parseOrNull(banner.targetCollectionIdsJson);
-
-        // An empty target list means "everywhere in this placement", not "nowhere".
-        if (categories?.length && (!target.categoryId || !categories.includes(target.categoryId))) {
-          return false;
-        }
-        if (
-          collections?.length &&
-          (!target.collectionId || !collections.includes(target.collectionId))
-        ) {
-          return false;
-        }
-
-        return true;
-      });
+      .filter((banner) => matchesTarget(banner, target));
 
     const images = await publicImageService.load([
       { ids: this.mediaIdsOf(live), labels: PUBLIC_IMAGE_RENDITIONS.banner },
@@ -226,11 +234,15 @@ export const bannerService = {
   /**
    * Several placements in one query, for the page renderer's fixed query budget. Rows, not DTOs:
    * the renderer resolves their media inside the page's one media query. `ALL` (BC-8): every
-   * device's banners; each DTO says its `deviceVisibility`.
+   * device's banners; each DTO says its `deviceVisibility`. A CMS page is no category's or
+   * collection's, so a banner targeted at one is left out, as the placement's own list leaves it
+   * out without a target (A-315 class).
    */
   async forPlacements(placements: string[], device: ContentDevice, now = new Date()) {
     const rows = await bannerRepository.liveForPlacements(placements, now);
-    return rows.filter((banner) => matchesDevice(banner.deviceVisibility, device));
+    return rows.filter(
+      (banner) => matchesDevice(banner.deviceVisibility, device) && matchesTarget(banner, {}),
+    );
   },
 
   mediaIdsOf(banners: { mediaId: string | null; mobileMediaId: string | null }[]): string[] {
