@@ -528,10 +528,13 @@ export const navigationAdminService = {
       await navigationAdminRepository.claimMenu(existing.menuId, undefined, tx);
 
       // Cascade would take the children silently; saying so is better than surprising an editor.
+      // Counted after the menu's claim: a sub-item put in meanwhile is named here (S5).
       const children = await navigationAdminRepository.childCount(id, tx);
-      if (children > 0) {
+      const child = children > 0 ? await navigationAdminRepository.firstChild(id, tx) : null;
+      if (child) {
         throw new AppError(409, 'NAVIGATION_HAS_CHILDREN', 'Move or delete the sub-items first', {
           children,
+          conflictsWith: { id: child.id, name: child.label },
         });
       }
 

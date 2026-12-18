@@ -1,12 +1,16 @@
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
+import { navigationAdminService } from '../src/modules/cms/content.service';
 import { seoService } from '../src/modules/cms/seo.service';
+import { navigationAdminRepository } from '../src/repositories/content.repository';
+import { AppError } from '../src/utils/AppError';
 
+import { hold, raceAgainst } from './helpers/heldRace';
 import { goLive } from './helpers/livePage';
 
 /**
@@ -391,6 +395,126 @@ describe('navigation administration', () => {
       expect(await prisma.navigationItem.count({ where: { label: 'Tree stranger' } })).toBe(0);
     } finally {
       await prisma.navigationItem.deleteMany({ where: { id: { in: ids } } });
+    }
+  });
+});
+
+describe('a navigation item deleted while a sub-item is put under it (S3, A-277 class)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  type Outcome<T> =
+    | { value: T }
+    | { refused: { status: number; code: string; message: string; details: unknown } }
+    | { failed: string };
+
+  /** What a service call ended with: its value, its refusal as the API answers it, or a crash. */
+  async function settled<T>(pending: Promise<T>): Promise<Outcome<T>> {
+    try {
+      return { value: await pending };
+    } catch (error) {
+      if (!(error instanceof AppError)) return { failed: String(error) };
+      const { statusCode: status, code, message, details } = error;
+      return { refused: { status, code, message, details } };
+    }
+  }
+
+  const item = (label: string, parentId: string | null = null) =>
+    navigationAdminService.createItem('MAIN', {
+      label,
+      type: 'URL',
+      url: '/sofas',
+      parentId,
+      position: 960,
+      isActive: true,
+      isHighlighted: false,
+      openInNewTab: false,
+    });
+
+  it('refuses to delete an item a sub-item is being put under, and names it', async () => {
+    const parent = await item('Race parent');
+    const held = hold();
+    type Create = typeof navigationAdminRepository.createItem;
+    const create: Create = navigationAdminRepository.createItem.bind(navigationAdminRepository);
+    vi.spyOn(navigationAdminRepository, 'createItem').mockImplementation((async (
+      ...args: Parameters<Create>
+    ) => {
+      if (args[0].parentId === parent.id) {
+        held.reach();
+        await held.released;
+      }
+      return create(...args);
+    }) as unknown as Create);
+
+    try {
+      // The sub-item's write holds the menu and is held before its insert.
+      const creating = settled(item('Weekend sale', parent.id));
+      await held.reached;
+      const deleting = settled(navigationAdminService.removeItem(parent.id));
+      await raceAgainst(held, [deleting]);
+
+      const created = await creating;
+      if (!('value' in created)) throw new Error(`not created: ${JSON.stringify(created)}`);
+      expect(await deleting).toEqual({
+        refused: {
+          status: 409,
+          code: 'NAVIGATION_HAS_CHILDREN',
+          message: 'Move or delete the sub-items first',
+          details: { children: 1, conflictsWith: { id: created.value.id, name: 'Weekend sale' } },
+        },
+      });
+      // Neither the item nor what was put under it is gone.
+      expect(
+        await prisma.navigationItem.count({ where: { id: { in: [parent.id, created.value.id] } } }),
+      ).toBe(2);
+    } finally {
+      await prisma.navigationItem.deleteMany({ where: { parentId: parent.id } });
+      await prisma.navigationItem.deleteMany({ where: { id: parent.id } });
+    }
+  });
+
+  it('refuses an item put or moved under one being deleted, after it is gone', async () => {
+    const doomed = await item('Race doomed');
+    const mover = await item('Race mover');
+    const held = hold();
+    type Remove = typeof navigationAdminRepository.deleteItem;
+    const remove: Remove = navigationAdminRepository.deleteItem.bind(navigationAdminRepository);
+    vi.spyOn(navigationAdminRepository, 'deleteItem').mockImplementation((async (
+      ...args: Parameters<Remove>
+    ) => {
+      if (args[0] === doomed.id) {
+        held.reach();
+        await held.released;
+      }
+      return remove(...args);
+    }) as unknown as Remove);
+
+    try {
+      // The delete found the item empty, holds the menu and is held before it deletes it.
+      const deleting = settled(navigationAdminService.removeItem(doomed.id));
+      await held.reached;
+      const creating = settled(item('Race latecomer', doomed.id));
+      const moving = settled(navigationAdminService.updateItem(mover.id, { parentId: doomed.id }));
+      await raceAgainst(held, [creating, moving]);
+
+      expect(await deleting).toEqual({ value: undefined });
+      const gone = {
+        refused: {
+          status: 422,
+          code: 'VALIDATION_ERROR',
+          message: 'That parent is not an item of this menu',
+          details: { parentId: doomed.id, field: 'parentId' },
+        },
+      };
+      expect(await creating).toEqual(gone);
+      expect(await moving).toEqual(gone);
+      expect(await prisma.navigationItem.count({ where: { label: 'Race latecomer' } })).toBe(0);
+      expect(
+        (await prisma.navigationItem.findUniqueOrThrow({ where: { id: mover.id } })).parentId,
+      ).toBeNull();
+    } finally {
+      await prisma.navigationItem.deleteMany({ where: { id: { in: [mover.id, doomed.id] } } });
     }
   });
 });

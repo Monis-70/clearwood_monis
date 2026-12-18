@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
+import { AppError } from '../utils/AppError';
 
 import { updateVersioned } from './versioned';
 
@@ -131,6 +132,15 @@ export const navigationAdminRepository = {
     return client.navigationItem.count({ where: { parentId } });
   },
 
+  /** The first sub-item of an item as staff order them (to name it in a refusal). */
+  firstChild(parentId: string, client: Prisma.TransactionClient = prisma) {
+    return client.navigationItem.findFirst({
+      where: { parentId },
+      orderBy: [{ position: 'asc' }, { label: 'asc' }],
+      select: { id: true, label: true },
+    });
+  },
+
   async reorder(
     menuId: string,
     order: { id: string; position: number }[],
@@ -150,6 +160,11 @@ export const navigationAdminRepository = {
    * time and each reads the menu as the last one left it. With the `version` the caller read, it
    * claims it (409 STALE_RESOURCE when another write came first; nothing is written). Answers the
    * version after the write.
+   *
+   * S3 (the Part G sweep) - an UPDATE and nothing before it: Prisma's `update` reads the row before
+   * it writes, and under REPEATABLE READ that first read fixes the snapshot every later read of the
+   * transaction sees - taken before the lock, so a write's checks (the sub-items of one being
+   * deleted, the parent one is put under) missed what the write ahead of it had committed.
    */
   async claimMenu(
     menuId: string,
@@ -160,9 +175,13 @@ export const navigationAdminRepository = {
       await updateVersioned(client.navigationMenu, 'NavigationMenu', menuId, version, {});
       return version + 1;
     }
-    const row = await client.navigationMenu.update({
+    const { count } = await client.navigationMenu.updateMany({
       where: { id: menuId },
       data: { version: { increment: 1 } },
+    });
+    if (count === 0) throw AppError.notFound('Navigation menu not found', { id: menuId });
+    const row = await client.navigationMenu.findUniqueOrThrow({
+      where: { id: menuId },
       select: { version: true },
     });
     return row.version;

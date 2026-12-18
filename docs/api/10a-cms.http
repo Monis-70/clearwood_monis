@@ -331,6 +331,12 @@ X-CSRF-Token: {{csrf}}
 
 { "label": "Monsoon Sale", "type": "PAGE", "pageSlug": "monsoon-sale-2026", "position": 99 }
 
+### An item with sub-items is not deleted: 409 NAVIGATION_HAS_CHILDREN, details { children,
+### conflictsWith: { id, name } } naming the first sub-item (its label). One put under it at the
+### same moment is either named here or refused (422 on parentId) once the item is gone.
+DELETE {{admin}}/navigation/items/REPLACE_WITH_ITEM_ID
+X-CSRF-Token: {{csrf}}
+
 ### A protocol-relative URL is refused: the browser would resolve it off-site.
 POST {{admin}}/navigation/MAIN/items
 Content-Type: application/json
