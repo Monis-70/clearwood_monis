@@ -4406,6 +4406,154 @@ function cmsFaqWrites(): TableEntry[] {
   ];
 }
 
+/* --------------------------------------------------- CMS: help categories and help articles */
+
+async function helpCategoryRow() {
+  const name = unique('Audit Help Shelf');
+  const slug = slugOf(name);
+  return prisma.helpCategory.create({ data: { name, slug, path: slug } });
+}
+
+async function helpArticleRow() {
+  const category = await helpCategoryRow();
+  const title = unique('Audit: caring for teak');
+  return prisma.helpArticle.create({
+    data: {
+      helpCategoryId: category.id,
+      slug: slugOf(title),
+      title,
+      bodyMarkdown: 'Oil it twice a year.',
+      bodyHtml: '<p>Oil it twice a year.</p>',
+    },
+  });
+}
+
+function cmsHelpWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/cms/help/categories',
+      setup: async () => {
+        const name = unique('Audit Help Shelf');
+        return { name, slug: slugOf(name) };
+      },
+      send: ({ name, slug }) => as.post('/cms/help/categories', { name, slug }),
+      status: 201,
+      probe: ({ slug }) => prisma.helpCategory.count({ where: { slug } }),
+      row: {
+        action: 'CREATE',
+        entity: 'HelpCategory',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/help/categories/{id}',
+      setup: async () => {
+        const row = await helpCategoryRow();
+        return { id: row.id, version: row.version, renamed: `${row.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/cms/help/categories/${id}`, { name: renamed, isActive: false, version }),
+      probe: ({ id }) =>
+        prisma.helpCategory.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, isActive: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'HelpCategory',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'isActive'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/help/categories/{id}',
+      setup: () => helpCategoryRow(),
+      send: ({ id }) => as.delete(`/cms/help/categories/${id}`),
+      probe: ({ id }) =>
+        prisma.helpCategory.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'HelpCategory',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/help/articles',
+      setup: async () => {
+        const category = await helpCategoryRow();
+        const title = unique('Audit: measuring a doorway');
+        return { categoryId: category.id, title, slug: slugOf(title) };
+      },
+      send: ({ categoryId, title, slug }) =>
+        as.post('/cms/help/articles', {
+          helpCategoryId: categoryId,
+          slug,
+          title,
+          bodyMarkdown: 'Measure the narrowest point.',
+        }),
+      status: 201,
+      probe: ({ slug }) => prisma.helpArticle.count({ where: { slug } }),
+      row: {
+        action: 'CREATE',
+        entity: 'HelpArticle',
+        id: (_ctx, data) => String(data.id),
+        label: ({ title }) => title,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/help/articles/{id}',
+      setup: async () => {
+        const row = await helpArticleRow();
+        return { id: row.id, version: row.version, retitled: `${row.title} indoors` };
+      },
+      send: ({ id, version, retitled }) =>
+        as.patch(`/cms/help/articles/${id}`, { title: retitled, status: 'PUBLISHED', version }),
+      probe: ({ id }) =>
+        prisma.helpArticle.findUniqueOrThrow({
+          where: { id },
+          select: { title: true, status: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'HelpArticle',
+        id: ({ id }) => id,
+        label: ({ retitled }) => retitled,
+        changed: ['title', 'status'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/help/articles/{id}',
+      setup: () => helpArticleRow(),
+      send: ({ id }) => as.delete(`/cms/help/articles/${id}`),
+      probe: ({ id }) =>
+        prisma.helpArticle.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'HelpArticle',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/help/articles/reorder',
+      setup: () => helpArticleRow(),
+      send: ({ id }) => as.post('/cms/help/articles/reorder', { order: [{ id, position: 7 }] }),
+      probe: ({ id }) =>
+        prisma.helpArticle.findUniqueOrThrow({ where: { id }, select: { position: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'HelpArticle',
+        id: ({ id }) => id,
+        label: ({ title }) => title,
+        changed: ['position'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -4438,6 +4586,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...cmsNavigationWrites(),
   ...cmsSettingWrites(),
   ...cmsFaqWrites(),
+  ...cmsHelpWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
@@ -4480,13 +4629,6 @@ const NOT_IN_THE_TABLE: Readonly<Record<string, string>> = {
  * while it is here.
  */
 const CMS_FOLLOW_UP: ReadonlySet<string> = new Set([
-  'POST /api/v1/admin/cms/help/articles',
-  'POST /api/v1/admin/cms/help/articles/reorder',
-  'DELETE /api/v1/admin/cms/help/articles/{id}',
-  'PATCH /api/v1/admin/cms/help/articles/{id}',
-  'POST /api/v1/admin/cms/help/categories',
-  'DELETE /api/v1/admin/cms/help/categories/{id}',
-  'PATCH /api/v1/admin/cms/help/categories/{id}',
   'POST /api/v1/admin/cms/pages',
   'DELETE /api/v1/admin/cms/pages/{id}',
   'PATCH /api/v1/admin/cms/pages/{id}',

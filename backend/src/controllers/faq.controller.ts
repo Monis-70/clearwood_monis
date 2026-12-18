@@ -17,7 +17,6 @@ import type {
 } from '@shared/schemas/cms';
 import type { ListQuery } from '@shared/schemas/common';
 
-import { auditService } from '../modules/auth/audit.service';
 import {
   toAdminFaqDto,
   toAdminHelpArticleDto,
@@ -146,43 +145,30 @@ export const adminHelpController = {
     ok(res, (await helpService.tree(true)).map(toHelpCategoryNodeDto));
   },
 
+  /** A-128 (S1): each write commits with its audit row, written by the service. */
   async createCategory(req: Request, res: Response): Promise<void> {
-    const row = await helpService.createCategory(req.body as HelpCategoryCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'HelpCategory',
-      entityId: row.id,
-      severity: 'NOTICE',
-    });
+    const row = await helpService.createCategory(
+      req.body as HelpCategoryCreateInput,
+      actorFromRequest(req),
+    );
 
     created(res, toHelpCategoryDto(row));
   },
 
   async updateCategory(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const row = await helpService.updateCategory(id, req.body as HelpCategoryUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'HelpCategory',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const row = await helpService.updateCategory(
+      id,
+      req.body as HelpCategoryUpdateInput,
+      actorFromRequest(req),
+    );
 
     ok(res, row ? toHelpCategoryDto(row) : null);
   },
 
   async removeCategory(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await helpService.removeCategory(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'HelpCategory',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await helpService.removeCategory(id, actorFromRequest(req));
 
     noContent(res);
   },
@@ -194,15 +180,10 @@ export const adminHelpController = {
   },
 
   async createArticle(req: Request, res: Response): Promise<void> {
-    const article = await helpService.createArticle(req.body as HelpArticleCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'HelpArticle',
-      entityId: article.id,
-      severity: 'NOTICE',
-      meta: { slug: article.slug },
-    });
+    const article = await helpService.createArticle(
+      req.body as HelpArticleCreateInput,
+      actorFromRequest(req),
+    );
 
     created(res, toAdminHelpArticleDto(article));
   },
@@ -221,27 +202,13 @@ export const adminHelpController = {
 
   async removeArticle(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await helpService.removeArticle(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'HelpArticle',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await helpService.removeArticle(id, actorFromRequest(req));
 
     noContent(res);
   },
 
   async reorderArticles(req: Request, res: Response): Promise<void> {
-    await helpService.reorderArticles(req.body as CmsReorderInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'HelpArticle',
-      entityId: 'reorder',
-      severity: 'INFO',
-    });
+    await helpService.reorderArticles(req.body as CmsReorderInput, actorFromRequest(req));
 
     noContent(res);
   },

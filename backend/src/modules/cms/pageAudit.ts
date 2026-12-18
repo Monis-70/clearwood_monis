@@ -53,17 +53,18 @@ export async function auditIn(
 
 /**
  * A-128 - what an edit changed: the record as its transaction found it and as it left it, the
- * bookkeeping left out (`recordChanges`) and the `counters` shoppers move (views, votes, clicks)
- * too: a vote counted beside an edit is not the editor's change. Null when nothing else moved.
+ * bookkeeping left out (`recordChanges`) and the columns in `leaveOut` too: the counters shoppers
+ * move (a vote counted beside an edit is not the editor's change) and what is rendered from
+ * another column. Null when nothing else moved.
  */
 export function editChanges(
   before: object,
   after: object,
-  counters: readonly string[] = [],
+  leaveOut: readonly string[] = [],
 ): AuditChanges | null {
   const strip = (row: object): Record<string, unknown> => {
     const copy: Record<string, unknown> = { ...(row as Record<string, unknown>) };
-    for (const key of counters) delete copy[key];
+    for (const key of leaveOut) delete copy[key];
     return copy;
   };
   return auditService.recordChanges(strip(before), strip(after));
@@ -115,8 +116,11 @@ export async function auditEdit(
     fields: string[];
     before: object;
     after: object;
-    /** Columns shoppers move (views, votes, clicks): never put on the editor. */
-    counters?: readonly string[];
+    /**
+     * Columns that are not the editor's change: the counters shoppers move (views, votes, clicks)
+     * and what is rendered from another column (an article's HTML from its Markdown).
+     */
+    leaveOut?: readonly string[];
   },
 ): Promise<void> {
   await auditIn(tx, actor, {
@@ -126,38 +130,6 @@ export async function auditEdit(
     entityLabel: edit.label,
     severity: 'NOTICE',
     meta: { name: edit.label, fields: edit.fields },
-    changes: editChanges(edit.before, edit.after, edit.counters),
+    changes: editChanges(edit.before, edit.after, edit.leaveOut),
   });
-}
-
-/**
- * S1 (class 3 of the Part G sweep) - the audit row of an edit that can switch a CMS record on or
- * off or publish it (a banner, a bar, a FAQ, a help article, a menu item), stored in the edit's
- * own transaction: no row, no edit. It names the record, the fields written and, when the status
- * moved, from what to what.
- */
-export async function auditStatusEdit(
-  tx: Prisma.TransactionClient,
-  actor: Actor,
-  edit: {
-    entity: string;
-    entityId: string;
-    name: string;
-    fields: string[];
-    status: { key: string; before: unknown; after: unknown };
-  },
-): Promise<void> {
-  const { key, before, after } = edit.status;
-  const moved = after !== undefined && after !== before;
-  await auditLogRepository.create(
-    auditRowFor(actor, {
-      action: 'UPDATE',
-      entity: edit.entity,
-      entityId: edit.entityId,
-      severity: 'NOTICE',
-      meta: { name: edit.name, fields: edit.fields },
-      ...(moved ? { changes: { before: { [key]: before }, after: { [key]: after } } } : {}),
-    }),
-    tx,
-  );
 }

@@ -204,7 +204,7 @@ export const bannerService = {
         fields: Object.keys(input).filter((key) => key !== 'version'),
         before,
         after,
-        counters: BANNER_COUNTERS,
+        leaveOut: BANNER_COUNTERS,
       });
       await catalogOutbox.content(tx, { type: 'Banner', id }, 'page-write');
     });

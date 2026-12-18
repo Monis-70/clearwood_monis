@@ -53,19 +53,18 @@ import {
   toHelpCategoryNodeDto,
 } from './cmsDto';
 import { sanitizeRichHtml, toPlainText } from './htmlSanitizer';
-import {
-  auditEdit,
-  auditIn,
-  auditReorder,
-  auditStatusEdit,
-  SYSTEM_ACTOR,
-  type Actor,
-} from './pageAudit';
+import { auditEdit, auditIn, auditReorder, SYSTEM_ACTOR, type Actor } from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'FAQ/help targets');
 
 /** A-128: what shoppers move on a FAQ (votes, views), never put on the editor's audit row. */
 const FAQ_COUNTERS = ['helpfulYes', 'helpfulNo', 'viewCount'] as const;
+
+/**
+ * A-128: an article's columns its edit's row leaves out: the views and votes shoppers move, and
+ * the HTML rendered from the Markdown (the Markdown's change says it).
+ */
+const HELP_ARTICLE_LEFT_OUT = ['viewCount', 'helpfulYes', 'helpfulNo', 'bodyHtml'] as const;
 
 type LiveFaq = Awaited<ReturnType<typeof faqRepository.listAllLive>>[number];
 
@@ -355,7 +354,7 @@ export const faqService = {
         fields: Object.keys(input).filter((key) => key !== 'version'),
         before,
         after,
-        counters: FAQ_COUNTERS,
+        leaveOut: FAQ_COUNTERS,
       });
       await catalogOutbox.content(tx, { type: 'Faq', id }, 'page-write');
     }, LOCKING);
@@ -505,9 +504,10 @@ export const helpService = {
 
   /**
    * The parent is share-locked to the commit (S3): a delete of it waits for this one and then
-   * finds the new sub-category in its way; a parent deleted first is refused here (404).
+   * finds the new sub-category in its way; a parent deleted first is refused here (404). A-128
+   * (S1): the category's audit row commits with it.
    */
-  async createCategory(input: HelpCategoryCreateInput) {
+  async createCategory(input: HelpCategoryCreateInput, actor: Actor = SYSTEM_ACTOR) {
     const row = await runInTransaction(async (tx) => {
       const parent = input.parentId
         ? (await helpRepository.lockCategory(input.parentId, 'share', tx))
@@ -537,6 +537,14 @@ export const helpService = {
         },
         tx,
       );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'HelpCategory',
+        entityId: created.id,
+        entityLabel: created.name,
+        severity: 'NOTICE',
+        meta: { slug: created.slug, path: created.path },
+      });
       await catalogOutbox.content(tx, { type: 'HelpCategory', id: created.id }, 'help-write');
       return created;
     }, LOCKING);
@@ -552,9 +560,10 @@ export const helpService = {
    * category's name. Whatever refuses the edit - a stale version (409), a parent missing or
    * deleted (404), a cycle (409), the depth cap (422) - rolls all of it back: nothing is saved,
    * moved or announced. A move or a new slug takes the help tree's guard first (A-278), so two at
-   * once cannot write a branch's paths from what the other has not committed.
+   * once cannot write a branch's paths from what the other has not committed. A-128 (S1): its
+   * audit row (what it changed, read in the transaction) commits with it.
    */
-  async updateCategory(id: string, input: HelpCategoryUpdateInput) {
+  async updateCategory(id: string, input: HelpCategoryUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await helpRepository.findCategory(id);
     if (!existing) throw AppError.notFound('Help category not found', { id });
 
@@ -566,6 +575,8 @@ export const helpService = {
     await writeHelp(
       { type: 'HelpCategory', id },
       async (tx) => {
+        // As this transaction found it: its version makes it the state the edit replaces.
+        const before = (await helpRepository.findCategory(id, tx)) ?? existing;
         await updateVersioned(tx.helpCategory, 'HelpCategory', id, version, data);
 
         if (moving) {
@@ -580,6 +591,16 @@ export const helpService = {
         if (moving || renaming) {
           await recomputeSubtree(id, helpPathAdapter(tx), HELP_PATH_OPTIONS);
         }
+
+        const after = (await helpRepository.findCategory(id, tx)) ?? before;
+        await auditEdit(tx, actor, {
+          entity: 'HelpCategory',
+          entityId: id,
+          label: after.name,
+          fields: Object.keys(input).filter((key) => key !== 'version'),
+          before,
+          after,
+        });
       },
       LOCKING,
       moving || renaming,
@@ -594,9 +615,9 @@ export const helpService = {
    * S3 - the category's row is locked first, and only then are its sub-categories and articles
    * counted, in the same transaction as the delete: a sub-category or article put in it meanwhile
    * either landed first and is named in the 409, or waits for the delete and is refused (404). No
-   * write lands in a deleted category.
+   * write lands in a deleted category. A-128 (S1): the delete's audit row commits with it.
    */
-  async removeCategory(id: string): Promise<void> {
+  async removeCategory(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
     await writeHelp(
       { type: 'HelpCategory', id },
       async (tx) => {
@@ -630,7 +651,17 @@ export const helpService = {
           );
         }
 
+        // Read behind its lock: the name its row keeps.
+        const category = await helpRepository.findCategory(id, tx);
         await helpRepository.softDeleteCategory(id, tx);
+        await auditIn(tx, actor, {
+          action: 'DELETE',
+          entity: 'HelpCategory',
+          entityId: id,
+          entityLabel: category?.name ?? null,
+          severity: 'WARNING',
+          meta: { slug: category?.slug ?? null },
+        });
       },
       LOCKING,
     );
@@ -675,7 +706,8 @@ export const helpService = {
     return html;
   },
 
-  async createArticle(input: HelpArticleCreateInput) {
+  /** A-128 (S1): the article, its announcement and its audit row (CREATE) commit together. */
+  async createArticle(input: HelpArticleCreateInput, actor: Actor = SYSTEM_ACTOR) {
     // A-279: refused on the field that names it, as the article's move is.
     const categoryGone = () =>
       AppError.notFound('Help category not found', {
@@ -715,6 +747,14 @@ export const helpService = {
         },
         tx,
       );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'HelpArticle',
+        entityId: created.id,
+        entityLabel: created.title,
+        severity: 'NOTICE',
+        meta: { slug: created.slug, status: created.status },
+      });
       await catalogOutbox.content(tx, { type: 'HelpArticle', id: created.id }, 'help-write');
       return created;
     }, LOCKING);
@@ -748,6 +788,8 @@ export const helpService = {
     await writeHelp(
       { type: 'HelpArticle', id },
       async (tx) => {
+        // As this transaction found it: the version predicate makes it the state replaced.
+        const before = (await helpRepository.findArticle(id, tx)) ?? existing;
         await updateVersioned(tx.helpArticle, 'HelpArticle', id, version, {
           ...rest,
           ...(bodyHtml !== undefined ? { bodyHtml } : {}),
@@ -770,12 +812,16 @@ export const helpService = {
         }
 
         // S1 (class 3): a publication or withdrawal commits with its audit row, which says so.
-        await auditStatusEdit(tx, actor, {
+        // A-128: the row names the article and what the edit changed, read in the transaction.
+        const after = (await helpRepository.findArticle(id, tx)) ?? before;
+        await auditEdit(tx, actor, {
           entity: 'HelpArticle',
           entityId: id,
-          name: rest.title ?? existing.title,
+          label: after.title,
           fields: Object.keys(input).filter((key) => key !== 'version'),
-          status: { key: 'status', before: existing.status, after: rest.status },
+          before,
+          after,
+          leaveOut: HELP_ARTICLE_LEFT_OUT,
         });
       },
       LOCKING,
@@ -785,17 +831,40 @@ export const helpService = {
     return this.getArticle(id);
   },
 
-  async removeArticle(id: string): Promise<void> {
-    await this.getArticle(id);
-    await writeHelp({ type: 'HelpArticle', id }, (tx) => helpRepository.softDeleteArticle(id, tx));
+  /** A-128 (S1): the delete, its announcement and its audit row (DELETE) commit together. */
+  async removeArticle(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    const article = await this.getArticle(id);
+    await writeHelp({ type: 'HelpArticle', id }, async (tx) => {
+      await helpRepository.softDeleteArticle(id, tx);
+      await auditIn(tx, actor, {
+        action: 'DELETE',
+        entity: 'HelpArticle',
+        entityId: id,
+        entityLabel: article.title,
+        severity: 'WARNING',
+        meta: { slug: article.slug },
+      });
+    });
     await mediaUsageService.detachEntity('CMS_PAGE', id);
     await cmsCacheService.invalidateHelp();
   },
 
-  async reorderArticles(input: CmsReorderInput): Promise<void> {
-    await writeHelp({ type: 'HelpArticle', id: 'reorder' }, (tx) =>
-      helpRepository.reorderArticles(input.order, tx),
-    );
+  /** A-128: one audit row per article the reorder moved, in its transaction. */
+  async reorderArticles(input: CmsReorderInput, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    await writeHelp({ type: 'HelpArticle', id: 'reorder' }, async (tx) => {
+      const before = await helpRepository.articlePositionsOf(
+        input.order.map((entry) => entry.id),
+        tx,
+      );
+      await helpRepository.reorderArticles(input.order, tx);
+      await auditReorder(
+        tx,
+        actor,
+        'HelpArticle',
+        before.map((row) => ({ id: row.id, position: row.position, label: row.title })),
+        input.order,
+      );
+    });
     await cmsCacheService.invalidateHelp();
   },
 

@@ -319,8 +319,8 @@ export const helpRepository = {
     return { count, first };
   },
 
-  findArticle(id: string) {
-    return prisma.helpArticle.findFirst({ where: { id, deletedAt: null } });
+  findArticle(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.helpArticle.findFirst({ where: { id, deletedAt: null } });
   },
 
   /** The article shoppers open at this slug (any status: the caller refuses an unpublished one). */
@@ -427,6 +427,14 @@ export const helpRepository = {
 
   countPublished(): Promise<number> {
     return prisma.helpArticle.count({ where: shownArticle });
+  },
+
+  /** A-128: where these articles stand now, read in the reorder's transaction. */
+  articlePositionsOf(ids: string[], client: Prisma.TransactionClient) {
+    return client.helpArticle.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, title: true, position: true },
+    });
   },
 
   /** In the caller's transaction (A-129: with what the write announces). */
