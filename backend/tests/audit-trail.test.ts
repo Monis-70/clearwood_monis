@@ -3996,6 +3996,170 @@ function cmsBannerWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------------------ CMS: testimonials and stores */
+
+async function testimonialRow() {
+  return prisma.testimonial.create({
+    data: { authorName: unique('Audit Author'), quote: 'The bench is beautifully made.' },
+  });
+}
+
+async function storeRow() {
+  const name = unique('Audit Store');
+  return prisma.storeLocation.create({
+    data: {
+      name,
+      slug: slugOf(name),
+      addressLine1: '12 MG Road',
+      city: 'Bengaluru',
+      state: 'Karnataka',
+      stateCode: 'KA',
+      pincode: '560001',
+    },
+  });
+}
+
+function cmsContentWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/cms/testimonials',
+      setup: async () => ({ authorName: unique('Audit Author') }),
+      send: ({ authorName }) =>
+        as.post('/cms/testimonials', { authorName, quote: 'Sturdy and handsome.' }),
+      status: 201,
+      probe: ({ authorName }) => prisma.testimonial.count({ where: { authorName } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Testimonial',
+        id: (_ctx, data) => String(data.id),
+        label: ({ authorName }) => authorName,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/testimonials/{id}',
+      setup: () => testimonialRow(),
+      send: ({ id, version }) =>
+        as.patch(`/cms/testimonials/${id}`, {
+          quote: 'Still sturdy a year on.',
+          isFeatured: true,
+          version,
+        }),
+      probe: ({ id }) =>
+        prisma.testimonial.findUniqueOrThrow({
+          where: { id },
+          select: { quote: true, isFeatured: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Testimonial',
+        id: ({ id }) => id,
+        label: ({ authorName }) => authorName,
+        changed: ['quote', 'isFeatured'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/testimonials/{id}',
+      setup: () => testimonialRow(),
+      send: ({ id }) => as.delete(`/cms/testimonials/${id}`),
+      probe: ({ id }) =>
+        prisma.testimonial.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'Testimonial',
+        id: ({ id }) => id,
+        label: ({ authorName }) => authorName,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/testimonials/reorder',
+      setup: () => testimonialRow(),
+      send: ({ id }) => as.post('/cms/testimonials/reorder', { order: [{ id, position: 7 }] }),
+      probe: ({ id }) =>
+        prisma.testimonial.findUniqueOrThrow({ where: { id }, select: { position: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Testimonial',
+        id: ({ id }) => id,
+        label: ({ authorName }) => authorName,
+        changed: ['position'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/stores',
+      setup: async () => {
+        const name = unique('Audit Store');
+        return { name, slug: slugOf(name) };
+      },
+      send: ({ name, slug }) =>
+        as.post('/cms/stores', {
+          name,
+          slug,
+          addressLine1: '4 Park Street',
+          city: 'Kolkata',
+          state: 'West Bengal',
+          stateCode: 'WB',
+          pincode: '700016',
+        }),
+      status: 201,
+      probe: ({ slug }) => prisma.storeLocation.count({ where: { slug } }),
+      row: {
+        action: 'CREATE',
+        entity: 'StoreLocation',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/stores/{id}',
+      setup: async () => {
+        const store = await storeRow();
+        return { id: store.id, version: store.version, renamed: `${store.name} Studio` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/cms/stores/${id}`, { name: renamed, city: 'Mysuru', version }),
+      probe: ({ id }) =>
+        prisma.storeLocation.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, city: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'StoreLocation',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'city'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/stores/{id}',
+      setup: () => storeRow(),
+      send: ({ id }) => as.delete(`/cms/stores/${id}`),
+      probe: ({ id }) =>
+        prisma.storeLocation.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'StoreLocation',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/stores/reorder',
+      setup: () => storeRow(),
+      send: ({ id }) => as.post('/cms/stores/reorder', { order: [{ id, position: 7 }] }),
+      probe: ({ id }) =>
+        prisma.storeLocation.findUniqueOrThrow({ where: { id }, select: { position: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'StoreLocation',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['position'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -4024,6 +4188,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...selfServiceWrites(),
   ...orderFlowWrites(),
   ...cmsBannerWrites(),
+  ...cmsContentWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
@@ -4094,14 +4259,6 @@ const CMS_FOLLOW_UP: ReadonlySet<string> = new Set([
   'POST /api/v1/admin/cms/pages/{id}/revisions/{version}/restore',
   'POST /api/v1/admin/cms/pages/{id}/schedule',
   'POST /api/v1/admin/cms/pages/{id}/unpublish',
-  'POST /api/v1/admin/cms/stores',
-  'POST /api/v1/admin/cms/stores/reorder',
-  'DELETE /api/v1/admin/cms/stores/{id}',
-  'PATCH /api/v1/admin/cms/stores/{id}',
-  'POST /api/v1/admin/cms/testimonials',
-  'POST /api/v1/admin/cms/testimonials/reorder',
-  'DELETE /api/v1/admin/cms/testimonials/{id}',
-  'PATCH /api/v1/admin/cms/testimonials/{id}',
   'PUT /api/v1/admin/content/settings',
   'DELETE /api/v1/admin/navigation/items/{id}',
   'PATCH /api/v1/admin/navigation/items/{id}',

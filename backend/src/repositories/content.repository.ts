@@ -15,8 +15,8 @@ const TESTIMONIAL_SORTS = ['position', 'ratingBp', 'capturedAt', 'createdAt', 'u
 const STORE_SORTS = ['name', 'city', 'position', 'createdAt', 'updatedAt'] as const;
 
 export const testimonialRepository = {
-  findById(id: string) {
-    return prisma.testimonial.findFirst({ where: { id, deletedAt: null } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.testimonial.findFirst({ where: { id, deletedAt: null } });
   },
 
   list(filter: { featured?: boolean; includeInactive?: boolean } = {}) {
@@ -61,6 +61,14 @@ export const testimonialRepository = {
     return client.testimonial.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
+  /** A-128: where these testimonials stand now, read in the reorder's transaction. */
+  positionsOf(ids: string[], client: Prisma.TransactionClient) {
+    return client.testimonial.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, authorName: true, position: true },
+    });
+  },
+
   /** In the caller's transaction (A-129: with what the write announces). */
   async reorder(
     order: { id: string; position: number }[],
@@ -76,8 +84,8 @@ export const testimonialRepository = {
 };
 
 export const storeRepository = {
-  findById(id: string) {
-    return prisma.storeLocation.findFirst({ where: { id, deletedAt: null } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.storeLocation.findFirst({ where: { id, deletedAt: null } });
   },
 
   list(includeInactive = false) {
@@ -124,6 +132,14 @@ export const storeRepository = {
     return prisma.storeLocation.findFirst({
       where: { slug, deletedAt: null, ...(exceptId ? { NOT: { id: exceptId } } : {}) },
       select: { id: true },
+    });
+  },
+
+  /** A-128: where these stores stand now, read in the reorder's transaction. */
+  positionsOf(ids: string[], client: Prisma.TransactionClient) {
+    return client.storeLocation.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, name: true, position: true },
     });
   },
 

@@ -36,7 +36,14 @@ import { mediaUsageService } from '../media/media-usage.service';
 
 import { cmsCacheService } from './cmsCache.service';
 import { toPublicStoreDto, toPublicTestimonialDto } from './cmsDto';
-import { auditStatusEdit, SYSTEM_ACTOR, type Actor } from './pageAudit';
+import {
+  auditEdit,
+  auditIn,
+  auditReorder,
+  auditStatusEdit,
+  SYSTEM_ACTOR,
+  type Actor,
+} from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'media id list');
 const hours = jsonColumn<unknown[]>(undefined, 'StoreLocation.openingHoursJson');
@@ -91,7 +98,8 @@ export const testimonialService = {
     return row;
   },
 
-  async create(input: TestimonialCreateInput) {
+  /** A-128 (S1): the testimonial, its announcement and its audit row (CREATE) commit together. */
+  async create(input: TestimonialCreateInput, actor: Actor = SYSTEM_ACTOR) {
     const { mediaIds, ...rest } = input;
 
     const row = await runInTransaction(async (tx) => {
@@ -108,6 +116,13 @@ export const testimonialService = {
         },
         tx,
       );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'Testimonial',
+        entityId: created.id,
+        entityLabel: created.authorName,
+        severity: 'NOTICE',
+      });
       await catalogOutbox.content(tx, { type: 'Testimonial', id: created.id }, 'page-write');
       return created;
     });
@@ -118,16 +133,28 @@ export const testimonialService = {
     return row;
   },
 
-  async update(id: string, input: TestimonialUpdateInput) {
-    await this.get(id);
+  /** A-128 (S1): the edit commits with its audit row: what it changed, read in its transaction. */
+  async update(id: string, input: TestimonialUpdateInput, actor: Actor = SYSTEM_ACTOR) {
+    const existing = await this.get(id);
     const { version, mediaIds, ...rest } = input;
 
-    await writeAnnounced({ type: 'Testimonial', id }, (tx) =>
-      updateVersioned(tx.testimonial, 'Testimonial', id, version, {
+    await writeAnnounced({ type: 'Testimonial', id }, async (tx) => {
+      // As this transaction found it: its version makes it the state the edit replaces.
+      const before = (await testimonialRepository.findById(id, tx)) ?? existing;
+      await updateVersioned(tx.testimonial, 'Testimonial', id, version, {
         ...rest,
         ...(mediaIds !== undefined ? { mediaIdsJson: idList.serialize(mediaIds ?? null) } : {}),
-      }),
-    );
+      });
+      const after = (await testimonialRepository.findById(id, tx)) ?? before;
+      await auditEdit(tx, actor, {
+        entity: 'Testimonial',
+        entityId: id,
+        label: after.authorName,
+        fields: Object.keys(input).filter((key) => key !== 'version'),
+        before,
+        after,
+      });
+    });
 
     const row = await this.get(id);
     await this.syncMedia(id, [row.avatarMediaId, ...(idList.parseOrNull(row.mediaIdsJson) ?? [])]);
@@ -136,19 +163,38 @@ export const testimonialService = {
     return row;
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
-    await writeAnnounced({ type: 'Testimonial', id }, (tx) =>
-      testimonialRepository.softDelete(id, tx),
-    );
+  async remove(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    const row = await this.get(id);
+    await writeAnnounced({ type: 'Testimonial', id }, async (tx) => {
+      await testimonialRepository.softDelete(id, tx);
+      await auditIn(tx, actor, {
+        action: 'DELETE',
+        entity: 'Testimonial',
+        entityId: id,
+        entityLabel: row.authorName,
+        severity: 'WARNING',
+      });
+    });
     await mediaUsageService.detachEntity('CMS_PAGE', id);
     await cmsCacheService.invalidatePages();
   },
 
-  async reorder(input: CmsReorderInput): Promise<void> {
-    await writeAnnounced({ type: 'Testimonial', id: 'reorder' }, (tx) =>
-      testimonialRepository.reorder(input.order, tx),
-    );
+  /** A-128: one audit row per testimonial the reorder moved, in its transaction. */
+  async reorder(input: CmsReorderInput, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    await writeAnnounced({ type: 'Testimonial', id: 'reorder' }, async (tx) => {
+      const before = await testimonialRepository.positionsOf(
+        input.order.map((entry) => entry.id),
+        tx,
+      );
+      await testimonialRepository.reorder(input.order, tx);
+      await auditReorder(
+        tx,
+        actor,
+        'Testimonial',
+        before.map((row) => ({ id: row.id, position: row.position, label: row.authorName })),
+        input.order,
+      );
+    });
     await cmsCacheService.invalidatePages();
   },
 
@@ -198,7 +244,8 @@ export const storeService = {
     return row;
   },
 
-  async create(input: StoreCreateInput) {
+  /** A-128 (S1): the store, its announcement and its audit row (CREATE) commit together. */
+  async create(input: StoreCreateInput, actor: Actor = SYSTEM_ACTOR) {
     const clash = await storeRepository.slugExists(input.slug, null);
     if (clash) {
       throw new AppError(409, 'SLUG_TAKEN', `Another store uses "${input.slug}"`, {
@@ -224,6 +271,14 @@ export const storeService = {
         },
         tx,
       );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'StoreLocation',
+        entityId: created.id,
+        entityLabel: created.name,
+        severity: 'NOTICE',
+        meta: { slug: created.slug },
+      });
       await catalogOutbox.content(tx, { type: 'StoreLocation', id: created.id }, 'page-write');
       return created;
     });
@@ -232,7 +287,8 @@ export const storeService = {
     return row;
   },
 
-  async update(id: string, input: StoreUpdateInput) {
+  /** A-128 (S1): the edit commits with its audit row: what it changed, read in its transaction. */
+  async update(id: string, input: StoreUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await this.get(id);
     const { version, openingHours, mediaIds, ...rest } = input;
 
@@ -246,30 +302,63 @@ export const storeService = {
       }
     }
 
-    await writeAnnounced({ type: 'StoreLocation', id }, (tx) =>
-      updateVersioned(tx.storeLocation, 'StoreLocation', id, version, {
+    await writeAnnounced({ type: 'StoreLocation', id }, async (tx) => {
+      // As this transaction found it: its version makes it the state the edit replaces.
+      const before = (await storeRepository.findById(id, tx)) ?? existing;
+      await updateVersioned(tx.storeLocation, 'StoreLocation', id, version, {
         ...rest,
         ...(openingHours !== undefined
           ? { openingHoursJson: hours.serialize(openingHours ?? null) }
           : {}),
         ...(mediaIds !== undefined ? { mediaIdsJson: idList.serialize(mediaIds ?? null) } : {}),
-      }),
-    );
+      });
+      const after = (await storeRepository.findById(id, tx)) ?? before;
+      await auditEdit(tx, actor, {
+        entity: 'StoreLocation',
+        entityId: id,
+        label: after.name,
+        fields: Object.keys(input).filter((key) => key !== 'version'),
+        before,
+        after,
+      });
+    });
 
     await cmsCacheService.invalidatePages();
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
-    await writeAnnounced({ type: 'StoreLocation', id }, (tx) => storeRepository.softDelete(id, tx));
+  async remove(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    const store = await this.get(id);
+    await writeAnnounced({ type: 'StoreLocation', id }, async (tx) => {
+      await storeRepository.softDelete(id, tx);
+      await auditIn(tx, actor, {
+        action: 'DELETE',
+        entity: 'StoreLocation',
+        entityId: id,
+        entityLabel: store.name,
+        severity: 'WARNING',
+        meta: { slug: store.slug },
+      });
+    });
     await cmsCacheService.invalidatePages();
   },
 
-  async reorder(input: CmsReorderInput): Promise<void> {
-    await writeAnnounced({ type: 'StoreLocation', id: 'reorder' }, (tx) =>
-      storeRepository.reorder(input.order, tx),
-    );
+  /** A-128: one audit row per store the reorder moved, in its transaction. */
+  async reorder(input: CmsReorderInput, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    await writeAnnounced({ type: 'StoreLocation', id: 'reorder' }, async (tx) => {
+      const before = await storeRepository.positionsOf(
+        input.order.map((entry) => entry.id),
+        tx,
+      );
+      await storeRepository.reorder(input.order, tx);
+      await auditReorder(
+        tx,
+        actor,
+        'StoreLocation',
+        before.map((row) => ({ id: row.id, position: row.position, label: row.name })),
+        input.order,
+      );
+    });
     await cmsCacheService.invalidatePages();
   },
 };

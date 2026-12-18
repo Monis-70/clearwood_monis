@@ -61,56 +61,36 @@ export const adminTestimonialController = {
     paginated(res, page.items.map(toTestimonialDto), page);
   },
 
+  /** A-128 (S1): each write commits with its audit row, written by the service. */
   async create(req: Request, res: Response): Promise<void> {
-    const row = await testimonialService.create(req.body as TestimonialCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Testimonial',
-      entityId: row.id,
-      severity: 'NOTICE',
-    });
+    const row = await testimonialService.create(
+      req.body as TestimonialCreateInput,
+      actorFromRequest(req),
+    );
 
     created(res, toTestimonialDto(row));
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const row = await testimonialService.update(id, req.body as TestimonialUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Testimonial',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const row = await testimonialService.update(
+      id,
+      req.body as TestimonialUpdateInput,
+      actorFromRequest(req),
+    );
 
     ok(res, toTestimonialDto(row));
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await testimonialService.remove(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Testimonial',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await testimonialService.remove(id, actorFromRequest(req));
 
     noContent(res);
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
-    await testimonialService.reorder(req.body as CmsReorderInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Testimonial',
-      entityId: 'reorder',
-      severity: 'INFO',
-    });
+    await testimonialService.reorder(req.body as CmsReorderInput, actorFromRequest(req));
 
     noContent(res);
   },
@@ -122,56 +102,29 @@ export const adminStoreController = {
     paginated(res, page.items.map(toStoreDto), page);
   },
 
+  /** A-128 (S1): each write commits with its audit row, written by the service. */
   async create(req: Request, res: Response): Promise<void> {
-    const row = await storeService.create(req.body as StoreCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'StoreLocation',
-      entityId: row.id,
-      severity: 'NOTICE',
-    });
+    const row = await storeService.create(req.body as StoreCreateInput, actorFromRequest(req));
 
     created(res, toStoreDto(row));
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const row = await storeService.update(id, req.body as StoreUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'StoreLocation',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const row = await storeService.update(id, req.body as StoreUpdateInput, actorFromRequest(req));
 
     ok(res, toStoreDto(row));
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await storeService.remove(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'StoreLocation',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await storeService.remove(id, actorFromRequest(req));
 
     noContent(res);
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
-    await storeService.reorder(req.body as CmsReorderInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'StoreLocation',
-      entityId: 'reorder',
-      severity: 'INFO',
-    });
+    await storeService.reorder(req.body as CmsReorderInput, actorFromRequest(req));
 
     noContent(res);
   },
