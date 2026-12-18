@@ -380,8 +380,8 @@ const withNdrParcel = {
 export type NdrWithParcel = Prisma.NdrRecordGetPayload<{ include: typeof withNdrParcel }>;
 
 export const ndrRepository = {
-  findById(id: string) {
-    return prisma.ndrRecord.findUnique({ where: { id }, include: { shipment: true } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.ndrRecord.findUnique({ where: { id }, include: { shipment: true } });
   },
 
   /** Idempotent on `[shipmentId, providerNdrId]`, so a re-polled NDR updates rather than doubles. */

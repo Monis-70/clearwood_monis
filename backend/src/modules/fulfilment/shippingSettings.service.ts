@@ -12,6 +12,7 @@ import {
 } from '../../repositories/shipment.repository';
 import { shippingSettingsRepository } from '../../repositories/shippingSettings.repository';
 import { settingService } from '../../services/setting.service';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { AppError } from '../../utils/AppError';
 
 import { providerRefusal } from './providerGateway.service';
@@ -147,7 +148,14 @@ export const shippingSettingsService = {
   },
 
   /** Every field is checked before anything is written; then all of them are written together. */
-  async update(input: ShippingSettingsInput): Promise<ShippingSettingsDto> {
+  /**
+   * A-128: the save commits with its audit row, its values before and after as this screen shows
+   * them, read in the save's transaction (saves queue on the window's row: `lockValues`).
+   */
+  async update(
+    input: ShippingSettingsInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<ShippingSettingsDto> {
     const defaultProviderId =
       input.defaultProviderCode === undefined
         ? undefined
@@ -158,6 +166,8 @@ export const shippingSettingsService = {
         : await activePickupLocation(input.defaultPickupLocationCode);
 
     await runInTransaction(async (tx) => {
+      await settingRepository.lockValues([RETURN_WINDOW_SETTING], tx);
+      const before = await shippingSettingsRepository.valuesIn(tx, RETURN_WINDOW_SETTING);
       await shippingSettingsRepository.saveDefaults(
         { defaultProviderId, defaultPickupLocationId },
         tx,
@@ -167,6 +177,16 @@ export const shippingSettingsService = {
           { ...RETURN_WINDOW_ROW, value: String(input.returnWindowDays) },
         ]);
       }
+      const after = await shippingSettingsRepository.valuesIn(tx, RETURN_WINDOW_SETTING);
+      await auditService.recordActionIn(tx, {
+        action: 'SETTING_CHANGED',
+        entity: 'ShippingSettings',
+        entityId: 'shipping',
+        entityLabel: 'Shipping settings',
+        severity: 'NOTICE',
+        actor,
+        changes: auditService.diff({ ...before }, { ...after }),
+      });
     });
 
     // The whole settings namespace: the window above and the public map the storefront reads.

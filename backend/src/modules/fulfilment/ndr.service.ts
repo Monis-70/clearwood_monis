@@ -13,6 +13,8 @@ import {
   type NdrWithParcel,
 } from '../../repositories/shipment.repository';
 import { AppError } from '../../utils/AppError';
+import type { RequestContext } from '../../utils/requestContext';
+import { auditService } from '../auth/audit.service';
 
 import { providerGateway } from './providerGateway.service';
 import { shipmentService } from './shipment.service';
@@ -31,6 +33,9 @@ interface Actor {
   actorType: 'ADMIN' | 'SYSTEM';
   actorId: string | null;
   actorName?: string | null;
+  actorEmail?: string | null;
+  /** A-128 - the request the decision came from, for the audit row its transaction writes. */
+  request?: RequestContext | null;
 }
 
 /** A-088 - the refusal of a decision for a parcel no longer waiting on one. */
@@ -157,6 +162,8 @@ export const ndrService = {
       if (!parcel || parcel.status !== 'UNDELIVERED')
         throw notActionable(record, parcel ?? shipment);
 
+      // A-128: the record as the decision finds it, under the order's lock every decision takes.
+      const before = await ndrRepository.findById(record.id, tx);
       const decided = await ndrRepository.decideIn(tx, record.id, {
         // RETURN is the decision to send it back; everything else keeps the NDR open for an outcome.
         status: input.action === 'RETURN' ? 'RTO' : 'ACTION_REQUESTED',
@@ -166,6 +173,26 @@ export const ndrService = {
         actedAt: new Date(),
       });
       if (!decided) throw notActionable(record, parcel);
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'NdrRecord',
+        entityId: record.id,
+        entityLabel: parcel.shipmentNumber,
+        actor,
+        changes: auditService.diff(
+          {
+            status: before?.status ?? null,
+            actionTaken: before?.actionTaken ?? null,
+            actionNote: before?.actionNote ?? null,
+          },
+          {
+            status: decided.status,
+            actionTaken: decided.actionTaken,
+            actionNote: decided.actionNote,
+          },
+        ),
+        meta: { action: input.action },
+      });
 
       // RTO is a real movement of goods, so the parcel follows the decision, with it.
       if (input.action === 'RETURN') {

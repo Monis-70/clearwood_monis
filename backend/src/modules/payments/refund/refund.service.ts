@@ -27,6 +27,8 @@ import { returnRepository } from '../../../repositories/return.repository';
 import { shipmentRepository } from '../../../repositories/shipment.repository';
 import { AppError } from '../../../utils/AppError';
 import { jsonColumn } from '../../../utils/jsonColumn';
+import type { RequestContext } from '../../../utils/requestContext';
+import { auditService } from '../../auth/audit.service';
 import { inventoryService } from '../../catalog-admin/inventory.service';
 import {
   returnHoldings,
@@ -86,6 +88,9 @@ interface Actor {
   actorType: 'ADMIN' | 'CUSTOMER' | 'SYSTEM';
   actorId?: string | null;
   actorName?: string | null;
+  actorEmail?: string | null;
+  /** A-128 - the request a staff action came from, for the audit row its transaction writes. */
+  request?: RequestContext | null;
 }
 
 /** Thrown inside the reversal transaction so a rejected guard rolls the increment back. */
@@ -696,7 +701,7 @@ export const refundService = {
         const sequence = (await tx.refund.count({ where: { orderId: order.id } })) + 1;
         const refundNumber = `${found.orderNumber}/R${String(sequence).padStart(2, '0')}`;
 
-        return tx.refund.create({
+        const created = await tx.refund.create({
           data: {
             orderId: order.id,
             paymentId: captured.id,
@@ -713,6 +718,22 @@ export const refundService = {
           },
           include: { items: true },
         });
+        // A-128: the refund (money) commits with its audit row, named for its number - asked for
+        // by staff, or raised by a return's completion.
+        await auditService.recordActionIn(tx, {
+          action: 'CREATE',
+          entity: 'Refund',
+          entityId: created.id,
+          entityLabel: created.refundNumber,
+          severity: 'CRITICAL',
+          actor,
+          meta: {
+            refundNumber: created.refundNumber,
+            orderNumber: found.orderNumber,
+            amountPaise: created.amountPaise,
+          },
+        });
+        return created;
       },
       // Reads after the lock must see what the previous holder committed.
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
@@ -906,7 +927,8 @@ export const refundService = {
     return { ...refund, allowedActions: refundAllowedActions(refund) };
   },
 
-  async approve(refundId: string, actor: Actor) {
+  /** A-128: the approval commits with its audit row (`note`: the staff member's words, in it). */
+  async approve(refundId: string, actor: Actor, options: { note?: string | null } = {}) {
     const refund = await refundRepository.findById(refundId);
     if (!refund) throw AppError.notFound('Refund not found');
 
@@ -932,9 +954,26 @@ export const refundService = {
     }
 
     // M2 - from REQUESTED only, in the write: a second approval finds it APPROVED already.
-    const moved = await refundRepository.advance(refundId, 'APPROVED', {
-      approvedById: actor.actorId ?? null,
-      approvedAt: new Date(),
+    const moved = await runInTransaction(async (tx) => {
+      const advanced = await refundRepository.advance(
+        refundId,
+        'APPROVED',
+        { approvedById: actor.actorId ?? null, approvedAt: new Date() },
+        tx,
+      );
+      if (advanced) {
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Refund',
+          entityId: refundId,
+          entityLabel: refund.refundNumber,
+          severity: 'CRITICAL',
+          actor,
+          changes: { before: { status: 'REQUESTED' }, after: { status: 'APPROVED' } },
+          meta: { note: options.note ?? null, amountPaise: refund.amountPaise },
+        });
+      }
+      return advanced;
     });
     const current = await refundRepository.findById(refundId);
     if (!moved && current?.status !== 'APPROVED') {

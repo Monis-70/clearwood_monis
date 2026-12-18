@@ -13,7 +13,32 @@ export interface ShippingDefaultsChange {
   defaultPickupLocationId?: string;
 }
 
+/** A-128 - what the shipping settings screen holds, as its audit row compares it. */
+export interface ShippingSettingsSnapshot {
+  defaultProviderCode: string | null;
+  defaultPickupLocationCode: string | null;
+  returnWindowDays: number | null;
+}
+
 export const shippingSettingsRepository = {
+  /** A-128 - the saved defaults and return window, as the caller's transaction sees them. */
+  async valuesIn(
+    tx: Prisma.TransactionClient,
+    windowKey: string,
+  ): Promise<ShippingSettingsSnapshot> {
+    const [provider, pickup, window] = await Promise.all([
+      tx.shippingProvider.findFirst({ where: { isDefault: true }, select: { code: true } }),
+      tx.pickupLocation.findFirst({ where: { isDefault: true }, select: { code: true } }),
+      tx.appSetting.findUnique({ where: { key: windowKey }, select: { value: true } }),
+    ]);
+    const days = window ? Number(window.value) : Number.NaN;
+    return {
+      defaultProviderCode: provider?.code ?? null,
+      defaultPickupLocationCode: pickup?.code ?? null,
+      returnWindowDays: Number.isFinite(days) ? days : null,
+    };
+  },
+
   async saveDefaults(change: ShippingDefaultsChange, tx: Prisma.TransactionClient): Promise<void> {
     if (change.defaultProviderId) {
       await tx.shippingProvider.updateMany({

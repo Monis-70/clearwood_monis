@@ -782,6 +782,15 @@ export const shipmentService = {
         },
         tx,
       );
+      // A-128: the draft commits with its audit row, named for its number.
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'Shipment',
+        entityId: created.id,
+        entityLabel: shipmentNumber,
+        actor,
+        meta: { shipmentNumber, orderNumber, lines: lines.length },
+      });
 
       // B4 (UX-46) - a manual parcel booked in the same call: packed and given its docket at once
       // (the moves the AWB route makes, in this transaction), unless another live parcel of the

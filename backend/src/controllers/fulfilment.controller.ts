@@ -24,9 +24,7 @@ import type {
   ShippingSettingsInput,
 } from '@shared/schemas/fulfilment';
 import type { RefundApproveInput, RefundExecuteInput } from '@shared/schemas/fulfilment';
-import type { ShippingSettingsDto } from '@shared/types/fulfilment';
-
-import { auditService } from '../modules/auth/audit.service';
+import { auditService, staffActor } from '../modules/auth/audit.service';
 import { ndrService } from '../modules/fulfilment/ndr.service';
 import { returnService } from '../modules/fulfilment/return.service';
 import { shipmentService } from '../modules/fulfilment/shipment.service';
@@ -119,18 +117,12 @@ export const adminShipmentController = {
 
   async create(req: Request, res: Response): Promise<void> {
     const { orderNumber } = req.params as { orderNumber: string };
+    // A-128 - the draft commits with its audit row (the service writes it in the transaction).
     const shipment = await shipmentService.create(
       orderNumber,
       req.body as ShipmentCreateInput,
       adminActor(req),
     );
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Shipment',
-      entityId: shipment.id,
-      meta: { shipmentNumber: shipment.shipmentNumber, orderNumber },
-    });
 
     created(res, shipmentService.toDto(shipment));
   },
@@ -216,16 +208,8 @@ export const adminNdrController = {
 
   async act(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const record = await ndrService.act(id, req.body as NdrActionInput, adminActor(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'NdrRecord',
-      entityId: id,
-      meta: { action: (req.body as NdrActionInput).action },
-    });
-
-    ok(res, record);
+    // A-128 - the decision commits with its audit row (the service writes it in the transaction).
+    ok(res, await ndrService.act(id, req.body as NdrActionInput, adminActor(req)));
   },
 };
 
@@ -346,33 +330,21 @@ export const adminRefundController = {
 
   async request(req: Request, res: Response): Promise<void> {
     const { orderNumber } = req.params as { orderNumber: string };
+    // A-128 - the refund commits with its audit row (the service writes it in the transaction).
     const refund = await refundService.request(
       orderNumber,
       req.body as RefundRequestInput,
       adminActor(req),
     );
 
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Refund',
-      entityId: refund.id,
-      severity: 'CRITICAL',
-      meta: { refundNumber: refund.refundNumber, amountPaise: refund.amountPaise },
-    });
-
     created(res, refundService.withActions(refund));
   },
 
   async approve(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const refund = await refundService.approve(id, adminActor(req));
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Refund',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { note: (req.body as RefundApproveInput).note ?? null },
+    // A-128 - the approval commits with its audit row (the service writes it in the transaction).
+    const refund = await refundService.approve(id, adminActor(req), {
+      note: (req.body as RefundApproveInput).note ?? null,
     });
 
     ok(res, refundService.withActions(refund));
@@ -420,34 +392,20 @@ export const adminRefundController = {
 
 /* ------------------------------------------------------ shipping settings */
 
-/** The values an audit row compares: what the admin can change, not the choices offered. */
-function settingValues(settings: ShippingSettingsDto): Record<string, unknown> {
-  return {
-    defaultProviderCode: settings.defaultProviderCode,
-    defaultPickupLocationCode: settings.defaultPickupLocationCode,
-    returnWindowDays: settings.returnWindowDays,
-  };
-}
-
 export const adminShippingSettingsController = {
   async read(_req: Request, res: Response): Promise<void> {
     ok(res, await shippingSettingsService.read());
   },
 
-  /** A-185: the fields given are written together; the answer is what shipments now act on. */
+  /**
+   * A-185: the fields given are written together; the answer is what shipments now act on. A-128:
+   * with its audit row, in the save's transaction (the service writes it).
+   */
   async update(req: Request, res: Response): Promise<void> {
-    const before = await shippingSettingsService.read();
-    const after = await shippingSettingsService.update(req.body as ShippingSettingsInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'SETTING_CHANGED',
-      entity: 'ShippingSettings',
-      entityId: null,
-      severity: 'NOTICE',
-      changes: auditService.diff(settingValues(before), settingValues(after)),
-    });
-
-    ok(res, after);
+    ok(
+      res,
+      await shippingSettingsService.update(req.body as ShippingSettingsInput, staffActor(req)),
+    );
   },
 };
 

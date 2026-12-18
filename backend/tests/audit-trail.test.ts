@@ -15,10 +15,16 @@ import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
 import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
+import { shipmentService } from '../src/modules/fulfilment/shipment.service';
+import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { mediaService } from '../src/modules/media/media.service';
 import { mediaFolderService } from '../src/modules/media/mediaFolder.service';
 import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
+import {
+  pickupLocationRepository,
+  shippingProviderRepository,
+} from '../src/repositories/shipment.repository';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
 import { placeAndPayOrder } from './helpers/paidOrder';
@@ -2688,6 +2694,177 @@ function attemptWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------- fulfilment: parcels, NDRs, refunds, settings */
+
+const STAFF = { actorType: 'ADMIN' as const, actorId: null, actorName: 'Audit trail test' };
+let couriersReady = false;
+
+/** The hand-arranged courier and the pickup point a parcel is drafted with (as ndr-settle). */
+async function fulfilmentReady(): Promise<void> {
+  if (couriersReady) return;
+  if (!(await shippingProviderRepository.findByCode('MANUAL'))) {
+    await shippingProviderRepository.create({
+      code: 'MANUAL',
+      name: 'Own truck',
+      driver: 'manual',
+      isActive: true,
+      isDefault: true,
+    });
+  }
+  if (!(await pickupLocationRepository.findByCode('MAIN'))) {
+    await pickupLocationRepository.create({
+      code: 'MAIN',
+      name: 'Main warehouse',
+      contactName: 'Dispatch',
+      phone: '919810000010',
+      line1: '1 Industrial Estate',
+      city: 'Mumbai',
+      state: 'Maharashtra',
+      stateCode: 'MH',
+      pincode: '400001',
+      isActive: true,
+      isDefault: true,
+    });
+  }
+  couriersReady = true;
+}
+
+/** A paid order's hand-arranged parcel whose delivery failed: its NDR is OPEN. */
+async function undeliveredParcel() {
+  await fulfilmentReady();
+  const paid = await paidOrder();
+  const parcel = await shipmentService.create(paid.orderNumber, { manual: true }, STAFF);
+  await shipmentService.assignAwb(
+    parcel.shipmentNumber,
+    { manualAwb: `AUD-${TAG}-${(sequence += 1)}`, manualCourierName: 'Own truck' },
+    STAFF,
+  );
+  for (const status of ['PICKED_UP', 'OUT_FOR_DELIVERY', 'UNDELIVERED'] as const) {
+    await trackingService.setStatus(
+      parcel.shipmentNumber,
+      { status, isCustomerVisible: true },
+      STAFF,
+    );
+  }
+  const ndr = await prisma.ndrRecord.findFirstOrThrow({ where: { shipmentId: parcel.id } });
+  return { ndrId: ndr.id, shipmentNumber: parcel.shipmentNumber };
+}
+
+/** One unit of a paid order asked back, not yet approved. */
+async function requestedRefund() {
+  const order = await paidOrder();
+  const raised = expectOk(
+    await as.post(`/orders/${encodeURIComponent(order.orderNumber)}/refunds`, {
+      lines: [{ orderItemId: order.itemId, qty: 1 }],
+      reason: 'CUSTOMER_REQUEST',
+    }),
+    201,
+  ) as { id: string; refundNumber: string };
+  return { id: raised.id, refundNumber: raised.refundNumber };
+}
+
+function fulfilmentWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/orders/{orderNumber}/shipments',
+      // A second parcel: the order is already being packed, so only the parcel's own row is written.
+      setup: async () => {
+        await fulfilmentReady();
+        const order = await paidOrder();
+        await shipmentService.create(
+          order.orderNumber,
+          { manual: true, items: [{ orderItemId: order.itemId, qty: 1 }] },
+          STAFF,
+        );
+        return order;
+      },
+      send: ({ orderNumber, itemId }) =>
+        as
+          .post(`/orders/${encodeURIComponent(orderNumber)}/shipments`, {
+            manual: true,
+            items: [{ orderItemId: itemId, qty: 1 }],
+          })
+          .set('Idempotency-Key', `audit-${TAG}-${(sequence += 1)}`),
+      status: 201,
+      probe: ({ orderId }) => prisma.shipment.count({ where: { orderId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Shipment',
+        id: (_ctx, data) => String(data.id),
+        label: (_ctx, data) => String(data.shipmentNumber),
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/ndr/{id}/action',
+      setup: () => undeliveredParcel(),
+      send: ({ ndrId }) =>
+        as.post(`/ndr/${ndrId}/action`, { action: 'REATTEMPT', note: 'Customer home after 6' }),
+      probe: ({ ndrId }) =>
+        prisma.ndrRecord.findUniqueOrThrow({
+          where: { id: ndrId },
+          select: { status: true, actionTaken: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'NdrRecord',
+        id: ({ ndrId }) => ndrId,
+        label: ({ shipmentNumber }) => shipmentNumber,
+        changed: ['status', 'actionTaken'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/orders/{orderNumber}/refunds',
+      setup: () => paidOrder(),
+      send: ({ orderNumber, itemId }) =>
+        as.post(`/orders/${encodeURIComponent(orderNumber)}/refunds`, {
+          lines: [{ orderItemId: itemId, qty: 1 }],
+          reason: 'CUSTOMER_REQUEST',
+        }),
+      status: 201,
+      probe: ({ orderId }) => prisma.refund.count({ where: { orderId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Refund',
+        id: (_ctx, data) => String(data.id),
+        label: (_ctx, data) => String(data.refundNumber),
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/refunds/{id}/approve',
+      setup: () => requestedRefund(),
+      send: ({ id }) => as.post(`/refunds/${id}/approve`, { note: 'Checked with the workshop' }),
+      probe: ({ id }) =>
+        prisma.refund.findUniqueOrThrow({ where: { id }, select: { status: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Refund',
+        id: ({ id }) => id,
+        label: ({ refundNumber }) => refundNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'PUT /api/v1/admin/shipping/settings',
+      setup: async () => {
+        await fulfilmentReady();
+        const { returnWindowDays } = expectOk(await as.get('/shipping/settings')) as {
+          returnWindowDays: number;
+        };
+        return { returnWindowDays: returnWindowDays >= 365 ? 364 : returnWindowDays + 1 };
+      },
+      send: ({ returnWindowDays }) => as.put('/shipping/settings', { returnWindowDays }),
+      probe: () => storedSetting('fulfilment.return_window_days'),
+      row: {
+        action: 'SETTING_CHANGED',
+        entity: 'ShippingSettings',
+        id: () => 'shipping',
+        label: () => 'Shipping settings',
+        changed: ['returnWindowDays'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -2706,6 +2883,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...galleryWrites(),
   ...paymentWrites(),
   ...attemptWrites(),
+  ...fulfilmentWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
