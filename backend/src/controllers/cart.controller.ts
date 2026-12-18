@@ -490,7 +490,9 @@ export const adminCartController = {
    * Deprecated (A-172): the job form's `carts.cleanup` replaces it. The clean-up now - or, with
    * `dryRun`, what it would change, changing nothing - as the `cart-cleanup` job's own run under
    * its lease, so it never runs beside the hourly one (409 CART_CLEANUP_RUNNING), and within this
-   * request's deadline (S7): the hourly run does what did not fit (`unfinished`).
+   * request's deadline (S7): the hourly run does what did not fit (`unfinished`). A-128: a real
+   * run, which no transaction can hold, writes its audit row before it starts (none, no run) and
+   * its outcome after; a dry run changes nothing and writes none.
    */
   async cleanup(req: Request, res: Response): Promise<void> {
     const input = req.body as CartCleanupInput;
@@ -498,32 +500,41 @@ export const adminCartController = {
     const dryRun = input.dryRun ?? false;
     const deadline = currentDeadline();
 
-    const run = await runJob(cartCleanupJob, {
-      owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
-      force: true,
-      preview: dryRun,
-      input: {
-        dryRun,
-        ...(input.abandonAfterHours === undefined
-          ? {}
-          : { abandonAfterHours: input.abandonAfterHours }),
-        ...(input.expireGuestAfterDays === undefined
-          ? {}
-          : { expireGuestAfterDays: input.expireGuestAfterDays }),
-        ...(deadline ? { stopAt: Date.now() + Math.floor(deadline.remainingMs() * 0.8) } : {}),
-      },
-    });
-    if (!run.ran || !run.result) throw cartCleanupRunning();
-
-    if (!dryRun) {
-      await auditService.recordFromRequest(req, {
-        action: 'UPDATE',
-        entity: 'Cart',
-        entityId: null,
-        meta: { cleanup: run.result, thresholds: input },
+    const clean = async () => {
+      const run = await runJob(cartCleanupJob, {
+        owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
+        force: true,
+        preview: dryRun,
+        input: {
+          dryRun,
+          ...(input.abandonAfterHours === undefined
+            ? {}
+            : { abandonAfterHours: input.abandonAfterHours }),
+          ...(input.expireGuestAfterDays === undefined
+            ? {}
+            : { expireGuestAfterDays: input.expireGuestAfterDays }),
+          ...(deadline ? { stopAt: Date.now() + Math.floor(deadline.remainingMs() * 0.8) } : {}),
+        },
       });
-    }
-    ok(res, run.result);
+      if (!run.ran || !run.result) throw cartCleanupRunning();
+      return run.result;
+    };
+
+    const result = dryRun
+      ? await clean()
+      : await auditService.attempt(
+          req,
+          {
+            action: 'UPDATE',
+            entity: 'Cart',
+            entityId: null,
+            entityLabel: 'Cart clean-up',
+            meta: { thresholds: input },
+          },
+          clean,
+          (cleanup) => ({ cleanup }),
+        );
+    ok(res, result);
   },
 
   async wishlistStats(_req: Request, res: Response): Promise<void> {

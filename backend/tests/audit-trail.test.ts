@@ -12,6 +12,7 @@ import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import { ProviderCallError, type MockPaymentDriver } from '../src/drivers/payment';
 import { runInTransaction } from '../src/events/outbox';
+import { cartCleanupJob } from '../src/jobs/definitions';
 import { popularityRecomputeJob } from '../src/jobs/popularity.job';
 import { paymentReconciliationJob } from '../src/jobs/reconciliation.job';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
@@ -3094,6 +3095,27 @@ function enquiryWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------------------- carts: the clean-up, run now */
+
+function cartWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/carts/cleanup',
+      setup: async () => ({}),
+      send: () => as.post('/carts/cleanup', {}),
+      probe: async () =>
+        (await prisma.maintenanceTask.findUnique({ where: { name: cartCleanupJob.code } }))
+          ?.runCount ?? 0,
+      row: {
+        action: 'UPDATE',
+        entity: 'Cart',
+        id: () => null,
+        label: () => 'Cart clean-up',
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -3117,6 +3139,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...searchWrites(),
   ...notificationWrites(),
   ...enquiryWrites(),
+  ...cartWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
