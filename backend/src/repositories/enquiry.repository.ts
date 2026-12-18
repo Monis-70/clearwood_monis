@@ -171,17 +171,27 @@ export const enquiryRepository = {
    * serialised and neither misses the other: a closure that commits first is seen here, and one
    * that commits after sees this enquiry closed.
    */
+  /**
+   * `alongside` (A-128): more of the same write, in its transaction after the enquiry's (its audit
+   * row), handed what the enquiry is now.
+   */
   update(
     id: string,
     version: number,
     data: Prisma.EnquiryUpdateInput,
     customerId: string | null,
+    alongside?: (tx: Prisma.TransactionClient, after: Enquiry) => Promise<void>,
   ): Promise<void> {
     const fields = data as Record<string, unknown>;
-    if (customerId === null) return updateVersioned(prisma.enquiry, 'Enquiry', id, version, fields);
+    if (customerId === null && !alongside) {
+      return updateVersioned(prisma.enquiry, 'Enquiry', id, version, fields);
+    }
 
     return prisma.$transaction(async (tx) => {
-      const [account] = await tx.$queryRaw<{ status: string }[]>`
+      const [account] =
+        customerId === null
+          ? []
+          : await tx.$queryRaw<{ status: string }[]>`
         SELECT status FROM Customer WHERE id = ${customerId} FOR SHARE`;
       await updateVersioned(tx.enquiry, 'Enquiry', id, version, fields);
       if (account?.status === 'CLOSED') {
@@ -190,6 +200,7 @@ export const enquiryRepository = {
           data: withoutThePerson(new Date()),
         });
       }
+      if (alongside) await alongside(tx, await tx.enquiry.findUniqueOrThrow({ where: { id } }));
     });
   },
 

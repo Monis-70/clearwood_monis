@@ -2,6 +2,7 @@ import type { Enquiry } from '@prisma/client';
 
 import type { EnquiryStatus } from '@shared/enums';
 import { ASSISTED_ENQUIRY_FORM_SETTING } from '@shared/schemas/cms';
+import { istDateString } from '@shared/time';
 import type {
   EnquiryCreateInput,
   EnquiryListQuery,
@@ -21,6 +22,7 @@ import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import type { RequestContext } from '../../utils/requestContext';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { pageLive } from '../cms/pageLive';
 
 /**
@@ -173,10 +175,17 @@ export const enquiryService = {
    * `canAssign`: the caller holds lead.enquiry.assign, which moving the owner requires. A-179: an
    * enquiry of a closed account loses the person as it closes (`enquiryRepository.update`).
    */
+  /**
+   * A-128: the change commits with its audit row - its workflow fields (status, owner, staff's
+   * note) before and after, never the customer's details; a write that removed the person (their
+   * account is closed, A-179) records no note, old or new. The row is named for the form and the
+   * day it was sent, never for the person.
+   */
   async update(
     id: string,
     input: EnquiryUpdateInput,
     canAssign: boolean,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<AdminEnquiryDto> {
     const row = await loadOrThrow(id);
 
@@ -201,6 +210,24 @@ export const enquiryService = {
         ...(input.adminNote !== undefined ? { adminNote: input.adminNote } : {}),
       },
       row.customerId,
+      async (tx, after) => {
+        // The version the write claimed makes `row` the enquiry it replaced.
+        const anonymised = row.anonymisedAt == null && after.anonymisedAt != null;
+        const workflow = (enquiry: Enquiry) => ({
+          status: enquiry.status,
+          assignedToId: enquiry.assignedToId,
+          ...(anonymised ? {} : { adminNote: enquiry.adminNote }),
+        });
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Enquiry',
+          entityId: id,
+          entityLabel: `${row.formKey} enquiry of ${istDateString(row.createdAt)}`,
+          actor,
+          changes: auditService.diff(workflow(row), workflow(after)),
+          meta: anonymised ? { anonymised: 'ACCOUNT_CLOSED' } : null,
+        });
+      },
     );
 
     return this.get(id);

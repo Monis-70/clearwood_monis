@@ -5,6 +5,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { variantCreateSchema } from '@shared/schemas/catalogAdmin';
 import { splitRuleCreateSchema } from '@shared/schemas/order';
 import { synonymCreateSchema } from '@shared/schemas/storefront';
+import { istDateString } from '@shared/time';
 
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
@@ -3065,6 +3066,34 @@ function notificationWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------------------------ leads: an enquiry worked */
+
+function enquiryWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'PATCH /api/v1/admin/enquiries/{id}',
+      setup: () =>
+        prisma.enquiry.create({
+          data: { formKey: 'audit-trail', name: 'Audit Visitor', status: 'NEW' },
+        }),
+      send: ({ id, version }) =>
+        as.patch(`/enquiries/${id}`, { status: 'CONTACTED', adminNote: 'Rang back', version }),
+      probe: ({ id }) =>
+        prisma.enquiry.findUniqueOrThrow({
+          where: { id },
+          select: { status: true, adminNote: true, version: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Enquiry',
+        id: ({ id }) => id,
+        label: ({ formKey, createdAt }) => `${formKey} enquiry of ${istDateString(createdAt)}`,
+        changed: ['status', 'adminNote'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -3087,6 +3116,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...jobWrites(),
   ...searchWrites(),
   ...notificationWrites(),
+  ...enquiryWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

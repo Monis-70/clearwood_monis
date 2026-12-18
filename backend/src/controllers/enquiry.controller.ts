@@ -7,7 +7,7 @@ import type {
   EnquiryUpdateInput,
 } from '@shared/schemas/enquiry';
 
-import { auditService } from '../modules/auth/audit.service';
+import { staffActor } from '../modules/auth/audit.service';
 import { enquiryService } from '../modules/leads/enquiry.service';
 import { requestContext } from '../utils/requestContext';
 import { ok, paginated } from '../utils/response';
@@ -38,32 +38,17 @@ export const adminEnquiryController = {
     ok(res, await enquiryService.listAssignees());
   },
 
+  /** A-128: the change commits with its audit row (the service writes it in the transaction). */
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const input = req.body as EnquiryUpdateInput;
-    const before = await enquiryService.get(id);
-    const updated = await enquiryService.update(
-      id,
-      input,
-      req.auth?.permissions.includes('lead.enquiry.assign') ?? false,
+    ok(
+      res,
+      await enquiryService.update(
+        id,
+        req.body as EnquiryUpdateInput,
+        req.auth?.permissions.includes('lead.enquiry.assign') ?? false,
+        staffActor(req),
+      ),
     );
-
-    // Workflow fields only: the customer's personal details never enter the audit trail. A-179: a
-    // write that removed the person (their account is closed) records no note, old or new.
-    const anonymised = before.anonymisedAt == null && updated.anonymisedAt != null;
-    const workflow = (row: typeof before) => ({
-      status: row.status,
-      assignedToId: row.assignedToId,
-      ...(anonymised ? {} : { adminNote: row.adminNote }),
-    });
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Enquiry',
-      entityId: id,
-      changes: auditService.diff(workflow(before), workflow(updated)),
-      ...(anonymised ? { meta: { anonymised: 'ACCOUNT_CLOSED' } } : {}),
-    });
-
-    ok(res, updated);
   },
 };
