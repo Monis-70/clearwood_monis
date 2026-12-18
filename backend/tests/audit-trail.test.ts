@@ -4103,3 +4103,26 @@ describe('a refund a cancellation or a capture raises commits with its audit row
     ]);
   });
 });
+
+describe("a return's completion raises its refund with its own audit row (A-128)", () => {
+  it('names the staff member who completed the return, and the refund by its number', async () => {
+    const { returnNumber, orderId } = await returnAt('INSPECTED');
+
+    const answer = await as.post(`/returns/${enc(returnNumber)}/complete`);
+
+    expect(answer.status, bodyOf(answer)).toBe(200);
+    const refund = await prisma.refund.findFirstOrThrow({ where: { orderId } });
+    const rows = await prisma.auditLog.findMany({
+      where: { requestId: answer.headers['x-request-id'] as string, entity: 'Refund' },
+    });
+    expect(rows).toMatchObject([
+      {
+        action: 'CREATE',
+        entityId: refund.id,
+        entityLabel: refund.refundNumber,
+        actorType: 'ADMIN_USER',
+        actorId: as.id,
+      },
+    ]);
+  });
+});
