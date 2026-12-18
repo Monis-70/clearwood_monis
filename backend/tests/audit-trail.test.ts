@@ -3034,6 +3034,37 @@ function searchWrites(): TableEntry[] {
   ];
 }
 
+/* --------------------------------------------------------------- notifications: the templates */
+
+function notificationWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'PUT /api/v1/admin/notifications/templates',
+      setup: async () => {
+        const template = await prisma.notificationTemplate.findFirstOrThrow({
+          orderBy: [{ event: 'asc' }, { channel: 'asc' }],
+        });
+        sequence += 1;
+        return { ...template, body: `${template.body}\n(Audit ${TAG}-${sequence})` };
+      },
+      send: ({ event, channel, subject, body, isActive }) =>
+        as.put('/notifications/templates', { event, channel, subject, body, isActive }),
+      probe: ({ id }) =>
+        prisma.notificationTemplate.findUniqueOrThrow({
+          where: { id },
+          select: { body: true, version: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'NotificationTemplate',
+        id: ({ id }) => id,
+        label: ({ event, channel }) => `${event} (${channel})`,
+        changed: ['body'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -3055,6 +3086,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...fulfilmentWrites(),
   ...jobWrites(),
   ...searchWrites(),
+  ...notificationWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

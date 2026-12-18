@@ -236,16 +236,28 @@ export const notificationRepository = {
     });
   },
 
+  /**
+   * `client`: the save's own transaction, which also stores its audit row (A-128). The template as
+   * it stands is read first under its row's lock (`findTemplateForUpdate`).
+   */
   upsertTemplate(
     event: string,
     channel: string,
     data: { subject?: string | null; body: string; isActive: boolean },
+    client: Prisma.TransactionClient = prisma,
   ) {
-    return prisma.notificationTemplate.upsert({
+    return client.notificationTemplate.upsert({
       where: { event_channel: { event, channel } },
       create: { event, channel, ...data },
       update: { ...data, version: { increment: 1 } },
     });
+  },
+
+  /** A-128 (S3) - a template, read under its row's lock in the caller's transaction. */
+  async findTemplateForUpdate(event: string, channel: string, tx: Prisma.TransactionClient) {
+    await tx.$queryRaw`
+      SELECT id FROM NotificationTemplate WHERE event = ${event} AND channel = ${channel} FOR UPDATE`;
+    return tx.notificationTemplate.findUnique({ where: { event_channel: { event, channel } } });
   },
 
   log(data: Prisma.NotificationLogUncheckedCreateInput) {

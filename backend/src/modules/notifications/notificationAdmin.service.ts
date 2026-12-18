@@ -1,12 +1,11 @@
-import type { Request } from 'express';
-
 import type { NotificationLogQuery, NotificationTemplateInput } from '@shared/schemas/fulfilment';
 import type { NotificationLogDto } from '@shared/types/fulfilment';
 
+import { runInTransaction } from '../../events/outbox';
 import { notificationRepository } from '../../repositories/document.repository';
 import { orderRepository } from '../../repositories/order.repository';
 import type { PageResult } from '../../repositories/helpers';
-import { auditService } from '../auth/audit.service';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 
 import { tokensIn } from './templateRenderer';
 
@@ -77,19 +76,39 @@ export const notificationAdminService = {
     return templates.map(toTemplateDto);
   },
 
-  async upsertTemplate(req: Request, input: NotificationTemplateInput) {
-    const template = await notificationRepository.upsertTemplate(input.event, input.channel, {
-      subject: input.subject ?? null,
-      body: input.body,
-      isActive: input.isActive,
-    });
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'NotificationTemplate',
-      entityId: template.id,
-      severity: 'NOTICE',
-      meta: { event: input.event, channel: input.channel, version: template.version },
+  /**
+   * A-128: the save commits with its audit row - the subject, body and switch before and after,
+   * the template read under its row's lock - named for its event and channel.
+   */
+  async upsertTemplate(input: NotificationTemplateInput, actor: StatusActor = SYSTEM_ACTOR) {
+    const template = await runInTransaction(async (tx) => {
+      const before = await notificationRepository.findTemplateForUpdate(
+        input.event,
+        input.channel,
+        tx,
+      );
+      const after = await notificationRepository.upsertTemplate(
+        input.event,
+        input.channel,
+        { subject: input.subject ?? null, body: input.body, isActive: input.isActive },
+        tx,
+      );
+      const wording = (row: { subject: string | null; body: string; isActive: boolean }) => ({
+        subject: row.subject,
+        body: row.body,
+        isActive: row.isActive,
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'NotificationTemplate',
+        entityId: after.id,
+        entityLabel: `${input.event} (${input.channel})`,
+        severity: 'NOTICE',
+        actor,
+        changes: auditService.diff(before ? wording(before) : {}, wording(after)),
+        meta: { event: input.event, channel: input.channel, version: after.version },
+      });
+      return after;
     });
 
     return toTemplateDto(template);
