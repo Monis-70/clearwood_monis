@@ -153,7 +153,10 @@ export const RETENTION_REGISTER: readonly RetentionEntry[] = [
   configuration('NotificationTemplate'),
   catalogue('Page'),
   follows('PageBlock', 'page'),
-  configuration('PageRevision', 'the newest CMS_MAX_REVISIONS (30) of each page'),
+  configuration(
+    'PageRevision',
+    'the newest CMS_MAX_REVISIONS (30) of each page, and always its live and its scheduled revision',
+  ),
   catalogue('Banner'),
   catalogue('FaqCategory'),
   catalogue('Faq'),
