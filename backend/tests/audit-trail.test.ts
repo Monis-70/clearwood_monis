@@ -4,6 +4,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { prisma } from '../src/config/prisma';
 import { runInTransaction } from '../src/events/outbox';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
+import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
@@ -65,6 +66,11 @@ interface WriteCase<C> {
   send: (ctx: C) => request.Test;
   /** 200 unless said. */
   status?: number;
+  /**
+   * What the write answers while its audit row cannot be written: a 5xx unless said. A batch that
+   * reports each item (a bulk action) answers 200 with the item failed, and changes nothing.
+   */
+  refusedStatus?: number;
   probe: (ctx: C) => Promise<unknown>;
   row: {
     action: string;
@@ -106,7 +112,11 @@ async function runWriteCase<C>(spec: WriteCase<C>): Promise<void> {
   const refused = await spec.send(ctx);
   refusal.mockRestore();
 
-  expect(refused.status, bodyOf(refused)).toBeGreaterThanOrEqual(500);
+  if (spec.refusedStatus === undefined) {
+    expect(refused.status, bodyOf(refused)).toBeGreaterThanOrEqual(500);
+  } else {
+    expect(refused.status, bodyOf(refused)).toBe(spec.refusedStatus);
+  }
   expect(await spec.probe(ctx)).toEqual(before);
 
   const answer = await spec.send(ctx);
@@ -748,11 +758,241 @@ const attributeWrites: TableEntry[] = [
   }),
 ];
 
+/* ------------------------------------------------------------------------ catalog: products */
+
+/** A SKU no other case uses. */
+function skuOf(prefix: string): string {
+  sequence += 1;
+  return `${prefix}-${TAG}-${sequence}`.toUpperCase();
+}
+
+/** A draft product made straight in the database, for a case to edit, file or delete. */
+async function draftProduct() {
+  const name = unique('Audit Product');
+  return prisma.product.create({ data: { sku: skuOf('AP'), slug: slugOf(name), name } });
+}
+
+/** A draft copy of a live demo product (variants, media, category, tax class): publishable. */
+async function publishableDraft() {
+  const source = await prisma.product.findFirstOrThrow({
+    where: {
+      status: 'ACTIVE',
+      deletedAt: null,
+      media: { some: { role: 'PRIMARY' } },
+    },
+    orderBy: { sku: 'desc' },
+  });
+  const name = unique('Audit Copy');
+  const copy = await productAdminService.duplicate(source.id, {
+    name,
+    sku: skuOf('AC'),
+    includeVariants: true,
+    includeMedia: true,
+    includeRelations: false,
+    includePriceAdjustments: false,
+  });
+  return { id: copy.id, name };
+}
+
+function productWrites(): TableEntry[] {
+  const status = (id: string) =>
+    prisma.product.findUniqueOrThrow({ where: { id }, select: { status: true } });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products',
+      setup: async () => ({ name: unique('Audit Product'), sku: skuOf('AP') }),
+      send: ({ name, sku }) => as.post('/catalog/products', { name, sku }),
+      status: 201,
+      probe: ({ sku }) => prisma.product.count({ where: { sku } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Product',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/catalog/products/{id}',
+      setup: async () => {
+        const product = await draftProduct();
+        return { id: product.id, version: product.version, renamed: `${product.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/catalog/products/${id}`, { name: renamed, basePricePaise: 1_250_00, version }),
+      probe: ({ id }) =>
+        prisma.product.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, basePricePaise: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'basePricePaise'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products/{id}/duplicate',
+      setup: async () => {
+        const product = await draftProduct();
+        return { id: product.id, name: unique('Audit Copy'), sku: skuOf('AD') };
+      },
+      send: ({ id, name, sku }) => as.post(`/catalog/products/${id}/duplicate`, { name, sku }),
+      status: 201,
+      probe: ({ sku }) => prisma.product.count({ where: { sku } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Product',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products/{id}/publish',
+      setup: publishableDraft,
+      send: ({ id }) => as.post(`/catalog/products/${id}/publish`, {}),
+      probe: ({ id }) => status(id),
+      row: { action: 'PUBLISH', entity: 'Product', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products/{id}/unpublish',
+      setup: async () => {
+        const copy = await publishableDraft();
+        await productAdminService.publish(copy.id);
+        return copy;
+      },
+      send: ({ id }) => as.post(`/catalog/products/${id}/unpublish`),
+      probe: ({ id }) => status(id),
+      row: {
+        action: 'UNPUBLISH',
+        entity: 'Product',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PUT /api/v1/admin/catalog/products/{id}/categories',
+      setup: async () => {
+        const product = await draftProduct();
+        const category = await rootCategory();
+        return { id: product.id, name: product.name, categoryId: category.id };
+      },
+      send: ({ id, categoryId }) =>
+        as.put(`/catalog/products/${id}/categories`, {
+          primaryCategoryId: categoryId,
+          categoryIds: [],
+        }),
+      probe: ({ id }) => prisma.productCategory.count({ where: { productId: id } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['primaryCategoryId', 'categoryIds'],
+      },
+    }),
+    writeCase({
+      route: 'PUT /api/v1/admin/catalog/products/{id}/attribute-values',
+      setup: async () => {
+        const product = await draftProduct();
+        const attribute = await attributeRow();
+        return { id: product.id, name: product.name, attributeId: attribute.id };
+      },
+      send: ({ id, attributeId }) =>
+        as.put(`/catalog/products/${id}/attribute-values`, {
+          values: [{ attributeId, valueText: 'Seasoned teak', position: 0 }],
+        }),
+      probe: ({ id }) => prisma.productAttributeValue.count({ where: { productId: id } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['specs'],
+      },
+    }),
+    writeCase({
+      route: 'PUT /api/v1/admin/catalog/products/{id}/relations',
+      setup: async () => {
+        const product = await draftProduct();
+        const related = await draftProduct();
+        return { id: product.id, name: product.name, relatedId: related.id };
+      },
+      send: ({ id, relatedId }) =>
+        as.put(`/catalog/products/${id}/relations`, {
+          relations: [{ relatedProductId: relatedId, type: 'UPSELL', position: 0 }],
+        }),
+      probe: ({ id }) => prisma.productRelation.count({ where: { productId: id } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['relations'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/catalog/products/{id}',
+      setup: draftProduct,
+      send: ({ id }) => as.delete(`/catalog/products/${id}`),
+      probe: ({ id }) =>
+        prisma.product.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: { action: 'DELETE', entity: 'Product', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/products/{id}/restore',
+      setup: async () => {
+        const product = await draftProduct();
+        await prisma.product.update({
+          where: { id: product.id },
+          data: {
+            deletedAt: new Date(),
+            status: 'ARCHIVED',
+            slug: `deleted-${product.id}`,
+            deletedSlug: product.slug,
+          },
+        });
+        return product;
+      },
+      send: ({ id }) => as.post(`/catalog/products/${id}/restore`),
+      probe: ({ id }) =>
+        prisma.product.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: { action: 'RESTORE', entity: 'Product', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/bulk',
+      setup: async () => {
+        const product = await draftProduct();
+        const brand = await prisma.brand.create({
+          data: { name: unique('Audit Brand'), slug: slugOf(unique('audit-brand')) },
+        });
+        return { id: product.id, name: product.name, brandId: brand.id };
+      },
+      send: ({ id, brandId }) =>
+        as.post('/catalog/bulk', { action: 'SET_BRAND', ids: [id], brandId }),
+      // Each product is tried on its own and reported: the one whose row failed is left as it was.
+      refusedStatus: 200,
+      probe: ({ id }) =>
+        prisma.product.findUniqueOrThrow({ where: { id }, select: { brandId: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Product',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['brandId'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
   ...categoryWrites,
   ...attributeWrites,
+  ...productWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

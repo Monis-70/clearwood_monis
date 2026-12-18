@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 
-import type { MediaKind, PublicationState } from '@shared/enums';
+import type { AuditAction, AuditSeverity, MediaKind, PublicationState } from '@shared/enums';
 import type {
   MerchandisingInput,
   ProductAttributeValuesInput,
@@ -39,6 +39,12 @@ import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { ensureUniqueSlug, slugify } from '../../utils/slug';
 import { mark } from '../../utils/uniqueMark';
+import {
+  auditService,
+  SYSTEM_ACTOR,
+  type AuditChanges,
+  type StatusActor,
+} from '../auth/audit.service';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -53,6 +59,47 @@ import { slugRedirectService } from './slugRedirect.service';
  */
 
 const blockersColumn = jsonColumn<PublishBlockerDto[]>(undefined, 'Product.publishBlockersJson');
+
+/** A-128 - one product write's audit row, stored by the write's own transaction (S1). */
+export function auditProduct(
+  tx: Prisma.TransactionClient,
+  actor: StatusActor,
+  entry: {
+    action: AuditAction;
+    id: string;
+    name: string;
+    severity?: AuditSeverity;
+    changes?: AuditChanges | null;
+    meta?: Record<string, unknown>;
+  },
+): Promise<void> {
+  return auditService.recordActionIn(tx, {
+    action: entry.action,
+    entity: 'Product',
+    entityId: entry.id,
+    entityLabel: entry.name,
+    actor,
+    ...(entry.severity ? { severity: entry.severity } : {}),
+    changes: entry.changes ?? null,
+    meta: entry.meta ?? null,
+  });
+}
+
+/** A product's category links as a diff reads them: the primary first, then the others in order. */
+async function categoryLinksOf(
+  tx: Prisma.TransactionClient,
+  productId: string,
+): Promise<{ primaryCategoryId: string | null; categoryIds: string[] }> {
+  const links = await tx.productCategory.findMany({
+    where: { productId },
+    select: { categoryId: true, isPrimary: true },
+    orderBy: [{ isPrimary: 'desc' }, { categoryId: 'asc' }],
+  });
+  return {
+    primaryCategoryId: links.find((link) => link.isPrimary)?.categoryId ?? null,
+    categoryIds: links.map((link) => link.categoryId),
+  };
+}
 
 /**
  * A-129 - the completeness every product write ends with, and the write's announcement (its
@@ -614,6 +661,55 @@ export async function writeCategoryLinks(
   }
 }
 
+/** A-128 - a product's specs as a diff reads them: `attributeId=value`, in their order. */
+async function specsOf(tx: Prisma.TransactionClient, productId: string): Promise<string[]> {
+  const rows = await tx.productAttributeValue.findMany({
+    where: { productId },
+    orderBy: [{ position: 'asc' }, { attributeId: 'asc' }],
+  });
+  return rows.map(
+    (row) =>
+      `${row.attributeId}=${row.attributeValueId ?? row.valueText ?? row.valueNumber ?? row.valueBoolean ?? ''}`,
+  );
+}
+
+/** A-128 - a product's relations as a diff reads them: `TYPE:relatedProductId`, in their order. */
+async function relationsOf(tx: Prisma.TransactionClient, productId: string): Promise<string[]> {
+  const rows = await tx.productRelation.findMany({
+    where: { productId },
+    orderBy: [{ type: 'asc' }, { position: 'asc' }, { relatedProductId: 'asc' }],
+  });
+  return rows.map((row) => `${row.type}:${row.relatedProductId}`);
+}
+
+/**
+ * A-128 - `writeCategoryLinks` for a staff or bulk write: the links before and after, and the
+ * product's name, in its audit row, in the same transaction.
+ */
+async function writeAuditedCategoryLinks(
+  tx: Prisma.TransactionClient,
+  productId: string,
+  requested: string[],
+  primaryCategoryId: string,
+  actor: StatusActor,
+  meta?: Record<string, unknown>,
+): Promise<void> {
+  const before = await categoryLinksOf(tx, productId);
+  await writeCategoryLinks(tx, productId, requested, primaryCategoryId);
+  const after = await categoryLinksOf(tx, productId);
+  const product = await tx.product.findUniqueOrThrow({
+    where: { id: productId },
+    select: { name: true },
+  });
+  await auditProduct(tx, actor, {
+    action: 'UPDATE',
+    id: productId,
+    name: product.name,
+    changes: auditService.diff(before, after),
+    meta: { categories: after.categoryIds.length, ...meta },
+  });
+}
+
 /**
  * A-099 (S3) - how a write of a product's links runs: READ COMMITTED, so deleting the old links
  * locks those rows alone. Under REPEATABLE READ the delete also locked the gaps beside them in the
@@ -698,7 +794,10 @@ export const productAdminService = {
     return toDetailDto(await loadOrThrow(id));
   },
 
-  async create(input: ProductCreateInput): Promise<AdminProductDetailDto> {
+  async create(
+    input: ProductCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminProductDetailDto> {
     if (await productRepository.skuExists(input.sku)) {
       throw AppError.conflict('That SKU is already in use', { sku: input.sku, field: 'sku' });
     }
@@ -747,6 +846,12 @@ export const productAdminService = {
         tx,
       );
       if (primaryCategoryId) await writeCategoryLinks(tx, row.id, links, primaryCategoryId);
+      await auditProduct(tx, actor, {
+        action: 'CREATE',
+        id: row.id,
+        name: fields.name,
+        meta: { sku: fields.sku, slug },
+      });
       await completeAndAnnounce(tx, row.id, 'create');
       return row;
     }, LINKS_WRITE);
@@ -755,7 +860,11 @@ export const productAdminService = {
     return this.get(created.id);
   },
 
-  async update(id: string, input: ProductUpdateInput): Promise<AdminProductDetailDto> {
+  async update(
+    id: string,
+    input: ProductUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminProductDetailDto> {
     const existing = await loadOrThrow(id);
     const { version, slug: requestedSlug, sku, ...rest } = input;
 
@@ -776,12 +885,22 @@ export const productAdminService = {
     if (sku) data.sku = sku;
     if (slug !== existing.slug) data.slug = slug;
 
-    // The edit, its slug's redirect, its completeness and its announcement commit together.
+    // The edit, its slug's redirect, its completeness and its announcement commit together;
+    // A-128: with its audit row, the product as this transaction found it (the version makes it
+    // the state replaced).
     await runInTransaction(async (tx) => {
+      const before = await tx.product.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.product, 'Product', id, version, data);
       if (slug !== existing.slug) {
         await slugRedirectService.recordSlugChange('PRODUCT', id, existing.slug, slug, tx);
       }
+      const after = await tx.product.findUniqueOrThrow({ where: { id } });
+      await auditProduct(tx, actor, {
+        action: 'UPDATE',
+        id,
+        name: after.name,
+        changes: auditService.recordChanges(before, after),
+      });
       await completeAndAnnounce(tx, id, 'update');
     });
     await catalogCacheService.invalidateProduct();
@@ -797,12 +916,13 @@ export const productAdminService = {
   async setCategories(
     productId: string,
     input: ProductCategoriesInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<AdminProductDetailDto> {
     await assertProductExists(productId);
     const links = await resolveCategoryLinks(input);
 
     await withCategoryLinksLock(productId, async (tx) => {
-      await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
+      await writeAuditedCategoryLinks(tx, productId, links, input.primaryCategoryId, actor);
       await completeAndAnnounce(tx, productId, 'categories');
     });
     await catalogCacheService.invalidateProduct();
@@ -819,12 +939,15 @@ export const productAdminService = {
     productId: string,
     input: ProductCategoriesInput,
     announce?: string,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<void> {
     await assertProductExists(productId);
     const links = await resolveCategoryLinks(input);
 
     await withCategoryLinksLock(productId, async (tx) => {
-      await writeCategoryLinks(tx, productId, links, input.primaryCategoryId);
+      await writeAuditedCategoryLinks(tx, productId, links, input.primaryCategoryId, actor, {
+        bulk: announce ?? null,
+      });
       if (announce) await catalogOutbox.product(tx, productId, announce);
     });
   },
@@ -849,6 +972,7 @@ export const productAdminService = {
     productId: string,
     input: MerchandisingInput,
     announce?: string,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<void> {
     const data: Prisma.ProductUpdateManyMutationInput = { version: { increment: 1 } };
     if (input.isFeatured !== undefined) data.isFeatured = input.isFeatured;
@@ -862,11 +986,20 @@ export const productAdminService = {
     if (input.badgeColor !== undefined) data.badgeColor = input.badgeColor;
 
     await runInTransaction(async (tx) => {
+      const before = await tx.product.findFirst({ where: { id: productId, deletedAt: null } });
       const { count } = await tx.product.updateMany({
         where: { id: productId, deletedAt: null },
         data,
       });
-      if (count === 0) throw AppError.notFound('Product not found', { id: productId });
+      if (count === 0 || !before) throw AppError.notFound('Product not found', { id: productId });
+      const after = await tx.product.findUniqueOrThrow({ where: { id: productId } });
+      await auditProduct(tx, actor, {
+        action: 'UPDATE',
+        id: productId,
+        name: after.name,
+        changes: auditService.recordChanges(before, after),
+        meta: { merchandising: true, bulk: announce ?? null },
+      });
       if (announce) await catalogOutbox.product(tx, productId, announce);
     });
   },
@@ -874,8 +1007,9 @@ export const productAdminService = {
   async setAttributeValues(
     productId: string,
     input: ProductAttributeValuesInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<AdminProductDetailDto> {
-    await loadOrThrow(productId);
+    const product = await loadOrThrow(productId);
 
     // Accepting a spec that publishing will then refuse only moves the error somewhere less clear.
     const primary = await prisma.productCategory.findFirst({
@@ -920,6 +1054,7 @@ export const productAdminService = {
     }
 
     await runInTransaction(async (tx) => {
+      const before = await specsOf(tx, productId);
       await tx.productAttributeValue.deleteMany({ where: { productId } });
       for (const value of input.values) {
         await tx.productAttributeValue.create({
@@ -934,6 +1069,14 @@ export const productAdminService = {
           },
         });
       }
+      // A-128: the specs before and after, in the write's audit row.
+      await auditProduct(tx, actor, {
+        action: 'UPDATE',
+        id: productId,
+        name: product.name,
+        changes: auditService.diff({ specs: before }, { specs: await specsOf(tx, productId) }),
+        meta: { specs: input.values.length },
+      });
       await completeAndAnnounce(tx, productId, 'attribute-values');
     });
 
@@ -945,8 +1088,9 @@ export const productAdminService = {
   async setRelations(
     productId: string,
     input: ProductRelationsInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<AdminProductDetailDto> {
-    await loadOrThrow(productId);
+    const product = await loadOrThrow(productId);
 
     // Each refusal names the first relation it is about, by its place in the list (UX-58).
     const at = (index: number) => `relations.${index}.relatedProductId`;
@@ -1011,6 +1155,7 @@ export const productAdminService = {
         if (input.version !== undefined) {
           await updateVersioned(tx.product, 'Product', productId, input.version, {});
         }
+        const before = await relationsOf(tx, productId);
         await tx.productRelation.deleteMany({ where: { productId } });
         if (input.relations.length > 0) {
           await tx.productRelation.createMany({
@@ -1042,6 +1187,17 @@ export const productAdminService = {
             },
           });
         }
+        // A-128: the relations before and after, in the write's audit row.
+        await auditProduct(tx, actor, {
+          action: 'UPDATE',
+          id: productId,
+          name: product.name,
+          changes: auditService.diff(
+            { relations: before },
+            { relations: await relationsOf(tx, productId) },
+          ),
+          meta: { relations: input.relations.length },
+        });
         await catalogOutbox.product(tx, productId, 'relations');
       },
       LINKS_WRITE,
@@ -1056,7 +1212,11 @@ export const productAdminService = {
     return gateOf(await loadOrThrow(productId));
   },
 
-  async publish(id: string, input: ProductPublishInput = {}): Promise<AdminProductDetailDto> {
+  async publish(
+    id: string,
+    input: ProductPublishInput = {},
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminProductDetailDto> {
     await publishUnderLock(id, 'publishing', async (tx, product) => {
       // A future publishAt schedules it: ACTIVE now, visible from then (the one visibility rule).
       // A product published before keeps its date, so republishing never makes it a new arrival
@@ -1080,6 +1240,26 @@ export const productAdminService = {
         },
       });
       await completeAndAnnounce(tx, id, 'publish');
+      // A-128: the publication commits with its audit row.
+      const published = await tx.product.findUniqueOrThrow({
+        where: { id },
+        select: { completenessScore: true },
+      });
+      await auditProduct(tx, actor, {
+        action: 'PUBLISH',
+        id,
+        name: product.name,
+        severity: 'NOTICE',
+        changes: auditService.diff(
+          { status: product.status, publishedAt: product.publishedAt },
+          { status: 'ACTIVE', publishedAt: goLive },
+        ),
+        meta: {
+          completeness: published.completenessScore,
+          publishedAt: goLive.toISOString(),
+          scheduled: goLive.getTime() > now.getTime(),
+        },
+      });
     });
 
     await catalogCacheService.invalidateProduct();
@@ -1093,7 +1273,7 @@ export const productAdminService = {
    * product that was published before keeps its publishedAt (a scheduled one stays scheduled).
    * `announce`: the batch's reason, written with the activation.
    */
-  async activate(id: string, announce?: string): Promise<void> {
+  async activate(id: string, announce?: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     await publishUnderLock(id, 'activating', async (tx, product) => {
       const now = new Date();
       await tx.product.update({
@@ -1106,6 +1286,14 @@ export const productAdminService = {
           version: { increment: 1 },
         },
       });
+      await auditProduct(tx, actor, {
+        action: 'PUBLISH',
+        id,
+        name: product.name,
+        severity: 'NOTICE',
+        changes: auditService.diff({ status: product.status }, { status: 'ACTIVE' }),
+        meta: { bulk: announce ?? null },
+      });
       if (announce) await catalogOutbox.product(tx, id, announce);
     });
   },
@@ -1114,7 +1302,7 @@ export const productAdminService = {
    * A-289 (A-098's sibling): under the product's row lock, so a trash meanwhile is seen. A product
    * in the trash is refused (409 PRODUCT_DELETED): it stays ARCHIVED until it is restored.
    */
-  async unpublish(id: string): Promise<AdminProductDetailDto> {
+  async unpublish(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<AdminProductDetailDto> {
     await productRepository.withProductLock(id, async (tx) => {
       const product = await loadOrThrow(id, tx);
       if (product.deletedAt) {
@@ -1133,6 +1321,14 @@ export const productAdminService = {
           version: { increment: 1 },
         },
       });
+      await auditProduct(tx, actor, {
+        action: 'UNPUBLISH',
+        id,
+        name: product.name,
+        severity: 'NOTICE',
+        changes: auditService.diff({ status: product.status }, { status: 'DRAFT' }),
+        ...(scheduled ? { meta: { scheduleDropped: true } } : {}),
+      });
       await catalogOutbox.product(tx, id, 'unpublish');
     });
     await catalogCacheService.invalidateProduct();
@@ -1147,7 +1343,11 @@ export const productAdminService = {
    * starts as DRAFT with no publish history, no stock, no reservations and no sales or rating
    * counters. Every SKU and slug is regenerated collision-safely.
    */
-  async duplicate(id: string, input: ProductDuplicateInput): Promise<AdminProductDetailDto> {
+  async duplicate(
+    id: string,
+    input: ProductDuplicateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminProductDetailDto> {
     const source = await loadOrThrow(id);
 
     const sku = await nextFreeSku(input.sku ?? `${source.sku}-COPY`);
@@ -1311,6 +1511,12 @@ export const productAdminService = {
         });
       }
 
+      await auditProduct(tx, actor, {
+        action: 'CREATE',
+        id: copy.id,
+        name,
+        meta: { duplicatedFrom: id, sku, slug },
+      });
       await completeAndAnnounce(tx, copy.id, 'duplicate');
       return copy;
     }, LINKS_WRITE);
@@ -1339,12 +1545,19 @@ export const productAdminService = {
     return score;
   },
 
-  async softDelete(id: string): Promise<void> {
+  async softDelete(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const product = await loadOrThrow(id);
     if (product.deletedAt) return;
 
     await runInTransaction(async (tx) => {
       await productRepository.softDelete(id, product.slug, tx);
+      await auditProduct(tx, actor, {
+        action: 'DELETE',
+        id,
+        name: product.name,
+        severity: 'WARNING',
+        meta: { sku: product.sku, slug: product.slug },
+      });
       await catalogOutbox.productRemoved(tx, id);
     });
     await mediaUsageService.detachEntity('PRODUCT', id);
@@ -1352,7 +1565,7 @@ export const productAdminService = {
   },
 
   /** Takes its old slug back when that is still free, otherwise the next free variant of it. */
-  async restore(id: string): Promise<AdminProductDetailDto> {
+  async restore(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<AdminProductDetailDto> {
     const product = await loadOrThrow(id);
     if (!product.deletedAt) return this.get(id);
 
@@ -1361,6 +1574,12 @@ export const productAdminService = {
 
     await runInTransaction(async (tx) => {
       await productRepository.restore(id, slug, tx);
+      await auditProduct(tx, actor, {
+        action: 'RESTORE',
+        id,
+        name: product.name,
+        meta: { slug },
+      });
       await catalogOutbox.product(tx, id, 'restore');
     });
     await catalogCacheService.invalidateProduct();

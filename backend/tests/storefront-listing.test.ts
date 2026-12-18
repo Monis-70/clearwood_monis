@@ -9,6 +9,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { catalogEvents } from '../src/events/catalogEvents';
+import { SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
 import { bulkActionService } from '../src/modules/catalog-admin/bulkAction.service';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
@@ -941,7 +942,7 @@ describe('the listing index follows every write path', () => {
 
     const activated = await bulkActionService.run(
       bulkActionSchema.parse({ action: 'ACTIVATE', ids: [ids.p11] }),
-      null,
+      SYSTEM_ACTOR,
     );
     expect(activated.succeeded).toBe(1);
     await catalogEvents.settled();
@@ -949,7 +950,7 @@ describe('the listing index follows every write path', () => {
 
     await bulkActionService.run(
       bulkActionSchema.parse({ action: 'DEACTIVATE', ids: [ids.p11] }),
-      null,
+      SYSTEM_ACTOR,
     );
     await catalogEvents.settled();
     expect(await row('p11')).toBeNull();

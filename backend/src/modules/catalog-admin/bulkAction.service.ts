@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+
 import type { BulkActionType, Permission } from '@shared/enums';
 import type { BulkActionInput } from '@shared/schemas/catalogAdmin';
 import type { BulkActionItemResultDto, BulkActionResultDto } from '@shared/types/catalogAdmin';
@@ -6,16 +8,23 @@ import { prisma } from '../../config/prisma';
 import { catalogOutbox } from '../../events/catalogOutbox';
 import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { AppError } from '../../utils/AppError';
+import { auditService, type StatusActor } from '../auth/audit.service';
 
 import { catalogCacheService } from './catalogCache.service';
 import { inventoryService } from './inventory.service';
-import { assertPurchasableCategories, productAdminService } from './product.admin.service';
+import {
+  assertPurchasableCategories,
+  auditProduct,
+  productAdminService,
+} from './product.admin.service';
 
 /**
  * One endpoint for "do this to these 40 products".
  *
  * Deliberately not all-or-nothing: each id is attempted independently and reported on, because a
- * single unpublishable product should not stop the other 39 from being deactivated.
+ * single unpublishable product should not stop the other 39 from being deactivated. A-128: each
+ * product's write commits with its own audit row (the staff member, the product's name, what
+ * changed), so a product whose row cannot be written is reported failed and left as it was.
  */
 
 const ACTION_PERMISSIONS: Record<BulkActionType, Permission> = {
@@ -137,7 +146,7 @@ async function assertTarget(input: BulkActionInput): Promise<void> {
 export const bulkActionService = {
   permissionFor,
 
-  async run(input: BulkActionInput, actorId: string | null): Promise<BulkActionResultDto> {
+  async run(input: BulkActionInput, actor: StatusActor): Promise<BulkActionResultDto> {
     await assertTarget(input);
     const results: BulkActionItemResultDto[] = [];
     const announce: Announce = {
@@ -147,7 +156,7 @@ export const bulkActionService = {
 
     for (const id of input.ids) {
       try {
-        await applyOne(input, id, actorId, announce);
+        await applyOne(input, id, actor, announce);
         results.push({ id, ok: true, code: null, message: null });
       } catch (error) {
         results.push({
@@ -176,32 +185,54 @@ export const bulkActionService = {
   },
 };
 
+/**
+ * A-128 - one product's direct write (a field or two), its audit row and its announcement, in one
+ * transaction: the product as the write found it and as it left it.
+ */
+async function writeProduct(
+  id: string,
+  data: Prisma.ProductUncheckedUpdateManyInput,
+  actor: StatusActor,
+  announce: Announce,
+): Promise<void> {
+  await runInTransaction(async (tx) => {
+    const before = await tx.product.findFirst({ where: { id, deletedAt: null } });
+    const { count } = await tx.product.updateMany({
+      where: { id, deletedAt: null },
+      data: { ...data, version: { increment: 1 } },
+    });
+    if (count === 0 || !before) throw AppError.notFound('Product not found', { id });
+    const after = await tx.product.findUniqueOrThrow({ where: { id } });
+    await auditProduct(tx, actor, {
+      action: 'UPDATE',
+      id,
+      name: after.name,
+      changes: auditService.recordChanges(before, after),
+      meta: { bulk: announce.reason },
+    });
+    await announceIn(tx, id, announce);
+  });
+}
+
 async function applyOne(
   input: BulkActionInput,
   id: string,
-  actorId: string | null,
+  actor: StatusActor,
   announce: Announce,
 ): Promise<void> {
   if (!DIRECT_PRODUCT_WRITES.has(input.action)) {
-    await applyThroughService(input, id, actorId);
+    await applyThroughService(input, id, actor);
     return;
   }
 
   switch (input.action) {
     case 'ACTIVATE': {
-      await productAdminService.activate(id, announce.reason);
+      await productAdminService.activate(id, announce.reason, actor);
       return;
     }
 
     case 'DEACTIVATE': {
-      await runInTransaction(async (tx) => {
-        const { count } = await tx.product.updateMany({
-          where: { id, deletedAt: null },
-          data: { status: 'DRAFT', version: { increment: 1 } },
-        });
-        if (count === 0) throw AppError.notFound('Product not found', { id });
-        await announceIn(tx, id, announce);
-      });
+      await writeProduct(id, { status: 'DRAFT' }, actor, announce);
       return;
     }
 
@@ -210,6 +241,7 @@ async function applyOne(
         id,
         { primaryCategoryId: input.categoryId!, categoryIds: [] },
         announce.reason,
+        actor,
       );
       await productAdminService.refreshCompleteness(id);
       return;
@@ -224,6 +256,7 @@ async function applyOne(
           categoryIds: [...current.categoryIds, input.categoryId!],
         },
         announce.reason,
+        actor,
       );
       await productAdminService.refreshCompleteness(id);
       return;
@@ -247,6 +280,7 @@ async function applyOne(
           categoryIds: current.categoryIds.filter((categoryId) => categoryId !== input.categoryId),
         },
         announce.reason,
+        actor,
       );
       return;
     }
@@ -254,7 +288,7 @@ async function applyOne(
     case 'ASSIGN_COLLECTION': {
       const product = await prisma.product.findFirst({
         where: { id, deletedAt: null },
-        select: { id: true },
+        select: { id: true, name: true },
       });
       if (!product) throw AppError.notFound('Product not found', { id });
       await runInTransaction(async (tx) => {
@@ -265,66 +299,63 @@ async function applyOne(
           update: {},
           create: { collectionId: input.collectionId!, productId: id },
         });
+        await auditProduct(tx, actor, {
+          action: 'UPDATE',
+          id,
+          name: product.name,
+          meta: { bulk: announce.reason, collectionId: input.collectionId },
+        });
         await announceIn(tx, id, announce);
       });
       return;
     }
 
     case 'SET_TAX_CLASS': {
-      await runInTransaction(async (tx) => {
-        const { count } = await tx.product.updateMany({
-          where: { id, deletedAt: null },
-          data: { taxClassId: input.taxClassId!, version: { increment: 1 } },
-        });
-        if (count === 0) throw AppError.notFound('Product not found', { id });
-        await announceIn(tx, id, announce);
-      });
+      await writeProduct(id, { taxClassId: input.taxClassId! }, actor, announce);
       return;
     }
 
     case 'SET_BRAND': {
-      await runInTransaction(async (tx) => {
-        const { count } = await tx.product.updateMany({
-          where: { id, deletedAt: null },
-          data: { brandId: input.brandId!, version: { increment: 1 } },
-        });
-        if (count === 0) throw AppError.notFound('Product not found', { id });
-        await announceIn(tx, id, announce);
-      });
+      await writeProduct(id, { brandId: input.brandId! }, actor, announce);
       return;
     }
 
     case 'SET_MERCHANDISING': {
-      await productAdminService.applyMerchandising(id, input.merchandising!, announce.reason);
+      await productAdminService.applyMerchandising(
+        id,
+        input.merchandising!,
+        announce.reason,
+        actor,
+      );
       return;
     }
   }
 }
 
-/** The actions whose service announces the write itself. */
+/** The actions whose service announces the write itself, and writes its audit row with it. */
 async function applyThroughService(
   input: BulkActionInput,
   id: string,
-  actorId: string | null,
+  actor: StatusActor,
 ): Promise<void> {
   switch (input.action) {
     case 'PUBLISH': {
-      await productAdminService.publish(id);
+      await productAdminService.publish(id, {}, actor);
       return;
     }
 
     case 'UNPUBLISH': {
-      await productAdminService.unpublish(id);
+      await productAdminService.unpublish(id, actor);
       return;
     }
 
     case 'DELETE': {
-      await productAdminService.softDelete(id);
+      await productAdminService.softDelete(id, actor);
       return;
     }
 
     case 'RESTORE': {
-      await productAdminService.restore(id);
+      await productAdminService.restore(id, actor);
       return;
     }
 
@@ -333,7 +364,8 @@ async function applyThroughService(
       await inventoryService.adjust(
         id,
         { delta: input.delta!, reason: input.reason ?? 'MANUAL_ADJUSTMENT', note: 'Bulk action' },
-        { actorType: 'ADMIN', actorId },
+        { actorType: 'ADMIN', actorId: actor.actorId ?? null },
+        actor,
       );
       return;
     }

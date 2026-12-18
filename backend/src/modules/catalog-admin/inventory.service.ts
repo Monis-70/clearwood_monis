@@ -14,6 +14,7 @@ import { runInTransaction, type OutboxTx } from '../../events/outbox';
 import { orderBy, pageResult, skipTake, type PageResult } from '../../repositories/helpers';
 import { orderRepository } from '../../repositories/order.repository';
 import { AppError } from '../../utils/AppError';
+import { auditService, type StatusActor } from '../auth/audit.service';
 
 import { isVariantAvailable } from './availability';
 
@@ -165,15 +166,17 @@ export const inventoryService = {
 
   /**
    * Applies a delta (or moves to an absolute figure) and records it. Returns the new snapshot
-   * together with the ledger row that was written.
+   * together with the ledger row that was written. `audit`: the staff member a staff adjustment is
+   * by (A-128): its audit row is written in the movement's transaction.
    */
   async adjust(
     variantId: string,
     input: AdjustInput,
     actor: Actor = { actorType: 'SYSTEM', actorId: null },
+    audit?: StatusActor,
   ): Promise<{ snapshot: InventorySnapshotDto; entry: InventoryLedgerEntryDto }> {
     assertOneMovement(input);
-    return runInTransaction((tx) => this.adjustIn(tx, variantId, input, actor));
+    return runInTransaction((tx) => this.adjustIn(tx, variantId, input, actor, audit));
   },
 
   /**
@@ -186,6 +189,7 @@ export const inventoryService = {
     variantId: string,
     input: AdjustInput,
     actor: Actor = { actorType: 'SYSTEM', actorId: null },
+    audit?: StatusActor,
   ): Promise<{ snapshot: InventorySnapshotDto; entry: InventoryLedgerEntryDto }> {
     assertOneMovement(input);
 
@@ -268,6 +272,19 @@ export const inventoryService = {
         actorId: actor.actorId,
       },
     });
+
+    // A-128: a staff adjustment commits with its audit row, named for the variant's SKU.
+    if (audit) {
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'InventoryLedger',
+        entityId: entry.id,
+        entityLabel: current.sku,
+        actor: audit,
+        changes: auditService.diff({ stockQty: current.stockQty }, { stockQty: nextBalance }),
+        meta: { variantId, delta, balanceAfter: nextBalance, reason: entry.reason },
+      });
+    }
 
     // Stock flips `inStock` in the search index, which the availability facet reads.
     await catalogOutbox.inventory(tx, current.productId, variantId);
@@ -735,6 +752,7 @@ export const inventoryService = {
     items: { variantId: string; delta?: number; absolute?: number; note?: string | null }[],
     reason: InventoryReason,
     actor: Actor,
+    audit?: StatusActor,
   ): Promise<
     { variantId: string; ok: boolean; code: string | null; balanceAfter: number | null }[]
   > {
@@ -751,6 +769,7 @@ export const inventoryService = {
             note: item.note ?? null,
           },
           actor,
+          audit,
         );
         results.push({
           variantId: item.variantId,

@@ -401,82 +401,48 @@ export const adminProductController = {
     ok(res, await productAdminService.get((req.params as unknown as IdParam).id));
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const product = await productAdminService.create(req.body as ProductCreateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Product',
-      entityId: product.id,
-      meta: { sku: product.sku, slug: product.slug },
-    });
-
+    const product = await productAdminService.create(
+      req.body as ProductCreateInput,
+      staffActor(req),
+    );
     ok(res, product, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const before = await productAdminService.get(id);
-    const updated = await productAdminService.update(id, req.body as ProductUpdateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: id,
-      changes: auditService.diff(
-        { ...before, variants: undefined, media: undefined },
-        { ...updated, variants: undefined, media: undefined },
-      ),
-    });
-
+    const updated = await productAdminService.update(
+      id,
+      req.body as ProductUpdateInput,
+      staffActor(req),
+    );
     ok(res, updated);
   },
 
   async duplicate(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const copy = await productAdminService.duplicate(id, req.body as ProductDuplicateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Product',
-      entityId: copy.id,
-      meta: { duplicatedFrom: id, sku: copy.sku, slug: copy.slug },
-    });
-
+    const copy = await productAdminService.duplicate(
+      id,
+      req.body as ProductDuplicateInput,
+      staffActor(req),
+    );
     ok(res, copy, null, 201);
   },
 
   async publish(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const product = await productAdminService.publish(id, req.body as ProductPublishInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'PUBLISH',
-      entity: 'Product',
-      entityId: id,
-      severity: 'NOTICE',
-      meta: {
-        completeness: product.completenessScore,
-        publishedAt: product.publishedAt,
-        scheduled: product.publication === 'SCHEDULED',
-      },
-    });
-
+    const product = await productAdminService.publish(
+      id,
+      req.body as ProductPublishInput,
+      staffActor(req),
+    );
     ok(res, product);
   },
 
   async unpublish(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const product = await productAdminService.unpublish(id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UNPUBLISH',
-      entity: 'Product',
-      entityId: id,
-      severity: 'NOTICE',
-    });
-
-    ok(res, product);
+    ok(res, await productAdminService.unpublish(id, staffActor(req)));
   },
 
   async blockers(req: Request, res: Response): Promise<void> {
@@ -486,13 +452,11 @@ export const adminProductController = {
 
   async setCategories(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const product = await productAdminService.setCategories(id, req.body as ProductCategoriesInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: id,
-      meta: { categories: product.categories.length },
-    });
+    const product = await productAdminService.setCategories(
+      id,
+      req.body as ProductCategoriesInput,
+      staffActor(req),
+    );
     ok(res, product);
   },
 
@@ -501,51 +465,33 @@ export const adminProductController = {
     const product = await productAdminService.setAttributeValues(
       id,
       req.body as ProductAttributeValuesInput,
+      staffActor(req),
     );
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: id,
-      meta: { specs: product.attributeValues.length },
-    });
     ok(res, product);
   },
 
   async setRelations(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const product = await productAdminService.setRelations(id, req.body as ProductRelationsInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: id,
-      meta: { relations: product.relations.length },
-    });
+    const product = await productAdminService.setRelations(
+      id,
+      req.body as ProductRelationsInput,
+      staffActor(req),
+    );
     ok(res, product);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await productAdminService.softDelete(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Product',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await productAdminService.softDelete(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
   async restore(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const product = await productAdminService.restore(id);
-    void auditService.recordFromRequest(req, {
-      action: 'RESTORE',
-      entity: 'Product',
-      entityId: id,
-    });
-    ok(res, product);
+    ok(res, await productAdminService.restore(id, staffActor(req)));
   },
 
+  /** A-128: each product the action changes commits with its own audit row. */
   async bulk(req: Request, res: Response): Promise<void> {
     const input = req.body as BulkActionInput;
 
@@ -557,22 +503,7 @@ export const adminProductController = {
       });
     }
 
-    const result = await bulkActionService.run(input, actorId(req));
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Product',
-      entityId: null,
-      severity: 'WARNING',
-      meta: {
-        bulk: input.action,
-        requested: result.requested,
-        succeeded: result.succeeded,
-        failed: result.failed,
-      },
-    });
-
-    ok(res, result);
+    ok(res, await bulkActionService.run(input, staffActor(req)));
   },
 
   async redirects(req: Request, res: Response): Promise<void> {
