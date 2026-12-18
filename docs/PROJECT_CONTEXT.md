@@ -4395,3 +4395,118 @@ payload, dedupeKey }) })`, or through the catalogue's helpers in `events/catalog
   their own words (Phase 10). No shopper answer names a member of staff, and a note staff typed on
   an order reaches the shopper only when staff marked it for the customer.
 - **A shopper's order history (A-200).** A shopper's answers never name staff. An entry the customer did not write answers `actorName` null to a shopper, and `POST /api/v1/orders/track` answers it null on every entry (a semi-public route); `actorType` stays. A note reaches a shopper when its entry is marked (`noteIsCustomerVisible` in the row's `metaJson` through `jsonColumn`, `backend/src/modules/orders/orderHistory.ts`). Unmarked, the customer's, a guest's and the system's notes show and staff's do not; an unmarked cancellation (the entry that moved the order into CANCELLED) shows its note only when the customer cancelled, because before UX-45 staff cancels were written as SYSTEM. The shopper's `cancelReason` follows that cancellation entry's rule. The admin status route: `isCustomerVisible` omitted shows the entry and keeps its note with the team; true shows both; false hides the entry. The admin cancel is always on the customer's timeline; its reason and note only with `isCustomerVisible: true`.
+
+### A-106, A-115 - every list sorts by its allowlist and pages per R5 (H2)
+
+Every list orders through its own allowlist of sort keys: `orderBy(sort, order, ALLOWED, fallback)`
+in its repository, or an enum in its query schema. Both answer an unknown key the same way:
+422 `VALIDATION_ERROR` "Cannot sort by "x"" with `details { field: "sort", allowed }` (`sortKey()`
+in `repositories/helpers.ts`; `validate()` maps a lone enum `sort` issue to it). Every ordering ends
+with `id`, so equal keys page in one fixed order. Every list that can grow pages per R5: `page`,
+`limit` 1–100 and `meta { page, limit, total, totalPages, hasNext }`. A list that answered every row
+before it paged takes `largePageListQuerySchema` (default `limit` 100), so a caller that sends none
+keeps its answer while the list fits. `totalPages` has one rule, `buildPaginationMeta` in
+`shared/src/types/api.ts`: `ceil(total / limit)`, so it is 0 for an empty list, the storefront listing
+included. The storefront listing family (`/catalog/products`, the curated rails) names its direction
+in `sort` and takes no `order`; a rail keeps its own order unless `sort` is sent.
+`tests/list-contract.test.ts` holds the register: every mounted GET that pages or answers an array is
+PAGED, LISTINGS, NOT_LISTS or BOUNDED (unpaged, with the reason it cannot grow). A new list goes into
+one of them.
+
+**Each paged list's `sort` keys and default `limit`** (read from the running API's 422s at landing; `tests/list-contract.test.ts` sorts every list by each of its keys both ways):
+
+| List                                                                                 | `sort` keys                                                                                          | default `limit` |
+| ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- | --------------- |
+| `GET /catalog/attributes`                                                            | code, name, position, createdAt, updatedAt                                                           | 20              |
+| `GET /catalog/collections`                                                           | name, position, createdAt                                                                            | 100             |
+| `GET /content/faqs`                                                                  | position, createdAt, updatedAt                                                                       | 50              |
+| `GET /content/faq-categories`                                                        | name, slug, position, createdAt, updatedAt                                                           | 100             |
+| `GET /content/testimonials`                                                          | position, ratingBp, capturedAt, createdAt, updatedAt                                                 | 100             |
+| `GET /content/stores`                                                                | name, city, position, createdAt, updatedAt                                                           | 100             |
+| `GET /me/orders`, `GET /admin/orders`                                                | createdAt, placedAt, grandTotalPaise, orderNumber                                                    | 20              |
+| `GET /auth/sessions`                                                                 | lastUsedAt, createdAt                                                                                | 20              |
+| `GET /admin/auth/sessions`                                                           | lastUsedAt, createdAt                                                                                | 100             |
+| `GET /admin/users`                                                                   | name, email, status, lastLoginAt, createdAt, updatedAt                                               | 20              |
+| `GET /admin/users/{id}/sign-in-throttles`, `/admin/customers/{id}/sign-in-throttles` | lastFailureAt, cooldownUntil, level                                                                  | 20              |
+| `GET /admin/roles`                                                                   | code, name, position, createdAt, updatedAt                                                           | 100             |
+| `GET /admin/audit-logs`                                                              | createdAt, action, entity, severity                                                                  | 20              |
+| `GET /admin/media`                                                                   | originalName, sizeBytes, usageCount, createdAt, updatedAt                                            | 20              |
+| `GET /admin/catalog/categories`                                                      | name, slug, position, depth, createdAt, updatedAt                                                    | 20              |
+| `GET /admin/catalog/categories/{id}/products`, `/collections/{id}/products`          | position, createdAt                                                                                  | 20              |
+| `GET /admin/catalog/attribute-groups`                                                | code, name, position, createdAt, updatedAt                                                           | 100             |
+| `GET /admin/catalog/attributes`                                                      | code, name, position, createdAt, updatedAt                                                           | 20              |
+| `GET /admin/catalog/brands`                                                          | name, slug, position, createdAt, updatedAt                                                           | 20              |
+| `GET /admin/catalog/tax-classes`                                                     | code, name, rateBp, createdAt, updatedAt                                                             | 20              |
+| `GET /admin/catalog/products`                                                        | name, sku, slug, basePricePaise, position, publishedAt, soldCount, ratingAvgBp, createdAt, updatedAt | 20              |
+| `GET /admin/catalog/products/{id}/variants`                                          | sku, name, position, pricePaise, stockQty, createdAt, updatedAt                                      | 100             |
+| `GET /admin/catalog/inventory/low-stock`                                             | stockQty, reservedQty, lowStockThreshold, sku, name                                                  | 20              |
+| `GET /admin/catalog/variants/{id}/inventory`                                         | createdAt, delta, balanceAfter, reason                                                               | 20              |
+| `GET /admin/catalog/collections`                                                     | name, slug, type, position, createdAt, updatedAt                                                     | 20              |
+| `GET /admin/catalog/price-adjustments`                                               | name, priority, scope, startsAt, endsAt, createdAt, updatedAt                                        | 20              |
+| `GET /admin/catalog/import/jobs`                                                     | createdAt, startedAt, finishedAt, entity, status                                                     | 20              |
+| `GET /admin/pricing/customer-groups`                                                 | code, name, priority, createdAt, updatedAt                                                           | 20              |
+| `GET /admin/pricing/customer-groups/{id}/members`                                    | assignedAt                                                                                           | 100             |
+| `GET /admin/pricing/price-lists`                                                     | code, name, priority, startsAt, endsAt, createdAt, updatedAt                                         | 20              |
+| `GET /admin/pricing/tier-prices`                                                     | minQty, pricePaise, discountBp, createdAt, updatedAt                                                 | 20              |
+| `GET /admin/pricing/coupons`                                                         | code, name, usedCount, startsAt, endsAt, createdAt, updatedAt                                        | 20              |
+| `GET /admin/pricing/coupons/{id}/redemptions`                                        | reservedAt, confirmedAt, releasedAt, amountPaise, status                                             | 100             |
+| `GET /admin/pricing/discount-rules`                                                  | priority, code, name, startsAt, endsAt, createdAt, updatedAt                                         | 20              |
+| `GET /admin/pricing/shipping-zones`                                                  | code, name, priority, createdAt, updatedAt                                                           | 100             |
+| `GET /admin/pricing/shipping-rates`                                                  | name, method, priority, basePaise, createdAt, updatedAt                                              | 100             |
+| `GET /admin/pricing/shipping-pincodes`                                               | pincode, city, state, createdAt, updatedAt                                                           | 100             |
+| `GET /admin/pricing/shipping-pincode-ranges`                                         | fromPincode, toPincode, createdAt, updatedAt                                                         | 20              |
+| `GET /admin/search/synonyms`                                                         | term, isActive, createdAt, updatedAt                                                                 | 20              |
+| `GET /admin/carts`                                                                   | lastActivityAt, createdAt, lastQuotedTotalPaise, itemCount, quantityTotal                            | 20              |
+| `GET /admin/payments/split-rules`                                                    | priority, code, createdAt                                                                            | 20              |
+| `GET /admin/payments/split-accounts`                                                 | key, name, createdAt, updatedAt                                                                      | 100             |
+| `GET /admin/webhooks`                                                                | receivedAt, processedAt, eventType, status, attempts                                                 | 20              |
+| `GET /admin/shipments`                                                               | createdAt, shippedAt, deliveredAt, shipmentNumber                                                    | 20              |
+| `GET /admin/ndr`                                                                     | raisedAt, status, attemptCount, actedAt                                                              | 20              |
+| `GET /admin/returns`                                                                 | createdAt, returnNumber, requestedAmountPaise                                                        | 20              |
+| `GET /admin/notifications/logs`                                                      | createdAt, sentAt, event, channel, status                                                            | 20              |
+| `GET /admin/cms/pages`                                                               | title, slug, type, status, publishedAt, createdAt, updatedAt                                         | 20              |
+| `GET /admin/cms/banners`                                                             | name, placement, position, startsAt, endsAt, createdAt, updatedAt                                    | 20              |
+| `GET /admin/cms/announcements`                                                       | position, startsAt, endsAt, createdAt, updatedAt                                                     | 100             |
+| `GET /admin/cms/faq-categories`                                                      | name, slug, position, createdAt, updatedAt                                                           | 100             |
+| `GET /admin/cms/faqs`                                                                | position, visibility, helpfulYes, createdAt, updatedAt                                               | 100             |
+| `GET /admin/cms/help/articles`                                                       | title, slug, status, position, viewCount, publishedAt, createdAt, updatedAt                          | 100             |
+| `GET /admin/cms/testimonials`                                                        | position, ratingBp, capturedAt, createdAt, updatedAt                                                 | 100             |
+| `GET /admin/cms/stores`                                                              | name, city, position, createdAt, updatedAt                                                           | 100             |
+| `GET /admin/enquiries`                                                               | createdAt, updatedAt, status                                                                         | 20              |
+| `GET /admin/customers`                                                               | createdAt, name, email, phone                                                                        | 20              |
+| `GET /admin/customers/{id}/status-history`                                           | createdAt                                                                                            | 20              |
+| `GET /admin/customers/{id}/addresses`                                                | createdAt, updatedAt                                                                                 | 20              |
+| `GET /admin/customers/{id}/groups`                                                   | priority, assignedAt                                                                                 | 20              |
+| `GET /admin/customers/{id}/wishlists`                                                | createdAt, updatedAt, name                                                                           | 20              |
+| `GET /admin/jobs`                                                                    | queuedAt, startedAt, finishedAt                                                                      | 20              |
+
+The listing family (`/catalog/products` and the four curated rails) keeps its direction-in-`sort` values (`NEWEST`, `PRICE_ASC` and so on) with no `order`.
+
+### A-150, A-175 - CSV downloads and the record exports (H3, D7)
+
+Every CSV download goes through `sendCsv()`
+(`modules/catalog-admin/import-export/csvDownload.ts`). Rows are read `EXPORT_BATCH_ROWS` at a time by
+a keyset on the id (`inBatches`), never the whole table. The first batch is read before the status
+and headers go out, so a failure there is an ordinary error answer (503 with Retry-After when the
+database is unavailable, else 500). A failure after it destroys the socket: the client sees an
+incomplete download, never a short file that looks whole. The error middleware destroys, and never
+cleanly ends, any answer whose headers were sent. D7's record exports (`services/recordExport.service.ts`)
+are the customer list, the enquiry queue and the audit trail. They take the list's filters and read
+newest first. They count first and refuse more than `RECORD_EXPORT_MAX_ROWS` before reading
+(422 `EXPORT_TOO_LARGE`, `details { cap, matched }`). They carry only what the list shows: a closed
+account is its ID, status and joining date; the audit export names staff actors only and never
+carries the address, browser, `meta` or changes. Dates are IST, and each header says so
+(`istDateTimeString`). Each export needs the list's read code and its export code, is rate limited
+per admin, and is audited whatever its outcome; a search is recorded as `searched: true`, never its
+text. Permission guards carry what they require (`GUARD_META`), and
+`tests/permission-register.test.ts` proves every seeded code guards a mounted route or is listed as
+reserved with a reason.
+
+### UX-62 - the GSTIN rule (BC-59)
+
+One GSTIN rule, `gstinSchema` in `shared/src/schemas/common.ts`, for every GSTIN the API takes. A
+GSTIN is 15 characters in capitals: a GST state code (every state's and union territory's, 28 and 97;
+not 25, retired in 2020), a PAN, the entity number (1–9 or A–Z), `Z`, and the Luhn mod 36 check
+character. Each failure answers in its own words, on the field's path. It proves a GSTIN is well
+formed, never that it is registered. A value stored before the rule is shown as stored until it is
+edited.
