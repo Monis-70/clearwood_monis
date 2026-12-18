@@ -327,7 +327,9 @@ X-CSRF-Token: {{csrf}}
 # @name mainMenu
 GET {{admin}}/navigation/MAIN
 
-### A PAGE item must point at a PUBLISHED page.
+### A PAGE item must point at a PUBLISHED page. The public menu leaves it out while that page does
+### not open (unpublished, ended or deleted; a page renamed since is followed through its redirect),
+### and shows it again when it does.
 POST {{admin}}/navigation/MAIN/items
 Content-Type: application/json
 X-CSRF-Token: {{csrf}}

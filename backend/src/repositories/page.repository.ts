@@ -370,6 +370,45 @@ export const pageRepository = {
     return prisma.page.count({ where: livePageWhere(now, { indexable: true }) });
   },
 
+  /**
+   * Which of these slugs a CMS page holds or held - its URL, draft or live, or an old URL its
+   * rename redirects from - without opening a live page now (D3). A menu's PAGE link to one is
+   * left out; one to a URL no page ever had (a storefront route, as the seeded footer's) is not
+   * the pages' to judge.
+   */
+  async closedSlugs(slugs: string[], now: Date): Promise<Set<string>> {
+    if (slugs.length === 0) return new Set();
+    const bySlug = { OR: [{ liveSlug: { in: slugs } }, { slug: { in: slugs } }] };
+    const [held, live, redirects] = await Promise.all([
+      prisma.page.findMany({ where: bySlug, select: { slug: true, liveSlug: true } }),
+      prisma.page.findMany({ where: { AND: [livePageWhere(now), bySlug] }, select: liveRowSelect }),
+      prisma.slugRedirect.findMany({
+        where: { entityType: 'PAGE', fromSlug: { in: slugs } },
+        select: { fromSlug: true, entityId: true },
+      }),
+    ]);
+    const known = new Set(
+      [
+        ...held.flatMap((row) => [row.slug, row.liveSlug]),
+        ...redirects.map((row) => row.fromSlug),
+      ].filter((slug): slug is string => slug !== null && slugs.includes(slug)),
+    );
+    const open = new Set(live.map((row) => liveRecordOf(row).slug));
+
+    const moved = redirects.filter((redirect) => !open.has(redirect.fromSlug));
+    if (moved.length > 0) {
+      const target = await prisma.page.findMany({
+        where: { AND: [livePageWhere(now), { id: { in: moved.map((row) => row.entityId) } }] },
+        select: { id: true },
+      });
+      const liveIds = new Set(target.map((row) => row.id));
+      for (const redirect of moved) {
+        if (liveIds.has(redirect.entityId)) open.add(redirect.fromSlug);
+      }
+    }
+    return new Set([...known].filter((slug) => !open.has(slug)));
+  },
+
   /** Every live page and the revision it shows, none for one shown from its rows (D3). */
   listLive(now: Date) {
     return prisma.page.findMany({

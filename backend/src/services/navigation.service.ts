@@ -8,6 +8,7 @@ import {
   navigationRepository,
   type NavigationItemRow,
 } from '../repositories/navigation.repository';
+import { pageRepository } from '../repositories/page.repository';
 import { isCollectionLive } from '../repositories/storefront.repository';
 import { AppError } from '../utils/AppError';
 
@@ -89,14 +90,28 @@ export const navigationService = {
       const rows = await navigationRepository.findItems(menu.id);
       const liveCategories = await categoryService.liveIds();
       const now = new Date();
+      // Class 1 (the Part G sweep): a PAGE link is stored as the URL its page was live at.
+      const pageSlugOf = (row: NavigationItemRow) =>
+        row.url?.startsWith('/') ? row.url.slice(1) : null;
+      const closedPages = await pageRepository.closedSlugs(
+        rows
+          .filter((row) => row.type === 'PAGE')
+          .map(pageSlugOf)
+          .filter((slug): slug is string => slug !== null),
+        now,
+      );
 
-      // A link to a category or collection the shopper cannot open is not shown at all.
+      // A link to a category, collection or page the shopper cannot open is not shown at all.
       const visible = rows.filter((row) => {
         if (row.type === 'CATEGORY') {
           return row.categoryId !== null && liveCategories.has(row.categoryId);
         }
         if (row.type === 'COLLECTION') {
           return row.collection !== null && isCollectionLive(row.collection, now);
+        }
+        if (row.type === 'PAGE') {
+          const slug = pageSlugOf(row);
+          return slug === null || !closedPages.has(slug);
         }
         return true;
       });

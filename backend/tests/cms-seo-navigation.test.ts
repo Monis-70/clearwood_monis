@@ -178,6 +178,72 @@ describe('navigation administration', () => {
     await prisma.navigationItem.delete({ where: { id: response.body.data.id as string } });
   });
 
+  it('shows a PAGE item only while its page opens: gone once unpublished, kept through a rename (class 1)', async () => {
+    const patch = (path: string, body: Record<string, unknown>) =>
+      request(app)
+        .patch(`${ADMIN_API}${path}`)
+        .set('Cookie', superAdmin.header)
+        .set('X-CSRF-Token', superAdmin.csrf)
+        .send(body);
+    const stamp = Date.now().toString(36);
+    const page = await post(superAdmin, '/cms/pages', {
+      slug: `nav-linked-${stamp}`,
+      title: 'Linked from the menu',
+    });
+    expect(page.status, JSON.stringify(page.body)).toBe(201);
+    const pageId = page.body.data.id as string;
+    const block = await post(superAdmin, `/cms/pages/${pageId}/blocks`, {
+      type: 'RICH_TEXT',
+      config: { html: '<p>Opened from the menu.</p>', align: 'LEFT' },
+    });
+    expect(block.status, JSON.stringify(block.body)).toBe(201);
+    const publish = async () => {
+      const published = await post(superAdmin, `/cms/pages/${pageId}/publish`);
+      expect(published.status, JSON.stringify(published.body)).toBe(200);
+      return published.body.data as { version: number };
+    };
+    await publish();
+
+    const label = `Menu page ${stamp}`;
+    const item = await post(superAdmin, '/navigation/MAIN/items', {
+      label,
+      type: 'PAGE',
+      pageSlug: `nav-linked-${stamp}`,
+      position: 905,
+    });
+    expect(item.status, JSON.stringify(item.body)).toBe(201);
+    const shown = async () =>
+      JSON.stringify((await request(app).get(`${API}/navigation/MAIN`)).body.data).includes(label);
+
+    try {
+      expect(await shown()).toBe(true);
+
+      // Unpublished: its link would open nothing, so the menu leaves it out at once.
+      expect((await post(superAdmin, `/cms/pages/${pageId}/unpublish`)).status).toBe(200);
+      expect(await shown()).toBe(false);
+
+      // Live again, and then renamed and published: the old URL redirects, the link still opens.
+      const live = await publish();
+      const renamed = await patch(`/cms/pages/${pageId}`, {
+        slug: `nav-linked-renamed-${stamp}`,
+        version: live.version,
+      });
+      expect(renamed.status, JSON.stringify(renamed.body)).toBe(200);
+      await publish();
+      expect(await shown()).toBe(true);
+
+      // Deleted: the redirect leads nowhere live, so the link goes.
+      const deleted = await request(app)
+        .delete(`${ADMIN_API}/cms/pages/${pageId}`)
+        .set('Cookie', superAdmin.header)
+        .set('X-CSRF-Token', superAdmin.csrf);
+      expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+      expect(await shown()).toBe(false);
+    } finally {
+      await prisma.navigationItem.delete({ where: { id: item.body.data.id as string } });
+    }
+  });
+
   it.each([
     ['javascript:alert(1)', 'javascript scheme'],
     ['data:text/html,<script>alert(1)</script>', 'data scheme'],

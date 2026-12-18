@@ -361,10 +361,15 @@ export const catalogCacheService = {
   /**
    * Prompt 10A. A page renders products, categories and collections, so a catalog change can make
    * a rendered page wrong — but not the reverse, which is why this is one-way. The write announces
-   * itself (`catalogOutbox.content`) so its search document follows.
+   * itself (`catalogOutbox.content`) so its search document follows. The menus go too: a PAGE
+   * link is shown only while its page opens (class 1 of the Part G sweep).
    */
   async invalidateCmsPages(): Promise<void> {
-    await drop(CATALOG_CACHE_PREFIXES.cmsPage, CATALOG_CACHE_PREFIXES.cmsSitemap);
+    await drop(
+      CATALOG_CACHE_PREFIXES.cmsPage,
+      CATALOG_CACHE_PREFIXES.cmsSitemap,
+      CATALOG_CACHE_PREFIXES.navigation,
+    );
   },
 
   async invalidateCmsBanners(): Promise<void> {
