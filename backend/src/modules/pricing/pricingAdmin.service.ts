@@ -63,6 +63,7 @@ import {
   skipTake,
   type PageResult,
 } from '../../repositories/helpers';
+import { rowLockRepository } from '../../repositories/rowLock.repository';
 import {
   shippingPincodeRangeRepository,
   type PincodeRangeWithZone,
@@ -74,6 +75,7 @@ import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { isUniqueViolation } from '../../utils/prismaErrors';
 import { assertWindow } from '../../utils/ranges';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
 
 import { pricingContextLoader } from './pricingContext.loader';
@@ -159,7 +161,10 @@ export const customerGroupService = {
     return group;
   },
 
-  async create(input: CustomerGroupCreateInput): Promise<CustomerGroup> {
+  async create(
+    input: CustomerGroupCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<CustomerGroup> {
     const clash = await prisma.customerGroup.count({ where: { code: input.code } });
     if (clash > 0) {
       throw AppError.conflict('That group code is already in use', {
@@ -177,6 +182,15 @@ export const customerGroupService = {
         },
       });
       if (created.isDefault) await demoteOtherDefaultGroups(created.id, tx);
+      // A-128: the group commits with its audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'CustomerGroup',
+        entityId: created.id,
+        entityLabel: created.name,
+        actor,
+        meta: { code: created.code },
+      });
       await repriceAll(tx, { type: 'CustomerGroup', id: created.id });
       return created;
     });
@@ -185,7 +199,11 @@ export const customerGroupService = {
     return group;
   },
 
-  async update(id: string, input: CustomerGroupUpdateInput): Promise<CustomerGroup> {
+  async update(
+    id: string,
+    input: CustomerGroupUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<CustomerGroup> {
     const current = await this.get(id);
     // The Part F sweep (class 3, A-273's) - a customer in no group is priced as the default group:
     // switched off in place, or off altogether, it would leave them none, as its delete would
@@ -208,9 +226,19 @@ export const customerGroupService = {
     }
 
     const updated = await runInTransaction(async (tx) => {
+      // A-128: the group as this transaction found it (the version makes it the one replaced).
+      const before = await tx.customerGroup.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.customerGroup, 'CustomerGroup', id, version, data);
       const group = await tx.customerGroup.findFirstOrThrow({ where: { id, ...notDeleted } });
       if (group.isDefault) await demoteOtherDefaultGroups(id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'CustomerGroup',
+        entityId: id,
+        entityLabel: group.name,
+        actor,
+        changes: auditService.recordChanges(before, group),
+      });
       await repriceAll(tx, { type: 'CustomerGroup', id });
       return group;
     });
@@ -219,7 +247,7 @@ export const customerGroupService = {
     return updated;
   },
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const group = await this.get(id);
     if (group.isDefault) {
       throw new AppError(409, 'GROUP_IS_DEFAULT', 'The default customer group cannot be removed', {
@@ -232,32 +260,88 @@ export const customerGroupService = {
         where: { id },
         data: { deletedAt: new Date(), isActive: false },
       });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'CustomerGroup',
+        entityId: id,
+        entityLabel: group.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: group.code },
+      });
       await repriceAll(tx, { type: 'CustomerGroup', id });
     });
     await touched();
   },
 
-  async addMembers(groupId: string, customerIds: string[]): Promise<number> {
-    await this.get(groupId);
+  /** A-128: the members it adds and the group's audit row naming them commit together. */
+  async addMembers(
+    groupId: string,
+    customerIds: string[],
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<number> {
+    const group = await this.get(groupId);
 
-    let added = 0;
-    for (const customerId of customerIds) {
-      const existing = await prisma.customerGroupMember.findUnique({
-        where: { customerId_groupId: { customerId, groupId } },
-      });
-      if (existing) continue;
+    const added = await runInTransaction(async (tx) => {
+      const joined: string[] = [];
+      for (const customerId of customerIds) {
+        const existing = await tx.customerGroupMember.findUnique({
+          where: { customerId_groupId: { customerId, groupId } },
+        });
+        if (existing) continue;
 
-      await prisma.customerGroupMember.create({ data: { customerId, groupId } });
-      added += 1;
-    }
+        await tx.customerGroupMember.create({ data: { customerId, groupId } });
+        joined.push(customerId);
+      }
+      if (joined.length > 0) {
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'CustomerGroup',
+          entityId: groupId,
+          entityLabel: group.name,
+          actor,
+          meta: { addedMembers: joined.length, customerIds: joined },
+        });
+      }
+      return joined.length;
+    });
 
     await touchedCheckout();
     return added;
   },
 
-  async removeMembers(groupId: string, customerIds: string[]): Promise<number> {
-    const { count } = await prisma.customerGroupMember.deleteMany({
-      where: { groupId, customerId: { in: customerIds } },
+  /**
+   * A-128 (Appendix E): the members it removes and the group's audit row naming them commit
+   * together (removing members wrote no row at all).
+   */
+  async removeMembers(
+    groupId: string,
+    customerIds: string[],
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<number> {
+    const count = await runInTransaction(async (tx) => {
+      const leaving = await tx.customerGroupMember.findMany({
+        where: { groupId, customerId: { in: customerIds } },
+        select: { customerId: true },
+      });
+      const { count: removed } = await tx.customerGroupMember.deleteMany({
+        where: { groupId, customerId: { in: customerIds } },
+      });
+      if (removed > 0) {
+        const group = await tx.customerGroup.findUnique({
+          where: { id: groupId },
+          select: { name: true },
+        });
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'CustomerGroup',
+          entityId: groupId,
+          entityLabel: group?.name ?? null,
+          actor,
+          meta: { removedMembers: removed, customerIds: leaving.map((row) => row.customerId) },
+        });
+      }
+      return removed;
     });
     await touchedCheckout();
     return count;
@@ -335,7 +419,7 @@ export const priceListService = {
     return list;
   },
 
-  async create(input: PriceListCreateInput): Promise<PriceList> {
+  async create(input: PriceListCreateInput, actor: StatusActor = SYSTEM_ACTOR): Promise<PriceList> {
     assertWindow(input);
     const clash = await prisma.priceList.count({ where: { code: input.code } });
     if (clash > 0) {
@@ -354,6 +438,15 @@ export const priceListService = {
           endsAt: input.endsAt ?? null,
         },
       });
+      // A-128: the list commits with its audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'PriceList',
+        entityId: created.id,
+        entityLabel: created.name,
+        actor,
+        meta: { code: created.code },
+      });
       await repriceAll(tx, { type: 'PriceList', id: created.id });
       return created;
     });
@@ -361,7 +454,11 @@ export const priceListService = {
     return list;
   },
 
-  async update(id: string, input: PriceListUpdateInput): Promise<PriceList> {
+  async update(
+    id: string,
+    input: PriceListUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<PriceList> {
     assertWindow(input, await this.get(id));
     const { version, ...rest } = input;
 
@@ -371,19 +468,39 @@ export const priceListService = {
     }
 
     await runInTransaction(async (tx) => {
+      // A-128: the list as this transaction found it (the version makes it the one replaced).
+      const before = await tx.priceList.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.priceList, 'PriceList', id, version, data);
+      const after = await tx.priceList.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'PriceList',
+        entityId: id,
+        entityLabel: after.name,
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
       await repriceAll(tx, { type: 'PriceList', id });
     });
     await touched();
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    const list = await this.get(id);
     await runInTransaction(async (tx) => {
       await tx.priceList.update({
         where: { id },
         data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'PriceList',
+        entityId: id,
+        entityLabel: list.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: list.code },
       });
       await repriceAll(tx, { type: 'PriceList', id });
     });
@@ -404,12 +521,17 @@ export const priceListService = {
    * the other inserted into, deadlocked, and one answered 409 WRITE_CONFLICT; two saves of one list
    * now queue on its row, and the later one's items are the list's.
    */
-  async setItems(priceListId: string, input: PriceListItemsInput): Promise<number> {
-    await this.get(priceListId);
+  async setItems(
+    priceListId: string,
+    input: PriceListItemsInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<number> {
+    const list = await this.get(priceListId);
 
     await runInTransaction(
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM PriceList WHERE id = ${priceListId} FOR UPDATE`;
+        const replaced = await tx.priceListItem.count({ where: { priceListId } });
         await tx.priceListItem.deleteMany({ where: { priceListId } });
         for (const item of input.items) {
           await tx.priceListItem.create({
@@ -422,6 +544,17 @@ export const priceListService = {
             },
           });
         }
+        // A-128: the items (money) commit with the list's audit row.
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'PriceList',
+          entityId: priceListId,
+          entityLabel: list.name,
+          severity: 'NOTICE',
+          actor,
+          changes: auditService.diff({ items: replaced }, { items: input.items.length }),
+          meta: { items: input.items.length },
+        });
         await repriceAll(tx, { type: 'PriceList', id: priceListId });
       },
       { isolationLevel: 'ReadCommitted' },
@@ -457,7 +590,7 @@ export const tierPriceService = {
     return pageResult(await withProductLabels(items), total, query);
   },
 
-  async create(input: TierPriceCreateInput): Promise<TierPrice> {
+  async create(input: TierPriceCreateInput, actor: StatusActor = SYSTEM_ACTOR): Promise<TierPrice> {
     const tier = await runInTransaction(async (tx) => {
       const created = await tx.tierPrice.create({
         data: {
@@ -470,6 +603,14 @@ export const tierPriceService = {
           isActive: input.isActive,
         },
       });
+      // A-128: the tier (money) commits with its audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'TierPrice',
+        entityId: created.id,
+        entityLabel: await tierLabel(tx, created),
+        actor,
+      });
       await repriceAll(tx, { type: 'TierPrice', id: created.id });
       return created;
     });
@@ -477,7 +618,11 @@ export const tierPriceService = {
     return tier;
   },
 
-  async update(id: string, input: TierPriceUpdateInput): Promise<TierPrice> {
+  async update(
+    id: string,
+    input: TierPriceUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<TierPrice> {
     const existing = await prisma.tierPrice.findFirst({ where: { id, ...notDeleted } });
     if (!existing) throw AppError.notFound('Tier price not found', { id });
     const { version, ...rest } = input;
@@ -498,30 +643,69 @@ export const tierPriceService = {
     }
 
     const updated = await runInTransaction(async (tx) => {
+      // A-128: the tier as this transaction found it, under its row's lock when no version guards
+      // the change, so the audit row records what it replaced.
+      if (version === undefined) await rowLockRepository.lock(tx, 'TierPrice', id);
+      const before = await tx.tierPrice.findUniqueOrThrow({ where: { id } });
       // F6 - a change that carries the version it read is refused when another came first.
       if (version === undefined) {
         await tx.tierPrice.update({ where: { id }, data: { ...data, version: { increment: 1 } } });
       } else {
         await updateVersioned(tx.tierPrice, 'TierPrice', id, version, data);
       }
+      const after = await tx.tierPrice.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'TierPrice',
+        entityId: id,
+        entityLabel: await tierLabel(tx, after),
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
       await repriceAll(tx, { type: 'TierPrice', id });
-      return tx.tierPrice.findUniqueOrThrow({ where: { id } });
+      return after;
     });
     await touched();
     return updated;
   },
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     await runInTransaction(async (tx) => {
-      await tx.tierPrice.update({
+      const removed = await tx.tierPrice.update({
         where: { id },
         data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'TierPrice',
+        entityId: id,
+        entityLabel: await tierLabel(tx, removed),
+        severity: 'WARNING',
+        actor,
       });
       await repriceAll(tx, { type: 'TierPrice', id });
     });
     await touched();
   },
 };
+
+/**
+ * UX-76 - a tier price has no name of its own: it is its product's (or its variant's SKU) from a
+ * quantity, as the admin's tier list shows it.
+ */
+async function tierLabel(
+  tx: Prisma.TransactionClient,
+  tier: { productId: string | null; variantId: string | null; minQty: number },
+): Promise<string> {
+  const target = tier.variantId
+    ? (await tx.productVariant.findUnique({ where: { id: tier.variantId }, select: { sku: true } }))
+        ?.sku
+    : tier.productId
+      ? (await tx.product.findUnique({ where: { id: tier.productId }, select: { name: true } }))
+          ?.name
+      : null;
+  return `${target ?? 'Every product'}, from ${tier.minQty}`;
+}
 
 /* ---------------------------------------------------------------- coupons */
 

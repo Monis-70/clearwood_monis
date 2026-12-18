@@ -1476,6 +1476,229 @@ const catalogSettingWrites: TableEntry[] = [
   }),
 ];
 
+/* ------------------------------------------------------- pricing: groups, lists, tier prices */
+
+async function customerGroup() {
+  return prisma.customerGroup.create({
+    data: { code: upperCode('AGRP'), name: unique('Audit Group') },
+  });
+}
+
+async function priceList() {
+  return prisma.priceList.create({ data: { code: upperCode('APL'), name: unique('Audit List') } });
+}
+
+/** A demo customer, as a group's member. */
+async function someCustomer(): Promise<string> {
+  return (await prisma.customer.findFirstOrThrow({ where: { deletedAt: null } })).id;
+}
+
+function pricingGroupWrites(): TableEntry[] {
+  const members = (groupId: string) => prisma.customerGroupMember.count({ where: { groupId } });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/customer-groups',
+      setup: async () => ({ code: upperCode('AGRP'), name: unique('Audit Group') }),
+      send: ({ code, name }) => as.post('/pricing/customer-groups', { code, name }),
+      status: 201,
+      probe: ({ code }) => prisma.customerGroup.count({ where: { code } }),
+      row: {
+        action: 'CREATE',
+        entity: 'CustomerGroup',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/pricing/customer-groups/{id}',
+      setup: async () => {
+        const group = await customerGroup();
+        return { id: group.id, version: group.version, renamed: `${group.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/pricing/customer-groups/${id}`, { name: renamed, discountBp: 500, version }),
+      probe: ({ id }) =>
+        prisma.customerGroup.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, discountBp: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'CustomerGroup',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'discountBp'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/customer-groups/{id}',
+      setup: customerGroup,
+      send: ({ id }) => as.delete(`/pricing/customer-groups/${id}`),
+      probe: ({ id }) =>
+        prisma.customerGroup.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'CustomerGroup',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/customer-groups/{id}/members',
+      setup: async () => {
+        const group = await customerGroup();
+        return { id: group.id, name: group.name, customerId: await someCustomer() };
+      },
+      send: ({ id, customerId }) =>
+        as.post(`/pricing/customer-groups/${id}/members`, { customerIds: [customerId] }),
+      probe: ({ id }) => members(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'CustomerGroup',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/customer-groups/{id}/members',
+      setup: async () => {
+        const group = await customerGroup();
+        const customerId = await someCustomer();
+        await prisma.customerGroupMember.create({ data: { groupId: group.id, customerId } });
+        return { id: group.id, name: group.name, customerId };
+      },
+      send: ({ id, customerId }) =>
+        as.delete(`/pricing/customer-groups/${id}/members`).send({ customerIds: [customerId] }),
+      probe: ({ id }) => members(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'CustomerGroup',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/price-lists',
+      setup: async () => ({ code: upperCode('APL'), name: unique('Audit List') }),
+      send: ({ code, name }) => as.post('/pricing/price-lists', { code, name }),
+      status: 201,
+      probe: ({ code }) => prisma.priceList.count({ where: { code } }),
+      row: {
+        action: 'CREATE',
+        entity: 'PriceList',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/pricing/price-lists/{id}',
+      setup: async () => {
+        const list = await priceList();
+        return { id: list.id, version: list.version, renamed: `${list.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/pricing/price-lists/${id}`, { name: renamed, priority: 7, version }),
+      probe: ({ id }) =>
+        prisma.priceList.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, priority: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'PriceList',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'priority'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/price-lists/{id}',
+      setup: priceList,
+      send: ({ id }) => as.delete(`/pricing/price-lists/${id}`),
+      probe: ({ id }) =>
+        prisma.priceList.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: { action: 'DELETE', entity: 'PriceList', id: ({ id }) => id, label: ({ name }) => name },
+    }),
+    writeCase({
+      route: 'PUT /api/v1/admin/pricing/price-lists/{id}/items',
+      setup: async () => {
+        const list = await priceList();
+        return { id: list.id, name: list.name, productId: (await draftProduct()).id };
+      },
+      send: ({ id, productId }) =>
+        as.put(`/pricing/price-lists/${id}/items`, {
+          items: [{ productId, minQty: 1, pricePaise: 4_999_00 }],
+        }),
+      probe: ({ id }) => prisma.priceListItem.count({ where: { priceListId: id } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'PriceList',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['items'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/tier-prices',
+      setup: async () => {
+        const product = await draftProduct();
+        return { productId: product.id, label: `${product.name}, from 5` };
+      },
+      send: ({ productId }) =>
+        as.post('/pricing/tier-prices', { productId, minQty: 5, pricePaise: 3_999_00 }),
+      status: 201,
+      probe: ({ productId }) => prisma.tierPrice.count({ where: { productId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'TierPrice',
+        id: (_ctx, data) => String(data.id),
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/pricing/tier-prices/{id}',
+      setup: async () => {
+        const product = await draftProduct();
+        const tier = await prisma.tierPrice.create({
+          data: { productId: product.id, minQty: 3, pricePaise: 2_999_00 },
+        });
+        return { id: tier.id, version: tier.version, label: `${product.name}, from 3` };
+      },
+      send: ({ id, version }) =>
+        as.patch(`/pricing/tier-prices/${id}`, { pricePaise: 2_499_00, version }),
+      probe: ({ id }) =>
+        prisma.tierPrice.findUniqueOrThrow({ where: { id }, select: { pricePaise: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'TierPrice',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        changed: ['pricePaise'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/tier-prices/{id}',
+      setup: async () => {
+        const product = await draftProduct();
+        const tier = await prisma.tierPrice.create({
+          data: { productId: product.id, minQty: 2, pricePaise: 1_999_00 },
+        });
+        return { id: tier.id, label: `${product.name}, from 2` };
+      },
+      send: ({ id }) => as.delete(`/pricing/tier-prices/${id}`),
+      probe: ({ id }) =>
+        prisma.tierPrice.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'TierPrice',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -1487,6 +1710,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...priceAdjustmentWrites(),
   ...importWrites(),
   ...catalogSettingWrites,
+  ...pricingGroupWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

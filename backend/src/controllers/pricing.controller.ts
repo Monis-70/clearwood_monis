@@ -36,7 +36,7 @@ import type {
 } from '@shared/schemas/pricing';
 import type { IdParam, ListQuery, SlugParam } from '@shared/schemas/common';
 
-import { auditService } from '../modules/auth/audit.service';
+import { auditService, staffActor } from '../modules/auth/audit.service';
 import { couponRedemptionService } from '../modules/pricing/coupon.redemption.service';
 import { pricingFacade } from '../modules/pricing/pricing.facade';
 import {
@@ -174,36 +174,28 @@ export const adminCustomerGroupController = {
     paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const group = await customerGroupService.create(req.body as CustomerGroupCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'CustomerGroup',
-      entityId: group.id,
-    });
+    const group = await customerGroupService.create(
+      req.body as CustomerGroupCreateInput,
+      staffActor(req),
+    );
     ok(res, group, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const group = await customerGroupService.update(id, req.body as CustomerGroupUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'CustomerGroup',
-      entityId: id,
-    });
+    const group = await customerGroupService.update(
+      id,
+      req.body as CustomerGroupUpdateInput,
+      staffActor(req),
+    );
     ok(res, group);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await customerGroupService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'CustomerGroup',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await customerGroupService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -216,22 +208,15 @@ export const adminCustomerGroupController = {
   async addMembers(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
     const { customerIds } = req.body as CustomerGroupMembersInput;
-    const added = await customerGroupService.addMembers(id, customerIds);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'CustomerGroup',
-      entityId: id,
-      meta: { addedMembers: added },
-    });
-
+    const added = await customerGroupService.addMembers(id, customerIds, staffActor(req));
     ok(res, { added });
   },
 
   async removeMembers(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
     const { customerIds } = req.body as CustomerGroupMembersInput;
-    ok(res, { removed: await customerGroupService.removeMembers(id, customerIds) });
+    const removed = await customerGroupService.removeMembers(id, customerIds, staffActor(req));
+    ok(res, { removed });
   },
 };
 
@@ -243,36 +228,25 @@ export const adminPriceListController = {
     paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const list = await priceListService.create(req.body as PriceListCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'PriceList',
-      entityId: list.id,
-    });
+    const list = await priceListService.create(req.body as PriceListCreateInput, staffActor(req));
     ok(res, list, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const list = await priceListService.update(id, req.body as PriceListUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'PriceList',
-      entityId: id,
-    });
+    const list = await priceListService.update(
+      id,
+      req.body as PriceListUpdateInput,
+      staffActor(req),
+    );
     ok(res, list);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await priceListService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'PriceList',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await priceListService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -283,16 +257,11 @@ export const adminPriceListController = {
 
   async setItems(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const count = await priceListService.setItems(id, req.body as PriceListItemsInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'PriceList',
-      entityId: id,
-      severity: 'NOTICE',
-      meta: { items: count },
-    });
-
+    const count = await priceListService.setItems(
+      id,
+      req.body as PriceListItemsInput,
+      staffActor(req),
+    );
     ok(res, { items: count });
   },
 };
@@ -305,35 +274,25 @@ export const adminTierPriceController = {
     paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const tier = await tierPriceService.create(req.body as TierPriceCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'TierPrice',
-      entityId: tier.id,
-    });
+    const tier = await tierPriceService.create(req.body as TierPriceCreateInput, staffActor(req));
     ok(res, tier, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const tier = await tierPriceService.update(id, req.body as TierPriceUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'TierPrice',
-      entityId: id,
-    });
+    const tier = await tierPriceService.update(
+      id,
+      req.body as TierPriceUpdateInput,
+      staffActor(req),
+    );
     ok(res, tier);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await tierPriceService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'TierPrice',
-      entityId: id,
-    });
+    await tierPriceService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 };
