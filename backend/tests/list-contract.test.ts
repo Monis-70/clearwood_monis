@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
+import openapiDebt from '../../docs/openapi-debt.json';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { buildOpenApiDocument } from '../src/docs/openapi';
@@ -218,6 +219,31 @@ const BOUNDED: Record<string, string> = {
   '/admin/enquiries/assignees': 'the staff who may work enquiries',
   '/admin/search/jobs':
     'the 10 latest index jobs (GET /admin/jobs pages every one queued since A-132)',
+  // The Part H sweep (class 7): undocumented, so the register did not see them.
+  '/admin/catalog/categories/{id}/attributes': 'the attributes attached to one category',
+  '/admin/catalog/categories/{id}/redirects': "one category's past slugs, one per rename",
+  '/admin/catalog/products/{id}/redirects': "one product's past slugs, one per rename",
+  '/admin/catalog/products/{id}/publish-blockers': "the publish gate's rules one product fails",
+  '/admin/catalog/price-adjustments/conflicts':
+    'the active price rules that clash, each in one set: no more sets than active rules (A-320: its read is unbounded until Phase 6)',
+};
+
+/**
+ * The Part H sweep (class 7): GETs OpenAPI does not document yet (`docs/openapi-debt.json`) and so
+ * cannot tell the register about, that answer one record rather than a list. Every other
+ * undocumented GET must be classified above like a documented one.
+ */
+const UNDOCUMENTED_RECORDS: Record<string, string> = {
+  '/admin/catalog/attributes/{id}': 'one attribute',
+  '/admin/catalog/categories/{id}/delete-impact': 'what deleting one category would touch',
+  '/admin/catalog/collections/{id}': 'one collection',
+  '/admin/catalog/import/jobs/{id}': 'one import job',
+  '/admin/catalog/import/templates/{entity}': "one entity's CSV header row",
+  '/admin/catalog/products/{id}': 'one product',
+  '/admin/catalog/variants/{id}/inventory/snapshot': "one variant's stock",
+  '/admin/customers/{id}/cart': "one customer's live cart, or null",
+  '/admin/media/gc': 'the garbage report (A-299)',
+  '/admin/pricing/coupons/{id}': 'one coupon',
 };
 
 const chains = routeChains(app);
@@ -336,6 +362,27 @@ describe('the register of GET lists (A-115)', () => {
     expect(Object.keys(PAGED).length).toBeGreaterThan(60);
     expect(Object.keys(PAGED).filter((route) => !takesPage(route))).toEqual([]);
     expect(Object.keys(BOUNDED).filter((route) => takesPage(route))).toEqual([]);
+  });
+
+  it('classifies the GETs OpenAPI does not document too (the Part H sweep, class 7)', () => {
+    const undocumented = openapiDebt.routes
+      .filter((route) => route.startsWith(`GET ${API}/`))
+      .map((route) => route.slice(`GET ${API}`.length));
+    // G1: there is still debt to walk, so an empty walk cannot pass.
+    expect(undocumented.length).toBeGreaterThan(10);
+
+    const classified = new Set([
+      ...Object.keys(PAGED),
+      ...Object.keys(LISTINGS),
+      ...Object.keys(NOT_LISTS),
+      ...Object.keys(BOUNDED),
+      ...Object.keys(UNDOCUMENTED_RECORDS),
+    ]);
+    expect(undocumented.filter((route) => !classified.has(route))).toEqual([]);
+    // A record documented since is classified by its OpenAPI answer like every other GET.
+    expect(
+      Object.keys(UNDOCUMENTED_RECORDS).filter((route) => !undocumented.includes(route)),
+    ).toEqual([]);
   });
 });
 
