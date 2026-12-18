@@ -624,6 +624,52 @@ describe('parallel publishes and edits keep the live revision whole (S1, S3)', (
       env.CMS_MAX_BLOCKS_PER_PAGE,
     );
   });
+
+  it('holds a block turned into another type to that type’s cap, as an add is (A-241 class)', async () => {
+    const page = await publishedPage('One hero only');
+    const hero = BLOCK_REGISTRY.HERO_SLIDER;
+    expect(hero.maxPerPage).toBe(1);
+    expectOk(
+      await as.post(`/cms/pages/${page.id}/blocks`, {
+        type: 'HERO_SLIDER',
+        config: hero.defaultConfig,
+      }),
+      201,
+    );
+    const paragraph = (await draft(page.id)).blocks.find((block) => block.type === 'RICH_TEXT')!;
+
+    const turned = await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+      type: 'HERO_SLIDER',
+      config: hero.defaultConfig,
+    });
+    expect(turned.status, JSON.stringify(turned.body)).toBe(422);
+    expect(turned.body.error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: 'A page may have at most 1 HERO_SLIDER block(s)',
+      details: { type: 'HERO_SLIDER', count: 2, max: 1, field: 'type' },
+    });
+    const after = await draft(page.id);
+    expect(after.blocks.map((block) => block.type).sort()).toEqual(['HERO_SLIDER', 'RICH_TEXT']);
+
+    // The hero itself may still be edited, and the paragraph turned into a type with room.
+    const heroBlock = after.blocks.find((block) => block.type === 'HERO_SLIDER')!;
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${heroBlock.id}`, {
+        type: 'HERO_SLIDER',
+        config: hero.defaultConfig,
+      }),
+    );
+    expectOk(
+      await as.patch(`/cms/pages/${page.id}/blocks/${paragraph.id}`, {
+        type: 'SPACER',
+        config: BLOCK_REGISTRY.SPACER.defaultConfig,
+      }),
+    );
+    expect((await draft(page.id)).blocks.map((block) => block.type).sort()).toEqual([
+      'HERO_SLIDER',
+      'SPACER',
+    ]);
+  });
 });
 
 /* ----------------------------------------------------- the post-deploy snapshot */

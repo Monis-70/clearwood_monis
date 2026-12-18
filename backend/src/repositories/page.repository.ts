@@ -437,9 +437,12 @@ export const pageBlockRepository = {
     });
   },
 
-  /** The types of a page's blocks, read in the caller's transaction (the caps). */
-  async typesOf(pageId: string, client: Client = prisma): Promise<string[]> {
-    const rows = await client.pageBlock.findMany({ where: { pageId }, select: { type: true } });
+  /** The types of a page's blocks, read in the caller's transaction (the caps); `except`: but one. */
+  async typesOf(pageId: string, client: Client = prisma, except?: string): Promise<string[]> {
+    const rows = await client.pageBlock.findMany({
+      where: { pageId, ...(except ? { NOT: { id: except } } : {}) },
+      select: { type: true },
+    });
     return rows.map((row) => row.type);
   },
 

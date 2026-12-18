@@ -348,6 +348,16 @@ export const pageService = {
     const change = fields.length === 1 && fields[0] === 'position' ? 'BLOCK_MOVED' : 'BLOCK_EDITED';
 
     await this.writeBlocks(pageId, actor, async (tx, page) => {
+      if (input.type && input.type !== block.type) {
+        // A-241's class: a block turned into another type takes a place of that type, counted
+        // behind the page's lock as an add counts it.
+        blockValidator.assertWithinPerTypeCaps([
+          ...(await pageBlockRepository.typesOf(pageId, tx, blockId)).map((other) => ({
+            type: other as BlockType,
+          })),
+          { type },
+        ]);
+      }
       // A-074: with the version it was read at, an edit is a compare-and-set on that version.
       if (input.version === undefined) {
         await pageBlockRepository.update(blockId, { ...data, version: { increment: 1 } }, tx);
