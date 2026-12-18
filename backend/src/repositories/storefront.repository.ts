@@ -1,4 +1,4 @@
-import type { Brand, Category, Collection, Prisma } from '@prisma/client';
+import { Prisma, type Brand, type Category, type Collection } from '@prisma/client';
 
 import { CARD_RENDITION_LABELS } from '@shared/constants';
 import { BROWSE_VISIBILITIES, REACHABLE_VISIBILITIES, SEARCH_VISIBILITIES } from '@shared/enums';
@@ -33,6 +33,17 @@ export function reachableWhere(now = new Date()): Prisma.ProductWhereInput {
 /** Live and PUBLIC or CATALOG_ONLY: may appear in category, collection and curated listings. */
 export function browsableWhere(now = new Date()): Prisma.ProductWhereInput {
   return live(BROWSE_VISIBILITIES, now);
+}
+
+/**
+ * `browsableWhere` for a raw statement whose product row is aliased `p`, for a read Prisma cannot
+ * say (A-328: the first products of each collection, in one statement). The same conditions as
+ * `live` above: change them together.
+ */
+export function browsableSql(now = new Date()): Prisma.Sql {
+  return Prisma.sql`p.deletedAt IS NULL AND p.status = 'ACTIVE'
+    AND p.visibility IN (${Prisma.join([...BROWSE_VISIBILITIES])})
+    AND (p.publishedAt IS NULL OR p.publishedAt <= ${now})`;
 }
 
 /** Live and PUBLIC or SEARCH_ONLY: may be indexed for search and returned for a query. */

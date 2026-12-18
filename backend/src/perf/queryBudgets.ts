@@ -83,14 +83,16 @@ export const QUERY_BUDGETS = {
   },
   HOME: {
     path: 'pageRendererService.renderHome',
-    measured: 36,
+    measured: 35,
     ceiling: 46,
     scaleInvariant: true,
     note:
       'Target was 25; the measured floor is 40. The home page renders product, collection and ' +
       'category blocks, and the product blocks are priced through the same 18-query quote. ' +
       'Constant at 13 and 18 blocks. Performance pass: 35, the quote now costs 13 (QUOTE_CART). ' +
-      'Catalog management: 36 - the category liveness read, as PDP.',
+      'Catalog management: 36 - the category liveness read, as PDP. A-328: 35 - the first ' +
+      'products of each collection and category in one statement per kind, and the category ' +
+      'circles read no products (only a product block drawing from a category does).',
   },
   QUOTE_CART: {
     path: 'pricingFacade.quoteCart',

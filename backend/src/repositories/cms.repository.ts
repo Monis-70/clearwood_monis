@@ -1,7 +1,9 @@
+import { Prisma } from '@prisma/client';
+
 import { prisma } from '../config/prisma';
 
 import { shownArticle } from './faq.repository';
-import { browsableWhere, liveCollectionWhere } from './storefront.repository';
+import { browsableSql, liveCollectionWhere } from './storefront.repository';
 
 /**
  * R1 — the CMS reaches Prisma only through this file.
@@ -10,6 +12,15 @@ import { browsableWhere, liveCollectionWhere } from './storefront.repository';
  * renderer hydrates an arbitrary number of blocks within a fixed query budget, and it can only do
  * that if nothing it calls fetches one row at a time.
  */
+
+/** A product of a collection or category, with its place in it (A-328). */
+type MemberRow<Group extends 'collectionId' | 'categoryId'> = Record<Group, string> & {
+  productId: string;
+  position: number;
+};
+
+/** What a block may ask of the testimonials it does not name (its `limit` is at most 24). */
+const MAX_TESTIMONIALS = 200;
 
 export const cmsReferenceRepository = {
   async liveCategoryIds(ids: string[]): Promise<string[]> {
@@ -116,34 +127,43 @@ export const cmsHydrationRepository = {
     });
   },
 
-  /** Members of several collections in ONE query, so N collection blocks cost one lookup. */
-  collectionMembers(collectionIds: string[], perCollection: number) {
+  /**
+   * A-328 - the first `perCollection` browsable products of EACH collection, in the collection's
+   * order (position, then id), in one statement however many collections the page names. One
+   * read shared by them all and cut per collection afterwards gave the collection whose id sorts
+   * first every row it had room for, and a block of another collection nothing.
+   */
+  collectionMembers(collectionIds: string[], perCollection: number, now = new Date()) {
     if (collectionIds.length === 0) return Promise.resolve([]);
 
-    return prisma.collectionProduct.findMany({
-      where: {
-        collectionId: { in: collectionIds },
-        product: browsableWhere(),
-      },
-      select: { collectionId: true, productId: true, position: true },
-      orderBy: [{ collectionId: 'asc' }, { position: 'asc' }],
-      // Over-fetch rather than query per collection; trimmed per collection in the renderer.
-      take: collectionIds.length * Math.max(perCollection, 1) * 4,
-    });
+    return prisma.$queryRaw<MemberRow<'collectionId'>[]>`
+      SELECT m.collectionId, m.productId, m.position
+      FROM (
+        SELECT cp.collectionId, cp.productId, cp.position,
+          ROW_NUMBER() OVER (PARTITION BY cp.collectionId ORDER BY cp.position, cp.id) AS place
+        FROM CollectionProduct cp
+        JOIN Product p ON p.id = cp.productId
+        WHERE cp.collectionId IN (${Prisma.join(collectionIds)}) AND ${browsableSql(now)}
+      ) m
+      WHERE m.place <= ${Math.max(perCollection, 1)}
+      ORDER BY m.collectionId, m.place`;
   },
 
-  categoryMembers(categoryIds: string[], perCategory: number) {
+  /** A-328 - the same, per category, for the product blocks that draw from a category. */
+  categoryMembers(categoryIds: string[], perCategory: number, now = new Date()) {
     if (categoryIds.length === 0) return Promise.resolve([]);
 
-    return prisma.productCategory.findMany({
-      where: {
-        categoryId: { in: categoryIds },
-        product: browsableWhere(),
-      },
-      select: { categoryId: true, productId: true, position: true },
-      orderBy: [{ categoryId: 'asc' }, { position: 'asc' }],
-      take: categoryIds.length * Math.max(perCategory, 1) * 4,
-    });
+    return prisma.$queryRaw<MemberRow<'categoryId'>[]>`
+      SELECT m.categoryId, m.productId, m.position
+      FROM (
+        SELECT pc.categoryId, pc.productId, pc.position,
+          ROW_NUMBER() OVER (PARTITION BY pc.categoryId ORDER BY pc.position, pc.id) AS place
+        FROM ProductCategory pc
+        JOIN Product p ON p.id = pc.productId
+        WHERE pc.categoryId IN (${Prisma.join(categoryIds)}) AND ${browsableSql(now)}
+      ) m
+      WHERE m.place <= ${Math.max(perCategory, 1)}
+      ORDER BY m.categoryId, m.place`;
   },
 
   faqsByIds(ids: string[]) {
@@ -156,23 +176,48 @@ export const cmsHydrationRepository = {
     });
   },
 
+  /**
+   * A-328 - the first `limit` live FAQs of EACH visibility (position, then id), in one statement:
+   * a read shared by every visibility, in position order, left a second accordion empty.
+   */
   faqsByVisibility(visibilities: string[], limit: number) {
     if (visibilities.length === 0) return Promise.resolve([]);
 
-    return prisma.faq.findMany({
-      where: { visibility: { in: visibilities }, deletedAt: null, isActive: true },
-      select: { id: true, question: true, answer: true, visibility: true, position: true },
-      orderBy: { position: 'asc' },
-      take: Math.max(limit, 1) * visibilities.length,
+    return prisma.$queryRaw<
+      { id: string; question: string; answer: string; visibility: string; position: number }[]
+    >`
+      SELECT f.id, f.question, f.answer, f.visibility, f.position
+      FROM (
+        SELECT q.id, q.question, q.answer, q.visibility, q.position,
+          ROW_NUMBER() OVER (PARTITION BY q.visibility ORDER BY q.position, q.id) AS place
+        FROM Faq q
+        WHERE q.visibility IN (${Prisma.join(visibilities)})
+          AND q.deletedAt IS NULL AND q.isActive = TRUE
+      ) f
+      WHERE f.place <= ${Math.max(limit, 1)}
+      ORDER BY f.visibility, f.place`;
+  },
+
+  /**
+   * A-328 - the first `limit` active testimonials, the featured first: what a block that picks
+   * none by name shows (featured only, or any), from the start of this one order. The ones blocks
+   * name are read by id (`testimonialsByIds`), wherever they would come in it.
+   */
+  testimonials(limit: number) {
+    if (limit <= 0) return Promise.resolve([]);
+
+    return prisma.testimonial.findMany({
+      where: { deletedAt: null, isActive: true },
+      orderBy: [{ isFeatured: 'desc' }, { position: 'asc' }, { id: 'asc' }],
+      take: Math.min(limit, MAX_TESTIMONIALS),
     });
   },
 
-  /** Every active testimonial (capped); each block then applies its own selection. */
-  testimonials() {
+  testimonialsByIds(ids: string[]) {
+    if (ids.length === 0) return Promise.resolve([]);
+
     return prisma.testimonial.findMany({
-      where: { deletedAt: null, isActive: true },
-      orderBy: [{ isFeatured: 'desc' }, { position: 'asc' }],
-      take: 200,
+      where: { id: { in: ids }, deletedAt: null, isActive: true },
     });
   },
 

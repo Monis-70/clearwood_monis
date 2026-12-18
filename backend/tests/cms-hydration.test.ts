@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 
@@ -6,6 +7,7 @@ import { prisma } from '../src/config/prisma';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
 import { siteSettingsService } from '../src/modules/cms/content.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
+import { browsableWhere } from '../src/repositories/storefront.repository';
 
 import { goLive } from './helpers/livePage';
 import { countQueries } from './helpers/queryCounter';
@@ -565,6 +567,287 @@ describe('one answer for every device (BC-8)', () => {
         data: { isActive: true },
       });
       await catalogCacheService.invalidateCmsBanners();
+    }
+  });
+});
+
+/* ------------------------------------------- each block reads its own selection (A-328) */
+
+const RUN = Date.now().toString(36);
+let pagesMade = 0;
+
+interface Rendered {
+  type: string;
+  data: Record<string, unknown>;
+}
+
+/** A live page holding these blocks in this order (its rows made live, as `goLive` does). */
+async function livePageWith(blocks: { type: string; config: Record<string, unknown> }[]) {
+  pagesMade += 1;
+  const page = await prisma.page.create({
+    data: {
+      slug: `a328-${RUN}-${pagesMade}`,
+      title: `A-328 ${pagesMade}`,
+      status: 'PUBLISHED',
+      publishedAt: new Date(Date.now() - 60_000),
+      blocks: {
+        create: blocks.map((block, position) => ({
+          type: block.type,
+          position,
+          isActive: true,
+          configJson: JSON.stringify(block.config),
+        })),
+      },
+    },
+  });
+  await goLive(page.slug);
+  return page;
+}
+
+const renderBlocks = async (slug: string): Promise<Rendered[]> =>
+  (await pageRendererService.renderPage(slug, { device: 'ALL' })).blocks as Rendered[];
+
+const idsOf = (block: Rendered | undefined, key: string): string[] =>
+  ((block?.data[key] ?? []) as { id: string }[]).map((row) => row.id);
+
+/** Every product a shopper may browse, in id order. */
+const browsableIds = async (): Promise<string[]> =>
+  (
+    await prisma.product.findMany({
+      where: browsableWhere(),
+      select: { id: true },
+      orderBy: { id: 'asc' },
+    })
+  ).map((row) => row.id);
+
+const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/** How many statements of one render read this table (the pricing engine's included). */
+async function readsOf(slug: string, table: string): Promise<number> {
+  const { statements } = await countQueries(() => renderBlocks(slug));
+  return statements.filter((sql) => sql.includes(table)).length;
+}
+
+describe('each block reads its own selection, whatever another block holds (A-328)', () => {
+  it('renders a second collection block whole however many products the first collection holds, in one read', async () => {
+    const products = await browsableIds();
+    // G1: more products than the 64 rows (2 blocks x 8 x 4) two collection blocks used to share.
+    expect(products.length).toBeGreaterThanOrEqual(70);
+
+    // The large collection is the one whose id sorts first: the shared read was ordered by it.
+    const [large, small] = (
+      await Promise.all(
+        ['large', 'small'].map((name) =>
+          prisma.collection.create({
+            data: { slug: `a328-${name}-${RUN}`, name: `A-328 ${name}` },
+          }),
+        ),
+      )
+    ).sort(byId);
+    const many = products.slice(0, 70);
+    const few = products.slice(-3);
+    await prisma.collectionProduct.createMany({
+      data: [
+        ...many.map((productId, position) => ({ collectionId: large!.id, productId, position })),
+        ...few.map((productId, position) => ({ collectionId: small!.id, productId, position })),
+      ],
+    });
+    const block = (collectionId: string) => ({
+      type: 'FEATURED_COLLECTION',
+      config: { collectionId, limit: 8, showViewAll: true },
+    });
+    const both = await livePageWith([block(large!.id), block(small!.id)]);
+    const one = await livePageWith([block(large!.id)]);
+
+    try {
+      const [first, second] = await renderBlocks(both.slug);
+      expect(idsOf(first, 'products')).toEqual(many.slice(0, 8));
+      expect(idsOf(second, 'products')).toEqual(few);
+
+      // One read for the members of every collection on the page, however many blocks name one.
+      const single = await readsOf(one.slug, 'CollectionProduct');
+      expect(single).toBeGreaterThan(0);
+      expect(await readsOf(both.slug, 'CollectionProduct')).toBe(single);
+    } finally {
+      await prisma.page.deleteMany({ where: { id: { in: [both.id, one.id] } } });
+      await prisma.collectionProduct.deleteMany({
+        where: { collectionId: { in: [large!.id, small!.id] } },
+      });
+      await prisma.collection.deleteMany({ where: { id: { in: [large!.id, small!.id] } } });
+    }
+  });
+
+  it('renders a second category grid whole however many products the first category holds, in one read', async () => {
+    const products = await browsableIds();
+    expect(products.length).toBeGreaterThanOrEqual(70);
+
+    const [large, small] = (
+      await Promise.all(
+        ['large', 'small'].map((name) =>
+          prisma.category.create({
+            data: {
+              name: `A-328 ${name}`,
+              slug: `a328-${name}-${RUN}`,
+              path: `a328-${name}-${RUN}`,
+              depth: 0,
+              position: 990,
+            },
+          }),
+        ),
+      )
+    ).sort(byId);
+    const many = products.slice(0, 70);
+    const few = products.slice(-3);
+    await prisma.productCategory.createMany({
+      data: [
+        ...many.map((productId, position) => ({ categoryId: large!.id, productId, position })),
+        ...few.map((productId, position) => ({ categoryId: small!.id, productId, position })),
+      ],
+    });
+    const grid = (categoryId: string) => ({
+      type: 'PRODUCT_GRID',
+      config: { productIds: [], categoryId, limit: 8, columns: 4 },
+    });
+    const both = await livePageWith([grid(large!.id), grid(small!.id)]);
+    const one = await livePageWith([grid(large!.id)]);
+
+    try {
+      const [first, second] = await renderBlocks(both.slug);
+      expect(idsOf(first, 'products')).toEqual(many.slice(0, 8));
+      expect(idsOf(second, 'products')).toEqual(few);
+
+      const single = await readsOf(one.slug, 'ProductCategory');
+      expect(single).toBeGreaterThan(0);
+      expect(await readsOf(both.slug, 'ProductCategory')).toBe(single);
+    } finally {
+      await prisma.page.deleteMany({ where: { id: { in: [both.id, one.id] } } });
+      await prisma.productCategory.deleteMany({
+        where: { categoryId: { in: [large!.id, small!.id] } },
+      });
+      await prisma.category.deleteMany({ where: { id: { in: [large!.id, small!.id] } } });
+    }
+  });
+
+  it('keeps the rule a collection block shows products by: live, not deleted, ACTIVE, in listings', async () => {
+    const picked = (await browsableIds()).slice(0, 15);
+    expect(picked).toHaveLength(15);
+    const originals = await prisma.product.findMany({
+      where: { id: { in: picked } },
+      select: { id: true, status: true, visibility: true, deletedAt: true, publishedAt: true },
+    });
+    // The first five, first by position, each break one condition; the sixth is in listings only.
+    // A product the rule let through would take a place in the block's read and leave it short.
+    const changes: Prisma.ProductUpdateInput[] = [
+      { visibility: 'SEARCH_ONLY' },
+      { visibility: 'HIDDEN' },
+      { status: 'DRAFT' },
+      { deletedAt: new Date() },
+      { publishedAt: new Date(Date.now() + 86_400_000) },
+      { visibility: 'CATALOG_ONLY' },
+    ];
+    const collection = await prisma.collection.create({
+      data: { slug: `a328-rule-${RUN}`, name: 'A-328 rule' },
+    });
+    await prisma.collectionProduct.createMany({
+      data: picked.map((productId, position) => ({
+        collectionId: collection.id,
+        productId,
+        position,
+      })),
+    });
+    const page = await livePageWith([
+      { type: 'FEATURED_COLLECTION', config: { collectionId: collection.id, limit: 8 } },
+    ]);
+
+    try {
+      for (const [index, data] of changes.entries()) {
+        await prisma.product.update({ where: { id: picked[index]! }, data });
+      }
+      const admitted = await prisma.product.findMany({
+        where: { id: { in: picked }, ...browsableWhere() },
+        select: { id: true },
+      });
+
+      expect(admitted.map((row) => row.id).sort()).toEqual(picked.slice(5).sort());
+      expect(idsOf((await renderBlocks(page.slug))[0], 'products')).toEqual(picked.slice(5, 13));
+    } finally {
+      for (const row of originals) {
+        const { id, ...data } = row;
+        await prisma.product.update({ where: { id }, data });
+      }
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.collectionProduct.deleteMany({ where: { collectionId: collection.id } });
+      await prisma.collection.delete({ where: { id: collection.id } });
+    }
+  });
+
+  it('renders a second FAQ accordion whole however many FAQs of another visibility come first', async () => {
+    // Twelve FAQs ahead of three of another visibility: the 2 x 6 rows the two blocks shared.
+    const crowd = await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        prisma.faq.create({
+          data: { question: `A-328 crowd ${index}?`, answer: 'Yes.', visibility: 'GLOBAL' },
+        }),
+      ),
+    );
+    const own: { id: string }[] = [];
+    for (const position of [10, 11, 12]) {
+      own.push(
+        await prisma.faq.create({
+          data: {
+            question: `A-328 own ${position}?`,
+            answer: 'Yes.',
+            visibility: 'CATEGORY',
+            position,
+          },
+        }),
+      );
+    }
+    const accordion = (visibility: string) => ({
+      type: 'FAQ_ACCORDION',
+      config: { faqIds: [], visibility, limit: 6 },
+    });
+    const page = await livePageWith([accordion('GLOBAL'), accordion('CATEGORY')]);
+
+    try {
+      const [global, category] = await renderBlocks(page.slug);
+      expect(idsOf(global, 'faqs')).toHaveLength(6);
+      expect(idsOf(category, 'faqs')).toEqual(own.map((row) => row.id));
+    } finally {
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.faq.deleteMany({
+        where: { id: { in: [...crowd, ...own].map((row) => row.id) } },
+      });
+    }
+  });
+
+  it('renders the testimonials a block names however many others sort before them', async () => {
+    await prisma.testimonial.createMany({
+      data: Array.from({ length: 200 }, (_, index) => ({
+        authorName: `A-328 crowd ${index}`,
+        quote: 'One of many.',
+        isFeatured: true,
+      })),
+    });
+    const named = await prisma.testimonial.create({
+      data: { authorName: 'A-328 named', quote: 'Chosen by name.', position: 999 },
+    });
+    const page = await livePageWith([
+      {
+        type: 'TESTIMONIALS',
+        config: { testimonialIds: [named.id], featuredOnly: true, limit: 6 },
+      },
+      { type: 'TESTIMONIALS', config: { testimonialIds: [], featuredOnly: true, limit: 6 } },
+    ]);
+
+    try {
+      const [chosen, featured] = await renderBlocks(page.slug);
+      expect(idsOf(chosen, 'testimonials')).toEqual([named.id]);
+      // The featured block is unchanged: six of the featured ones, the first by position.
+      expect(idsOf(featured, 'testimonials')).toHaveLength(6);
+    } finally {
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.testimonial.deleteMany({ where: { authorName: { startsWith: 'A-328 ' } } });
     }
   });
 });

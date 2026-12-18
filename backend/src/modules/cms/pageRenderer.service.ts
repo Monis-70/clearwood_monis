@@ -189,14 +189,19 @@ export const pageRendererService = {
     /* Phase 1 — collect what every block wants, before fetching anything. */
     const want = {
       media: new Set<string>(),
+      /** The categories CATEGORY_CIRCLES shows, as rows. */
       categories: new Set<string>(),
+      /** The categories product blocks draw products from (A-328: only these read members). */
+      memberCategories: new Set<string>(),
       collections: new Set<string>(),
       products: new Set<string>(),
       faqs: new Set<string>(),
       faqVisibilities: new Set<string>(),
       brands: new Set<string>(),
       bannerPlacements: new Set<string>(),
-      needsTestimonials: false,
+      /** Testimonials blocks name, and how many the others show from the featured-first order. */
+      testimonialIds: new Set<string>(),
+      testimonialLimit: 0,
       needsStores: false,
       perCollection: 8,
       perCategory: 8,
@@ -232,7 +237,7 @@ export const pageRendererService = {
           if (collectionId) want.collections.add(collectionId);
 
           const categoryId = asString(config.categoryId);
-          if (categoryId) want.categories.add(categoryId);
+          if (categoryId) want.memberCategories.add(categoryId);
 
           want.perCollection = Math.max(want.perCollection, asNumber(config.limit, 8));
           want.perCategory = Math.max(want.perCategory, asNumber(config.limit, 8));
@@ -249,9 +254,14 @@ export const pageRendererService = {
           break;
         }
 
-        case 'TESTIMONIALS':
-          want.needsTestimonials = true;
+        case 'TESTIMONIALS': {
+          const named = asStrings(config.testimonialIds);
+          for (const id of named) want.testimonialIds.add(id);
+          if (named.length === 0) {
+            want.testimonialLimit = Math.max(want.testimonialLimit, asNumber(config.limit, 6));
+          }
           break;
+        }
 
         case 'STORE_LOCATOR':
           want.needsStores = true;
@@ -280,22 +290,25 @@ export const pageRendererService = {
       categoryMembers,
       categoryRows,
       collections,
-      testimonials,
+      firstTestimonials,
+      namedTestimonials,
       stores,
       brands,
       banners,
     ] = await Promise.all([
-      cmsHydrationRepository.collectionMembers([...want.collections], want.perCollection),
-      cmsHydrationRepository.categoryMembers([...want.categories], want.perCategory),
+      cmsHydrationRepository.collectionMembers([...want.collections], want.perCollection, now),
+      cmsHydrationRepository.categoryMembers([...want.memberCategories], want.perCategory, now),
       cmsHydrationRepository.categoriesByIds([...want.categories]),
       cmsHydrationRepository.collectionsByIds([...want.collections]),
-      want.needsTestimonials ? cmsHydrationRepository.testimonials() : Promise.resolve([]),
+      cmsHydrationRepository.testimonials(want.testimonialLimit),
+      cmsHydrationRepository.testimonialsByIds([...want.testimonialIds]),
       want.needsStores ? cmsHydrationRepository.stores() : Promise.resolve([]),
       cmsHydrationRepository.brandsByIds([...want.brands]),
       want.bannerPlacements.size > 0
         ? bannerService.forPlacements([...want.bannerPlacements], device, now)
         : Promise.resolve([]),
     ]);
+    const testimonials = [...firstTestimonials, ...namedTestimonials];
 
     for (const id of [
       ...categoryRows.map((row) => row.iconMediaId),
@@ -474,7 +487,7 @@ export const pageRendererService = {
               ? explicit
                   .map((id) => testimonialById.get(id))
                   .filter((row): row is NonNullable<typeof row> => row !== undefined)
-              : testimonials.filter((row) => config.featuredOnly === false || row.isFeatured);
+              : firstTestimonials.filter((row) => config.featuredOnly === false || row.isFeatured);
 
           data = {
             testimonials: chosen.slice(0, asNumber(config.limit, 6)).map((row) => ({

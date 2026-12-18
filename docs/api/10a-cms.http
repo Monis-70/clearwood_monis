@@ -15,6 +15,12 @@
 GET {{api}}/content/home
 Accept: application/json
 
+### A-328 - each product block shows the first products of its own collection or category, each
+### FAQ accordion the first FAQs of its own visibility, and a testimonials block the testimonials
+### it names, however large another block's collection or visibility is. Still one read per kind.
+GET {{api}}/content/home?device=ALL
+Accept: application/json
+
 ### The same, as a phone. MOBILE_ONLY blocks appear, DESKTOP_ONLY ones do not.
 GET {{api}}/content/home?device=MOBILE
 Accept: application/json
