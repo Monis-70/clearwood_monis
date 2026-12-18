@@ -253,6 +253,43 @@ describe('home page hydration', () => {
     }
   });
 
+  it('drops a countdown deal whose deadline has passed, as the storefront does (class 2, S9)', async () => {
+    const home = await prisma.page.findUniqueOrThrow({ where: { slug: 'home' } });
+    const collection = await prisma.collection.findFirstOrThrow({
+      where: { deletedAt: null, isActive: true },
+    });
+    const deal = (position: number, endsAt: Date) =>
+      prisma.pageBlock.create({
+        data: {
+          pageId: home.id,
+          type: 'COUNTDOWN_DEAL',
+          position,
+          isActive: true,
+          configJson: JSON.stringify({
+            collectionId: collection.id,
+            headline: `Deal ${position}`,
+            endsAt: endsAt.toISOString(),
+            limit: 4,
+          }),
+        },
+      });
+    const over = await deal(903, new Date(Date.now() - 60_000));
+    const running = await deal(904, new Date(Date.now() + 86_400_000));
+
+    try {
+      await goLive('home');
+      const ids = (await pageRendererService.renderHome({ device: 'ALL' })).blocks.map(
+        (block) => block.id,
+      );
+
+      expect(ids).toContain(running.id);
+      expect(ids).not.toContain(over.id);
+    } finally {
+      await prisma.pageBlock.deleteMany({ where: { id: { in: [over.id, running.id] } } });
+      await goLive('home');
+    }
+  });
+
   /** A page written by a newer deployment must not break the storefront after a rollback. */
   it('filters an unknown block type instead of throwing', async () => {
     const home = await prisma.page.findUniqueOrThrow({ where: { slug: 'home' } });

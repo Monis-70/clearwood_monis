@@ -92,6 +92,17 @@ function inWindow(startsAt: Date | null, endsAt: Date | null, now: Date): boolea
   return true;
 }
 
+/**
+ * Class 2 (the Part G sweep, S9) - a COUNTDOWN_DEAL counts down to its own `endsAt`: once that has
+ * passed (or it has none to count to) there is no deal to show, so it leaves the render as an
+ * ended block window does, rather than every client hiding it by its own clock.
+ */
+function dealOver(type: string, config: Record<string, unknown>, now: Date): boolean {
+  if (type !== 'COUNTDOWN_DEAL') return false;
+  const endsAt = typeof config.endsAt === 'string' ? Date.parse(config.endsAt) : Number.NaN;
+  return Number.isNaN(endsAt) || endsAt <= now.getTime();
+}
+
 function matchesDevice(visibility: string, device: ContentDevice): boolean {
   if (visibility === 'ALL' || device === 'ALL') return true;
   return visibility === (device === 'MOBILE' ? 'MOBILE_ONLY' : 'DESKTOP_ONLY');
@@ -168,7 +179,9 @@ export const pageRendererService = {
       .map((block) => ({ block, config: blockConfig.parse(block.configJson, {}) }))
       .filter((entry) => {
         // Filtered, not thrown: a block type this deployment does not know is not an outage.
-        if (isBlockType(entry.block.type)) return true;
+        if (isBlockType(entry.block.type)) {
+          return options.preview || !dealOver(entry.block.type, entry.config, now);
+        }
         logger.warn({ type: entry.block.type }, 'cms: unknown block type filtered out');
         return false;
       });
