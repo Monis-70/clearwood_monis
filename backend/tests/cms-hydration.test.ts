@@ -8,6 +8,7 @@ import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.s
 import { catalogSettingsService } from '../src/modules/catalog-admin/catalogSettings.service';
 import { siteSettingsService } from '../src/modules/cms/content.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
+import { popularityService } from '../src/modules/storefront/popularity.service';
 import { browsableWhere } from '../src/repositories/storefront.repository';
 import { mark } from '../src/utils/uniqueMark';
 
@@ -1183,5 +1184,53 @@ describe("a category circle counts what the category's page lists (A-349 class)"
     // G1: Sofas' page lists its sub-categories' products; it links none itself.
     expect(node!.listingCount).toBeGreaterThan(circle!.productCount);
     expect(circle!.listingCount).toBe(node!.listingCount);
+  });
+});
+
+/* ------------------------- a block by category re-sorts when its page does (A-349, coupled) */
+
+describe('a product block by category re-sorts when popularity does, as its page does (A-349)', () => {
+  it('drops the cached render the daily popularity recompute reorders', async () => {
+    const category = await prisma.category.create({
+      data: {
+        name: 'A-349 popular',
+        slug: `a349-popular-${RUN}`,
+        path: `a349-popular-${RUN}`,
+        position: 992,
+      },
+    });
+    const falling = await freshProduct([category.id]);
+    const rising = await freshProduct([category.id]);
+    // Scored as `falling` first; the week's purchases put `rising` first once recomputed.
+    await prisma.productStat.createMany({
+      data: [
+        { productId: falling, popularityScore: 10 },
+        { productId: rising, popularityScore: 5, purchaseCount: 100 },
+      ],
+    });
+    const page = await livePageWith([
+      { type: 'PRODUCT_GRID', config: { productIds: [], categoryId: category.id, limit: 8 } },
+    ]);
+    // The cached render a shopper is served (per slug, audience and device).
+    const served = async () =>
+      idsOf(
+        (await pageRendererService.renderBySlug(page.slug, { device: 'ALL' }))
+          .blocks[0] as Rendered,
+        'products',
+      );
+
+    try {
+      expect(await served()).toEqual([falling, rising]);
+
+      await popularityService.recomputeScores();
+      const after = await served();
+      const listed = await listedIds(`categorySlug=${category.slug}&limit=8`);
+      expect(listed).toEqual([rising, falling]);
+      expect(after).toEqual(listed);
+    } finally {
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.product.deleteMany({ where: { id: { in: [falling, rising] } } });
+      await prisma.category.delete({ where: { id: category.id } });
+    }
   });
 });

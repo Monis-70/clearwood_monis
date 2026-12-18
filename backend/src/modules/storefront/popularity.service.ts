@@ -3,7 +3,10 @@ import { cache } from '../../container';
 import { productStatRepository } from '../../repositories/searchAnalytics.repository';
 import { searchDocumentRepository } from '../../repositories/searchDocument.repository';
 import { storefrontRepository } from '../../repositories/storefront.repository';
-import { STOREFRONT_CACHE_PREFIXES } from '../catalog-admin/catalogCache.service';
+import {
+  CATALOG_CACHE_PREFIXES,
+  STOREFRONT_CACHE_PREFIXES,
+} from '../catalog-admin/catalogCache.service';
 
 import { settingsService } from './storefrontSettings.service';
 
@@ -21,6 +24,15 @@ const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Stat rows per page when no job gives a batch size (the job's batch bounds every run). */
 const DEFAULT_BATCH = 500;
+
+/**
+ * POPULARITY is a sort key: grids cached under the old scores are in the wrong order, and so are
+ * the CMS pages whose product blocks draw from a category, which list as its page does (A-349).
+ */
+async function dropSortedByPopularity(): Promise<void> {
+  await cache.delByPrefix(STOREFRONT_CACHE_PREFIXES.listing);
+  await cache.delByPrefix(CATALOG_CACHE_PREFIXES.cmsPage);
+}
 
 export const popularityService = {
   isBot(userAgent: string | undefined): boolean {
@@ -97,8 +109,7 @@ export const popularityService = {
       await run.keepAlive?.();
     }
 
-    // POPULARITY is a sort key: grids cached under the old scores are in the wrong order.
-    await cache.delByPrefix(STOREFRONT_CACHE_PREFIXES.listing);
+    await dropSortedByPopularity();
     return { updated };
   },
 
@@ -114,7 +125,7 @@ export const popularityService = {
       await productStatRepository.setScore(id, 0, new Date());
       created += 1;
     }
-    if (created > 0) await cache.delByPrefix(STOREFRONT_CACHE_PREFIXES.listing);
+    if (created > 0) await dropSortedByPopularity();
     return created;
   },
 };
