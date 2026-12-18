@@ -124,6 +124,11 @@ function faqCategoryNotFound(id: string): AppError {
   return AppError.notFound('FAQ category not found', { id, field: 'faqCategoryId' });
 }
 
+/** A-279's sibling: a help category's parent that is deleted or was never made, on its field. */
+function parentCategoryGone(parentId: string): AppError {
+  return AppError.notFound('Parent help category not found', { parentId, field: 'parentId' });
+}
+
 export const faqService = {
   /* --------------------------------------------------------- categories */
 
@@ -374,9 +379,7 @@ export const helpService = {
           : null
         : null;
 
-      if (input.parentId && !parent) {
-        throw AppError.notFound('Parent help category not found', { parentId: input.parentId });
-      }
+      if (input.parentId && !parent) throw parentCategoryGone(input.parentId);
 
       const depth = depthFor(parent?.depth ?? null);
       if (depth > MAX_HELP_DEPTH) {
@@ -433,7 +436,7 @@ export const helpService = {
           // S3 - share-locked to the commit, as on create: a parent being deleted is waited for,
           // then refused (404), and a parent that never existed never reaches its foreign key.
           if (newParentId && !(await helpRepository.lockCategory(newParentId, 'share', tx))) {
-            throw AppError.notFound('Parent help category not found', { parentId: newParentId });
+            throw parentCategoryGone(newParentId);
           }
           await helpRepository.updateCategory(id, { parentId: newParentId }, tx);
         }

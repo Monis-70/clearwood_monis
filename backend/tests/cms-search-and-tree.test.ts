@@ -415,13 +415,19 @@ describe('help categories can be re-parented', () => {
         'VALIDATION_ERROR',
         (mover) => ({ slug: mover.slug, depth: 3, maxDepth: 2, field: 'parentId' }),
       ],
-      ['under a deleted category', () => gone.id, 404, 'NOT_FOUND', () => ({ parentId: gone.id })],
+      [
+        'under a deleted category',
+        () => gone.id,
+        404,
+        'NOT_FOUND',
+        () => ({ parentId: gone.id, field: 'parentId' }),
+      ],
       [
         'under a category never made',
         () => missing,
         404,
         'NOT_FOUND',
-        () => ({ parentId: missing }),
+        () => ({ parentId: missing, field: 'parentId' }),
       ],
       [
         'under its own sub-category',
@@ -829,7 +835,7 @@ describe('a help category deleted while something is put in it (S3)', () => {
         status: 404,
         code: 'NOT_FOUND',
         message: 'Parent help category not found',
-        details: { parentId: doomed.id },
+        details: { parentId: doomed.id, field: 'parentId' },
       },
     });
     expect(await article).toEqual({
@@ -1017,7 +1023,7 @@ describe('a help category deleted while something is put in it (S3)', () => {
         status: 404,
         code: 'NOT_FOUND',
         message: 'Parent help category not found',
-        details: { parentId: doomed.id },
+        details: { parentId: doomed.id, field: 'parentId' },
       },
     });
     expect(await movingArticle).toEqual({

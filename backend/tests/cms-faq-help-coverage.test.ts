@@ -613,7 +613,7 @@ describe('help categories', () => {
         404,
         'NOT_FOUND',
       ),
-    ).toEqual({ parentId: missing });
+    ).toEqual({ parentId: missing, field: 'parentId' });
 
     const root = await create('Care', 'cov-care');
     const child = await create('Wood', 'cov-wood', root.id);
@@ -733,7 +733,7 @@ describe('help categories', () => {
         404,
         'NOT_FOUND',
       ),
-    ).toEqual({ parentId: gone.id });
+    ).toEqual({ parentId: gone.id, field: 'parentId' });
 
     expect(
       await prisma.helpCategory.findUniqueOrThrow({ where: { id: staying.id } }),
