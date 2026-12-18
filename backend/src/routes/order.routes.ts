@@ -1022,9 +1022,10 @@ registry.registerPath({
     '(OTP_CEILING_REACHED: `destination`, `sent`, `ceiling`), only to staff holding ' +
     '`order.customer.read`. `total` counts every entry the caller sees. A-210: each of ' +
     '`refunds` carries `allowedActions`, as the order detail\u2019s refunds do. A-318: ' +
-    '`refunds`, `reversals`, `transfers`, `webhooks` and `orders` each carry their latest 200; ' +
-    '`counts` says beside each how many entries it has in all (`total`) and whether it is cut ' +
-    '(`truncated`), and `total` counts the entries past a cap too.',
+    '`refunds`, `reversals`, `transfers`, `webhooks` and `orders` each carry their latest 200, ' +
+    '`stock` the oldest 100 of each of its two kinds, `outbox` and `signIns` their latest 100 and ' +
+    '`oneTimeCodes` the busiest 100; `counts` says beside each how many entries it has in all ' +
+    '(`total`) and whether it is cut (`truncated`), and `total` counts the entries past a cap too.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

@@ -9,6 +9,7 @@ import { env, otpDevCodeEnabled } from '../../config/env';
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { otpSender } from '../../container';
+import type { CappedRows } from '../../repositories/helpers';
 import {
   otpChallengeRepository,
   otpSendGuardRepository,
@@ -78,16 +79,17 @@ export const otpService = {
 
   /**
    * A-020: OTP_CEILING_REACHED entries of the attention queue - every number or address sent
-   * OTP_DESTINATION_MAX_PER_HOUR codes or more in the last hour, the busiest first.
+   * OTP_DESTINATION_MAX_PER_HOUR codes or more in the last hour, the busiest ATTENTION_MAX, and
+   * how many there are in all (A-318's class).
    */
-  async attention(): Promise<PaymentAttentionOtpDto[]> {
+  async attention(): Promise<CappedRows<PaymentAttentionOtpDto>> {
     const ceiling = env.OTP_DESTINATION_MAX_PER_HOUR;
     const busy = await otpChallengeRepository.busyDestinations(
       new Date(Date.now() - HOUR_MS),
       ceiling,
       ATTENTION_MAX,
     );
-    return busy.map(({ destination, sent }) => ({
+    const rows = busy.rows.map(({ destination, sent }) => ({
       kind: 'OTP_CEILING_REACHED' as const,
       orderId: null,
       orderNumber: null,
@@ -102,6 +104,7 @@ export const otpService = {
       sent,
       ceiling,
     }));
+    return { rows, total: busy.total };
   },
 
   async issue(input: {

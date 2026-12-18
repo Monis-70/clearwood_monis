@@ -688,6 +688,18 @@ export const orderSequenceRepository = {
 
 /* ------------------------------------------------------- stock reservations */
 
+/** A-010 — the holds of orders in `statuses` (their stock never became a sale). */
+const heldForOrdersWhere = (statuses: string[]): Prisma.StockReservationWhereInput => ({
+  status: 'RESERVED',
+  order: { status: { in: statuses } },
+});
+
+/** A-010 — consumptions that recorded no stock movement. */
+const CONSUMED_WITHOUT_LEDGER: Prisma.StockReservationWhereInput = {
+  status: 'CONSUMED',
+  inventoryLedgerIdOnConsume: null,
+};
+
 export const stockReservationRepository = {
   createMany(
     rows: Prisma.StockReservationUncheckedCreateInput[],
@@ -752,21 +764,31 @@ export const stockReservationRepository = {
   /** A-010 — holds an order in one of `statuses` still keeps: its stock never became a sale. */
   heldForOrdersIn(statuses: string[], limit = 100) {
     return prisma.stockReservation.findMany({
-      where: { status: 'RESERVED', order: { status: { in: statuses } } },
+      where: heldForOrdersWhere(statuses),
       include: { order: { select: { orderNumber: true, status: true } } },
       orderBy: { reservedAt: 'asc' },
       take: limit,
     });
   },
 
+  /** A-318's class - how many holds `heldForOrdersIn` would find, whatever its `limit`. */
+  countHeldForOrdersIn(statuses: string[]): Promise<number> {
+    return prisma.stockReservation.count({ where: heldForOrdersWhere(statuses) });
+  },
+
   /** A-010 — consumptions that recorded no stock movement. */
   consumedWithoutLedger(limit = 100) {
     return prisma.stockReservation.findMany({
-      where: { status: 'CONSUMED', inventoryLedgerIdOnConsume: null },
+      where: CONSUMED_WITHOUT_LEDGER,
       include: { order: { select: { orderNumber: true, status: true } } },
       orderBy: { reservedAt: 'asc' },
       take: limit,
     });
+  },
+
+  /** A-318's class - how many consumptions `consumedWithoutLedger` would find, whatever its `limit`. */
+  countConsumedWithoutLedger(): Promise<number> {
+    return prisma.stockReservation.count({ where: CONSUMED_WITHOUT_LEDGER });
   },
 
   /**

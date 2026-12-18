@@ -13,7 +13,7 @@ import { clip } from '../../db/columnSizes';
 import { clientKey } from '../../middleware/rateLimitKeys';
 import { adminUserRepository } from '../../repositories/adminUser.repository';
 import { customerRepository } from '../../repositories/customer.repository';
-import type { PageResult } from '../../repositories/helpers';
+import type { CappedRows, PageResult } from '../../repositories/helpers';
 import {
   alarmRealm,
   signInThrottleRepository,
@@ -363,12 +363,17 @@ export const signInThrottleService = {
 
   /**
    * SIGN_IN_MANY_CLIENTS entries of the attention queue: alarms of accounts in `realms` (those the
-   * viewer may read) sounded within LOGIN_THROTTLE_DECAY_HOURS, the latest first.
+   * viewer may read) sounded within LOGIN_THROTTLE_DECAY_HOURS, the latest ATTENTION_MAX, and how
+   * many there are in all (A-318's class).
    */
-  async attention(realms: readonly AuthRealm[]): Promise<PaymentAttentionSignInDto[]> {
-    if (realms.length === 0) return [];
+  async attention(realms: readonly AuthRealm[]): Promise<CappedRows<PaymentAttentionSignInDto>> {
+    if (realms.length === 0) return { rows: [], total: 0 };
     const since = new Date(clock.now().getTime() - env.LOGIN_THROTTLE_DECAY_HOURS * 3_600_000);
-    const alarms = await signInThrottleRepository.alarmsSince(realms, since, ATTENTION_MAX);
+    const { rows: alarms, total } = await signInThrottleRepository.alarmsSince(
+      realms,
+      since,
+      ATTENTION_MAX,
+    );
 
     const names = new Map<string, string | null>();
     for (const realm of realms) {
@@ -380,7 +385,7 @@ export const signInThrottleService = {
       }
     }
 
-    return alarms.map((alarm) => {
+    const rows = alarms.map((alarm) => {
       const realm: AuthRealm = alarm.realm === alarmRealm('ADMIN') ? 'ADMIN' : 'CUSTOMER';
       const account = names.get(`${realm}:${alarm.accountKey}`) ?? null;
       const name =
@@ -398,5 +403,6 @@ export const signInThrottleService = {
         raisedAt: (alarm.lastFailureAt ?? since).toISOString(),
       };
     });
+    return { rows, total };
   },
 };

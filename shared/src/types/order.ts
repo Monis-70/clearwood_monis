@@ -771,16 +771,23 @@ export interface PaymentAttentionCountDto {
 }
 
 /**
- * A-318: beside each list read 200 at a time, how many entries it has in all and whether it is
- * cut. Each carries the latest 200: `refunds`, `transfers` and `orders` by when they last changed,
- * `reversals` by when they were made, `webhooks` by when they were received.
+ * A-318: beside each list that stops at a cap, how many entries it has in all and whether it is
+ * cut. `refunds`, `reversals`, `transfers`, `webhooks` and `orders` carry their latest 200:
+ * `refunds`, `transfers` and `orders` by when they last changed, `reversals` by when they were
+ * made, `webhooks` by when they were received. `stock` carries the oldest 100 of each of its two
+ * kinds (by when the stock was held), `outbox` the latest 100 to fail, `signIns` the latest 100
+ * alarms and `oneTimeCodes` the busiest 100 numbers and addresses.
  */
 export interface PaymentAttentionCountsDto {
   refunds: PaymentAttentionCountDto;
   reversals: PaymentAttentionCountDto;
+  stock: PaymentAttentionCountDto;
   transfers: PaymentAttentionCountDto;
   webhooks: PaymentAttentionCountDto;
   orders: PaymentAttentionCountDto;
+  outbox: PaymentAttentionCountDto;
+  signIns: PaymentAttentionCountDto;
+  oneTimeCodes: PaymentAttentionCountDto;
 }
 
 /** `GET /api/v1/admin/payments/attention` (BC-40). */

@@ -854,6 +854,7 @@ describe('the attention queue lists an entry only to staff who may read its acco
   interface Queue {
     signIns: { realm: string; accountId: string }[];
     oneTimeCodes: { destination: string }[];
+    counts: Record<string, { total: number; truncated: boolean }>;
     total: number;
     [kind: string]: unknown;
   }
@@ -883,9 +884,17 @@ describe('the attention queue lists an entry only to staff who may read its acco
 
   const ofRealm = (queue: Queue, realm: string) =>
     queue.signIns.filter((entry) => entry.realm === realm);
-  /** Everything but the entries this rule is about. */
-  const rest = ({ signIns: _signIns, oneTimeCodes: _codes, total: _total, ...others }: Queue) =>
-    others;
+  /** Everything but the entries this rule is about, and their counts (A-318). */
+  const rest = ({
+    signIns: _signIns,
+    oneTimeCodes: _codes,
+    total: _total,
+    counts,
+    ...others
+  }: Queue) => {
+    const { signIns: _signInCount, oneTimeCodes: _codeCount, ...lists } = counts;
+    return { ...others, counts: lists };
+  };
 
   it("lists an admin's alarm to system.user.read, a customer's and a number to order.customer.read", async () => {
     const now = new Date();
@@ -938,6 +947,15 @@ describe('the attention queue lists an entry only to staff who may read its acco
     for (const viewer of [customers, users, refundsOnly]) {
       expect(rest(viewer)).toEqual(rest(all));
     }
+    // A-318: the counts are as narrow as the lists - nobody is told how many they may not read.
+    for (const viewer of [all, customers, users, refundsOnly]) {
+      expect(viewer.counts.signIns).toEqual({ total: viewer.signIns.length, truncated: false });
+      expect(viewer.counts.oneTimeCodes).toEqual({
+        total: viewer.oneTimeCodes.length,
+        truncated: false,
+      });
+    }
+    expect(all.signIns.length).toBeGreaterThanOrEqual(2);
   }, 60_000);
 });
 

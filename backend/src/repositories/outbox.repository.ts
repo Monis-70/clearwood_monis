@@ -2,6 +2,8 @@ import { Prisma } from '@prisma/client';
 
 import { prisma } from '../config/prisma';
 
+import { cappedRows } from './helpers';
+
 /**
  * R1 - `OutboxEvent`, the transactional outbox (A-129; `events/outbox.ts` writes it,
  * `events/outboxDelivery.ts` delivers it).
@@ -180,22 +182,27 @@ export const outboxRepository = {
 
   /**
    * The newest DEAD rows, for the attention queue. A DEAD row's `nextAttemptAt` is when its last
-   * attempt failed, so the claim's (status, nextAttemptAt) index serves this read as well.
+   * attempt failed, so the claim's (status, nextAttemptAt) index serves this read as well. Beside
+   * them, how many there are in all (A-318's class).
    */
   dead(limit: number) {
-    return prisma.outboxEvent.findMany({
-      where: { status: 'DEAD' },
-      orderBy: [{ nextAttemptAt: 'desc' }, { id: 'desc' }],
-      take: limit,
-      select: {
-        id: true,
-        topic: true,
-        aggregateType: true,
-        aggregateId: true,
-        attempts: true,
-        lastError: true,
-        nextAttemptAt: true,
-      },
-    });
+    const where: Prisma.OutboxEventWhereInput = { status: 'DEAD' };
+    return cappedRows(
+      prisma.outboxEvent.findMany({
+        where,
+        orderBy: [{ nextAttemptAt: 'desc' }, { id: 'desc' }],
+        take: limit,
+        select: {
+          id: true,
+          topic: true,
+          aggregateType: true,
+          aggregateId: true,
+          attempts: true,
+          lastError: true,
+          nextAttemptAt: true,
+        },
+      }),
+      prisma.outboxEvent.count({ where }),
+    );
   },
 };

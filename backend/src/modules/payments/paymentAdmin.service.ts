@@ -302,8 +302,8 @@ export const paymentAdminService = {
    * background updates that failed on every attempt (A-129); and, with no order, accounts failing
    * to sign in from many clients and numbers at the ceiling of one-time codes (A-020) - each only
    * to a `viewer` who may read that account or customer, and `total` counts what the viewer sees.
-   * A-318: a list read 200 at a time says beside it (`counts`) how many entries it has in all and
-   * whether it is cut, and `total` counts those past the cap too.
+   * A-318: a list that stops at a cap (200 or 100) says beside it (`counts`) how many entries it
+   * has in all and whether it is cut, and `total` counts those past the cap too.
    */
   async needsAttention(viewer: AttentionViewer): Promise<PaymentAttentionDto> {
     const now = Date.now();
@@ -316,19 +316,23 @@ export const paymentAdminService = {
       reversalsRead,
       unsold,
       unrecorded,
+      stockHeld,
+      stockUnrecorded,
       legsRead,
       eventsRead,
       followUpsRead,
       uncollected,
-      dead,
-      signIns,
-      oneTimeCodes,
+      deadRead,
+      signInsRead,
+      oneTimeCodesRead,
     ] = await Promise.all([
       refundRepository.needsAttention(cutoff),
       transferReversalRepository.needsAttention(),
       // A-010 — stock a confirmed order never took off, and consumptions with no ledger row.
       stockReservationRepository.heldForOrdersIn(COMMITTED_STATUSES),
       stockReservationRepository.consumedWithoutLedger(),
+      stockReservationRepository.countHeldForOrdersIn(COMMITTED_STATUSES),
+      stockReservationRepository.countConsumedWithoutLedger(),
       paymentTransferRepository.needsAttention(new Date(now - TRANSFER_SILENCE_MS)),
       webhookEventRepository.exhausted('RAZORPAY', env.WEBHOOK_MAX_ATTEMPTS),
       orderRepository.followUpsFailing(FOLLOW_UP_ATTENTION_ATTEMPTS),
@@ -342,20 +346,26 @@ export const paymentAdminService = {
       // A-020 (D5) - accounts failing to sign in from many clients, and numbers at the ceiling
       // of one-time codes: only those the viewer may read.
       signInThrottleService.attention(scope.realms),
-      scope.destinations ? otpService.attention() : [],
+      scope.destinations ? otpService.attention() : { rows: [], total: 0 },
     ]);
     const refunds = refundsRead.rows;
     const reversals = reversalsRead.rows;
     const legs = legsRead.rows;
     const events = eventsRead.rows;
     const followUps = followUpsRead.rows;
+    const dead = deadRead.rows;
 
     const counts: PaymentAttentionCountsDto = {
       refunds: countOf(refundsRead),
       reversals: countOf(reversalsRead),
+      // Two reads of 100: the list is cut when either is.
+      stock: countOf({ rows: [...unsold, ...unrecorded], total: stockHeld + stockUnrecorded }),
       transfers: countOf(legsRead),
       webhooks: countOf(eventsRead),
       orders: countOf(followUpsRead),
+      outbox: countOf(deadRead),
+      signIns: countOf(signInsRead),
+      oneTimeCodes: countOf(oneTimeCodesRead),
     };
 
     const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {
@@ -542,8 +552,8 @@ export const paymentAdminService = {
           canRetry: false,
         };
       }),
-      signIns,
-      oneTimeCodes,
+      signIns: signInsRead.rows,
+      oneTimeCodes: oneTimeCodesRead.rows,
     };
 
     // A-318 - a capped list counts every entry it has, listed or not.

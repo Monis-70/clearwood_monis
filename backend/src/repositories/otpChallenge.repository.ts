@@ -4,6 +4,8 @@ import type { OtpPurpose, PrincipalType, TokenPurpose } from '@shared/enums';
 
 import { prisma } from '../config/prisma';
 
+import { cappedRows, type CappedRows } from './helpers';
+
 type Db = Prisma.TransactionClient | typeof prisma;
 
 /** The codes of the last hour each send budget counts (A-020). */
@@ -56,23 +58,35 @@ export const otpChallengeRepository = {
   },
 
   /**
-   * A-020: destinations sent at least `ceiling` codes since `since`, the busiest first. `expiresAt`
-   * is never before `createdAt`, so its index bounds the scan to codes of the last hour and later.
+   * A-020: destinations sent at least `ceiling` codes since `since`, the busiest `take`, and how
+   * many there are in all (A-318's class). `expiresAt` is never before `createdAt`, so its index
+   * bounds the scan to codes of the last hour and later.
    */
   async busyDestinations(
     since: Date,
     ceiling: number,
     take: number,
-  ): Promise<{ destination: string; sent: number }[]> {
-    const rows = await prisma.$queryRaw<{ destination: string; sent: bigint | number }[]>`
-      SELECT destination, COUNT(*) AS sent
-      FROM OtpChallenge
-      WHERE expiresAt >= ${since} AND createdAt >= ${since}
-      GROUP BY destination
-      HAVING COUNT(*) >= ${ceiling}
-      ORDER BY sent DESC, destination ASC
-      LIMIT ${take}`;
-    return rows.map((row) => ({ destination: row.destination, sent: Number(row.sent) }));
+  ): Promise<CappedRows<{ destination: string; sent: number }>> {
+    return cappedRows(
+      prisma.$queryRaw<{ destination: string; sent: bigint | number }[]>`
+        SELECT destination, COUNT(*) AS sent
+        FROM OtpChallenge
+        WHERE expiresAt >= ${since} AND createdAt >= ${since}
+        GROUP BY destination
+        HAVING COUNT(*) >= ${ceiling}
+        ORDER BY sent DESC, destination ASC
+        LIMIT ${take}`.then((rows) =>
+        rows.map((row) => ({ destination: row.destination, sent: Number(row.sent) })),
+      ),
+      prisma.$queryRaw<{ busy: bigint | number }[]>`
+        SELECT COUNT(*) AS busy FROM (
+          SELECT destination
+          FROM OtpChallenge
+          WHERE expiresAt >= ${since} AND createdAt >= ${since}
+          GROUP BY destination
+          HAVING COUNT(*) >= ${ceiling}
+        ) AS at_ceiling`.then((rows) => Number(rows[0]?.busy ?? 0)),
+    );
   },
 
   create(data: Prisma.OtpChallengeUncheckedCreateInput, db: Db = prisma): Promise<OtpChallenge> {

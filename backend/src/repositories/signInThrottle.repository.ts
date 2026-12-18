@@ -4,7 +4,14 @@ import type { SignInThrottleListQuery } from '@shared/schemas/auth';
 
 import { prisma } from '../config/prisma';
 
-import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
+import {
+  cappedRows,
+  orderBy,
+  pageResult,
+  skipTake,
+  type CappedRows,
+  type PageResult,
+} from './helpers';
 
 /**
  * R1 - `SignInThrottle` (A-020, lead decision D5): one row per realm, account and client.
@@ -236,22 +243,28 @@ export const signInThrottleRepository = {
 
   /**
    * Accounts whose alarm sounded since `since` in `realms` (ADMIN, CUSTOMER), the latest first
-   * (the attention queue).
+   * (the attention queue), and how many there are in all (A-318's class).
    */
   alarmsSince(
     realms: readonly string[],
     since: Date,
     take: number,
-  ): Promise<Pick<SignInThrottle, 'realm' | 'accountKey' | 'failures' | 'lastFailureAt'>[]> {
-    return prisma.signInThrottle.findMany({
-      where: {
-        realm: { in: realms.map(alarmRealm) },
-        lastFailureAt: { gte: since },
-      },
-      select: { realm: true, accountKey: true, failures: true, lastFailureAt: true },
-      orderBy: [{ lastFailureAt: 'desc' }, { id: 'asc' }],
-      take,
-    });
+  ): Promise<
+    CappedRows<Pick<SignInThrottle, 'realm' | 'accountKey' | 'failures' | 'lastFailureAt'>>
+  > {
+    const where: Prisma.SignInThrottleWhereInput = {
+      realm: { in: realms.map(alarmRealm) },
+      lastFailureAt: { gte: since },
+    };
+    return cappedRows(
+      prisma.signInThrottle.findMany({
+        where,
+        select: { realm: true, accountKey: true, failures: true, lastFailureAt: true },
+        orderBy: [{ lastFailureAt: 'desc' }, { id: 'asc' }],
+        take,
+      }),
+      prisma.signInThrottle.count({ where }),
+    );
   },
 
   /** What staff call the accounts: an admin's email; a customer's email, else phone. */

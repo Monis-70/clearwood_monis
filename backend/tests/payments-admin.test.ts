@@ -697,4 +697,92 @@ describe('the needs-attention queue past its caps (A-318)', () => {
     );
     expect(after.total).toBe(before.total + CAPPED.length * PAST);
   });
+
+  it('says the same of the lists read 100 at a time: stock, background updates, sign-ins and one-time codes (the class)', async () => {
+    const LISTS = ['stock', 'outbox', 'signIns', 'oneTimeCodes'] as const;
+    type Lists = Record<(typeof LISTS)[number], unknown[]> & {
+      counts?: Record<string, Count>;
+      total: number;
+    };
+    const past = 101;
+    const tag = `cap100-${TAG}`;
+    const many = <T>(count: number, make: (index: number) => T): T[] =>
+      Array.from({ length: count }, (_, index) => make(index));
+    const now = new Date();
+    const order = await prisma.order.create({
+      data: {
+        orderNumber: `CW-${tag}`,
+        status: 'CONFIRMED',
+        placeOfSupply: 'KA',
+        sellerStateCode: 'KA',
+        subtotalPaise: 100,
+        discountPaise: 0,
+        shippingPaise: 0,
+        taxPaise: 0,
+        grandTotalPaise: 100,
+        breakdownJson: '{}',
+        pricingEngineVersion: 'a-318',
+        pricingContextHash: '0'.repeat(64),
+      },
+    });
+
+    const before = dataOf<Lists>(await as(superAdmin).get('/attention'));
+    for (const list of LISTS) expect(before[list].length, list).toBeLessThan(100);
+
+    // 101 holds a confirmed order never took off, background updates out of attempts, accounts
+    // failing from many clients, and numbers sent the hourly ceiling of codes.
+    await prisma.stockReservation.createMany({
+      data: many(past, () => ({
+        orderId: order.id,
+        variantId: `variant-${tag}`,
+        qty: 1,
+        status: 'RESERVED',
+        expiresAt: new Date(now.getTime() + 60 * 60_000),
+      })),
+    });
+    await prisma.outboxEvent.createMany({
+      data: many(past, (index) => ({
+        topic: 'product.changed',
+        aggregateType: 'Product',
+        aggregateId: `product-${tag}-${index}`,
+        payloadJson: '{}',
+        dedupeKey: `a318:${tag}:${index}`,
+        status: 'DEAD',
+        attempts: 5,
+        lastError: 'A-318',
+      })),
+    });
+    await prisma.signInThrottle.createMany({
+      data: many(past, (index) => ({
+        realm: 'ADMIN:ALARM',
+        accountKey: `admin-${tag}-${index}`,
+        clientHash: '*',
+        clientLabel: 'many clients',
+        failures: env.LOGIN_ALARM_CLIENTS + 1,
+        level: 1,
+        lastFailureAt: now,
+      })),
+    });
+    const ceiling = env.OTP_DESTINATION_MAX_PER_HOUR;
+    await prisma.otpChallenge.createMany({
+      data: many(past * ceiling, (index) => ({
+        channel: 'EMAIL',
+        purpose: 'LOGIN',
+        destination: `otp-${tag}-${Math.floor(index / ceiling)}@clearwood.test`,
+        codeHash: '0'.repeat(64),
+        expiresAt: new Date(now.getTime() + 10 * 60_000),
+      })),
+    });
+
+    const after = dataOf<Lists>(await as(superAdmin).get('/attention'));
+    expect(after.outbox).toHaveLength(100);
+    expect(after.signIns).toHaveLength(100);
+    expect(after.oneTimeCodes).toHaveLength(100);
+    expect(after.counts).toMatchObject(
+      Object.fromEntries(
+        LISTS.map((list) => [list, { total: before[list].length + past, truncated: true }]),
+      ),
+    );
+    expect(after.total).toBe(before.total + LISTS.length * past);
+  });
 });
