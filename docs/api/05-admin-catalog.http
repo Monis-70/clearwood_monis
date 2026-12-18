@@ -259,6 +259,11 @@ X-CSRF-Token: {{csrf}}
 ### before it is an error answer (503 with Retry-After when the database is unavailable, else 500),
 ### never a header-only file; a failure after it cuts the connection, so the download is visibly
 ### incomplete rather than a short file answered 200.
+### A-319: never cut at EXPORT_MAX_ROWS (50,000): an export that would carry more (no `limit`, or
+### one above the cap) is refused before anything is sent, 422 EXPORT_TOO_LARGE with
+### details { cap, matched }, counted with this export's own filters (q, status, brandId,
+### categoryId, includeDeleted): narrow them and export again. A `limit` within the cap is the cut
+### asked for. A refusal writes no file and records no export.
 GET {{api}}/admin/catalog/export/PRODUCT?format=csv
 
 ### 25a. Export price rules (a rule on an option names its value and, last, its attribute)

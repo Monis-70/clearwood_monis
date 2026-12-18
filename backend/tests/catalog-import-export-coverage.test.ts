@@ -591,12 +591,60 @@ describe('catalog exports', () => {
     expect(records.some((record) => record.variantSku === sku.a3)).toBe(false);
   });
 
-  it('caps an export at EXPORT_MAX_ROWS, whatever limit is asked for', async () => {
+  it('refuses an export past EXPORT_MAX_ROWS before the first byte, counted by its own filters (A-319)', async () => {
+    // Each request names itself, so its audit row (or none) is found whatever else is written.
+    const named = (label: string) => `a319-${label}-${tag}`;
+    const auditedAs = (requestId: string) =>
+      prisma.auditLog.count({ where: { action: 'EXPORT', entity: 'Catalog', requestId } });
+    const download = (
+      entity: ImportEntity,
+      query: Record<string, string | number>,
+      requestId: string,
+    ) =>
+      request(app)
+        .get(`${API}/admin/catalog/export/${entity}`)
+        .query(query)
+        .set('Cookie', manager.header)
+        .set('X-Request-Id', requestId);
+    const live = await prisma.category.count({ where: { deletedAt: null } });
+    expect(live).toBeGreaterThan(2);
+
     const cap = env.EXPORT_MAX_ROWS;
     (env as { EXPORT_MAX_ROWS: number }).EXPORT_MAX_ROWS = 2;
     try {
-      const capped = await exported('CATEGORY', { limit: 50 });
-      expect(capped.records).toHaveLength(2);
+      // Asked for nothing, or for more than the cap: no file, the reason and the numbers.
+      const refusals = [
+        { entity: 'CATEGORY', query: {}, id: named('all') },
+        { entity: 'CATEGORY', query: { limit: 50 }, id: named('limit') },
+      ] as const;
+      for (const { entity, query, id } of refusals) {
+        const refused = await download(entity, query, id);
+        expect(refused.status, String(refused.text).slice(0, 300)).toBe(422);
+        expect(refused.headers['content-type']).toContain('application/json');
+        expect(refused.headers['content-disposition']).toBeUndefined();
+        expect(refused.body.error).toMatchObject({
+          code: 'EXPORT_TOO_LARGE',
+          message: `This export matches ${live} rows, more than the 2 one export may hold. Narrow it with a filter (a status, a date range or a search) and export again.`,
+          details: { cap: 2, matched: live },
+        });
+      }
+      // The export's own filters are counted: three of this test's products with the deleted one.
+      const q = `IX-EXP-${TAG}`;
+      const three = await download('PRODUCT', { q, includeDeleted: 'true' }, named('three'));
+      expect(three.status, String(three.text).slice(0, 300)).toBe(422);
+      expect(three.body.error.details).toEqual({ cap: 2, matched: 3 });
+
+      // Two live ones fit, audited as an export; a `limit` within the cap is the cut asked for.
+      const two = await download('PRODUCT', { q }, named('two'));
+      expect(two.status).toBe(200);
+      expect((parse(two.text.replace('\uFEFF', '')) as string[][]).slice(1)).toHaveLength(2);
+      expect((await exported('CATEGORY', { limit: 2 })).records).toHaveLength(2);
+      await vi.waitFor(async () => expect(await auditedAs(named('two'))).toBe(1));
+
+      // A refusal is not an export: nothing is recorded as exported.
+      for (const id of [...refusals.map((refusal) => refusal.id), named('three')]) {
+        expect(await auditedAs(id), id).toBe(0);
+      }
     } finally {
       (env as { EXPORT_MAX_ROWS: number }).EXPORT_MAX_ROWS = cap;
     }

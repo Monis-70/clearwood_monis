@@ -284,6 +284,10 @@ const envSchema = z
     VARIANT_MATRIX_MAX: z.coerce.number().int().min(1).max(5_000).default(200),
     IMPORT_MAX_ROWS: z.coerce.number().int().min(1).max(1_000_000).default(20_000),
     IMPORT_CHUNK_SIZE: z.coerce.number().int().min(1).max(1_000).default(100),
+    /**
+     * A-319: the most rows one catalog export may write. One that would carry more is refused
+     * (422 EXPORT_TOO_LARGE) before anything is sent, never cut short.
+     */
     EXPORT_MAX_ROWS: z.coerce.number().int().min(1).max(1_000_000).default(50_000),
     /**
      * A-150 / A-113: the rows a CSV export reads at a time - the first batch before anything is

@@ -828,6 +828,9 @@ registry.registerPath({
   summary: 'Stream a CSV export (formula-injection safe)',
   description:
     'Read EXPORT_BATCH_ROWS rows at a time, at most `limit` and never more than EXPORT_MAX_ROWS. ' +
+    'A-319: an export that would carry more than EXPORT_MAX_ROWS rows (no `limit`, or one above ' +
+    'the cap) is refused before anything is sent: 422 EXPORT_TOO_LARGE with `details { cap, ' +
+    'matched }`, counted with the export\u2019s own filters - narrow them and export again. ' +
     'A-150: the first batch is read before the download starts, so a failure before it is an ' +
     'error answer (503 SERVICE_UNAVAILABLE with Retry-After, else 500), never a header-only ' +
     'file; a failure after it cuts the connection, so the download is visibly incomplete.',
@@ -837,6 +840,7 @@ registry.registerPath({
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,
+    422: jsonContent(errorBodySchema, 'VALIDATION_ERROR, or EXPORT_TOO_LARGE { cap, matched }'),
     503: jsonContent(errorBodySchema, 'SERVICE_UNAVAILABLE (Retry-After): nothing was sent'),
   },
 });

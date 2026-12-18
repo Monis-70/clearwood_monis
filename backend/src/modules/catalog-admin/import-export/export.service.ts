@@ -6,7 +6,11 @@ import { istDateString } from '@shared/time';
 
 import { env } from '../../../config/env';
 import { prisma } from '../../../config/prisma';
-import { notDeleted } from '../../../repositories/helpers';
+import {
+  catalogExportRepository,
+  catalogExportWhere,
+} from '../../../repositories/catalogExport.repository';
+import { exportTooLarge } from '../../../services/recordExport.service';
 import { clock } from '../../../utils/clock';
 
 import { csvRow, paiseToCsv } from './csv';
@@ -118,10 +122,20 @@ export const exportService = {
   /**
    * A-150 - the export as a download that is whole or visibly broken: each entity's rows are read
    * a batch of EXPORT_BATCH_ROWS at a time (A-113: never the whole table in memory), the first
-   * before anything is sent (`sendCsv`). At most `limit` rows, and never more than EXPORT_MAX_ROWS.
+   * before anything is sent (`sendCsv`). At most `limit` rows.
+   *
+   * A-319 - never more than EXPORT_MAX_ROWS, and never cut short by it: an export that would
+   * carry more is refused before the first byte (422 EXPORT_TOO_LARGE `{ cap, matched }`, as D7's
+   * record exports are), counted with the export's own `where`. A `limit` within the cap is the
+   * cut the admin asked for.
    */
-  stream(entity: ImportEntity, query: ExportQuery, res: Response): Promise<number> {
-    const limit = Math.min(query.limit ?? env.EXPORT_MAX_ROWS, env.EXPORT_MAX_ROWS);
+  async stream(entity: ImportEntity, query: ExportQuery, res: Response): Promise<number> {
+    const cap = env.EXPORT_MAX_ROWS;
+    if (query.limit === undefined || query.limit > cap) {
+      const matched = await catalogExportRepository.count(entity, query);
+      if (matched > cap) throw exportTooLarge(matched, cap);
+    }
+    const limit = Math.min(query.limit ?? cap, cap);
     return sendCsv(res, {
       filename: filename(entity),
       header: EXPORT_HEADERS[entity],
@@ -144,17 +158,7 @@ const EXPORT_BATCHES: Record<ImportEntity, Batches> = {
       inBatches(
         (after, take) =>
           prisma.product.findMany({
-            where: {
-              ...(query.includeDeleted ? {} : notDeleted),
-              ...(query.status ? { status: query.status } : {}),
-              ...(query.brandId ? { brandId: query.brandId } : {}),
-              ...(query.categoryId
-                ? { categories: { some: { categoryId: query.categoryId } } }
-                : {}),
-              ...(query.q
-                ? { OR: [{ name: { contains: query.q } }, { sku: { contains: query.q } }] }
-                : {}),
-            },
+            where: catalogExportWhere.PRODUCT(query),
             include: {
               brand: { select: { slug: true } },
               taxClass: { select: { code: true } },
@@ -198,12 +202,7 @@ const EXPORT_BATCHES: Record<ImportEntity, Batches> = {
       inBatches(
         (after, take) =>
           prisma.productVariant.findMany({
-            where: {
-              ...(query.includeDeleted ? {} : notDeleted),
-              ...(query.categoryId
-                ? { product: { categories: { some: { categoryId: query.categoryId } } } }
-                : {}),
-            },
+            where: catalogExportWhere.VARIANT(query),
             include: {
               product: { select: { sku: true } },
               attributeValues: {
@@ -242,7 +241,7 @@ const EXPORT_BATCHES: Record<ImportEntity, Batches> = {
       inBatches(
         (after, take) =>
           prisma.category.findMany({
-            where: query.includeDeleted ? {} : notDeleted,
+            where: catalogExportWhere.CATEGORY(query),
             include: { parent: { select: { slug: true } } },
             orderBy: [{ depth: 'asc' }, { position: 'asc' }, { id: 'asc' }],
             ...pageAfter(after, take),
@@ -270,7 +269,7 @@ const EXPORT_BATCHES: Record<ImportEntity, Batches> = {
       inBatches(
         (after, take) =>
           prisma.attributeValue.findMany({
-            where: query.includeDeleted ? {} : notDeleted,
+            where: catalogExportWhere.ATTRIBUTE_VALUE(query),
             include: { attribute: { select: { code: true } } },
             orderBy: [{ attributeId: 'asc' }, { position: 'asc' }, { id: 'asc' }],
             ...pageAfter(after, take),
@@ -295,7 +294,7 @@ const EXPORT_BATCHES: Record<ImportEntity, Batches> = {
       inBatches(
         (after, take) =>
           prisma.priceAdjustment.findMany({
-            where: query.includeDeleted ? {} : notDeleted,
+            where: catalogExportWhere.PRICE_ADJUSTMENT(query),
             orderBy: [{ scope: 'asc' }, { priority: 'asc' }, { id: 'asc' }],
             ...pageAfter(after, take),
           }),
@@ -365,7 +364,7 @@ const EXPORT_BATCHES: Record<ImportEntity, Batches> = {
       inBatches(
         (after, take) =>
           prisma.productVariant.findMany({
-            where: notDeleted,
+            where: catalogExportWhere.INVENTORY(),
             orderBy: [{ sku: 'asc' }, { id: 'asc' }],
             ...pageAfter(after, take),
           }),
