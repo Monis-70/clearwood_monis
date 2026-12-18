@@ -24,6 +24,17 @@ export function skipTake(query: Pick<ListQuery, 'page' | 'limit'>): { skip: numb
 }
 
 /**
+ * D7 (A-175) - one batch of an export: the `take` rows after the row `after` (by a keyset on the
+ * id, never an offset), in an order that ends with the id and has no nullable column.
+ */
+export function batchAfter(
+  after: string | null,
+  take: number,
+): { take: number; cursor?: { id: string }; skip?: number } {
+  return after ? { take, cursor: { id: after }, skip: 1 } : { take };
+}
+
+/**
  * R10 — `sort` arrives from the query string, so it is matched against a per-repository allowlist
  * before it is ever handed to Prisma.
  *

@@ -219,6 +219,12 @@ X-CSRF-Token: {{csrf}}
 ###     id and name only. PATCH refuses any other assignedToId with 422.
 GET {{api}}/admin/enquiries/assignees
 
+### 20a. D7 (A-175): the queue as a CSV (lead.enquiry.read AND lead.enquiry.export), the queue's
+###      filters, newest first, unpaged; "Assigned to" is the staff name, dates are IST. An enquiry
+###      the person was removed from reads "[removed]". More than RECORD_EXPORT_MAX_ROWS rows is 422
+###      EXPORT_TOO_LARGE with details { cap, matched }: narrow the filters.
+GET {{api}}/admin/enquiries/export?status=NEW&formKey=contract-work
+
 ### ---------------------------------------------- specifications per category
 
 ### 21. Every attribute a product in this category may carry, inherited from parents included

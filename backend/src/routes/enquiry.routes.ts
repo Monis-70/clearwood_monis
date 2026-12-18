@@ -5,15 +5,19 @@ import { ENQUIRY_STATUSES } from '@shared/enums';
 import { idParamSchema } from '@shared/schemas/common';
 import {
   enquiryCreateSchema,
+  enquiryExportQuerySchema,
   enquiryListQuerySchema,
   enquiryUpdateSchema,
 } from '@shared/schemas/enquiry';
 
 import { adminEnquiryController, publicEnquiryController } from '../controllers/enquiry.controller';
+import { recordExportController } from '../controllers/recordExport.controller';
 import {
   commonErrorResponses,
+  csvDownloadResponses,
   errorBodySchema,
   jsonContent,
+  RECORD_EXPORT,
   registry,
   successBodySchema,
   z,
@@ -23,6 +27,7 @@ import {
   authRateLimit,
   authenticate,
   optionalAuth,
+  requireAllPermissions,
   requirePermission,
   validate,
 } from '../middleware';
@@ -137,6 +142,23 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'get',
+  path: `${ADMIN_PREFIX}/enquiries/export`,
+  tags: ['Admin enquiries'],
+  summary: 'Export the enquiry queue as CSV',
+  description:
+    'D7 (A-175), needs `lead.enquiry.read` and `lead.enquiry.export`; the filters of ' +
+    '`GET /admin/enquiries`. Columns: Enquiry ID, Form, Status, Name, Email, Phone, City, ' +
+    'Category, Product ID, Assigned to (the staff name), Received (IST), Person removed (IST); an ' +
+    `enquiry the person was removed from (A-179) reads \`[removed]\`, as in the queue. ${RECORD_EXPORT}`,
+  request: { query: enquiryExportQuerySchema },
+  responses: {
+    ...commonErrorResponses,
+    ...csvDownloadResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
   path: `${ADMIN_PREFIX}/enquiries/{id}`,
   tags: ['Admin enquiries'],
   summary: 'One enquiry with its details and context',
@@ -191,6 +213,16 @@ adminEnquiryRouter.get(
   authenticate('ADMIN'),
   requirePermission('lead.enquiry.assign'),
   asyncHandler(adminEnquiryController.assignees),
+);
+
+// D7 (A-175): before `/enquiries/:id`, which would otherwise take `export` for an id.
+adminEnquiryRouter.get(
+  '/enquiries/export',
+  authenticate('ADMIN'),
+  requireAllPermissions(['lead.enquiry.read', 'lead.enquiry.export']),
+  authRateLimit('enquiry-export', { keyBy: 'principal' }),
+  validate({ query: enquiryExportQuerySchema }),
+  asyncHandler(recordExportController.enquiries),
 );
 
 adminEnquiryRouter.get(

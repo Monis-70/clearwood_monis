@@ -11,6 +11,17 @@ import { AppError } from '../utils/AppError';
  * Every denial is audited so "why could they/couldn't they" is always answerable.
  */
 
+/**
+ * What a guard requires, on the guard itself, so `tests/permission-register.test.ts` can prove from
+ * the mounted routes that every seeded permission code guards something (A-175).
+ */
+export interface GuardMeta {
+  kind: 'permission' | 'role';
+  codes: readonly string[];
+}
+
+export const GUARD_META = 'clearwoodGuard';
+
 function deny(req: Request, required: readonly string[]): AppError {
   void auditService.recordFromRequest(req, {
     action: 'PERMISSION_DENIED',
@@ -23,8 +34,12 @@ function deny(req: Request, required: readonly string[]): AppError {
   return AppError.forbidden('You do not have permission to do that', { required });
 }
 
-function guard(check: (req: Request) => boolean, required: readonly string[]): RequestHandler {
-  return (req: Request, _res: Response, next: NextFunction): void => {
+function guard(
+  check: (req: Request) => boolean,
+  required: readonly string[],
+  kind: GuardMeta['kind'] = 'permission',
+): RequestHandler {
+  const handler: RequestHandler = (req: Request, _res: Response, next: NextFunction): void => {
     if (!req.auth) {
       next(new AppError(401, 'NOT_AUTHENTICATED', 'Authentication required'));
       return;
@@ -35,6 +50,8 @@ function guard(check: (req: Request) => boolean, required: readonly string[]): R
     }
     next();
   };
+  const meta: GuardMeta = { kind, codes: [...required] };
+  return Object.assign(handler, { [GUARD_META]: meta });
 }
 
 export function requirePermission(permission: Permission): RequestHandler {
@@ -56,5 +73,6 @@ export function requireRole(...roles: string[]): RequestHandler {
   return guard(
     (req) => req.auth!.isSuperAdmin || roles.some((role) => req.auth!.roles.includes(role)),
     roles,
+    'role',
   );
 }

@@ -7,6 +7,7 @@ import {
   formatIstDate,
   isDateOnly,
   istDateString,
+  istDateTimeString,
   istDayStart,
   istInstantSchema,
   istLocalToInstant,
@@ -59,6 +60,9 @@ describe('the IST calendar, whatever zone the process runs in', () => {
       expect(istDateString(BOUNDARY)).toBe('2027-04-01');
       expect(formatIstDate(BOUNDARY)).toBe('01/04/2027');
       expect(financialYearKey(BOUNDARY)).toBe('2027-28');
+      // H3 (A-175): what an export writes in a column whose header says IST.
+      expect(istDateTimeString(BOUNDARY)).toBe('2027-04-01 00:30:00');
+      expect(istDateTimeString(LAST_OF_MARCH)).toBe('2027-03-31 23:59:59');
 
       expect(istDateString(LAST_OF_MARCH)).toBe('2027-03-31');
       expect(formatIstDate(LAST_OF_MARCH)).toBe('31/03/2027');

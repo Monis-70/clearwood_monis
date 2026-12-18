@@ -4,6 +4,7 @@ import { API_PREFIX } from '@shared/constants';
 import { ADDRESS_TYPES, ADDRESS_USAGES, CUSTOMER_STATUSES, PRINCIPAL_TYPES } from '@shared/enums';
 import {
   adminCustomerAddressListQuerySchema,
+  adminCustomerExportQuerySchema,
   adminCustomerGroupListQuerySchema,
   adminCustomerListQuerySchema,
   adminCustomerStatusHistoryQuerySchema,
@@ -14,10 +15,13 @@ import {
 import { idParamSchema } from '@shared/schemas/common';
 
 import { adminCustomerController } from '../controllers/adminCustomer.controller';
+import { recordExportController } from '../controllers/recordExport.controller';
 import {
   commonErrorResponses,
+  csvDownloadResponses,
   errorBodySchema,
   jsonContent,
+  RECORD_EXPORT,
   registry,
   successBodySchema,
   z,
@@ -25,6 +29,8 @@ import {
 import {
   asyncHandler,
   authenticate,
+  authRateLimit,
+  requireAllPermissions,
   requirePermission,
   requireRole,
   validate,
@@ -44,7 +50,7 @@ import {
  * `order.customer.block`, CSRF and the version last read, and are audited in their own transaction.
  * A-020 (ADM-45): their sign-in throttles are read with `order.customer.read` and cleared by a
  * SUPER_ADMIN. BC-45 (ADM-38): their status history, addresses, groups and wishlists, read with
- * `order.customer.read`.
+ * `order.customer.read`. D7 (A-175): their CSV export needs `order.customer.export` as well.
  */
 
 const ADMIN_PREFIX = `${API_PREFIX}/admin`;
@@ -112,6 +118,24 @@ registry.registerPath({
   responses: {
     200: jsonContent(successBodySchema(z.array(customerSummarySchema)), 'Customers (paginated)'),
     ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: `${ADMIN_PREFIX}/customers/export`,
+  tags: ['Admin customers'],
+  summary: 'Admin: export customers as CSV',
+  description:
+    'D7 (A-175), needs `order.customer.read` and `order.customer.export`; the filters of ' +
+    '`GET /admin/customers`. Columns: Customer ID, Name, Email, Phone, Status, Email verified, ' +
+    'Phone verified, Joined (IST), Last signed in (IST); a CLOSED account has only its id, status ' +
+    `and joining date. ${RECORD_EXPORT}`,
+  security: [{ adminBearer: [] }],
+  request: { query: adminCustomerExportQuerySchema },
+  responses: {
+    ...commonErrorResponses,
+    ...csvDownloadResponses,
   },
 });
 
@@ -346,6 +370,16 @@ adminCustomerRouter.get(
   requirePermission('order.customer.read'),
   validate({ query: adminCustomerListQuerySchema }),
   asyncHandler(adminCustomerController.list),
+);
+
+// D7 (A-175): before `/customers/:id`, which would otherwise take `export` for an id.
+adminCustomerRouter.get(
+  '/customers/export',
+  authenticate('ADMIN'),
+  requireAllPermissions(['order.customer.read', 'order.customer.export']),
+  authRateLimit('customer-export', { keyBy: 'principal' }),
+  validate({ query: adminCustomerExportQuerySchema }),
+  asyncHandler(recordExportController.customers),
 );
 
 adminCustomerRouter.get(

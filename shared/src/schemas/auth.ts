@@ -161,6 +161,18 @@ export const adminCustomerListQuerySchema = listQuerySchema.extend({
 });
 export type AdminCustomerListQuery = z.infer<typeof adminCustomerListQuerySchema>;
 
+/**
+ * D7 (A-175): the customer export - the list's filters, unpaged: every customer they match, newest
+ * first, refused above RECORD_EXPORT_MAX_ROWS (422 EXPORT_TOO_LARGE, `details { cap, matched }`).
+ */
+export const adminCustomerExportQuerySchema = adminCustomerListQuerySchema.omit({
+  page: true,
+  limit: true,
+  sort: true,
+  order: true,
+});
+export type AdminCustomerExportQuery = z.infer<typeof adminCustomerExportQuerySchema>;
+
 /** AG-1: block or unblock. `version` is the one last read; a stale one is 409 STALE_RESOURCE. */
 export const customerStatusChangeSchema = z
   .object({
@@ -298,6 +310,18 @@ export const auditLogQuerySchema = listQuerySchema.extend({
   to: istRangeEndSchema.optional(),
 });
 export type AuditLogQuery = z.infer<typeof auditLogQuerySchema>;
+
+/**
+ * D7 (A-175): the audit-log export - the trail's filters, unpaged: every row they match, newest
+ * first, refused above RECORD_EXPORT_MAX_ROWS (422 EXPORT_TOO_LARGE, `details { cap, matched }`).
+ */
+export const auditLogExportQuerySchema = auditLogQuerySchema.omit({
+  page: true,
+  limit: true,
+  sort: true,
+  order: true,
+});
+export type AuditLogExportQuery = z.infer<typeof auditLogExportQuerySchema>;
 
 /* -------------------------------------------------------- customer realm */
 

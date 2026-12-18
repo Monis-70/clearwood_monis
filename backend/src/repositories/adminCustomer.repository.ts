@@ -10,6 +10,7 @@ import type {
 
 import type {
   AdminCustomerAddressListQuery,
+  AdminCustomerExportQuery,
   AdminCustomerGroupListQuery,
   AdminCustomerListQuery,
   AdminCustomerStatusHistoryQuery,
@@ -19,7 +20,7 @@ import type {
 
 import { prisma } from '../config/prisma';
 
-import { notDeleted, pageResult, skipTake, type PageResult } from './helpers';
+import { batchAfter, notDeleted, pageResult, skipTake, type PageResult } from './helpers';
 import { refuseVersionMiss } from './versioned';
 
 /**
@@ -85,6 +86,33 @@ function ordering(
   return [{ [sort]: direction }, { id: direction }];
 }
 
+/** The customers the list's filters match; the export (D7) filters the same way. */
+function customerWhere(
+  query: Pick<AdminCustomerListQuery, 'q' | 'status'>,
+): Prisma.CustomerWhereInput {
+  return {
+    ...customerSearch(query.q).where,
+    ...(query.status ? { status: query.status } : {}),
+  };
+}
+
+/** D7 (A-175): what a customer export reads of each account - what the list shows, nothing else. */
+const CUSTOMER_EXPORT_COLUMNS = {
+  id: true,
+  name: true,
+  email: true,
+  phone: true,
+  status: true,
+  emailVerifiedAt: true,
+  phoneVerifiedAt: true,
+  lastLoginAt: true,
+  createdAt: true,
+} as const satisfies Prisma.CustomerSelect;
+
+export type CustomerExportRow = Prisma.CustomerGetPayload<{
+  select: typeof CUSTOMER_EXPORT_COLUMNS;
+}>;
+
 /**
  * BC-45 - how a status change's audit row is told from the customer's other rows: a staff block or
  * unblock is an UPDATE whose changes name `status` (a bare quote before the colon is only ever a
@@ -97,10 +125,7 @@ const ACCOUNT_CLOSED = '"scope":"ACCOUNT_CLOSED"';
 export const adminCustomerRepository = {
   async list(query: AdminCustomerListQuery): Promise<PageResult<Customer>> {
     const search = customerSearch(query.q);
-    const where: Prisma.CustomerWhereInput = {
-      ...search.where,
-      ...(query.status ? { status: query.status } : {}),
-    };
+    const where = customerWhere(query);
 
     const [items, total] = await Promise.all([
       prisma.customer.findMany({
@@ -112,6 +137,25 @@ export const adminCustomerRepository = {
     ]);
 
     return pageResult(items, total, query);
+  },
+
+  /** D7 (A-175): how many customers the export's filters (the list's) match. */
+  countForExport(query: AdminCustomerExportQuery): Promise<number> {
+    return prisma.customer.count({ where: customerWhere(query) });
+  },
+
+  /** D7 (A-175): one batch of the export, newest first, with only the columns the list shows. */
+  exportBatch(
+    query: AdminCustomerExportQuery,
+    after: string | null,
+    take: number,
+  ): Promise<CustomerExportRow[]> {
+    return prisma.customer.findMany({
+      where: customerWhere(query),
+      select: CUSTOMER_EXPORT_COLUMNS,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      ...batchAfter(after, take),
+    });
   },
 
   /** Closed (soft-deleted) accounts included: the admin still sees whose orders they were. */

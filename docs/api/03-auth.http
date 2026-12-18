@@ -93,6 +93,15 @@ Authorization: Bearer {{adminToken}}
 GET {{api}}/admin/audit-logs?from=2026-12-08&to=2026-12-08&limit=20
 Authorization: Bearer {{adminToken}}
 
+### 8b. D7 (A-175): that day as a CSV (system.audit.read AND system.audit.export), the trail's
+###     filters, newest first, unpaged; times in IST. A staff actor is named, a customer actor is
+###     its id alone; never the address, the browser, `meta` or the changes. More than
+###     RECORD_EXPORT_MAX_ROWS rows is 422 EXPORT_TOO_LARGE with `details { cap, matched }`.
+###     A-150: a failure before the first row is a JSON error (503 with Retry-After, or 500); one
+###     after it cuts the connection, so the download is visibly incomplete.
+GET {{api}}/admin/audit-logs/export?from=2026-12-08&to=2026-12-08
+Authorization: Bearer {{adminToken}}
+
 ### ------------------------------------------------------- 403 / RBAC PROOF ---
 
 ### 9. Create a CATALOG_MANAGER (system.user.create). Re-running returns 409 with details.field
@@ -304,6 +313,15 @@ Authorization: Bearer {{adminToken}}
 ###      SIGN_IN_THROTTLE_CLEARED. An admin's are at /admin/users/{id}/sign-in-throttles, read with
 ###      system.user.read and cleared the same way.
 DELETE {{api}}/admin/customers/{{directory.response.body.data.0.id}}/sign-in-throttles
+Authorization: Bearer {{adminToken}}
+
+### 17g. D7 (A-175) — the directory as a CSV (order.customer.read AND order.customer.export; 403
+###      FORBIDDEN without the export code). The list's filters (`q`, `status`), newest first,
+###      unpaged; dates in IST, as the headers say. A CLOSED account is its id, status and joining
+###      date alone. More than RECORD_EXPORT_MAX_ROWS rows is 422 EXPORT_TOO_LARGE with
+###      `details { cap, matched }`: narrow the filters. Audited EXPORT (who, the filters - a search
+###      only as `searched: true` - and the rows) and rate limited per admin.
+GET {{api}}/admin/customers/export?status=ACTIVE
 Authorization: Bearer {{adminToken}}
 
 ### 18. Sign out (Bearer is CSRF-exempt; the browser sends X-CSRF-Token instead)

@@ -121,6 +121,18 @@ export function formatIstDate(instant: Date): string {
 }
 
 /**
+ * An instant as India's wall clock shows it, to the second, `YYYY-MM-DD HH:mm:ss` - what an export
+ * writes in a column whose header says IST: `2027-03-31T19:00:05Z` → `2027-04-01 00:30:05`.
+ */
+export function istDateTimeString(instant: Date): string {
+  const wall = onIstWallClock(instant);
+  return (
+    `${pad(wall.getUTCFullYear(), 4)}-${pad(wall.getUTCMonth() + 1)}-${pad(wall.getUTCDate())} ` +
+    `${pad(wall.getUTCHours())}:${pad(wall.getUTCMinutes())}:${pad(wall.getUTCSeconds())}`
+  );
+}
+
+/**
  * The Indian financial year (April to March) of an instant's IST date: `2027-28` from 00:00 IST
  * on 1 April 2027 (`2027-03-31T18:30:00Z`).
  */

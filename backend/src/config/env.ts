@@ -290,6 +290,12 @@ const envSchema = z
      * sent - so an export never holds a whole table in memory.
      */
     EXPORT_BATCH_ROWS: z.coerce.number().int().min(1).max(5_000).default(500),
+    /**
+     * D7 (A-175): the most rows one customer, enquiry or audit-log export may write. One that
+     * matches more is refused (422 EXPORT_TOO_LARGE) and the admin narrows the filters: a bulk copy
+     * of personal data is never one click.
+     */
+    RECORD_EXPORT_MAX_ROWS: z.coerce.number().int().min(1).max(1_000_000).default(25_000),
     CATALOG_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(300),
     ADMIN_LIST_DEFAULT_LIMIT: z.coerce.number().int().min(1).max(200).default(25),
     IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),

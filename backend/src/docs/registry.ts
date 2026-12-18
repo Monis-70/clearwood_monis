@@ -79,4 +79,23 @@ export const PAGED_LIST =
   '`sort` names one of the keys the list sorts by, in the direction of `order`; any other is ' +
   '422 VALIDATION_ERROR with `details { field: "sort", allowed }` naming them.';
 
+/** D7 (A-175) - how the customer, enquiry and audit-log exports answer, documented once. */
+export const RECORD_EXPORT =
+  'A CSV (UTF-8 with a BOM, formula-injection safe) of every row the list\u2019s filters match, ' +
+  'newest first, unpaged (`page`, `limit`, `sort` and `order` are ignored). Read ' +
+  'EXPORT_BATCH_ROWS rows at a time and written as read. More than RECORD_EXPORT_MAX_ROWS rows ' +
+  'is refused before anything is read: 422 EXPORT_TOO_LARGE with `details { cap, matched }` - ' +
+  'narrow the filters and export again. Dates are IST, as their headers say. Only what the list ' +
+  'shows, never a closed account\u2019s details. Audited (who, the filters, the rows) and rate ' +
+  'limited per admin. A-150: a failure before the first row is an error answer (503 ' +
+  'SERVICE_UNAVAILABLE with Retry-After, else 500); one after it cuts the connection, so the ' +
+  'download is visibly incomplete.';
+
+/** A CSV download's answers beside the common errors (A-150, D7). */
+export const csvDownloadResponses = {
+  200: { description: 'text/csv', content: { 'text/csv': { schema: z.string() } } },
+  422: jsonContent(errorBodySchema, 'VALIDATION_ERROR, or EXPORT_TOO_LARGE { cap, matched }'),
+  503: jsonContent(errorBodySchema, 'SERVICE_UNAVAILABLE (Retry-After): nothing was sent'),
+};
+
 export { z };

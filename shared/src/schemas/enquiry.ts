@@ -63,6 +63,17 @@ export const enquiryListQuerySchema = listQuerySchema.extend({
   q: z.string().trim().min(1).max(120).optional(),
 });
 
+/**
+ * D7 (A-175): the enquiry export - the queue's filters, unpaged: every enquiry they match, newest
+ * first, refused above RECORD_EXPORT_MAX_ROWS (422 EXPORT_TOO_LARGE, `details { cap, matched }`).
+ */
+export const enquiryExportQuerySchema = enquiryListQuerySchema.omit({
+  page: true,
+  limit: true,
+  sort: true,
+  order: true,
+});
+
 export const enquiryUpdateSchema = z
   .object({
     status: z.enum(ENQUIRY_STATUSES).optional(),
@@ -80,4 +91,5 @@ export const enquiryUpdateSchema = z
 
 export type EnquiryCreateInput = z.infer<typeof enquiryCreateSchema>;
 export type EnquiryListQuery = z.infer<typeof enquiryListQuerySchema>;
+export type EnquiryExportQuery = z.infer<typeof enquiryExportQuerySchema>;
 export type EnquiryUpdateInput = z.infer<typeof enquiryUpdateSchema>;

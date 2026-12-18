@@ -88,6 +88,7 @@ describe('OpenAPI (R7)', () => {
     expect(Object.keys(response.body.paths).sort()).toStrictEqual([
       '/api/v1/addresses/pincode/{pincode}',
       '/api/v1/admin/audit-logs',
+      '/api/v1/admin/audit-logs/export',
       '/api/v1/admin/auth/change-password',
       '/api/v1/admin/auth/forgot-password',
       '/api/v1/admin/auth/login',
@@ -171,6 +172,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/collections/{id}/evaluate',
       '/api/v1/admin/content/settings',
       '/api/v1/admin/customers',
+      '/api/v1/admin/customers/export',
       '/api/v1/admin/customers/{id}',
       '/api/v1/admin/customers/{id}/addresses',
       '/api/v1/admin/customers/{id}/groups',
@@ -181,6 +183,7 @@ describe('OpenAPI (R7)', () => {
       '/api/v1/admin/documents/{documentNumber}/download',
       '/api/v1/admin/enquiries',
       '/api/v1/admin/enquiries/assignees',
+      '/api/v1/admin/enquiries/export',
       '/api/v1/admin/enquiries/{id}',
       '/api/v1/admin/jobs',
       '/api/v1/admin/jobs/{id}',

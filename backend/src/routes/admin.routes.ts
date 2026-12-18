@@ -9,6 +9,7 @@ import {
   adminUserListQuerySchema,
   adminUserUpdateSchema,
   assignRolesSchema,
+  auditLogExportQuerySchema,
   auditLogQuerySchema,
   changePasswordSchema,
   forgotPasswordSchema,
@@ -24,13 +25,16 @@ import {
   adminAuthController,
   adminManagementController,
 } from '../controllers/adminAuth.controller';
+import { recordExportController } from '../controllers/recordExport.controller';
 import {
   commonErrorResponses,
+  csvDownloadResponses,
   errorBodySchema,
   IST_DATE_FILTERS,
   jsonContent,
   PAGED_LIST,
   pagedBodySchema,
+  RECORD_EXPORT,
   registry,
   successBodySchema,
   z,
@@ -40,6 +44,7 @@ import {
   authenticate,
   authRateLimit,
   optionalAuth,
+  requireAllPermissions,
   requirePermission,
   requireRole,
   validate,
@@ -514,6 +519,26 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: 'get',
+  path: path('/audit-logs/export'),
+  tags: ['Admin management'],
+  summary: 'Export the audit trail as CSV',
+  description:
+    'D7 (A-175), requires `system.audit.read` and `system.audit.export`; the filters of ' +
+    '`GET /admin/audit-logs`. Columns: Time (IST), Action, Entity, Entity ID, Severity, Realm, ' +
+    'Actor type, Actor ID, Actor name, Actor email, Request ID. A staff actor is named; a ' +
+    'customer actor is its id alone. Never the address, the browser, `meta` or the changes: open ' +
+    `the row in the trail for those. ${IST_DATE_FILTERS} ${RECORD_EXPORT}`,
+  request: { query: auditLogExportQuerySchema },
+  responses: {
+    ...unauthorised,
+    ...forbidden,
+    ...commonErrorResponses,
+    ...csvDownloadResponses,
+  },
+});
+
 export const adminRouter: Router = Router();
 
 /* ------------------------------------------------------------ public auth */
@@ -712,4 +737,13 @@ adminRouter.get(
   requirePermission('system.audit.read'),
   validate({ query: auditLogQuerySchema }),
   asyncHandler(adminManagementController.listAuditLogs),
+);
+
+adminRouter.get(
+  '/audit-logs/export',
+  authenticate('ADMIN'),
+  requireAllPermissions(['system.audit.read', 'system.audit.export']),
+  authRateLimit('audit-export', { keyBy: 'principal' }),
+  validate({ query: auditLogExportQuerySchema }),
+  asyncHandler(recordExportController.auditLog),
 );

@@ -1,11 +1,11 @@
 import type { Enquiry, Prisma } from '@prisma/client';
 
 import { AdminRoleCode, type EnquiryStatus } from '@shared/enums';
-import type { EnquiryListQuery } from '@shared/schemas/enquiry';
+import type { EnquiryExportQuery, EnquiryListQuery } from '@shared/schemas/enquiry';
 
 import { prisma } from '../config/prisma';
 
-import { notDeleted, orderBy, pageResult, skipTake, type PageResult } from './helpers';
+import { batchAfter, notDeleted, orderBy, pageResult, skipTake, type PageResult } from './helpers';
 import { reachableWhere } from './storefront.repository';
 import { updateVersioned } from './versioned';
 
@@ -52,6 +52,47 @@ export function withoutThePerson(now: Date): Prisma.EnquiryUpdateManyMutationInp
 
 const SORTABLE = ['createdAt', 'updatedAt', 'status'] as const;
 
+/** The enquiries the queue's filters match; the export (D7) filters the same way. */
+function enquiryWhere(
+  query: Pick<EnquiryListQuery, 'status' | 'formKey' | 'categoryId' | 'assignedToId' | 'q'>,
+): Prisma.EnquiryWhereInput {
+  return {
+    ...notDeleted,
+    ...(query.status ? { status: query.status } : {}),
+    ...(query.formKey ? { formKey: query.formKey } : {}),
+    ...(query.categoryId ? { categoryId: query.categoryId } : {}),
+    ...(query.assignedToId ? { assignedToId: query.assignedToId } : {}),
+    ...(query.q
+      ? {
+          OR: [
+            { name: { contains: query.q } },
+            { email: { contains: query.q } },
+            { phone: { contains: query.q } },
+            { companyName: { contains: query.q } },
+          ],
+        }
+      : {}),
+  };
+}
+
+/** D7 (A-175): what an enquiry export reads of each row - what the queue shows, nothing else. */
+const ENQUIRY_EXPORT_COLUMNS = {
+  id: true,
+  formKey: true,
+  status: true,
+  name: true,
+  email: true,
+  phone: true,
+  city: true,
+  categoryId: true,
+  productId: true,
+  assignedToId: true,
+  createdAt: true,
+  anonymisedAt: true,
+} as const satisfies Prisma.EnquirySelect;
+
+export type EnquiryExportRow = Prisma.EnquiryGetPayload<{ select: typeof ENQUIRY_EXPORT_COLUMNS }>;
+
 /** An active admin who can read the queue: an owner who cannot open an enquiry cannot work it. */
 const assignableAdmin: Prisma.AdminUserWhereInput = {
   status: 'ACTIVE',
@@ -79,23 +120,7 @@ export const enquiryRepository = {
   },
 
   async list(query: EnquiryListQuery): Promise<PageResult<Enquiry>> {
-    const where: Prisma.EnquiryWhereInput = {
-      ...notDeleted,
-      ...(query.status ? { status: query.status } : {}),
-      ...(query.formKey ? { formKey: query.formKey } : {}),
-      ...(query.categoryId ? { categoryId: query.categoryId } : {}),
-      ...(query.assignedToId ? { assignedToId: query.assignedToId } : {}),
-      ...(query.q
-        ? {
-            OR: [
-              { name: { contains: query.q } },
-              { email: { contains: query.q } },
-              { phone: { contains: query.q } },
-              { companyName: { contains: query.q } },
-            ],
-          }
-        : {}),
-    };
+    const where = enquiryWhere(query);
 
     const [items, total] = await Promise.all([
       prisma.enquiry.findMany({
@@ -106,6 +131,35 @@ export const enquiryRepository = {
       prisma.enquiry.count({ where }),
     ]);
     return pageResult(items, total, query);
+  },
+
+  /** D7 (A-175): how many enquiries the export's filters (the queue's) match. */
+  countForExport(query: EnquiryExportQuery): Promise<number> {
+    return prisma.enquiry.count({ where: enquiryWhere(query) });
+  },
+
+  /** D7 (A-175): one batch of the export, newest first, with only the columns the queue shows. */
+  exportBatch(
+    query: EnquiryExportQuery,
+    after: string | null,
+    take: number,
+  ): Promise<EnquiryExportRow[]> {
+    return prisma.enquiry.findMany({
+      where: enquiryWhere(query),
+      select: ENQUIRY_EXPORT_COLUMNS,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      ...batchAfter(after, take),
+    });
+  },
+
+  /** D7 (A-175): the names of the staff an export's enquiries are assigned to, by id. */
+  async staffNames(ids: readonly string[]): Promise<Map<string, string>> {
+    if (ids.length === 0) return new Map();
+    const rows = await prisma.adminUser.findMany({
+      where: { id: { in: [...new Set(ids)] } },
+      select: { id: true, name: true },
+    });
+    return new Map(rows.map((row) => [row.id, row.name]));
   },
 
   /**
