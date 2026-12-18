@@ -29,7 +29,7 @@ import { splitService } from '../src/modules/payments/split/split.service';
 import { couponRedemptionService } from '../src/modules/pricing/coupon.redemption.service';
 import { searchIndexerService } from '../src/modules/storefront/searchIndexer.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
-import { orderRepository } from '../src/repositories/order.repository';
+import { orderRepository, stockReservationRepository } from '../src/repositories/order.repository';
 import {
   pickupLocationRepository,
   shippingProviderRepository,
@@ -2212,6 +2212,39 @@ describe('cancellation', () => {
     } finally {
       await setStockForProduct(slug, 500);
     }
+  });
+
+  it('answers a cancel that committed though its holds could not be given back at once; reconciliation gives them back (the A-337 class)', async () => {
+    const session = await customer('order.cancel.holds@example.com');
+    // Unpaid: the order waits for its payment, its unit held for it.
+    const order = await placeOrder({ slug: 'mahseer-counter-stool', contact: newGuest() });
+    await prisma.order.update({
+      where: { id: order.orderId },
+      data: { customerId: session.id, isGuest: false },
+    });
+    const holds = () =>
+      prisma.stockReservation.findMany({
+        where: { orderId: order.orderId },
+        select: { status: true },
+      });
+    expect(await holds()).toEqual([{ status: 'RESERVED' }]);
+
+    // Reading its holds fails once the cancel has committed (the database briefly out of reach).
+    const unreachable = vi
+      .spyOn(stockReservationRepository, 'active')
+      .mockRejectedValueOnce(new Error('the database is briefly out of reach'));
+    const cancelled = await as(session)
+      .post(`${API}/me/orders/${encodeURIComponent(order.orderNumber)}/cancel`)
+      .send({ reason: 'CUSTOMER_REQUEST' });
+    unreachable.mockRestore();
+
+    // The cancel happened, so it is answered as one; the hold waits for reconciliation.
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    expect(cancelled.body.data.status).toBe('CANCELLED');
+    expect(await holds()).toEqual([{ status: 'RESERVED' }]);
+
+    await reconciliationService.run({ limit: 50 });
+    expect(await holds()).toEqual([{ status: 'RELEASED' }]);
   });
 
   it('asks for the refund of a paid order an earlier release cancelled without one (the Phase 3 sweep)', async () => {

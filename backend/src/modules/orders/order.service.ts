@@ -44,6 +44,7 @@ import type {
 import type { PriceBreakdown, PriceComponent } from '@shared/types/pricing';
 import { API_PREFIX } from '@shared/constants';
 
+import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { outbox, type OutboxTx } from '../../events/outbox';
 import {
@@ -792,7 +793,16 @@ export const orderService = {
       },
     });
 
-    await checkoutService.releaseHolds(cancelled, 'CANCELLED');
+    // The A-337 class: the cancel has committed, so it is answered as one. A hold whose release
+    // fails stays RESERVED on this closed order, and reconciliation's orphan step gives it back.
+    await checkoutService
+      .releaseHolds(cancelled, 'CANCELLED')
+      .catch((error: unknown) =>
+        logger.error(
+          { err: error, orderNumber: cancelled.orderNumber },
+          'a cancelled order kept its holds; reconciliation gives them back',
+        ),
+      );
 
     return this.toDto(
       cancelled,
