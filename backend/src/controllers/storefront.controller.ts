@@ -23,6 +23,7 @@ import { buildPaginationMeta, type PaginationInput, type PaginationMeta } from '
 
 import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
 import { popularityRecomputeJob } from '../jobs/popularity.job';
+import { staffActor } from '../modules/auth/audit.service';
 import { collectionRulesService } from '../modules/storefront/collectionRules.service';
 import { optionAvailabilityService } from '../modules/storefront/optionAvailability.service';
 import { pdpService } from '../modules/storefront/pdp.service';
@@ -257,13 +258,20 @@ export const adminSearchController = {
     ok(res, { deleted: true });
   },
 
+  /** A-128 (Appendix E): the rebuild is queued with its audit row (in the job's transaction). */
   async reindex(req: Request, res: Response): Promise<void> {
     const query = req.query as unknown as ReindexQuery;
     const triggeredById = req.auth?.principalId ?? null;
 
     ok(
       res,
-      await searchAdminService.reindex(query.entityType, query.full, triggeredById),
+      await searchAdminService.reindex(query.entityType, query.full, triggeredById, {
+        actor: staffActor(req),
+        options: {
+          ...(query.entityType ? { entityType: query.entityType } : {}),
+          full: query.full,
+        },
+      }),
       null,
       202,
     );

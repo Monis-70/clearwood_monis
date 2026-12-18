@@ -12,7 +12,7 @@ import type { PageResult } from '../../repositories/helpers';
 import { AppError } from '../../utils/AppError';
 import { isUniqueViolation, isWriteConflict } from '../../utils/prismaErrors';
 import { jsonColumn } from '../../utils/jsonColumn';
-import { auditService } from '../auth/audit.service';
+import { auditService, staffActor, type StatusActor } from '../auth/audit.service';
 
 import {
   adminJobKind,
@@ -80,6 +80,13 @@ function refuse(req: Request, required: readonly Permission[]): AppError {
   return AppError.forbidden('You do not have permission to do that', { required });
 }
 
+/** A-128 - the audit row a queued job commits with: who asked for it, and in what words. */
+export interface JobAudit {
+  actor: StatusActor;
+  /** The options as the request gave them, for the row (the kind's defaults are applied after). */
+  options?: Record<string, unknown>;
+}
+
 function authOf(req: Request) {
   if (!req.auth) throw new AppError(401, 'NOT_AUTHENTICATED', 'Authentication required');
   return req.auth;
@@ -88,8 +95,8 @@ function authOf(req: Request) {
 export const adminJobService = {
   /**
    * `POST /api/v1/admin/jobs`: the caller must hold the kind (403 otherwise) and the kind's own
-   * checks must pass; then the job is queued - or the same work already queued or running is
-   * answered - and the request audited.
+   * checks must pass; then the job is queued with its audit row (A-128: in the job's transaction)
+   * - or the same work already queued or running is answered, and that request is audited.
    */
   async request(req: Request, input: AdminJobCreateInput): Promise<JobStatusDto> {
     const auth = authOf(req);
@@ -104,15 +111,21 @@ export const adminJobService = {
       kind: input.kind,
       options: input.options,
       requestedById: auth.principalId,
+      audit: { actor: staffActor(req), options: input.options },
     });
 
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'AdminJob',
-      entityId: job.id,
-      severity: definition.auditSeverity,
-      meta: { kind: job.kind, options: input.options, queued },
-    });
+    // A request answered with the same work already queued wrote nothing: its row is the
+    // request's own, as a sign-in attempt's is.
+    if (!queued) {
+      void auditService.recordFromRequest(req, {
+        action: 'CREATE',
+        entity: 'AdminJob',
+        entityId: job.id,
+        entityLabel: job.kind,
+        severity: definition.auditSeverity,
+        meta: { kind: job.kind, options: input.options, queued },
+      });
+    }
 
     return toJobStatusDto(job);
   },
@@ -120,12 +133,14 @@ export const adminJobService = {
   /**
    * Queues `kind` with `options` - its own rows in the same transaction - or answers the job already
    * queued or running for the same work (`queued: false`). The options are the kind's, defaults
-   * applied, so every caller asking for the same work asks for it in the same words.
+   * applied, so every caller asking for the same work asks for it in the same words. `audit`
+   * (A-128): a staff request's row, committed with the job it queues.
    */
   async enqueue(request: {
     kind: JobKind;
     options: Record<string, unknown>;
     requestedById: string | null;
+    audit?: JobAudit;
   }): Promise<{ job: AdminJob; queued: boolean }> {
     const definition = adminJobKind(request.kind) as AnyAdminJobKind;
     const options = definition.options.parse(request.options);
@@ -141,9 +156,19 @@ export const adminJobService = {
       try {
         const job = await adminJobRepository.queue(
           { kind: request.kind, optionsJson, dedupeHash, requestedById: request.requestedById },
-          definition.prepare
-            ? (tx, row) => definition.prepare!(tx, row.id, options, request.requestedById)
-            : undefined,
+          async (tx, row) => {
+            await definition.prepare?.(tx, row.id, options, request.requestedById);
+            if (!request.audit) return;
+            await auditService.recordActionIn(tx, {
+              action: 'CREATE',
+              entity: 'AdminJob',
+              entityId: row.id,
+              entityLabel: request.kind,
+              severity: definition.auditSeverity,
+              actor: request.audit.actor,
+              meta: { kind: request.kind, options: request.audit.options ?? options, queued: true },
+            });
+          },
         );
         return { job, queued: true };
       } catch (error) {

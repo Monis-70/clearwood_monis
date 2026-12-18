@@ -25,7 +25,7 @@ import { storefrontRepository } from '../../repositories/storefront.repository';
 import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { catalogCacheService } from '../catalog-admin/catalogCache.service';
-import { adminJobService, toJobStatusDto } from '../jobs/adminJob.service';
+import { adminJobService, toJobStatusDto, type JobAudit } from '../jobs/adminJob.service';
 import type { AdminJobContext, AdminJobOutcome } from '../jobs/adminJobKinds';
 
 import { listingIndexService } from './listingIndex.service';
@@ -153,18 +153,21 @@ export const searchAdminService = {
   /**
    * A-132 - queues the rebuild as an admin job (`search.reindex`) and answers at once: the job
    * runner does the work, never this request. Its SearchIndexJob row has the job's id and is written
-   * in the same transaction, PENDING until the runner starts it. A second request for the same
-   * rebuild while it is queued or running answers that job.
+   * in the same transaction, PENDING until the runner starts it, with the request's audit row
+   * (A-128, `audit`). A second request for the same rebuild while it is queued or running answers
+   * that job.
    */
   async reindex(
     entityType: SearchEntityType | undefined,
     full: boolean,
     triggeredById: string | null,
+    audit?: JobAudit,
   ): Promise<SearchIndexJobDto> {
     const { job } = await adminJobService.enqueue({
       kind: 'search.reindex',
       options: { ...(entityType ? { entityType } : {}), full },
       requestedById: triggeredById,
+      ...(audit ? { audit } : {}),
     });
     return this.job(job.id);
   },

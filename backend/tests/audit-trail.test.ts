@@ -2865,6 +2865,41 @@ function fulfilmentWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------------- jobs: the job form and a search rebuild */
+
+function jobWrites(): TableEntry[] {
+  const jobsOf = (kind: string) => prisma.adminJob.count({ where: { kind } });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/jobs',
+      setup: async () => ({ kind: 'collections.evaluate-all' }),
+      send: ({ kind }) => as.post('/jobs', { kind }),
+      status: 202,
+      probe: ({ kind }) => jobsOf(kind),
+      row: {
+        action: 'CREATE',
+        entity: 'AdminJob',
+        id: (_ctx, data) => String(data.id),
+        label: ({ kind }) => kind,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/search/reindex',
+      setup: async () => ({}),
+      send: () => as.post('/search/reindex?entityType=PRODUCT&full=true'),
+      status: 202,
+      probe: () => jobsOf('search.reindex'),
+      row: {
+        action: 'CREATE',
+        entity: 'AdminJob',
+        id: (_ctx, data) => String(data.id),
+        label: () => 'search.reindex',
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -2884,6 +2919,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...paymentWrites(),
   ...attemptWrites(),
   ...fulfilmentWrites(),
+  ...jobWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
