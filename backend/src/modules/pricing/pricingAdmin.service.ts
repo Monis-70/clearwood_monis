@@ -804,36 +804,53 @@ export const couponAdminService = {
     return coupon;
   },
 
-  async create(input: CouponCreateInput): Promise<Coupon> {
+  async create(input: CouponCreateInput, actor: StatusActor = SYSTEM_ACTOR): Promise<Coupon> {
     const code = input.code.trim().toUpperCase();
     const clash = await prisma.coupon.count({ where: { code } });
     if (clash > 0)
       throw AppError.conflict('That coupon code already exists', { code, field: 'code' });
 
     const { appliesTo, ...rest } = input;
-    const coupon = await prisma.coupon.create({
-      data: {
-        ...rest,
-        code,
-        valueBp: input.valueBp ?? null,
-        valuePaise: input.valuePaise ?? null,
-        minSubtotalPaise: input.minSubtotalPaise ?? null,
-        maxDiscountPaise: input.maxDiscountPaise ?? null,
-        usageLimit: input.usageLimit ?? null,
-        perCustomerLimit: input.perCustomerLimit ?? null,
-        startsAt: input.startsAt ?? null,
-        endsAt: input.endsAt ?? null,
-        appliesToJson: appliesToColumn.serialize(appliesTo ?? null),
-        description: input.description ?? null,
-        termsText: input.termsText ?? null,
-      },
+    // A-128: the coupon (money) commits with its audit row.
+    const coupon = await runInTransaction(async (tx) => {
+      const created = await tx.coupon.create({
+        data: {
+          ...rest,
+          code,
+          valueBp: input.valueBp ?? null,
+          valuePaise: input.valuePaise ?? null,
+          minSubtotalPaise: input.minSubtotalPaise ?? null,
+          maxDiscountPaise: input.maxDiscountPaise ?? null,
+          usageLimit: input.usageLimit ?? null,
+          perCustomerLimit: input.perCustomerLimit ?? null,
+          startsAt: input.startsAt ?? null,
+          endsAt: input.endsAt ?? null,
+          appliesToJson: appliesToColumn.serialize(appliesTo ?? null),
+          description: input.description ?? null,
+          termsText: input.termsText ?? null,
+        },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'Coupon',
+        entityId: created.id,
+        entityLabel: created.code,
+        severity: 'NOTICE',
+        actor,
+        meta: { code: created.code },
+      });
+      return created;
     });
 
     await touchedCheckout();
     return coupon;
   },
 
-  async update(id: string, input: CouponUpdateInput): Promise<Coupon> {
+  async update(
+    id: string,
+    input: CouponUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<Coupon> {
     const stored = await this.get(id);
     assertWindow(input, stored);
     assertCouponValue(stored.type, input, stored);
@@ -845,14 +862,38 @@ export const couponAdminService = {
     }
     if (appliesTo !== undefined) data.appliesToJson = appliesToColumn.serialize(appliesTo ?? null);
 
-    await updateVersioned(prisma.coupon, 'Coupon', id, version, data);
+    // A-128: the coupon as this transaction found it (the version makes it the one replaced).
+    await runInTransaction(async (tx) => {
+      const before = await tx.coupon.findUniqueOrThrow({ where: { id } });
+      await updateVersioned(tx.coupon, 'Coupon', id, version, data);
+      const after = await tx.coupon.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Coupon',
+        entityId: id,
+        entityLabel: after.code,
+        severity: 'NOTICE',
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
+    });
     await touchedCheckout();
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
-    await prisma.coupon.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    const coupon = await this.get(id);
+    await runInTransaction(async (tx) => {
+      await tx.coupon.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'Coupon',
+        entityId: id,
+        entityLabel: coupon.code,
+        severity: 'WARNING',
+        actor,
+      });
+    });
     await touchedCheckout();
   },
 
@@ -867,7 +908,10 @@ export const couponAdminService = {
    * in index order: a batch waiting on another's uncommitted code holds a gap lock below it, and
    * the other's later codes all sort above it, so two batches queue instead of deadlocking.
    */
-  async bulkGenerate(input: CouponBulkGenerateInput): Promise<string[]> {
+  async bulkGenerate(
+    input: CouponBulkGenerateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<string[]> {
     // The template is the create shape without its refinement: its window and value are judged
     // here.
     assertWindow(input.template);
@@ -914,6 +958,22 @@ export const couponAdminService = {
             }
           }
         }
+        // A-128: every code the batch makes commits with its own audit row (its History).
+        const created = await tx.coupon.findMany({
+          where: { code: { in: codes } },
+          select: { id: true, code: true },
+        });
+        for (const coupon of created) {
+          await auditService.recordActionIn(tx, {
+            action: 'CREATE',
+            entity: 'Coupon',
+            entityId: coupon.id,
+            entityLabel: coupon.code,
+            severity: 'NOTICE',
+            actor,
+            meta: { batch: { prefix: input.prefix, count: codes.length } },
+          });
+        }
       },
       { timeout: BATCH_TRANSACTION_MS },
     );
@@ -955,7 +1015,10 @@ export const discountRuleService = {
     return rule;
   },
 
-  async create(input: DiscountRuleCreateInput): Promise<DiscountRule> {
+  async create(
+    input: DiscountRuleCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<DiscountRule> {
     assertApplicable(input);
     assertWindow(input);
     const clash = await prisma.discountRule.count({ where: { code: input.code } });
@@ -966,27 +1029,44 @@ export const discountRuleService = {
       });
     }
 
-    const rule = await prisma.discountRule.create({
-      data: {
-        code: input.code,
-        name: input.name,
-        scope: input.scope,
-        priority: input.priority,
-        stopFurtherRules: input.stopFurtherRules,
-        conditionsJson: JSON.stringify(input.conditions),
-        actionsJson: JSON.stringify(input.actions),
-        startsAt: input.startsAt ?? null,
-        endsAt: input.endsAt ?? null,
-        isActive: input.isActive,
-        usageLimit: input.usageLimit ?? null,
-      },
+    // A-128: the rule (money) commits with its audit row.
+    const rule = await runInTransaction(async (tx) => {
+      const created = await tx.discountRule.create({
+        data: {
+          code: input.code,
+          name: input.name,
+          scope: input.scope,
+          priority: input.priority,
+          stopFurtherRules: input.stopFurtherRules,
+          conditionsJson: JSON.stringify(input.conditions),
+          actionsJson: JSON.stringify(input.actions),
+          startsAt: input.startsAt ?? null,
+          endsAt: input.endsAt ?? null,
+          isActive: input.isActive,
+          usageLimit: input.usageLimit ?? null,
+        },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'DiscountRule',
+        entityId: created.id,
+        entityLabel: created.name,
+        severity: 'NOTICE',
+        actor,
+        meta: { code: created.code },
+      });
+      return created;
     });
 
     await touchedCheckout();
     return rule;
   },
 
-  async update(id: string, input: DiscountRuleUpdateInput): Promise<DiscountRule> {
+  async update(
+    id: string,
+    input: DiscountRuleUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<DiscountRule> {
     const stored = await this.get(id);
     const { version, conditions, actions, ...rest } = input;
 
@@ -1006,16 +1086,41 @@ export const discountRuleService = {
     if (conditions !== undefined) data.conditionsJson = JSON.stringify(conditions);
     if (actions !== undefined) data.actionsJson = JSON.stringify(actions);
 
-    await updateVersioned(prisma.discountRule, 'DiscountRule', id, version, data);
+    // A-128: the rule as this transaction found it (the version makes it the one replaced).
+    await runInTransaction(async (tx) => {
+      const before = await tx.discountRule.findUniqueOrThrow({ where: { id } });
+      await updateVersioned(tx.discountRule, 'DiscountRule', id, version, data);
+      const after = await tx.discountRule.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'DiscountRule',
+        entityId: id,
+        entityLabel: after.name,
+        severity: 'NOTICE',
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
+    });
     await touchedCheckout();
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
-    await prisma.discountRule.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    const rule = await this.get(id);
+    await runInTransaction(async (tx) => {
+      await tx.discountRule.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'DiscountRule',
+        entityId: id,
+        entityLabel: rule.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: rule.code },
+      });
     });
     await touchedCheckout();
   },
@@ -1360,7 +1465,11 @@ export const pricingSettingsService = {
     return pricingContextLoader.readAdminSettings();
   },
 
-  async update(input: PricingSettingsUpdateInput): Promise<PricingSettings> {
+  /** A-128: the change commits with its audit row (the stored values before and after). */
+  async update(
+    input: PricingSettingsUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<PricingSettings> {
     // Checked before anything is written: a class that does not exist would tax shipping at a
     // fallback rate no admin chose.
     if (
@@ -1390,7 +1499,12 @@ export const pricingSettingsService = {
     });
 
     // A-146: together, with the outbox row that drops the public settings and tells the storefront.
-    await settingService.write('pricing', rows);
+    await settingService.write('pricing', rows, [], [], {
+      actor,
+      entity: 'PricingSettings',
+      entityId: 'pricing',
+      entityLabel: 'Pricing settings',
+    });
     await touchedCheckout();
     return this.read();
   },

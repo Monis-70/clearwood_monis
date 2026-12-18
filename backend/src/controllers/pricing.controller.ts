@@ -151,17 +151,12 @@ export const adminPricingController = {
     ok(res, await pricingSettingsService.read());
   },
 
+  /** A-128: the change commits with its audit row (the service writes it in the transaction). */
   async updateSettings(req: Request, res: Response): Promise<void> {
-    const settings = await pricingSettingsService.update(req.body as PricingSettingsUpdateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'SETTING_CHANGED',
-      entity: 'PricingSettings',
-      entityId: null,
-      severity: 'NOTICE',
-      meta: { keys: Object.keys(req.body as Record<string, unknown>) },
-    });
-
+    const settings = await pricingSettingsService.update(
+      req.body as PricingSettingsUpdateInput,
+      staffActor(req),
+    );
     ok(res, settings);
   },
 };
@@ -314,39 +309,25 @@ export const adminCouponController = {
     ok(res, { ...coupon, redemptions: counts });
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const coupon = await couponAdminService.create(req.body as CouponCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Coupon',
-      entityId: coupon.id,
-      severity: 'NOTICE',
-      meta: { code: coupon.code },
-    });
+    const coupon = await couponAdminService.create(req.body as CouponCreateInput, staffActor(req));
     ok(res, coupon, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const coupon = await couponAdminService.update(id, req.body as CouponUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Coupon',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const coupon = await couponAdminService.update(
+      id,
+      req.body as CouponUpdateInput,
+      staffActor(req),
+    );
     ok(res, coupon);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await couponAdminService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Coupon',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await couponAdminService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -361,16 +342,11 @@ export const adminCouponController = {
   },
 
   async bulkGenerate(req: Request, res: Response): Promise<void> {
-    const codes = await couponAdminService.bulkGenerate(req.body as CouponBulkGenerateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Coupon',
-      entityId: null,
-      severity: 'WARNING',
-      meta: { generated: codes.length },
-    });
-
+    // A-128: every code commits with its own audit row (the service writes them in the batch).
+    const codes = await couponAdminService.bulkGenerate(
+      req.body as CouponBulkGenerateInput,
+      staffActor(req),
+    );
     ok(res, { codes }, { count: codes.length }, 201);
   },
 };
@@ -383,38 +359,28 @@ export const adminDiscountRuleController = {
     paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const rule = await discountRuleService.create(req.body as DiscountRuleCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'DiscountRule',
-      entityId: rule.id,
-      severity: 'NOTICE',
-    });
+    const rule = await discountRuleService.create(
+      req.body as DiscountRuleCreateInput,
+      staffActor(req),
+    );
     ok(res, rule, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const rule = await discountRuleService.update(id, req.body as DiscountRuleUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'DiscountRule',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const rule = await discountRuleService.update(
+      id,
+      req.body as DiscountRuleUpdateInput,
+      staffActor(req),
+    );
     ok(res, rule);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await discountRuleService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'DiscountRule',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await discountRuleService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 

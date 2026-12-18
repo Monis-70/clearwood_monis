@@ -1699,6 +1699,177 @@ function pricingGroupWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------------- pricing: coupons, rules and the settings */
+
+async function coupon() {
+  sequence += 1;
+  const code = `AC${TAG.toUpperCase()}${sequence}`;
+  return prisma.coupon.create({
+    data: { code, name: unique('Audit Coupon'), type: 'PERCENT', valueBp: 500 },
+  });
+}
+
+const RULE_CONDITIONS = {
+  match: 'ALL',
+  conditions: [{ field: 'qty', operator: 'GREATER_OR_EQUAL', value: 99 }],
+};
+
+async function discountRule() {
+  return prisma.discountRule.create({
+    data: {
+      code: upperCode('ADR'),
+      name: unique('Audit Rule'),
+      scope: 'CART',
+      isActive: false,
+      conditionsJson: JSON.stringify(RULE_CONDITIONS),
+      actionsJson: JSON.stringify([{ type: 'PERCENT', valueBp: 100 }]),
+    },
+  });
+}
+
+function pricingCouponWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/coupons',
+      setup: async () => {
+        sequence += 1;
+        return { code: `AC${TAG.toUpperCase()}${sequence}`, name: unique('Audit Coupon') };
+      },
+      send: ({ code, name }) =>
+        as.post('/pricing/coupons', { code, name, type: 'PERCENT', valueBp: 750 }),
+      status: 201,
+      probe: ({ code }) => prisma.coupon.count({ where: { code } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Coupon',
+        id: (_ctx, data) => String(data.id),
+        label: ({ code }) => code,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/pricing/coupons/{id}',
+      setup: async () => {
+        const row = await coupon();
+        return { id: row.id, code: row.code, version: row.version };
+      },
+      send: ({ id, version }) => as.patch(`/pricing/coupons/${id}`, { valueBp: 900, version }),
+      probe: ({ id }) =>
+        prisma.coupon.findUniqueOrThrow({ where: { id }, select: { valueBp: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Coupon',
+        id: ({ id }) => id,
+        label: ({ code }) => code,
+        changed: ['valueBp'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/coupons/{id}',
+      setup: coupon,
+      send: ({ id }) => as.delete(`/pricing/coupons/${id}`),
+      probe: ({ id }) =>
+        prisma.coupon.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: { action: 'DELETE', entity: 'Coupon', id: ({ id }) => id, label: ({ code }) => code },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/coupons/bulk-generate',
+      setup: async () => {
+        sequence += 1;
+        return { prefix: `AB${sequence}${TAG.toUpperCase()}`.slice(0, 12) };
+      },
+      send: ({ prefix }) =>
+        as.post('/pricing/coupons/bulk-generate', {
+          prefix,
+          count: 2,
+          template: { name: 'Audit batch', type: 'PERCENT', valueBp: 300 },
+        }),
+      status: 201,
+      probe: ({ prefix }) => prisma.coupon.count({ where: { code: { startsWith: prefix } } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Coupon',
+        id: async (_ctx, data) =>
+          (
+            await prisma.coupon.findUniqueOrThrow({
+              where: { code: (data.codes as string[])[0]! },
+            })
+          ).id,
+        label: (_ctx, data) => (data.codes as string[])[0]!,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/discount-rules',
+      setup: async () => ({ code: upperCode('ADR'), name: unique('Audit Rule') }),
+      send: ({ code, name }) =>
+        as.post('/pricing/discount-rules', {
+          code,
+          name,
+          scope: 'CART',
+          isActive: false,
+          conditions: RULE_CONDITIONS,
+          actions: [{ type: 'PERCENT', valueBp: 100 }],
+        }),
+      status: 201,
+      probe: ({ code }) => prisma.discountRule.count({ where: { code } }),
+      row: {
+        action: 'CREATE',
+        entity: 'DiscountRule',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/pricing/discount-rules/{id}',
+      setup: async () => {
+        const rule = await discountRule();
+        return { id: rule.id, version: rule.version, renamed: `${rule.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/pricing/discount-rules/${id}`, { name: renamed, priority: 9, version }),
+      probe: ({ id }) =>
+        prisma.discountRule.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, priority: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'DiscountRule',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'priority'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/discount-rules/{id}',
+      setup: discountRule,
+      send: ({ id }) => as.delete(`/pricing/discount-rules/${id}`),
+      probe: ({ id }) =>
+        prisma.discountRule.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'DiscountRule',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PUT /api/v1/admin/pricing/settings',
+      setup: async () => ({
+        showSavingsBadge: (await storedSetting('pricing.show_savings_badge')) !== 'true',
+      }),
+      send: ({ showSavingsBadge }) => as.put('/pricing/settings', { showSavingsBadge }),
+      probe: () => storedSetting('pricing.show_savings_badge'),
+      row: {
+        action: 'SETTING_CHANGED',
+        entity: 'PricingSettings',
+        id: () => 'pricing',
+        label: () => 'Pricing settings',
+        changed: ['pricing.show_savings_badge'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -1711,6 +1882,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...importWrites(),
   ...catalogSettingWrites,
   ...pricingGroupWrites(),
+  ...pricingCouponWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
