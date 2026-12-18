@@ -1308,6 +1308,86 @@ function collectionWrites(): TableEntry[] {
   ];
 }
 
+/* --------------------------------------------------------------- catalog: price adjustments */
+
+async function priceRule() {
+  const product = await draftProduct();
+  const name = unique('Audit Rule');
+  return prisma.priceAdjustment.create({
+    data: {
+      name,
+      scope: 'PRODUCT',
+      adjustmentType: 'FIXED_AMOUNT',
+      productId: product.id,
+      valuePaise: 50_00,
+    },
+  });
+}
+
+function priceAdjustmentWrites(): TableEntry[] {
+  const ruleRow = (id: string) =>
+    prisma.priceAdjustment.findUniqueOrThrow({
+      where: { id },
+      select: { name: true, valuePaise: true, deletedAt: true },
+    });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/catalog/price-adjustments',
+      setup: async () => ({ name: unique('Audit Rule'), productId: (await draftProduct()).id }),
+      send: ({ name, productId }) =>
+        as.post('/catalog/price-adjustments', {
+          name,
+          scope: 'PRODUCT',
+          adjustmentType: 'FIXED_AMOUNT',
+          productId,
+          valuePaise: 25_00,
+        }),
+      status: 201,
+      probe: ({ name }) => prisma.priceAdjustment.count({ where: { name } }),
+      row: {
+        action: 'CREATE',
+        entity: 'PriceAdjustment',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/catalog/price-adjustments/{id}',
+      setup: async () => {
+        const rule = await priceRule();
+        return { id: rule.id, version: rule.version, renamed: `${rule.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/catalog/price-adjustments/${id}`, {
+          name: renamed,
+          valuePaise: 75_00,
+          version,
+        }),
+      probe: ({ id }) => ruleRow(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'PriceAdjustment',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'valuePaise'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/catalog/price-adjustments/{id}',
+      setup: priceRule,
+      send: ({ id }) => as.delete(`/catalog/price-adjustments/${id}`),
+      probe: ({ id }) => ruleRow(id),
+      row: {
+        action: 'DELETE',
+        entity: 'PriceAdjustment',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -1316,6 +1396,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...productWrites(),
   ...variantWrites(),
   ...collectionWrites(),
+  ...priceAdjustmentWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

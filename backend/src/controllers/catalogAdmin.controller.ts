@@ -735,14 +735,12 @@ export const adminPriceAdjustmentController = {
     ok(res, await priceAdjustmentAdminService.conflicts());
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const row = await priceAdjustmentAdminService.create(req.body as PriceAdjustmentCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'PriceAdjustment',
-      entityId: row.id,
-      severity: 'NOTICE',
-    });
+    const row = await priceAdjustmentAdminService.create(
+      req.body as PriceAdjustmentCreateInput,
+      staffActor(req),
+    );
     ok(res, row, null, 201);
   },
 
@@ -751,25 +749,14 @@ export const adminPriceAdjustmentController = {
     const row = await priceAdjustmentAdminService.update(
       id,
       req.body as PriceAdjustmentUpdateInput,
+      staffActor(req),
     );
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'PriceAdjustment',
-      entityId: id,
-      severity: 'NOTICE',
-    });
     ok(res, row);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await priceAdjustmentAdminService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'PriceAdjustment',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await priceAdjustmentAdminService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 };

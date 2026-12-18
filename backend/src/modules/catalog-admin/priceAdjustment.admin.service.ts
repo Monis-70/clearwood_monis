@@ -26,6 +26,7 @@ import { updateVersioned } from '../../repositories/versioned';
 import { withProductLabels, type ProductLabelFields } from '../../services/productLabels.service';
 import { AppError } from '../../utils/AppError';
 import { assertQtyBand, assertWindow } from '../../utils/ranges';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 
 import { catalogCacheService } from './catalogCache.service';
 
@@ -138,7 +139,10 @@ export const priceAdjustmentAdminService = {
     return row;
   },
 
-  async create(input: PriceAdjustmentCreateInput): Promise<PriceAdjustment> {
+  async create(
+    input: PriceAdjustmentCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<PriceAdjustment> {
     assertScopeTarget(input);
     assertQtyBand(input);
 
@@ -165,6 +169,16 @@ export const priceAdjustmentAdminService = {
           note: input.note ?? null,
         },
       });
+      // A-128: a price rule (money) commits with its audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'PriceAdjustment',
+        entityId: rule.id,
+        entityLabel: rule.name,
+        severity: 'NOTICE',
+        actor,
+        meta: { scope: rule.scope, adjustmentType: rule.adjustmentType },
+      });
       await announcePriceRules(tx, ruleAggregate(rule.id), rule);
       return rule;
     });
@@ -173,7 +187,11 @@ export const priceAdjustmentAdminService = {
     return created;
   },
 
-  async update(id: string, input: PriceAdjustmentUpdateInput): Promise<PriceAdjustment> {
+  async update(
+    id: string,
+    input: PriceAdjustmentUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<PriceAdjustment> {
     const before = await this.get(id);
     assertQtyBand(input, before);
     assertWindow(input, before);
@@ -192,8 +210,19 @@ export const priceAdjustmentAdminService = {
     }
 
     const after = await runInTransaction(async (tx) => {
+      // A-128: the rule as this transaction found it (the version makes it the one replaced).
+      const replaced = await tx.priceAdjustment.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.priceAdjustment, 'PriceAdjustment', id, version, data);
       const rule = await tx.priceAdjustment.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'PriceAdjustment',
+        entityId: id,
+        entityLabel: rule.name,
+        severity: 'NOTICE',
+        actor,
+        changes: auditService.recordChanges(replaced, rule),
+      });
       await announcePriceRules(tx, ruleAggregate(id), before, rule);
       return rule;
     });
@@ -212,12 +241,20 @@ export const priceAdjustmentAdminService = {
     return updated;
   },
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const before = await this.get(id);
     await runInTransaction(async (tx) => {
       await tx.priceAdjustment.update({
         where: { id },
         data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'PriceAdjustment',
+        entityId: id,
+        entityLabel: before.name,
+        severity: 'WARNING',
+        actor,
       });
       await announcePriceRules(tx, ruleAggregate(id), before);
     });
