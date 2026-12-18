@@ -1021,7 +1021,10 @@ registry.registerPath({
     '`OTP_DESTINATION_MAX_PER_HOUR` one-time codes in the last hour from every client together ' +
     '(OTP_CEILING_REACHED: `destination`, `sent`, `ceiling`), only to staff holding ' +
     '`order.customer.read`. `total` counts every entry the caller sees. A-210: each of ' +
-    '`refunds` carries `allowedActions`, as the order detail\u2019s refunds do.',
+    '`refunds` carries `allowedActions`, as the order detail\u2019s refunds do. A-318: ' +
+    '`refunds`, `reversals`, `transfers`, `webhooks` and `orders` each carry their latest 200; ' +
+    '`counts` says beside each how many entries it has in all (`total`) and whether it is cut ' +
+    '(`truncated`), and `total` counts the entries past a cap too.',
   security: [{ adminBearer: [] }],
   responses: {
     ...commonErrorResponses,

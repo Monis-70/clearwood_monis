@@ -601,3 +601,100 @@ describe("the needs-attention queue's words", () => {
     ]);
   });
 });
+
+describe('the needs-attention queue past its caps (A-318)', () => {
+  /** The lists read 200 at a time. */
+  const CAPPED = ['refunds', 'reversals', 'transfers', 'webhooks', 'orders'] as const;
+  const CAP = 200;
+  const PAST = CAP + 1;
+
+  interface Count {
+    total: number;
+    truncated: boolean;
+  }
+  type Queue = Record<(typeof CAPPED)[number], unknown[]> & {
+    counts?: Record<string, Count>;
+    total: number;
+  };
+
+  it('says beside each list of 200 how many entries it has in all and that it is cut, and counts them all in total', async () => {
+    await setStockForProduct('nilgiri-rocking-chair', 50);
+    const order = await placeAndPayOrder({ qty: 1 });
+    const payment = await prisma.payment.findFirstOrThrow({
+      where: { orderId: order.orderId, status: 'CAPTURED' },
+    });
+    const account = await createAccount('capped');
+    const tag = `cap-${TAG}`;
+    const many = <T>(make: (index: number) => T): T[] =>
+      Array.from({ length: PAST }, (_, index) => make(index));
+
+    const before = dataOf<Queue>(await as(superAdmin).get('/attention'));
+    for (const list of CAPPED) expect(before[list].length, list).toBeLessThan(CAP);
+
+    // 201 of each: refused Route legs, refused reversals, failed refunds, exhausted events, orders
+    // whose follow-up steps keep failing.
+    await prisma.paymentTransfer.createMany({
+      data: many(() => ({
+        paymentId: payment.id,
+        splitAccountId: account.id,
+        providerRecipientId: account.providerAccountId,
+        amountPaise: 10_000,
+        status: 'FAILED',
+        failedAt: new Date(),
+      })),
+    });
+    const leg = await prisma.paymentTransfer.findFirstOrThrow({
+      where: { paymentId: payment.id, splitAccountId: account.id },
+    });
+    await prisma.transferReversal.createMany({
+      data: many(() => ({ paymentTransferId: leg.id, amountPaise: 100, status: 'FAILED' })),
+    });
+    await prisma.refund.createMany({
+      data: many((index) => ({
+        orderId: order.orderId,
+        paymentId: payment.id,
+        refundNumber: `RF-${tag}-${index}`,
+        amountPaise: 100,
+        reason: 'A-318',
+        status: 'FAILED',
+      })),
+    });
+    await prisma.webhookEvent.createMany({
+      data: many((index) => ({
+        provider: 'RAZORPAY',
+        providerEventId: `evt_${tag}_${index}`,
+        eventType: 'payment.captured',
+        signatureValid: true,
+        payloadJson: '{}',
+        status: 'FAILED',
+        attempts: env.WEBHOOK_MAX_ATTEMPTS,
+      })),
+    });
+    await prisma.order.createMany({
+      data: many((index) => ({
+        orderNumber: `CW-${tag}-${index}`,
+        placeOfSupply: 'KA',
+        sellerStateCode: 'KA',
+        subtotalPaise: 100,
+        discountPaise: 0,
+        shippingPaise: 0,
+        taxPaise: 0,
+        grandTotalPaise: 100,
+        breakdownJson: '{}',
+        pricingEngineVersion: 'a-318',
+        pricingContextHash: '0'.repeat(64),
+        followUpAttempts: 3,
+        followUpError: 'A-318',
+      })),
+    });
+
+    const after = dataOf<Queue>(await as(superAdmin).get('/attention'));
+    for (const list of CAPPED) expect(after[list], list).toHaveLength(CAP);
+    expect(after.counts).toMatchObject(
+      Object.fromEntries(
+        CAPPED.map((list) => [list, { total: before[list].length + PAST, truncated: true }]),
+      ),
+    );
+    expect(after.total).toBe(before.total + CAPPED.length * PAST);
+  });
+});

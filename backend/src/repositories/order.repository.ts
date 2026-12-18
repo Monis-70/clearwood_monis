@@ -4,7 +4,7 @@ import type { AdminOrderListQuery, MyOrderListQuery } from '@shared/schemas/orde
 
 import { prisma } from '../config/prisma';
 
-import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
+import { cappedRows, orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 /** R1 — Prompt 9A's order side reaches Prisma only through this file. */
 
@@ -557,21 +557,31 @@ export const orderRepository = {
     return count === 1;
   },
 
-  /** A-040 - orders whose follow-up steps keep failing, for a person to look at. */
+  /**
+   * A-040 - orders whose follow-up steps keep failing, for a person to look at. The latest changed
+   * 200, and how many there are in all (A-318).
+   */
   followUpsFailing(minAttempts: number) {
-    return prisma.order.findMany({
-      where: { followUpError: { not: null }, followUpAttempts: { gte: minAttempts } },
-      select: {
-        id: true,
-        orderNumber: true,
-        status: true,
-        paymentStatus: true,
-        followUpAttempts: true,
-        followUpError: true,
-      },
-      orderBy: { updatedAt: 'desc' },
-      take: 200,
-    });
+    const where: Prisma.OrderWhereInput = {
+      followUpError: { not: null },
+      followUpAttempts: { gte: minAttempts },
+    };
+    return cappedRows(
+      prisma.order.findMany({
+        where,
+        select: {
+          id: true,
+          orderNumber: true,
+          status: true,
+          paymentStatus: true,
+          followUpAttempts: true,
+          followUpError: true,
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 200,
+      }),
+      prisma.order.count({ where }),
+    );
   },
 
   /** Order numbers by id, for entries that only carry an id. */

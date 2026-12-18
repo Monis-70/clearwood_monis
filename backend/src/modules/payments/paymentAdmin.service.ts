@@ -22,6 +22,8 @@ import type {
   SplitRuleUpdateInput,
 } from '@shared/schemas/order';
 import type {
+  PaymentAttentionCountDto,
+  PaymentAttentionCountsDto,
   PaymentAttentionDto,
   PaymentSettingsDto,
   SplitAccountDto,
@@ -29,7 +31,7 @@ import type {
 } from '@shared/types/order';
 
 import { env } from '../../config/env';
-import type { PageResult } from '../../repositories/helpers';
+import type { CappedRows, PageResult } from '../../repositories/helpers';
 import { orderRepository, stockReservationRepository } from '../../repositories/order.repository';
 import { outboxRepository } from '../../repositories/outbox.repository';
 import {
@@ -100,6 +102,11 @@ function sentenceWith(text: string, cause: string | null): string {
   const said = cause?.trim();
   const sentence = said ? `${text}: ${said}` : text;
   return /[.!?…]$/.test(sentence) ? sentence : `${sentence}.`;
+}
+
+/** A-318 - a capped list in numbers: how many entries it has in all, and whether it is cut. */
+function countOf(list: CappedRows<unknown>): PaymentAttentionCountDto {
+  return { total: list.total, truncated: list.total > list.rows.length };
 }
 
 function toAccountDto(row: SplitAccount): SplitAccountDto {
@@ -295,6 +302,8 @@ export const paymentAdminService = {
    * background updates that failed on every attempt (A-129); and, with no order, accounts failing
    * to sign in from many clients and numbers at the ceiling of one-time codes (A-020) - each only
    * to a `viewer` who may read that account or customer, and `total` counts what the viewer sees.
+   * A-318: a list read 200 at a time says beside it (`counts`) how many entries it has in all and
+   * whether it is cut, and `total` counts those past the cap too.
    */
   async needsAttention(viewer: AttentionViewer): Promise<PaymentAttentionDto> {
     const now = Date.now();
@@ -303,13 +312,13 @@ export const paymentAdminService = {
     const scope = attentionScope(viewer);
 
     const [
-      refunds,
-      reversals,
+      refundsRead,
+      reversalsRead,
       unsold,
       unrecorded,
-      legs,
-      events,
-      followUps,
+      legsRead,
+      eventsRead,
+      followUpsRead,
       uncollected,
       dead,
       signIns,
@@ -335,6 +344,19 @@ export const paymentAdminService = {
       signInThrottleService.attention(scope.realms),
       scope.destinations ? otpService.attention() : [],
     ]);
+    const refunds = refundsRead.rows;
+    const reversals = reversalsRead.rows;
+    const legs = legsRead.rows;
+    const events = eventsRead.rows;
+    const followUps = followUpsRead.rows;
+
+    const counts: PaymentAttentionCountsDto = {
+      refunds: countOf(refundsRead),
+      reversals: countOf(reversalsRead),
+      transfers: countOf(legsRead),
+      webhooks: countOf(eventsRead),
+      orders: countOf(followUpsRead),
+    };
 
     const refundKind = (refund: (typeof refunds)[number]): PaymentAttentionKind => {
       if (refund.status === 'PENDING_VERIFICATION') return 'REFUND_UNVERIFIED';
@@ -394,7 +416,7 @@ export const paymentAdminService = {
       ...dead.flatMap((row) => (row.aggregateType === 'Order' ? [row.aggregateId] : [])),
     ]);
 
-    const queue: Omit<PaymentAttentionDto, 'total'> = {
+    const queue: Omit<PaymentAttentionDto, 'total' | 'counts'> = {
       refunds: refunds.map((refund) => ({
         kind: refundKind(refund),
         orderId: refund.order.id,
@@ -524,9 +546,16 @@ export const paymentAdminService = {
       oneTimeCodes,
     };
 
+    // A-318 - a capped list counts every entry it has, listed or not.
+    const totalOf = (list: keyof typeof queue): number =>
+      list in counts ? counts[list as keyof PaymentAttentionCountsDto].total : queue[list].length;
     return {
       ...queue,
-      total: Object.values(queue).reduce((sum, entries) => sum + entries.length, 0),
+      counts,
+      total: (Object.keys(queue) as (keyof typeof queue)[]).reduce(
+        (sum, list) => sum + totalOf(list),
+        0,
+      ),
     };
   },
   /** A-037 - what checkout, the split engine and cancellation read. */

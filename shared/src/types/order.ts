@@ -759,6 +759,30 @@ export interface PaymentAttentionOtpDto extends PaymentAttentionEntryBase {
   ceiling: number;
 }
 
+/**
+ * A-318: one list of the attention queue in numbers. A list carries at most its first entries in
+ * its own order (each list says which); `total` says how many it has in all.
+ */
+export interface PaymentAttentionCountDto {
+  /** Every entry of the list this viewer would see, listed or not. */
+  total: number;
+  /** True when the list carries fewer entries than `total`: it is cut, not whole. */
+  truncated: boolean;
+}
+
+/**
+ * A-318: beside each list read 200 at a time, how many entries it has in all and whether it is
+ * cut. Each carries the latest 200: `refunds`, `transfers` and `orders` by when they last changed,
+ * `reversals` by when they were made, `webhooks` by when they were received.
+ */
+export interface PaymentAttentionCountsDto {
+  refunds: PaymentAttentionCountDto;
+  reversals: PaymentAttentionCountDto;
+  transfers: PaymentAttentionCountDto;
+  webhooks: PaymentAttentionCountDto;
+  orders: PaymentAttentionCountDto;
+}
+
 /** `GET /api/v1/admin/payments/attention` (BC-40). */
 export interface PaymentAttentionDto {
   refunds: PaymentAttentionRefundDto[];
@@ -781,7 +805,12 @@ export interface PaymentAttentionDto {
    * `order.customer.read` (a number or address is personal data).
    */
   oneTimeCodes: PaymentAttentionOtpDto[];
-  /** Every entry above that this viewer sees. */
+  /** A-318: how many entries each capped list has in all, and whether it is cut. */
+  counts?: PaymentAttentionCountsDto;
+  /**
+   * Every entry this viewer sees, also those past a list's cap (A-318: `counts`); before A-318,
+   * only the entries listed.
+   */
   total: number;
 }
 

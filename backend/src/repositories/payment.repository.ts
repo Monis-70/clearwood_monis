@@ -17,7 +17,7 @@ function isUniqueViolation(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === 'P2002';
 }
 
-import { orderBy, pageResult, skipTake, type PageResult } from './helpers';
+import { cappedRows, orderBy, pageResult, skipTake, type PageResult } from './helpers';
 
 /** R1 — the payment ledger reaches Prisma only through this file. */
 
@@ -397,22 +397,27 @@ export const paymentTransferRepository = {
   /**
    * A-040 - legs for a person: refused by Razorpay (FAILED), and sent with no answer that
    * Razorpay has not reported since `silentSince` (ambiguous; reconciliation keeps reading them).
+   * The latest changed 200, and how many there are in all (A-318).
    */
   needsAttention(silentSince: Date) {
-    return prisma.paymentTransfer.findMany({
-      where: {
-        OR: [
-          { status: 'FAILED' },
-          { status: 'PENDING', providerTransferId: null, sentAt: { lt: silentSince } },
-        ],
-      },
-      include: {
-        payment: { select: { orderId: true, order: { select: { orderNumber: true } } } },
-        account: { select: { key: true } },
-      },
-      orderBy: { updatedAt: 'desc' },
-      take: 200,
-    });
+    const where: Prisma.PaymentTransferWhereInput = {
+      OR: [
+        { status: 'FAILED' },
+        { status: 'PENDING', providerTransferId: null, sentAt: { lt: silentSince } },
+      ],
+    };
+    return cappedRows(
+      prisma.paymentTransfer.findMany({
+        where,
+        include: {
+          payment: { select: { orderId: true, order: { select: { orderNumber: true } } } },
+          account: { select: { key: true } },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 200,
+      }),
+      prisma.paymentTransfer.count({ where }),
+    );
   },
 };
 
@@ -908,48 +913,55 @@ export const refundRepository = {
     });
   },
 
-  /** H6 - refunds an operator has to look at, because no automated path can resolve them. */
+  /**
+   * H6 - refunds an operator has to look at, because no automated path can resolve them. The
+   * latest changed 200, and how many there are in all (A-318).
+   */
   needsAttention(olderThan: Date) {
-    return prisma.refund.findMany({
-      where: {
-        OR: [
-          { status: 'PENDING_VERIFICATION' },
-          { status: 'PROCESSING', executionLockedAt: { lt: olderThan } },
-          // A-013 - Razorpay has held this refund `pending` for longer than a lock lasts.
-          {
-            status: 'PROCESSING',
-            executionLockedAt: null,
-            providerRefundId: { not: null },
-            updatedAt: { lt: olderThan },
-          },
-          // A-013 - Razorpay processed it, and the order could not take it.
-          { status: 'PROCESSED', capacityConfirmed: false, updatedAt: { lt: olderThan } },
-          // A-040 - the booking was refused, and why is on record: listed at once.
-          { status: 'PROCESSED', capacityConfirmed: false, errorDescription: { not: null } },
-          { status: 'FAILED' },
-          // A-016 - money a closed order still holds, waiting for somebody to send it back.
-          {
-            status: { in: ['REQUESTED', 'APPROVED'] },
-            order: { status: { in: ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'] } },
-          },
-          // A-165 - booked, and not every unit staff asked to put back on sale went back.
-          {
-            status: 'PROCESSED',
-            capacityConfirmed: true,
-            restockRequested: true,
-            restockedAt: null,
-          },
-        ],
-      },
-      include: {
-        order: { select: { id: true, orderNumber: true, status: true } },
-        items: {
-          select: { qty: true, restockedQty: true, orderItem: { select: { variantId: true } } },
+    const where: Prisma.RefundWhereInput = {
+      OR: [
+        { status: 'PENDING_VERIFICATION' },
+        { status: 'PROCESSING', executionLockedAt: { lt: olderThan } },
+        // A-013 - Razorpay has held this refund `pending` for longer than a lock lasts.
+        {
+          status: 'PROCESSING',
+          executionLockedAt: null,
+          providerRefundId: { not: null },
+          updatedAt: { lt: olderThan },
         },
-      },
-      orderBy: { updatedAt: 'desc' },
-      take: 200,
-    });
+        // A-013 - Razorpay processed it, and the order could not take it.
+        { status: 'PROCESSED', capacityConfirmed: false, updatedAt: { lt: olderThan } },
+        // A-040 - the booking was refused, and why is on record: listed at once.
+        { status: 'PROCESSED', capacityConfirmed: false, errorDescription: { not: null } },
+        { status: 'FAILED' },
+        // A-016 - money a closed order still holds, waiting for somebody to send it back.
+        {
+          status: { in: ['REQUESTED', 'APPROVED'] },
+          order: { status: { in: ['CANCELLED', 'EXPIRED', 'PAYMENT_FAILED'] } },
+        },
+        // A-165 - booked, and not every unit staff asked to put back on sale went back.
+        {
+          status: 'PROCESSED',
+          capacityConfirmed: true,
+          restockRequested: true,
+          restockedAt: null,
+        },
+      ],
+    };
+    return cappedRows(
+      prisma.refund.findMany({
+        where,
+        include: {
+          order: { select: { id: true, orderNumber: true, status: true } },
+          items: {
+            select: { qty: true, restockedQty: true, orderItem: { select: { variantId: true } } },
+          },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 200,
+      }),
+      prisma.refund.count({ where }),
+    );
   },
 
   findByProviderRefundId(providerRefundId: string) {
@@ -1268,13 +1280,20 @@ export const webhookEventRepository = {
     return count === 1;
   },
 
-  /** A-040 - Razorpay events that failed on every attempt they had: for a person to replay. */
+  /**
+   * A-040 - Razorpay events that failed on every attempt they had: for a person to replay. The
+   * latest received 200, and how many there are in all (A-318).
+   */
   exhausted(provider: string, maxAttempts: number) {
-    return prisma.webhookEvent.findMany({
-      where: { provider, status: 'FAILED', attempts: { gte: maxAttempts } },
-      orderBy: { receivedAt: 'desc' },
-      take: 200,
-    });
+    const where: Prisma.WebhookEventWhereInput = {
+      provider,
+      status: 'FAILED',
+      attempts: { gte: maxAttempts },
+    };
+    return cappedRows(
+      prisma.webhookEvent.findMany({ where, orderBy: { receivedAt: 'desc' }, take: 200 }),
+      prisma.webhookEvent.count({ where }),
+    );
   },
 
   async list(query: WebhookListQuery) {
@@ -1351,18 +1370,31 @@ export const transferReversalRepository = {
     return count === 1;
   },
 
-  /** A-040 - reversals for a person: never answered, or refused by Razorpay. */
+  /**
+   * A-040 - reversals for a person: never answered, or refused by Razorpay. The latest 200, and
+   * how many there are in all (A-318).
+   */
   needsAttention() {
-    return prisma.transferReversal.findMany({
-      where: { status: { in: ['PENDING_VERIFICATION', 'FAILED'] } },
-      include: {
-        refund: {
-          select: { refundNumber: true, orderId: true, order: { select: { orderNumber: true } } },
+    const where: Prisma.TransferReversalWhereInput = {
+      status: { in: ['PENDING_VERIFICATION', 'FAILED'] },
+    };
+    return cappedRows(
+      prisma.transferReversal.findMany({
+        where,
+        include: {
+          refund: {
+            select: {
+              refundNumber: true,
+              orderId: true,
+              order: { select: { orderNumber: true } },
+            },
+          },
         },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      }),
+      prisma.transferReversal.count({ where }),
+    );
   },
 };
 

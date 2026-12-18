@@ -76,3 +76,21 @@ function withIdTiebreak(ordering: Record<string, SortOrder>[]): Record<string, S
 export function pageResult<T>(items: T[], total: number, query: ListQuery): PageResult<T> {
   return { items, total, page: query.page, limit: query.limit };
 }
+
+/**
+ * A-318 - a read that stops at a cap, beside how many rows its `where` matches in all, so the
+ * answer built on it can say it is cut. The two are separate statements, so `total` is never
+ * taken as fewer than the rows read.
+ */
+export interface CappedRows<T> {
+  rows: T[];
+  total: number;
+}
+
+export async function cappedRows<T>(
+  rows: PromiseLike<T[]>,
+  total: PromiseLike<number>,
+): Promise<CappedRows<T>> {
+  const [read, matched] = await Promise.all([rows, total]);
+  return { rows: read, total: Math.max(matched, read.length) };
+}
