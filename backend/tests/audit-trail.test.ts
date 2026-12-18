@@ -7,7 +7,10 @@ import { splitRuleCreateSchema } from '@shared/schemas/order';
 
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
+import { payment as paymentDriver } from '../src/container';
+import { ProviderCallError, type MockPaymentDriver } from '../src/drivers/payment';
 import { runInTransaction } from '../src/events/outbox';
+import { paymentReconciliationJob } from '../src/jobs/reconciliation.job';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
@@ -18,6 +21,8 @@ import { paymentAdminService } from '../src/modules/payments/paymentAdmin.servic
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
+import { placeAndPayOrder } from './helpers/paidOrder';
+import { setStockForProduct } from './helpers/stock';
 
 /**
  * A-128, UX-76 (BC-64), S1: every admin write commits with its audit row, in its own transaction,
@@ -2543,6 +2548,131 @@ function paymentWrites(): TableEntry[] {
   ];
 }
 
+/* ------------------------------------------- money actions that reach Razorpay (audit.attempt) */
+
+const mock = paymentDriver as MockPaymentDriver;
+const ORDER_SLUG = 'nilgiri-rocking-chair';
+let stocked = false;
+
+/** A paid order: cart to captured payment, the way a shopper gets there. */
+async function paidOrder() {
+  if (!stocked) {
+    await setStockForProduct(ORDER_SLUG, 400);
+    stocked = true;
+  }
+  return placeAndPayOrder({ qty: 2, slug: ORDER_SLUG });
+}
+
+/** One unit of a paid order refunded: raised and approved by staff. */
+async function approvedRefund() {
+  const order = await paidOrder();
+  const raised = expectOk(
+    await as.post(`/orders/${encodeURIComponent(order.orderNumber)}/refunds`, {
+      lines: [{ orderItemId: order.itemId, qty: 1 }],
+      reason: 'CUSTOMER_REQUEST',
+    }),
+    201,
+  ) as { id: string; refundNumber: string };
+  expectOk(await as.post(`/refunds/${raised.id}/approve`, {}));
+  return { order, id: raised.id, refundNumber: raised.refundNumber };
+}
+
+function attemptWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/refunds/{id}/execute',
+      setup: () => approvedRefund(),
+      send: ({ id }) => as.post(`/refunds/${id}/execute`, {}),
+      probe: ({ id }) =>
+        prisma.refund.findUniqueOrThrow({ where: { id }, select: { status: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Refund',
+        id: ({ id }) => id,
+        label: ({ refundNumber }) => refundNumber,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/orders/{id}/retry-transfers',
+      setup: async () => {
+        const order = await paidOrder();
+        const payment = await prisma.payment.findFirstOrThrow({
+          where: { orderId: order.orderId, status: 'CAPTURED' },
+        });
+        const account = await splitAccount();
+        const leg = await prisma.paymentTransfer.create({
+          data: {
+            paymentId: payment.id,
+            splitAccountId: account.id,
+            providerRecipientId: account.providerAccountId,
+            amountPaise: 10_000,
+            status: 'FAILED',
+            failedAt: new Date(),
+            errorDescription: 'audit fixture',
+          },
+        });
+        return { orderId: order.orderId, orderNumber: order.orderNumber, legId: leg.id };
+      },
+      send: ({ orderId }) => as.post(`/orders/${orderId}/retry-transfers`),
+      probe: ({ legId }) =>
+        prisma.paymentTransfer.findUniqueOrThrow({
+          where: { id: legId },
+          select: { status: true, attempt: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'PaymentTransfer',
+        id: ({ orderId }) => orderId,
+        label: ({ orderNumber }) => orderNumber,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/reversals/{id}/retry',
+      setup: async () => {
+        const refund = await approvedRefund();
+        const refusal = vi.spyOn(mock, 'reverseTransfer').mockRejectedValue(
+          new ProviderCallError('TERMINAL', 'The linked account balance is too low', {
+            status: 400,
+          }),
+        );
+        const executed = await as.post(`/refunds/${refund.id}/execute`, {});
+        refusal.mockRestore();
+        expect(executed.status, bodyOf(executed)).toBe(200);
+        const reversal = await prisma.transferReversal.findFirstOrThrow({
+          where: { refundId: refund.id, status: 'FAILED' },
+        });
+        return { id: reversal.id, refundNumber: refund.refundNumber };
+      },
+      send: ({ id }) => as.post(`/reversals/${id}/retry`),
+      probe: ({ id }) =>
+        prisma.transferReversal.findUniqueOrThrow({ where: { id }, select: { status: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'TransferReversal',
+        id: ({ id }) => id,
+        label: ({ refundNumber }) => refundNumber,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/orders/reconcile',
+      setup: async () => ({}),
+      send: () => as.post('/orders/reconcile', {}),
+      probe: async () =>
+        (
+          await prisma.maintenanceTask.findUnique({
+            where: { name: paymentReconciliationJob.code },
+          })
+        )?.runCount ?? 0,
+      row: {
+        action: 'UPDATE',
+        entity: 'Order',
+        id: () => null,
+        label: () => 'Payment reconciliation',
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -2560,6 +2690,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...mediaWrites(),
   ...galleryWrites(),
   ...paymentWrites(),
+  ...attemptWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

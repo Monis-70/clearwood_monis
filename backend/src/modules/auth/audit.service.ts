@@ -277,6 +277,11 @@ export const auditService = {
    * reached Razorpay and then failed, or ended unknown, may have moved money, so its row must say
    * who tried and what came back. Success records `metaOf(result)`; a failure records
    * `outcome: 'FAILED'` with the error's status and code, and is rethrown unchanged.
+   *
+   * A-128 (S1) - no provider call shares a transaction, so the attempt's own row (`outcome:
+   * 'STARTED'`) is written and awaited BEFORE the work starts: an attempt whose row cannot be
+   * written never starts (the error goes on to the caller), and whatever it then changes has a row
+   * naming who started it, even when the process dies before its outcome row.
    */
   async attempt<T>(
     req: Request,
@@ -284,6 +289,10 @@ export const auditService = {
     work: () => Promise<T>,
     metaOf: (result: T) => Record<string, unknown>,
   ): Promise<T> {
+    await auditLogRepository.create(
+      this.rowFromRequest(req, { ...entry, meta: { ...entry.meta, outcome: 'STARTED' } }),
+    );
+
     let result: T;
     try {
       result = await work();

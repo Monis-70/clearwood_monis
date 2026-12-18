@@ -44,7 +44,10 @@ import { codCollectionService } from '../modules/payments/codCollection.service'
 import { refundService } from '../modules/payments/refund/refund.service';
 import { splitService } from '../modules/payments/split/split.service';
 import { orderRepository } from '../repositories/order.repository';
-import { webhookEventRepository } from '../repositories/payment.repository';
+import {
+  transferReversalRepository,
+  webhookEventRepository,
+} from '../repositories/payment.repository';
 import { AppError } from '../utils/AppError';
 import { requestContext } from '../utils/requestContext';
 import { created, ok, onSuccess, paginated } from '../utils/response';
@@ -291,9 +294,16 @@ export const adminOrderController = {
 
   async retryTransfers(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
+    // UX-76: its rows are named for the order whose transfers it retries.
+    const order = await orderRepository.findById(id);
     const result = await auditService.attempt(
       req,
-      { action: 'UPDATE', entity: 'PaymentTransfer', entityId: id },
+      {
+        action: 'UPDATE',
+        entity: 'PaymentTransfer',
+        entityId: id,
+        entityLabel: order?.orderNumber ?? null,
+      },
       () => splitService.retryTransfers(id),
       (outcome) => outcome,
     );
@@ -306,7 +316,13 @@ export const adminOrderController = {
     const { id } = req.params as unknown as IdParam;
     const reversal = await auditService.attempt(
       req,
-      { action: 'UPDATE', entity: 'TransferReversal', entityId: id },
+      {
+        action: 'UPDATE',
+        entity: 'TransferReversal',
+        entityId: id,
+        // UX-76: named for the refund it reverses a transfer for.
+        entityLabel: await transferReversalRepository.refundNumberOf(id),
+      },
       () => refundService.retryReversal(id),
       (row) => ({ status: row.status, amountPaise: row.amountPaise }),
     );
@@ -336,29 +352,39 @@ export const adminOrderController = {
   async reconcile(req: Request, res: Response): Promise<void> {
     const input = req.body as ReconcileInput;
 
-    // A-028, A-034 - under the worker's lease and within its batch: a click never runs beside it.
-    const run = await runJob(paymentReconciliationJob, {
-      owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
-      force: true,
-      ...(input.limit === undefined ? {} : { batchSize: input.limit }),
-      input:
-        input.olderThanMinutes === undefined ? {} : { olderThanMinutes: input.olderThanMinutes },
-    });
-    if (!run.ran || !run.result) {
-      throw new AppError(
-        409,
-        'RECONCILIATION_RUNNING',
-        'Reconciliation is already running. Try again in a minute.',
-      );
-    }
-    const report = run.result;
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Order',
-      entityId: null,
-      meta: { ...report },
-    });
+    // A-128 - it reads Razorpay and writes what it finds, so it is audited as the money actions
+    // are: its row before it starts (none, no run), its report after.
+    const report = await auditService.attempt(
+      req,
+      {
+        action: 'UPDATE',
+        entity: 'Order',
+        entityId: null,
+        entityLabel: 'Payment reconciliation',
+        meta: { run: 'orders.reconcile' },
+      },
+      async () => {
+        // A-028, A-034 - under the worker's lease and within its batch: never beside it.
+        const run = await runJob(paymentReconciliationJob, {
+          owner: `admin:${req.auth?.principalId ?? 'unknown'}@${PROCESS_OWNER}`,
+          force: true,
+          ...(input.limit === undefined ? {} : { batchSize: input.limit }),
+          input:
+            input.olderThanMinutes === undefined
+              ? {}
+              : { olderThanMinutes: input.olderThanMinutes },
+        });
+        if (!run.ran || !run.result) {
+          throw new AppError(
+            409,
+            'RECONCILIATION_RUNNING',
+            'Reconciliation is already running. Try again in a minute.',
+          );
+        }
+        return run.result;
+      },
+      (result) => ({ ...result }),
+    );
 
     ok(res, report);
   },

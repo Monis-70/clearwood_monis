@@ -1354,6 +1354,15 @@ export const transferReversalRepository = {
     return prisma.transferReversal.create({ data });
   },
 
+  /** UX-76 - a reversal's name in its audit rows: the number of the refund it is for, if any. */
+  async refundNumberOf(id: string): Promise<string | null> {
+    const row = await prisma.transferReversal.findUnique({
+      where: { id },
+      select: { refund: { select: { refundNumber: true } } },
+    });
+    return row?.refund?.refundNumber ?? null;
+  },
+
   forTransfer(paymentTransferId: string) {
     return prisma.transferReversal.findMany({ where: { paymentTransferId } });
   },

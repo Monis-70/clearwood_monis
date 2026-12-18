@@ -13,6 +13,7 @@ import { prisma } from '../src/config/prisma';
 import { RATE_LIMIT_META, type RateLimitMeta } from '../src/middleware/authRateLimit';
 import { GUARD_META, type GuardMeta } from '../src/middleware/requirePermission';
 import { passwordService } from '../src/modules/auth/password.service';
+import { auditLogRepository } from '../src/repositories/auditLog.repository';
 import { clock } from '../src/utils/clock';
 
 import { superAdminClient, type AdminClient } from './helpers/adminClient';
@@ -124,16 +125,41 @@ let requests = 0;
 /** A request id of this file's own: an export's audit row is found by the request that took it. */
 const nextRequestId = (): string => `xp-${tag}-${(requests += 1)}`;
 
-/** The EXPORT audit row of request `requestId` once it is written (it follows the download). */
+/**
+ * The outcome row of request `requestId`'s export once it is written (it follows the download),
+ * after checking its STARTED row came first with the same filters and actor: `auditService.attempt`
+ * writes that row before the export reads anything (A-128), so no data leaves without a record.
+ */
 async function exportAudit(requestId: string) {
-  return vi.waitFor(
+  const rows = await vi.waitFor(
     async () => {
-      const row = await prisma.auditLog.findFirst({ where: { action: 'EXPORT', requestId } });
-      if (!row) throw new Error(`the export of ${requestId} is not audited yet`);
-      return { ...row, meta: JSON.parse(row.meta ?? 'null') as Record<string, unknown> };
+      const found = await prisma.auditLog.findMany({ where: { action: 'EXPORT', requestId } });
+      const parsed = found.map((row) => ({
+        ...row,
+        meta: (JSON.parse(row.meta ?? 'null') ?? {}) as Record<string, unknown>,
+      }));
+      if (!parsed.some((row) => row.meta.outcome !== 'STARTED')) {
+        throw new Error(`the export of ${requestId} is not audited yet`);
+      }
+      return parsed;
     },
     { timeout: 5_000, interval: 50 },
   );
+  const started = rows.filter((row) => row.meta.outcome === 'STARTED');
+  const outcome = rows.filter((row) => row.meta.outcome !== 'STARTED');
+  expect(started).toHaveLength(1);
+  expect(outcome).toHaveLength(1);
+  const [first, last] = [started[0]!, outcome[0]!];
+  expect(first.meta).toEqual({ filters: last.meta.filters, outcome: 'STARTED' });
+  expect(first).toMatchObject({
+    entity: last.entity,
+    entityId: last.entityId,
+    actorType: last.actorType,
+    actorId: last.actorId,
+    severity: last.severity,
+  });
+  expect(first.createdAt.getTime()).toBeLessThanOrEqual(last.createdAt.getTime());
+  return last;
 }
 
 const customers: Record<'asha' | 'bala' | 'chitra' | 'closed', string> = {
@@ -685,6 +711,37 @@ describe('every record export', () => {
     expect(response.headers['retry-after']).toBe('5');
     expect(response.headers['content-type']).toContain('application/json');
     expect(response.headers['content-disposition']).toBeUndefined();
+  });
+
+  it('sends nothing when its STARTED row cannot be written: no record, no export (A-128 with D7)', async () => {
+    const id = nextRequestId();
+    const write = auditLogRepository.create.bind(auditLogRepository);
+    const refused = vi
+      .spyOn(auditLogRepository, 'create')
+      .mockImplementation((data, client) =>
+        data.requestId === id
+          ? Promise.reject(new Error('audit store unavailable'))
+          : write(data, client),
+      );
+    let reads = 0;
+    try {
+      const response = await patched(
+        prisma.customer,
+        'findMany',
+        (original) => (args) => {
+          reads += 1;
+          return original(args);
+        },
+        () => admin.get(`/customers/export?q=${TAG}`).set('x-request-id', id),
+      );
+      expect(response.status).toBe(500);
+      expect(response.headers['content-type']).toContain('application/json');
+      expect(response.headers['content-disposition']).toBeUndefined();
+    } finally {
+      refused.mockRestore();
+    }
+    expect(reads).toBe(0);
+    expect(await prisma.auditLog.count({ where: { requestId: id } })).toBe(0);
   });
 
   it('breaks the download when a later batch fails, and audits the failure (A-150)', async () => {

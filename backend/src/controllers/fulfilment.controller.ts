@@ -35,6 +35,7 @@ import { trackingService } from '../modules/fulfilment/tracking.service';
 import { orderService, shopperReturn } from '../modules/orders/order.service';
 import { refundService } from '../modules/payments/refund/refund.service';
 import { orderRepository } from '../repositories/order.repository';
+import { refundRepository } from '../repositories/payment.repository';
 import { AppError } from '../utils/AppError';
 import { requestContext, type RequestContext } from '../utils/requestContext';
 import { created, ok, paginated } from '../utils/response';
@@ -387,6 +388,8 @@ export const adminRefundController = {
         action: 'UPDATE',
         entity: 'Refund',
         entityId: id,
+        // UX-76: named for the refund's number.
+        entityLabel: (await refundRepository.findById(id))?.refundNumber ?? null,
         severity: 'CRITICAL',
         // A-038 (D3): the offline payout of a cash-on-delivery refund, by its reference only.
         meta: body.payout
