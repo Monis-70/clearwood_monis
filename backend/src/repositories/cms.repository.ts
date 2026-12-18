@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../config/prisma';
 
 import { shownArticle } from './faq.repository';
+import { IN_STOCK } from './listing.repository';
 import { browsableSql, liveCollectionWhere } from './storefront.repository';
 
 /**
@@ -136,9 +137,16 @@ export const cmsHydrationRepository = {
    * A-328 - the first `perCollection` browsable products of EACH collection, in the collection's
    * order (position, then id), in one statement however many collections the page names. One
    * read shared by them all and cut per collection afterwards gave the collection whose id sorts
-   * first every row it had room for, and a block of another collection nothing.
+   * first every row it had room for, and a block of another collection nothing. A-350: with
+   * `catalog.show_out_of_stock` off (`hideOutOfStock`), only those the listings show, by their
+   * own `IN_STOCK` rule, before the cut.
    */
-  collectionMembers(collectionIds: string[], perCollection: number, now = new Date()) {
+  collectionMembers(
+    collectionIds: string[],
+    perCollection: number,
+    now = new Date(),
+    hideOutOfStock = false,
+  ) {
     if (collectionIds.length === 0) return Promise.resolve([]);
 
     return prisma.$queryRaw<CollectionMemberRow[]>`
@@ -149,6 +157,7 @@ export const cmsHydrationRepository = {
         FROM CollectionProduct cp
         JOIN Product p ON p.id = cp.productId
         WHERE cp.collectionId IN (${Prisma.join(collectionIds)}) AND ${browsableSql(now)}
+          ${hideOutOfStock ? Prisma.sql`AND ${IN_STOCK}` : Prisma.empty}
       ) m
       WHERE m.place <= ${Math.max(perCollection, 1)}
       ORDER BY m.collectionId, m.place`;

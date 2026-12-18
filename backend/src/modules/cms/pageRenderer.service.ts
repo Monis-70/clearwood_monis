@@ -167,9 +167,11 @@ export const pageRendererService = {
     const now = clock.now();
     const device = options.device ?? 'DESKTOP';
     // The catalog's storefront settings, cached (R8): the cards' badges and new-arrival window,
-    // and what a product block drawing from a category lists (A-349), as the listings read them.
+    // what a product block drawing from a category lists (A-349), and the out-of-stock policy
+    // every product block follows as the listings do (A-350).
     const settings = await settingsService.read();
     const merchandising = merchandisingAt(settings, now);
+    const hideOutOfStock = !settings.showOutOfStock;
 
     /* Phase 0 — decide which blocks are in play at all. */
     const live = page.blocks.filter((block) => {
@@ -319,7 +321,12 @@ export const pageRendererService = {
       brands,
       banners,
     ] = await Promise.all([
-      cmsHydrationRepository.collectionMembers([...want.collections], want.perCollection, now),
+      cmsHydrationRepository.collectionMembers(
+        [...want.collections],
+        want.perCollection,
+        now,
+        hideOutOfStock,
+      ),
       categoryReads(),
       cmsHydrationRepository.categoriesByIds([...want.categories]),
       cmsHydrationRepository.collectionsByIds([...want.collections], now),
@@ -410,10 +417,17 @@ export const pageRendererService = {
     const testimonialById = new Map(testimonials.map((row) => [row.id, row]));
     const storeById = new Map(stores.map((row) => [row.id, row]));
 
+    /*
+     * A-350 - with `catalog.show_out_of_stock` off, no product block shows what the listings leave
+     * out: a collection's and a category's are left out in their reads, before the cut, and the
+     * products picked by hand here, by the card's availability (`isVariantAvailable`, the twin of
+     * the listing's `IN_STOCK`), before the block's limit.
+     */
     const cardsFor = (ids: string[], limit: number) =>
       ids
         .map((id) => cardById.get(id))
         .filter((card): card is NonNullable<typeof card> => card !== undefined)
+        .filter((card) => !hideOutOfStock || card.inStock)
         .slice(0, limit);
 
     /* Phase 5 — map. No queries beyond this point. */

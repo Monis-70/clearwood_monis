@@ -85,8 +85,11 @@ const PRICE = sql`COALESCE(li.minPricePaise, p.basePricePaise)`;
 const MAX_PRICE = sql`COALESCE(li.maxPricePaise, p.basePricePaise)`;
 const FROM = sql`Product p LEFT JOIN ProductListingIndex li ON li.productId = p.id`;
 
-/** Same rule as the card, the PDP and the search index: made to order, backorderable, or unreserved stock. */
-const IN_STOCK = sql`(p.isMadeToOrder = TRUE OR EXISTS (
+/**
+ * Same rule as the card, the PDP and the search index: made to order, backorderable, or
+ * unreserved stock. A-350: the CMS product blocks share it, for a statement whose product is `p`.
+ */
+export const IN_STOCK = sql`(p.isMadeToOrder = TRUE OR EXISTS (
   SELECT 1 FROM ProductVariant sv
   WHERE sv.productId = p.id AND sv.deletedAt IS NULL AND sv.isActive = TRUE
     AND (sv.allowBackorder = TRUE OR sv.stockQty - sv.reservedQty > 0)))`;

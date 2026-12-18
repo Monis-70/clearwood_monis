@@ -20,7 +20,9 @@ Content-Type: application/json
 
 ### ------------------------------------------------------------ settings
 
-### 2. Catalog settings: page sizes, out-of-stock policy, new-arrival window, badge words
+### 2. Catalog settings: page sizes, out-of-stock policy, new-arrival window, badge words.
+### `showOutOfStock: false` leaves out-of-stock products out of every listing and (A-350) out of
+### every CMS product block: a collection's, a category's and the products an editor picked.
 GET {{api}}/admin/catalog/settings
 
 ### 3. Shorten the new-arrival window and reword one badge (badges merge per code; null = off).

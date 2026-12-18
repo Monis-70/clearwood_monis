@@ -5,6 +5,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { catalogCacheService } from '../src/modules/catalog-admin/catalogCache.service';
+import { catalogSettingsService } from '../src/modules/catalog-admin/catalogSettings.service';
 import { siteSettingsService } from '../src/modules/cms/content.service';
 import { pageRendererService } from '../src/modules/cms/pageRenderer.service';
 import { browsableWhere } from '../src/repositories/storefront.repository';
@@ -1103,6 +1104,64 @@ describe('a product block by category shows what the category page lists (A-349)
     } finally {
       await prisma.page.delete({ where: { id: page.id } });
       await prisma.product.deleteMany({ where: { id: { in: [newest, specialOne] } } });
+    }
+  });
+});
+
+/* --------------------------------- product blocks follow the out-of-stock setting (A-350) */
+
+describe("product blocks follow 'Show out-of-stock products', as the listings do (A-350)", () => {
+  it('leaves an out-of-stock product out of every product block while the setting is off', async () => {
+    // Most popular and first in the collection; neither made to order nor backorderable, no stock.
+    const outOfStock = await freshProduct([], { isMadeToOrder: false, soldCount: 3 });
+    const inStockA = await freshProduct([], { soldCount: 2 });
+    const inStockB = await freshProduct([], { soldCount: 1 });
+    const all = [outOfStock, inStockA, inStockB];
+    const collection = await prisma.collection.create({
+      data: { slug: `a350-${RUN}`, name: 'A-350 collection' },
+    });
+    const category = await prisma.category.create({
+      data: { name: 'A-350 category', slug: `a350-${RUN}`, path: `a350-${RUN}`, position: 991 },
+    });
+    await prisma.collectionProduct.createMany({
+      data: all.map((productId, position) => ({
+        collectionId: collection.id,
+        productId,
+        position,
+      })),
+    });
+    await prisma.productCategory.createMany({
+      data: all.map((productId, position) => ({ categoryId: category.id, productId, position })),
+    });
+    const page = await livePageWith([
+      { type: 'FEATURED_COLLECTION', config: { collectionId: collection.id, limit: 8 } },
+      { type: 'PRODUCT_GRID', config: { productIds: [outOfStock, inStockA], limit: 8 } },
+      { type: 'PRODUCT_GRID', config: { productIds: [], categoryId: category.id, limit: 8 } },
+    ]);
+    const shown = async () =>
+      (await renderBlocks(page.slug)).map((block) => idsOf(block, 'products'));
+    const collectionListed = () => listedIds(`collectionSlug=${collection.slug}&limit=8`);
+
+    try {
+      // G1: with the setting on (the seeded default) every block shows it, as the listing does.
+      expect(await collectionListed()).toEqual(all);
+      expect(await shown()).toEqual([all, [outOfStock, inStockA], all]);
+      const on = (await countQueries(() => renderBlocks(page.slug))).count;
+
+      await catalogSettingsService.update({ showOutOfStock: false });
+      // The collection's page starts at the second product; so does its block, and so do the
+      // hand-picked and the category's.
+      const listed = await collectionListed();
+      expect(listed).toEqual([inStockA, inStockB]);
+      expect(await shown()).toEqual([listed, [inStockA], [inStockA, inStockB]]);
+      // Read through the cached settings: the policy costs a render no statement.
+      expect((await countQueries(() => renderBlocks(page.slug))).count).toBe(on);
+    } finally {
+      await catalogSettingsService.update({ showOutOfStock: true });
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.product.deleteMany({ where: { id: { in: all } } });
+      await prisma.collection.delete({ where: { id: collection.id } });
+      await prisma.category.delete({ where: { id: category.id } });
     }
   });
 });

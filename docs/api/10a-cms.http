@@ -25,6 +25,8 @@ Accept: application/json
 ### and a New Arrivals, Special Collection or Make your own category's by its fact, in the page's
 ### default order (most popular first; newest first for New Arrivals). Compare a block by `sofas`
 ### with GET {{api}}/catalog/products?categorySlug=sofas&limit=8
+### A-350 - with the catalog setting `showOutOfStock` off, no product block shows an out-of-stock
+### product (a collection's, a category's or one picked by hand), as the listings show none.
 GET {{api}}/content/home?device=ALL
 Accept: application/json
 
