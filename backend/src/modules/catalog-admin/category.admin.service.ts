@@ -25,6 +25,7 @@ import { writeGuardRepository } from '../../repositories/writeGuard.repository';
 import { categoryPathService } from '../../services/categoryPath.service';
 import { AppError } from '../../utils/AppError';
 import { ensureUniqueSlug, slugify } from '../../utils/slug';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -170,7 +171,10 @@ export const categoryAdminService = {
     return toAdminDto(await loadOrThrow(id, true));
   },
 
-  async create(input: CategoryCreateInput): Promise<AdminCategoryDto> {
+  async create(
+    input: CategoryCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminCategoryDto> {
     if (input.parentId) await loadOrThrow(input.parentId);
 
     const base = input.slug ? slugify(input.slug) : slugify(input.name);
@@ -218,6 +222,15 @@ export const categoryAdminService = {
         },
         tx,
       );
+      // A-128: the node commits with its audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'Category',
+        entityId: row.id,
+        entityLabel: row.name,
+        actor,
+        meta: { slug: row.slug, path: row.path },
+      });
       await catalogOutbox.category(tx, { type: 'Category', id: row.id }, 'tree', []);
       return row;
     };
@@ -231,7 +244,11 @@ export const categoryAdminService = {
     return toAdminDto(created);
   },
 
-  async update(id: string, input: CategoryUpdateInput): Promise<AdminCategoryDto> {
+  async update(
+    id: string,
+    input: CategoryUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminCategoryDto> {
     const existing = await loadOrThrow(id, true);
     const { version, slug: requestedSlug, parentId: _ignored, ...rest } = input;
 
@@ -271,11 +288,22 @@ export const categoryAdminService = {
     // A-278: a new slug rewrites the paths below it, under the tree's guard, from the tree as the
     // last move or rename left it (the node's own path included).
     const write = async (tx: OutboxTx) => {
+      // A-128: the node as this transaction found it (its version makes it the state replaced).
+      const before = await tx.category.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.category, 'Category', id, version, data);
       if (slugChanged) {
         await slugRedirectService.recordSlugChange('CATEGORY', id, existing.slug, slug, tx);
         await categoryPathService.recomputeSubtree(id, tx);
       }
+      const after = await tx.category.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Category',
+        entityId: id,
+        entityLabel: after.name,
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
       await catalogOutbox.category(tx, { type: 'Category', id }, 'detail', [id]);
     };
     if (slugChanged) await writeGuardRepository.withGuard('category', write);
@@ -294,7 +322,11 @@ export const categoryAdminService = {
    * reads the tree inside it, so two moves at once cannot both pass on what the other has not
    * committed (A under B beside B under A): the second sees the first and is refused.
    */
-  async move(id: string, input: CategoryMoveInput): Promise<AdminCategoryDto> {
+  async move(
+    id: string,
+    input: CategoryMoveInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<AdminCategoryDto> {
     await loadOrThrow(id);
 
     if (input.parentId === id) {
@@ -335,6 +367,25 @@ export const categoryAdminService = {
         depth: newDepth,
       });
       await categoryPathService.recomputeSubtree(id, tx);
+      // A-128: the move commits with its audit row (where the node was, where it is now).
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Category',
+        entityId: id,
+        entityLabel: existing.name,
+        severity: 'NOTICE',
+        actor,
+        changes: auditService.diff(
+          {
+            parentId: existing.parentId,
+            path: existing.path,
+            depth: existing.depth,
+            position: existing.position,
+          },
+          { parentId: input.parentId ?? null, path: newPath, depth: newDepth, position },
+        ),
+        meta: { from: existing.path, to: newPath, parentId: input.parentId ?? null },
+      });
       // A new parent: the moved subtree's documents are the worker's to rebuild (S7).
       await catalogOutbox.category(tx, { type: 'Category', id }, 'tree', [id], { moved: true });
     });
@@ -343,10 +394,28 @@ export const categoryAdminService = {
     return toAdminDto(await loadOrThrow(id));
   },
 
-  async reorder(input: ReorderInput): Promise<number> {
+  /** A-128: each category it moves commits with its own audit row (its position, before and after). */
+  async reorder(input: ReorderInput, actor: StatusActor = SYSTEM_ACTOR): Promise<number> {
     await runInTransaction(async (tx) => {
+      const ids = input.items.map((item) => item.id);
+      const before = new Map(
+        (await tx.category.findMany({ where: { id: { in: ids } } })).map((row) => [row.id, row]),
+      );
       for (const item of input.items) {
         await tx.category.update({ where: { id: item.id }, data: { position: item.position } });
+        const row = before.get(item.id);
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Category',
+          entityId: item.id,
+          entityLabel: row?.name ?? null,
+          actor,
+          changes: auditService.diff(
+            { position: row?.position ?? null },
+            { position: item.position },
+          ),
+          meta: { reordered: input.items.length },
+        });
       }
       await catalogOutbox.category(tx, { type: 'Category', id: 'reorder' }, 'tree', []);
     });
@@ -375,8 +444,12 @@ export const categoryAdminService = {
   },
 
   /** Positions inside one category's curated order. Every product must already be linked. */
-  async reorderProducts(id: string, input: ReorderInput): Promise<number> {
-    await loadOrThrow(id);
+  async reorderProducts(
+    id: string,
+    input: ReorderInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<number> {
+    const category = await loadOrThrow(id);
 
     const productIds = input.items.map((item) => item.id);
     const repeated = productIds.filter(
@@ -398,14 +471,43 @@ export const categoryAdminService = {
       });
     }
 
-    await categoryRepository.setProductPositions(id, input.items);
+    // A-128: the curated order and its audit row (the category's) commit together.
+    await runInTransaction(async (tx) => {
+      await categoryRepository.setProductPositions(id, input.items, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Category',
+        entityId: id,
+        entityLabel: category.name,
+        actor,
+        meta: { reorderedProducts: input.items.length, productIds },
+      });
+    });
     await catalogCacheService.invalidateCategoryMerchandising();
     return input.items.length;
   },
 
-  async bulkSetActive(ids: string[], isActive: boolean): Promise<number> {
+  /** A-128: each category it switches on or off commits with its own audit row. */
+  async bulkSetActive(
+    ids: string[],
+    isActive: boolean,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<number> {
     const { count } = await runInTransaction(async (tx) => {
+      const before = await tx.category.findMany({ where: { id: { in: ids } } });
       const result = await categoryRepository.setActive(ids, isActive, tx);
+      for (const row of before) {
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Category',
+          entityId: row.id,
+          entityLabel: row.name,
+          severity: 'WARNING',
+          actor,
+          changes: auditService.diff({ isActive: row.isActive }, { isActive }),
+          meta: { bulk: isActive ? 'ACTIVATE' : 'DEACTIVATE', requested: ids.length },
+        });
+      }
       await catalogOutbox.category(tx, { type: 'Category', id: ids[0] ?? 'bulk' }, 'tree', ids);
       return result;
     });
@@ -460,7 +562,11 @@ export const categoryAdminService = {
    * REASSIGN_CHILDREN  children move up to the parent, then this node is soft-deleted
    * CASCADE_SOFT       the whole subtree is soft-deleted in one transaction
    */
-  async remove(id: string, strategy: DeleteStrategy): Promise<{ deleted: number }> {
+  async remove(
+    id: string,
+    strategy: DeleteStrategy,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<{ deleted: number }> {
     await loadOrThrow(id);
     const impact = await this.deleteImpact(id, strategy);
 
@@ -482,10 +588,9 @@ export const categoryAdminService = {
       if (!node) throw AppError.notFound('Category not found', { id });
       const children =
         strategy === 'REASSIGN_CHILDREN' ? await categoryRepository.findChildren(id, true, tx) : [];
-      const removed =
-        strategy === 'CASCADE_SOFT'
-          ? [id, ...(await categoryRepository.findDescendants(node.path, tx)).map((row) => row.id)]
-          : [id];
+      const descendants =
+        strategy === 'CASCADE_SOFT' ? await categoryRepository.findDescendants(node.path, tx) : [];
+      const removed = [id, ...descendants.map((row) => row.id)];
 
       if (strategy === 'REASSIGN_CHILDREN') {
         await categoryRepository.reparentChildren(id, node.parentId, tx);
@@ -500,6 +605,44 @@ export const categoryAdminService = {
         } else {
           for (const child of children) await categoryPathService.recomputeSubtree(child.id, tx);
         }
+      }
+
+      // A-128: every node the delete removes or moves commits with its own audit row.
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'Category',
+        entityId: id,
+        entityLabel: node.name,
+        severity: 'WARNING',
+        actor,
+        meta: {
+          strategy,
+          deleted: removed.length,
+          reassignedChildren: children.map((child) => child.id),
+        },
+      });
+      for (const descendant of descendants) {
+        await auditService.recordActionIn(tx, {
+          action: 'DELETE',
+          entity: 'Category',
+          entityId: descendant.id,
+          entityLabel: descendant.name,
+          severity: 'WARNING',
+          actor,
+          meta: { strategy, deletedWith: id },
+        });
+      }
+      for (const child of children) {
+        await auditService.recordActionIn(tx, {
+          action: 'UPDATE',
+          entity: 'Category',
+          entityId: child.id,
+          entityLabel: child.name,
+          severity: 'NOTICE',
+          actor,
+          changes: auditService.diff({ parentId: id }, { parentId: node.parentId }),
+          meta: { strategy, parentDeleted: id },
+        });
       }
 
       // Children given a new parent are a move, the worker's to re-index (S7).
@@ -517,7 +660,7 @@ export const categoryAdminService = {
     return { deleted: ids.length };
   },
 
-  async restore(id: string): Promise<AdminCategoryDto> {
+  async restore(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<AdminCategoryDto> {
     const category = await categoryRepository.findByIdForAdmin(id, true);
     if (!category) throw AppError.notFound('Category not found', { id });
 
@@ -534,6 +677,13 @@ export const categoryAdminService = {
 
     const restored = await runInTransaction(async (tx) => {
       const row = await categoryRepository.restore(id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'RESTORE',
+        entity: 'Category',
+        entityId: id,
+        entityLabel: row.name,
+        actor,
+      });
       await catalogOutbox.category(tx, { type: 'Category', id }, 'tree', [id]);
       return row;
     });

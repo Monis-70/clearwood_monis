@@ -116,60 +116,37 @@ export const adminCategoryController = {
     ok(res, await categoryAdminService.get((req.params as unknown as IdParam).id));
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const created = await categoryAdminService.create(req.body as CategoryCreateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Category',
-      entityId: created.id,
-      meta: { slug: created.slug, path: created.path },
-    });
-
+    const created = await categoryAdminService.create(
+      req.body as CategoryCreateInput,
+      staffActor(req),
+    );
     ok(res, created, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const before = await categoryAdminService.get(id);
-    const updated = await categoryAdminService.update(id, req.body as CategoryUpdateInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Category',
-      entityId: id,
-      changes: auditService.diff({ ...before }, { ...updated }),
-    });
-
+    const updated = await categoryAdminService.update(
+      id,
+      req.body as CategoryUpdateInput,
+      staffActor(req),
+    );
     ok(res, updated);
   },
 
   async move(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const before = await categoryAdminService.get(id);
-    const moved = await categoryAdminService.move(id, req.body as CategoryMoveInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Category',
-      entityId: id,
-      severity: 'NOTICE',
-      meta: { from: before.path, to: moved.path, parentId: moved.parentId },
-    });
-
+    const moved = await categoryAdminService.move(
+      id,
+      req.body as CategoryMoveInput,
+      staffActor(req),
+    );
     ok(res, moved);
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
-    const count = await categoryAdminService.reorder(req.body as ReorderInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Category',
-      entityId: null,
-      meta: { reordered: count },
-    });
-
+    const count = await categoryAdminService.reorder(req.body as ReorderInput, staffActor(req));
     ok(res, { reordered: count });
   },
 
@@ -182,46 +159,18 @@ export const adminCategoryController = {
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
     const { strategy } = req.query as unknown as CategoryDeleteQuery;
-
-    const result = await categoryAdminService.remove(id, strategy);
-
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Category',
-      entityId: id,
-      severity: 'WARNING',
-      meta: { strategy, ...result },
-    });
-
-    ok(res, result);
+    ok(res, await categoryAdminService.remove(id, strategy, staffActor(req)));
   },
 
   async restore(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const restored = await categoryAdminService.restore(id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'RESTORE',
-      entity: 'Category',
-      entityId: id,
-    });
-
-    ok(res, restored);
+    ok(res, await categoryAdminService.restore(id, staffActor(req)));
   },
 
   async bulk(req: Request, res: Response): Promise<void> {
     const body = req.body as CategoryBulkInput;
     const isActive = body.action === 'ACTIVATE';
-    const count = await categoryAdminService.bulkSetActive(body.ids, isActive);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Category',
-      entityId: null,
-      severity: 'WARNING',
-      meta: { bulk: body.action, requested: body.ids.length, updated: count },
-    });
-
+    const count = await categoryAdminService.bulkSetActive(body.ids, isActive, staffActor(req));
     ok(res, { action: body.action, requested: body.ids.length, updated: count });
   },
 
@@ -238,15 +187,11 @@ export const adminCategoryController = {
 
   async reorderProducts(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const count = await categoryAdminService.reorderProducts(id, req.body as ReorderInput);
-
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Category',
-      entityId: id,
-      meta: { reorderedProducts: count },
-    });
-
+    const count = await categoryAdminService.reorderProducts(
+      id,
+      req.body as ReorderInput,
+      staffActor(req),
+    );
     ok(res, { reordered: count });
   },
 };

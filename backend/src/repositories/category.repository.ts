@@ -186,15 +186,14 @@ export const categoryRepository = {
   async setProductPositions(
     categoryId: string,
     items: { id: string; position: number }[],
+    tx: Prisma.TransactionClient,
   ): Promise<void> {
-    await prisma.$transaction(
-      items.map((item) =>
-        prisma.productCategory.updateMany({
-          where: { categoryId, productId: item.id },
-          data: { position: item.position },
-        }),
-      ),
-    );
+    for (const item of items) {
+      await tx.productCategory.updateMany({
+        where: { categoryId, productId: item.id },
+        data: { position: item.position },
+      });
+    }
   },
 
   async slugExists(slug: string, excludeId?: string): Promise<boolean> {

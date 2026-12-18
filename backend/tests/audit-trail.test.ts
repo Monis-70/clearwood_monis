@@ -362,7 +362,156 @@ function slugOf(name: string): string {
     .replace(/^-|-$/g, '');
 }
 
-const ADMIN_WRITES: TableEntry[] = [...brandWrites, ...taxClassWrites];
+/** A root category made straight in the database, for a case to edit, move or delete. */
+async function rootCategory(prefix = 'Audit Category') {
+  const name = unique(prefix);
+  const slug = slugOf(name);
+  return prisma.category.create({ data: { name, slug, path: slug } });
+}
+
+/* ---------------------------------------------------------------------- catalog: categories */
+
+const categoryWrites: TableEntry[] = [
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/categories',
+    setup: async () => ({ name: unique('Audit Category') }),
+    send: ({ name }) => as.post('/catalog/categories', { name }),
+    status: 201,
+    probe: ({ name }) => prisma.category.count({ where: { name } }),
+    row: {
+      action: 'CREATE',
+      entity: 'Category',
+      id: (_ctx, data) => String(data.id),
+      label: ({ name }) => name,
+    },
+  }),
+  writeCase({
+    route: 'PATCH /api/v1/admin/catalog/categories/{id}',
+    setup: async () => {
+      const category = await rootCategory();
+      return { id: category.id, version: category.version, renamed: `${category.name} renamed` };
+    },
+    send: ({ id, version, renamed }) =>
+      as.patch(`/catalog/categories/${id}`, { name: renamed, isFeatured: true, version }),
+    probe: ({ id }) =>
+      prisma.category.findUniqueOrThrow({
+        where: { id },
+        select: { name: true, isFeatured: true },
+      }),
+    row: {
+      action: 'UPDATE',
+      entity: 'Category',
+      id: ({ id }) => id,
+      label: ({ renamed }) => renamed,
+      changed: ['name', 'isFeatured'],
+    },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/categories/{id}/move',
+    setup: async () => {
+      const parent = await rootCategory('Audit Parent');
+      const category = await rootCategory();
+      return { id: category.id, name: category.name, version: category.version, to: parent.id };
+    },
+    send: ({ id, version, to }) =>
+      as.post(`/catalog/categories/${id}/move`, { parentId: to, version }),
+    probe: ({ id }) =>
+      prisma.category.findUniqueOrThrow({ where: { id }, select: { parentId: true, path: true } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'Category',
+      id: ({ id }) => id,
+      label: ({ name }) => name,
+      changed: ['parentId', 'path'],
+    },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/categories/reorder',
+    setup: async () => {
+      const category = await rootCategory();
+      return { id: category.id, name: category.name };
+    },
+    send: ({ id }) => as.post('/catalog/categories/reorder', { items: [{ id, position: 7 }] }),
+    probe: ({ id }) =>
+      prisma.category.findUniqueOrThrow({ where: { id }, select: { position: true } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'Category',
+      id: ({ id }) => id,
+      label: ({ name }) => name,
+      changed: ['position'],
+    },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/categories/bulk',
+    setup: async () => {
+      const category = await rootCategory();
+      return { id: category.id, name: category.name };
+    },
+    send: ({ id }) => as.post('/catalog/categories/bulk', { action: 'DEACTIVATE', ids: [id] }),
+    probe: ({ id }) =>
+      prisma.category.findUniqueOrThrow({ where: { id }, select: { isActive: true } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'Category',
+      id: ({ id }) => id,
+      label: ({ name }) => name,
+      changed: ['isActive'],
+    },
+  }),
+  writeCase({
+    route: 'DELETE /api/v1/admin/catalog/categories/{id}',
+    setup: async () => {
+      const category = await rootCategory();
+      return { id: category.id, name: category.name };
+    },
+    send: ({ id }) => as.delete(`/catalog/categories/${id}`),
+    probe: ({ id }) =>
+      prisma.category.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+    row: { action: 'DELETE', entity: 'Category', id: ({ id }) => id, label: ({ name }) => name },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/categories/{id}/restore',
+    setup: async () => {
+      const category = await rootCategory();
+      await prisma.category.update({
+        where: { id: category.id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      return { id: category.id, name: category.name };
+    },
+    send: ({ id }) => as.post(`/catalog/categories/${id}/restore`),
+    probe: ({ id }) =>
+      prisma.category.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+    row: { action: 'RESTORE', entity: 'Category', id: ({ id }) => id, label: ({ name }) => name },
+  }),
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/categories/{id}/products/reorder',
+    setup: async () => {
+      const category = await rootCategory();
+      const product = await prisma.product.findFirstOrThrow({
+        where: { deletedAt: null },
+        select: { id: true },
+      });
+      await prisma.productCategory.create({
+        data: { categoryId: category.id, productId: product.id, isPrimary: false, position: 0 },
+      });
+      return { id: category.id, name: category.name, productId: product.id };
+    },
+    send: ({ id, productId }) =>
+      as.post(`/catalog/categories/${id}/products/reorder`, {
+        items: [{ id: productId, position: 4 }],
+      }),
+    probe: ({ id, productId }) =>
+      prisma.productCategory.findFirstOrThrow({
+        where: { categoryId: id, productId },
+        select: { position: true },
+      }),
+    row: { action: 'UPDATE', entity: 'Category', id: ({ id }) => id, label: ({ name }) => name },
+  }),
+];
+
+const ADMIN_WRITES: TableEntry[] = [...brandWrites, ...taxClassWrites, ...categoryWrites];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
   it.each(ADMIN_WRITES.map((entry) => [entry.route, entry] as const))(
