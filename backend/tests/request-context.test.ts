@@ -410,25 +410,22 @@ describe('an audit row (A-023)', () => {
     expect(meta.bytes).toBeGreaterThan(65_535);
   });
 
-  it('when lost, is logged at error level with its request id, and the edit still answers 200', async () => {
-    const authorization = await catalogManager('ua.lost');
-    const brand = await newBrand(authorization, 'lost');
+  it("when a request's own row is lost, logs it at error level with its request id and still answers", async () => {
+    const email = `ua.lost.${TAG}@clearwood.local`;
+    await admin(email, 'CATALOG_MANAGER');
     const requestId = `a023-lost-${randomUUID()}`;
 
     const write = auditLogRepository.create.bind(auditLogRepository);
-    vi.spyOn(auditLogRepository, 'create').mockImplementation((data) =>
+    vi.spyOn(auditLogRepository, 'create').mockImplementation((data, tx) =>
       data.requestId === requestId
         ? Promise.reject(new Error('audit store unavailable'))
-        : write(data),
+        : write(data, tx),
     );
     const errors = vi.spyOn(logger, 'error');
 
-    const edited = await request(app)
-      .patch(`${API}/admin/catalog/brands/${brand.id}`)
-      .set('Authorization', authorization)
-      .set('X-Request-Id', requestId)
-      .send({ name: `A023 Lost ${TAG}`, version: brand.version });
-    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    // A sign-in's LOGIN row is the attempt's own, not a write's: the sign-in stands without it.
+    const signedIn = await signIn(app, email, { 'X-Request-Id': requestId });
+    expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(200);
 
     await vi.waitFor(
       () =>
@@ -438,6 +435,32 @@ describe('an audit row (A-023)', () => {
         ),
       WAIT,
     );
+    expect(await prisma.auditLog.count({ where: { requestId } })).toBe(0);
+  });
+
+  it("when a write's own row is lost, the write does not land either (A-128, S1)", async () => {
+    const authorization = await catalogManager('ua.lost.edit');
+    const brand = await newBrand(authorization, 'lost');
+    const requestId = `a023-lost-${randomUUID()}`;
+
+    const write = auditLogRepository.create.bind(auditLogRepository);
+    vi.spyOn(auditLogRepository, 'create').mockImplementation((data, tx) =>
+      data.requestId === requestId
+        ? Promise.reject(new Error('audit store unavailable'))
+        : write(data, tx),
+    );
+
+    const edited = await request(app)
+      .patch(`${API}/admin/catalog/brands/${brand.id}`)
+      .set('Authorization', authorization)
+      .set('X-Request-Id', requestId)
+      .send({ name: `A023 Lost ${TAG}`, version: brand.version });
+    expect(edited.status, JSON.stringify(edited.body)).toBeGreaterThanOrEqual(500);
+
+    expect(await prisma.brand.findUniqueOrThrow({ where: { id: brand.id } })).toMatchObject({
+      name: `A023 lost ${TAG}`,
+      version: brand.version,
+    });
     expect(await prisma.auditLog.count({ where: { requestId } })).toBe(0);
   });
 });
