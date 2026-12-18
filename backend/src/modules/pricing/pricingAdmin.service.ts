@@ -1657,6 +1657,11 @@ const SETTING_KEYS: Record<keyof PricingSettingsUpdateInput, { key: string; type
   minOrderValuePaise: { key: 'pricing.min_order_value_paise', type: 'number' },
 };
 
+/** A-128: the audit row names each setting as the pricing screen does. */
+const SETTING_FIELDS: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(SETTING_KEYS).map(([field, { key }]) => [key, field]),
+);
+
 export const pricingSettingsService = {
   read(): Promise<PricingSettings> {
     return pricingContextLoader.readAdminSettings();
@@ -1701,6 +1706,7 @@ export const pricingSettingsService = {
       entity: 'PricingSettings',
       entityId: 'pricing',
       entityLabel: 'Pricing settings',
+      fields: SETTING_FIELDS,
     });
     await touchedCheckout();
     return this.read();

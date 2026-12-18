@@ -23,6 +23,11 @@ const KEYS = {
   badges: { key: 'catalog.badges', valueType: 'json', isPublic: false },
 } as const;
 
+/** A-128: the audit row names each setting as this screen does (`showOutOfStock` ...). */
+const FIELDS: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(KEYS).map(([field, { key }]) => [key, field]),
+);
+
 async function current(): Promise<AdminCatalogSettingsDto> {
   // Read past the cache: the admin must see what is stored, not what a worker still holds.
   const settings = await settingsService.load();
@@ -107,6 +112,7 @@ export const catalogSettingsService = {
         entity: 'AppSetting',
         entityId: 'catalog',
         entityLabel: 'Catalog settings',
+        fields: FIELDS,
       },
     );
     await catalogCacheService.invalidateStorefrontSettings();

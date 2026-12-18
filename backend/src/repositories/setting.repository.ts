@@ -11,6 +11,9 @@ export interface SettingRow {
   isPublic: boolean;
 }
 
+/** A stored setting's value as the column holds it, and how to read it (D3). */
+export type StoredSetting = Pick<AppSetting, 'value' | 'valueType'>;
+
 /** R1 — the only layer allowed to talk to Prisma. */
 export const settingRepository = {
   findPublic(group?: string): Promise<AppSetting[]> {
@@ -56,18 +59,19 @@ export const settingRepository = {
   },
 
   /**
-   * A-128 (S3) - the stored values of these keys, read under their rows' locks in the caller's
-   * transaction, so the audit row of the write that follows records exactly what it replaced. A key
-   * with no row is absent.
+   * A-128 (S3) - the stored values of these keys (and their types), read under their rows' locks
+   * in the caller's transaction, so the audit row of the write that follows records exactly what
+   * it replaced. A key with no row is absent.
    */
   async lockValues(
     keys: readonly string[],
     tx: Prisma.TransactionClient,
-  ): Promise<Map<string, string>> {
+  ): Promise<Map<string, StoredSetting>> {
     if (keys.length === 0) return new Map();
-    const rows = await tx.$queryRaw<{ key: string; value: string }[]>`
-      SELECT \`key\`, \`value\` FROM AppSetting WHERE \`key\` IN (${Prisma.join([...keys])}) FOR UPDATE`;
-    return new Map(rows.map((row) => [row.key, row.value]));
+    const rows = await tx.$queryRaw<({ key: string } & StoredSetting)[]>`
+      SELECT \`key\`, \`value\`, valueType FROM AppSetting
+      WHERE \`key\` IN (${Prisma.join([...keys])}) FOR UPDATE`;
+    return new Map(rows.map((row) => [row.key, { value: row.value, valueType: row.valueType }]));
   },
 
   count(): Promise<number> {

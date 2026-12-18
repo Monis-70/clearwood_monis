@@ -1,12 +1,14 @@
-import type { AppSetting } from '@prisma/client';
-
 import type { AuditAction, AuditSeverity } from '@shared/enums';
 import type { JsonValue } from '@shared/types/api';
 
 import { cache } from '../container';
 import { outbox, runInTransaction, type OutboxEventInput, type OutboxTx } from '../events/outbox';
 import { auditService, type StatusActor } from '../modules/auth/audit.service';
-import { settingRepository, type SettingRow } from '../repositories/setting.repository';
+import {
+  settingRepository,
+  type SettingRow,
+  type StoredSetting,
+} from '../repositories/setting.repository';
 import { jsonColumn } from '../utils/jsonColumn';
 
 export type PublicSettings = Record<string, JsonValue>;
@@ -14,13 +16,17 @@ export type { SettingRow };
 
 /**
  * A-128 - the audit row a staff settings save commits with: who, which settings screen (as the
- * row's entity and id, and its name), and the stored values before and after.
+ * row's entity and id, and its name), and the values before and after, read as the screen shows
+ * them: typed (a number, a flag, a list) and under the screen's own field names (`fields`, from
+ * the stored key; a key not in it keeps its own name).
  */
 export interface SettingsAudit {
   actor: StatusActor;
   entity: string;
   entityId: string;
   entityLabel: string;
+  /** The stored key -> the field the settings screen calls it (`catalog.show_out_of_stock` ...). */
+  fields?: Readonly<Record<string, string>>;
   /** SETTING_CHANGED unless said. */
   action?: AuditAction;
   /** NOTICE unless said. */
@@ -49,7 +55,7 @@ const DEPRECATED_ALIAS_GROUP = 'site';
 const jsonSetting = jsonColumn<JsonValue>(undefined, 'AppSetting.value');
 
 /** D3 — `value` is a String column; `valueType` tells us how to hand it to the client. */
-function decode(setting: AppSetting): JsonValue {
+function decode(setting: StoredSetting): JsonValue {
   switch (setting.valueType) {
     case 'number': {
       const parsed = Number(setting.value);
@@ -172,8 +178,20 @@ export const settingService = {
     await settingRepository.upsertMany(rows, tx);
     await settingRepository.removeMany(remove, tx);
     if (audit && before) {
-      const after = new Map<string, string | null>(rows.map((row) => [row.key, row.value]));
-      for (const key of remove) after.set(key, null);
+      // A row that exists keeps its type (upsertMany writes only its value).
+      const written = new Map(
+        rows.map((row) => [
+          row.key,
+          { value: row.value, valueType: before.get(row.key)?.valueType ?? row.valueType },
+        ]),
+      );
+      const shown = (values: ReadonlyMap<string, StoredSetting>) =>
+        Object.fromEntries(
+          keys.map((key) => {
+            const stored = values.get(key);
+            return [audit.fields?.[key] ?? key, stored ? decode(stored) : null];
+          }),
+        );
       await auditService.recordActionIn(tx, {
         action: audit.action ?? 'SETTING_CHANGED',
         entity: audit.entity,
@@ -181,10 +199,7 @@ export const settingService = {
         entityLabel: audit.entityLabel,
         severity: audit.severity ?? 'NOTICE',
         actor: audit.actor,
-        changes: auditService.diff(
-          Object.fromEntries(keys.map((key) => [key, before.get(key) ?? null])),
-          Object.fromEntries(keys.map((key) => [key, after.get(key) ?? null])),
-        ),
+        changes: auditService.diff(shown(before), shown(written)),
         meta: { keys, ...audit.meta },
       });
     }

@@ -113,6 +113,11 @@ const SETTING_KEYS = {
   },
 } as const satisfies Record<keyof PaymentSettingsInput, SettingKey>;
 
+/** A-128: the audit row names each setting as the payment screen does (`holdMinutes` ...). */
+const SETTING_FIELDS: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(SETTING_KEYS).map(([field, { key }]) => [key, field]),
+);
+
 /**
  * Razorpay's own default (capture-settings): payments authorised within 3 days are captured, and
  * a late authorisation can arrive up to then. Lower it (Razorpay allows 12 minutes at least) to
@@ -277,6 +282,7 @@ export const paymentSettingsService = {
         entityId: 'payment',
         entityLabel: 'Payment settings',
         severity: 'CRITICAL',
+        fields: SETTING_FIELDS,
       });
     }
 

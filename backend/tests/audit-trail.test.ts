@@ -255,6 +255,21 @@ describe('what an update records (A-231, A-128)', () => {
       ),
     ).toBeNull();
   });
+
+  it("names a settings save's fields as its screen does, with their values as it shows them", async () => {
+    expectOk(await as.put('/catalog/settings', { showOutOfStock: false, newArrivalDays: 30 }));
+
+    const saved = await as.put('/catalog/settings', { showOutOfStock: true, newArrivalDays: 45 });
+    expectOk(saved);
+
+    const row = await prisma.auditLog.findFirstOrThrow({
+      where: { requestId: saved.headers['x-request-id'] as string, entity: 'AppSetting' },
+    });
+    expect(JSON.parse(row.changesJson!)).toEqual({
+      before: { showOutOfStock: false, newArrivalDays: 30 },
+      after: { showOutOfStock: true, newArrivalDays: 45 },
+    });
+  });
 });
 
 /* ---------------------------------------------- S1: no row outlives a write that rolled back */
@@ -1482,7 +1497,7 @@ const catalogSettingWrites: TableEntry[] = [
       entity: 'AppSetting',
       id: () => 'catalog',
       label: () => 'Catalog settings',
-      changed: ['catalog.show_out_of_stock'],
+      changed: ['showOutOfStock'],
     },
   }),
 ];
@@ -1875,7 +1890,7 @@ function pricingCouponWrites(): TableEntry[] {
         entity: 'PricingSettings',
         id: () => 'pricing',
         label: () => 'Pricing settings',
-        changed: ['pricing.show_savings_badge'],
+        changed: ['showSavingsBadge'],
       },
     }),
   ];
@@ -2525,7 +2540,7 @@ function paymentWrites(): TableEntry[] {
         entity: 'AppSetting',
         id: () => 'payment',
         label: () => 'Payment settings',
-        changed: ['payment.hold_minutes'],
+        changed: ['holdMinutes'],
       },
     }),
     writeCase({
