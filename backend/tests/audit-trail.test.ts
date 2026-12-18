@@ -3942,12 +3942,61 @@ const NOT_IN_THE_TABLE: Readonly<Record<string, string>> = {
 };
 
 /**
- * The CMS modules (pages, blocks, banners, announcements, FAQs, help, stores, testimonials,
- * navigation, content settings, the sitemap rebuild) are the Part G sweep's (p45-sweepg) while it
- * moves their status writes into compare-and-sets with their rows; their table cases are the CMS
- * follow-up, after p45-sweepg.
+ * The CMS routes the CMS follow-up (h1cms) has not converted yet, one by one: each leaves this list
+ * when it moves into its write's transaction with its row and gets its case. None may have a case
+ * while it is here.
  */
-const CMS_FOLLOW_UP = /^(POST|PUT|PATCH|DELETE) \/api\/v1\/admin\/(cms|navigation|content|seo)\//;
+const CMS_FOLLOW_UP: ReadonlySet<string> = new Set([
+  'POST /api/v1/admin/cms/announcements',
+  'DELETE /api/v1/admin/cms/announcements/{id}',
+  'PATCH /api/v1/admin/cms/announcements/{id}',
+  'POST /api/v1/admin/cms/banners',
+  'POST /api/v1/admin/cms/banners/reorder',
+  'DELETE /api/v1/admin/cms/banners/{id}',
+  'PATCH /api/v1/admin/cms/banners/{id}',
+  'POST /api/v1/admin/cms/faq-categories',
+  'DELETE /api/v1/admin/cms/faq-categories/{id}',
+  'PATCH /api/v1/admin/cms/faq-categories/{id}',
+  'POST /api/v1/admin/cms/faqs',
+  'POST /api/v1/admin/cms/faqs/reorder',
+  'DELETE /api/v1/admin/cms/faqs/{id}',
+  'PATCH /api/v1/admin/cms/faqs/{id}',
+  'POST /api/v1/admin/cms/help/articles',
+  'POST /api/v1/admin/cms/help/articles/reorder',
+  'DELETE /api/v1/admin/cms/help/articles/{id}',
+  'PATCH /api/v1/admin/cms/help/articles/{id}',
+  'POST /api/v1/admin/cms/help/categories',
+  'DELETE /api/v1/admin/cms/help/categories/{id}',
+  'PATCH /api/v1/admin/cms/help/categories/{id}',
+  'POST /api/v1/admin/cms/pages',
+  'DELETE /api/v1/admin/cms/pages/{id}',
+  'PATCH /api/v1/admin/cms/pages/{id}',
+  'POST /api/v1/admin/cms/pages/{id}/blocks',
+  'POST /api/v1/admin/cms/pages/{id}/blocks/reorder',
+  'DELETE /api/v1/admin/cms/pages/{id}/blocks/{blockId}',
+  'PATCH /api/v1/admin/cms/pages/{id}/blocks/{blockId}',
+  'POST /api/v1/admin/cms/pages/{id}/discard',
+  'POST /api/v1/admin/cms/pages/{id}/duplicate',
+  'POST /api/v1/admin/cms/pages/{id}/preview',
+  'POST /api/v1/admin/cms/pages/{id}/publish',
+  'POST /api/v1/admin/cms/pages/{id}/revisions/{version}/restore',
+  'POST /api/v1/admin/cms/pages/{id}/schedule',
+  'POST /api/v1/admin/cms/pages/{id}/unpublish',
+  'POST /api/v1/admin/cms/stores',
+  'POST /api/v1/admin/cms/stores/reorder',
+  'DELETE /api/v1/admin/cms/stores/{id}',
+  'PATCH /api/v1/admin/cms/stores/{id}',
+  'POST /api/v1/admin/cms/testimonials',
+  'POST /api/v1/admin/cms/testimonials/reorder',
+  'DELETE /api/v1/admin/cms/testimonials/{id}',
+  'PATCH /api/v1/admin/cms/testimonials/{id}',
+  'PUT /api/v1/admin/content/settings',
+  'DELETE /api/v1/admin/navigation/items/{id}',
+  'PATCH /api/v1/admin/navigation/items/{id}',
+  'POST /api/v1/admin/navigation/{key}/items',
+  'POST /api/v1/admin/navigation/{key}/reorder',
+  'POST /api/v1/admin/seo/sitemap/rebuild',
+]);
 
 describe('the table covers every admin write the route inventory lists (A-128, G1)', () => {
   const writes = mountedRoutes(app).filter((route) =>
@@ -3961,7 +4010,7 @@ describe('the table covers every admin write the route inventory lists (A-128, G
     expect(cased.size).toBeGreaterThan(150);
 
     const uncovered = writes.filter(
-      (route) => !cased.has(route) && !NOT_IN_THE_TABLE[route] && !CMS_FOLLOW_UP.test(route),
+      (route) => !cased.has(route) && !NOT_IN_THE_TABLE[route] && !CMS_FOLLOW_UP.has(route),
     );
     expect(uncovered, 'admin writes with no case and no reason').toEqual([]);
   });
@@ -3971,10 +4020,12 @@ describe('the table covers every admin write the route inventory lists (A-128, G
     expect(ADMIN_WRITES).toHaveLength(cased.size);
     expect(
       Object.keys(NOT_IN_THE_TABLE).filter(
-        (route) => !writes.includes(route) || cased.has(route) || CMS_FOLLOW_UP.test(route),
+        (route) => !writes.includes(route) || cased.has(route) || CMS_FOLLOW_UP.has(route),
       ),
     ).toEqual([]);
-    expect([...cased].filter((route) => CMS_FOLLOW_UP.test(route))).toEqual([]);
+    expect(
+      [...CMS_FOLLOW_UP].filter((route) => !writes.includes(route) || cased.has(route)),
+    ).toEqual([]);
   });
 });
 
