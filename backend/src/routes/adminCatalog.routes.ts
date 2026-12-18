@@ -828,6 +828,10 @@ registry.registerPath({
   summary: 'Stream a CSV export (formula-injection safe)',
   description:
     'Read EXPORT_BATCH_ROWS rows at a time, at most `limit` and never more than EXPORT_MAX_ROWS. ' +
+    'Needs `catalog.product.export` and the code that reads the entity (`catalog.product.read`, ' +
+    '`catalog.variant.read`, `catalog.category.read`, `catalog.attribute.read`, ' +
+    '`pricing.adjustment.read` or `catalog.inventory.read`; the Part H sweep, class 5): without ' +
+    'it, 403 FORBIDDEN with `details { entity, required, missing }` and nothing is sent. ' +
     'A-319: an export that would carry more than EXPORT_MAX_ROWS rows (no `limit`, or one above ' +
     'the cap) is refused before anything is sent: 422 EXPORT_TOO_LARGE with `details { cap, ' +
     'matched }`, counted with the export\u2019s own filters - narrow them and export again. ' +

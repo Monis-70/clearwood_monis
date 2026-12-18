@@ -651,6 +651,49 @@ describe('catalog exports', () => {
     expect((await exported('CATEGORY', { limit: 3 })).records).toHaveLength(3);
   });
 
+  it('exports an entity only to staff who may read it, as an import needs its own codes (class 5)', async () => {
+    const codes = ['catalog.product.export', 'catalog.product.read'];
+    const permissions = await prisma.permission.findMany({ where: { code: { in: codes } } });
+    expect(permissions).toHaveLength(codes.length);
+    await prisma.role.create({
+      data: {
+        code: `TEST_EXPORT_${TAG}`,
+        name: 'Exports products',
+        isSystem: false,
+        position: 90,
+        permissions: { create: permissions.map((permission) => ({ permissionId: permission.id })) },
+      },
+    });
+    const exporter = await admin(`ix.exporter.${tag}@clearwood.local`, `TEST_EXPORT_${TAG}`);
+    const download = (entity: ImportEntity) =>
+      request(app)
+        .get(`${API}/admin/catalog/export/${entity}`)
+        .query({ q: `IX-EXP-${TAG}` })
+        .set('Cookie', exporter.header);
+
+    const products = await download('PRODUCT');
+    expect(products.status, String(products.text).slice(0, 300)).toBe(200);
+    expect(products.headers['content-type']).toContain('text/csv');
+
+    const unread = [
+      ['VARIANT', 'catalog.variant.read'],
+      ['CATEGORY', 'catalog.category.read'],
+      ['ATTRIBUTE_VALUE', 'catalog.attribute.read'],
+      ['PRICE_ADJUSTMENT', 'pricing.adjustment.read'],
+      ['INVENTORY', 'catalog.inventory.read'],
+    ] as const;
+    for (const [entity, code] of unread) {
+      const refused = await download(entity);
+      expect(refused.status, `${entity}: ${String(refused.text).slice(0, 300)}`).toBe(403);
+      expect(refused.headers['content-disposition'], entity).toBeUndefined();
+      expect(refused.body.error, entity).toMatchObject({
+        code: 'FORBIDDEN',
+        message: `Exporting ${entity} requires ${code}`,
+        details: { entity, missing: [code] },
+      });
+    }
+  });
+
   it('reads an export a batch at a time, every row once, in order', async () => {
     const whole = await exported('CATEGORY', { limit: 7 });
     expect(whole.records).toHaveLength(7);

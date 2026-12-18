@@ -1,6 +1,6 @@
 import type { Response } from 'express';
 
-import type { ImportEntity } from '@shared/enums';
+import type { ImportEntity, Permission } from '@shared/enums';
 import type { ExportQuery } from '@shared/schemas/catalogAdmin';
 import { istDateString } from '@shared/time';
 
@@ -11,6 +11,7 @@ import {
   catalogExportWhere,
 } from '../../../repositories/catalogExport.repository';
 import { exportTooLarge } from '../../../services/recordExport.service';
+import { AppError } from '../../../utils/AppError';
 import { clock } from '../../../utils/clock';
 
 import { csvRow, paiseToCsv } from './csv';
@@ -107,6 +108,34 @@ export const EXPORT_HEADERS: Record<ImportEntity, string[]> = {
 function filename(entity: ImportEntity): string {
   const stamp = istDateString(clock.now());
   return `clearwood-${entity.toLowerCase().replace('_', '-')}-${stamp}.csv`;
+}
+
+/**
+ * The Part H sweep (class 5, D7's rule): an export carries an entity's rows, so beside the route's
+ * `catalog.product.export` it needs the code that reads that entity, as an import needs its own
+ * (`IMPORT_PERMISSIONS`). Price rules and stock never leave under the product export alone.
+ */
+export const EXPORT_PERMISSIONS: Record<ImportEntity, Permission[]> = {
+  PRODUCT: ['catalog.product.read'],
+  VARIANT: ['catalog.variant.read'],
+  CATEGORY: ['catalog.category.read'],
+  ATTRIBUTE_VALUE: ['catalog.attribute.read'],
+  PRICE_ADJUSTMENT: ['pricing.adjustment.read'],
+  INVENTORY: ['catalog.inventory.read'],
+};
+
+/** 403 FORBIDDEN naming the codes `granted` lacks to export `entity`; nothing is read or sent. */
+export function assertExportAllowed(entity: ImportEntity, granted: readonly string[]): void {
+  const required = EXPORT_PERMISSIONS[entity];
+  const missing = required.filter((permission) => !granted.includes(permission));
+
+  if (missing.length > 0) {
+    throw AppError.forbidden(`Exporting ${entity} requires ${missing.join(', ')}`, {
+      entity,
+      required,
+      missing,
+    });
+  }
 }
 
 export const exportService = {

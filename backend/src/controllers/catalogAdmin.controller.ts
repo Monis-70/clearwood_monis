@@ -58,7 +58,10 @@ import { bulkActionService } from '../modules/catalog-admin/bulkAction.service';
 import { catalogSettingsService } from '../modules/catalog-admin/catalogSettings.service';
 import { categoryAdminService } from '../modules/catalog-admin/category.admin.service';
 import { collectionAdminService } from '../modules/catalog-admin/collection.admin.service';
-import { exportService } from '../modules/catalog-admin/import-export/export.service';
+import {
+  assertExportAllowed,
+  exportService,
+} from '../modules/catalog-admin/import-export/export.service';
 import { importService } from '../modules/catalog-admin/import-export/import.service';
 import { inventoryService } from '../modules/catalog-admin/inventory.service';
 import { priceAdjustmentAdminService } from '../modules/catalog-admin/priceAdjustment.admin.service';
@@ -1031,6 +1034,7 @@ export const adminPriceAdjustmentController = {
 export const adminImportExportController = {
   async export(req: Request, res: Response): Promise<void> {
     const { entity } = req.params as unknown as { entity: ImportEntity };
+    assertExportAllowed(entity, req.auth?.permissions ?? []);
     const rows = await exportService.stream(entity, req.query as unknown as ExportQuery, res);
 
     void auditService.recordFromRequest(req, {
