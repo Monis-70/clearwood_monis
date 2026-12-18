@@ -224,7 +224,7 @@ export const contentController = {
       .recordImpression(id)
       .catch((error: unknown) => logger.debug({ err: error, id }, 'banner impression skipped'));
 
-    res.status(202).json({ success: true, data: { accepted: true }, meta: null });
+    ok(res, { accepted: true }, null, 202);
   },
 
   async click(req: Request, res: Response): Promise<void> {
@@ -234,7 +234,7 @@ export const contentController = {
       .recordClick(id)
       .catch((error: unknown) => logger.debug({ err: error, id }, 'banner click skipped'));
 
-    res.status(202).json({ success: true, data: { accepted: true }, meta: null });
+    ok(res, { accepted: true }, null, 202);
   },
 
   async announcement(req: Request, res: Response): Promise<void> {

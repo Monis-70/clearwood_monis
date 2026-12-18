@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { parse } from 'csv-parse/sync';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -92,6 +92,29 @@ async function settle(): Promise<void> {
   await catalogEvents.settled();
   await listingReconciler.idle();
   await catalogEvents.settled();
+}
+
+type Method = (...args: unknown[]) => unknown;
+
+/**
+ * One method of a Prisma delegate replaced while `work` runs, then put back. Not `vi.spyOn`: on the
+ * extended client a spy's call-through answers nothing and its restore deletes the method.
+ */
+async function patched<T>(
+  delegate: object,
+  method: string,
+  replace: (original: Method) => Method,
+  work: () => Promise<T>,
+): Promise<T> {
+  const original = (delegate as Record<string, Method>)[method]!;
+  const define = (value: Method) =>
+    Object.defineProperty(delegate, method, { configurable: true, writable: true, value });
+  define(replace(original));
+  try {
+    return await work();
+  } finally {
+    define(original);
+  }
 }
 
 beforeAll(async () => {
@@ -578,6 +601,31 @@ describe('catalog exports', () => {
       (env as { EXPORT_MAX_ROWS: number }).EXPORT_MAX_ROWS = cap;
     }
     expect((await exported('CATEGORY', { limit: 3 })).records).toHaveLength(3);
+  });
+
+  it('reads an export a batch at a time, every row once, in order', async () => {
+    const whole = await exported('CATEGORY', { limit: 7 });
+    expect(whole.records).toHaveLength(7);
+
+    const batch = env.EXPORT_BATCH_ROWS;
+    (env as { EXPORT_BATCH_ROWS: number }).EXPORT_BATCH_ROWS = 2;
+    let reads = 0;
+    try {
+      const batched = await patched(
+        prisma.category,
+        'findMany',
+        (original) => (args) => {
+          reads += 1;
+          return original(args);
+        },
+        () => exported('CATEGORY', { limit: 7 }),
+      );
+      expect(batched.records).toEqual(whole.records);
+      // 2 + 2 + 2 + 1: never the whole table in one read (A-113).
+      expect(reads).toBeGreaterThanOrEqual(4);
+    } finally {
+      (env as { EXPORT_BATCH_ROWS: number }).EXPORT_BATCH_ROWS = batch;
+    }
   });
 
   it('serves a header-only template with the columns an export writes', async () => {
@@ -2307,6 +2355,83 @@ describe('import jobs', () => {
       'job.csv',
     ]) {
       expect(keptImportJobIdOf(key), key).toBeNull();
+    }
+  });
+});
+
+/* ------------------------------------------------------- a failing export */
+
+describe('a failing export (A-150)', () => {
+  const download = () =>
+    request(app).get(`${API}/admin/catalog/export/PRODUCT`).set('Cookie', manager.header);
+
+  const exportRows = () =>
+    prisma.auditLog.count({ where: { action: 'EXPORT', entity: 'Catalog' } });
+
+  const unavailable = () =>
+    new Prisma.PrismaClientKnownRequestError("Can't reach database server", {
+      code: 'P1001',
+      clientVersion: 'test',
+    });
+
+  it('answers 503 with Retry-After, never a header-only file, when the database is unavailable', async () => {
+    const before = await exportRows();
+    const response = await patched(
+      prisma.product,
+      'findMany',
+      () => () => Promise.reject(unavailable()),
+      download,
+    );
+
+    expect(response.status).toBe(503);
+    expect(response.headers['retry-after']).toBe('5');
+    expect(response.headers['content-type']).toContain('application/json');
+    expect(response.headers['content-disposition']).toBeUndefined();
+    expect(response.body.error.code).toBe('SERVICE_UNAVAILABLE');
+    expect(await exportRows()).toBe(before);
+  });
+
+  it('answers 500 for any other failure before the first row', async () => {
+    const response = await patched(
+      prisma.product,
+      'findMany',
+      () => () => Promise.reject(new Error('the query broke')),
+      download,
+    );
+
+    expect(response.status).toBe(500);
+    expect(response.headers['content-type']).toContain('application/json');
+    expect(response.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+  });
+
+  it('breaks the download when a later batch fails, and records no export', async () => {
+    const before = await exportRows();
+    const batch = env.EXPORT_BATCH_ROWS;
+    (env as { EXPORT_BATCH_ROWS: number }).EXPORT_BATCH_ROWS = 2;
+    let reads = 0;
+
+    try {
+      const outcome = await patched(
+        prisma.product,
+        'findMany',
+        (original) => (args) => {
+          reads += 1;
+          return reads === 1 ? original(args) : Promise.reject(new Error('the connection dropped'));
+        },
+        () =>
+          download().then(
+            (response) => ({ whole: true, status: response.status, text: String(response.text) }),
+            (error: Error) => ({ whole: false, status: 0, text: error.message }),
+          ),
+      );
+
+      // G1: the first batch was written before the second read failed.
+      expect(reads).toBe(2);
+      // Never a clean 200 that looks like a whole (short) file: the connection is cut.
+      expect(outcome, JSON.stringify(outcome).slice(0, 300)).toMatchObject({ whole: false });
+      expect(await exportRows()).toBe(before);
+    } finally {
+      (env as { EXPORT_BATCH_ROWS: number }).EXPORT_BATCH_ROWS = batch;
     }
   });
 });

@@ -169,3 +169,23 @@ describe('a ZodError a service throws says the limit it broke (S5)', () => {
     );
   });
 });
+describe('a failure after the answer has started (A-150)', () => {
+  it('cuts the connection instead of ending a short body as if it were whole', async () => {
+    const app = express();
+    app.use(requestId);
+    app.get('/download', (_req: Request, res: Response, next: NextFunction) => {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.write('sku,name\r\n');
+      next(new Error('the second batch failed'));
+    });
+    app.use(errorHandler);
+
+    const outcome = await request(app)
+      .get('/download')
+      .then(
+        (response) => ({ whole: true, status: response.status, text: String(response.text) }),
+        (error: Error) => ({ whole: false, status: 0, text: error.message }),
+      );
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ whole: false });
+  });
+});

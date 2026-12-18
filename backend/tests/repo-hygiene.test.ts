@@ -213,3 +213,25 @@ describe('test database isolation', () => {
     expect(await prisma.appSetting.count()).toBe(before);
   });
 });
+/**
+ * R3 (A-150) - every success answer leaves through `ok()` (`utils/response.ts`), which builds the
+ * one envelope and runs the request's success hooks (A-202). A controller that writes its own
+ * `res.status(...).json(...)` builds an envelope by hand and skips them.
+ */
+describe('the one way out of a controller', () => {
+  it('answers every success through ok(), never res.json()', () => {
+    const controllers = path.join(repoRoot, 'backend', 'src', 'controllers');
+    const files = codeFiles(controllers);
+    // G1: the controllers are really there to read.
+    expect(files.length).toBeGreaterThan(15);
+
+    const byHand = files.flatMap((file) =>
+      readFileSync(file, 'utf8')
+        .split(/\r?\n/)
+        .map((line, index) => ({ line, at: `${path.basename(file)}:${index + 1}` }))
+        .filter(({ line }) => /\bres(?:\.status\([^)]*\))?\.json\(/.test(line))
+        .map(({ at }) => at),
+    );
+    expect(byHand).toEqual([]);
+  });
+});

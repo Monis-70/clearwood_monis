@@ -332,7 +332,10 @@ export function errorHandler(
   };
 
   if (res.headersSent) {
-    res.end();
+    // A-150: the status and some of the body are out. Ending it cleanly would pass a short body
+    // off as whole (a CSV with only its header); destroying the connection tells the client the
+    // answer is incomplete.
+    if (!res.writableEnded) res.destroy();
     return;
   }
 

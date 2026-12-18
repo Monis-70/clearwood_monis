@@ -10,6 +10,7 @@ import { notDeleted } from '../../../repositories/helpers';
 import { clock } from '../../../utils/clock';
 
 import { csvRow, paiseToCsv } from './csv';
+import { asCells, inBatches, sendCsv } from './csvDownload';
 
 /**
  * Streaming CSV export. Rows are written as they are read so a 50k-row export never buffers in
@@ -114,173 +115,194 @@ export const exportService = {
     return csvRow(EXPORT_HEADERS[entity]);
   },
 
-  async stream(entity: ImportEntity, query: ExportQuery, res: Response): Promise<number> {
+  /**
+   * A-150 - the export as a download that is whole or visibly broken: each entity's rows are read
+   * a batch of EXPORT_BATCH_ROWS at a time (A-113: never the whole table in memory), the first
+   * before anything is sent (`sendCsv`). At most `limit` rows, and never more than EXPORT_MAX_ROWS.
+   */
+  stream(entity: ImportEntity, query: ExportQuery, res: Response): Promise<number> {
     const limit = Math.min(query.limit ?? env.EXPORT_MAX_ROWS, env.EXPORT_MAX_ROWS);
+    return sendCsv(res, {
+      filename: filename(entity),
+      header: EXPORT_HEADERS[entity],
+      batches: EXPORT_BATCHES[entity](query, limit),
+    });
+  },
+};
 
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename(entity)}"`);
-    res.write('\uFEFF'); // BOM so Excel reads UTF-8 correctly
-    res.write(csvRow(EXPORT_HEADERS[entity]));
+/** The page after `after` in a fixed order (that order ends with the id). */
+const pageAfter = (after: string | null, take: number) => ({
+  take,
+  ...(after ? { cursor: { id: after }, skip: 1 } : {}),
+});
 
-    let written = 0;
+type Batches = (query: ExportQuery, limit: number) => AsyncIterable<unknown[][]>;
 
-    switch (entity) {
-      case 'PRODUCT': {
-        const products = await prisma.product.findMany({
-          where: {
-            ...(query.includeDeleted ? {} : notDeleted),
-            ...(query.status ? { status: query.status } : {}),
-            ...(query.brandId ? { brandId: query.brandId } : {}),
-            ...(query.categoryId ? { categories: { some: { categoryId: query.categoryId } } } : {}),
-            ...(query.q
-              ? { OR: [{ name: { contains: query.q } }, { sku: { contains: query.q } }] }
-              : {}),
-          },
-          include: {
-            brand: { select: { slug: true } },
-            taxClass: { select: { code: true } },
-            categories: { include: { category: { select: { slug: true } } } },
-          },
-          orderBy: { sku: 'asc' },
-          take: limit,
-        });
+const EXPORT_BATCHES: Record<ImportEntity, Batches> = {
+  PRODUCT: (query, limit) =>
+    asCells(
+      inBatches(
+        (after, take) =>
+          prisma.product.findMany({
+            where: {
+              ...(query.includeDeleted ? {} : notDeleted),
+              ...(query.status ? { status: query.status } : {}),
+              ...(query.brandId ? { brandId: query.brandId } : {}),
+              ...(query.categoryId
+                ? { categories: { some: { categoryId: query.categoryId } } }
+                : {}),
+              ...(query.q
+                ? { OR: [{ name: { contains: query.q } }, { sku: { contains: query.q } }] }
+                : {}),
+            },
+            include: {
+              brand: { select: { slug: true } },
+              taxClass: { select: { code: true } },
+              categories: { include: { category: { select: { slug: true } } } },
+            },
+            orderBy: [{ sku: 'asc' }, { id: 'asc' }],
+            ...pageAfter(after, take),
+          }),
+        env.EXPORT_BATCH_ROWS,
+        limit,
+      ),
+      (products) =>
+        products.map((product) => [
+          product.sku,
+          product.slug,
+          product.name,
+          product.productType,
+          product.status,
+          product.visibility,
+          product.brand?.slug ?? '',
+          product.taxClass?.code ?? '',
+          paiseToCsv(product.basePricePaise),
+          paiseToCsv(product.compareAtPricePaise),
+          product.categories.find((row) => row.isPrimary)?.category.slug ?? '',
+          product.categories.map((row) => row.category.slug).join('|'),
+          product.shortDescription,
+          product.description,
+          product.warrantyMonths,
+          product.weightGrams,
+          product.lengthMm,
+          product.widthMm,
+          product.heightMm,
+          product.seoTitle,
+          product.seoDescription,
+          product.searchKeywords,
+        ]),
+    ),
 
-        for (const product of products) {
-          res.write(
-            csvRow([
-              product.sku,
-              product.slug,
-              product.name,
-              product.productType,
-              product.status,
-              product.visibility,
-              product.brand?.slug ?? '',
-              product.taxClass?.code ?? '',
-              paiseToCsv(product.basePricePaise),
-              paiseToCsv(product.compareAtPricePaise),
-              product.categories.find((row) => row.isPrimary)?.category.slug ?? '',
-              product.categories.map((row) => row.category.slug).join('|'),
-              product.shortDescription,
-              product.description,
-              product.warrantyMonths,
-              product.weightGrams,
-              product.lengthMm,
-              product.widthMm,
-              product.heightMm,
-              product.seoTitle,
-              product.seoDescription,
-              product.searchKeywords,
-            ]),
-          );
-          written += 1;
-        }
-        break;
-      }
-
-      case 'VARIANT': {
-        const variants = await prisma.productVariant.findMany({
-          where: {
-            ...(query.includeDeleted ? {} : notDeleted),
-            ...(query.categoryId
-              ? { product: { categories: { some: { categoryId: query.categoryId } } } }
-              : {}),
-          },
-          include: {
-            product: { select: { sku: true } },
-            attributeValues: {
-              include: {
-                attribute: { select: { code: true } },
-                attributeValue: { select: { code: true } },
+  VARIANT: (query, limit) =>
+    asCells(
+      inBatches(
+        (after, take) =>
+          prisma.productVariant.findMany({
+            where: {
+              ...(query.includeDeleted ? {} : notDeleted),
+              ...(query.categoryId
+                ? { product: { categories: { some: { categoryId: query.categoryId } } } }
+                : {}),
+            },
+            include: {
+              product: { select: { sku: true } },
+              attributeValues: {
+                include: {
+                  attribute: { select: { code: true } },
+                  attributeValue: { select: { code: true } },
+                },
               },
             },
-          },
-          orderBy: { sku: 'asc' },
-          take: limit,
-        });
+            orderBy: [{ sku: 'asc' }, { id: 'asc' }],
+            ...pageAfter(after, take),
+          }),
+        env.EXPORT_BATCH_ROWS,
+        limit,
+      ),
+      (variants) =>
+        variants.map((variant) => [
+          variant.sku,
+          variant.product.sku,
+          variant.name,
+          paiseToCsv(variant.pricePaise),
+          paiseToCsv(variant.compareAtPricePaise),
+          variant.barcode,
+          variant.position,
+          variant.isDefault,
+          variant.isActive,
+          variant.lowStockThreshold,
+          variant.allowBackorder,
+          variant.attributeValues.map((row) => row.attribute.code).join('|'),
+          variant.attributeValues.map((row) => row.attributeValue.code).join('|'),
+        ]),
+    ),
 
-        for (const variant of variants) {
-          res.write(
-            csvRow([
-              variant.sku,
-              variant.product.sku,
-              variant.name,
-              paiseToCsv(variant.pricePaise),
-              paiseToCsv(variant.compareAtPricePaise),
-              variant.barcode,
-              variant.position,
-              variant.isDefault,
-              variant.isActive,
-              variant.lowStockThreshold,
-              variant.allowBackorder,
-              variant.attributeValues.map((row) => row.attribute.code).join('|'),
-              variant.attributeValues.map((row) => row.attributeValue.code).join('|'),
-            ]),
-          );
-          written += 1;
-        }
-        break;
-      }
+  CATEGORY: (query, limit) =>
+    asCells(
+      inBatches(
+        (after, take) =>
+          prisma.category.findMany({
+            where: query.includeDeleted ? {} : notDeleted,
+            include: { parent: { select: { slug: true } } },
+            orderBy: [{ depth: 'asc' }, { position: 'asc' }, { id: 'asc' }],
+            ...pageAfter(after, take),
+          }),
+        env.EXPORT_BATCH_ROWS,
+        limit,
+      ),
+      (categories) =>
+        categories.map((category) => [
+          category.slug,
+          category.name,
+          category.parent?.slug ?? '',
+          category.kind,
+          category.position,
+          category.isActive,
+          category.showInMenu,
+          category.shortDescription,
+          category.seoTitle,
+          category.seoDescription,
+        ]),
+    ),
 
-      case 'CATEGORY': {
-        const categories = await prisma.category.findMany({
-          where: query.includeDeleted ? {} : notDeleted,
-          include: { parent: { select: { slug: true } } },
-          orderBy: [{ depth: 'asc' }, { position: 'asc' }],
-          take: limit,
-        });
+  ATTRIBUTE_VALUE: (query, limit) =>
+    asCells(
+      inBatches(
+        (after, take) =>
+          prisma.attributeValue.findMany({
+            where: query.includeDeleted ? {} : notDeleted,
+            include: { attribute: { select: { code: true } } },
+            orderBy: [{ attributeId: 'asc' }, { position: 'asc' }, { id: 'asc' }],
+            ...pageAfter(after, take),
+          }),
+        env.EXPORT_BATCH_ROWS,
+        limit,
+      ),
+      (values) =>
+        values.map((value) => [
+          value.attribute.code,
+          value.code,
+          value.label,
+          value.position,
+          value.colorHex,
+          value.isActive,
+          value.description,
+        ]),
+    ),
 
-        for (const category of categories) {
-          res.write(
-            csvRow([
-              category.slug,
-              category.name,
-              category.parent?.slug ?? '',
-              category.kind,
-              category.position,
-              category.isActive,
-              category.showInMenu,
-              category.shortDescription,
-              category.seoTitle,
-              category.seoDescription,
-            ]),
-          );
-          written += 1;
-        }
-        break;
-      }
-
-      case 'ATTRIBUTE_VALUE': {
-        const values = await prisma.attributeValue.findMany({
-          where: query.includeDeleted ? {} : notDeleted,
-          include: { attribute: { select: { code: true } } },
-          orderBy: [{ attributeId: 'asc' }, { position: 'asc' }],
-          take: limit,
-        });
-
-        for (const value of values) {
-          res.write(
-            csvRow([
-              value.attribute.code,
-              value.code,
-              value.label,
-              value.position,
-              value.colorHex,
-              value.isActive,
-              value.description,
-            ]),
-          );
-          written += 1;
-        }
-        break;
-      }
-
-      case 'PRICE_ADJUSTMENT': {
-        const rows = await prisma.priceAdjustment.findMany({
-          where: query.includeDeleted ? {} : notDeleted,
-          orderBy: [{ scope: 'asc' }, { priority: 'asc' }],
-          take: limit,
-        });
-
+  PRICE_ADJUSTMENT: (query, limit) =>
+    asCells(
+      inBatches(
+        (after, take) =>
+          prisma.priceAdjustment.findMany({
+            where: query.includeDeleted ? {} : notDeleted,
+            orderBy: [{ scope: 'asc' }, { priority: 'asc' }, { id: 'asc' }],
+            ...pageAfter(after, take),
+          }),
+        env.EXPORT_BATCH_ROWS,
+        limit,
+      ),
+      async (rows) => {
         // Only the rows these rules name, never the whole catalog (S7).
         const idsOf = (pick: (row: (typeof rows)[number]) => string | null): string[] => [
           ...new Set(rows.map(pick).filter((id): id is string => id !== null)),
@@ -313,58 +335,50 @@ export const exportService = {
         const valueById = new Map(values.map((row) => [row.id, row]));
         const attributeCode = new Map(attributes.map((row) => [row.id, row.code]));
 
-        for (const row of rows) {
+        return rows.map((row) => {
           const value = row.attributeValueId ? valueById.get(row.attributeValueId) : undefined;
-          res.write(
-            csvRow([
-              row.name,
-              row.scope,
-              row.adjustmentType,
-              row.basis,
-              row.priority,
-              row.isActive,
-              paiseToCsv(row.valuePaise),
-              row.valueBp,
-              row.productId ? (productSku.get(row.productId) ?? '') : '',
-              row.variantId ? (variantSku.get(row.variantId) ?? '') : '',
-              row.categoryId ? (categorySlug.get(row.categoryId) ?? '') : '',
-              value?.code ?? '',
-              row.startsAt,
-              row.endsAt,
-              // A value code alone may name values of several attributes: its attribute says which.
-              value?.attribute.code ??
-                (row.attributeId ? (attributeCode.get(row.attributeId) ?? '') : ''),
-            ]),
-          );
-          written += 1;
-        }
-        break;
-      }
-
-      case 'INVENTORY': {
-        const variants = await prisma.productVariant.findMany({
-          where: notDeleted,
-          orderBy: { sku: 'asc' },
-          take: limit,
+          return [
+            row.name,
+            row.scope,
+            row.adjustmentType,
+            row.basis,
+            row.priority,
+            row.isActive,
+            paiseToCsv(row.valuePaise),
+            row.valueBp,
+            row.productId ? (productSku.get(row.productId) ?? '') : '',
+            row.variantId ? (variantSku.get(row.variantId) ?? '') : '',
+            row.categoryId ? (categorySlug.get(row.categoryId) ?? '') : '',
+            value?.code ?? '',
+            row.startsAt,
+            row.endsAt,
+            // A value code alone may name values of several attributes: its attribute says which.
+            value?.attribute.code ??
+              (row.attributeId ? (attributeCode.get(row.attributeId) ?? '') : ''),
+          ];
         });
+      },
+    ),
 
-        for (const variant of variants) {
-          res.write(
-            csvRow([
-              variant.sku,
-              variant.stockQty,
-              variant.reservedQty,
-              variant.lowStockThreshold,
-              variant.allowBackorder,
-            ]),
-          );
-          written += 1;
-        }
-        break;
-      }
-    }
-
-    res.end();
-    return written;
-  },
+  INVENTORY: (_query, limit) =>
+    asCells(
+      inBatches(
+        (after, take) =>
+          prisma.productVariant.findMany({
+            where: notDeleted,
+            orderBy: [{ sku: 'asc' }, { id: 'asc' }],
+            ...pageAfter(after, take),
+          }),
+        env.EXPORT_BATCH_ROWS,
+        limit,
+      ),
+      (variants) =>
+        variants.map((variant) => [
+          variant.sku,
+          variant.stockQty,
+          variant.reservedQty,
+          variant.lowStockThreshold,
+          variant.allowBackorder,
+        ]),
+    ),
 };

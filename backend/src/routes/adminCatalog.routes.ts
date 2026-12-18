@@ -826,12 +826,18 @@ registry.registerPath({
   path: path('/catalog/export/{entity}'),
   tags: ['Admin catalog'],
   summary: 'Stream a CSV export (formula-injection safe)',
+  description:
+    'Read EXPORT_BATCH_ROWS rows at a time, at most `limit` and never more than EXPORT_MAX_ROWS. ' +
+    'A-150: the first batch is read before the download starts, so a failure before it is an ' +
+    'error answer (503 SERVICE_UNAVAILABLE with Retry-After, else 500), never a header-only ' +
+    'file; a failure after it cuts the connection, so the download is visibly incomplete.',
   request: { query: exportQuerySchema },
   responses: {
     200: { description: 'text/csv', content: { 'text/csv': { schema: { type: 'string' } } } },
     ...unauthorised,
     ...forbidden,
     ...commonErrorResponses,
+    503: jsonContent(errorBodySchema, 'SERVICE_UNAVAILABLE (Retry-After): nothing was sent'),
   },
 });
 

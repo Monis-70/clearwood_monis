@@ -285,6 +285,11 @@ const envSchema = z
     IMPORT_MAX_ROWS: z.coerce.number().int().min(1).max(1_000_000).default(20_000),
     IMPORT_CHUNK_SIZE: z.coerce.number().int().min(1).max(1_000).default(100),
     EXPORT_MAX_ROWS: z.coerce.number().int().min(1).max(1_000_000).default(50_000),
+    /**
+     * A-150 / A-113: the rows a CSV export reads at a time - the first batch before anything is
+     * sent - so an export never holds a whole table in memory.
+     */
+    EXPORT_BATCH_ROWS: z.coerce.number().int().min(1).max(5_000).default(500),
     CATALOG_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(300),
     ADMIN_LIST_DEFAULT_LIMIT: z.coerce.number().int().min(1).max(200).default(25),
     IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
