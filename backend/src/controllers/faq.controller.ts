@@ -79,43 +79,30 @@ export const adminFaqController = {
     paginated(res, page.items.map(toFaqCategoryDto), page);
   },
 
+  /** A-128 (S1): each write commits with its audit row, written by the service. */
   async createCategory(req: Request, res: Response): Promise<void> {
-    const row = await faqService.createCategory(req.body as FaqCategoryCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'FaqCategory',
-      entityId: row.id,
-      severity: 'NOTICE',
-    });
+    const row = await faqService.createCategory(
+      req.body as FaqCategoryCreateInput,
+      actorFromRequest(req),
+    );
 
     created(res, toFaqCategoryDto(row));
   },
 
   async updateCategory(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    const row = await faqService.updateCategory(id, req.body as FaqCategoryUpdateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'FaqCategory',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const row = await faqService.updateCategory(
+      id,
+      req.body as FaqCategoryUpdateInput,
+      actorFromRequest(req),
+    );
 
     ok(res, row ? toFaqCategoryDto(row) : null);
   },
 
   async removeCategory(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await faqService.removeCategory(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'FaqCategory',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await faqService.removeCategory(id, actorFromRequest(req));
 
     noContent(res);
   },
@@ -127,14 +114,7 @@ export const adminFaqController = {
   },
 
   async create(req: Request, res: Response): Promise<void> {
-    const faq = await faqService.create(req.body as FaqCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Faq',
-      entityId: faq.id,
-      severity: 'NOTICE',
-    });
+    const faq = await faqService.create(req.body as FaqCreateInput, actorFromRequest(req));
 
     created(res, toAdminFaqDto(faq));
   },
@@ -149,27 +129,13 @@ export const adminFaqController = {
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as { id: string };
-    await faqService.remove(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Faq',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await faqService.remove(id, actorFromRequest(req));
 
     noContent(res);
   },
 
   async reorder(req: Request, res: Response): Promise<void> {
-    await faqService.reorder(req.body as CmsReorderInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'Faq',
-      entityId: 'reorder',
-      severity: 'INFO',
-    });
+    await faqService.reorder(req.body as CmsReorderInput, actorFromRequest(req));
 
     noContent(res);
   },

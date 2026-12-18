@@ -4280,6 +4280,132 @@ function cmsSettingWrites(): TableEntry[] {
   ];
 }
 
+/* ---------------------------------------------------------- CMS: FAQ categories and FAQs */
+
+async function faqCategoryRow() {
+  const name = unique('Audit FAQ Shelf');
+  return prisma.faqCategory.create({ data: { name, slug: slugOf(name) } });
+}
+
+async function faqRow() {
+  return prisma.faq.create({
+    data: { question: unique('Audit: do you deliver to Kochi?'), answer: 'Yes, we do.' },
+  });
+}
+
+function cmsFaqWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/cms/faq-categories',
+      setup: async () => {
+        const name = unique('Audit FAQ Shelf');
+        return { name, slug: slugOf(name) };
+      },
+      send: ({ name, slug }) => as.post('/cms/faq-categories', { name, slug }),
+      status: 201,
+      probe: ({ slug }) => prisma.faqCategory.count({ where: { slug } }),
+      row: {
+        action: 'CREATE',
+        entity: 'FaqCategory',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/faq-categories/{id}',
+      setup: async () => {
+        const row = await faqCategoryRow();
+        return { id: row.id, version: row.version, renamed: `${row.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/cms/faq-categories/${id}`, { name: renamed, isActive: false, version }),
+      probe: ({ id }) =>
+        prisma.faqCategory.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, isActive: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'FaqCategory',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'isActive'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/faq-categories/{id}',
+      setup: () => faqCategoryRow(),
+      send: ({ id }) => as.delete(`/cms/faq-categories/${id}`),
+      probe: ({ id }) =>
+        prisma.faqCategory.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'FaqCategory',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/faqs',
+      setup: async () => ({ question: unique('Audit: can I change the fabric?') }),
+      send: ({ question }) => as.post('/cms/faqs', { question, answer: 'Yes, before we cut it.' }),
+      status: 201,
+      probe: ({ question }) => prisma.faq.count({ where: { question } }),
+      row: {
+        action: 'CREATE',
+        entity: 'Faq',
+        id: (_ctx, data) => String(data.id),
+        label: ({ question }) => question,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/cms/faqs/{id}',
+      setup: async () => {
+        const row = await faqRow();
+        return { id: row.id, version: row.version, reworded: `${row.question} (and Kollam?)` };
+      },
+      send: ({ id, version, reworded }) =>
+        as.patch(`/cms/faqs/${id}`, { question: reworded, isActive: false, version }),
+      probe: ({ id }) =>
+        prisma.faq.findUniqueOrThrow({ where: { id }, select: { question: true, isActive: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Faq',
+        id: ({ id }) => id,
+        label: ({ reworded }) => reworded,
+        changed: ['question', 'isActive'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/cms/faqs/{id}',
+      setup: () => faqRow(),
+      send: ({ id }) => as.delete(`/cms/faqs/${id}`),
+      probe: ({ id }) =>
+        prisma.faq.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'Faq',
+        id: ({ id }) => id,
+        label: ({ question }) => question,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/cms/faqs/reorder',
+      setup: () => faqRow(),
+      send: ({ id }) => as.post('/cms/faqs/reorder', { order: [{ id, position: 7 }] }),
+      probe: ({ id }) =>
+        prisma.faq.findUniqueOrThrow({ where: { id }, select: { position: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Faq',
+        id: ({ id }) => id,
+        label: ({ question }) => question,
+        changed: ['position'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -4311,6 +4437,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...cmsContentWrites(),
   ...cmsNavigationWrites(),
   ...cmsSettingWrites(),
+  ...cmsFaqWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
@@ -4353,13 +4480,6 @@ const NOT_IN_THE_TABLE: Readonly<Record<string, string>> = {
  * while it is here.
  */
 const CMS_FOLLOW_UP: ReadonlySet<string> = new Set([
-  'POST /api/v1/admin/cms/faq-categories',
-  'DELETE /api/v1/admin/cms/faq-categories/{id}',
-  'PATCH /api/v1/admin/cms/faq-categories/{id}',
-  'POST /api/v1/admin/cms/faqs',
-  'POST /api/v1/admin/cms/faqs/reorder',
-  'DELETE /api/v1/admin/cms/faqs/{id}',
-  'PATCH /api/v1/admin/cms/faqs/{id}',
   'POST /api/v1/admin/cms/help/articles',
   'POST /api/v1/admin/cms/help/articles/reorder',
   'DELETE /api/v1/admin/cms/help/articles/{id}',

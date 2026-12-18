@@ -77,8 +77,8 @@ export const faqRepository = {
     return pageResult(items, total, query);
   },
 
-  findCategory(id: string) {
-    return prisma.faqCategory.findFirst({ where: { id, deletedAt: null } });
+  findCategory(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.faqCategory.findFirst({ where: { id, deletedAt: null } });
   },
 
   /**
@@ -101,8 +101,11 @@ export const faqRepository = {
     return rows.length > 0;
   },
 
-  createCategory(data: Prisma.FaqCategoryUncheckedCreateInput) {
-    return prisma.faqCategory.create({ data });
+  createCategory(
+    data: Prisma.FaqCategoryUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.faqCategory.create({ data });
   },
 
   softDeleteCategory(id: string, client: Prisma.TransactionClient = prisma) {
@@ -127,8 +130,8 @@ export const faqRepository = {
     return { count, first };
   },
 
-  findById(id: string) {
-    return prisma.faq.findFirst({ where: { id, deletedAt: null } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.faq.findFirst({ where: { id, deletedAt: null } });
   },
 
   list(filter: { visibility?: string; categoryId?: string; includeInactive?: boolean }) {
@@ -205,8 +208,8 @@ export const faqRepository = {
     return client.faq.update({ where: { id }, data: { faqCategoryId } });
   },
 
-  softDelete(id: string) {
-    return prisma.faq.update({ where: { id }, data: { deletedAt: new Date() } });
+  softDelete(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.faq.update({ where: { id }, data: { deletedAt: new Date() } });
   },
 
   vote(id: string, helpful: boolean) {
@@ -216,12 +219,22 @@ export const faqRepository = {
     });
   },
 
-  reorder(order: { id: string; position: number }[]) {
-    return prisma.$transaction(
-      order.map((entry) =>
-        prisma.faq.updateMany({ where: { id: entry.id }, data: { position: entry.position } }),
-      ),
-    );
+  /** A-128: where these FAQs stand now, read in the reorder's transaction. */
+  positionsOf(ids: string[], client: Prisma.TransactionClient) {
+    return client.faq.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, question: true, position: true },
+    });
+  },
+
+  /** In the caller's transaction (A-128: with the reorder's audit rows). */
+  async reorder(
+    order: { id: string; position: number }[],
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    for (const entry of order) {
+      await tx.faq.updateMany({ where: { id: entry.id }, data: { position: entry.position } });
+    }
   },
 };
 

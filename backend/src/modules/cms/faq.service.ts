@@ -53,9 +53,19 @@ import {
   toHelpCategoryNodeDto,
 } from './cmsDto';
 import { sanitizeRichHtml, toPlainText } from './htmlSanitizer';
-import { auditStatusEdit, SYSTEM_ACTOR, type Actor } from './pageAudit';
+import {
+  auditEdit,
+  auditIn,
+  auditReorder,
+  auditStatusEdit,
+  SYSTEM_ACTOR,
+  type Actor,
+} from './pageAudit';
 
 const idList = jsonColumn<string[]>(undefined, 'FAQ/help targets');
+
+/** A-128: what shoppers move on a FAQ (votes, views), never put on the editor's audit row. */
+const FAQ_COUNTERS = ['helpfulYes', 'helpfulNo', 'viewCount'] as const;
 
 type LiveFaq = Awaited<ReturnType<typeof faqRepository.listAllLive>>[number];
 
@@ -152,23 +162,52 @@ export const faqService = {
     return faqRepository.pageCategories(includeInactive, query);
   },
 
-  async createCategory(input: FaqCategoryCreateInput) {
-    const row = await faqRepository.createCategory({
-      ...input,
-      description: input.description ?? null,
-      iconMediaId: input.iconMediaId ?? null,
+  /** A-128 (S1): the category and its audit row (CREATE, named) commit together. */
+  async createCategory(input: FaqCategoryCreateInput, actor: Actor = SYSTEM_ACTOR) {
+    const row = await runInTransaction(async (tx) => {
+      const created = await faqRepository.createCategory(
+        {
+          ...input,
+          description: input.description ?? null,
+          iconMediaId: input.iconMediaId ?? null,
+        },
+        tx,
+      );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'FaqCategory',
+        entityId: created.id,
+        entityLabel: created.name,
+        severity: 'NOTICE',
+        meta: { slug: created.slug },
+      });
+      return created;
     });
 
     await cmsCacheService.invalidateFaqs();
     return row;
   },
 
-  async updateCategory(id: string, input: FaqCategoryUpdateInput) {
+  /** A-128 (S1): the version's compare-and-set and its audit row (what it changed) together. */
+  async updateCategory(id: string, input: FaqCategoryUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await faqRepository.findCategory(id);
     if (!existing) throw AppError.notFound('FAQ category not found', { id });
 
     const { version, ...data } = input;
-    await updateVersioned(prisma.faqCategory, 'FaqCategory', id, version, data);
+    await runInTransaction(async (tx) => {
+      // As this transaction found it: its version makes it the state the edit replaces.
+      const before = (await faqRepository.findCategory(id, tx)) ?? existing;
+      await updateVersioned(tx.faqCategory, 'FaqCategory', id, version, data);
+      const after = (await faqRepository.findCategory(id, tx)) ?? before;
+      await auditEdit(tx, actor, {
+        entity: 'FaqCategory',
+        entityId: id,
+        label: after.name,
+        fields: Object.keys(data),
+        before,
+        after,
+      });
+    });
     await cmsCacheService.invalidateFaqs();
 
     return faqRepository.findCategory(id);
@@ -178,9 +217,9 @@ export const faqService = {
    * S3 (A-279), as a help category's delete: the category's row is locked first, and only then are
    * its FAQs counted, in the same transaction as the delete. A FAQ put in it meanwhile either landed
    * first and is named in the 409, or waits for the delete and is refused (404). No FAQ lands in a
-   * deleted category.
+   * deleted category. A-128 (S1): the delete's audit row commits with it.
    */
-  async removeCategory(id: string): Promise<void> {
+  async removeCategory(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
     await runInTransaction(async (tx) => {
       if (!(await faqRepository.lockCategory(id, 'update', tx))) {
         throw AppError.notFound('FAQ category not found', { id });
@@ -199,7 +238,17 @@ export const faqService = {
         );
       }
 
+      // Read behind its lock: the name its row keeps.
+      const category = await faqRepository.findCategory(id, tx);
       await faqRepository.softDeleteCategory(id, tx);
+      await auditIn(tx, actor, {
+        action: 'DELETE',
+        entity: 'FaqCategory',
+        entityId: id,
+        entityLabel: category?.name ?? null,
+        severity: 'WARNING',
+        meta: { slug: category?.slug ?? null },
+      });
     }, LOCKING);
     await cmsCacheService.invalidateFaqs();
   },
@@ -222,9 +271,10 @@ export const faqService = {
 
   /**
    * S3 (A-279) - the category is share-locked to the commit: a delete of it waits for this FAQ and
-   * then finds it in its way; a category deleted first, or never made, is refused (404).
+   * then finds it in its way; a category deleted first, or never made, is refused (404). A-128
+   * (S1): the FAQ's audit row commits with it.
    */
-  async create(input: FaqCreateInput) {
+  async create(input: FaqCreateInput, actor: Actor = SYSTEM_ACTOR) {
     const { targetProductIds, targetCategoryIds, faqCategoryId, ...rest } = input;
 
     const faq = await runInTransaction(async (tx) => {
@@ -235,7 +285,7 @@ export const faqService = {
         throw faqCategoryNotFound(faqCategoryId);
       }
 
-      return faqRepository.create(
+      const created = await faqRepository.create(
         {
           ...rest,
           faqCategoryId: faqCategoryId ?? null,
@@ -246,6 +296,14 @@ export const faqService = {
         },
         tx,
       );
+      await auditIn(tx, actor, {
+        action: 'CREATE',
+        entity: 'Faq',
+        entityId: created.id,
+        entityLabel: created.question,
+        severity: 'NOTICE',
+      });
+      return created;
     }, LOCKING);
 
     await cmsCacheService.invalidateFaqs();
@@ -257,7 +315,8 @@ export const faqService = {
    * share-locked before the FAQ moves into it (S3, A-279): one being deleted is waited for and then
    * refused, like one deleted or never made (404 on faqCategoryId); nothing of the edit is saved.
    * Its audit row (a FAQ switched on or off says so) and the announcement that drops the pages
-   * showing it commit with it (S1, class 3).
+   * showing it commit with it (S1, class 3). A-128: the row names the FAQ and what the edit
+   * changed, read in the transaction.
    */
   async update(id: string, input: FaqUpdateInput, actor: Actor = SYSTEM_ACTOR) {
     const existing = await this.get(id);
@@ -265,6 +324,8 @@ export const faqService = {
     const moving = faqCategoryId !== undefined && faqCategoryId !== existing.faqCategoryId;
 
     await runInTransaction(async (tx) => {
+      // As this transaction found it: the version predicate makes it the state the edit replaces.
+      const before = (await faqRepository.findById(id, tx)) ?? existing;
       await updateVersioned(tx.faq, 'Faq', id, version, {
         ...rest,
         ...(rest.answer ? { answer: toPlainText(rest.answer, 8_000) || rest.answer } : {}),
@@ -286,12 +347,15 @@ export const faqService = {
         await faqRepository.moveToCategory(id, faqCategoryId ?? null, tx);
       }
 
-      await auditStatusEdit(tx, actor, {
+      const after = (await faqRepository.findById(id, tx)) ?? before;
+      await auditEdit(tx, actor, {
         entity: 'Faq',
         entityId: id,
-        name: rest.question ?? existing.question,
+        label: after.question,
         fields: Object.keys(input).filter((key) => key !== 'version'),
-        status: { key: 'isActive', before: existing.isActive, after: rest.isActive },
+        before,
+        after,
+        counters: FAQ_COUNTERS,
       });
       await catalogOutbox.content(tx, { type: 'Faq', id }, 'page-write');
     }, LOCKING);
@@ -300,14 +364,38 @@ export const faqService = {
     return this.get(id);
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
-    await faqRepository.softDelete(id);
+  /** A-128 (S1): the delete and its audit row (DELETE, named) commit together. */
+  async remove(id: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    const faq = await this.get(id);
+    await runInTransaction(async (tx) => {
+      await faqRepository.softDelete(id, tx);
+      await auditIn(tx, actor, {
+        action: 'DELETE',
+        entity: 'Faq',
+        entityId: id,
+        entityLabel: faq.question,
+        severity: 'WARNING',
+      });
+    });
     await cmsCacheService.invalidateFaqs();
   },
 
-  async reorder(input: CmsReorderInput): Promise<void> {
-    await faqRepository.reorder(input.order);
+  /** A-128 (S1): the new order and one audit row per FAQ it moved commit together. */
+  async reorder(input: CmsReorderInput, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+    await runInTransaction(async (tx) => {
+      const before = await faqRepository.positionsOf(
+        input.order.map((entry) => entry.id),
+        tx,
+      );
+      await faqRepository.reorder(input.order, tx);
+      await auditReorder(
+        tx,
+        actor,
+        'Faq',
+        before.map((row) => ({ id: row.id, position: row.position, label: row.question })),
+        input.order,
+      );
+    });
     await cmsCacheService.invalidateFaqs();
   },
 
