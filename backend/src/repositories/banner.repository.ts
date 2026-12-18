@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma, type ContentView } from '@prisma/client';
 
 import type { ListQuery } from '@shared/schemas/common';
 import { istDateString } from '@shared/time';
@@ -182,11 +182,23 @@ export const contentViewRepository = {
     });
   },
 
-  listFor(entityTypes: string[], entityId: string) {
-    return prisma.contentView.findMany({
-      where: { entityType: { in: entityTypes }, entityId },
-      orderBy: { dayKey: 'desc' },
-      take: 60,
-    });
+  /**
+   * A-332 (A-328's class) - the latest `days` days with a count of EACH kind, newest first, in one
+   * statement: one read shared by the kinds and cut at 60 rows answered a banner shown and clicked
+   * every day 30 days of each.
+   */
+  listFor(entityTypes: string[], entityId: string, days = 60) {
+    if (entityTypes.length === 0) return Promise.resolve([]);
+
+    return prisma.$queryRaw<ContentView[]>`
+      SELECT v.id, v.entityType, v.entityId, v.dayKey, v.viewCount
+      FROM (
+        SELECT c.id, c.entityType, c.entityId, c.dayKey, c.viewCount,
+          ROW_NUMBER() OVER (PARTITION BY c.entityType ORDER BY c.dayKey DESC) AS place
+        FROM ContentView c
+        WHERE c.entityId = ${entityId} AND c.entityType IN (${Prisma.join(entityTypes)})
+      ) v
+      WHERE v.place <= ${days}
+      ORDER BY v.dayKey DESC, v.entityType`;
   },
 };

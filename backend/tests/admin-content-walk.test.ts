@@ -308,6 +308,43 @@ describe('banners and the announcement bar', () => {
     expect(days).toEqual(['BANNER_CLICK 2027-04-01 1', 'BANNER_IMPRESSION 2027-04-01 1']);
   });
 
+  it('answers the latest 60 days of views and the latest 60 of clicks, each kind its own (A-332)', async () => {
+    const banner = expectOk(
+      await as.post('/cms/banners', { name: `Walk days ${tag}`, placement: 'CATEGORY_TOP' }),
+      201,
+    );
+    bannerIds.push(banner.id);
+
+    // 61 days with both kinds counted, one row per kind and IST day, as the counters write them.
+    const day = (offset: number) =>
+      new Date(Date.UTC(2027, 0, 1 + offset)).toISOString().slice(0, 10);
+    await prisma.contentView.createMany({
+      data: Array.from({ length: 61 }, (_, offset) => [
+        { entityType: 'BANNER_IMPRESSION', entityId: banner.id, dayKey: day(offset), viewCount: 9 },
+        { entityType: 'BANNER_CLICK', entityId: banner.id, dayKey: day(offset), viewCount: 1 },
+      ]).flat(),
+    });
+
+    try {
+      const daily = expectOk(await as.get(`/cms/banners/${banner.id}/stats`)).daily as {
+        entityType: string;
+        dayKey: string;
+      }[];
+      const daysOf = (kind: string) =>
+        daily.filter((row) => row.entityType === kind).map((row) => row.dayKey);
+      const latest = Array.from({ length: 60 }, (_, index) => day(60 - index));
+
+      expect(daysOf('BANNER_IMPRESSION')).toEqual(latest);
+      expect(daysOf('BANNER_CLICK')).toEqual(latest);
+      // Newest first, across both kinds.
+      expect(daily.map((row) => row.dayKey)).toEqual(
+        [...daily.map((row) => row.dayKey)].sort().reverse(),
+      );
+    } finally {
+      await prisma.contentView.deleteMany({ where: { entityId: banner.id } });
+    }
+  });
+
   it('creates, edits and deletes an announcement', async () => {
     const created = expectOk(
       await as.post('/cms/announcements', { message: `Walk announcement ${tag}` }),
