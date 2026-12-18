@@ -28,7 +28,7 @@ import { shipmentRepository } from '../../../repositories/shipment.repository';
 import { AppError } from '../../../utils/AppError';
 import { jsonColumn } from '../../../utils/jsonColumn';
 import type { RequestContext } from '../../../utils/requestContext';
-import { auditService } from '../../auth/audit.service';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../../auth/audit.service';
 import { inventoryService } from '../../catalog-admin/inventory.service';
 import {
   returnHoldings,
@@ -95,6 +95,27 @@ interface Actor {
 
 /** Thrown inside the reversal transaction so a rejected guard rolls the increment back. */
 class TransferGuardRejection extends Error {}
+
+/**
+ * A-128 - a refund (money) commits with its audit row, named for its number (UX-76): asked for by
+ * staff, raised by a return's completion or a cancellation, or by a capture its order did not take.
+ */
+function refundRaisedIn(
+  tx: Prisma.TransactionClient,
+  refund: { id: string; refundNumber: string; amountPaise: number },
+  orderNumber: string,
+  actor: StatusActor,
+): Promise<void> {
+  return auditService.recordActionIn(tx, {
+    action: 'CREATE',
+    entity: 'Refund',
+    entityId: refund.id,
+    entityLabel: refund.refundNumber,
+    severity: 'CRITICAL',
+    actor,
+    meta: { refundNumber: refund.refundNumber, orderNumber, amountPaise: refund.amountPaise },
+  });
+}
 
 /** Thrown inside `unbook`'s transaction so a counter that misses rolls every decrement back. */
 class UnbookRejection extends Error {}
@@ -718,21 +739,7 @@ export const refundService = {
           },
           include: { items: true },
         });
-        // A-128: the refund (money) commits with its audit row, named for its number - asked for
-        // by staff, or raised by a return's completion.
-        await auditService.recordActionIn(tx, {
-          action: 'CREATE',
-          entity: 'Refund',
-          entityId: created.id,
-          entityLabel: created.refundNumber,
-          severity: 'CRITICAL',
-          actor,
-          meta: {
-            refundNumber: created.refundNumber,
-            orderNumber: found.orderNumber,
-            amountPaise: created.amountPaise,
-          },
-        });
+        await refundRaisedIn(tx, created, found.orderNumber, actor);
         return created;
       },
       // Reads after the lock must see what the previous holder committed.
@@ -763,8 +770,9 @@ export const refundService = {
       requestedById?: string | null;
       clientReference?: string;
     },
+    actor: StatusActor = SYSTEM_ACTOR,
   ) {
-    return prisma.$transaction((tx) => this.recordAmountRefundIn(tx, orderId, input), {
+    return prisma.$transaction((tx) => this.recordAmountRefundIn(tx, orderId, input, actor), {
       isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
     });
   },
@@ -773,6 +781,7 @@ export const refundService = {
    * `recordAmountRefund` inside the caller's transaction (A-029: a confirmation that finds its
    * order closed records the capture and asks for its refund in the transaction that captured it,
    * so a crash can never leave the money with no refund asked for). Takes the order lock itself.
+   * A-128: the refund commits with its audit row (`actor`: SYSTEM unless a person asked for it).
    */
   async recordAmountRefundIn(
     tx: Prisma.TransactionClient,
@@ -786,6 +795,7 @@ export const refundService = {
       requestedById?: string | null;
       clientReference?: string;
     },
+    actor: StatusActor = SYSTEM_ACTOR,
   ) {
     await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
 
@@ -803,7 +813,7 @@ export const refundService = {
     const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
     const refundNumber = `${order.orderNumber}/R${String(sequence).padStart(2, '0')}`;
 
-    return tx.refund.create({
+    const created = await tx.refund.create({
       data: {
         orderId,
         paymentId: input.paymentId,
@@ -819,13 +829,16 @@ export const refundService = {
         clientReference: input.clientReference ?? refundNumber,
       },
     });
+    await refundRaisedIn(tx, created, order.orderNumber, actor);
+    return created;
   },
 
   /**
    * A-036 - the refund of a cancelled order: every unit still refundable, the shipping and the
    * rounding, built by the calculator like any other refund, so its credit note reverses the tax
    * the invoice charged. Under the order lock and keyed on the order, so it is recorded once
-   * (A-016); refunds still in flight keep what they claimed. Null when nothing is left.
+   * (A-016); refunds still in flight keep what they claimed. Null when nothing is left. A-128: the
+   * refund commits with its audit row, naming who cancelled (`actor`; SYSTEM for the sweep).
    */
   async requestCancellationRefund(
     orderId: string,
@@ -837,6 +850,7 @@ export const refundService = {
       requestedById?: string | null;
       clientReference: string;
     },
+    actor: StatusActor = SYSTEM_ACTOR,
   ) {
     return prisma.$transaction(
       async (tx) => {
@@ -879,15 +893,20 @@ export const refundService = {
             { orderId, heldPaise, computedPaise: computation?.totalPaise ?? null },
             'cancellation refund recorded as an amount: the order lines do not account for its money',
           );
-          return this.recordAmountRefundIn(tx, orderId, {
-            paymentId: input.paymentId,
-            amountPaise: heldPaise,
-            reason: input.reason,
-            note: input.note,
-            requestedByType: input.requestedByType,
-            requestedById: input.requestedById ?? null,
-            clientReference: input.clientReference,
-          });
+          return this.recordAmountRefundIn(
+            tx,
+            orderId,
+            {
+              paymentId: input.paymentId,
+              amountPaise: heldPaise,
+              reason: input.reason,
+              note: input.note,
+              requestedByType: input.requestedByType,
+              requestedById: input.requestedById ?? null,
+              clientReference: input.clientReference,
+            },
+            actor,
+          );
         }
 
         const sequence = (await tx.refund.count({ where: { orderId } })) + 1;
@@ -895,7 +914,7 @@ export const refundService = {
         // Nothing of a cancelled order ships; its units are recorded as never shipped all the same.
         const withdrawn = await withdrawalFor(tx, order, computation.lines, false);
 
-        return tx.refund.create({
+        const created = await tx.refund.create({
           data: {
             orderId,
             paymentId: input.paymentId,
@@ -911,6 +930,8 @@ export const refundService = {
             clientReference: input.clientReference,
           },
         });
+        await refundRaisedIn(tx, created, order.orderNumber, actor);
+        return created;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );

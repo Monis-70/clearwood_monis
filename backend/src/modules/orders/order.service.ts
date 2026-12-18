@@ -789,7 +789,7 @@ export const orderService = {
 
     await checkoutService.releaseHolds(cancelled, 'CANCELLED');
 
-    if (cancelled.paidPaise > 0) await this.requestRefundFor(cancelled, input);
+    if (cancelled.paidPaise > 0) await this.requestRefundFor(cancelled, input, actor);
 
     return this.toDto(
       cancelled,
@@ -803,20 +803,29 @@ export const orderService = {
    * Creates the REQUESTED refund row for what is still refundable. Execution belongs to 9B. Under
    * the order lock, with a reference derived from the order, so it is recorded once (A-016).
    * A-036 - built by the refund calculator from the lines, the shipping and the rounding still
-   * refundable, so its credit note reverses the tax the invoice charged.
+   * refundable, so its credit note reverses the tax the invoice charged. A-128: it commits with
+   * its audit row, naming who cancelled (`actor`).
    */
-  async requestRefundFor(order: OrderWithDetail, input: OrderCancelInput): Promise<void> {
+  async requestRefundFor(
+    order: OrderWithDetail,
+    input: OrderCancelInput,
+    actor: StatusActor,
+  ): Promise<void> {
     const captured = await paymentRepository.capturedFor(order.id);
     if (!captured) return;
 
-    await refundService.requestCancellationRefund(order.id, {
-      paymentId: captured.id,
-      reason: input.reason,
-      note: input.note ?? null,
-      requestedByType: order.customerId ? 'CUSTOMER' : 'SYSTEM',
-      requestedById: order.customerId,
-      clientReference: `${order.orderNumber}${CANCELLATION_REFUND_SUFFIX}`,
-    });
+    await refundService.requestCancellationRefund(
+      order.id,
+      {
+        paymentId: captured.id,
+        reason: input.reason,
+        note: input.note ?? null,
+        requestedByType: order.customerId ? 'CUSTOMER' : 'SYSTEM',
+        requestedById: order.customerId,
+        clientReference: `${order.orderNumber}${CANCELLATION_REFUND_SUFFIX}`,
+      },
+      actor,
+    );
   },
 
   /* ------------------------------------------------------------ admin */
