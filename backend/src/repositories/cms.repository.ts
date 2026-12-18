@@ -136,11 +136,12 @@ export const cmsHydrationRepository = {
 
   /**
    * A-328 - the first `perCollection` browsable products of EACH collection, in the collection's
-   * order (position, then id), in one statement however many collections the page names. One
-   * read shared by them all and cut per collection afterwards gave the collection whose id sorts
-   * first every row it had room for, and a block of another collection nothing. A-350: with
-   * `catalog.show_out_of_stock` off (`hideOutOfStock`), only those the listings show, by their
-   * own `IN_STOCK` rule, before the cut.
+   * order, in one statement however many collections the page names. One read shared by them all
+   * and cut per collection afterwards gave the collection whose id sorts first every row it had
+   * room for, and a block of another collection nothing. The order is the collection page's own
+   * (`CURATED`: position, then the product's id, so a tie breaks as the page breaks it). A-350:
+   * with `catalog.show_out_of_stock` off (`hideOutOfStock`), only those the listings show, by
+   * their own `IN_STOCK` rule, before the cut.
    */
   collectionMembers(
     collectionIds: string[],
@@ -154,7 +155,8 @@ export const cmsHydrationRepository = {
       SELECT m.collectionId, m.productId, m.position
       FROM (
         SELECT cp.collectionId, cp.productId, cp.position,
-          ROW_NUMBER() OVER (PARTITION BY cp.collectionId ORDER BY cp.position, cp.id) AS place
+          ROW_NUMBER() OVER (PARTITION BY cp.collectionId ORDER BY cp.position, cp.productId)
+            AS place
         FROM CollectionProduct cp
         JOIN Product p ON p.id = cp.productId
         WHERE cp.collectionId IN (${Prisma.join(collectionIds)}) AND ${browsableSql(now)}

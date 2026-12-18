@@ -1234,3 +1234,41 @@ describe('a product block by category re-sorts when popularity does, as its page
     }
   });
 });
+
+/* ------------------------------- a block by collection lists in its page's order (A-349 class) */
+
+describe("a product block by collection lists in the collection page's order (A-349 class)", () => {
+  it('breaks a tie between equal positions as the page does', async () => {
+    // Created in this order, so `second` has the larger id; linked the other way round, so its
+    // link has the smaller one. A reorder may leave two members at one position.
+    const first = await freshProduct([]);
+    const second = await freshProduct([]);
+    const third = await freshProduct([]);
+    const collection = await prisma.collection.create({
+      data: { slug: `a349-ties-${RUN}`, name: 'A-349 ties' },
+    });
+    for (const [productId, position] of [
+      [second, 0],
+      [first, 0],
+      [third, 1],
+    ] as const) {
+      await prisma.collectionProduct.create({
+        data: { collectionId: collection.id, productId, position },
+      });
+    }
+    const page = await livePageWith([
+      { type: 'FEATURED_COLLECTION', config: { collectionId: collection.id, limit: 8 } },
+    ]);
+
+    try {
+      const listed = await listedIds(`collectionSlug=${collection.slug}&limit=8`);
+      // G1: the page breaks the tie on the product, so `first` comes before `second`.
+      expect(listed).toEqual([first, second, third]);
+      expect(idsOf((await renderBlocks(page.slug))[0], 'products')).toEqual(listed);
+    } finally {
+      await prisma.page.delete({ where: { id: page.id } });
+      await prisma.product.deleteMany({ where: { id: { in: [first, second, third] } } });
+      await prisma.collection.delete({ where: { id: collection.id } });
+    }
+  });
+});
