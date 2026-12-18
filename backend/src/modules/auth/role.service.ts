@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 
 import { permissionGroup } from '@shared/enums';
@@ -220,24 +221,35 @@ export const roleService = {
 
     await assertRoleManageable(req, role, undefined);
 
-    const holders = await roleRepository.adminUserIdsWithRole(id);
-    if (holders.length > 0) {
-      throw AppError.conflict('Unassign this role from every admin before deleting it', {
-        holders: holders.length,
-      });
-    }
-
     // A-128: the delete and its audit row (keeping the role's name, UX-76) commit together.
-    await runInTransaction(async (tx) => {
-      await roleRepository.delete(id, tx);
-      await auditService.recordIn(tx, req, {
-        action: 'DELETE',
-        entity: 'Role',
-        entityId: id,
-        entityLabel: role.name,
-        severity: 'WARNING',
-        meta: { code: role.code },
-      });
-    });
+    // A-339 (S3): its holders are counted in that transaction, under the role's row lock. An
+    // assignment holds that row for its foreign key until it commits, so one landing now is
+    // counted, and one that starts later waits for the delete, then finds the role gone: the
+    // cascade never takes an assignment with it.
+    await runInTransaction(
+      async (tx) => {
+        if (!(await rowLockRepository.lock(tx, 'Role', id))) {
+          throw AppError.notFound('Role not found', { id });
+        }
+        const holders = await roleRepository.adminUserIdsWithRole(id, tx);
+        if (holders.length > 0) {
+          throw AppError.conflict('Unassign this role from every admin before deleting it', {
+            holders: holders.length,
+          });
+        }
+
+        await roleRepository.delete(id, tx);
+        await auditService.recordIn(tx, req, {
+          action: 'DELETE',
+          entity: 'Role',
+          entityId: id,
+          entityLabel: role.name,
+          severity: 'WARNING',
+          meta: { code: role.code },
+        });
+      },
+      // The count after the lock reads what the assignment ahead of it committed.
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   },
 };

@@ -1,6 +1,6 @@
 import type { Request } from 'express';
 import request from 'supertest';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { RoleCreateInput } from '@shared/schemas/auth';
 
@@ -8,8 +8,11 @@ import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
 import { passwordService } from '../src/modules/auth/password.service';
 import { roleService } from '../src/modules/auth/role.service';
+import { auditLogRepository } from '../src/repositories/auditLog.repository';
 import { loginAttemptRepository } from '../src/repositories/loginAttempt.repository';
 import { roleRepository } from '../src/repositories/role.repository';
+
+import { hold, raceAgainst } from './helpers/heldRace';
 
 /**
  * Coverage gate (Phases 4-5): the role screens (permission matrix, role lifecycle, the refusals a
@@ -247,6 +250,62 @@ describe('a custom role, from creation to deletion', () => {
 
     const after = await prisma.role.findUniqueOrThrow({ where: { id: system.id } });
     expect(after.isActive).toBe(true);
+  });
+});
+
+describe('a role is deleted only while nobody holds it, counted under its lock (A-339, S3)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('refuses the delete of a role assigned while the delete was deciding: 409, the role and the assignment stay', async () => {
+    const created = await as(owner)
+      .post('/api/v1/admin/roles')
+      .send({ code: 'COV_RACER', name: 'Racer', permissions: ['order.order.read'] });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const roleId = created.body.data.id as string;
+    const holderId = await createAdmin('roles-cov-racer@clearwood.local', 'CATALOG_MANAGER');
+
+    // The assignment is held in its transaction once its row is written - the row holds the
+    // role's own row for its foreign key - and before its audit row, until the delete waits.
+    const held = hold();
+    const write = auditLogRepository.create.bind(auditLogRepository);
+    vi.spyOn(auditLogRepository, 'create').mockImplementation(async (data, client) => {
+      if (data.action === 'ROLE_ASSIGNED' && data.entityId === holderId) {
+        held.reach();
+        await held.released;
+      }
+      return write(data, client);
+    });
+
+    const assigned = as(owner)
+      .post(`/api/v1/admin/users/${holderId}/roles`)
+      .send({ roleCodes: ['CATALOG_MANAGER', 'COV_RACER'] })
+      .then((answer) => answer);
+    const heldFirst = await Promise.race([
+      held.reached.then(() => true),
+      assigned.then(() => false),
+    ]);
+    expect(heldFirst, 'the assignment ended before its audit row').toBe(true);
+
+    // The delete counts nobody yet; the assignment lands while the delete waits for the role.
+    const deleted = as(owner)
+      .delete(`/api/v1/admin/roles/${roleId}`)
+      .then((answer) => answer);
+    await raceAgainst(held, [deleted]);
+
+    const assignment = await assigned;
+    expect(assignment.status, JSON.stringify(assignment.body)).toBe(200);
+    const refused = await deleted;
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error).toMatchObject({ code: 'CONFLICT', details: { holders: 1 } });
+    expect(await prisma.role.findUnique({ where: { id: roleId } })).not.toBeNull();
+    expect(await prisma.adminUserRole.count({ where: { roleId, adminUserId: holderId } })).toBe(1);
+    expect(
+      await prisma.auditLog.count({
+        where: { action: 'DELETE', entity: 'Role', entityId: roleId },
+      }),
+    ).toBe(0);
   });
 });
 
