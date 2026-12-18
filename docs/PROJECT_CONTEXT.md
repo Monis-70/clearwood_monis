@@ -930,9 +930,13 @@ admin services on every write. Entries also expire after `PRICING_CACHE_TTL_SECO
 Search sits behind an interface, exactly like cache, storage, mail and OTP:
 
 ```ts
-indexOne(doc) · indexMany(docs) · remove(entityType, entityId) · clear(entityType?)
+indexOne(doc, { force? }) · indexMany(docs, { force? }) · remove(entityType, entityId)
+listDocuments(entityType, afterEntityId, take) · indexedIds(entityType, ids)
+removeStale(entityType, ids, checkedAt)   // never removes a document written after checkedAt
 search(query): SearchResult · suggest(prefix, limit) · health()
 ```
+
+There is no `clear`: a rebuild writes over the index and removes stale documents afterwards (A-054); `search-reconcile` repairs drift daily.
 
 `SEARCH_DRIVER=sql` is the shipped implementation. It scans the denormalised `SearchDocument` table
 and scores in memory, deliberately avoiding FULLTEXT, `MATCH ... AGAINST` and anything else that
@@ -2109,6 +2113,10 @@ before counting what is in it, and a create or a move share-locks the category i
 (FOR SHARE), so nothing lands in a category being deleted: it is named in the delete's 409
 (`details.conflictsWith`) or refused with 404.
 
+### Answers are shared DTOs (A-151, BC-39, Phases 4–5)
+
+The CMS, content, settings and search routes answer their shared DTOs (`shared/src/types/cms.ts`, `types/storefront.ts`; mappers in `backend/src/modules/cms/cmsDto.ts`), never a row. A JSON column is answered parsed beside its text (`openingHours` beside `openingHoursJson`) until Phase 8 removes the text (A-151, BC-39).
+
 ## 27. Pricing loads in O(1) queries (Prompt B1)
 
 `pricingContext.loader` used to do three lookups PER LINE inside its build loop: two `Category`
@@ -2222,7 +2230,7 @@ indexer now does: published, in-window, non-`noIndex` pages and published help a
 from the SANITISED html flattened to text, because that is the copy a reader actually sees.
 
 Triggered through the existing emitter: the CMS cache invalidators emit `content.changed`, and
-the subscriber reindexes and prunes. `reindexAll` covers both types.
+the subscriber reindexes and prunes. `reindexAll` covers every type: categories, collections, brands, pages, help articles and products, and counts each (BC-71).
 
 Help category **re-parenting is implemented**, using the same `utils/materializedPath`
 `recomputeSubtree` the category tree uses rather than a second implementation. A rejected move -
