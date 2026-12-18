@@ -208,13 +208,16 @@ const BOUNDED: Record<string, string> = {
   '/admin/catalog/categories/{id}/attributes/resolved': "one category's attributes",
   '/admin/pricing/price-lists/{id}/items':
     'the whole item set a PUT replaces, at most 2,000 (the PUT refuses more)',
-  '/content/banners': 'the live banners of the placements asked for, at most 60',
+  '/content/banners':
+    'the live banners of the one placement asked for, as many as staff switch on for it (nothing caps them: the Part H sweep found the "at most 60" this said untrue)',
   '/admin/cms/block-types': 'the block registry, fixed in code',
-  '/admin/cms/pages/{id}/revisions': 'the newest CMS_MAX_REVISIONS (30) of one page',
+  '/admin/cms/pages/{id}/revisions':
+    'the newest CMS_MAX_REVISIONS (30) of one page, and its live and scheduled ones (D3)',
   '/admin/notifications/templates': 'one template per notification event and channel',
   '/admin/navigation': 'the seeded menus: no route creates one',
   '/admin/enquiries/assignees': 'the staff who may work enquiries',
-  '/admin/search/jobs': 'the 10 latest index jobs (GET /admin/jobs pages them all)',
+  '/admin/search/jobs':
+    'the 10 latest index jobs (GET /admin/jobs pages every one queued since A-132)',
 };
 
 const chains = routeChains(app);
