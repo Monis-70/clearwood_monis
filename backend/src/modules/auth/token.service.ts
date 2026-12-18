@@ -254,8 +254,8 @@ export const tokenService = {
     return row && row.principalType === config.principalType ? row : null;
   },
 
-  revokeFamily(familyId: string, reason: string): Promise<number> {
-    return refreshTokenRepository.revokeFamily(familyId, reason);
+  revokeFamily(familyId: string, reason: string, db?: Prisma.TransactionClient): Promise<number> {
+    return refreshTokenRepository.revokeFamily(familyId, reason, db);
   },
 
   revokeAllForPrincipal(

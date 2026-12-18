@@ -9,6 +9,7 @@ import type { AdminMeDto, AdminUserDto, SessionDto } from '@shared/types/auth';
 import { isProduction } from '../../config/env';
 import { logger } from '../../config/logger';
 import { mailer } from '../../container';
+import { runInTransaction } from '../../events/outbox';
 import {
   adminUserRepository,
   type AdminUserWithRoles,
@@ -19,6 +20,7 @@ import { verificationTokenRepository } from '../../repositories/otpChallenge.rep
 import { AppError } from '../../utils/AppError';
 import { deviceLabelFrom } from '../../utils/deviceLabel';
 import { requestContext, type RequestContext } from '../../utils/requestContext';
+import { maskRecipient } from '../notifications/maskRecipient';
 
 import { auditService } from './audit.service';
 import { cookieService } from './cookie.service';
@@ -316,42 +318,49 @@ export const adminAuthService = {
     };
   },
 
+  /** A-128: the session ends with its LOGOUT row (a signed-in caller's), in one transaction. */
   async logout(req: Request, res: Response): Promise<void> {
     const presented = cookieService.readRefreshToken(req, REALM);
+    const family = presented
+      ? ((await tokenService.resolveFamily(REALM, presented))?.familyId ?? null)
+      : (req.auth?.sessionId ?? null);
 
-    if (presented) {
-      const row = await tokenService.resolveFamily(REALM, presented);
-      if (row) await tokenService.revokeFamily(row.familyId, 'LOGOUT');
-    } else if (req.auth?.sessionId) {
-      await tokenService.revokeFamily(req.auth.sessionId, 'LOGOUT');
-    }
+    await runInTransaction(async (tx) => {
+      if (family) await tokenService.revokeFamily(family, 'LOGOUT', tx);
+      if (req.auth) {
+        await auditService.recordIn(tx, req, {
+          action: 'LOGOUT',
+          entity: 'AdminUser',
+          entityId: req.auth.principalId,
+          entityLabel: req.auth.email ? maskRecipient(req.auth.email) : null,
+        });
+      }
+    });
 
     cookieService.clearAuthCookies(res, REALM);
-
-    if (req.auth) {
-      void auditService.recordFromRequest(req, {
-        action: 'LOGOUT',
-        entity: 'AdminUser',
-        entityId: req.auth.principalId,
-      });
-    }
   },
 
+  /** A-128: every session ends with its SESSION_REVOKED row, in one transaction. */
   async logoutAll(req: Request, res: Response): Promise<number> {
     const auth = req.auth!;
-    const revoked = await tokenService.revokeAllForPrincipal(
-      PRINCIPAL,
-      auth.principalId,
-      'LOGOUT_ALL',
-    );
-    cookieService.clearAuthCookies(res, REALM);
-
-    void auditService.recordFromRequest(req, {
-      action: 'SESSION_REVOKED',
-      entity: 'AdminUser',
-      entityId: auth.principalId,
-      meta: { revoked, scope: 'ALL' },
+    const revoked = await runInTransaction(async (tx) => {
+      const ended = await tokenService.revokeAllForPrincipal(
+        PRINCIPAL,
+        auth.principalId,
+        'LOGOUT_ALL',
+        undefined,
+        tx,
+      );
+      await auditService.recordIn(tx, req, {
+        action: 'SESSION_REVOKED',
+        entity: 'AdminUser',
+        entityId: auth.principalId,
+        entityLabel: auth.email ? maskRecipient(auth.email) : null,
+        meta: { revoked: ended, scope: 'ALL' },
+      });
+      return ended;
     });
+    cookieService.clearAuthCookies(res, REALM);
 
     return revoked;
   },
@@ -406,6 +415,7 @@ export const adminAuthService = {
 
     // BC-76 sibling (S3): only over the password just proven; one changed meanwhile is not a guess.
     // A-223: every other device is signed out with the change itself; this session keeps working.
+    // A-128: and its audit row commits with it (never the password, A-231).
     const changed = await adminUserRepository.replacePassword(
       user.id,
       user.passwordHash,
@@ -418,6 +428,13 @@ export const adminAuthService = {
         lockedUntil: null,
       },
       { reason: 'PASSWORD_CHANGED', exceptFamilyId: auth.sessionId },
+      (tx) =>
+        auditService.recordIn(tx, req, {
+          action: 'PASSWORD_CHANGE',
+          entity: 'AdminUser',
+          entityId: user.id,
+          entityLabel: maskRecipient(user.email),
+        }),
     );
     if (!changed) {
       throw new AppError(
@@ -429,12 +446,6 @@ export const adminAuthService = {
     }
     // A-020: every count on the account was about the old password.
     await signInThrottleService.forgetAccount(REALM, user.id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'PASSWORD_CHANGE',
-      entity: 'AdminUser',
-      entityId: user.id,
-    });
 
     res.locals.passwordChanged = true;
   },
@@ -449,15 +460,39 @@ export const adminAuthService = {
       return;
     }
 
-    await verificationTokenRepository.invalidateOutstanding(PRINCIPAL, user.id, 'PASSWORD_RESET');
-
+    // A-128: the new link replaces the old ones with its audit row, in one transaction (the
+    // token is never in it, A-231).
     const token = newOpaqueToken();
-    await verificationTokenRepository.create({
-      purpose: 'PASSWORD_RESET',
-      principalType: PRINCIPAL,
-      principalId: user.id,
-      tokenHash: tokenService.hashToken(token),
-      expiresAt: new Date(Date.now() + RESET_TTL_MS),
+    await runInTransaction(async (tx) => {
+      await verificationTokenRepository.invalidateOutstanding(
+        PRINCIPAL,
+        user.id,
+        'PASSWORD_RESET',
+        tx,
+      );
+      await verificationTokenRepository.create(
+        {
+          purpose: 'PASSWORD_RESET',
+          principalType: PRINCIPAL,
+          principalId: user.id,
+          tokenHash: tokenService.hashToken(token),
+          expiresAt: new Date(Date.now() + RESET_TTL_MS),
+        },
+        tx,
+      );
+      await auditService.recordIn(tx, req, {
+        action: 'PASSWORD_RESET',
+        entity: 'AdminUser',
+        entityId: user.id,
+        entityLabel: maskRecipient(user.email),
+        actorType: PRINCIPAL,
+        actorId: user.id,
+        actorEmail: user.email,
+        realm: REALM,
+        requestId: context.requestId,
+        ip: context.ip,
+        meta: { stage: 'REQUESTED' },
+      });
     });
 
     await mailer.send({
@@ -473,19 +508,6 @@ export const adminAuthService = {
         'If you did not ask for this, you can ignore this email.',
       ].join('\n'),
       devToken: token,
-    });
-
-    void auditService.record({
-      action: 'PASSWORD_RESET',
-      entity: 'AdminUser',
-      entityId: user.id,
-      actorType: PRINCIPAL,
-      actorId: user.id,
-      actorEmail: user.email,
-      realm: REALM,
-      requestId: context.requestId,
-      ip: context.ip,
-      meta: { stage: 'REQUESTED' },
     });
   },
 
@@ -530,33 +552,36 @@ export const adminAuthService = {
     };
 
     // A-212 sibling (S3): the link is spent before it sets anything, so it sets one password once.
-    if (!(await verificationTokenRepository.claim(record.id))) {
-      throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
-    }
     // A-223: the new password and the end of every session commit together. A-212 class: an
     // account deleted (or, for an invite, moved on from INVITED) since the link was read gets
-    // nothing.
-    const applied =
-      user.status !== 'INVITED'
-        ? await adminUserRepository.resetPassword(user.id, changed, 'PASSWORD_RESET')
-        : await adminUserRepository.activateInvited(user.id, changed, 'PASSWORD_RESET');
-    if (!applied) {
-      throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
-    }
+    // nothing. A-128: the link, the password and the audit row are one transaction, so a reset
+    // that cannot be recorded spends nothing.
+    await runInTransaction(async (tx) => {
+      if (!(await verificationTokenRepository.claim(record.id, tx))) {
+        throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is invalid or has expired');
+      }
+      const applied =
+        user.status !== 'INVITED'
+          ? await adminUserRepository.resetPassword(user.id, changed, 'PASSWORD_RESET', tx)
+          : await adminUserRepository.activateInvited(user.id, changed, 'PASSWORD_RESET', tx);
+      if (!applied) {
+        throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
+      }
+      await auditService.recordIn(tx, req, {
+        action: 'PASSWORD_RESET',
+        entity: 'AdminUser',
+        entityId: user.id,
+        entityLabel: maskRecipient(user.email),
+        actorType: PRINCIPAL,
+        actorId: user.id,
+        actorEmail: user.email,
+        realm: REALM,
+        meta: { stage: 'COMPLETED', purpose: record.purpose },
+      });
+    });
 
     // A-020: a new password lifts every sign-in cooldown on the account.
     await signInThrottleService.forgetAccount(REALM, user.id);
-
-    void auditService.recordFromRequest(req, {
-      action: 'PASSWORD_RESET',
-      entity: 'AdminUser',
-      entityId: user.id,
-      actorType: PRINCIPAL,
-      actorId: user.id,
-      actorEmail: user.email,
-      realm: REALM,
-      meta: { stage: 'COMPLETED', purpose: record.purpose },
-    });
   },
 
   /**
@@ -608,13 +633,16 @@ export const adminAuthService = {
       throw AppError.notFound('Session not found', { familyId });
     }
 
-    await tokenService.revokeFamily(familyId, 'REVOKED_BY_USER');
-
-    void auditService.recordFromRequest(req, {
-      action: 'SESSION_REVOKED',
-      entity: 'RefreshToken',
-      entityId: familyId,
-      meta: { scope: 'ONE' },
+    // A-128: the session ends with its audit row, in one transaction.
+    await runInTransaction(async (tx) => {
+      await tokenService.revokeFamily(familyId, 'REVOKED_BY_USER', tx);
+      await auditService.recordIn(tx, req, {
+        action: 'SESSION_REVOKED',
+        entity: 'RefreshToken',
+        entityId: familyId,
+        entityLabel: root.deviceLabel ?? deviceLabelFrom(root.userAgent) ?? null,
+        meta: { scope: 'ONE' },
+      });
     });
   },
 };

@@ -205,8 +205,11 @@ export const verificationTokenRepository = {
     return prisma.verificationToken.findUnique({ where: { tokenHash } });
   },
 
-  create(data: Prisma.VerificationTokenUncheckedCreateInput): Promise<VerificationToken> {
-    return prisma.verificationToken.create({ data });
+  create(
+    data: Prisma.VerificationTokenUncheckedCreateInput,
+    db: Db = prisma,
+  ): Promise<VerificationToken> {
+    return db.verificationToken.create({ data });
   },
 
   /**

@@ -53,8 +53,13 @@ export const refreshTokenRepository = {
     return result.count === 1;
   },
 
-  async revokeFamily(familyId: string, reason: string): Promise<number> {
-    const result = await prisma.refreshToken.updateMany({
+  /** `db`: the write's own transaction, which also stores its audit row (A-128). */
+  async revokeFamily(
+    familyId: string,
+    reason: string,
+    db: Prisma.TransactionClient = prisma,
+  ): Promise<number> {
+    const result = await db.refreshToken.updateMany({
       where: { familyId, revokedAt: null },
       data: { revokedAt: new Date(), revokedReason: reason },
     });

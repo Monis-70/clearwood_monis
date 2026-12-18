@@ -1,5 +1,5 @@
 import sharp from 'sharp';
-import type request from 'supertest';
+import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { variantCreateSchema } from '@shared/schemas/catalogAdmin';
@@ -7,6 +7,7 @@ import { splitRuleCreateSchema } from '@shared/schemas/order';
 import { synonymCreateSchema } from '@shared/schemas/storefront';
 import { istDateString } from '@shared/time';
 
+import { createApp } from '../src/app';
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
@@ -17,6 +18,7 @@ import { popularityRecomputeJob } from '../src/jobs/popularity.job';
 import { paymentReconciliationJob } from '../src/jobs/reconciliation.job';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
 import { passwordService } from '../src/modules/auth/password.service';
+import { tokenService } from '../src/modules/auth/token.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
 import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
@@ -32,6 +34,7 @@ import {
   pickupLocationRepository,
   shippingProviderRepository,
 } from '../src/repositories/shipment.repository';
+import { deviceLabelFrom } from '../src/utils/deviceLabel';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
 import { placeAndPayOrder } from './helpers/paidOrder';
@@ -109,6 +112,11 @@ interface WriteCase<C> {
     label: (ctx: C, data: Answer) => string | null;
     /** An update's `changes` name these fields, before and after. */
     changed?: string[];
+    /**
+     * Who the row names, when not the signed-in super admin: a staff member acting on their own
+     * session or password, or asking for a reset link.
+     */
+    actorId?: (ctx: C) => string;
   };
 }
 
@@ -169,7 +177,7 @@ async function runWriteCase<C>(spec: WriteCase<C>): Promise<void> {
   ).toBeDefined();
   expect(row).toMatchObject({
     actorType: 'ADMIN_USER',
-    actorId: as.id,
+    actorId: spec.row.actorId ? spec.row.actorId(ctx) : as.id,
     realm: 'ADMIN',
     entityLabel: spec.row.label(ctx, data),
   });
@@ -3317,6 +3325,160 @@ function staffWrites(): TableEntry[] {
   ];
 }
 
+/* --------------------------------------------- auth: a staff member's own sessions and password */
+
+const app = createApp();
+const API = '/api/v1/admin';
+
+/** A staff account signed in `times` times, by bearer token (its sessions, oldest first). */
+async function signedInStaff(times = 1) {
+  const staff = await staffAccount();
+  const bearers: string[] = [];
+  for (let index = 0; index < times; index += 1) {
+    const login = await request(app)
+      .post(`${API}/auth/login`)
+      .send({ email: staff.email, password: STAFF_PASSWORD });
+    expect(login.status, bodyOf(login)).toBe(200);
+    bearers.push(`Bearer ${login.body.data.tokens.accessToken as string}`);
+  }
+  const families = (
+    await prisma.refreshToken.findMany({
+      where: { principalId: staff.id },
+      orderBy: { createdAt: 'asc' },
+      select: { familyId: true },
+    })
+  ).map((row) => row.familyId);
+  return { ...staff, bearer: bearers[0]!, families: [...new Set(families)] };
+}
+
+const liveSessions = (principalId: string) =>
+  prisma.refreshToken.count({ where: { principalId, revokedAt: null } });
+
+function selfServiceWrites(): TableEntry[] {
+  const passwordOf = (id: string) =>
+    prisma.adminUser.findUniqueOrThrow({
+      where: { id },
+      select: { passwordHash: true, passwordChangedAt: true },
+    });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/auth/logout',
+      setup: () => signedInStaff(),
+      send: ({ bearer }) => request(app).post(`${API}/auth/logout`).set('Authorization', bearer),
+      probe: ({ id }) => liveSessions(id),
+      row: {
+        action: 'LOGOUT',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        actorId: ({ id }) => id,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/auth/logout-all',
+      setup: () => signedInStaff(2),
+      send: ({ bearer }) =>
+        request(app).post(`${API}/auth/logout-all`).set('Authorization', bearer),
+      probe: ({ id }) => liveSessions(id),
+      row: {
+        action: 'SESSION_REVOKED',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        actorId: ({ id }) => id,
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/auth/sessions/{id}',
+      setup: async () => {
+        const staff = await signedInStaff(2);
+        const other = staff.families[1]!;
+        const root = await prisma.refreshToken.findFirstOrThrow({
+          where: { familyId: other },
+          orderBy: { createdAt: 'asc' },
+        });
+        return {
+          ...staff,
+          other,
+          device: root.deviceLabel ?? deviceLabelFrom(root.userAgent) ?? null,
+        };
+      },
+      send: ({ bearer, other }) =>
+        request(app).delete(`${API}/auth/sessions/${other}`).set('Authorization', bearer),
+      probe: ({ other }) =>
+        prisma.refreshToken.count({ where: { familyId: other, revokedAt: null } }),
+      row: {
+        action: 'SESSION_REVOKED',
+        entity: 'RefreshToken',
+        id: ({ other }) => other,
+        label: ({ device }) => device,
+        actorId: ({ id }) => id,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/auth/change-password',
+      setup: () => signedInStaff(),
+      send: ({ bearer }) =>
+        request(app)
+          .post(`${API}/auth/change-password`)
+          .set('Authorization', bearer)
+          .send({ currentPassword: STAFF_PASSWORD, newPassword: 'Walnut-Marquetry-2044' }),
+      probe: ({ id }) => passwordOf(id),
+      row: {
+        action: 'PASSWORD_CHANGE',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        actorId: ({ id }) => id,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/auth/forgot-password',
+      setup: () => staffAccount(),
+      send: ({ email }) => request(app).post(`${API}/auth/forgot-password`).send({ email }),
+      probe: ({ id }) =>
+        prisma.verificationToken.count({ where: { principalId: id, purpose: 'PASSWORD_RESET' } }),
+      row: {
+        action: 'PASSWORD_RESET',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        actorId: ({ id }) => id,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/auth/reset-password',
+      setup: async () => {
+        const staff = await staffAccount();
+        const token = `audit-reset-${TAG}-${(sequence += 1)}`;
+        await prisma.verificationToken.create({
+          data: {
+            purpose: 'PASSWORD_RESET',
+            principalType: 'ADMIN_USER',
+            principalId: staff.id,
+            tokenHash: tokenService.hashToken(token),
+            expiresAt: new Date(Date.now() + 60 * 60_000),
+          },
+        });
+        return { ...staff, token };
+      },
+      send: ({ token }) =>
+        request(app)
+          .post(`${API}/auth/reset-password`)
+          .send({ token, newPassword: 'Teak-Lattice-Window-2045' }),
+      probe: ({ id }) => passwordOf(id),
+      row: {
+        action: 'PASSWORD_RESET',
+        entity: 'AdminUser',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        actorId: ({ id }) => id,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -3342,6 +3504,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...enquiryWrites(),
   ...cartWrites(),
   ...staffWrites(),
+  ...selfServiceWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

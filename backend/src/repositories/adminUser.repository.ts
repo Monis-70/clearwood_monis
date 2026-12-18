@@ -9,6 +9,9 @@ import { refreshTokenRepository, type EndSessions } from './refreshToken.reposit
 
 const SORTABLE = ['name', 'email', 'status', 'lastLoginAt', 'createdAt', 'updatedAt'] as const;
 
+/** A-128 - more of the same write, in its transaction: its audit row. */
+type Alongside = (tx: Prisma.TransactionClient) => Promise<void>;
+
 const withRoles = {
   roles: { include: { role: true }, orderBy: [{ assignedAt: 'asc' as const }] },
 } satisfies Prisma.AdminUserInclude;
@@ -109,12 +112,14 @@ export const adminUserRepository = {
    * being accepted stays disabled. False: it was no longer INVITED, and nothing was written. A-223:
    * any session of the account ends in the same transaction.
    */
+  /** `db`: the caller's transaction (A-128: the reset's, with its link and its audit row). */
   async activateInvited(
     id: string,
     data: Prisma.AdminUserUncheckedUpdateManyInput,
     reason: string,
+    db?: Prisma.TransactionClient,
   ): Promise<boolean> {
-    return prisma.$transaction(async (tx) => {
+    const activate = async (tx: Prisma.TransactionClient) => {
       const { count } = await tx.adminUser.updateMany({
         where: { id, status: 'INVITED', deletedAt: null },
         data: { ...data, status: 'ACTIVE' },
@@ -122,7 +127,8 @@ export const adminUserRepository = {
       if (count !== 1) return false;
       await refreshTokenRepository.revokeAllForPrincipal('ADMIN_USER', id, reason, undefined, tx);
       return true;
-    });
+    };
+    return db ? activate(db) : prisma.$transaction(activate);
   },
 
   /**
@@ -136,6 +142,7 @@ export const adminUserRepository = {
     from: string,
     data: Prisma.AdminUserUncheckedUpdateManyInput & { passwordHash: string },
     endSessions: EndSessions,
+    alongside?: Alongside,
   ): Promise<boolean> {
     return prisma.$transaction(async (tx) => {
       const { count } = await tx.adminUser.updateMany({
@@ -150,6 +157,7 @@ export const adminUserRepository = {
         endSessions.exceptFamilyId,
         tx,
       );
+      await alongside?.(tx);
       return true;
     });
   },
@@ -163,12 +171,14 @@ export const adminUserRepository = {
     id: string,
     data: Prisma.AdminUserUncheckedUpdateManyInput & { passwordHash: string },
     reason: string,
+    db?: Prisma.TransactionClient,
   ): Promise<boolean> {
-    return prisma.$transaction(async (tx) => {
+    const reset = async (tx: Prisma.TransactionClient) => {
       const { count } = await tx.adminUser.updateMany({ where: { id, deletedAt: null }, data });
       if (count !== 1) return false;
       await refreshTokenRepository.revokeAllForPrincipal('ADMIN_USER', id, reason, undefined, tx);
       return true;
-    });
+    };
+    return db ? reset(db) : prisma.$transaction(reset);
   },
 };
