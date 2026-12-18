@@ -1870,6 +1870,242 @@ function pricingCouponWrites(): TableEntry[] {
   ];
 }
 
+/* -------------------------------------------------------------------- pricing: delivery */
+
+async function shippingZone() {
+  return prisma.shippingZone.create({
+    data: { code: upperCode('AZ'), name: unique('Audit Zone'), isActive: false },
+  });
+}
+
+/** A pincode no other case maps (98xxxx). */
+function pincode(): string {
+  sequence += 1;
+  return `98${String(sequence).padStart(4, '0')}`;
+}
+
+function shippingWrites(): TableEntry[] {
+  const rateBody = (zoneId: string, name: string) => ({
+    zoneId,
+    method: 'STANDARD',
+    name,
+    conditionType: 'PRICE',
+    basePaise: 49_900,
+    isActive: false,
+  });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/shipping-zones',
+      setup: async () => ({ code: upperCode('AZ'), name: unique('Audit Zone') }),
+      send: ({ code, name }) => as.post('/pricing/shipping-zones', { code, name, isActive: false }),
+      status: 201,
+      probe: ({ code }) => prisma.shippingZone.count({ where: { code } }),
+      row: {
+        action: 'CREATE',
+        entity: 'ShippingZone',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/pricing/shipping-zones/{id}',
+      setup: async () => {
+        const zone = await shippingZone();
+        return { id: zone.id, version: zone.version, renamed: `${zone.name} renamed` };
+      },
+      send: ({ id, version, renamed }) =>
+        as.patch(`/pricing/shipping-zones/${id}`, { name: renamed, version }),
+      probe: ({ id }) =>
+        prisma.shippingZone.findUniqueOrThrow({ where: { id }, select: { name: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'ShippingZone',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/shipping-zones/{id}',
+      setup: shippingZone,
+      send: ({ id }) => as.delete(`/pricing/shipping-zones/${id}`),
+      probe: ({ id }) =>
+        prisma.shippingZone.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'ShippingZone',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/shipping-rates',
+      setup: async () => ({ zoneId: (await shippingZone()).id, name: unique('Audit Rate') }),
+      send: ({ zoneId, name }) => as.post('/pricing/shipping-rates', rateBody(zoneId, name)),
+      status: 201,
+      probe: ({ zoneId }) => prisma.shippingRate.count({ where: { zoneId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'ShippingRate',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/pricing/shipping-rates/{id}',
+      setup: async () => {
+        const zone = await shippingZone();
+        const name = unique('Audit Rate');
+        const rate = await prisma.shippingRate.create({ data: rateBody(zone.id, name) });
+        return { id: rate.id, version: rate.version, name };
+      },
+      send: ({ id, version }) =>
+        as.patch(`/pricing/shipping-rates/${id}`, { basePaise: 59_900, version }),
+      probe: ({ id }) =>
+        prisma.shippingRate.findUniqueOrThrow({ where: { id }, select: { basePaise: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'ShippingRate',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+        changed: ['basePaise'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/shipping-rates/{id}',
+      setup: async () => {
+        const zone = await shippingZone();
+        const name = unique('Audit Rate');
+        const rate = await prisma.shippingRate.create({ data: rateBody(zone.id, name) });
+        return { id: rate.id, name };
+      },
+      send: ({ id }) => as.delete(`/pricing/shipping-rates/${id}`),
+      probe: ({ id }) =>
+        prisma.shippingRate.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+      row: {
+        action: 'DELETE',
+        entity: 'ShippingRate',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/shipping-pincodes',
+      setup: async () => ({ zoneId: (await shippingZone()).id, pincode: pincode() }),
+      send: ({ zoneId, pincode: code }) =>
+        as.post('/pricing/shipping-pincodes', { zoneId, pincode: code }),
+      status: 201,
+      probe: ({ pincode: code }) => prisma.shippingPincode.count({ where: { pincode: code } }),
+      row: {
+        action: 'CREATE',
+        entity: 'ShippingPincode',
+        id: (_ctx, data) => String(data.id),
+        label: ({ pincode: code }) => code,
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/shipping-pincodes/{id}',
+      setup: async () => {
+        const zone = await shippingZone();
+        const row = await prisma.shippingPincode.create({
+          data: { zoneId: zone.id, pincode: pincode() },
+        });
+        return { id: row.id, pincode: row.pincode };
+      },
+      send: ({ id }) => as.delete(`/pricing/shipping-pincodes/${id}`),
+      probe: ({ id }) => prisma.shippingPincode.count({ where: { id } }),
+      row: {
+        action: 'DELETE',
+        entity: 'ShippingPincode',
+        id: ({ id }) => id,
+        label: ({ pincode: code }) => code,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/shipping-pincode-ranges',
+      setup: async () => {
+        const zone = await shippingZone();
+        const from = pincode();
+        return { zoneId: zone.id, from, label: `${from}-${from} (${zone.name})` };
+      },
+      send: ({ zoneId, from }) =>
+        as.post('/pricing/shipping-pincode-ranges', { zoneId, fromPincode: from, toPincode: from }),
+      status: 201,
+      probe: ({ zoneId }) => prisma.shippingPincodeRange.count({ where: { zoneId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'ShippingPincodeRange',
+        id: (_ctx, data) => String(data.id),
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/pricing/shipping-pincode-ranges/{id}',
+      setup: async () => {
+        const zone = await shippingZone();
+        const from = pincode();
+        const to = pincode();
+        const range = await prisma.shippingPincodeRange.create({
+          data: { zoneId: zone.id, fromPincode: from, toPincode: from },
+        });
+        return { id: range.id, version: range.version, to, label: `${from}-${to} (${zone.name})` };
+      },
+      send: ({ id, version, to }) =>
+        as.patch(`/pricing/shipping-pincode-ranges/${id}`, { toPincode: to, version }),
+      probe: ({ id }) =>
+        prisma.shippingPincodeRange.findUniqueOrThrow({
+          where: { id },
+          select: { toPincode: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'ShippingPincodeRange',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        changed: ['toPincode'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/pricing/shipping-pincode-ranges/{id}',
+      setup: async () => {
+        const zone = await shippingZone();
+        const from = pincode();
+        const range = await prisma.shippingPincodeRange.create({
+          data: { zoneId: zone.id, fromPincode: from, toPincode: from },
+        });
+        return { id: range.id, label: `${from}-${from} (${zone.name})` };
+      },
+      send: ({ id }) => as.delete(`/pricing/shipping-pincode-ranges/${id}`),
+      probe: ({ id }) => prisma.shippingPincodeRange.count({ where: { id } }),
+      row: {
+        action: 'DELETE',
+        entity: 'ShippingPincodeRange',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/pricing/shipping-zones/{id}/pincodes/import',
+      setup: async () => {
+        const zone = await shippingZone();
+        return { id: zone.id, name: zone.name, pincode: pincode() };
+      },
+      send: ({ id, pincode: code }) =>
+        as.post(`/pricing/shipping-zones/${id}/pincodes/import`, {
+          csv: ['pincode,city', `${code},Audit Town`].join('\n'),
+        }),
+      probe: ({ id }) => prisma.shippingPincode.count({ where: { zoneId: id } }),
+      row: {
+        action: 'IMPORT',
+        entity: 'ShippingPincode',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -1883,6 +2119,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...catalogSettingWrites,
   ...pricingGroupWrites(),
   ...pricingCouponWrites(),
+  ...shippingWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

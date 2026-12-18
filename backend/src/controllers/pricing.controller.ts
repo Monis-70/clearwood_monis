@@ -36,7 +36,7 @@ import type {
 } from '@shared/schemas/pricing';
 import type { IdParam, ListQuery, SlugParam } from '@shared/schemas/common';
 
-import { auditService, staffActor } from '../modules/auth/audit.service';
+import { staffActor } from '../modules/auth/audit.service';
 import { couponRedemptionService } from '../modules/pricing/coupon.redemption.service';
 import { pricingFacade } from '../modules/pricing/pricing.facade';
 import {
@@ -413,30 +413,28 @@ export const adminShippingController = {
     paginated(res, page.items, page);
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async createZone(req: Request, res: Response): Promise<void> {
-    const zone = await shippingAdminService.createZone(req.body as ShippingZoneCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'ShippingZone',
-      entityId: zone.id,
-    });
+    const zone = await shippingAdminService.createZone(
+      req.body as ShippingZoneCreateInput,
+      staffActor(req),
+    );
     ok(res, zone, null, 201);
   },
 
   async updateZone(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const zone = await shippingAdminService.updateZone(id, req.body as ShippingZoneUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'ShippingZone',
-      entityId: id,
-    });
+    const zone = await shippingAdminService.updateZone(
+      id,
+      req.body as ShippingZoneUpdateInput,
+      staffActor(req),
+    );
     ok(res, zone);
   },
 
   async removeZone(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await shippingAdminService.removeZone(id);
+    await shippingAdminService.removeZone(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -446,29 +444,26 @@ export const adminShippingController = {
   },
 
   async createRate(req: Request, res: Response): Promise<void> {
-    const rate = await shippingAdminService.createRate(req.body as ShippingRateCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'ShippingRate',
-      entityId: rate.id,
-    });
+    const rate = await shippingAdminService.createRate(
+      req.body as ShippingRateCreateInput,
+      staffActor(req),
+    );
     ok(res, rate, null, 201);
   },
 
   async updateRate(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const rate = await shippingAdminService.updateRate(id, req.body as ShippingRateUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'ShippingRate',
-      entityId: id,
-    });
+    const rate = await shippingAdminService.updateRate(
+      id,
+      req.body as ShippingRateUpdateInput,
+      staffActor(req),
+    );
     ok(res, rate);
   },
 
   async removeRate(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await shippingAdminService.removeRate(id);
+    await shippingAdminService.removeRate(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -482,7 +477,10 @@ export const adminShippingController = {
   async createPincode(req: Request, res: Response): Promise<void> {
     ok(
       res,
-      await shippingAdminService.createPincode(req.body as ShippingPincodeCreateInput),
+      await shippingAdminService.createPincode(
+        req.body as ShippingPincodeCreateInput,
+        staffActor(req),
+      ),
       null,
       201,
     );
@@ -490,24 +488,15 @@ export const adminShippingController = {
 
   async removePincode(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await shippingAdminService.removePincode(id);
+    await shippingAdminService.removePincode(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
   async createRange(req: Request, res: Response): Promise<void> {
     const range = await shippingAdminService.createRange(
       req.body as ShippingPincodeRangeCreateInput,
+      staffActor(req),
     );
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'ShippingPincodeRange',
-      entityId: range.id,
-      meta: {
-        zoneCode: range.zoneCode,
-        fromPincode: range.fromPincode,
-        toPincode: range.toPincode,
-      },
-    });
     ok(res, range, null, 201);
   },
 
@@ -521,36 +510,17 @@ export const adminShippingController = {
 
   async updateRange(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const { before, after } = await shippingAdminService.updateRange(
+    const { after } = await shippingAdminService.updateRange(
       id,
       req.body as ShippingPincodeRangeUpdateInput,
+      staffActor(req),
     );
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'ShippingPincodeRange',
-      entityId: id,
-      changes: auditService.diff(
-        { ...before, updatedAt: undefined, version: undefined },
-        { ...after, updatedAt: undefined, version: undefined },
-      ),
-    });
     ok(res, after);
   },
 
   async removeRange(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const removed = await shippingAdminService.removeRange(id);
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'ShippingPincodeRange',
-      entityId: id,
-      meta: {
-        zoneCode: removed.zoneCode,
-        fromPincode: removed.fromPincode,
-        toPincode: removed.toPincode,
-        stateCode: removed.stateCode,
-      },
-    });
+    await shippingAdminService.removeRange(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -561,16 +531,8 @@ export const adminShippingController = {
       ? file.buffer.toString('utf8')
       : String((req.body as { csv?: string }).csv ?? '');
 
-    const result = await shippingAdminService.importPincodes(id, csv);
-
-    void auditService.recordFromRequest(req, {
-      action: 'IMPORT',
-      entity: 'ShippingPincode',
-      entityId: id,
-      severity: 'WARNING',
-      meta: result,
-    });
-
+    // A-128: the file and the zone's IMPORT row are one transaction (the service writes it).
+    const result = await shippingAdminService.importPincodes(id, csv, staffActor(req));
     ok(res, result);
   },
 };

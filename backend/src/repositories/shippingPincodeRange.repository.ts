@@ -41,8 +41,11 @@ function holding(pincode: string): Prisma.ShippingPincodeRangeWhereInput {
 }
 
 export const shippingPincodeRangeRepository = {
-  findById(id: string): Promise<PincodeRangeWithZone | null> {
-    return prisma.shippingPincodeRange.findUnique({ where: { id }, include: withZone });
+  findById(
+    id: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<PincodeRangeWithZone | null> {
+    return client.shippingPincodeRange.findUnique({ where: { id }, include: withZone });
   },
 
   /** The zone a range may name: one that exists and was not deleted. */
@@ -90,8 +93,12 @@ export const shippingPincodeRangeRepository = {
     return pageResult(items, total, query);
   },
 
-  create(data: Prisma.ShippingPincodeRangeUncheckedCreateInput): Promise<PincodeRangeWithZone> {
-    return prisma.shippingPincodeRange.create({ data, include: withZone });
+  /** `client`: the write's own transaction, which also stores its audit row (A-128). */
+  create(
+    data: Prisma.ShippingPincodeRangeUncheckedCreateInput,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<PincodeRangeWithZone> {
+    return client.shippingPincodeRange.create({ data, include: withZone });
   },
 
   /** Optimistic: 409 STALE_RESOURCE when the range moved past `version` (repositories/versioned). */
@@ -99,14 +106,15 @@ export const shippingPincodeRangeRepository = {
     id: string,
     version: number,
     data: Prisma.ShippingPincodeRangeUncheckedUpdateManyInput,
+    client: Prisma.TransactionClient = prisma,
   ): Promise<PincodeRangeWithZone | null> {
-    await updateVersioned(prisma.shippingPincodeRange, 'ShippingPincodeRange', id, version, data);
-    return this.findById(id);
+    await updateVersioned(client.shippingPincodeRange, 'ShippingPincodeRange', id, version, data);
+    return this.findById(id, client);
   },
 
   /** Hard delete, as for the pincodes beside it; false when the range was already gone. */
-  async delete(id: string): Promise<boolean> {
-    const { count } = await prisma.shippingPincodeRange.deleteMany({ where: { id } });
+  async delete(id: string, client: Prisma.TransactionClient = prisma): Promise<boolean> {
+    const { count } = await client.shippingPincodeRange.deleteMany({ where: { id } });
     return count === 1;
   },
 };

@@ -1143,6 +1143,11 @@ function toRangeDto(row: PincodeRangeWithZone): ShippingPincodeRangeDto {
   };
 }
 
+/** UX-76 - a range is named by the pincodes it holds and its zone, as the admin's list shows it. */
+function rangeLabel(row: PincodeRangeWithZone): string {
+  return `${row.fromPincode}-${row.toPincode} (${row.zone.name})`;
+}
+
 /** A range belongs to a zone that exists: a deleted one would hold it where nothing reads it. */
 async function assertRangeZone(zoneId: string): Promise<void> {
   if (!(await shippingPincodeRangeRepository.findZone(zoneId))) {
@@ -1192,7 +1197,11 @@ export const shippingAdminService = {
     return pageResult(items, total, query);
   },
 
-  async createZone(input: ShippingZoneCreateInput): Promise<ShippingZone> {
+  /** A-128: each delivery write (money) commits with its audit row, in one transaction. */
+  async createZone(
+    input: ShippingZoneCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<ShippingZone> {
     const clash = await prisma.shippingZone.count({ where: { code: input.code } });
     if (clash > 0) {
       throw AppError.conflict('That zone code is already in use', {
@@ -1201,12 +1210,27 @@ export const shippingAdminService = {
       });
     }
 
-    const zone = await prisma.shippingZone.create({ data: input });
+    const zone = await runInTransaction(async (tx) => {
+      const created = await tx.shippingZone.create({ data: input });
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'ShippingZone',
+        entityId: created.id,
+        entityLabel: created.name,
+        actor,
+        meta: { code: created.code },
+      });
+      return created;
+    });
     await touchedCheckout();
     return zone;
   },
 
-  async updateZone(id: string, input: ShippingZoneUpdateInput): Promise<ShippingZone> {
+  async updateZone(
+    id: string,
+    input: ShippingZoneUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<ShippingZone> {
     const { version, ...rest } = input;
 
     const data: Record<string, unknown> = {};
@@ -1214,15 +1238,41 @@ export const shippingAdminService = {
       if (value !== undefined) data[key] = value;
     }
 
-    await updateVersioned(prisma.shippingZone, 'ShippingZone', id, version, data);
+    const zone = await runInTransaction(async (tx) => {
+      // The zone as this transaction found it (the version makes it the one replaced).
+      const before = await tx.shippingZone.findUnique({ where: { id } });
+      await updateVersioned(tx.shippingZone, 'ShippingZone', id, version, data);
+      const after = await tx.shippingZone.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'ShippingZone',
+        entityId: id,
+        entityLabel: after.name,
+        actor,
+        changes: before ? auditService.recordChanges(before, after) : null,
+      });
+      return after;
+    });
     await touchedCheckout();
-    return prisma.shippingZone.findUniqueOrThrow({ where: { id } });
+    return zone;
   },
 
-  async removeZone(id: string): Promise<void> {
-    await prisma.shippingZone.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+  /** A-128 (Appendix E): a zone's delete wrote no audit row at all. */
+  async removeZone(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    await runInTransaction(async (tx) => {
+      const zone = await tx.shippingZone.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'ShippingZone',
+        entityId: id,
+        entityLabel: zone.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: zone.code },
+      });
     });
     await touchedCheckout();
   },
@@ -1246,23 +1296,41 @@ export const shippingAdminService = {
     return pageResult(items, total, query);
   },
 
-  async createRate(input: ShippingRateCreateInput): Promise<ShippingRate> {
-    const rate = await prisma.shippingRate.create({
-      data: {
-        ...input,
-        minValue: input.minValue ?? null,
-        maxValue: input.maxValue ?? null,
-        perUnitPaise: input.perUnitPaise ?? null,
-        freeAbovePaise: input.freeAbovePaise ?? null,
-        etaMinDays: input.etaMinDays ?? null,
-        etaMaxDays: input.etaMaxDays ?? null,
-      },
+  async createRate(
+    input: ShippingRateCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<ShippingRate> {
+    const rate = await runInTransaction(async (tx) => {
+      const created = await tx.shippingRate.create({
+        data: {
+          ...input,
+          minValue: input.minValue ?? null,
+          maxValue: input.maxValue ?? null,
+          perUnitPaise: input.perUnitPaise ?? null,
+          freeAbovePaise: input.freeAbovePaise ?? null,
+          etaMinDays: input.etaMinDays ?? null,
+          etaMaxDays: input.etaMaxDays ?? null,
+        },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'ShippingRate',
+        entityId: created.id,
+        entityLabel: created.name,
+        actor,
+        meta: { zoneId: created.zoneId, method: created.method, basePaise: created.basePaise },
+      });
+      return created;
     });
     await touchedCheckout();
     return rate;
   },
 
-  async updateRate(id: string, input: ShippingRateUpdateInput): Promise<ShippingRate> {
+  async updateRate(
+    id: string,
+    input: ShippingRateUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<ShippingRate> {
     const stored = await prisma.shippingRate.findFirst({ where: { id, ...notDeleted } });
     if (!stored) throw AppError.notFound('Shipping rate not found', { id });
     assertRateBand(input, stored);
@@ -1273,15 +1341,41 @@ export const shippingAdminService = {
       if (value !== undefined) data[key] = value;
     }
 
-    await updateVersioned(prisma.shippingRate, 'ShippingRate', id, version, data);
+    const rate = await runInTransaction(async (tx) => {
+      // The rate as this transaction found it (the version makes it the one replaced).
+      const before = await tx.shippingRate.findUniqueOrThrow({ where: { id } });
+      await updateVersioned(tx.shippingRate, 'ShippingRate', id, version, data);
+      const after = await tx.shippingRate.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'ShippingRate',
+        entityId: id,
+        entityLabel: after.name,
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
+      return after;
+    });
     await touchedCheckout();
-    return prisma.shippingRate.findUniqueOrThrow({ where: { id } });
+    return rate;
   },
 
-  async removeRate(id: string): Promise<void> {
-    await prisma.shippingRate.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+  /** A-128 (Appendix E): a rate's delete wrote no audit row at all. */
+  async removeRate(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    await runInTransaction(async (tx) => {
+      const rate = await tx.shippingRate.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'ShippingRate',
+        entityId: id,
+        entityLabel: rate.name,
+        severity: 'WARNING',
+        actor,
+        meta: { zoneId: rate.zoneId, method: rate.method },
+      });
     });
     await touchedCheckout();
   },
@@ -1303,43 +1397,87 @@ export const shippingAdminService = {
     return pageResult(items, total, query);
   },
 
-  async createPincode(input: ShippingPincodeCreateInput) {
-    const row = await prisma.shippingPincode.upsert({
-      where: { pincode: input.pincode },
-      update: {
-        zoneId: input.zoneId,
-        city: input.city ?? null,
-        state: input.state ?? null,
-        stateCode: input.stateCode ?? null,
-        isServiceable: input.isServiceable,
-        codAvailable: input.codAvailable,
-        etaMinDays: input.etaMinDays ?? null,
-        etaMaxDays: input.etaMaxDays ?? null,
-      },
-      create: {
-        ...input,
-        city: input.city ?? null,
-        state: input.state ?? null,
-        stateCode: input.stateCode ?? null,
-        etaMinDays: input.etaMinDays ?? null,
-        etaMaxDays: input.etaMaxDays ?? null,
-      },
+  /** A-128 (Appendix E): a pincode's mapping wrote no audit row at all. */
+  async createPincode(input: ShippingPincodeCreateInput, actor: StatusActor = SYSTEM_ACTOR) {
+    const row = await runInTransaction(async (tx) => {
+      const before = await tx.shippingPincode.findUnique({ where: { pincode: input.pincode } });
+      const written = await tx.shippingPincode.upsert({
+        where: { pincode: input.pincode },
+        update: {
+          zoneId: input.zoneId,
+          city: input.city ?? null,
+          state: input.state ?? null,
+          stateCode: input.stateCode ?? null,
+          isServiceable: input.isServiceable,
+          codAvailable: input.codAvailable,
+          etaMinDays: input.etaMinDays ?? null,
+          etaMaxDays: input.etaMaxDays ?? null,
+        },
+        create: {
+          ...input,
+          city: input.city ?? null,
+          state: input.state ?? null,
+          stateCode: input.stateCode ?? null,
+          etaMinDays: input.etaMinDays ?? null,
+          etaMaxDays: input.etaMaxDays ?? null,
+        },
+      });
+      await auditService.recordActionIn(tx, {
+        action: before ? 'UPDATE' : 'CREATE',
+        entity: 'ShippingPincode',
+        entityId: written.id,
+        entityLabel: written.pincode,
+        actor,
+        changes: before ? auditService.recordChanges(before, written) : null,
+        meta: { zoneId: written.zoneId },
+      });
+      return written;
     });
     await touchedCheckout();
     return row;
   },
 
-  async removePincode(id: string): Promise<void> {
-    await prisma.shippingPincode.delete({ where: { id } });
+  /** A-128 (Appendix E): a pincode's removal wrote no audit row at all. */
+  async removePincode(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    await runInTransaction(async (tx) => {
+      const removed = await tx.shippingPincode.delete({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'ShippingPincode',
+        entityId: id,
+        entityLabel: removed.pincode,
+        severity: 'WARNING',
+        actor,
+        meta: { zoneId: removed.zoneId },
+      });
+    });
     await touchedCheckout();
   },
 
-  async createRange(input: ShippingPincodeRangeCreateInput): Promise<ShippingPincodeRangeDto> {
+  async createRange(
+    input: ShippingPincodeRangeCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<ShippingPincodeRangeDto> {
     await assertRangeZone(input.zoneId);
 
-    const row = await shippingPincodeRangeRepository.create({
-      ...input,
-      stateCode: input.stateCode ?? null,
+    const row = await runInTransaction(async (tx) => {
+      const created = await shippingPincodeRangeRepository.create(
+        { ...input, stateCode: input.stateCode ?? null },
+        tx,
+      );
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'ShippingPincodeRange',
+        entityId: created.id,
+        entityLabel: rangeLabel(created),
+        actor,
+        meta: {
+          zoneCode: created.zone.code,
+          fromPincode: created.fromPincode,
+          toPincode: created.toPincode,
+        },
+      });
+      return created;
     });
     await touchedCheckout();
     return toRangeDto(row);
@@ -1358,6 +1496,7 @@ export const shippingAdminService = {
   async updateRange(
     id: string,
     input: ShippingPincodeRangeUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<{ before: ShippingPincodeRangeDto; after: ShippingPincodeRangeDto }> {
     const current = await shippingPincodeRangeRepository.findById(id);
     if (!current) throw AppError.notFound('Pincode range not found', { id });
@@ -1380,28 +1519,71 @@ export const shippingAdminService = {
       if (value !== undefined) data[key] = value;
     }
 
-    const updated = await shippingPincodeRangeRepository.update(id, version, data);
-    if (!updated) throw AppError.notFound('Pincode range not found', { id });
+    const { replaced, updated } = await runInTransaction(async (tx) => {
+      // A-128: the range as this transaction found it (the version makes it the one replaced).
+      const found = await shippingPincodeRangeRepository.findById(id, tx);
+      const after = await shippingPincodeRangeRepository.update(id, version, data, tx);
+      if (!found || !after) throw AppError.notFound('Pincode range not found', { id });
+      const strip = (row: ShippingPincodeRangeDto) => ({
+        ...row,
+        updatedAt: undefined,
+        version: undefined,
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'ShippingPincodeRange',
+        entityId: id,
+        entityLabel: rangeLabel(after),
+        actor,
+        changes: auditService.diff(strip(toRangeDto(found)), strip(toRangeDto(after))),
+      });
+      return { replaced: found, updated: after };
+    });
 
     await touchedCheckout();
-    return { before: toRangeDto(current), after: toRangeDto(updated) };
+    return { before: toRangeDto(replaced), after: toRangeDto(updated) };
   },
 
-  /** A-152: hard-deleted, as pincodes are; the answer is the range as it was, for the audit row. */
-  async removeRange(id: string): Promise<ShippingPincodeRangeDto> {
-    const current = await shippingPincodeRangeRepository.findById(id);
-    if (!current || !(await shippingPincodeRangeRepository.delete(id))) {
-      throw AppError.notFound('Pincode range not found', { id });
-    }
+  /** A-152: hard-deleted, as pincodes are; the answer is the range as it was. */
+  async removeRange(
+    id: string,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<ShippingPincodeRangeDto> {
+    const current = await runInTransaction(async (tx) => {
+      const found = await shippingPincodeRangeRepository.findById(id, tx);
+      if (!found || !(await shippingPincodeRangeRepository.delete(id, tx))) {
+        throw AppError.notFound('Pincode range not found', { id });
+      }
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'ShippingPincodeRange',
+        entityId: id,
+        entityLabel: rangeLabel(found),
+        severity: 'WARNING',
+        actor,
+        meta: {
+          zoneCode: found.zone.code,
+          fromPincode: found.fromPincode,
+          toPincode: found.toPincode,
+          stateCode: found.stateCode,
+        },
+      });
+      return found;
+    });
 
     await touchedCheckout();
     return toRangeDto(current);
   },
 
-  /** CSV import: `pincode,city,state,stateCode,isServiceable,codAvailable,etaMinDays,etaMaxDays`. */
+  /**
+   * CSV import: `pincode,city,state,stateCode,isServiceable,codAvailable,etaMinDays,etaMaxDays`.
+   * A-128: the file is one transaction with the zone's IMPORT row, so it lands whole with its row
+   * or not at all.
+   */
   async importPincodes(
     zoneId: string,
     csv: string,
+    actor: StatusActor = SYSTEM_ACTOR,
   ): Promise<{ imported: number; skipped: number }> {
     const lines = csv.split(/\r?\n/).filter((line) => line.trim().length > 0);
     const header =
@@ -1414,32 +1596,47 @@ export const shippingAdminService = {
     let imported = 0;
     let skipped = 0;
 
-    for (const line of lines) {
-      const cells = line.split(',').map((cell) => cell.trim());
-      const pincode = cells[index('pincode')] ?? '';
+    await runInTransaction(async (tx) => {
+      for (const line of lines) {
+        const cells = line.split(',').map((cell) => cell.trim());
+        const pincode = cells[index('pincode')] ?? '';
 
-      if (!/^[1-9][0-9]{5}$/.test(pincode)) {
-        skipped += 1;
-        continue;
+        if (!/^[1-9][0-9]{5}$/.test(pincode)) {
+          skipped += 1;
+          continue;
+        }
+
+        await tx.shippingPincode.upsert({
+          where: { pincode },
+          update: { zoneId },
+          create: {
+            zoneId,
+            pincode,
+            city: cells[index('city')] || null,
+            state: cells[index('state')] || null,
+            stateCode: cells[index('stateCode')] || null,
+            isServiceable: cells[index('isServiceable')] !== 'false',
+            codAvailable: cells[index('codAvailable')] === 'true',
+            etaMinDays: Number(cells[index('etaMinDays')]) || null,
+            etaMaxDays: Number(cells[index('etaMaxDays')]) || null,
+          },
+        });
+        imported += 1;
       }
-
-      await prisma.shippingPincode.upsert({
-        where: { pincode },
-        update: { zoneId },
-        create: {
-          zoneId,
-          pincode,
-          city: cells[index('city')] || null,
-          state: cells[index('state')] || null,
-          stateCode: cells[index('stateCode')] || null,
-          isServiceable: cells[index('isServiceable')] !== 'false',
-          codAvailable: cells[index('codAvailable')] === 'true',
-          etaMinDays: Number(cells[index('etaMinDays')]) || null,
-          etaMaxDays: Number(cells[index('etaMaxDays')]) || null,
-        },
+      const zone = await tx.shippingZone.findUnique({
+        where: { id: zoneId },
+        select: { name: true },
       });
-      imported += 1;
-    }
+      await auditService.recordActionIn(tx, {
+        action: 'IMPORT',
+        entity: 'ShippingPincode',
+        entityId: zoneId,
+        entityLabel: zone?.name ?? null,
+        severity: 'WARNING',
+        actor,
+        meta: { imported, skipped },
+      });
+    });
 
     await touchedCheckout();
     return { imported, skipped };
