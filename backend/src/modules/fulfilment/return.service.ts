@@ -135,6 +135,7 @@ async function stepIn(
   await auditService.recordStatusChangeIn(tx, {
     entity: 'ReturnRequest',
     entityId: request.id,
+    entityLabel: request.returnNumber,
     from,
     to,
     actor,
@@ -650,6 +651,7 @@ export const returnService = {
         action: 'CREATE',
         entity: 'ReturnRequest',
         entityId: request.id,
+        entityLabel: returnNumber,
         actor,
         ...(goodwill ? { severity: 'WARNING' as const } : {}),
         meta: {
@@ -845,6 +847,7 @@ export const returnService = {
         action: 'UPDATE',
         entity: 'ReturnRequest',
         entityId: request.id,
+        entityLabel: returnNumber,
         actor,
         changes: { before, after },
         meta: { returnNumber, orderId: request.orderId },
@@ -962,6 +965,7 @@ export const returnService = {
       await auditService.recordStatusChangeIn(tx, {
         entity: 'ReturnRequest',
         entityId: request.id,
+        entityLabel: returnNumber,
         from: status,
         to: 'COMPLETING',
         actor,

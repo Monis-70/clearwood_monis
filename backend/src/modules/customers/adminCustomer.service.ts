@@ -33,6 +33,7 @@ import { AppError } from '../../utils/AppError';
 import { jsonColumn } from '../../utils/jsonColumn';
 import { auditService } from '../auth/audit.service';
 import { signInThrottleService } from '../auth/signInThrottle.service';
+import { maskRecipient } from '../notifications/maskRecipient';
 
 /**
  * AG-1 - customers in the admin: find, view, block and unblock.
@@ -40,6 +41,12 @@ import { signInThrottleService } from '../auth/signInThrottle.service';
  * Blocking takes effect at once: the auth guard refuses a BLOCKED account on every call (401
  * ACCOUNT_DISABLED) whatever token it holds, and the refresh tokens are revoked with the change.
  */
+
+/** UX-76 - a customer in an audit row: their masked email, else their masked phone (A-231). */
+function customerLabel(customer: Pick<Customer, 'email' | 'phone'>): string | null {
+  const contact = customer.email ?? customer.phone;
+  return contact ? maskRecipient(contact) : null;
+}
 
 function toSummary(customer: Customer): AdminCustomerSummaryDto {
   return {
@@ -256,6 +263,8 @@ export const adminCustomerService = {
           action: 'UPDATE',
           entity: 'Customer',
           entityId: id,
+          // UX-76: the customer as the audit log shows people (A-231).
+          entityLabel: customerLabel(before),
           severity: input.status === 'BLOCKED' ? 'CRITICAL' : 'NOTICE',
           changes: auditService.diff({ status: before.status }, { status: input.status }),
           meta: { reason: input.reason, refreshTokensRevoked },

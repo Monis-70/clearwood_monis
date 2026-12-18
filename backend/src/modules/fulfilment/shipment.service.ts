@@ -1470,6 +1470,7 @@ export const shipmentService = {
     await auditService.recordStatusChangeIn(tx, {
       entity: 'Shipment',
       entityId: shipment.id,
+      entityLabel: shipment.shipmentNumber,
       from,
       to,
       actor: move.actor,

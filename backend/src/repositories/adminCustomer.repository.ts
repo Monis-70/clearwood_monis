@@ -20,6 +20,7 @@ import type {
 
 import { prisma } from '../config/prisma';
 
+import { auditLogRepository } from './auditLog.repository';
 import { batchAfter, notDeleted, pageResult, skipTake, type PageResult } from './helpers';
 import { refuseVersionMiss } from './versioned';
 
@@ -320,7 +321,7 @@ export const adminCustomerRepository = {
             ).count
           : 0;
 
-      await tx.auditLog.create({ data: audit(revoked) });
+      await auditLogRepository.create(audit(revoked), tx);
       return revoked;
     });
   },

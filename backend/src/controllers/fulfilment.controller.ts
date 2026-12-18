@@ -180,9 +180,27 @@ export const adminShipmentController = {
     ok(res, shipmentService.toDto(shipment));
   },
 
+  /**
+   * A-128: a poll of the courier, whose moves are the courier's (their rows are SYSTEM's): the
+   * poll is audited as the other runs are, its row before it asks (none, no poll), its outcome
+   * after, naming who asked.
+   */
   async sync(req: Request, res: Response): Promise<void> {
     const { shipmentNumber } = req.params as { shipmentNumber: string };
-    ok(res, shipmentService.toDto(await trackingService.sync(shipmentNumber)));
+    const { id } = await shipmentService.getByNumber(shipmentNumber);
+    const synced = await auditService.attempt(
+      req,
+      {
+        action: 'UPDATE',
+        entity: 'Shipment',
+        entityId: id,
+        entityLabel: shipmentNumber,
+        meta: { run: 'shipment.sync' },
+      },
+      () => trackingService.sync(shipmentNumber),
+      (shipment) => ({ status: shipment.status }),
+    );
+    ok(res, shipmentService.toDto(synced));
   },
 
   async cancel(req: Request, res: Response): Promise<void> {

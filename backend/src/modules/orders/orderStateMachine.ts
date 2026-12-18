@@ -340,6 +340,7 @@ export const orderStateMachine = {
     await auditService.recordStatusChangeIn(tx, {
       entity: 'Order',
       entityId: order.id,
+      entityLabel: order.orderNumber,
       from,
       to,
       actor: context,

@@ -12,6 +12,7 @@ import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
 import { payment as paymentDriver } from '../src/container';
 import { ProviderCallError, type MockPaymentDriver } from '../src/drivers/payment';
+import type { MockShippingDriver } from '../src/drivers/shipping';
 import { runInTransaction } from '../src/events/outbox';
 import { cartCleanupJob } from '../src/jobs/definitions';
 import { popularityRecomputeJob } from '../src/jobs/popularity.job';
@@ -22,14 +23,18 @@ import { tokenService } from '../src/modules/auth/token.service';
 import { importService } from '../src/modules/catalog-admin/import-export/import.service';
 import { productAdminService } from '../src/modules/catalog-admin/product.admin.service';
 import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
+import { providerGateway } from '../src/modules/fulfilment/providerGateway.service';
+import { returnService } from '../src/modules/fulfilment/return.service';
 import { shipmentService } from '../src/modules/fulfilment/shipment.service';
 import { trackingService } from '../src/modules/fulfilment/tracking.service';
 import { mediaService } from '../src/modules/media/media.service';
 import { mediaFolderService } from '../src/modules/media/mediaFolder.service';
 import { maskRecipient } from '../src/modules/notifications/maskRecipient';
+import { orderStateMachine } from '../src/modules/orders/orderStateMachine';
 import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
 import { searchAdminService } from '../src/modules/storefront/searchAdmin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
+import { orderRepository } from '../src/repositories/order.repository';
 import {
   pickupLocationRepository,
   shippingProviderRepository,
@@ -38,6 +43,7 @@ import { deviceLabelFrom } from '../src/utils/deviceLabel';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
 import { placeAndPayOrder } from './helpers/paidOrder';
+import { mountedRoutes } from './helpers/routes';
 import { setStockForProduct } from './helpers/stock';
 
 /**
@@ -102,6 +108,11 @@ interface WriteCase<C> {
    * reports each item (a bulk action) answers 200 with the item failed, and changes nothing.
    */
   refusedStatus?: number;
+  /**
+   * Why the refusal is not tried for this write: a call the courier already acted on is journalled
+   * and never sent again (BC-72), so the same write cannot follow it. Its row is still asserted.
+   */
+  skipRefusal?: string;
   probe: (ctx: C) => Promise<unknown>;
   row: {
     action: string;
@@ -143,18 +154,20 @@ async function runWriteCase<C>(spec: WriteCase<C>): Promise<void> {
   const ctx = await spec.setup();
   const before = await spec.probe(ctx);
 
-  const refusal = vi
-    .spyOn(auditLogRepository, 'create')
-    .mockRejectedValue(new Error('audit table offline'));
-  const refused = await spec.send(ctx);
-  refusal.mockRestore();
+  if (!spec.skipRefusal) {
+    const refusal = vi
+      .spyOn(auditLogRepository, 'create')
+      .mockRejectedValue(new Error('audit table offline'));
+    const refused = await spec.send(ctx);
+    refusal.mockRestore();
 
-  if (spec.refusedStatus === undefined) {
-    expect(refused.status, bodyOf(refused)).toBeGreaterThanOrEqual(500);
-  } else {
-    expect(refused.status, bodyOf(refused)).toBe(spec.refusedStatus);
+    if (spec.refusedStatus === undefined) {
+      expect(refused.status, bodyOf(refused)).toBeGreaterThanOrEqual(500);
+    } else {
+      expect(refused.status, bodyOf(refused)).toBe(spec.refusedStatus);
+    }
+    expect(await spec.probe(ctx)).toEqual(before);
   }
-  expect(await spec.probe(ctx)).toEqual(before);
 
   const answer = await spec.send(ctx);
   expect(answer.status, bodyOf(answer)).toBe(spec.status ?? 200);
@@ -2888,8 +2901,9 @@ function jobWrites(): TableEntry[] {
   return [
     writeCase({
       route: 'POST /api/v1/admin/jobs',
-      setup: async () => ({ kind: 'collections.evaluate-all' }),
-      send: ({ kind }) => as.post('/jobs', { kind }),
+      // A rebuild of the brands' search documents: nothing else in this file queues one.
+      setup: async () => ({ kind: 'search.reindex', options: { entityType: 'BRAND', full: true } }),
+      send: ({ kind, options }) => as.post('/jobs', { kind, options }),
       status: 202,
       probe: ({ kind }) => jobsOf(kind),
       row: {
@@ -3479,6 +3493,390 @@ function selfServiceWrites(): TableEntry[] {
   ];
 }
 
+/* --------------------------- orders, returns, parcels and documents: in their transactions already */
+
+const enc = (value: string): string => encodeURIComponent(value);
+
+/** Walks a paid order to DELIVERED (as returns-admin does), the state goods come back from. */
+async function deliveredOrder() {
+  const order = await paidOrder();
+  for (const status of ['PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'DELIVERED'] as const) {
+    const current = await orderRepository.findById(order.orderId);
+    await orderStateMachine.transition(current!, status, {
+      actorType: 'SYSTEM',
+      note: 'audit fixture',
+    });
+  }
+  return order;
+}
+
+/** A return of one unit of a delivered order, raised by staff, walked to `to`. */
+async function returnAt(to: 'REQUESTED' | 'APPROVED' | 'RECEIVED' | 'INSPECTED') {
+  const order = await deliveredOrder();
+  const raised = await returnService.create(
+    order.orderNumber,
+    {
+      items: [{ orderItemId: order.itemId, qty: 1 }],
+      reason: 'DEFECTIVE',
+      resolution: 'REFUND',
+      isExchange: false,
+    },
+    STAFF,
+  );
+  const { returnNumber } = raised;
+  const itemId = raised.items[0]!.id;
+  if (to !== 'REQUESTED') {
+    await returnService.approve(returnNumber, { schedulePickup: false }, STAFF);
+  }
+  if (to === 'RECEIVED' || to === 'INSPECTED')
+    await returnService.markReceived(returnNumber, STAFF);
+  if (to === 'INSPECTED') {
+    await returnService.inspect(
+      returnNumber,
+      {
+        items: [{ returnItemId: itemId, qtyReceived: 1, condition: 'RESELLABLE', restock: false }],
+        refundNow: false,
+      },
+      STAFF,
+    );
+  }
+  return { orderId: order.orderId, id: raised.id, returnNumber, itemId };
+}
+
+const returnState = (id: string) =>
+  prisma.returnRequest.findUniqueOrThrow({
+    where: { id },
+    select: { status: true, pickupBy: true },
+  });
+
+/** A parcel of a paid order with the MOCK courier, booked (AWB) unless `draftOnly`. */
+async function mockParcel(draftOnly = false) {
+  await fulfilmentReady();
+  const order = await paidOrder();
+  const draft = await shipmentService.create(
+    order.orderNumber,
+    { manual: false, providerCode: 'MOCK' },
+    STAFF,
+  );
+  if (!draftOnly) await shipmentService.assignAwb(draft.shipmentNumber, { courierId: '11' }, STAFF);
+  const parcel = await prisma.shipment.findUniqueOrThrow({ where: { id: draft.id } });
+  return {
+    id: parcel.id,
+    shipmentNumber: parcel.shipmentNumber,
+    provider: parcel.providerShipmentId,
+  };
+}
+
+const parcelState = (id: string) =>
+  prisma.shipment.findUniqueOrThrow({
+    where: { id },
+    select: { status: true, awbNumber: true, lastSyncedAt: true },
+  });
+
+function orderFlowWrites(): TableEntry[] {
+  const orderStatus = (id: string) =>
+    prisma.order.findUniqueOrThrow({ where: { id }, select: { status: true } });
+
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/orders/{id}/status',
+      setup: () => paidOrder(),
+      send: ({ orderId }) => as.post(`/orders/${orderId}/status`, { status: 'PROCESSING' }),
+      probe: ({ orderId }) => orderStatus(orderId),
+      row: {
+        action: 'UPDATE',
+        entity: 'Order',
+        id: ({ orderId }) => orderId,
+        label: ({ orderNumber }) => orderNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/orders/{id}/cancel',
+      setup: () => paidOrder(),
+      send: ({ orderId }) =>
+        as.post(`/orders/${orderId}/cancel`, {
+          reason: 'CUSTOMER_REQUEST',
+          note: 'Rang to cancel',
+        }),
+      probe: ({ orderId }) => orderStatus(orderId),
+      row: {
+        action: 'UPDATE',
+        entity: 'Order',
+        id: ({ orderId }) => orderId,
+        label: ({ orderNumber }) => orderNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/orders/{orderNumber}/documents/invoice',
+      setup: () => paidOrder(),
+      send: ({ orderNumber }) => as.post(`/orders/${enc(orderNumber)}/documents/invoice`),
+      status: 201,
+      probe: ({ orderId }) => prisma.orderDocument.count({ where: { orderId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'OrderDocument',
+        id: (_ctx, data) => String(data.id),
+        label: (_ctx, data) => String(data.documentNumber),
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/refunds/{id}/credit-note',
+      setup: async () => {
+        const refund = await approvedRefund();
+        expectOk(await as.post(`/orders/${enc(refund.order.orderNumber)}/documents/invoice`), 201);
+        expectOk(await as.post(`/refunds/${refund.id}/execute`, {}));
+        return refund;
+      },
+      send: ({ id }) => as.post(`/refunds/${id}/credit-note`),
+      status: 201,
+      probe: ({ order }) => prisma.orderDocument.count({ where: { orderId: order.orderId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'OrderDocument',
+        id: (_ctx, data) => String(data.id),
+        label: (_ctx, data) => String(data.documentNumber),
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/customers/{id}/status',
+      setup: async () => {
+        const email = staffEmail().replace('@clearwood.local', '@example.com');
+        const customer = await prisma.customer.create({ data: { email, name: 'Audit Shopper' } });
+        return { id: customer.id, version: customer.version, label: maskRecipient(email) };
+      },
+      send: ({ id, version }) =>
+        as.post(`/customers/${id}/status`, {
+          status: 'BLOCKED',
+          reason: 'Card testing from this account',
+          version,
+        }),
+      probe: ({ id }) =>
+        prisma.customer.findUniqueOrThrow({ where: { id }, select: { status: true } }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Customer',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/orders/{orderNumber}/returns',
+      setup: () => deliveredOrder(),
+      send: ({ orderNumber, itemId }) =>
+        as
+          .post(`/orders/${enc(orderNumber)}/returns`, {
+            reason: 'DEFECTIVE',
+            items: [{ orderItemId: itemId, qty: 1 }],
+          })
+          .set('Idempotency-Key', `audit-${TAG}-${(sequence += 1)}`),
+      status: 201,
+      probe: ({ orderId }) => prisma.returnRequest.count({ where: { orderId } }),
+      row: {
+        action: 'CREATE',
+        entity: 'ReturnRequest',
+        id: (_ctx, data) => String(data.id),
+        label: (_ctx, data) => String(data.returnNumber),
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/returns/{returnNumber}/approve',
+      setup: () => returnAt('REQUESTED'),
+      send: ({ returnNumber }) =>
+        as.post(`/returns/${enc(returnNumber)}/approve`, { schedulePickup: false }),
+      probe: ({ id }) => returnState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'ReturnRequest',
+        id: ({ id }) => id,
+        label: ({ returnNumber }) => returnNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/returns/{returnNumber}/reject',
+      setup: () => returnAt('REQUESTED'),
+      send: ({ returnNumber }) =>
+        as.post(`/returns/${enc(returnNumber)}/reject`, { reason: 'Damage from use' }),
+      probe: ({ id }) => returnState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'ReturnRequest',
+        id: ({ id }) => id,
+        label: ({ returnNumber }) => returnNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/returns/{returnNumber}/cancel',
+      setup: () => returnAt('APPROVED'),
+      send: ({ returnNumber }) =>
+        as.post(`/returns/${enc(returnNumber)}/cancel`, { note: 'Keeping the bench' }),
+      probe: ({ id }) => returnState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'ReturnRequest',
+        id: ({ id }) => id,
+        label: ({ returnNumber }) => returnNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/returns/{returnNumber}/pickup',
+      setup: () => returnAt('APPROVED'),
+      send: ({ returnNumber }) =>
+        as.post(`/returns/${enc(returnNumber)}/pickup`, {
+          pickupBy: 'Our van',
+          pickupAt: '2031-01-15',
+        }),
+      probe: ({ id }) => returnState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'ReturnRequest',
+        id: ({ id }) => id,
+        label: ({ returnNumber }) => returnNumber,
+        changed: ['pickupBy'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/returns/{returnNumber}/receive',
+      setup: () => returnAt('APPROVED'),
+      send: ({ returnNumber }) => as.post(`/returns/${enc(returnNumber)}/receive`),
+      probe: ({ id }) => returnState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'ReturnRequest',
+        id: ({ id }) => id,
+        label: ({ returnNumber }) => returnNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/returns/{returnNumber}/inspect',
+      setup: () => returnAt('RECEIVED'),
+      send: ({ returnNumber, itemId }) =>
+        as.post(`/returns/${enc(returnNumber)}/inspect`, {
+          items: [{ returnItemId: itemId, qtyReceived: 1, condition: 'RESELLABLE' }],
+        }),
+      probe: ({ id }) => returnState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'ReturnRequest',
+        id: ({ id }) => id,
+        label: ({ returnNumber }) => returnNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/returns/{returnNumber}/complete',
+      setup: () => returnAt('INSPECTED'),
+      send: ({ returnNumber }) => as.post(`/returns/${enc(returnNumber)}/complete`),
+      probe: ({ id }) => returnState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'ReturnRequest',
+        id: ({ id }) => id,
+        label: ({ returnNumber }) => returnNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/shipments/{shipmentNumber}/awb',
+      setup: () => mockParcel(true),
+      send: ({ shipmentNumber }) =>
+        as.post(`/shipments/${enc(shipmentNumber)}/awb`, { courierId: '11' }),
+      probe: ({ id }) => parcelState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Shipment',
+        id: ({ id }) => id,
+        label: ({ shipmentNumber }) => shipmentNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/shipments/{shipmentNumber}/cancel',
+      setup: () => mockParcel(true),
+      send: ({ shipmentNumber }) =>
+        as.post(`/shipments/${enc(shipmentNumber)}/cancel`, { reason: 'Packed the wrong colour' }),
+      probe: ({ id }) => parcelState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Shipment',
+        id: ({ id }) => id,
+        label: ({ shipmentNumber }) => shipmentNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/shipments/{shipmentNumber}/pickup',
+      setup: () => mockParcel(),
+      send: ({ shipmentNumber }) =>
+        as.post(`/shipments/${enc(shipmentNumber)}/pickup`, { pickupDate: '2031-01-15' }),
+      skipRefusal:
+        'the courier books the pickup before the move commits: a refused move leaves a journalled ' +
+        'booking that is reconciled, never booked again (BC-72)',
+      probe: ({ id }) => parcelState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Shipment',
+        id: ({ id }) => id,
+        label: ({ shipmentNumber }) => shipmentNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/shipments/{shipmentNumber}/status',
+      setup: async () => {
+        await fulfilmentReady();
+        const order = await paidOrder();
+        const parcel = await shipmentService.create(order.orderNumber, { manual: true }, STAFF);
+        await shipmentService.assignAwb(
+          parcel.shipmentNumber,
+          { manualAwb: `AUD-${TAG}-${(sequence += 1)}`, manualCourierName: 'Own truck' },
+          STAFF,
+        );
+        return { id: parcel.id, shipmentNumber: parcel.shipmentNumber };
+      },
+      send: ({ shipmentNumber }) =>
+        as.post(`/shipments/${enc(shipmentNumber)}/status`, { status: 'PICKED_UP' }),
+      probe: ({ id }) => parcelState(id),
+      row: {
+        action: 'UPDATE',
+        entity: 'Shipment',
+        id: ({ id }) => id,
+        label: ({ shipmentNumber }) => shipmentNumber,
+        changed: ['status'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/shipments/{shipmentNumber}/sync',
+      setup: async () => {
+        const parcel = await mockParcel();
+        const { driver } = await providerGateway.resolve('MOCK');
+        (driver as MockShippingDriver).advance(parcel.provider!, 'PICKED_UP');
+        return parcel;
+      },
+      send: ({ shipmentNumber }) => as.post(`/shipments/${enc(shipmentNumber)}/sync`),
+      // With the audit table refusing, the courier is never asked: no scan, no move.
+      probe: async ({ id }) => ({
+        status: (await parcelState(id)).status,
+        scans: await prisma.shipmentEvent.count({
+          where: { shipmentId: id, source: 'PROVIDER_POLL' },
+        }),
+      }),
+      row: {
+        action: 'UPDATE',
+        entity: 'Shipment',
+        id: ({ id }) => id,
+        label: ({ shipmentNumber }) => shipmentNumber,
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -3505,6 +3903,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...cartWrites(),
   ...staffWrites(),
   ...selfServiceWrites(),
+  ...orderFlowWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {
@@ -3514,6 +3913,68 @@ describe('every admin write commits with its audit row (A-128, S1)', () => {
       await entry.run();
     },
   );
+});
+
+/* --------------------------------------------- G1: the table covers the whole route inventory */
+
+const READ_ONLY = 'read-only: it computes an answer and writes nothing';
+const SIGN_IN =
+  'sign-in: its rows (LOGIN, LOGIN_FAILED, TOKEN_REUSE_DETECTED) are the attempt’s own, written ' +
+  'whatever it answers, and a lost one is logged with its request id (A-023)';
+
+/** Admin writes with no case in the table, each with why (A-128). Every other one has a case. */
+const NOT_IN_THE_TABLE: Readonly<Record<string, string>> = {
+  'POST /api/v1/admin/catalog/products/{id}/variants/matrix/preview': READ_ONLY,
+  'POST /api/v1/admin/collections/rules/preview': READ_ONLY,
+  'POST /api/v1/admin/orders/{orderNumber}/refunds/preview': READ_ONLY,
+  'POST /api/v1/admin/payments/split-simulate': READ_ONLY,
+  'POST /api/v1/admin/pricing/discount-rules/evaluate': READ_ONLY,
+  'POST /api/v1/admin/pricing/simulate': READ_ONLY,
+  'POST /api/v1/admin/auth/login': SIGN_IN,
+  'POST /api/v1/admin/auth/refresh': SIGN_IN,
+  'POST /api/v1/admin/media/presign':
+    'the S3 driver alone presigns (501 on the local driver this file runs): its row, written ' +
+    'before the URL is handed out, is proven in tests/audit-presign.test.ts',
+  'POST /api/v1/admin/orders/{id}/cod-collected':
+    'not needed: owner decision O1 (no cash on delivery) - its row stays as it is, written ' +
+    'after the collection',
+};
+
+/**
+ * The CMS modules (pages, blocks, banners, announcements, FAQs, help, stores, testimonials,
+ * navigation, content settings, the sitemap rebuild) are the Part G sweep's (p45-sweepg) while it
+ * moves their status writes into compare-and-sets with their rows; their table cases are the CMS
+ * follow-up, after p45-sweepg.
+ */
+const CMS_FOLLOW_UP = /^(POST|PUT|PATCH|DELETE) \/api\/v1\/admin\/(cms|navigation|content|seo)\//;
+
+describe('the table covers every admin write the route inventory lists (A-128, G1)', () => {
+  const writes = mountedRoutes(app).filter((route) =>
+    /^(POST|PUT|PATCH|DELETE) \/api\/v1\/admin\//.test(route),
+  );
+  const cased = new Set(ADMIN_WRITES.map((entry) => entry.route));
+
+  it('has a case, or a reason in the allow-list, for each one', () => {
+    // G1: an empty inventory or table would prove nothing.
+    expect(writes.length).toBeGreaterThan(200);
+    expect(cased.size).toBeGreaterThan(150);
+
+    const uncovered = writes.filter(
+      (route) => !cased.has(route) && !NOT_IN_THE_TABLE[route] && !CMS_FOLLOW_UP.test(route),
+    );
+    expect(uncovered, 'admin writes with no case and no reason').toEqual([]);
+  });
+
+  it('names only routes the app mounts, each once: a case or a reason, never both', () => {
+    expect([...cased].filter((route) => !writes.includes(route))).toEqual([]);
+    expect(ADMIN_WRITES).toHaveLength(cased.size);
+    expect(
+      Object.keys(NOT_IN_THE_TABLE).filter(
+        (route) => !writes.includes(route) || cased.has(route) || CMS_FOLLOW_UP.test(route),
+      ),
+    ).toEqual([]);
+    expect([...cased].filter((route) => CMS_FOLLOW_UP.test(route))).toEqual([]);
+  });
 });
 
 /* ------------------------------------------ UX-76: a deleted record's History keeps its name */
