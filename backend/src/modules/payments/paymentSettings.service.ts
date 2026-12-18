@@ -13,6 +13,7 @@ import { cache, payment as paymentDriver } from '../../container';
 import { settingRepository } from '../../repositories/setting.repository';
 import { settingService } from '../../services/setting.service';
 import { AppError } from '../../utils/AppError';
+import { SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 
 import { DEFAULT_COD_CAPS, DEFAULT_COD_COLLECTION_ALERT_DAYS } from './paymentDefaults';
 
@@ -223,8 +224,14 @@ export const paymentSettingsService = {
     return cache.wrap(CACHE_KEY, TTL_SECONDS, load);
   },
 
-  /** Every field given is written together; the answer is what checkout now reads. */
-  async update(input: PaymentSettingsInput): Promise<PaymentSettingsDto> {
+  /**
+   * Every field given is written together; the answer is what checkout now reads. `actor`
+   * (A-128): who the audit row the save commits with names.
+   */
+  async update(
+    input: PaymentSettingsInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<PaymentSettingsDto> {
     if (input.autoConfirmCod === false) {
       throw new AppError(
         422,
@@ -261,8 +268,16 @@ export const paymentSettingsService = {
 
     if (rows.length > 0) {
       // A-146: the rows, and the outbox row that drops the whole settings namespace (this cache
-      // and the public map the storefront reads) and tells the storefront, commit together.
-      await settingService.write('payment', rows);
+      // and the public map the storefront reads) and tells the storefront, commit together, with
+      // the save's audit row and the values it replaced (A-128).
+      await settingService.write('payment', rows, [], [], {
+        actor,
+        action: 'UPDATE',
+        entity: 'AppSetting',
+        entityId: 'payment',
+        entityLabel: 'Payment settings',
+        severity: 'CRITICAL',
+      });
     }
 
     return this.read();

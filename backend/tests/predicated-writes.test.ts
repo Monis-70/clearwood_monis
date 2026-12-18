@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
+import type { Prisma } from '@prisma/client';
 import request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -263,14 +264,16 @@ describe('two edits of one payout row from the same version: one lands (A-164)',
    * Holds each of the first two reads of the row until both have happened, so both edits check
    * the same version before either writes: the race is real every time, not when timing allows.
    */
-  function bothReadFirst(repository: { findById(id: string): Promise<unknown> }) {
+  function bothReadFirst(repository: {
+    findById(id: string, client?: Prisma.TransactionClient): Promise<unknown>;
+  }) {
     const real = repository.findById.bind(repository);
     let arrived = 0;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
 
-    vi.spyOn(repository, 'findById').mockImplementation(async (id: string) => {
-      const row = await real(id);
+    vi.spyOn(repository, 'findById').mockImplementation(async (id, client) => {
+      const row = await real(id, client);
       if (arrived < 2) {
         arrived += 1;
         if (arrived === 2) release();

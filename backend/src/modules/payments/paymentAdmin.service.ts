@@ -31,6 +31,7 @@ import type {
 } from '@shared/types/order';
 
 import { env } from '../../config/env';
+import { runInTransaction } from '../../events/outbox';
 import type { CappedRows, PageResult } from '../../repositories/helpers';
 import { orderRepository, stockReservationRepository } from '../../repositories/order.repository';
 import { outboxRepository } from '../../repositories/outbox.repository';
@@ -42,7 +43,9 @@ import {
   transferReversalRepository,
   webhookEventRepository,
 } from '../../repositories/payment.repository';
+import { rowLockRepository } from '../../repositories/rowLock.repository';
 import { AppError } from '../../utils/AppError';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { otpService } from '../auth/otp.service';
 import { rbacService, type ResolvedPermissions } from '../auth/rbac.service';
 import { signInThrottleService } from '../auth/signInThrottle.service';
@@ -159,7 +162,10 @@ export const paymentAdminService = {
     return { ...page, items: page.items.map(toAccountDto) };
   },
 
-  async createAccount(input: SplitAccountCreateInput): Promise<SplitAccountDto> {
+  async createAccount(
+    input: SplitAccountCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<SplitAccountDto> {
     const existing = await splitAccountRepository.findByKey(input.key);
     if (existing) {
       throw AppError.conflict(`A split account with the key ${input.key} already exists`, {
@@ -167,13 +173,30 @@ export const paymentAdminService = {
       });
     }
 
-    const created = await splitAccountRepository.create(input);
-    if (input.isPrimary) await splitAccountRepository.setPrimary(created.id);
+    // A-128: the account, the primary flag it may take over and its audit row commit together.
+    const created = await runInTransaction(async (tx) => {
+      const row = await splitAccountRepository.create(input, tx);
+      if (input.isPrimary) await splitAccountRepository.setPrimary(row.id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'SplitAccount',
+        entityId: row.id,
+        entityLabel: row.name,
+        severity: 'CRITICAL',
+        actor,
+        meta: { key: row.key },
+      });
+      return row;
+    });
 
     return toAccountDto((await splitAccountRepository.findById(created.id))!);
   },
 
-  async updateAccount(id: string, input: SplitAccountUpdateInput): Promise<SplitAccountDto> {
+  async updateAccount(
+    id: string,
+    input: SplitAccountUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<SplitAccountDto> {
     const existing = await splitAccountRepository.findById(id);
     if (!existing) throw AppError.notFound('Split account not found', { id });
 
@@ -185,20 +208,39 @@ export const paymentAdminService = {
     }
 
     const { version, isPrimary, ...rest } = input;
-    if (version === undefined) {
-      await splitAccountRepository.update(id, rest);
-    } else if (!(await splitAccountRepository.updateFromVersion(id, version, rest))) {
-      // A-164 - another edit from the same version landed between the check above and this write.
-      const current = await splitAccountRepository.findById(id);
-      throw new AppError(409, 'STALE_RESOURCE', 'Somebody else changed this account — reload', {
-        expected: version,
-        actual: current?.version ?? null,
+    // A-128: the edit and its audit row commit together; the account is read under its row lock,
+    // so the `changes` are exactly what the edit replaced.
+    const updated = await runInTransaction(async (tx) => {
+      await rowLockRepository.lock(tx, 'SplitAccount', id);
+      const before = await splitAccountRepository.findById(id, tx);
+      if (!before) throw AppError.notFound('Split account not found', { id });
+
+      if (version === undefined) {
+        await splitAccountRepository.update(id, rest, tx);
+      } else if (!(await splitAccountRepository.updateFromVersion(id, version, rest, tx))) {
+        // A-164 - another edit from the same version landed between the check above and this write.
+        throw new AppError(409, 'STALE_RESOURCE', 'Somebody else changed this account — reload', {
+          expected: version,
+          actual: before.version,
+        });
+      }
+      if (isPrimary) await splitAccountRepository.setPrimary(id, tx);
+
+      const after = (await splitAccountRepository.findById(id, tx))!;
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'SplitAccount',
+        entityId: id,
+        entityLabel: after.name,
+        severity: 'CRITICAL',
+        actor,
+        changes: auditService.recordChanges(before, after),
+        meta: { key: after.key },
       });
-    }
+      return after;
+    });
 
-    if (isPrimary) await splitAccountRepository.setPrimary(id);
-
-    return toAccountDto((await splitAccountRepository.findById(id))!);
+    return toAccountDto(updated);
   },
 
   /* ------------------------------------------------------------ rules */
@@ -208,7 +250,10 @@ export const paymentAdminService = {
     return { ...page, items: page.items.map(toRuleDto) };
   },
 
-  async createRule(input: SplitRuleCreateInput): Promise<SplitRuleDto> {
+  async createRule(
+    input: SplitRuleCreateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<SplitRuleDto> {
     await this.assertRecipientExists(input.recipientKey);
     await splitService.assertSingleRemainder(input.mode, input.isActive);
 
@@ -219,23 +264,43 @@ export const paymentAdminService = {
       });
     }
 
-    return toRuleDto(
-      await splitRuleRepository.create({
-        ...input,
-        valuePaise: input.valuePaise ?? null,
-        valueBp: input.valueBp ?? null,
-        scopeEntityId: input.scopeEntityId ?? null,
-        startsAt: input.startsAt ?? null,
-        endsAt: input.endsAt ?? null,
-        minOrderPaise: input.minOrderPaise ?? null,
-        maxTransferPaise: input.maxTransferPaise ?? null,
-        onHoldUntil: input.onHoldUntil ?? null,
-        notes: input.notes ?? null,
-      }),
-    );
+    // A-128: the rule and its audit row commit together.
+    const created = await runInTransaction(async (tx) => {
+      const rule = await splitRuleRepository.create(
+        {
+          ...input,
+          valuePaise: input.valuePaise ?? null,
+          valueBp: input.valueBp ?? null,
+          scopeEntityId: input.scopeEntityId ?? null,
+          startsAt: input.startsAt ?? null,
+          endsAt: input.endsAt ?? null,
+          minOrderPaise: input.minOrderPaise ?? null,
+          maxTransferPaise: input.maxTransferPaise ?? null,
+          onHoldUntil: input.onHoldUntil ?? null,
+          notes: input.notes ?? null,
+        },
+        tx,
+      );
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'SplitRule',
+        entityId: rule.id,
+        entityLabel: rule.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: rule.code, mode: rule.mode, recipientKey: rule.recipientKey },
+      });
+      return rule;
+    });
+
+    return toRuleDto(created);
   },
 
-  async updateRule(id: string, input: SplitRuleUpdateInput): Promise<SplitRuleDto> {
+  async updateRule(
+    id: string,
+    input: SplitRuleUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<SplitRuleDto> {
     const existing = await splitRuleRepository.findById(id);
     if (!existing) throw AppError.notFound('Split rule not found', { id });
 
@@ -253,24 +318,57 @@ export const paymentAdminService = {
     await splitService.assertSingleRemainder(mode, isActive, id);
 
     const { version, ...rest } = input;
-    if (version === undefined) return toRuleDto(await splitRuleRepository.update(id, rest));
+    // A-128: the edit and its audit row commit together; the rule is read under its row lock, so
+    // the `changes` are exactly what the edit replaced.
+    const updated = await runInTransaction(async (tx) => {
+      await rowLockRepository.lock(tx, 'SplitRule', id);
+      const before = await splitRuleRepository.findById(id, tx);
+      if (!before) throw AppError.notFound('Split rule not found', { id });
 
-    if (!(await splitRuleRepository.updateFromVersion(id, version, rest))) {
-      // A-164 - another edit from the same version landed between the check above and this write.
-      const current = await splitRuleRepository.findById(id);
-      throw new AppError(409, 'STALE_RESOURCE', 'Somebody else changed this rule — reload', {
-        expected: version,
-        actual: current?.version ?? null,
+      if (version === undefined) {
+        await splitRuleRepository.update(id, rest, tx);
+      } else if (!(await splitRuleRepository.updateFromVersion(id, version, rest, tx))) {
+        // A-164 - another edit from the same version landed between the check above and this write.
+        throw new AppError(409, 'STALE_RESOURCE', 'Somebody else changed this rule — reload', {
+          expected: version,
+          actual: before.version,
+        });
+      }
+
+      const after = (await splitRuleRepository.findById(id, tx))!;
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'SplitRule',
+        entityId: id,
+        entityLabel: after.name,
+        severity: 'WARNING',
+        actor,
+        changes: auditService.recordChanges(before, after),
+        meta: { code: after.code },
       });
-    }
-    return toRuleDto((await splitRuleRepository.findById(id))!);
+      return after;
+    });
+
+    return toRuleDto(updated);
   },
 
-  async removeRule(id: string): Promise<void> {
+  async removeRule(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const existing = await splitRuleRepository.findById(id);
     if (!existing) throw AppError.notFound('Split rule not found', { id });
 
-    await splitRuleRepository.remove(id);
+    // A-128: the delete and its audit row (keeping the rule's name, UX-76) commit together.
+    await runInTransaction(async (tx) => {
+      await splitRuleRepository.remove(id, tx);
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'SplitRule',
+        entityId: id,
+        entityLabel: existing.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: existing.code },
+      });
+    });
   },
 
   async assertRecipientExists(key: string): Promise<void> {
@@ -573,7 +671,10 @@ export const paymentAdminService = {
     return paymentSettingsService.read();
   },
 
-  updateSettings(input: PaymentSettingsInput): Promise<PaymentSettings> {
-    return paymentSettingsService.update(input);
+  updateSettings(
+    input: PaymentSettingsInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<PaymentSettings> {
+    return paymentSettingsService.update(input, actor);
   },
 };

@@ -3,6 +3,7 @@ import type request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { variantCreateSchema } from '@shared/schemas/catalogAdmin';
+import { splitRuleCreateSchema } from '@shared/schemas/order';
 
 import { env } from '../src/config/env';
 import { prisma } from '../src/config/prisma';
@@ -13,6 +14,7 @@ import { productAdminService } from '../src/modules/catalog-admin/product.admin.
 import { variantAdminService } from '../src/modules/catalog-admin/variant.admin.service';
 import { mediaService } from '../src/modules/media/media.service';
 import { mediaFolderService } from '../src/modules/media/mediaFolder.service';
+import { paymentAdminService } from '../src/modules/payments/paymentAdmin.service';
 import { auditLogRepository } from '../src/repositories/auditLog.repository';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
@@ -2348,6 +2350,199 @@ function galleryWrites(): TableEntry[] {
   ];
 }
 
+/* --------------------------------------------- payments: split accounts, rules, settings, events */
+
+function accountKey(): string {
+  sequence += 1;
+  return `AUDIT_${TAG.toUpperCase()}_${sequence}`;
+}
+
+/** A payout account made through the service (a SYSTEM write). */
+async function splitAccount() {
+  const key = accountKey();
+  return paymentAdminService.createAccount({
+    key,
+    name: unique('Audit Workshop'),
+    providerAccountId: `acc_${key.toLowerCase()}`,
+    isActive: true,
+    isPrimary: false,
+  });
+}
+
+function ruleCode(): string {
+  sequence += 1;
+  return `audit-rule-${TAG}-${sequence}`;
+}
+
+/** An inactive split rule paying the seeded partner, made through the service. */
+async function splitRule() {
+  return paymentAdminService.createRule(
+    splitRuleCreateSchema.parse({
+      code: ruleCode(),
+      name: unique('Audit Split'),
+      mode: 'FIXED',
+      valuePaise: 10_000,
+      recipientKey: 'PARTNER_A',
+      priority: 90,
+      isActive: false,
+    }),
+  );
+}
+
+/** A Razorpay event stored FAILED, of a type nothing handles: a replay ends it IGNORED. */
+async function failedWebhookEvent() {
+  sequence += 1;
+  const event = await prisma.webhookEvent.create({
+    data: {
+      provider: 'RAZORPAY',
+      providerEventId: `evt_audit_${TAG}_${sequence}`,
+      eventType: 'audit.unhandled',
+      signatureValid: true,
+      status: 'FAILED',
+      attempts: 1,
+      payloadJson: '{}',
+      errorMessage: 'audit fixture',
+    },
+  });
+  return { id: event.id, label: `${event.eventType} ${event.providerEventId}` };
+}
+
+function paymentWrites(): TableEntry[] {
+  return [
+    writeCase({
+      route: 'POST /api/v1/admin/payments/split-accounts',
+      setup: async () => ({ key: accountKey(), name: unique('Audit Workshop') }),
+      send: ({ key, name }) =>
+        as.post('/payments/split-accounts', {
+          key,
+          name,
+          providerAccountId: `acc_${key.toLowerCase()}`,
+        }),
+      status: 201,
+      probe: ({ key }) => prisma.splitAccount.count({ where: { key } }),
+      row: {
+        action: 'CREATE',
+        entity: 'SplitAccount',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/payments/split-accounts/{id}',
+      setup: async () => {
+        const account = await splitAccount();
+        return { ...account, renamed: `${account.name} Atelier` };
+      },
+      send: ({ id, renamed, version }) =>
+        as.patch(`/payments/split-accounts/${id}`, {
+          name: renamed,
+          notes: 'Pays the polishing shop',
+          version,
+        }),
+      probe: ({ id }) =>
+        prisma.splitAccount.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, notes: true, version: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'SplitAccount',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'notes'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/payments/split-rules',
+      setup: async () => ({ code: ruleCode(), name: unique('Audit Split') }),
+      send: ({ code, name }) =>
+        as.post('/payments/split-rules', {
+          code,
+          name,
+          mode: 'FIXED',
+          valuePaise: 10_000,
+          recipientKey: 'PARTNER_A',
+          priority: 90,
+          isActive: false,
+        }),
+      status: 201,
+      probe: ({ code }) => prisma.splitRule.count({ where: { code } }),
+      row: {
+        action: 'CREATE',
+        entity: 'SplitRule',
+        id: (_ctx, data) => String(data.id),
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PATCH /api/v1/admin/payments/split-rules/{id}',
+      setup: async () => {
+        const rule = await splitRule();
+        return { ...rule, renamed: `${rule.name} (revised)` };
+      },
+      send: ({ id, renamed, version }) =>
+        as.patch(`/payments/split-rules/${id}`, { name: renamed, valuePaise: 12_500, version }),
+      probe: ({ id }) =>
+        prisma.splitRule.findUniqueOrThrow({
+          where: { id },
+          select: { name: true, valuePaise: true, version: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'SplitRule',
+        id: ({ id }) => id,
+        label: ({ renamed }) => renamed,
+        changed: ['name', 'valuePaise'],
+      },
+    }),
+    writeCase({
+      route: 'DELETE /api/v1/admin/payments/split-rules/{id}',
+      setup: () => splitRule(),
+      send: ({ id }) => as.delete(`/payments/split-rules/${id}`),
+      probe: ({ id }) => prisma.splitRule.count({ where: { id } }),
+      row: {
+        action: 'DELETE',
+        entity: 'SplitRule',
+        id: ({ id }) => id,
+        label: ({ name }) => name,
+      },
+    }),
+    writeCase({
+      route: 'PUT /api/v1/admin/payments/settings',
+      setup: async () => {
+        const { holdMinutes } = await paymentAdminService.readSettings();
+        return { holdMinutes: holdMinutes >= 1440 ? holdMinutes - 1 : holdMinutes + 1 };
+      },
+      send: ({ holdMinutes }) => as.put('/payments/settings', { holdMinutes }),
+      probe: () => storedSetting('payment.hold_minutes'),
+      row: {
+        action: 'UPDATE',
+        entity: 'AppSetting',
+        id: () => 'payment',
+        label: () => 'Payment settings',
+        changed: ['payment.hold_minutes'],
+      },
+    }),
+    writeCase({
+      route: 'POST /api/v1/admin/webhooks/{id}/replay',
+      setup: () => failedWebhookEvent(),
+      send: ({ id }) => as.post(`/webhooks/${id}/replay`),
+      probe: ({ id }) =>
+        prisma.webhookEvent.findUniqueOrThrow({
+          where: { id },
+          select: { status: true, attempts: true },
+        }),
+      row: {
+        action: 'UPDATE',
+        entity: 'WebhookEvent',
+        id: ({ id }) => id,
+        label: ({ label }) => label,
+        changed: ['status', 'attempts'],
+      },
+    }),
+  ];
+}
+
 const ADMIN_WRITES: TableEntry[] = [
   ...brandWrites,
   ...taxClassWrites,
@@ -2364,6 +2559,7 @@ const ADMIN_WRITES: TableEntry[] = [
   ...shippingWrites(),
   ...mediaWrites(),
   ...galleryWrites(),
+  ...paymentWrites(),
 ];
 
 describe('every admin write commits with its audit row (A-128, S1)', () => {

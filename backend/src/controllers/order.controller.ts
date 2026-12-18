@@ -26,7 +26,7 @@ import type {
   WebhookListQuery,
 } from '@shared/schemas/order';
 
-import { auditService } from '../modules/auth/audit.service';
+import { auditService, staffActor } from '../modules/auth/audit.service';
 import { paymentReconciliationJob } from '../jobs/definitions';
 import { PROCESS_OWNER, runJob } from '../jobs/jobRunner';
 import { cartIdentity } from '../modules/cart/cartIdentity';
@@ -370,47 +370,25 @@ export const adminPaymentController = {
     paginated(res, page.items, page);
   },
 
+  /** A-128: the rule's writes commit with their audit rows (in the service). */
   async createRule(req: Request, res: Response): Promise<void> {
-    const rule = await paymentAdminService.createRule(req.body as SplitRuleCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'SplitRule',
-      entityId: rule.id,
-      severity: 'WARNING',
-      meta: { code: rule.code, mode: rule.mode, recipientKey: rule.recipientKey },
-    });
-
-    created(res, rule);
+    created(
+      res,
+      await paymentAdminService.createRule(req.body as SplitRuleCreateInput, staffActor(req)),
+    );
   },
 
   async updateRule(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const before = req.body as SplitRuleUpdateInput;
-    const rule = await paymentAdminService.updateRule(id, before);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'SplitRule',
-      entityId: id,
-      severity: 'WARNING',
-      meta: { code: rule.code },
-    });
-
-    ok(res, rule);
+    ok(
+      res,
+      await paymentAdminService.updateRule(id, req.body as SplitRuleUpdateInput, staffActor(req)),
+    );
   },
 
   async deleteRule(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await paymentAdminService.removeRule(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'SplitRule',
-      entityId: id,
-      severity: 'WARNING',
-    });
-
+    await paymentAdminService.removeRule(id, staffActor(req));
     ok(res, { deleted: true });
   },
 
@@ -420,35 +398,22 @@ export const adminPaymentController = {
   },
 
   async createAccount(req: Request, res: Response): Promise<void> {
-    const account = await paymentAdminService.createAccount(req.body as SplitAccountCreateInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'SplitAccount',
-      entityId: account.id,
-      severity: 'CRITICAL',
-      meta: { key: account.key },
-    });
-
-    created(res, account);
+    created(
+      res,
+      await paymentAdminService.createAccount(req.body as SplitAccountCreateInput, staffActor(req)),
+    );
   },
 
   async updateAccount(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const account = await paymentAdminService.updateAccount(
-      id,
-      req.body as SplitAccountUpdateInput,
+    ok(
+      res,
+      await paymentAdminService.updateAccount(
+        id,
+        req.body as SplitAccountUpdateInput,
+        staffActor(req),
+      ),
     );
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'SplitAccount',
-      entityId: id,
-      severity: 'CRITICAL',
-      meta: { key: account.key },
-    });
-
-    ok(res, account);
   },
 
   async simulate(req: Request, res: Response): Promise<void> {
@@ -473,18 +438,12 @@ export const adminPaymentController = {
     ok(res, await paymentAdminService.needsAttention(req.auth!));
   },
 
+  /** A-128: the save commits with its audit row and the values it replaced (in the service). */
   async updateSettings(req: Request, res: Response): Promise<void> {
-    const settings = await paymentAdminService.updateSettings(req.body as PaymentSettingsInput);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'AppSetting',
-      entityId: 'payment',
-      severity: 'CRITICAL',
-      meta: { ...settings },
-    });
-
-    ok(res, settings);
+    ok(
+      res,
+      await paymentAdminService.updateSettings(req.body as PaymentSettingsInput, staffActor(req)),
+    );
   },
 
   async listWebhooks(req: Request, res: Response): Promise<void> {
@@ -492,17 +451,9 @@ export const adminPaymentController = {
     paginated(res, page.items, page);
   },
 
+  /** A-128: the replay's audit row commits with the lease it takes on the event. */
   async replayWebhook(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const result = await webhookService.replay(id);
-
-    await auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'WebhookEvent',
-      entityId: id,
-      meta: { ...result },
-    });
-
-    ok(res, result);
+    ok(res, await webhookService.replay(id, staffActor(req)));
   },
 };

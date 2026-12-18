@@ -5,6 +5,7 @@ import type { WebhookStatus } from '@shared/enums';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { payment as paymentDriver } from '../../container';
+import { runInTransaction } from '../../events/outbox';
 import { orderRepository } from '../../repositories/order.repository';
 import {
   paymentRepository,
@@ -13,6 +14,7 @@ import {
   settlementRepository,
   webhookEventRepository,
 } from '../../repositories/payment.repository';
+import { rowLockRepository } from '../../repositories/rowLock.repository';
 import {
   redactedJson,
   transferFromEntity,
@@ -20,6 +22,7 @@ import {
   webhookEntityKey,
   type ParsedWebhook,
 } from '../../drivers/payment';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { refundStatusFromProvider } from '../payments/paymentStates';
 import { refundService } from '../payments/refund/refund.service';
 import { splitService } from '../payments/split/split.service';
@@ -345,8 +348,11 @@ export const webhookService = {
     return run;
   },
 
-  /** Replays a stored event (the admin's button): under the same lease as the worker (rule 3). */
-  async replay(eventId: string): Promise<WebhookResult> {
+  /**
+   * Replays a stored event (the admin's button): under the same lease as the worker (rule 3). The
+   * lease is taken with the replay's audit row, naming `actor` (A-128).
+   */
+  async replay(eventId: string, actor: StatusActor = SYSTEM_ACTOR): Promise<WebhookResult> {
     const event = await webhookEventRepository.findById(eventId);
     if (!event) throw AppError.notFound('No such webhook event', { eventId });
 
@@ -367,7 +373,7 @@ export const webhookService = {
       );
     }
 
-    const result = await this.processStored(eventId, { replay: true });
+    const result = await this.processStored(eventId, { replay: true, actor });
     if (result.status === 'PROCESSING') {
       throw new AppError(
         409,
@@ -382,17 +388,21 @@ export const webhookService = {
   /**
    * Processes one stored event on its lease. Answers PROCESSING without doing anything when
    * another processor holds the lease; a failure is recorded on the row (FAILED, its reason and
-   * when it is tried again), never thrown.
+   * when it is tried again), never thrown. `actor`: the staff member replaying it, whose audit row
+   * commits with the lease (`claimAudited`).
    */
   async processStored(
     eventId: string,
-    options: { replay?: boolean; now?: Date } = {},
+    options: { replay?: boolean; now?: Date; actor?: StatusActor } = {},
   ): Promise<WebhookResult> {
-    const lockedAt = await webhookEventRepository.claimLease(eventId, {
+    const claim = {
       now: options.now ?? new Date(),
       leaseMs: WEBHOOK_LEASE_MS,
       statuses: options.replay ? REPLAYABLE_STATUSES : DUE_STATUSES,
-    });
+    };
+    const lockedAt = options.actor
+      ? await this.claimAudited(eventId, claim, options.actor)
+      : await webhookEventRepository.claimLease(eventId, claim);
     if (!lockedAt) {
       return { status: 'PROCESSING', eventId, handled: false, message: 'already being processed' };
     }
@@ -452,6 +462,39 @@ export const webhookService = {
         message: exhausted ? `${message} (retry limit reached)` : message,
       };
     }
+  },
+
+  /**
+   * A-128 - a replay's lease and its audit row, in one transaction: the event as it stood (read
+   * under its row lock) and the claim commit together or not at all. A busy event writes neither.
+   */
+  async claimAudited(
+    eventId: string,
+    claim: { now: Date; leaseMs: number; statuses: readonly string[] },
+    actor: StatusActor,
+  ): Promise<Date | null> {
+    return runInTransaction(async (tx) => {
+      await rowLockRepository.lock(tx, 'WebhookEvent', eventId);
+      const before = await webhookEventRepository.findById(eventId, tx);
+      if (!before) throw AppError.notFound('No such webhook event', { eventId });
+
+      const lockedAt = await webhookEventRepository.claimLease(eventId, claim, tx);
+      if (!lockedAt) return null;
+
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'WebhookEvent',
+        entityId: eventId,
+        entityLabel: `${before.eventType} ${before.providerEventId}`,
+        actor,
+        changes: {
+          before: { status: before.status, attempts: before.attempts },
+          after: { status: 'PROCESSING', attempts: before.attempts + 1 },
+        },
+        meta: { replay: true, provider: before.provider },
+      });
+      return lockedAt;
+    });
   },
 
   /**

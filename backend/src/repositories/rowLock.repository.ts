@@ -7,7 +7,15 @@ import { Prisma } from '@prisma/client';
  *
  * The table names are this fixed list, never input: the one identifier the SQL is built from.
  */
-const LOCKABLE_TABLES = ['AttributeGroup', 'Media', 'TaxClass', 'TierPrice'] as const;
+const LOCKABLE_TABLES = [
+  'AttributeGroup',
+  'Media',
+  'SplitAccount',
+  'SplitRule',
+  'TaxClass',
+  'TierPrice',
+  'WebhookEvent',
+] as const;
 
 export type LockableTable = (typeof LOCKABLE_TABLES)[number];
 

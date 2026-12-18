@@ -450,16 +450,21 @@ export const splitAccountRepository = {
     return prisma.splitAccount.findUnique({ where: { key } });
   },
 
-  findById(id: string) {
-    return prisma.splitAccount.findUnique({ where: { id } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.splitAccount.findUnique({ where: { id } });
   },
 
-  create(data: Prisma.SplitAccountUncheckedCreateInput) {
-    return prisma.splitAccount.create({ data });
+  /** `client`: the write's own transaction, which also stores its audit row (A-128). */
+  create(data: Prisma.SplitAccountUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {
+    return client.splitAccount.create({ data });
   },
 
-  update(id: string, data: Prisma.SplitAccountUpdateInput) {
-    return prisma.splitAccount.update({
+  update(
+    id: string,
+    data: Prisma.SplitAccountUpdateInput,
+    client: Prisma.TransactionClient = prisma,
+  ) {
+    return client.splitAccount.update({
       where: { id },
       data: { ...data, version: { increment: 1 } },
     });
@@ -473,16 +478,28 @@ export const splitAccountRepository = {
     id: string,
     version: number,
     data: Prisma.SplitAccountUpdateManyMutationInput,
+    client: Prisma.TransactionClient = prisma,
   ): Promise<boolean> {
-    const { count } = await prisma.splitAccount.updateMany({
+    const { count } = await client.splitAccount.updateMany({
       where: { id, version },
       data: { ...data, version: { increment: 1 } },
     });
     return count === 1;
   },
 
-  /** Only one account may be primary; demoting the others is part of the same write. */
-  async setPrimary(id: string): Promise<void> {
+  /**
+   * Only one account may be primary; demoting the others is part of the same write (`client`: the
+   * caller's transaction, else one of its own).
+   */
+  async setPrimary(id: string, client?: Prisma.TransactionClient): Promise<void> {
+    if (client) {
+      await client.splitAccount.updateMany({
+        where: { isPrimary: true, id: { not: id } },
+        data: { isPrimary: false },
+      });
+      await client.splitAccount.update({ where: { id }, data: { isPrimary: true } });
+      return;
+    }
     await prisma.$transaction([
       prisma.splitAccount.updateMany({
         where: { isPrimary: true, id: { not: id } },
@@ -498,8 +515,8 @@ export const splitAccountRepository = {
 };
 
 export const splitRuleRepository = {
-  findById(id: string) {
-    return prisma.splitRule.findUnique({ where: { id } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.splitRule.findUnique({ where: { id } });
   },
 
   findByCode(code: string) {
@@ -540,12 +557,13 @@ export const splitRuleRepository = {
     return pageResult(items, total, query);
   },
 
-  create(data: Prisma.SplitRuleUncheckedCreateInput) {
-    return prisma.splitRule.create({ data });
+  /** `client`: the write's own transaction, which also stores its audit row (A-128). */
+  create(data: Prisma.SplitRuleUncheckedCreateInput, client: Prisma.TransactionClient = prisma) {
+    return client.splitRule.create({ data });
   },
 
-  update(id: string, data: Prisma.SplitRuleUpdateInput) {
-    return prisma.splitRule.update({
+  update(id: string, data: Prisma.SplitRuleUpdateInput, client: Prisma.TransactionClient = prisma) {
+    return client.splitRule.update({
       where: { id },
       data: { ...data, version: { increment: 1 } },
     });
@@ -556,16 +574,17 @@ export const splitRuleRepository = {
     id: string,
     version: number,
     data: Prisma.SplitRuleUpdateManyMutationInput,
+    client: Prisma.TransactionClient = prisma,
   ): Promise<boolean> {
-    const { count } = await prisma.splitRule.updateMany({
+    const { count } = await client.splitRule.updateMany({
       where: { id, version },
       data: { ...data, version: { increment: 1 } },
     });
     return count === 1;
   },
 
-  remove(id: string) {
-    return prisma.splitRule.delete({ where: { id } });
+  remove(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.splitRule.delete({ where: { id } });
   },
 
   /** At most one active REMAINDER rule may exist per scope chain. */
@@ -1105,8 +1124,8 @@ export const webhookEventRepository = {
     });
   },
 
-  findById(id: string) {
-    return prisma.webhookEvent.findUnique({ where: { id } });
+  findById(id: string, client: Prisma.TransactionClient = prisma) {
+    return client.webhookEvent.findUnique({ where: { id } });
   },
 
   create(data: Prisma.WebhookEventUncheckedCreateInput) {
@@ -1150,9 +1169,10 @@ export const webhookEventRepository = {
   async claimLease(
     id: string,
     options: { now: Date; leaseMs: number; statuses: readonly string[] },
+    client: Prisma.TransactionClient = prisma,
   ): Promise<Date | null> {
     const lockedAt = options.now;
-    const { count } = await prisma.webhookEvent.updateMany({
+    const { count } = await client.webhookEvent.updateMany({
       where: {
         id,
         status: { in: [...options.statuses] },
