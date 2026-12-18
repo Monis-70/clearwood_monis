@@ -69,7 +69,7 @@ import { productAdminService } from '../modules/catalog-admin/product.admin.serv
 import { slugRedirectService } from '../modules/catalog-admin/slugRedirect.service';
 import { variantAdminService } from '../modules/catalog-admin/variant.admin.service';
 import { variantMatrixService } from '../modules/catalog-admin/variantMatrix.service';
-import { auditService } from '../modules/auth/audit.service';
+import { auditService, staffActor } from '../modules/auth/audit.service';
 import { AppError } from '../utils/AppError';
 import { ok, paginated } from '../utils/response';
 
@@ -430,32 +430,21 @@ export const adminBrandController = {
     paginated(res, page.items, { page: page.page, limit: page.limit, total: page.total });
   },
 
+  /** A-128: each write commits with its audit row (the service writes it in the transaction). */
   async create(req: Request, res: Response): Promise<void> {
-    const brand = await brandAdminService.create(req.body as BrandCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'Brand',
-      entityId: brand.id,
-    });
+    const brand = await brandAdminService.create(req.body as BrandCreateInput, staffActor(req));
     ok(res, brand, null, 201);
   },
 
   async update(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    const brand = await brandAdminService.update(id, req.body as never);
-    void auditService.recordFromRequest(req, { action: 'UPDATE', entity: 'Brand', entityId: id });
+    const brand = await brandAdminService.update(id, req.body as never, staffActor(req));
     ok(res, brand);
   },
 
   async remove(req: Request, res: Response): Promise<void> {
     const { id } = req.params as unknown as IdParam;
-    await brandAdminService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'Brand',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await brandAdminService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 };
@@ -469,13 +458,10 @@ export const adminTaxClassController = {
   async create(req: Request, res: Response): Promise<void> {
     const { taxClassAdminService } =
       await import('../modules/catalog-admin/taxClass.admin.service');
-    const taxClass = await taxClassAdminService.create(req.body as TaxClassCreateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'CREATE',
-      entity: 'TaxClass',
-      entityId: taxClass.id,
-      severity: 'NOTICE',
-    });
+    const taxClass = await taxClassAdminService.create(
+      req.body as TaxClassCreateInput,
+      staffActor(req),
+    );
     ok(res, taxClass, null, 201);
   },
 
@@ -483,13 +469,11 @@ export const adminTaxClassController = {
     const { taxClassAdminService } =
       await import('../modules/catalog-admin/taxClass.admin.service');
     const { id } = req.params as unknown as IdParam;
-    const taxClass = await taxClassAdminService.update(id, req.body as TaxClassUpdateInput);
-    void auditService.recordFromRequest(req, {
-      action: 'UPDATE',
-      entity: 'TaxClass',
-      entityId: id,
-      severity: 'NOTICE',
-    });
+    const taxClass = await taxClassAdminService.update(
+      id,
+      req.body as TaxClassUpdateInput,
+      staffActor(req),
+    );
     ok(res, taxClass);
   },
 
@@ -497,13 +481,7 @@ export const adminTaxClassController = {
     const { taxClassAdminService } =
       await import('../modules/catalog-admin/taxClass.admin.service');
     const { id } = req.params as unknown as IdParam;
-    await taxClassAdminService.remove(id);
-    void auditService.recordFromRequest(req, {
-      action: 'DELETE',
-      entity: 'TaxClass',
-      entityId: id,
-      severity: 'WARNING',
-    });
+    await taxClassAdminService.remove(id, staffActor(req));
     ok(res, { deleted: true });
   },
 };

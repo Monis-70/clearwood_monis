@@ -1,8 +1,10 @@
+import type request from 'supertest';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { prisma } from '../src/config/prisma';
 import { runInTransaction } from '../src/events/outbox';
 import { auditService, SYSTEM_ACTOR } from '../src/modules/auth/audit.service';
+import { auditLogRepository } from '../src/repositories/auditLog.repository';
 
 import { expectOk, superAdminClient, type AdminClient } from './helpers/adminClient';
 
@@ -14,6 +16,13 @@ import { expectOk, superAdminClient, type AdminClient } from './helpers/adminCli
 const TAG = Date.now().toString(36);
 
 let as: AdminClient;
+let sequence = 0;
+
+/** A name no other case uses: `${prefix} ${TAG}-${n}`. */
+function unique(prefix: string): string {
+  sequence += 1;
+  return `${prefix} ${TAG}-${sequence}`;
+}
 
 beforeAll(async () => {
   as = await superAdminClient(`audit-trail.${TAG}@clearwood.local`);
@@ -37,6 +46,103 @@ async function historyOf(entity: string, entityId: string): Promise<AuditLogEntr
       `/audit-logs?entity=${entity}&entityId=${encodeURIComponent(entityId)}&sort=createdAt&order=asc&limit=100`,
     ),
   ) as AuditLogEntry[];
+}
+
+/* ------------------------------------------------------- the table of admin writes (A-128) */
+
+/** A write's answer: the envelope's `data`. */
+type Answer = Record<string, unknown>;
+
+/**
+ * One admin write route and the audit row it must commit with. `setup` makes what the write needs
+ * (a record to edit or delete) for this case alone; `probe` reads, from the database, what the
+ * write changes.
+ */
+interface WriteCase<C> {
+  /** The route as the inventory names it: `PATCH /api/v1/admin/catalog/brands/{id}`. */
+  route: string;
+  setup: () => Promise<C>;
+  send: (ctx: C) => request.Test;
+  /** 200 unless said. */
+  status?: number;
+  probe: (ctx: C) => Promise<unknown>;
+  row: {
+    action: string;
+    entity: string;
+    id: (ctx: C, data: Answer) => string | null;
+    /** The record's name the row keeps (UX-76). */
+    label: (ctx: C, data: Answer) => string | null;
+    /** An update's `changes` name these fields, before and after. */
+    changed?: string[];
+  };
+}
+
+/** A case with its context type closed over, so one table holds every route. */
+interface TableEntry {
+  route: string;
+  run: () => Promise<void>;
+}
+
+function writeCase<C>(spec: WriteCase<C>): TableEntry {
+  return { route: spec.route, run: () => runWriteCase(spec) };
+}
+
+function bodyOf(response: request.Response): string {
+  return JSON.stringify(response.body).slice(0, 600);
+}
+
+/**
+ * S1, both ways round: with the audit table refusing, the write must not land (no change without
+ * its row); once it is back, the same write lands with exactly its row, from its own request,
+ * naming the staff member, the record and its name, and what changed.
+ */
+async function runWriteCase<C>(spec: WriteCase<C>): Promise<void> {
+  const ctx = await spec.setup();
+  const before = await spec.probe(ctx);
+
+  const refusal = vi
+    .spyOn(auditLogRepository, 'create')
+    .mockRejectedValue(new Error('audit table offline'));
+  const refused = await spec.send(ctx);
+  refusal.mockRestore();
+
+  expect(refused.status, bodyOf(refused)).toBeGreaterThanOrEqual(500);
+  expect(await spec.probe(ctx)).toEqual(before);
+
+  const answer = await spec.send(ctx);
+  expect(answer.status, bodyOf(answer)).toBe(spec.status ?? 200);
+  expect(await spec.probe(ctx)).not.toEqual(before);
+
+  const data = (answer.body?.data ?? {}) as Answer;
+  const requestId = answer.headers['x-request-id'] as string;
+  const rows = await prisma.auditLog.findMany({ where: { requestId } });
+  const id = spec.row.id(ctx, data);
+  const row = rows.find(
+    (candidate) =>
+      candidate.action === spec.row.action &&
+      candidate.entity === spec.row.entity &&
+      candidate.entityId === id,
+  );
+
+  expect(
+    row,
+    `no ${spec.row.action} ${spec.row.entity} ${id} row among ${JSON.stringify(rows)}`,
+  ).toBeDefined();
+  expect(row).toMatchObject({
+    actorType: 'ADMIN_USER',
+    actorId: as.id,
+    realm: 'ADMIN',
+    entityLabel: spec.row.label(ctx, data),
+  });
+
+  if (spec.row.changed) {
+    const changes = JSON.parse(row!.changesJson ?? 'null') as AuditLogEntry['changes'];
+    expect(changes, 'an update records what it changed').not.toBeNull();
+    for (const field of spec.row.changed) {
+      expect(changes!.before, field).toHaveProperty(field);
+      expect(changes!.after, field).toHaveProperty(field);
+    }
+  }
 }
 
 /* ------------------------------------------------- UX-76: the record's name, kept on its row */
@@ -145,5 +251,151 @@ describe('a row written by a transaction that rolls back (S1)', () => {
     ).rejects.toThrow('the write failed after its row');
 
     expect(await prisma.auditLog.count({ where: { entity } })).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------------ catalog: brands, tax classes */
+
+const brandWrites: TableEntry[] = [
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/brands',
+    setup: async () => ({ name: unique('Audit Brand') }),
+    send: ({ name }) => as.post('/catalog/brands', { name }),
+    status: 201,
+    probe: ({ name }) => prisma.brand.count({ where: { name } }),
+    row: {
+      action: 'CREATE',
+      entity: 'Brand',
+      id: (_ctx, data) => String(data.id),
+      label: ({ name }) => name,
+    },
+  }),
+  writeCase({
+    route: 'PATCH /api/v1/admin/catalog/brands/{id}',
+    setup: async () => {
+      const name = unique('Audit Brand');
+      const brand = await prisma.brand.create({ data: { name, slug: slugOf(name) } });
+      return { id: brand.id, version: brand.version, renamed: `${name} renamed` };
+    },
+    send: ({ id, version, renamed }) =>
+      as.patch(`/catalog/brands/${id}`, { name: renamed, version }),
+    probe: ({ id }) => prisma.brand.findUniqueOrThrow({ where: { id }, select: { name: true } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'Brand',
+      id: ({ id }) => id,
+      label: ({ renamed }) => renamed,
+      changed: ['name'],
+    },
+  }),
+  writeCase({
+    route: 'DELETE /api/v1/admin/catalog/brands/{id}',
+    setup: async () => {
+      const name = unique('Audit Brand');
+      const brand = await prisma.brand.create({ data: { name, slug: slugOf(name) } });
+      return { id: brand.id, name };
+    },
+    send: ({ id }) => as.delete(`/catalog/brands/${id}`),
+    probe: ({ id }) =>
+      prisma.brand.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+    row: { action: 'DELETE', entity: 'Brand', id: ({ id }) => id, label: ({ name }) => name },
+  }),
+];
+
+/** A tax class code no other case uses (UPPER_SNAKE_CASE). */
+function taxCode(): string {
+  sequence += 1;
+  return `AT_${TAG.toUpperCase()}_${sequence}`;
+}
+
+const taxClassWrites: TableEntry[] = [
+  writeCase({
+    route: 'POST /api/v1/admin/catalog/tax-classes',
+    setup: async () => ({ code: taxCode(), name: unique('Audit GST') }),
+    send: ({ code, name }) => as.post('/catalog/tax-classes', { code, name, rateBp: 1200 }),
+    status: 201,
+    probe: ({ code }) => prisma.taxClass.count({ where: { code } }),
+    row: {
+      action: 'CREATE',
+      entity: 'TaxClass',
+      id: (_ctx, data) => String(data.id),
+      label: ({ name }) => name,
+    },
+  }),
+  writeCase({
+    route: 'PATCH /api/v1/admin/catalog/tax-classes/{id}',
+    setup: async () => {
+      const name = unique('Audit GST');
+      const row = await prisma.taxClass.create({ data: { code: taxCode(), name, rateBp: 500 } });
+      return { id: row.id, renamed: `${name} renamed` };
+    },
+    send: ({ id, renamed }) =>
+      as.patch(`/catalog/tax-classes/${id}`, { name: renamed, rateBp: 1200 }),
+    probe: ({ id }) =>
+      prisma.taxClass.findUniqueOrThrow({ where: { id }, select: { name: true, rateBp: true } }),
+    row: {
+      action: 'UPDATE',
+      entity: 'TaxClass',
+      id: ({ id }) => id,
+      label: ({ renamed }) => renamed,
+      changed: ['name', 'rateBp'],
+    },
+  }),
+  writeCase({
+    route: 'DELETE /api/v1/admin/catalog/tax-classes/{id}',
+    setup: async () => {
+      const name = unique('Audit GST');
+      const row = await prisma.taxClass.create({ data: { code: taxCode(), name, rateBp: 500 } });
+      return { id: row.id, name };
+    },
+    send: ({ id }) => as.delete(`/catalog/tax-classes/${id}`),
+    probe: ({ id }) =>
+      prisma.taxClass.findUniqueOrThrow({ where: { id }, select: { deletedAt: true } }),
+    row: { action: 'DELETE', entity: 'TaxClass', id: ({ id }) => id, label: ({ name }) => name },
+  }),
+];
+
+function slugOf(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+const ADMIN_WRITES: TableEntry[] = [...brandWrites, ...taxClassWrites];
+
+describe('every admin write commits with its audit row (A-128, S1)', () => {
+  it.each(ADMIN_WRITES.map((entry) => [entry.route, entry] as const))(
+    '%s',
+    async (_route, entry) => {
+      await entry.run();
+    },
+  );
+});
+
+/* ------------------------------------------ UX-76: a deleted record's History keeps its name */
+
+describe("a deleted record's History still says what it was (UX-76, BC-64)", () => {
+  it('answers the name on the rows written before the delete, and on the delete', async () => {
+    const name = unique('Rosewood Works');
+    const brand = expectOk(await as.post('/catalog/brands', { name }), 201) as {
+      id: string;
+      version: number;
+    };
+    const renamed = `${name} Atelier`;
+    expectOk(
+      await as.patch(`/catalog/brands/${brand.id}`, { name: renamed, version: brand.version }),
+    );
+    expectOk(await as.delete(`/catalog/brands/${brand.id}`));
+    expect(await prisma.brand.count({ where: { id: brand.id, deletedAt: null } })).toBe(0);
+
+    const rows = await historyOf('Brand', brand.id);
+
+    expect(rows.map((row) => [row.action, row.entityLabel])).toEqual([
+      ['CREATE', name],
+      ['UPDATE', renamed],
+      ['DELETE', renamed],
+    ]);
+    expect(rows[1]!.changes).toEqual({ before: { name }, after: { name: renamed } });
   });
 });

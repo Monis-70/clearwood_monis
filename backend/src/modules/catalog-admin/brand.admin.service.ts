@@ -19,6 +19,7 @@ import {
 import { updateVersioned } from '../../repositories/versioned';
 import { AppError } from '../../utils/AppError';
 import { ensureUniqueSlug, slugify } from '../../utils/slug';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { mediaUsageService } from '../media/media-usage.service';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -69,10 +70,11 @@ export const brandAdminService = {
     return brand;
   },
 
-  async create(input: BrandCreateInput): Promise<Brand> {
+  async create(input: BrandCreateInput, actor: StatusActor = SYSTEM_ACTOR): Promise<Brand> {
     const slug = await ensureUniqueSlug(slugOwner, slugify(input.slug ?? input.name));
 
-    // A-129: the brand and what it announces (its documents, its products') commit together.
+    // A-129: the brand and what it announces (its documents, its products') commit together;
+    // A-128: with its audit row.
     const brand = await runInTransaction(async (tx) => {
       const created = await tx.brand.create({
         data: {
@@ -83,6 +85,13 @@ export const brandAdminService = {
           isActive: input.isActive,
           position: input.position,
         },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'Brand',
+        entityId: created.id,
+        entityLabel: created.name,
+        actor,
       });
       await catalogOutbox.brand(tx, created.id, 'create');
       return created;
@@ -101,7 +110,11 @@ export const brandAdminService = {
     return brand;
   },
 
-  async update(id: string, input: BrandUpdateInput): Promise<Brand> {
+  async update(
+    id: string,
+    input: BrandUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<Brand> {
     const existing = await this.get(id);
     const { version, slug: requestedSlug, ...rest } = input;
 
@@ -113,8 +126,19 @@ export const brandAdminService = {
       data.slug = await ensureUniqueSlug(slugOwner, slugify(requestedSlug), id);
     }
 
+    // A-128: the brand as this transaction found it (the version makes it the one replaced).
     await runInTransaction(async (tx) => {
+      const before = await tx.brand.findUniqueOrThrow({ where: { id } });
       await updateVersioned(tx.brand, 'Brand', id, version, data);
+      const after = await tx.brand.findUniqueOrThrow({ where: { id } });
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'Brand',
+        entityId: id,
+        entityLabel: after.name,
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
       await catalogOutbox.brand(tx, id, 'update');
     });
     const updated = await this.get(id);
@@ -142,8 +166,8 @@ export const brandAdminService = {
     return updated;
   },
 
-  async remove(id: string): Promise<void> {
-    await this.get(id);
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
+    const brand = await this.get(id);
 
     const products = await prisma.product.count({ where: { brandId: id, ...notDeleted } });
     if (products > 0) {
@@ -155,6 +179,14 @@ export const brandAdminService = {
 
     await runInTransaction(async (tx) => {
       await tx.brand.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'Brand',
+        entityId: id,
+        entityLabel: brand.name,
+        severity: 'WARNING',
+        actor,
+      });
       await catalogOutbox.brand(tx, id, 'delete');
     });
     await catalogCacheService.invalidateProduct();

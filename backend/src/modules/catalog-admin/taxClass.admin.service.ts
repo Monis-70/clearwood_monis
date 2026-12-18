@@ -1,9 +1,10 @@
-import type { TaxClass } from '@prisma/client';
+import type { Prisma, TaxClass } from '@prisma/client';
 
 import type { TaxClassCreateInput, TaxClassUpdateInput } from '@shared/schemas/catalogAdmin';
 import type { ListQuery } from '@shared/schemas/common';
 
 import { prisma } from '../../config/prisma';
+import { runInTransaction } from '../../events/outbox';
 import {
   notDeleted,
   orderBy,
@@ -11,7 +12,9 @@ import {
   skipTake,
   type PageResult,
 } from '../../repositories/helpers';
+import { rowLockRepository } from '../../repositories/rowLock.repository';
 import { AppError } from '../../utils/AppError';
+import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 import { pricingContextLoader } from '../pricing/pricingContext.loader';
 
 import { catalogCacheService } from './catalogCache.service';
@@ -40,7 +43,7 @@ export const taxClassAdminService = {
     return taxClass;
   },
 
-  async create(input: TaxClassCreateInput): Promise<TaxClass> {
+  async create(input: TaxClassCreateInput, actor: StatusActor = SYSTEM_ACTOR): Promise<TaxClass> {
     const clash = await prisma.taxClass.count({ where: { code: input.code } });
     if (clash > 0) {
       throw AppError.conflict('That tax class code is already in use', {
@@ -49,17 +52,34 @@ export const taxClassAdminService = {
       });
     }
 
-    const created = await prisma.taxClass.create({
-      data: { ...input, hsnCode: input.hsnCode ?? null },
+    // A-128: the class, the default it may take over and its audit row commit together.
+    const created = await runInTransaction(async (tx) => {
+      const row = await tx.taxClass.create({
+        data: { ...input, hsnCode: input.hsnCode ?? null },
+      });
+      if (row.isDefault) await demoteOtherDefaults(tx, row.id);
+      await auditService.recordActionIn(tx, {
+        action: 'CREATE',
+        entity: 'TaxClass',
+        entityId: row.id,
+        entityLabel: row.name,
+        severity: 'NOTICE',
+        actor,
+        meta: { code: row.code, rateBp: row.rateBp },
+      });
+      return row;
     });
 
-    if (created.isDefault) await demoteOtherDefaults(created.id);
     // Tax is applied after the unit price the listing index holds: caches only, nothing announced.
     await catalogCacheService.invalidatePricing();
     return created;
   },
 
-  async update(id: string, input: TaxClassUpdateInput): Promise<TaxClass> {
+  async update(
+    id: string,
+    input: TaxClassUpdateInput,
+    actor: StatusActor = SYSTEM_ACTOR,
+  ): Promise<TaxClass> {
     const current = await this.get(id);
 
     // The Part F sweep (class 3, A-273's) - a product with no class of its own is taxed at the
@@ -94,14 +114,29 @@ export const taxClassAdminService = {
       if (value !== undefined) data[key] = value;
     }
 
-    const updated = await prisma.taxClass.update({ where: { id }, data });
-    if (updated.isDefault) await demoteOtherDefaults(id);
+    // A-128 (S3): nothing versions a tax class, so its "before" is read under the row's lock.
+    const updated = await runInTransaction(async (tx) => {
+      await rowLockRepository.lock(tx, 'TaxClass', id);
+      const before = await tx.taxClass.findUniqueOrThrow({ where: { id } });
+      const after = await tx.taxClass.update({ where: { id }, data });
+      if (after.isDefault) await demoteOtherDefaults(tx, id);
+      await auditService.recordActionIn(tx, {
+        action: 'UPDATE',
+        entity: 'TaxClass',
+        entityId: id,
+        entityLabel: after.name,
+        severity: 'NOTICE',
+        actor,
+        changes: auditService.recordChanges(before, after),
+      });
+      return after;
+    });
 
     await catalogCacheService.invalidatePricing();
     return updated;
   },
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, actor: StatusActor = SYSTEM_ACTOR): Promise<void> {
     const taxClass = await this.get(id);
     if (taxClass.isDefault) {
       throw new AppError(409, 'TAX_CLASS_DEFAULT', 'The default tax class cannot be removed', {
@@ -128,16 +163,27 @@ export const taxClassAdminService = {
       );
     }
 
-    await prisma.taxClass.update({
-      where: { id },
-      data: { deletedAt: new Date(), isActive: false },
+    await runInTransaction(async (tx) => {
+      await tx.taxClass.update({
+        where: { id },
+        data: { deletedAt: new Date(), isActive: false },
+      });
+      await auditService.recordActionIn(tx, {
+        action: 'DELETE',
+        entity: 'TaxClass',
+        entityId: id,
+        entityLabel: taxClass.name,
+        severity: 'WARNING',
+        actor,
+        meta: { code: taxClass.code },
+      });
     });
     await catalogCacheService.invalidatePricing();
   },
 };
 
-async function demoteOtherDefaults(keepId: string): Promise<void> {
-  await prisma.taxClass.updateMany({
+async function demoteOtherDefaults(tx: Prisma.TransactionClient, keepId: string): Promise<void> {
+  await tx.taxClass.updateMany({
     where: { id: { not: keepId }, isDefault: true },
     data: { isDefault: false },
   });
