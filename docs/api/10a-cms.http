@@ -553,7 +553,10 @@ X-CSRF-Token: {{csrf}}
 ### same position, the newest is shown first (and listed first here).
 GET {{admin}}/cms/announcements
 
-### The meta tags a page will render with.
+### The meta tags a page will render with. For any type (PAGE, PRODUCT, CATEGORY, COLLECTION,
+### HELP_ARTICLE) `noIndex` and `robots` say noindex for whatever the storefront does not open, by
+### the sitemap's own predicates (A-315 class): a help article under a hidden category, a category
+### under a hidden parent, a collection outside its window, a HIDDEN or unpublished product.
 GET {{admin}}/seo/preview/PAGE/{{pageId}}
 
 ### Rebuild the sitemap cache; returns entry counts per section.

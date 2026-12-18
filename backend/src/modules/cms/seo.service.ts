@@ -5,7 +5,11 @@ import { helpRepository } from '../../repositories/faq.repository';
 import { pageRepository } from '../../repositories/page.repository';
 import { prisma } from '../../config/prisma';
 import { categoryRepository } from '../../repositories/category.repository';
-import { storefrontRepository } from '../../repositories/storefront.repository';
+import {
+  isCollectionLive,
+  isReachable,
+  storefrontRepository,
+} from '../../repositories/storefront.repository';
 import { categoryService } from '../../services/category.service';
 import { settingService } from '../../services/setting.service';
 
@@ -278,6 +282,9 @@ export const seoService = {
         : title;
 
     const base = this.baseUrl();
+    // A-315 class: what the storefront does not open is never indexed, by the predicates its
+    // sitemap lists URLs by (BC-6) - whatever a row's own switch says.
+    const now = new Date();
 
     const resolved = await (async () => {
       switch (entityType) {
@@ -287,7 +294,7 @@ export const seoService = {
 
           // D3: what customers are shown is the live revision; a page nobody can open is not
           // indexed, whatever its draft says.
-          const row = await pageRepository.findLiveById(id, new Date());
+          const row = await pageRepository.findLiveById(id, now);
           const live = row ? await pageLive.pageOf(row) : null;
           const shown = live ?? page;
 
@@ -305,11 +312,14 @@ export const seoService = {
           const article = await helpRepository.findArticle(id);
           if (!article) return null;
 
+          // Published, and in a category shoppers can open (a hidden branch hides it).
+          const shown = (await helpRepository.articlesByIds([article.id])).length > 0;
+
           return {
             title: article.seoTitle ?? article.title,
             description: article.seoDescription ?? article.excerpt,
             canonical: `${base}/help/articles/${article.slug}`,
-            noIndex: article.status !== 'PUBLISHED',
+            noIndex: !shown,
             ogMediaId: null,
             updatedAt: article.updatedAt,
           };
@@ -325,6 +335,9 @@ export const seoService = {
               seoDescription: true,
               shortDescription: true,
               status: true,
+              visibility: true,
+              publishedAt: true,
+              deletedAt: true,
               updatedAt: true,
             },
           });
@@ -334,7 +347,8 @@ export const seoService = {
             title: product.seoTitle ?? product.name,
             description: product.seoDescription ?? product.shortDescription,
             canonical: `${base}/products/${product.slug}`,
-            noIndex: product.status !== 'ACTIVE',
+            // Opened by its slug: live, not HIDDEN, published by now.
+            noIndex: !isReachable(product, now),
             ogMediaId: null,
             updatedAt: product.updatedAt,
           };
@@ -348,7 +362,6 @@ export const seoService = {
               name: true,
               seoTitle: true,
               seoDescription: true,
-              isActive: true,
               updatedAt: true,
             },
           });
@@ -358,7 +371,8 @@ export const seoService = {
             title: category.seoTitle ?? category.name,
             description: category.seoDescription,
             canonical: `${base}/${category.slug}`,
-            noIndex: !category.isActive,
+            // Active, and so is every parent above it.
+            noIndex: !(await categoryService.liveIds()).has(id),
             ogMediaId: null,
             updatedAt: category.updatedAt,
           };
@@ -367,7 +381,16 @@ export const seoService = {
         case 'COLLECTION': {
           const collection = await prisma.collection.findFirst({
             where: { id, deletedAt: null },
-            select: { slug: true, name: true, description: true, isActive: true, updatedAt: true },
+            select: {
+              slug: true,
+              name: true,
+              description: true,
+              isActive: true,
+              deletedAt: true,
+              startsAt: true,
+              endsAt: true,
+              updatedAt: true,
+            },
           });
           if (!collection) return null;
 
@@ -375,7 +398,8 @@ export const seoService = {
             title: collection.name,
             description: collection.description,
             canonical: `${base}/collections/${collection.slug}`,
-            noIndex: !collection.isActive,
+            // Active and inside its window.
+            noIndex: !isCollectionLive(collection, now),
             ogMediaId: null,
             updatedAt: collection.updatedAt,
           };

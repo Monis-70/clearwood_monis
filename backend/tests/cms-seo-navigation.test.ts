@@ -1186,4 +1186,73 @@ describe('SEO meta preview', () => {
     const response = await get(superAdmin, '/seo/preview/NONSENSE/abc');
     expect(response.status).toBe(422);
   });
+
+  it('says noindex for what the storefront does not open, as the sitemap leaves it out (A-315 class)', async () => {
+    // A help article under a hidden category, a category under a parent switched off, a collection
+    // past its window and a product hidden from the storefront: none of their pages opens.
+    const shelf = await prisma.helpCategory.create({
+      data: { name: 'Meta shelf', slug: 'meta-shelf', path: 'meta-shelf', isActive: false },
+    });
+    const article = await prisma.helpArticle.create({
+      data: {
+        helpCategoryId: shelf.id,
+        slug: 'meta-shelved-article',
+        title: 'Shelved',
+        bodyMarkdown: 'Shelved.',
+        bodyHtml: '<p>Shelved.</p>',
+        status: 'PUBLISHED',
+        publishedAt: new Date(),
+      },
+    });
+    const parent = await prisma.category.create({
+      data: { name: 'Meta parent', slug: 'meta-parent', path: 'meta-parent', isActive: false },
+    });
+    const child = await prisma.category.create({
+      data: {
+        name: 'Meta child',
+        slug: 'meta-child',
+        path: 'meta-parent/meta-child',
+        depth: 1,
+        parentId: parent.id,
+      },
+    });
+    const collection = await prisma.collection.create({
+      data: { name: 'Meta ended', slug: 'meta-ended', endsAt: new Date(Date.now() - 60_000) },
+    });
+    const product = await prisma.product.findFirstOrThrow({
+      where: { deletedAt: null, status: 'ACTIVE', visibility: 'PUBLIC' },
+    });
+    await prisma.product.update({ where: { id: product.id }, data: { visibility: 'HIDDEN' } });
+
+    const cases = [
+      ['HELP_ARTICLE', article.id],
+      ['CATEGORY', child.id],
+      ['COLLECTION', collection.id],
+      ['PRODUCT', product.id],
+    ] as const;
+    const robots = async (type: string, id: string) => {
+      const response = await get(superAdmin, `/seo/preview/${type}/${id}`);
+      expect(response.status, JSON.stringify(response.body).slice(0, 300)).toBe(200);
+      return response.body.data.robots as string;
+    };
+
+    try {
+      for (const [type, id] of cases)
+        expect(await robots(type, id), type).toBe('noindex, nofollow');
+
+      // Opened again, each is indexed (G1: the preview can say index for each of them).
+      await prisma.helpCategory.update({ where: { id: shelf.id }, data: { isActive: true } });
+      await prisma.category.update({ where: { id: parent.id }, data: { isActive: true } });
+      await prisma.collection.update({ where: { id: collection.id }, data: { endsAt: null } });
+      await prisma.product.update({ where: { id: product.id }, data: { visibility: 'PUBLIC' } });
+      for (const [type, id] of cases) expect(await robots(type, id), type).toBe('index, follow');
+    } finally {
+      await prisma.product.update({ where: { id: product.id }, data: { visibility: 'PUBLIC' } });
+      await prisma.helpArticle.delete({ where: { id: article.id } });
+      await prisma.helpCategory.delete({ where: { id: shelf.id } });
+      await prisma.category.delete({ where: { id: child.id } });
+      await prisma.category.delete({ where: { id: parent.id } });
+      await prisma.collection.delete({ where: { id: collection.id } });
+    }
+  });
 });
