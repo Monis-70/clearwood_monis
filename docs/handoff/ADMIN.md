@@ -171,6 +171,8 @@ PARTIALLY_FULFILLED.
 
 **At the Part F and G push (2026-12-18)** your `e2e-real/jobs.spec.ts:16` fails until the rebuild's progress follows BC-71: a brand rebuild now answers `total` and `processed` for its brands (3 of 3), so your interim "show `written` when `total` is 0" no longer fires and the screen says "3 of 3 products indexed.". Say "{processed} of {total} search entries indexed" (the paragraph on ADM-35 below) and expect that in the test.
 
+**At the Part H push (2026-12-22)**, run at `6a9375d`, two of your real-stack tests fail until you adopt Part H's rows. `e2e-real/cod-money.spec.ts:188` lists the attention queue's keys exactly: add `counts` (A-318, section 3). `e2e-real/screens.spec.ts`'s `afterAll` asks for `GET /admin/roles?limit=200`, and the list takes at most 100 now (A-115): ask for `limit=100`. Until you do, that clean-up leaves behind any `E2E_` role an interrupted run made. `jobs.spec.ts:16` passes again.
+
 Backend Phases 4 and 5 (from 2026-12-08, `docs/AUDIT.md` §8 "Phases 4–5") make the shop correct:
 manual shipping, staff-operated returns, the catalogue, the CMS and the admin; cash on delivery stays
 as Phase 3 built it (owner decision O1, section 4). Razorpay goes live in Phase 9 and Shiprocket in

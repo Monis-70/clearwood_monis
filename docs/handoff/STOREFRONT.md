@@ -459,6 +459,8 @@ besides `noteIsCustomerVisible` (`75e0a08`): the only 3 differences in 51 steps.
 
 **At the Part F and G push (2026-12-18)** nothing new for `fidelity.spec.ts`: the same keys (`availability`, `manufacturedInHouse`). Section 3's new rows are additive (the shared CMS types and parsed fields, BC-39) or say what the content answers now leave out.
 
+**At the Part H push (2026-12-22)** nothing new for `fidelity.spec.ts` either: the same keys, line for line.
+
 **13B is done** (pushed `41332c3`, pinned to `07d3c2e`); it was re-scoped without cash on delivery
 (owner decision O1, below). 13C starts once Phases 4–5 are pushed.
 
