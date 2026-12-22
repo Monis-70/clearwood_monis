@@ -2284,6 +2284,41 @@ describe('cancellation', () => {
     ).toEqual([{ action: 'CREATE', actorType: 'SYSTEM', actorId: null }]);
   });
 
+  it('asks for the other orders\u2019 refunds when one cannot be asked for, and for that one at the next run', async () => {
+    const left = async () => {
+      const order = await placeOrder({ slug: 'konark-storage-bench', contact: newGuest() });
+      expect((await payFor(order)).status).toBe(200);
+      await orderStateMachine.transition(
+        (await orderRepository.findById(order.orderId))!,
+        'CANCELLED',
+        { data: { cancelledAt: new Date(), cancelReason: 'CUSTOMER_REQUEST' } },
+      );
+      return order;
+    };
+    const failing = await left();
+    const other = await left();
+    const refunds = (orderId: string) => prisma.refund.count({ where: { orderId } });
+
+    const ask = refundService.requestCancellationRefund.bind(refundService);
+    const refusal = vi
+      .spyOn(refundService, 'requestCancellationRefund')
+      .mockImplementation(async (orderId, input, actor) => {
+        if (orderId === failing.orderId) throw new Error('the refund could not be recorded');
+        return ask(orderId, input, actor);
+      });
+    try {
+      await reconciliationService.run({ limit: 50 });
+    } finally {
+      refusal.mockRestore();
+    }
+    expect(await refunds(failing.orderId)).toBe(0);
+    expect(await refunds(other.orderId)).toBe(1);
+
+    await reconciliationService.run({ limit: 50 });
+    expect(await refunds(failing.orderId)).toBe(1);
+    expect(await refunds(other.orderId)).toBe(1);
+  });
+
   it('reports cancellable exactly when both cancel endpoints accept, with the same reason (BC-9)', async () => {
     const session = await customer('order.cancel.bc9@example.com');
     const order = await placeOrder({ slug: 'arjun-wingback-lounge-chair', contact: newGuest() });
