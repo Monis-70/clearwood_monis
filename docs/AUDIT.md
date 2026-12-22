@@ -2694,7 +2694,7 @@ P2 · admin reports (S4) · LIVE · CONFIRMED · Phase 8 (found by the Phases 4�
 ### A-216
 
 **A notification template is saved without a version: the last save wins.**
-P2 · notifications (S3; A-170's sibling) · LIVE · CONFIRMED · Phase 5 (F4, with A-170) (found by the Phases 4–5 Part B sweep, class 2)
+P2 · notifications (S3; A-170's sibling) · LIVE · CONFIRMED · Phase 5, closed by the lead in Part H (`7a64605`) (found by the Phases 4–5 Part B sweep, class 2)
 
 - **Evidence.** `backend/src/modules/notifications/notificationAdmin.service.ts:80-95` and `backend/src/repositories/document.repository.ts:115-128` upsert the template by `(event, channel)` and bump `version` without comparing it; the shared input (`NotificationTemplateInput`) carries none. The audit row is written after the write (`:87`).
 - **Impact.** Two staff editing one email overwrite each other silently.
@@ -2814,7 +2814,7 @@ P2 · admin search, performance · LIVE · CONFIRMED · Phase 6 (found by the Ph
 ### A-228
 
 **A customer in two active groups of equal priority is priced by whichever group MySQL reads first.**
-P2 · pricing (A-218's class) · LIVE · CONFIRMED (reasoned) · Phase 5 (Part F) (found by the Phases 4–5 D5/D6 helper)
+P2 · pricing (A-218's class) · LIVE · CONFIRMED · Phase 5, closed by the lead in Part H (`f52b71c`) (found by the Phases 4–5 D5/D6 helper)
 
 - **Evidence.** `backend/src/modules/pricing/pricingContext.loader.ts` `resolveCustomerGroup`: `orderBy: { group: { priority: 'desc' } }` with no tie-break.
 - **Impact.** Two quotes of one cart for that customer can carry different group prices and discounts: what the cart shows, the checkout charges and the invoice prints may come from different groups.
@@ -5041,13 +5041,15 @@ It landed from `p45-h1cms` (`refs/backup/p45-h1cms-pre-resume`), rebased onto H1
 
 **At their landing (the lead):**
 
-| Id    | Closed by | Test that failed without the fix                                                                                           | Notes                                                                                                                                                                                         |
-| ----- | --------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A-355 | `2d9526c` | `admin-content-walk.test.ts`: 11 (each write landed while its announcement was refused)                                    | `catalogOutbox.content` in each transaction; the banner and FAQ lists themselves are not cached, so only rendered pages were stale                                                            |
-| A-359 | `96b9bea` | `auth-roles-coverage.test.ts`: 6 (a widened or switched-off role was given; a deleted one answered FOREIGN_KEY_CONSTRAINT) | `roleRepository.lockByCodes`, then `loadRoles` and `assertGrantable` again, before the transaction's first plain read; roles in id order, behind the SUPER_ADMIN lock every admin write takes |
-| A-361 | `d69c5e6` | `sign-in-throttle.test.ts`: 5 (the new password stood behind each 5xx)                                                     | In the password's transaction, last; `scripts/reset-admin-password.ts` too                                                                                                                    |
+| Id    | Closed by | Test that failed without the fix                                                                                           | Notes                                                                                                                                                                                                            |
+| ----- | --------- | -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A-355 | `2d9526c` | `admin-content-walk.test.ts`: 11 (each write landed while its announcement was refused)                                    | `catalogOutbox.content` in each transaction; the banner and FAQ lists themselves are not cached, so only rendered pages were stale                                                                               |
+| A-359 | `96b9bea` | `auth-roles-coverage.test.ts`: 6 (a widened or switched-off role was given; a deleted one answered FOREIGN_KEY_CONSTRAINT) | `roleRepository.lockByCodes`, then `loadRoles` and `assertGrantable` again, before the transaction's first plain read; roles in id order, behind the SUPER_ADMIN lock every admin write takes                    |
+| A-361 | `d69c5e6` | `sign-in-throttle.test.ts`: 5 (the new password stood behind each 5xx)                                                     | In the password's transaction, last; `scripts/reset-admin-password.ts` too                                                                                                                                       |
+| A-216 | `7a64605` | `notifications.test.ts`: 1 (two saves from one version both answered 200)                                                  | `version` optional on the save (shared, additive); compared under the template's row lock; without it the save overwrites as before, until the admin sends it. The audit row was already in the transaction (H1) |
+| A-228 | `f52b71c` | `pricing-invariance.test.ts`: 1 (the newer group priced the customer)                                                      | Priority, then the older group, then its id; the admin's list of a customer's groups breaks ties the same way, so the first active one is the one that prices                                                    |
 
-A-360 (deletes guarded by a count outside their transaction) was not fixed with them: most are soft deletes, so locking the delete alone would close half of it. It is one piece of work for Phase 6.
+A-360 (deletes guarded by a count outside their transaction) was not fixed with them: most are soft deletes, so locking the delete alone would close half of it. It is one piece of work for Phase 6. A-216 and A-228 were the last findings the index still gave to Phase 5 with no closure: both had been assigned to Part F and missed there.
 
 ---
 
