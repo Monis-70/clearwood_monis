@@ -194,11 +194,15 @@ export const roleRepository = {
     });
   },
 
-  /** A-359 (S3): holds these roles' rows, in id order, to the end of `tx`. */
-  async lockByCodes(codes: readonly string[], tx: Prisma.TransactionClient): Promise<void> {
-    if (codes.length === 0) return;
+  /**
+   * A-359 (S3): holds these roles' rows to the end of `tx`. By id, never by code: a role's delete
+   * holds the row before it touches the code's index, and locking through that index would take the
+   * two in the other order and deadlock with it.
+   */
+  async lockByIds(ids: readonly string[], tx: Prisma.TransactionClient): Promise<void> {
+    if (ids.length === 0) return;
     await tx.$queryRaw`
-      SELECT id FROM Role WHERE code IN (${Prisma.join([...codes])}) ORDER BY id FOR UPDATE`;
+      SELECT id FROM Role WHERE id IN (${Prisma.join([...ids])}) ORDER BY id FOR UPDATE`;
   },
 
   /** Holders who can actually sign in: ACTIVE and not soft-deleted. */

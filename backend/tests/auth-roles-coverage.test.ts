@@ -408,6 +408,41 @@ describe('a role is granted as it is when it is granted, under its lock (A-359, 
     },
   );
 
+  it('waits for a delete that holds the role, then refuses it by name: neither is a deadlock victim', async () => {
+    const roleId = await racer('COV_GRANT_WAITS');
+    const holderId = await createAdmin('cov-grant-waits@clearwood.local', 'COV_VIEWER');
+
+    // The delete is held once it has the role's row, until the assignment waits for that row.
+    const held = hold();
+    const count = roleRepository.adminUserIdsWithRole.bind(roleRepository);
+    vi.spyOn(roleRepository, 'adminUserIdsWithRole').mockImplementation(async (id, tx) => {
+      const holders = await count(id, tx);
+      if (id === roleId) {
+        held.reach();
+        await held.released;
+      }
+      return holders;
+    });
+    const deleted = as(owner)
+      .delete(`/api/v1/admin/roles/${roleId}`)
+      .then((answer) => answer);
+    await held.reached;
+    const assigned = as(manager)
+      .post(`/api/v1/admin/users/${holderId}/roles`)
+      .send({ roleCodes: ['COV_VIEWER', 'COV_GRANT_WAITS'] })
+      .then((answer) => answer);
+    await raceAgainst(held, [assigned]);
+
+    const removal = await deleted;
+    expect(removal.status, JSON.stringify(removal.body)).toBeLessThan(300);
+    const refused = await assigned;
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.error).toMatchObject({
+      message: 'Unknown role',
+      details: { roleCodes: ['COV_GRANT_WAITS'] },
+    });
+  });
+
   it.each(cases)(
     'refuses to create an admin with a role $what meanwhile, and creates no account',
     async ({ code, change, answer }) => {
