@@ -1,4 +1,4 @@
-import type { Coupon } from '@prisma/client';
+import type { Coupon, Prisma } from '@prisma/client';
 
 import type { PricingChannel } from '@shared/enums';
 import type {
@@ -165,6 +165,13 @@ async function loadSettings(): Promise<StoredSettings> {
   return { settings, shippingTaxClassCode };
 }
 
+/** Which of a customer's groups prices them: the highest priority, then the older, then its id. */
+const GROUP_PRECEDENCE = [
+  { group: { priority: 'desc' } },
+  { group: { createdAt: 'asc' } },
+  { group: { id: 'asc' } },
+] satisfies Prisma.CustomerGroupMemberOrderByWithRelationInput[];
+
 /** The customer's group, or the default one when they have none. */
 async function resolveCustomerGroup(
   customerId: string | null,
@@ -181,7 +188,8 @@ async function resolveCustomerGroup(
     const membership = await prisma.customerGroupMember.findFirst({
       where: { customerId, group: { isActive: true, deletedAt: null } },
       include: { group: true },
-      orderBy: { group: { priority: 'desc' } },
+      // A-228: a tie goes to the older group, so one cart is always priced under one group.
+      orderBy: GROUP_PRECEDENCE,
     });
     if (membership) return toGroupDto(membership.group);
   }

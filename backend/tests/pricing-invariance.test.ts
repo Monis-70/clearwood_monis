@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
+
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import { prisma } from '../src/config/prisma';
 import { pricingContextLoader } from '../src/modules/pricing/pricingContext.loader';
 import { pricingFacade } from '../src/modules/pricing/pricing.facade';
+import { adminCustomerRepository } from '../src/repositories/adminCustomer.repository';
 
 import { buildQuoteCases, FROZEN_NOW, type QuoteCase } from './helpers/pricingCases';
 import { countQueries } from './helpers/queryCounter';
@@ -305,5 +308,55 @@ describe('quote query cost is O(1) in the number of lines', () => {
     expect(result.lines.length).toBe(products.length);
     expect(count).toBeGreaterThan(0);
     expect(count, `A ${products.length}-line quote cost ${count} queries`).toBeLessThanOrEqual(20);
+  });
+});
+
+describe('a customer in two groups of one priority is priced under the older (A-228)', () => {
+  it('answers the older group whichever was joined first, and lists it first for staff', async () => {
+    const tag = randomUUID().slice(0, 8);
+    // The older group's id sorts last, so neither the id nor the join order picks it by luck.
+    const older = await prisma.customerGroup.create({
+      data: {
+        id: `z-older-${tag}`,
+        code: `OLDER_${tag}`,
+        name: 'Older',
+        priority: 100,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      },
+    });
+    const newer = await prisma.customerGroup.create({
+      data: {
+        id: `a-newer-${tag}`,
+        code: `NEWER_${tag}`,
+        name: 'Newer',
+        priority: 100,
+        createdAt: new Date('2026-06-01T00:00:00.000Z'),
+      },
+    });
+
+    for (const joined of [
+      [older, newer],
+      [newer, older],
+    ]) {
+      const customer = await prisma.customer.create({ data: { name: 'Two groups' } });
+      for (const [index, group] of joined.entries()) {
+        await prisma.customerGroupMember.create({
+          data: {
+            id: `${index}-${customer.id}`,
+            customerId: customer.id,
+            groupId: group.id,
+          },
+        });
+      }
+
+      const priced = await pricingContextLoader.resolveCustomerGroup(customer.id, null);
+      expect(priced?.id).toBe(older.id);
+      const shown = await adminCustomerRepository.groups(customer.id, {
+        page: 1,
+        limit: 20,
+        order: 'desc',
+      });
+      expect(shown.items.map((row) => row.groupId)).toEqual([older.id, newer.id]);
+    }
   });
 });

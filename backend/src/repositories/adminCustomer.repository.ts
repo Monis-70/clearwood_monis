@@ -225,7 +225,8 @@ export const adminCustomerRepository = {
 
   /**
    * BC-45 - the groups the customer belongs to, a deleted group left out: the highest priority
-   * first (or as `sort` says); through the membership's `(customerId, groupId)` key.
+   * first (or as `sort` says); through the membership's `(customerId, groupId)` key. A tie goes to
+   * the older group, as pricing breaks it (A-228), so the first active one is the one that prices.
    */
   async groups(
     id: string,
@@ -238,7 +239,11 @@ export const adminCustomerRepository = {
     const orderBy: Prisma.CustomerGroupMemberOrderByWithRelationInput[] =
       query.sort === 'assignedAt'
         ? [{ assignedAt: query.order }, { id: query.order }]
-        : [{ group: { priority: query.sort ? query.order : 'desc' } }, { id: 'asc' }];
+        : [
+            { group: { priority: query.sort ? query.order : 'desc' } },
+            { group: { createdAt: 'asc' } },
+            { group: { id: 'asc' } },
+          ];
 
     const [items, total] = await Promise.all([
       prisma.customerGroupMember.findMany({
