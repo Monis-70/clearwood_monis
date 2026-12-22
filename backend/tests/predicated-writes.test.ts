@@ -8,6 +8,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { catalogEvents } from '../src/events/catalogEvents';
 import { passwordService } from '../src/modules/auth/password.service';
 import { cartRepository } from '../src/repositories/cart.repository';
 import {
@@ -472,7 +473,7 @@ describe('two first saves of a settings key that has no row: both land, on one r
       .send(body)
       .then((answer) => answer);
 
-  /** Every settings screen that saves through `setting.repository.ts` (the CMS's aside), a key of it. */
+  /** Every settings screen that saves through `setting.repository.ts`, and a key of it. */
   const SCREENS = [
     {
       screen: 'catalog',
@@ -498,6 +499,15 @@ describe('two first saves of a settings key that has no row: both land, on one r
       key: 'fulfilment.return_window_days',
       bodies: [{ returnWindowDays: 7 }, { returnWindowDays: 14 }],
     },
+    {
+      screen: 'content',
+      url: '/content/settings',
+      key: 'site.address',
+      bodies: [
+        { 'site.address': 'Kirti Nagar, New Delhi' },
+        { 'site.address': 'Okhla, New Delhi' },
+      ],
+    },
   ];
 
   it.each(SCREENS)(
@@ -505,6 +515,8 @@ describe('two first saves of a settings key that has no row: both land, on one r
     async ({ url, key, bodies }) => {
       // A key never stored: the seed's row, if it has one, goes first (this file's own database).
       await prisma.appSetting.deleteMany({ where: { key } });
+      // The previous save's delivery waits for locks too, and would let the held save go early.
+      await catalogEvents.settled();
 
       // A save reads its keys under their locks (`lockValues`); for a key with no row that is a
       // lock on the gap, which the other save takes as well. The first is held there until the
