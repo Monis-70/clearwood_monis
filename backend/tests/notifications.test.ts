@@ -488,6 +488,46 @@ describe('admin notification routes', () => {
     });
   });
 
+  it('lets one of two saves from the same version land; the other is told to reload (A-216, S3)', async () => {
+    const key = { event: 'ORDER_DELIVERED', channel: 'EMAIL' } as const;
+    const before = await prisma.notificationTemplate.findUniqueOrThrow({
+      where: { event_channel: key },
+    });
+    const save = (body: string) =>
+      put(superAdmin, '/notifications/templates', {
+        ...key,
+        subject: before.subject,
+        body,
+        isActive: true,
+        version: before.version,
+      });
+
+    const answers = await Promise.all([save('One editor.'), save('Another editor.')]);
+
+    expect(
+      answers.map((answer) => answer.status).sort(),
+      JSON.stringify(answers.map((answer) => answer.body)),
+    ).toEqual([200, 409]);
+    const saved = answers.find((answer) => answer.status === 200)!;
+    const refused = answers.find((answer) => answer.status === 409)!;
+    expect(refused.body.error).toMatchObject({
+      code: 'STALE_RESOURCE',
+      message: expect.stringContaining('This notification template was changed by someone else'),
+      details: { yourVersion: before.version, currentVersion: before.version + 1 },
+    });
+    const stored = await prisma.notificationTemplate.findUniqueOrThrow({
+      where: { event_channel: key },
+    });
+    expect(stored.body).toBe(saved.body.data.body);
+    expect(stored.version).toBe(before.version + 1);
+
+    // Put it back so the seed-idempotency suite is not affected.
+    await prisma.notificationTemplate.update({
+      where: { id: before.id },
+      data: { body: before.body, version: before.version },
+    });
+  });
+
   it('rejects an unknown event at the boundary with 422 (R2)', async () => {
     const response = await put(superAdmin, '/notifications/templates', {
       event: 'NOT_A_REAL_EVENT',

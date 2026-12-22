@@ -5,6 +5,8 @@ import { runInTransaction } from '../../events/outbox';
 import { notificationRepository } from '../../repositories/document.repository';
 import { orderRepository } from '../../repositories/order.repository';
 import type { PageResult } from '../../repositories/helpers';
+import { refuseVersionMiss } from '../../repositories/versioned';
+import { AppError } from '../../utils/AppError';
 import { auditService, SYSTEM_ACTOR, type StatusActor } from '../auth/audit.service';
 
 import { tokensIn } from './templateRenderer';
@@ -78,7 +80,9 @@ export const notificationAdminService = {
 
   /**
    * A-128: the save commits with its audit row - the subject, body and switch before and after,
-   * the template read under its row's lock - named for its event and channel.
+   * the template read under its row's lock - named for its event and channel. A-216: with the
+   * version its editor read, a template saved since is refused (409 STALE_RESOURCE) rather than
+   * overwritten.
    */
   async upsertTemplate(input: NotificationTemplateInput, actor: StatusActor = SYSTEM_ACTOR) {
     const template = await runInTransaction(async (tx) => {
@@ -87,6 +91,22 @@ export const notificationAdminService = {
         input.channel,
         tx,
       );
+      if (input.version !== undefined) {
+        if (!before) {
+          throw AppError.notFound('Notification template not found', {
+            event: input.event,
+            channel: input.channel,
+          });
+        }
+        if (before.version !== input.version) {
+          await refuseVersionMiss(
+            tx.notificationTemplate,
+            'NotificationTemplate',
+            before.id,
+            input.version,
+          );
+        }
+      }
       const after = await notificationRepository.upsertTemplate(
         input.event,
         input.channel,

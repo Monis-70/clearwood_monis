@@ -43,6 +43,7 @@ const ENTITY_NAMES = {
   HelpArticle: 'help article',
   HelpCategory: 'help category',
   NavigationMenu: 'navigation menu',
+  NotificationTemplate: 'notification template',
   Page: 'page',
   PageBlock: 'page block',
   PriceAdjustment: 'price adjustment',

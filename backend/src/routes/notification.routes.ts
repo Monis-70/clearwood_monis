@@ -102,7 +102,9 @@ registry.registerPath({
   description:
     'Upsert by (event, channel). Tokens are whitelisted: `{{orderNumber}}` and the rest of the ' +
     'documented vocabulary are substituted, anything else renders as an empty string. No ' +
-    'expression of any kind is evaluated.',
+    'expression of any kind is evaluated. A-216: send the `version` you read; a template saved ' +
+    'since answers 409 STALE_RESOURCE with `details {yourVersion, currentVersion}` and nothing is ' +
+    'saved. Without it the save overwrites whatever is there.',
   security: [{ adminBearer: [] }],
   request: { body: jsonContent(notificationTemplateSchema, 'Template') },
   responses: {

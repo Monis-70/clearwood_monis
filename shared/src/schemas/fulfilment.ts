@@ -817,6 +817,8 @@ export const notificationTemplateSchema = z
     subject: z.string().trim().max(200).nullish(),
     body: z.string().trim().min(1).max(20_000),
     isActive: z.boolean().default(true),
+    /** The version the editor read (A-216): a template changed since is refused, 409 STALE_RESOURCE. */
+    version: z.number().int().min(0).optional(),
   })
   .strict();
 export type NotificationTemplateInput = z.infer<typeof notificationTemplateSchema>;

@@ -522,3 +522,24 @@ GET {{api}}/admin/documents/{{invoiceNumber}}/download
 ### 30. The order's documents, newest first, each the shared `OrderDocumentDto`. A credit note names
 ### the refund it was issued for in `refundId` (BC-68); the invoice answers null there.
 GET {{api}}/admin/orders/{{invoiceOrderNumber}}/documents
+
+### 31. The notification templates, each with its version (A-216).
+# @name templates
+GET {{api}}/admin/notifications/templates
+
+### 32. Save one over the version just read. Send it a second time as it stands: 409 STALE_RESOURCE
+### with details { yourVersion, currentVersion }, and nothing is saved. Without `version` the save
+### overwrites whatever is there, as before.
+@templateVersion = 0
+
+PUT {{api}}/admin/notifications/templates
+Content-Type: application/json
+
+{
+  "event": "ORDER_DELIVERED",
+  "channel": "EMAIL",
+  "subject": "Order {{orderNumber}} has been delivered",
+  "body": "Your order has arrived.",
+  "isActive": true,
+  "version": {{templateVersion}}
+}
