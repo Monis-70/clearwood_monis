@@ -309,6 +309,127 @@ describe('a role is deleted only while nobody holds it, counted under its lock (
   });
 });
 
+describe('a role is granted as it is when it is granted, under its lock (A-359, S3)', () => {
+  const STAFF_MANAGER = [
+    'system.user.create',
+    'system.user.update',
+    'system.role.read',
+    'order.order.read',
+  ];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** A role of this case's own, which the staff manager may grant. */
+  async function racer(code: string): Promise<string> {
+    const created = await as(owner)
+      .post('/api/v1/admin/roles')
+      .send({ code, name: code, permissions: ['order.order.read'] });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    return created.body.data.id as string;
+  }
+
+  /** Lands `change` after the grant read its roles and before its transaction starts. */
+  function meanwhile(change: () => Promise<unknown>) {
+    const real = roleRepository.withRoleLock.bind(roleRepository);
+    let landed = false;
+    vi.spyOn(roleRepository, 'withRoleLock').mockImplementation(async (code, work) => {
+      if (!landed) {
+        landed = true;
+        await change();
+      }
+      return real(code, work);
+    });
+  }
+
+  let manager: Session;
+
+  beforeAll(async () => {
+    const role = await as(owner)
+      .post('/api/v1/admin/roles')
+      .send({ code: 'COV_STAFF_MANAGER', name: 'Staff manager', permissions: STAFF_MANAGER });
+    expect(role.status, JSON.stringify(role.body)).toBe(201);
+    const viewer = await as(owner)
+      .post('/api/v1/admin/roles')
+      .send({ code: 'COV_VIEWER', name: 'Viewer', permissions: ['order.order.read'] });
+    expect(viewer.status, JSON.stringify(viewer.body)).toBe(201);
+    manager = await signIn('roles-cov-manager@clearwood.local', 'COV_STAFF_MANAGER');
+  });
+
+  const cases = [
+    {
+      what: 'deleted',
+      code: 'COV_GRANT_DELETED',
+      change: (id: string) => as(owner).delete(`/api/v1/admin/roles/${id}`),
+      answer: { status: 422, code: 'VALIDATION_ERROR', message: 'Unknown role' },
+    },
+    {
+      what: 'switched off',
+      code: 'COV_GRANT_OFF',
+      change: (id: string) =>
+        as(owner).patch(`/api/v1/admin/roles/${id}`).send({ isActive: false }),
+      answer: { status: 422, code: 'VALIDATION_ERROR', message: 'Inactive role' },
+    },
+    {
+      what: 'given a permission the granting admin does not hold',
+      code: 'COV_GRANT_WIDENED',
+      change: (id: string) =>
+        as(owner)
+          .patch(`/api/v1/admin/roles/${id}`)
+          .send({ permissions: ['order.order.read', 'catalog.product.read'] }),
+      answer: { status: 403, code: 'ROLE_NOT_GRANTABLE' },
+    },
+  ];
+
+  it.each(cases)(
+    'refuses to assign a role $what while the assignment was deciding, and assigns nothing',
+    async ({ code, change, answer }) => {
+      const roleId = await racer(code);
+      const holderId = await createAdmin(`${code.toLowerCase()}@clearwood.local`, 'COV_VIEWER');
+      meanwhile(async () => {
+        const changed = await change(roleId);
+        expect(changed.status, JSON.stringify(changed.body)).toBeLessThan(300);
+      });
+
+      const refused = await as(manager)
+        .post(`/api/v1/admin/users/${holderId}/roles`)
+        .send({ roleCodes: ['COV_VIEWER', code] });
+
+      const { status, ...error } = answer;
+      expect(refused.status, JSON.stringify(refused.body)).toBe(status);
+      expect(refused.body.error).toMatchObject({ ...error, details: { roleCodes: [code] } });
+      expect(await prisma.adminUserRole.count({ where: { roleId, adminUserId: holderId } })).toBe(
+        0,
+      );
+      expect(
+        await prisma.auditLog.count({ where: { action: 'ROLE_ASSIGNED', entityId: holderId } }),
+      ).toBe(0);
+    },
+  );
+
+  it.each(cases)(
+    'refuses to create an admin with a role $what meanwhile, and creates no account',
+    async ({ code, change, answer }) => {
+      const roleId = await racer(`${code}_NEW`);
+      const email = `${code.toLowerCase()}-new@clearwood.local`;
+      meanwhile(async () => {
+        const changed = await change(roleId);
+        expect(changed.status, JSON.stringify(changed.body)).toBeLessThan(300);
+      });
+
+      const refused = await as(manager)
+        .post('/api/v1/admin/users')
+        .send({ email, name: 'Never made', roleCodes: [`${code}_NEW`] });
+
+      const { status, ...error } = answer;
+      expect(refused.status, JSON.stringify(refused.body)).toBe(status);
+      expect(refused.body.error).toMatchObject(error);
+      expect(await prisma.adminUser.count({ where: { email } })).toBe(0);
+    },
+  );
+});
+
 describe('role writes the HTTP schema cannot reach', () => {
   const ownerRequest = () =>
     ({ auth: { realm: 'ADMIN', principalId: owner.id }, headers: {} }) as unknown as Request;

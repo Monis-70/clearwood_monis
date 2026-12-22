@@ -1,4 +1,4 @@
-import type { AdminUserRole, Permission, Prisma, Role } from '@prisma/client';
+import { Prisma, type AdminUserRole, type Permission, type Role } from '@prisma/client';
 
 import type { ListQuery } from '@shared/schemas/common';
 
@@ -41,8 +41,11 @@ export const roleRepository = {
     return prisma.role.findUnique({ where: { id }, include: withPermissionsAndHolders });
   },
 
-  findByCode(code: string): Promise<RoleWithPermissions | null> {
-    return prisma.role.findUnique({ where: { code }, include: withPermissions });
+  findByCode(
+    code: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<RoleWithPermissions | null> {
+    return client.role.findUnique({ where: { code }, include: withPermissions });
   },
 
   findAll(includeInactive = false): Promise<RoleWithHolders[]> {
@@ -189,6 +192,13 @@ export const roleRepository = {
       await tx.$queryRaw`SELECT id FROM Role WHERE code = ${code} FOR UPDATE`;
       return work(tx);
     });
+  },
+
+  /** A-359 (S3): holds these roles' rows, in id order, to the end of `tx`. */
+  async lockByCodes(codes: readonly string[], tx: Prisma.TransactionClient): Promise<void> {
+    if (codes.length === 0) return;
+    await tx.$queryRaw`
+      SELECT id FROM Role WHERE code IN (${Prisma.join([...codes])}) ORDER BY id FOR UPDATE`;
   },
 
   /** Holders who can actually sign in: ACTIVE and not soft-deleted. */

@@ -40,8 +40,11 @@ function underSuperAdminLock<T>(work: (tx: Prisma.TransactionClient) => Promise<
   return roleRepository.withRoleLock(SUPER_ADMIN_ROLE, work);
 }
 
-async function loadRoles(codes: string[]): Promise<RoleWithPermissions[]> {
-  const roles = await Promise.all(codes.map((code) => roleRepository.findByCode(code)));
+async function loadRoles(
+  codes: string[],
+  tx?: Prisma.TransactionClient,
+): Promise<RoleWithPermissions[]> {
+  const roles = await Promise.all(codes.map((code) => roleRepository.findByCode(code, tx)));
   const missing = codes.filter((_, index) => !roles[index]);
   if (missing.length > 0) {
     throw AppError.validation('Unknown role', { roleCodes: missing, field: 'roleCodes' });
@@ -82,6 +85,27 @@ function assertGrantable(
     entityId: targetId,
     details: { roleCodes: refused.map((role) => role.code) },
   });
+}
+
+/**
+ * A-359 (S3) - the roles a grant is about to give, read again behind their row locks in the grant's
+ * own transaction and checked again as they are now: one deleted or switched off since the request
+ * read them is refused by name (422), and one that has gained a permission the actor does not hold
+ * is not granted (403). A role's edit or delete locks its row too, so it lands before this read or
+ * waits for the grant. Call it before the transaction reads anything else: its snapshot is taken
+ * by the first plain read.
+ */
+async function grantedRolesIn(
+  tx: Prisma.TransactionClient,
+  req: Request,
+  actor: Privilege,
+  codes: string[],
+  targetId: string | null,
+): Promise<RoleWithPermissions[]> {
+  await roleRepository.lockByCodes(codes, tx);
+  const roles = await loadRoles(codes, tx);
+  assertGrantable(req, actor, roles, targetId);
+  return roles;
 }
 
 /** An account may be changed only by somebody who holds everything it holds. */
@@ -170,8 +194,9 @@ export const adminUserService = {
       passwordService.assertPolicy(input.password, { email: input.email, phone: input.phone });
     }
 
-    const roles = await loadRoles(input.roleCodes);
-    assertGrantable(req, await actorPrivilege(req), roles, null);
+    // Refused early, before a password is hashed; decided again under the roles' locks (A-359).
+    const actor = await actorPrivilege(req);
+    assertGrantable(req, actor, await loadRoles(input.roleCodes), null);
 
     const actorId = req.auth?.principalId ?? null;
     const passwordHash = await passwordService.hash(
@@ -181,6 +206,7 @@ export const adminUserService = {
     // One transaction: an account never exists without the roles it was created with. A second
     // request for the same email loses on the unique index and answers 409.
     const user = await underSuperAdminLock(async (tx) => {
+      const roles = await grantedRolesIn(tx, req, actor, input.roleCodes, null);
       const created = await adminUserRepository.create(
         {
           email: input.email,
@@ -394,14 +420,14 @@ export const adminUserService = {
 
   /** Replaces the whole role set; every live access token for that user dies immediately. */
   async assignRoles(req: Request, id: string, roleCodes: string[]): Promise<AdminUserDto> {
-    const roles = await loadRoles(roleCodes);
     const actor = await actorPrivilege(req);
-    assertGrantable(req, actor, roles, id);
+    assertGrantable(req, actor, await loadRoles(roleCodes), id);
 
     const actorId = req.auth?.principalId ?? null;
-    const keepsSuperAdmin = roles.some((role) => role.code === SUPER_ADMIN_ROLE);
 
     await underSuperAdminLock(async (tx) => {
+      const roles = await grantedRolesIn(tx, req, actor, roleCodes, id);
+      const keepsSuperAdmin = roles.some((role) => role.code === SUPER_ADMIN_ROLE);
       const user = await adminUserRepository.findById(id, tx);
       if (!user) throw AppError.notFound('Admin user not found', { id });
 
