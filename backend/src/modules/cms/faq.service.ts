@@ -161,7 +161,10 @@ export const faqService = {
     return faqRepository.pageCategories(includeInactive, query);
   },
 
-  /** A-128 (S1): the category and its audit row (CREATE, named) commit together. */
+  /**
+   * A-128 (S1): the category and its audit row (CREATE, named) commit together. A-355 (S2): and,
+   * as every FAQ and FAQ category write, the announcement that drops the page caches.
+   */
   async createCategory(input: FaqCategoryCreateInput, actor: Actor = SYSTEM_ACTOR) {
     const row = await runInTransaction(async (tx) => {
       const created = await faqRepository.createCategory(
@@ -180,6 +183,7 @@ export const faqService = {
         severity: 'NOTICE',
         meta: { slug: created.slug },
       });
+      await catalogOutbox.content(tx, { type: 'FaqCategory', id: created.id }, 'page-write');
       return created;
     });
 
@@ -206,6 +210,7 @@ export const faqService = {
         before,
         after,
       });
+      await catalogOutbox.content(tx, { type: 'FaqCategory', id }, 'page-write');
     });
     await cmsCacheService.invalidateFaqs();
 
@@ -248,6 +253,7 @@ export const faqService = {
         severity: 'WARNING',
         meta: { slug: category?.slug ?? null },
       });
+      await catalogOutbox.content(tx, { type: 'FaqCategory', id }, 'page-write');
     }, LOCKING);
     await cmsCacheService.invalidateFaqs();
   },
@@ -302,6 +308,7 @@ export const faqService = {
         entityLabel: created.question,
         severity: 'NOTICE',
       });
+      await catalogOutbox.content(tx, { type: 'Faq', id: created.id }, 'page-write');
       return created;
     }, LOCKING);
 
@@ -375,6 +382,7 @@ export const faqService = {
         entityLabel: faq.question,
         severity: 'WARNING',
       });
+      await catalogOutbox.content(tx, { type: 'Faq', id }, 'page-write');
     });
     await cmsCacheService.invalidateFaqs();
   },
@@ -394,6 +402,7 @@ export const faqService = {
         before.map((row) => ({ id: row.id, position: row.position, label: row.question })),
         input.order,
       );
+      await catalogOutbox.content(tx, { type: 'Faq', id: 'reorder' }, 'page-write');
     });
     await cmsCacheService.invalidateFaqs();
   },

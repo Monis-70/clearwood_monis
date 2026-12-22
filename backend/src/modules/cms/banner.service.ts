@@ -121,7 +121,10 @@ export const bannerService = {
     return banner;
   },
 
-  /** A-128 (S1): the banner and its audit row (CREATE, named) commit together, or neither does. */
+  /**
+   * A-128 (S1): the banner and its audit row (CREATE, named) commit together, or neither does.
+   * A-355 (S2): and, as every banner and bar write, the announcement that drops the page caches.
+   */
   async create(input: BannerCreateInput, actor: Actor = SYSTEM_ACTOR) {
     const { targetCategoryIds, targetCollectionIds, ...rest } = input;
     assertWindow(rest);
@@ -156,6 +159,7 @@ export const bannerService = {
         severity: 'NOTICE',
         meta: { placement: created.placement },
       });
+      await catalogOutbox.content(tx, { type: 'Banner', id: created.id }, 'page-write');
       return created;
     });
 
@@ -229,6 +233,7 @@ export const bannerService = {
         severity: 'WARNING',
         meta: { placement: banner.placement },
       });
+      await catalogOutbox.content(tx, { type: 'Banner', id }, 'page-write');
     });
     await mediaUsageService.detachEntity('CMS_BANNER', id);
     await cmsCacheService.invalidateBanners();
@@ -249,6 +254,7 @@ export const bannerService = {
         before.map((row) => ({ id: row.id, position: row.position, label: row.name })),
         input.order,
       );
+      await catalogOutbox.content(tx, { type: 'Banner', id: 'reorder' }, 'page-write');
     });
     await cmsCacheService.invalidateBanners();
   },
@@ -390,6 +396,7 @@ export const announcementService = {
         entityLabel: created.message,
         severity: 'NOTICE',
       });
+      await catalogOutbox.content(tx, { type: 'AnnouncementBar', id: created.id }, 'page-write');
       return created;
     });
 
@@ -445,6 +452,7 @@ export const announcementService = {
         entityLabel: row.message,
         severity: 'WARNING',
       });
+      await catalogOutbox.content(tx, { type: 'AnnouncementBar', id }, 'page-write');
     });
     await cmsCacheService.invalidateBanners();
   },

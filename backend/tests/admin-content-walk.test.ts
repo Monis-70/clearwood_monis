@@ -6,6 +6,7 @@ import { BLOCK_REGISTRY } from '@shared/cms/blockRegistry';
 
 import { createApp } from '../src/app';
 import { prisma } from '../src/config/prisma';
+import { catalogOutbox } from '../src/events/catalogOutbox';
 import { passwordService } from '../src/modules/auth/password.service';
 import { bannerService } from '../src/modules/cms/banner.service';
 import { mediaService } from '../src/modules/media/media.service';
@@ -979,4 +980,156 @@ describe('a CMS status change commits with its audit row and its announcement (S
       expect(await announcements()).toBe(entry.announced ? before + 1 : before);
     },
   );
+});
+
+describe('a banner, bar or FAQ write announces the pages it changes in its own transaction (A-355, S2)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  type Created = { id: string; version: number };
+  let n = 0;
+  const unique = (word: string) => `${word} ${tag} ${(n += 1)}`;
+
+  const banner = async (): Promise<Created> =>
+    expectOk(
+      await as.post('/cms/banners', { name: unique('Announced'), placement: 'CATEGORY_TOP' }),
+      201,
+    );
+  const bar = async (): Promise<Created> =>
+    expectOk(await as.post('/cms/announcements', { message: unique('Announced') }), 201);
+  const faq = async (): Promise<Created> =>
+    expectOk(await as.post('/cms/faqs', { question: unique('Announced?'), answer: 'Yes.' }), 201);
+  const faqCategory = async (): Promise<Created> =>
+    expectOk(
+      await as.post('/cms/faq-categories', {
+        name: unique('Announced'),
+        slug: unique('announced').replace(/ /g, '-'),
+      }),
+      201,
+    );
+  const nothing = async (): Promise<Created> => ({ id: '', version: 0 });
+
+  const cases: {
+    write: string;
+    entity: string;
+    make: () => Promise<Created>;
+    send: (row: Created) => request.Test;
+    /** What the write changes, as stored. */
+    probe: (row: Created) => Promise<unknown>;
+    aggregateId?: string;
+  }[] = [
+    {
+      write: 'banner create',
+      entity: 'Banner',
+      make: nothing,
+      send: () => as.post('/cms/banners', { name: unique('New'), placement: 'CATEGORY_TOP' }),
+      probe: () => prisma.banner.count(),
+    },
+    {
+      write: 'banner delete',
+      entity: 'Banner',
+      make: banner,
+      send: ({ id }) => as.delete(`/cms/banners/${id}`),
+      probe: ({ id }) => prisma.banner.findUnique({ where: { id }, select: { deletedAt: true } }),
+    },
+    {
+      write: 'banner reorder',
+      entity: 'Banner',
+      make: banner,
+      send: ({ id }) => as.post('/cms/banners/reorder', { order: [{ id, position: 77 }] }),
+      probe: ({ id }) => prisma.banner.findUnique({ where: { id }, select: { position: true } }),
+      aggregateId: 'reorder',
+    },
+    {
+      write: 'bar create',
+      entity: 'AnnouncementBar',
+      make: nothing,
+      send: () => as.post('/cms/announcements', { message: unique('New') }),
+      probe: () => prisma.announcementBar.count(),
+    },
+    {
+      write: 'bar delete',
+      entity: 'AnnouncementBar',
+      make: bar,
+      send: ({ id }) => as.delete(`/cms/announcements/${id}`),
+      probe: ({ id }) =>
+        prisma.announcementBar.findUnique({ where: { id }, select: { deletedAt: true } }),
+    },
+    {
+      write: 'FAQ category create',
+      entity: 'FaqCategory',
+      make: nothing,
+      send: () =>
+        as.post('/cms/faq-categories', {
+          name: unique('New'),
+          slug: unique('new').replace(/ /g, '-'),
+        }),
+      probe: () => prisma.faqCategory.count(),
+    },
+    {
+      write: 'FAQ category edit',
+      entity: 'FaqCategory',
+      make: faqCategory,
+      send: ({ id, version }) =>
+        as.patch(`/cms/faq-categories/${id}`, { isActive: false, version }),
+      probe: ({ id }) =>
+        prisma.faqCategory.findUnique({ where: { id }, select: { isActive: true } }),
+    },
+    {
+      write: 'FAQ category delete',
+      entity: 'FaqCategory',
+      make: faqCategory,
+      send: ({ id }) => as.delete(`/cms/faq-categories/${id}`),
+      probe: ({ id }) =>
+        prisma.faqCategory.findUnique({ where: { id }, select: { deletedAt: true } }),
+    },
+    {
+      write: 'FAQ create',
+      entity: 'Faq',
+      make: nothing,
+      send: () => as.post('/cms/faqs', { question: unique('New?'), answer: 'Yes.' }),
+      probe: () => prisma.faq.count(),
+    },
+    {
+      write: 'FAQ delete',
+      entity: 'Faq',
+      make: faq,
+      send: ({ id }) => as.delete(`/cms/faqs/${id}`),
+      probe: ({ id }) => prisma.faq.findUnique({ where: { id }, select: { deletedAt: true } }),
+    },
+    {
+      write: 'FAQ reorder',
+      entity: 'Faq',
+      make: faq,
+      send: ({ id }) => as.post('/cms/faqs/reorder', { order: [{ id, position: 77 }] }),
+      probe: ({ id }) => prisma.faq.findUnique({ where: { id }, select: { position: true } }),
+      aggregateId: 'reorder',
+    },
+  ];
+
+  it.each(cases)('$write', async ({ entity, make, send, probe, aggregateId }) => {
+    const row = await make();
+    const before = await probe(row);
+    const announced = (id: string) =>
+      prisma.outboxEvent.count({
+        where: { topic: 'content.changed', aggregateType: entity, aggregateId: id },
+      });
+
+    // Not announced, not written.
+    const refusal = vi
+      .spyOn(catalogOutbox, 'content')
+      .mockRejectedValue(new Error('outbox table offline'));
+    const refused = await send(row);
+    refusal.mockRestore();
+    expect(refused.status, JSON.stringify(refused.body)).toBeGreaterThanOrEqual(500);
+    expect(await probe(row)).toEqual(before);
+
+    const known = aggregateId ?? row.id;
+    const earlier = known ? await announced(known) : 0;
+    const done = await send(row);
+    expect(done.status, JSON.stringify(done.body)).toBeLessThan(300);
+    expect(await probe(row)).not.toEqual(before);
+    expect(await announced(known || (done.body.data.id as string))).toBe(earlier + 1);
+  });
 });
