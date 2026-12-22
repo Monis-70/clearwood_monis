@@ -511,13 +511,17 @@ account to `ADMIN_SEED_PASSWORD`, forces a change at the next sign-in and revoke
   `recordIn(tx, req, entry)` in a service that holds the request. A row that cannot be written
   rolls the write back, and a write that fails leaves no row. An admin write never writes its row
   after its commit (`recordFromRequest`); `tests/audit-trail.test.ts` fails a route that does, and
-  any admin route with neither a case nor a reason. The CMS routes are the exception until H1's
-  follow-up lands (`CMS_FOLLOW_UP` in that test).
+  any admin route with neither a case nor a reason.
 - **An update carries `changes`.** `auditService.recordChanges(before, after)` diffs the record as
   the transaction read it and as it left it, keeping only the changed fields and leaving out
   `createdAt`, `updatedAt` and `version`. The "before" is read under the row's lock
   (`rowLockRepository.lock(tx, table, id)`) or by a versioned compare-and-set. A settings row
   names the fields as the settings screen does, with typed values (`SettingsAudit.fields`).
+- **The CMS** writes its rows through its own actor (`actorFromRequest(req)`, `pageAudit.ts`):
+  `auditIn(tx, actor, entry)` for a create or delete, `auditEdit` for an edit (the record as the
+  transaction found it and left it, `leaveOut` naming the counters shoppers move and what is
+  rendered from another column), `auditReorder` for a reorder (one row per record moved). A
+  block write is a row on its page. The rows have the same shape as `recordActionIn`'s.
 - **A run no transaction can hold** (a provider call, a job run inside a request, a courier poll)
   uses `auditService.attempt(req, entry, work, metaOf)`. It writes and awaits a `STARTED` row
   before the work (no row, no run), then the outcome row: `FAILED` with the error's status and
@@ -533,7 +537,10 @@ account to `ADMIN_SEED_PASSWORD`, forces a change at the next sign-in and revoke
   coupon code, or an email masked by `maskRecipient`. A deleted record still reads by name.
 - **What a row may hold (A-231).** No secret, token, hash, password or one-time code (`diff`
   drops keys matching `/password|secret|token|hash|otp/i`), and no more personal data than the
-  admin's screens show.
+  admin's screens show. A sign-in attempt's own rows (LOGIN_FAILED, SIGN_IN_THROTTLED) keep what
+  was typed only masked, and only an email address (`auditedIdentifier`, A-342); anything that is
+  neither an address nor a phone number is kept as `actorEmail: null` with `meta.identifier:
+"malformed"`. A log line logs a typed address masked (`maskedIdentifier`).
 
 ---
 
@@ -1526,11 +1533,15 @@ refund already restocked - and the cancel's compare-and-set says so too, so a re
 the rule was asked turns the cancel into 409 ORDER_CHANGED. A refund still on its way at a cancel
 restocks nothing: the cancel returned every sold unit, and marks the order's refunds still due to
 restock as restocked in its own transaction (`restockRequested` stays as staff asked), while
-`refundService.restock` claims `restockedAt` before it moves stock (the Phase 3 sweep). A cancel
-commits its status first and asks for its refund after; one that died in between is found by
-reconciliation (`payment-reconciliation`, cancelled within 7 days, paid, no `…/CANCEL/REFUND`
-refund), which asks for it once - the request is keyed on the order and takes only what is still
-held (the sweep).
+`refundService.restock` claims `restockedAt` before it moves stock (the Phase 3 sweep). A paid
+order's cancel raises its REQUESTED refund in the cancel's own transaction (A-337): the status, the
+units back on sale, the drafted parcels, the customer's message, the refund and the audit rows of
+both commit together or not at all, so a failed cancel changed nothing and may be sent again. Raising
+a refund writes rows only; its execution (Razorpay) comes later. The holds are given back after the
+commit; one that cannot be at once is logged and left to reconciliation's orphan step, and the cancel
+is still answered. Reconciliation's "cancellation refunds" step (`payment-reconciliation`, cancelled
+within 7 days, paid, no `…/CANCEL/REFUND` refund) stays for orders an earlier release cancelled
+without their refund; the request is keyed on the order and takes only what is still held.
 
 **A checkout whose order can no longer be paid starts over (AUDIT A-080).** One order per
 checkout session still holds (A-003): a replayed placement answers the same order. It now also
@@ -2106,14 +2117,23 @@ batch-fetch it, then map — and issues no queries at all after the mapping star
 
 If the budget is ever exceeded the fix is batching, not a larger number.
 
-**Each group's first N, one statement per kind (A-328).** Product blocks read the first `limit`
-browsable products of each collection and each category they draw from, and FAQ accordions the
-first FAQs of each visibility, with `ROW_NUMBER() OVER (PARTITION BY … ORDER BY position, id)` in
-one tagged `$queryRaw` per kind (`browsableSql` is `browsableWhere`'s SQL twin, kept beside it).
-Never one read shared by several groups and cut per group in memory: one large collection emptied
-another block. A testimonials block reads the testimonials it names by id; the others the first
-ones of the featured-first order. CATEGORY_CIRCLES read their categories' rows, not their
-products. `cms-hydration.test.ts` asserts one members statement for one block or two.
+**Each product block lists what its source's page lists (A-328, A-349, A-350).** A block
+drawing from a collection shows the first `limit` products of the collection's own page in its
+order (position, then the product's id), read for every collection on the page in one window
+statement (`cmsHydrationRepository.collectionMembers`). One drawing from a category shows the
+first products of the category's own page (`GET /catalog/products?categorySlug=`, no filter):
+its live subtree, a rule category's fact, the listing's own `where()` and default order (most
+popular first; newest first for New Arrivals), one branch per category in one statement
+(`productQueryService.firstOfCategoryPages`, `listingRepository.firstOfEach`), its scope
+worked out from the one tree read (`scopeFromTree`, `liveSubtreeIds`). With
+`catalog.show_out_of_stock` off, every product block leaves out-of-stock products out by the
+listing's `IN_STOCK` (collections and categories before the cut, products picked by hand by the
+card's `isVariantAvailable`), read through the cached settings. FAQ accordions read each
+visibility's first FAQs in one window statement; a testimonials block reads the ones it names by
+id. Never one read shared by several groups and cut per group in memory. CATEGORY_CIRCLES carry
+`listingCount` (BC-12) beside `productCount`. The popularity recompute drops the CMS renders with
+the listings it re-sorts. `cms-hydration.test.ts` compares blocks with their pages and asserts
+one members statement for one block or two.
 
 ### Caching and the keys
 
@@ -2502,6 +2522,8 @@ there.
 
 **Lock first, then read.** Prisma's `update` of one record on MySQL reads the row (a plain `SELECT`) before its `UPDATE`. Under REPEATABLE READ that read fixes the transaction's snapshot, so a transaction whose first statement is `update` reads, after its lock, the data as it was before the lock: the menu claim missed a sub-item committed by the write ahead of it (`d4a3eb0`). A lock every later read must follow is a `SELECT … FOR UPDATE` or an `updateMany` (one `UPDATE`). And `performance_schema.data_lock_waits` has one row per waiter and lock ahead of it: count waiters with `COUNT(DISTINCT REQUESTING_ENGINE_TRANSACTION_ID)`.
 
+**Read a spy before restoring it, and settle before holding.** `mockRestore()` (and `vi.restoreAllMocks()`) clears a spy's `mock.calls`: read the calls you assert on first. `raceAgainst` lets the held write go at any lock wait it sees, so an earlier write's outbox delivery still waiting for a lock ends the race before it starts: `await catalogEvents.settled()` before the write is held (`f4c574d`).
+
 ## 35. Timestamps are never interpreted (Prompt 17A)
 
 MySQL `DATETIME` carries no zone, so anything converting one to a JS `Date` has to decide which
@@ -2653,6 +2675,9 @@ mean the business rule refused:
 | `faqService.removeCategory` (A-279, S3)                                                                                                  | none: `SELECT … FOR UPDATE` on the FaqCategory row, then the count, in one READ COMMITTED transaction                                                                                                                                                                                                     | 409 `FAQ_CATEGORY_HAS_FAQS` with `details.conflictsWith`                                                                                                                                                             | yes                                                                                |
 | A FAQ's create or move into a category (A-279, S3)                                                                                       | `SELECT … FOR SHARE` on the live category written into                                                                                                                                                                                                                                                    | 404 `NOT_FOUND` on `faqCategoryId` (deleted, never made, or being deleted)                                                                                                                                           | yes                                                                                |
 | `navigationAdminRepository.claimMenu` without a version (changed, the Part G sweep)                                                      | one `updateMany` on `id` (`version + 1`), nothing read before it, then the version read back; with a version, `updateVersioned` as before                                                                                                                                                                 | 404 "Navigation menu not found"                                                                                                                                                                                      | yes - the menu is gone                                                             |
+| `roleService.remove` (A-339, S3)                                                                                                         | none: `SELECT … FOR UPDATE` on the Role row, then the holder count, in one READ COMMITTED transaction; an assignment holds the row for its foreign key, so it lands before the count or waits for the delete                                                                                              | 409 `CONFLICT` with `details.holders`                                                                                                                                                                                | yes                                                                                |
+| `adminUserService.create` / `assignRoles` through `grantedRolesIn` (A-359, S3)                                                           | none: `SELECT … FOR UPDATE` on the given Role rows in id order (behind the SUPER_ADMIN row), then the roles read again and both rules asked again, in the grant's transaction                                                                                                                             | 422 `Unknown role` / `Inactive role` with `details.roleCodes`; 403 `ROLE_NOT_GRANTABLE`                                                                                                                              | yes                                                                                |
+| `settingService.write`, `shippingSettingsService.update` (A-338, S3)                                                                     | none: the keys' rows (a missing key's gap) locked first (`lockValues`)                                                                                                                                                                                                                                    | two first saves of a missing key deadlock on that gap; the victim runs once more (`retryOnceOnWriteConflict`)                                                                                                        | n/a - no save is refused                                                           |
 
 `tests/predicated-writes.test.ts` enforces the shape mechanically: no `updateMany` may pin a
 mutable column to a value the caller read earlier, outside the two sequence allocators which retry

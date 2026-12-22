@@ -326,7 +326,7 @@ named in `stepsFailed` and the rest still run) and each order within it:
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | open orders          | unpaid orders past their hold: Razorpay's payments for the order (`paid` and `attempted`) decide (A-015): captured → confirm; authorised → wait (MANUAL: capture, then confirm); expire only `created` with no payment, or every attempt failed and the window is over |
 | closed orders        | orders closed unpaid inside the capture window: a capture Razorpay made after the close is recorded and its refund asked for (A-016, A-040)                                                                                                                            |
-| cancellation refunds | a cancelled, paid order of the last 7 days whose refund the cancel never asked for (the Phase 3 sweep)                                                                                                                                                                 |
+| cancellation refunds | a cancelled, paid order of the last 7 days that an earlier release cancelled without its refund (since A-337 a cancel raises it in its own transaction)                                                                                                                |
 | transfers            | a captured payment whose split owes Route legs it does not have: its follow-up made due when this server can make them (Route on, a driver that splits); a payment with nothing to transfer is never listed (A-205 class); allocation totals against legs              |
 | orphan reservations  | holds and coupon slots a closed order still keeps, given back (`RECONCILED_ORPHAN`; the coupon slots since the Part B sweep, L5); what is left is counted for a person                                                                                                 |
 | stale drafts         | a placement that died before it finished: expired, holds given back (A-027)                                                                                                                                                                                            |
@@ -518,8 +518,7 @@ adjust a target only with a measurement. **Phase 7** exports the request histogr
   its outcome after, a failure with its status and code (A-188, A-128): a Razorpay money action,
   the reconciliation, a popularity recompute, a cart clean-up, a courier poll, or one of the three
   record exports (D7). A request's own
-  rows (sign-in, refusals, the catalog export and reports: A-346) are fire-and-forget and logged when lost (A-023). The CMS
-  modules' rows are still written after their writes (A-128's CMS follow-up). Customer account
+  rows (sign-in, refusals, the catalog export and reports: A-346) are fire-and-forget and logged when lost (A-023). Customer account
   closure and blocking are audited (Phase 2).
 - **Private documents** (invoices, credit notes) are written to a private root and served only
   through authenticated, owner-checked routes (A-009, Phase 1).
