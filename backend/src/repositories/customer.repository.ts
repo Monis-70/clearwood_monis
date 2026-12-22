@@ -25,6 +25,9 @@ export interface ResetLink {
   emailProven: boolean;
 }
 
+/** A-361 - more of the same write, in its transaction: the end of the account's cooldowns. */
+type Alongside = (tx: Prisma.TransactionClient) => Promise<void>;
+
 /** The row still carries the identifier: a claim or a release decided from it holds only then. */
 function carrying(identifier: ProvenIdentifier): Prisma.CustomerWhereInput {
   return identifier.field === 'email' ? { email: identifier.value } : { phone: identifier.value };
@@ -187,6 +190,7 @@ export const customerRepository = {
     from: string | null,
     data: Prisma.CustomerUncheckedUpdateManyInput & { passwordHash: string },
     endSessions: EndSessions,
+    alongside: Alongside,
   ): Promise<boolean> {
     return prisma.$transaction(async (tx) => {
       const { count } = await tx.customer.updateMany({
@@ -201,6 +205,7 @@ export const customerRepository = {
         endSessions.exceptFamilyId,
         tx,
       );
+      await alongside(tx);
       return true;
     });
   },
@@ -224,6 +229,7 @@ export const customerRepository = {
     data: Prisma.CustomerUncheckedUpdateInput & { passwordHash: string },
     reason: string,
     audit: Prisma.AuditLogUncheckedCreateInput,
+    alongside: Alongside,
   ): Promise<boolean> {
     return prisma.$transaction(async (tx) => {
       const [row] = await tx.$queryRaw<
@@ -257,6 +263,7 @@ export const customerRepository = {
       });
       await refreshTokenRepository.revokeAllForPrincipal('CUSTOMER', id, reason, undefined, tx);
       if (claims && row.phone !== null) await tx.auditLog.create({ data: audit });
+      await alongside(tx);
       return true;
     });
   },

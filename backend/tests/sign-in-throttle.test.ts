@@ -588,6 +588,131 @@ describe('a new password lifts every cooldown on the account (A-020)', () => {
   });
 });
 
+describe('a new password and the end of its cooldowns are one write (A-361, S2)', () => {
+  const NEXT = 'Sheesham-Mortise-2027';
+
+  /** The token mailed to `email` by a forgotten-password request. */
+  async function resetToken(url: string, body: object, email: string): Promise<string> {
+    const send = vi.spyOn(mailer, 'send');
+    expect((await request(app).post(`${API}${url}`).send(body)).status).toBe(200);
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const mail = send.mock.calls.map(([message]) => message).find((sent) => sent.to === email);
+      if (mail?.devToken) return mail.devToken;
+      if (Date.now() > deadline) throw new Error('no reset mail');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  const bearer = (response: request.Response) => ({
+    Authorization: `Bearer ${response.body.data.tokens.accessToken as string}`,
+  });
+
+  interface PasswordCase {
+    route: string;
+    account(): Promise<{ id: string; email: string }>;
+    prepare(account: { email: string }): Promise<{ headers: Record<string, string>; body: object }>;
+    url(id: string): string;
+    stored(id: string): Promise<string | null>;
+  }
+
+  const adminHash = async (id: string) =>
+    (await prisma.adminUser.findUniqueOrThrow({ where: { id } })).passwordHash;
+  const customerHash = async (id: string) =>
+    (await prisma.customer.findUniqueOrThrow({ where: { id } })).passwordHash;
+
+  const cases: PasswordCase[] = [
+    {
+      route: 'an admin changing their own',
+      account: () => adminAccount(),
+      prepare: async ({ email }) => ({
+        headers: bearer(await adminSignIn(email, PASSWORD, client())),
+        body: { currentPassword: PASSWORD, newPassword: NEXT },
+      }),
+      url: () => '/admin/auth/change-password',
+      stored: adminHash,
+    },
+    {
+      route: 'an admin by a reset link',
+      account: () => adminAccount(),
+      prepare: async ({ email }) => ({
+        headers: {},
+        body: {
+          token: await resetToken('/admin/auth/forgot-password', { email }, email),
+          newPassword: NEXT,
+        },
+      }),
+      url: () => '/admin/auth/reset-password',
+      stored: adminHash,
+    },
+    {
+      route: 'an admin by a super admin',
+      account: () => adminAccount(),
+      prepare: async () => ({ headers: await superAdmin(), body: { newPassword: NEXT } }),
+      url: (id) => `/admin/users/${id}/password`,
+      stored: adminHash,
+    },
+    {
+      route: 'a customer changing their own',
+      account: () => customerAccount(),
+      prepare: async ({ email }) => ({
+        headers: bearer(await customerSignIn(email, PASSWORD, client())),
+        body: { currentPassword: PASSWORD, newPassword: NEXT },
+      }),
+      url: () => '/auth/change-password',
+      stored: customerHash,
+    },
+    {
+      route: 'a customer by a reset link',
+      account: async () => {
+        const account = await customerAccount();
+        await prisma.customer.update({
+          where: { id: account.id },
+          data: { emailVerifiedAt: new Date() },
+        });
+        return account;
+      },
+      prepare: async ({ email }) => ({
+        headers: {},
+        body: {
+          token: await resetToken('/auth/forgot-password', { email }, email),
+          newPassword: NEXT,
+        },
+      }),
+      url: () => '/auth/reset-password',
+      stored: customerHash,
+    },
+  ];
+
+  it.each(cases)(
+    'sets no password for $route while its cooldowns cannot be lifted; asked again, it does both',
+    async ({ account, prepare, url, stored }) => {
+      const who = await account();
+      const first = await prepare(who);
+      const before = await stored(who.id);
+
+      const refusal = vi
+        .spyOn(signInThrottleRepository, 'forgetClients')
+        .mockRejectedValue(new Error('throttle table offline'));
+      const refused = await request(app)
+        .post(`${API}${url(who.id)}`)
+        .set(first.headers)
+        .send(first.body);
+      refusal.mockRestore();
+      expect(refused.status, JSON.stringify(refused.body)).toBeGreaterThanOrEqual(500);
+      expect(await stored(who.id)).toBe(before);
+
+      const again = await prepare(who);
+      const done = await request(app)
+        .post(`${API}${url(who.id)}`)
+        .set(again.headers)
+        .send(again.body);
+      expect(done.status, JSON.stringify(done.body)).toBeLessThan(300);
+      expect(await stored(who.id)).not.toBe(before);
+    },
+  );
+});
+
 /* ------------------------------------------------------- failures from many clients alarm */
 
 /** Audit writes are fire-and-forget, so a count is read until it settles. */

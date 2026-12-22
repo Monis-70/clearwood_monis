@@ -1006,11 +1006,11 @@ export const customerAuthService = {
       },
       // A-223: every other device is signed out with the change itself; this session keeps working.
       { reason: 'PASSWORD_CHANGED', exceptFamilyId: auth.sessionId },
+      // A-020, A-361: every count on the account was about the old password.
+      (tx) => signInThrottleService.forgetAccount(tx, REALM, customer.id),
     );
     // Another request set or changed the password after this one read the account.
     if (!changed) throw currentPasswordNeeded(customer.passwordHash ? 'CHANGED' : 'SET');
-    // A-020: every count on the account was about the old password.
-    await signInThrottleService.forgetAccount(REALM, customer.id);
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_CHANGE',
@@ -1109,12 +1109,12 @@ export const customerAuthService = {
         severity: 'CRITICAL',
         meta: { reason: 'OWNERSHIP_PROVEN', via: 'RESET_LINK', contactRemoved: true },
       }),
+      // A-020, A-361: a new password lifts every sign-in cooldown on the account.
+      (tx) => signInThrottleService.forgetAccount(tx, REALM, customer.id),
     );
     if (!reset) {
       throw new AppError(400, 'RESET_TOKEN_INVALID', 'This reset link is no longer valid');
     }
-    // A-020: a new password lifts every sign-in cooldown on the account.
-    await signInThrottleService.forgetAccount(REALM, customer.id);
 
     void auditService.recordFromRequest(req, {
       action: 'PASSWORD_RESET',

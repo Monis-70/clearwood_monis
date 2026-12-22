@@ -431,13 +431,16 @@ export const adminAuthService = {
         lockedUntil: null,
       },
       { reason: 'PASSWORD_CHANGED', exceptFamilyId: auth.sessionId },
-      (tx) =>
-        auditService.recordIn(tx, req, {
+      async (tx) => {
+        await auditService.recordIn(tx, req, {
           action: 'PASSWORD_CHANGE',
           entity: 'AdminUser',
           entityId: user.id,
           entityLabel: maskRecipient(user.email),
-        }),
+        });
+        // A-020, A-361: every count on the account was about the old password.
+        await signInThrottleService.forgetAccount(tx, REALM, user.id);
+      },
     );
     if (!changed) {
       throw new AppError(
@@ -447,8 +450,6 @@ export const adminAuthService = {
         { field: 'currentPassword' },
       );
     }
-    // A-020: every count on the account was about the old password.
-    await signInThrottleService.forgetAccount(REALM, user.id);
 
     res.locals.passwordChanged = true;
   },
@@ -585,10 +586,9 @@ export const adminAuthService = {
         realm: REALM,
         meta: { stage: 'COMPLETED', purpose: record.purpose },
       });
+      // A-020, A-361: a new password lifts every sign-in cooldown on the account.
+      await signInThrottleService.forgetAccount(tx, REALM, user.id);
     });
-
-    // A-020: a new password lifts every sign-in cooldown on the account.
-    await signInThrottleService.forgetAccount(REALM, user.id);
   },
 
   /**

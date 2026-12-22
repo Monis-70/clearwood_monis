@@ -385,10 +385,9 @@ export const adminUserService = {
         severity: 'CRITICAL',
         meta: { stage: 'SET_BY_ADMIN', email: target.email },
       });
+      // A-020, A-361: a new password lifts every sign-in cooldown on the account.
+      await signInThrottleService.forgetAccount(tx, 'ADMIN', id);
     });
-
-    // A-020: a new password lifts every sign-in cooldown on the account.
-    await signInThrottleService.forgetAccount('ADMIN', id);
 
     return this.get(id);
   },

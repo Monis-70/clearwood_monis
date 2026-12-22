@@ -135,9 +135,16 @@ export const signInThrottleRepository = {
     await prisma.signInThrottle.deleteMany({ where: key });
   },
 
-  /** Every client's row on the account (a new password): its alarm stays for staff to see. */
-  async forgetClients(realm: string, accountKey: string): Promise<number> {
-    const { count } = await prisma.signInThrottle.deleteMany({ where: { realm, accountKey } });
+  /**
+   * Every client's row on the account (a new password): its alarm stays for staff to see. `client`:
+   * the password's own transaction (A-361).
+   */
+  async forgetClients(
+    realm: string,
+    accountKey: string,
+    client: Prisma.TransactionClient = prisma,
+  ): Promise<number> {
+    const { count } = await client.signInThrottle.deleteMany({ where: { realm, accountKey } });
     return count;
   },
 

@@ -283,10 +283,15 @@ export const signInThrottleService = {
 
   /**
    * A new password: every count on the account was about the old one, so every client starts
-   * afresh. An alarm stays listed for staff.
+   * afresh. An alarm stays listed for staff. A-361 (S2): in the transaction that sets the
+   * password, so an answer that says it failed means the old password stands.
    */
-  forgetAccount(realm: AuthRealm, accountId: string): Promise<number> {
-    return signInThrottleRepository.forgetClients(realm, accountId);
+  async forgetAccount(
+    tx: Prisma.TransactionClient,
+    realm: AuthRealm,
+    accountId: string,
+  ): Promise<void> {
+    await signInThrottleRepository.forgetClients(realm, accountId, tx);
   },
 
   /** A person clears the account (a super admin, the operator): every client, and its alarm. */

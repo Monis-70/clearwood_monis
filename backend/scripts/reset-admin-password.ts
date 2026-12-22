@@ -37,8 +37,8 @@ async function main(): Promise<void> {
 
   const passwordHash = await passwordService.hash(env.ADMIN_SEED_PASSWORD);
 
-  await prisma.$transaction([
-    prisma.adminUser.update({
+  await prisma.$transaction(async (tx) => {
+    await tx.adminUser.update({
       where: { id: account.id },
       data: {
         passwordHash,
@@ -50,14 +50,14 @@ async function main(): Promise<void> {
         // Access tokens already handed out die now rather than when they expire.
         permissionVersion: { increment: 1 },
       },
-    }),
-    prisma.refreshToken.updateMany({
+    });
+    await tx.refreshToken.updateMany({
       where: { principalType: 'ADMIN_USER', principalId: account.id, revokedAt: null },
       data: { revokedAt: new Date(), revokedReason: 'ADMIN_PASSWORD_RESET_SCRIPT' },
-    }),
-  ]);
-  // A-020: a new password lifts every sign-in cooldown on the account, as every reset does.
-  await signInThrottleService.forgetAccount('ADMIN', account.id);
+    });
+    // A-020, A-361: a new password lifts every sign-in cooldown on the account, as every reset does.
+    await signInThrottleService.forgetAccount(tx, 'ADMIN', account.id);
+  });
 
   console.log(
     `[admin] ${email} reset to ADMIN_SEED_PASSWORD — must change it at the next sign-in; every session was revoked`,
